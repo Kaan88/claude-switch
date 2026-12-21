@@ -995,7 +995,14 @@ pub fn plan_native(roots: &Roots, file: &Path, id: &str) -> Result<Plan, Refusal
     let (folder, mut linked_folder) = match std::fs::symlink_metadata(&undo) {
         Ok(m) if is_link(&m) => (None, Some(undo)),
         Ok(m) if m.is_dir() => (Some(undo), None),
-        _ => (None, None),
+        Ok(_) => (None, None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (None, None),
+        Err(e) => {
+            return Err(Refusal::Io(format!(
+                "Could not inspect undo sidecar {}: {e}. Nothing was deleted.",
+                undo.display()
+            )));
+        }
     };
     let mut extra_dirs = Vec::new();
     let agents = transcript.with_extension("agents");
@@ -1006,15 +1013,27 @@ pub fn plan_native(roots: &Roots, file: &Path, id: &str) -> Result<Plan, Refusal
             }
         }
         Ok(m) if m.is_dir() => extra_dirs.push(agents),
-        _ => {}
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(Refusal::Io(format!(
+                "Could not inspect subagents folder {}: {e}. Nothing was deleted.",
+                agents.display()
+            )));
+        }
     }
     let mut extra_files = Vec::new();
     let parts = transcript.with_extension("parts");
-    if let Ok(m) = std::fs::symlink_metadata(&parts)
-        && m.is_file()
-        && !is_link(&m)
-    {
-        extra_files.push(parts);
+    match std::fs::symlink_metadata(&parts) {
+        Ok(m) if m.is_file() && !is_link(&m) => extra_files.push(parts),
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(Refusal::Io(format!(
+                "Could not inspect summary cache {}: {e}. Nothing was deleted.",
+                parts.display()
+            )));
+        }
     }
     Ok(Plan { transcript, folder, linked_folder, extra_dirs, extra_files })
 }
@@ -1174,6 +1193,13 @@ fn delete_as(
             })?;
             let _ = root;
             let lock = crate::native_lock::try_lock(&canonical_before).map_err(Refusal::Invalid)?;
+            // B4: unconditionally coordinate with summary-parts cache writers BEFORE planning so
+            // even the first concurrent `.parts` creation cannot race with deletion.
+            let parts_path = canonical_before.with_extension("parts");
+            let parts_lock =
+                crate::util::lock_beside_until(&parts_path, std::time::Instant::now(), || true).map_err(|_| {
+                    Refusal::Invalid("A summary cache writer is using this session. Try again in a moment.".into())
+                })?;
             let (ambiguous, partial) = crate::sessions::ambiguous_native_ids(roots);
             if partial {
                 return Err(Refusal::Invalid(
@@ -1186,16 +1212,8 @@ fn delete_as(
                 ));
             }
             let plan = plan_native(roots, file, id)?;
-            // Coordinate with any concurrent summary-parts writer before deleting `.parts`.
-            let mut parts_locks = Vec::new();
-            for extra in &plan.extra_files {
-                let held = crate::util::lock_beside_until(extra, std::time::Instant::now(), || true).map_err(|_| {
-                    Refusal::Invalid("A summary cache writer is using this session. Try again in a moment.".into())
-                })?;
-                parts_locks.push(held);
-            }
             also().map_err(Refusal::Invalid)?;
-            (plan, Some(lock), parts_locks)
+            (plan, Some(lock), vec![parts_lock])
         } else {
             also().map_err(Refusal::Invalid)?;
             let plan = plan(file, id)?;

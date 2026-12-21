@@ -117,7 +117,7 @@ impl Compact {
         }
         if choice == Choice::NativeTarget {
             self.native_target_focus = 0;
-            if !self.session.is_native() && !self.delete_original_explicit {
+            if !self.session.is_native() {
                 self.delete_original = false;
             }
         }

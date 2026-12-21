@@ -111,7 +111,14 @@ impl AppState {
 
         let mut skip_keys = HashMap::new();
         for s in &self.sessions {
+            // Native handovers NEVER auto-delete originals (reversible Archive only).
+            if s.is_native() {
+                continue;
+            }
             let Some(succ) = self.marks.handed_over_to(&s.id) else { continue };
+            if claude_switch_core::native_lock::valid_native_id(succ) {
+                continue;
+            }
             let o_key = s.id.to_ascii_lowercase();
             let s_key = succ.to_ascii_lowercase();
             if self.marks.pinned(&s.id)

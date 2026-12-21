@@ -517,10 +517,10 @@ fn handover_from_open_native_tab_supports_desktop_and_picking_another_native_mod
 }
 
 #[test]
-fn native_handover_delete_original_waits_for_confirmation_and_respects_lock() {
+fn native_handover_archives_reversibly_only_on_delivery_and_never_deletes() {
     use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel};
 
-    let (scratch, roots, mut st) = real_app("cs-native-ho-del");
+    let (scratch, roots, mut st) = real_app("cs-native-ho-arch");
     let project = scratch.join("proj");
     std::fs::create_dir_all(&project).unwrap();
     let src_id = "ses_ho_source_1";
@@ -531,7 +531,6 @@ fn native_handover_delete_original_waits_for_confirmation_and_respects_lock() {
         &[("Build feature X", "Half done.")],
         "test-model",
     );
-    let src_bytes = std::fs::metadata(&src_file).unwrap().len();
     let fake = claude_switch_agent::fake::FakeModel::start(vec![claude_switch_agent::fake::anthropic_turn(
         &["Continuing."],
         &[],
@@ -554,10 +553,6 @@ fn native_handover_delete_original_waits_for_confirmation_and_respects_lock() {
     assert_eq!(claude_switch_core::compact::list(&roots, src_id).unwrap().len(), 1);
 
     let src_session = st.sessions[st.by_id[src_id]].clone();
-    let stamp = crate::auto_handover::Stamp::covered_to(src_bytes);
-    // Hold the original's .lock BEFORE starting the handover so even after the new tab finishes
-    // writing the handover prompt, original deletion waits until the lock is released!
-    let lock = claude_switch_agent::history::LockedWriter::acquire(&src_file).unwrap();
     let new_tab_id = st
         .continue_in_native_target(
             &src_session,
@@ -565,15 +560,21 @@ fn native_handover_delete_original_waits_for_confirmation_and_respects_lock() {
             Some(("TestGW".into(), "test-model".into())),
             Some("Feature X (2)"),
             Some(saved.clone()),
-            Some((src_session.title.clone(), stamp)),
+            true,
+            None,
         )
         .unwrap();
     let new_id = st.tabs.get(new_tab_id).unwrap().native.as_ref().unwrap().session.clone();
     let new_file = config::native_history(&roots, &project, &new_id);
 
-    // Provenance marks recorded for native -> native handover.
+    // Provenance marks and persisted receipt recorded BEFORE delivery; NOT archived yet!
     assert_eq!(st.marks.parent(&new_id), Some(src_id));
     assert_eq!(st.marks.handed_over_to(src_id), Some(new_id.as_str()));
+    assert!(st.marks.archived_at(src_id).is_none(), "original must NOT be archived before delivery is confirmed");
+    assert!(
+        claude_switch_core::marks::Marks::load(&roots).unwrap().handover_receipt(&new_id).is_some(),
+        "receipt must be persisted before delivery"
+    );
 
     // Wait for the real new native tab to deliver the handover prompt to FakeModel and write `new_file`.
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -588,24 +589,16 @@ fn native_handover_delete_original_waits_for_confirmation_and_respects_lock() {
     );
     rescan(&mut st);
     st.finish_launched_handovers();
-    assert!(src_file.exists(), "locked original must not be deleted while .lock is held");
+    drain_deletes(&mut st);
 
-    // Release the lock and rescan -> `apply_scan` finishes the confirmed handover and queues deletion!
-    drop(lock);
-    let lock_file = src_file.with_extension("lock");
-    rescan(&mut st);
-    let _ = st.delete_left_originals();
-    assert!(!st.delete_jobs.is_empty() || !src_file.exists(), "unlocked confirmed handover deletes original");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !st.delete_jobs.is_empty() {
-        st.take_delete_jobs(Instant::now());
-        assert!(Instant::now() < deadline, "delete job did not finish");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(!src_file.exists(), "original recycled after new session confirmed and lock freed");
-    assert!(lock_file.exists(), ".lock sidecar must never be unlinked");
-    assert!(!bin.moved().is_empty(), "original went to Recycle Bin");
-    st.close_tab_now(new_tab_id);
+    // Cause B decision: native handover reversibly archives original ONLY on Delivered and NEVER deletes!
+    assert!(src_file.is_file(), "native handover must NEVER delete original transcript");
+    assert!(bin.moved().is_empty(), "native handover must NEVER send original to Recycle Bin");
+    assert!(st.marks.archived_at(src_id).is_some(), "verified delivery reversibly archives original when ticked");
+    assert!(
+        claude_switch_core::compact::unopened(&roots).unwrap().is_empty(),
+        "verified delivery settles unopened saved handover"
+    );
     st.close_tab_now(new_tab_id);
 }
 
@@ -627,12 +620,10 @@ fn finding78_handover_dialog_carries_goal_across_native_and_claude() {
         ..Default::default()
     });
     let native = st.sessions.iter().find(|s| s.is_native()).expect("demo native session").clone();
-    assert!(st.marks.set_native_goal(&native.id, "Ship full native tab parity"));
     st.open_native_session(&native.cwd, native.id.clone(), native.model.clone()).unwrap();
     let src_tab = st.native_tab_of(&native.id).expect("source native tab").id;
-    if let Some(t) = st.tabs.get_mut(src_tab) {
-        t.native_goal_ring = Some(true);
-    }
+    st.set_goal(Instant::now(), src_tab, "Ship full native tab parity");
+    assert!(st.native_goal_active(src_tab));
 
     // 1. Hand over via the dialog to another native model: goal carries to the new native tab and clears the source.
     st.ask_tab_compact(src_tab, None);
@@ -985,7 +976,6 @@ fn b1_native_handover_requires_exact_prompt_delivery_and_rolls_back_metadata_or_
 
     let handover_text = "## Goal\n\nContinue exact B1 handover prompt.";
     let saved = claude_switch_core::compact::save_unopened(&roots, orig_id, handover_text).unwrap();
-    let orig_stamp = crate::auto_handover::stamp(&orig_file).unwrap();
 
     // Case 1: New native tab writes ONLY `initial-environment` (zero turns), then closes.
     let succ_meta_id = "ses_b1_meta_only";
@@ -1000,14 +990,16 @@ fn b1_native_handover_requires_exact_prompt_delivery_and_rolls_back_metadata_or_
         Some("Continued"),
         handover_text,
         Some(saved.clone()),
-        Some(("Original".into(), orig_stamp)),
+        true,
         None,
+        claude_switch_core::handed_over::GoalSnapshot::Absent,
     )
     .unwrap();
     rescan(&mut st);
     st.finish_launched_handovers();
     drain_deletes(&mut st);
     assert!(orig_file.is_file(), "metadata-only successor must NEVER delete original");
+    assert!(st.marks.archived_at(orig_id).is_none(), "metadata-only successor must NEVER archive original");
     assert!(st.marks.pinned(orig_id), "metadata-only successor must NEVER move pin");
     assert!(!st.marks.pinned(succ_meta_id));
     assert_eq!(st.marks.handed_over_to(orig_id), None, "closed undelivered tab must roll back link");
@@ -1035,14 +1027,16 @@ fn b1_native_handover_requires_exact_prompt_delivery_and_rolls_back_metadata_or_
         Some("Continued"),
         handover_text,
         Some(saved.clone()),
-        Some(("Original".into(), orig_stamp)),
+        true,
         None,
+        claude_switch_core::handed_over::GoalSnapshot::Absent,
     )
     .unwrap();
     rescan(&mut st);
     st.finish_launched_handovers();
     drain_deletes(&mut st);
     assert!(orig_file.is_file(), "unrelated turn must NEVER delete original");
+    assert!(st.marks.archived_at(orig_id).is_none(), "unrelated turn must NEVER archive original");
     assert!(st.marks.pinned(orig_id), "unrelated turn must NEVER move pin");
     assert_eq!(st.marks.handed_over_to(orig_id), None, "unrelated tab closing must roll back link");
 
@@ -1064,95 +1058,54 @@ fn b1_native_handover_requires_exact_prompt_delivery_and_rolls_back_metadata_or_
         Some("Continued"),
         handover_text,
         Some(saved.clone()),
-        Some(("Original".into(), orig_stamp)),
+        true,
         None,
+        claude_switch_core::handed_over::GoalSnapshot::Absent,
     )
     .unwrap();
     rescan(&mut st);
     st.finish_launched_handovers();
     drain_deletes(&mut st);
-    assert!(!orig_file.exists(), "verified delivery must recycle original");
+    assert!(orig_file.is_file(), "native handover must NEVER delete original");
+    assert!(st.marks.archived_at(orig_id).is_some(), "verified delivery reversibly archives original");
     assert!(st.marks.pinned(succ_ok_id), "verified delivery moves pin to successor");
     assert!(claude_switch_core::compact::unopened(&roots).unwrap().is_empty(), "verified delivery retires saved note");
 }
 
 #[test]
-fn b2_delayed_handover_delete_refuses_when_successor_missing_or_original_mutated_equal_length() {
-    let (scratch, roots, mut st) = real_app("cs-b2-reverify");
+fn b2_blocker2_source_digest_captured_from_handover_read_refuses_equal_length_mutation() {
+    let (scratch, roots, mut st) = real_app("cs-b2-source-digest");
     let project = scratch.join("proj");
     std::fs::create_dir_all(&project).unwrap();
-    let prompt = "## Goal\n\nContinue B2.";
-
-    // Part A: successor disappears before delayed delete runs.
-    let orig_a = "ses_b2_orig_a";
-    let orig_a_file =
-        write_production_native_transcript(&roots, &project, orig_a, &[("Work A", "Answer A")], "claude-sonnet-4-6");
-    let succ_a = "ses_b2_succ_a";
-    let succ_a_file =
-        write_production_native_transcript(&roots, &project, succ_a, &[(prompt, "Ready A")], "claude-sonnet-4-6");
-    let bin = Arc::new(FolderBin::new(scratch.join("bin"), scratch.to_path_buf()));
-    st.recycle = bin.clone();
+    let claude_id = "aaaaaaaa-0000-4000-8000-0000000000b2";
+    let claude_succ_id = "bbbbbbbb-0000-4000-8000-0000000000b2";
+    let claude_file = roots.primary_cli_dir().join("projects").join("C--proj").join(format!("{claude_id}.jsonl"));
+    std::fs::create_dir_all(claude_file.parent().unwrap()).unwrap();
+    let content = format!(
+        "{}\n{}\n",
+        serde_json::json!({"type": "user", "uuid": "u1", "sessionId": claude_id, "cwd": project, "timestamp": "2026-12-20T10:00:00Z", "message": {"role": "user", "content": "Original work B"}}),
+        serde_json::json!({"type": "assistant", "uuid": "a1", "sessionId": claude_id, "cwd": project, "timestamp": "2026-12-20T10:00:05Z", "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "Reply B"}]}}),
+    );
+    std::fs::write(&claude_file, &content).unwrap();
     rescan(&mut st);
-    let stamp_a = crate::auto_handover::stamp(&orig_a_file).unwrap();
-    let orig_a_session = st.sessions[st.by_id[orig_a]].clone();
-    // Hold source running so deletion waits in left_deletes.
-    st.running_ids.insert(orig_a.into());
-    st.track_native_handover(
-        9101,
-        succ_a.into(),
-        succ_a_file.clone(),
-        &orig_a_session,
-        "Orig A",
-        None,
-        prompt,
-        None,
-        Some(("Orig A".into(), stamp_a)),
-        None,
-    )
-    .unwrap();
-    st.finish_launched_handovers();
-    assert_eq!(st.compact.left_deletes.len(), 1);
-    // Now delete successor before releasing orig_a.
-    std::fs::remove_file(&succ_a_file).unwrap();
-    st.running_ids.remove(orig_a);
-    assert!(st.delete_left_originals());
-    drain_deletes(&mut st);
-    assert!(orig_a_file.is_file(), "original must be kept when successor disappeared");
 
-    // Part B: original bytes are altered at EQUAL length (e.g. "Work B" -> "Work Z") before delayed delete runs.
-    let orig_b = "ses_b2_orig_b";
-    let orig_b_file =
-        write_production_native_transcript(&roots, &project, orig_b, &[("Work B", "Answer B")], "claude-sonnet-4-6");
-    let succ_b = "ses_b2_succ_b";
-    let succ_b_file =
-        write_production_native_transcript(&roots, &project, succ_b, &[(prompt, "Ready B")], "claude-sonnet-4-6");
-    rescan(&mut st);
-    let stamp_b = crate::auto_handover::stamp(&orig_b_file).unwrap();
-    let orig_b_session = st.sessions[st.by_id[orig_b]].clone();
-    st.running_ids.insert(orig_b.into());
-    st.track_native_handover(
-        9102,
-        succ_b.into(),
-        succ_b_file.clone(),
-        &orig_b_session,
-        "Orig B",
-        None,
-        prompt,
-        None,
-        Some(("Orig B".into(), stamp_b)),
-        None,
-    )
-    .unwrap();
-    st.finish_launched_handovers();
-    assert_eq!(st.compact.left_deletes.len(), 1);
-    let orig_bytes = std::fs::read_to_string(&orig_b_file).unwrap();
-    let mutated = orig_bytes.replacen("Work B", "Work Z", 1);
-    assert_eq!(orig_bytes.len(), mutated.len(), "mutation must keep identical byte length");
-    std::fs::write(&orig_b_file, mutated).unwrap();
-    st.running_ids.remove(orig_b);
-    assert!(st.delete_left_originals());
-    drain_deletes(&mut st);
-    assert!(orig_b_file.is_file(), "original must be kept when prefix bytes changed at equal length");
+    // 1. `Handover::read_cancel` captures `SourceDigest` from the exact same read that built the summary.
+    let session = st.sessions[st.by_id[claude_id]].clone();
+    let handover = claude_switch_core::compact::Handover::read_cancel(session, "Orig".into(), || false).unwrap();
+    let digest = handover.source_digest().expect("Handover::read_cancel must capture SourceDigest").clone();
+    let cov = digest.bind(claude_succ_id, false).for_prompt("Continue B2.");
+    assert!(cov.verify(&claude_file).is_ok());
+
+    // 2. Mutating the original at EQUAL byte length AFTER `Handover::read_cancel` BEFORE launch/deletion
+    // MUST fail `Coverage::verify` even though `len` is unchanged!
+    let mutated = content.replacen("Original work B", "Original work Z", 1);
+    assert_eq!(content.len(), mutated.len(), "equal-length mutation");
+    std::fs::write(&claude_file, mutated).unwrap();
+    assert_eq!(
+        cov.verify(&claude_file),
+        Err(claude_switch_core::handed_over::KeepReason::OriginalChanged),
+        "SourceDigest from the summary read must reject equal-length mutation before launch/deletion"
+    );
 }
 
 #[test]
@@ -1452,6 +1405,7 @@ fn b14_native_handover_keeps_source_goal_until_verified_delivery_and_refuses_rea
             Some(("GW".into(), "claude-sonnet-4-6".into())),
             None,
             None,
+            false,
             None,
         )
         .unwrap_err();
@@ -1468,6 +1422,7 @@ fn b14_native_handover_keeps_source_goal_until_verified_delivery_and_refuses_rea
             Some(("GW".into(), "claude-sonnet-4-6".into())),
             None,
             None,
+            false,
             None,
         )
         .unwrap();
@@ -1514,8 +1469,9 @@ fn b15_handover_goal_persists_if_dest_tab_closed_and_never_clobbers_changed_sour
         None,
         prompt,
         None,
+        false,
         None,
-        Some(crate::compact_open::CarriedGoal { text: "Goal A".into(), source_goal_at_launch: "Goal A".into() }),
+        claude_switch_core::handed_over::GoalSnapshot::Present { text: "Goal A".into(), active: true },
     )
     .unwrap();
     st.finish_launched_handovers();
@@ -1541,8 +1497,9 @@ fn b15_handover_goal_persists_if_dest_tab_closed_and_never_clobbers_changed_sour
         None,
         prompt,
         None,
+        false,
         None,
-        Some(crate::compact_open::CarriedGoal { text: "Goal V1".into(), source_goal_at_launch: "Goal V1".into() }),
+        claude_switch_core::handed_over::GoalSnapshot::Present { text: "Goal V1".into(), active: true },
     )
     .unwrap();
     // User edits source goal while delivery is pending.
@@ -2534,4 +2491,401 @@ fn cause_a_steering_before_first_answer_still_confirms_delivery() {
         claude_switch_core::handed_over::prompt_delivered(&file, &digest),
         "steering message before first answer must NOT prevent handover delivery confirmation"
     );
+}
+
+/// Cause B (Required test): Restart in EVERY persisted receipt state
+/// (`Prepared`, `Sent`, `Delivered`, `Failed`, `Unknown`).
+/// Verifies that a fresh `AppState::new` loading persisted `marks.json` settles every state through
+/// the single shared completion routine, rolls back ONLY provisional fields (preserving user-added
+/// destination marks), archives reversibly ONLY on `Delivered`, and warns on `Unknown`.
+#[test]
+fn cause_b_restart_settles_every_persisted_receipt_state() {
+    use claude_switch_core::handed_over::{GoalSnapshot, HandoverReceipt, ReceiptState, prompt_digest};
+
+    let (scratch, roots, mut st) = real_app("cs-cause-b-restart-states");
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let prompt = "## Goal\n\nContinue after restart.";
+    let digest = prompt_digest(prompt);
+
+    // 1. Prepared (app crashed before launch): rolls back provisional link/parent/handover_from,
+    // while preserving any user-added rename/pin on the destination!
+    let src_prep = "ses_cb_src_prep";
+    let dst_prep = "ses_cb_dst_prep";
+    let f_src_prep =
+        write_production_native_transcript(&roots, &project, src_prep, &[("Prep", "Done")], "claude-sonnet-4-6");
+    let f_dst_prep = write_production_native_transcript(&roots, &project, dst_prep, &[], "claude-sonnet-4-6");
+    st.marks.pin(src_prep, &f_src_prep, true);
+    st.marks.set_handed_over_to(src_prep, dst_prep);
+    st.marks.set_parent(dst_prep, src_prep);
+    st.marks.set_handover_from(dst_prep, "Prep");
+    st.marks.rename(dst_prep, &f_dst_prep, "User custom name");
+    st.marks.pin(dst_prep, &f_dst_prep, true);
+    st.marks.set_handover_receipt(&HandoverReceipt {
+        state: ReceiptState::Prepared,
+        source_id: src_prep.into(),
+        source_file: f_src_prep.clone(),
+        source_digest: None,
+        destination_id: dst_prep.into(),
+        destination_file: f_dst_prep.clone(),
+        destination_is_native: true,
+        expected_prompt_digest: digest.clone(),
+        goal_snapshot: GoalSnapshot::Absent,
+        had_pin: false,
+        saved_doc: None,
+        archive_original: true,
+        earlier_handed_over_to: None,
+        provisional_name: Some("Prep · continued".into()),
+    });
+
+    // 2. Sent + real production transcript delivered: settles pin, goal, saved doc, and archives original!
+    let src_sent_ok = "ses_cb_src_sent_ok";
+    let dst_sent_ok = "ses_cb_dst_sent_ok";
+    let f_src_sent_ok =
+        write_production_native_transcript(&roots, &project, src_sent_ok, &[("Sent", "Done")], "claude-sonnet-4-6");
+    let f_dst_sent_ok = write_production_native_transcript(
+        &roots,
+        &project,
+        dst_sent_ok,
+        &[(prompt, "Confirmed after restart.")],
+        "claude-sonnet-4-6",
+    );
+    let saved_ok = claude_switch_core::compact::save_unopened(&roots, src_sent_ok, prompt).unwrap();
+    st.marks.pin(src_sent_ok, &f_src_sent_ok, true);
+    st.marks.set_native_goal(src_sent_ok, "Restart goal");
+    st.marks.set_handed_over_to(src_sent_ok, dst_sent_ok);
+    st.marks.set_parent(dst_sent_ok, src_sent_ok);
+    st.marks.set_handover_from(dst_sent_ok, "Sent");
+    st.marks.set_handover_receipt(&HandoverReceipt {
+        state: ReceiptState::Sent,
+        source_id: src_sent_ok.into(),
+        source_file: f_src_sent_ok.clone(),
+        source_digest: None,
+        destination_id: dst_sent_ok.into(),
+        destination_file: f_dst_sent_ok.clone(),
+        destination_is_native: true,
+        expected_prompt_digest: digest.clone(),
+        goal_snapshot: GoalSnapshot::Present { text: "Restart goal".into(), active: true },
+        had_pin: true,
+        saved_doc: Some(saved_ok.clone()),
+        archive_original: true,
+        earlier_handed_over_to: None,
+        provisional_name: None,
+    });
+
+    // 3. Delivered: settles cleanly and clears receipt without double-action.
+    let src_deliv = "ses_cb_src_deliv";
+    let dst_deliv = "ses_cb_dst_deliv";
+    let f_src_deliv =
+        write_production_native_transcript(&roots, &project, src_deliv, &[("Deliv", "Done")], "claude-sonnet-4-6");
+    let f_dst_deliv = write_production_native_transcript(
+        &roots,
+        &project,
+        dst_deliv,
+        &[(prompt, "Already done.")],
+        "claude-sonnet-4-6",
+    );
+    st.marks.set_handed_over_to(src_deliv, dst_deliv);
+    st.marks.set_handover_receipt(&HandoverReceipt {
+        state: ReceiptState::Delivered,
+        source_id: src_deliv.into(),
+        source_file: f_src_deliv,
+        source_digest: None,
+        destination_id: dst_deliv.into(),
+        destination_file: f_dst_deliv,
+        destination_is_native: true,
+        expected_prompt_digest: digest.clone(),
+        goal_snapshot: GoalSnapshot::Absent,
+        had_pin: false,
+        saved_doc: None,
+        archive_original: false,
+        earlier_handed_over_to: None,
+        provisional_name: None,
+    });
+
+    // 4. Failed: rolls back ONLY provisional fields, keeps user-added destination rename & goal!
+    let src_fail = "ses_cb_src_fail";
+    let dst_fail = "ses_cb_dst_fail";
+    let f_src_fail =
+        write_production_native_transcript(&roots, &project, src_fail, &[("Fail", "Done")], "claude-sonnet-4-6");
+    let f_dst_fail =
+        write_production_native_transcript(&roots, &project, dst_fail, &[("Other prompt", "Hi")], "claude-sonnet-4-6");
+    st.marks.set_handed_over_to(src_fail, dst_fail);
+    st.marks.set_parent(dst_fail, src_fail);
+    st.marks.set_handover_from(dst_fail, "Fail");
+    st.marks.rename(dst_fail, &f_dst_fail, "User kept name");
+    st.marks.set_native_goal(dst_fail, "User added goal");
+    st.marks.set_handover_receipt(&HandoverReceipt {
+        state: ReceiptState::Failed,
+        source_id: src_fail.into(),
+        source_file: f_src_fail,
+        source_digest: None,
+        destination_id: dst_fail.into(),
+        destination_file: f_dst_fail,
+        destination_is_native: true,
+        expected_prompt_digest: digest.clone(),
+        goal_snapshot: GoalSnapshot::Absent,
+        had_pin: false,
+        saved_doc: None,
+        archive_original: true,
+        earlier_handed_over_to: None,
+        provisional_name: Some("Fail · continued".into()),
+    });
+
+    // 5. Unknown: keeps BOTH sessions untouched (no archive, no delete, no rollback) and warns!
+    let src_unk = "ses_cb_src_unk";
+    let dst_unk = "ses_cb_dst_unk";
+    let f_src_unk =
+        write_production_native_transcript(&roots, &project, src_unk, &[("Unk", "Done")], "claude-sonnet-4-6");
+    let f_dst_unk = write_production_native_transcript(&roots, &project, dst_unk, &[], "claude-sonnet-4-6");
+    st.marks.set_handed_over_to(src_unk, dst_unk);
+    st.marks.set_parent(dst_unk, src_unk);
+    st.marks.set_handover_receipt(&HandoverReceipt {
+        state: ReceiptState::Unknown,
+        source_id: src_unk.into(),
+        source_file: f_src_unk.clone(),
+        source_digest: None,
+        destination_id: dst_unk.into(),
+        destination_file: f_dst_unk,
+        destination_is_native: true,
+        expected_prompt_digest: digest,
+        goal_snapshot: GoalSnapshot::Absent,
+        had_pin: false,
+        saved_doc: None,
+        archive_original: true,
+        earlier_handed_over_to: None,
+        provisional_name: None,
+    });
+    st.marks.save(&roots).unwrap();
+
+    // Simulate a full app restart!
+    let mut restarted = AppState::new(Source::Real(roots.clone()), None, Default::default());
+    rescan(&mut restarted);
+    restarted.finish_launched_handovers();
+
+    // Check 1 (Prepared -> rolled back provisional only; user custom name + pin kept)
+    assert_eq!(restarted.marks.handed_over_to(src_prep), None);
+    assert_eq!(restarted.marks.parent(dst_prep), None);
+    assert_eq!(restarted.marks.handover_from(dst_prep), None);
+    assert_eq!(restarted.marks.name(dst_prep), Some("User custom name"), "must not wipe user rename");
+    assert!(restarted.marks.pinned(dst_prep), "must not wipe user pin");
+    assert!(restarted.marks.archived_at(src_prep).is_none());
+    assert!(restarted.marks.handover_receipt(dst_prep).is_none());
+
+    // Check 2 (Sent -> Delivered: pin moved, goal transferred, saved doc settled, archived reversibly, file kept)
+    assert!(f_src_sent_ok.is_file(), "native handover must NEVER delete original");
+    assert!(restarted.marks.archived_at(src_sent_ok).is_some(), "delivered native handover archives original");
+    assert!(restarted.marks.pinned(dst_sent_ok) && !restarted.marks.pinned(src_sent_ok));
+    assert_eq!(restarted.marks.goal(dst_sent_ok), Some("Restart goal"));
+    assert_eq!(restarted.marks.goal(src_sent_ok), None);
+    assert!(claude_switch_core::compact::unopened(&roots).unwrap().is_empty());
+    assert!(restarted.marks.handover_receipt(dst_sent_ok).is_none());
+
+    // Check 3 (Delivered -> cleared cleanly)
+    assert!(restarted.marks.handover_receipt(dst_deliv).is_none());
+    assert_eq!(restarted.marks.handed_over_to(src_deliv), Some(dst_deliv));
+
+    // Check 4 (Failed -> rolled back provisional only; user name & goal kept)
+    assert_eq!(restarted.marks.handed_over_to(src_fail), None);
+    assert_eq!(restarted.marks.parent(dst_fail), None);
+    assert_eq!(restarted.marks.name(dst_fail), Some("User kept name"));
+    assert_eq!(restarted.marks.goal(dst_fail), Some("User added goal"));
+    assert!(restarted.marks.archived_at(src_fail).is_none());
+    assert!(restarted.marks.handover_receipt(dst_fail).is_none());
+
+    // Check 5 (Unknown -> both kept, not archived, receipt stays Unknown, warning surfaced)
+    assert!(f_src_unk.is_file());
+    assert!(restarted.marks.archived_at(src_unk).is_none());
+    assert_eq!(restarted.marks.handed_over_to(src_unk), Some(dst_unk));
+    assert_eq!(restarted.marks.handover_receipt(dst_unk).map(|r| r.state), Some(ReceiptState::Unknown));
+    assert!(
+        restarted.info.as_ref().is_some_and(|i| i.title().contains("could not be confirmed")),
+        "Unknown receipt must warn user and keep both sessions: {:?}",
+        restarted.info
+    );
+}
+
+/// Cause B (Blocker 4): A handover prompt containing a redacted secret matches the persisted
+/// history digest (computed after `session.mask_text`), and a follow-up turn after a first-turn
+/// error still confirms `Delivered`.
+#[test]
+fn cause_b_blocker4_redacted_prompt_digest_and_error_followup_confirm_delivery() {
+    use claude_switch_agent::fake::{self, FakeModel, Reply, Tokens};
+    use claude_switch_agent::{Config, Format, Prompt, Secret, Session};
+    use claude_switch_core::handed_over::{DeliveryCheck, prompt_digest, verify_receipt_delivery};
+
+    let (scratch, roots, _st) = real_app("cs-cause-b-b4");
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+
+    // 1. Secret redacted by `Session::mask_text`: digest of masked text matches persisted history.
+    let secret = "sk-ant-api03-SUPERSECRETKEY1234567890";
+    let fake = FakeModel::start(vec![fake::anthropic_turn(&["Received safely."], &[], Tokens::default())]);
+    let mut cfg = Config::new(Format::Anthropic, format!("{}/v1", fake.url), Secret::new(secret), "test-model");
+    cfg.cwd = project.clone();
+    cfg.claude_home = None;
+    let id1 = "ses_cb_b4_redact";
+    let file1 = config::native_history(&roots, &project, id1);
+    std::fs::create_dir_all(file1.parent().unwrap()).unwrap();
+    let wake: claude_switch_agent::Wake = Arc::new(|| {});
+    let session = Session::open_file(id1, cfg, &file1, wake.clone()).unwrap();
+    let raw_prompt = format!("## Goal\n\nRotate leaked token {secret} cleanly.");
+    let stored_prompt = session.mask_text(&raw_prompt);
+    assert_ne!(stored_prompt, raw_prompt, "secret must be masked before storage");
+    let _ = session.send(Prompt::from(raw_prompt));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !session.drain().iter().any(|e| matches!(e, claude_switch_agent::Event::Idle(_))) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    session.flush_results().unwrap();
+    drop(session);
+    assert_eq!(
+        verify_receipt_delivery(&file1, &prompt_digest(&stored_prompt)),
+        DeliveryCheck::Delivered,
+        "redacted prompt digest must match persisted transcript"
+    );
+
+    // 2. First turn hits a transient HTTP 500 error, user retries/follows up -> still Delivered!
+    let fake2 = FakeModel::start(vec![
+        Reply::status(500, serde_json::json!({"error": {"message": "temporary outage"}})),
+        fake::anthropic_turn(&["Recovered and continuing."], &[], Tokens::default()),
+    ]);
+    let mut cfg2 = Config::new(Format::Anthropic, format!("{}/v1", fake2.url), Secret::new("k"), "test-model");
+    cfg2.cwd = project.clone();
+    cfg2.claude_home = None;
+    let id2 = "ses_cb_b4_err_followup";
+    let file2 = config::native_history(&roots, &project, id2);
+    let session2 = Session::open_file(id2, cfg2, &file2, wake).unwrap();
+    let ho_prompt = "## Goal\n\nContinue after transient error.";
+    let _ = session2.send(Prompt::from(ho_prompt));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !session2.drain().iter().any(|e| matches!(e, claude_switch_agent::Event::Idle(_))) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = session2.send(Prompt::from("Please retry now."));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !session2.drain().iter().any(|e| matches!(e, claude_switch_agent::Event::Idle(_))) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    session2.flush_results().unwrap();
+    drop(session2);
+    assert_eq!(
+        verify_receipt_delivery(&file2, &prompt_digest(ho_prompt)),
+        DeliveryCheck::Delivered,
+        "follow-up after first-turn error must confirm handover delivery"
+    );
+}
+
+/// Cause B (Blocker 6): Starting a handover with NO goal (`GoalSnapshot::Absent`) must NEVER steal
+/// or clear a goal created on the source afterwards; and a paused/completed goal (`active: false`)
+/// must NEVER be revived on the successor.
+#[test]
+fn cause_b_blocker6_goal_snapshot_absent_never_steals_new_goal_and_paused_goal_not_revived() {
+    use claude_switch_core::handed_over::GoalSnapshot;
+
+    let (scratch, roots, mut st) = real_app("cs-cause-b-b6");
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let prompt = "## Goal\n\nContinue B6.";
+
+    // Case 1: Source had NO goal at handover start (`GoalSnapshot::Absent`).
+    let src1 = "ses_cb_b6_src1";
+    let dst1 = "ses_cb_b6_dst1";
+    write_production_native_transcript(&roots, &project, src1, &[("Work 1", "Reply 1")], "claude-sonnet-4-6");
+    let f_dst1 =
+        write_production_native_transcript(&roots, &project, dst1, &[(prompt, "Continuing 1")], "claude-sonnet-4-6");
+    rescan(&mut st);
+    let snap1 = st.capture_goal_snapshot(src1);
+    assert_eq!(snap1, GoalSnapshot::Absent);
+    let src1_sess = st.sessions[st.by_id[src1]].clone();
+    st.track_native_handover(9801, dst1.into(), f_dst1, &src1_sess, "Src 1", None, prompt, None, false, None, snap1)
+        .unwrap();
+    // User adds a brand-new goal on the source while the handover is in flight!
+    st.marks.set_native_goal(src1, "Brand new goal added after launch");
+    st.marks.save(&roots).unwrap();
+    st.finish_launched_handovers();
+    assert_eq!(
+        st.marks.goal(src1),
+        Some("Brand new goal added after launch"),
+        "GoalSnapshot::Absent must NEVER clear a goal created after handover start"
+    );
+    assert_eq!(st.marks.goal(dst1), None, "GoalSnapshot::Absent must NEVER steal a post-launch goal");
+
+    // Case 2: Source had a PAUSED/INACTIVE goal (`active: false`) -> must NOT be revived on successor.
+    let src2 = "ses_cb_b6_src2";
+    let dst2 = "ses_cb_b6_dst2";
+    write_production_native_transcript(&roots, &project, src2, &[("Work 2", "Reply 2")], "claude-sonnet-4-6");
+    let f_dst2 =
+        write_production_native_transcript(&roots, &project, dst2, &[(prompt, "Continuing 2")], "claude-sonnet-4-6");
+    rescan(&mut st);
+    st.marks.set_native_goal(src2, "Finished goal");
+    st.marks.save(&roots).unwrap();
+    let src2_sess = st.sessions[st.by_id[src2]].clone();
+    st.track_native_handover(
+        9802,
+        dst2.into(),
+        f_dst2,
+        &src2_sess,
+        "Src 2",
+        None,
+        prompt,
+        None,
+        false,
+        None,
+        GoalSnapshot::Present { text: "Finished goal".into(), active: false },
+    )
+    .unwrap();
+    st.finish_launched_handovers();
+    assert_eq!(st.marks.goal(dst2), None, "paused/completed goal must NOT be revived on successor");
+    assert_eq!(st.marks.goal(src2), Some("Finished goal"), "paused/completed goal stays untouched on source");
+}
+
+/// Cause B (B12): Staging an undo AFTER the handover preview is already open must still block
+/// final dispatch across `open`, `open_in_native`, `open_in_desktop`, and `open_in_opencode`.
+#[test]
+fn cause_b_b12_staged_undo_after_preview_blocks_final_dispatch() {
+    use claude_switch_agent::fake::{self, FakeModel, Tokens};
+    let (scratch, roots, mut st) = real_app("cs-cause-b-b12-dispatch");
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let fake = FakeModel::start(vec![fake::anthropic_turn(&["Turn 1 done."], &[], Tokens::default())]);
+    st.config.native_agent.endpoints.push(config::Endpoint {
+        name: "GW".into(),
+        base_url: format!("{}/v1", fake.url),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "test-model".into(), ..Default::default() }],
+        ..Default::default()
+    });
+    let id = "ses_cb_b12_dispatch";
+    write_production_native_transcript(&roots, &project, id, &[("Initial", "Done")], "test-model");
+    rescan(&mut st);
+
+    let tab_id = st.open_native_session_sync(&project, id.into(), Some("test-model".into())).unwrap();
+    let sess = st.sessions[st.by_id[id]].clone();
+    st.ask_compact_session(sess, false);
+    let Some(crate::dialogs::Dialog::Compact(mut dlg)) = st.dialog.take() else { panic!("expected Compact dialog") };
+    dlg.enter_preview_for_test("## Goal\n\nContinue B12.".into());
+
+    // Now stage an undo on the live source tab AFTER preview was generated!
+    let live_session = st.native_session(tab_id).expect("live native session");
+    let prompt_id = live_session.shown().into_iter().find_map(|item| item.message_id).expect("prompt message id");
+    live_session.stage_undo(&prompt_id, false).unwrap();
+
+    // Every final dispatch button must refuse and keep dialog open!
+    assert!(dlg.click(&mut st, Instant::now(), crate::compact_dialog::NATIVE, 0.0));
+    assert!(
+        dlg.error_message().is_some_and(|m| m.to_ascii_lowercase().contains("undo")),
+        "NATIVE dispatch must block on staged undo: {:?}",
+        dlg.error_message()
+    );
+    assert!(dlg.click(&mut st, Instant::now(), crate::dialogs::OK, 0.0));
+    assert!(
+        dlg.error_message().is_some_and(|m| m.to_ascii_lowercase().contains("undo")),
+        "OK dispatch must block on staged undo: {:?}",
+        dlg.error_message()
+    );
+    st.close_tab_now(tab_id);
 }

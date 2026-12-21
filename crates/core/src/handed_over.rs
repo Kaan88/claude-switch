@@ -78,6 +78,144 @@ impl KeepReason {
     }
 }
 
+/// Unbound cryptographic digest of the exact source transcript prefix read when preparing a
+/// handover, captured from the same stable read before any launch or successor exists (Blocker 2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceDigest {
+    pub file: PathBuf,
+    pub covered_bytes: u64,
+    pub digest: String,
+}
+
+impl SourceDigest {
+    /// Binds this pre-captured source snapshot to `successor` and `skill_tail` without re-hashing.
+    pub fn bind(&self, successor: &str, skill_tail: bool) -> Coverage {
+        let successor_norm = if crate::launch::validate_session_id(successor).is_ok() {
+            successor.to_ascii_lowercase()
+        } else {
+            successor.to_owned()
+        };
+        Coverage {
+            successor: successor_norm,
+            file: self.file.clone(),
+            covered_bytes: self.covered_bytes,
+            digest: self.digest.clone(),
+            skill_tail,
+            prompt_digest: None,
+        }
+    }
+}
+
+/// Lifecycle state of a persisted handover receipt (`Cause B`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiptState {
+    Prepared,
+    Sent,
+    Delivered,
+    Failed,
+    Unknown,
+}
+
+impl ReceiptState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Prepared => "prepared",
+            Self::Sent => "sent",
+            Self::Delivered => "delivered",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "prepared" => Some(Self::Prepared),
+            "sent" => Some(Self::Sent),
+            "delivered" => Some(Self::Delivered),
+            "failed" => Some(Self::Failed),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+}
+
+/// Explicit source-goal snapshot captured at handover start so "had no goal" is distinguished
+/// from "had this goal" and a goal created or edited afterwards is never stolen (Blocker 6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GoalSnapshot {
+    Absent,
+    Present { text: String, active: bool },
+}
+
+/// Persisted handover receipt written before launch independently of any archive/delete option,
+/// settled by one shared completion routine across live windows, second windows and restarts (`Cause B`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandoverReceipt {
+    pub state: ReceiptState,
+    pub source_id: String,
+    pub source_file: PathBuf,
+    pub source_digest: Option<SourceDigest>,
+    pub destination_id: String,
+    pub destination_file: PathBuf,
+    pub destination_is_native: bool,
+    /// SHA-256 of the handover prompt as actually persisted (after native redaction).
+    pub expected_prompt_digest: String,
+    pub goal_snapshot: GoalSnapshot,
+    pub had_pin: bool,
+    pub saved_doc: Option<PathBuf>,
+    /// Native handovers only: reversible archive mark applied ONLY once `state == Delivered`.
+    pub archive_original: bool,
+    pub earlier_handed_over_to: Option<String>,
+    pub provisional_name: Option<String>,
+}
+
+/// Result of checking a destination transcript against a receipt's expected prompt digest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeliveryCheck {
+    Delivered,
+    Pending,
+    Mismatch,
+    Unreadable,
+}
+
+/// Evaluates whether `file` proves delivery of `expected_digest`.
+/// Returns `Pending` if the file does not exist yet or holds no answered exchange yet,
+/// `Delivered` if the exact expected first prompt was answered, `Mismatch` if a different prompt
+/// was answered, and `Unreadable` if `expected_digest` is empty or the file cannot be read safely.
+pub fn verify_receipt_delivery(file: &Path, expected_digest: &str) -> DeliveryCheck {
+    if expected_digest.is_empty() {
+        return DeliveryCheck::Unreadable;
+    }
+    let meta = match std::fs::symlink_metadata(file) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return DeliveryCheck::Pending,
+        Err(_) => return DeliveryCheck::Unreadable,
+    };
+    if !meta.is_file() || is_link(&meta) || meta.len() > MAX_TRANSCRIPT {
+        return DeliveryCheck::Unreadable;
+    }
+    if meta.len() == 0 {
+        return DeliveryCheck::Pending;
+    }
+    match answered_prompt_status(file) {
+        AnsweredStatus::Answered(digest) => {
+            if digest.eq_ignore_ascii_case(expected_digest) {
+                DeliveryCheck::Delivered
+            } else {
+                DeliveryCheck::Mismatch
+            }
+        }
+        AnsweredStatus::Pending => DeliveryCheck::Pending,
+        AnsweredStatus::Unreadable => DeliveryCheck::Unreadable,
+    }
+}
+
+enum AnsweredStatus {
+    Answered(String),
+    Pending,
+    Unreadable,
+}
+
 /// The exact source transcript boundary a handover summary covered, persisted with the
 /// `handedOverTo` link so periodic cleanup only removes originals whose coverage can be shown.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,24 +307,6 @@ impl Coverage {
     pub fn for_prompt(mut self, prompt: &str) -> Self {
         self.prompt_digest = Some(prompt_digest(prompt));
         self
-    }
-
-    /// Clones a precomputed coverage boundary (captured on a background worker) and binds it to
-    /// `successor` and `skill_tail` without re-hashing on the window thread (L11).
-    pub fn with_successor(&self, successor: &str, skill_tail: bool) -> Self {
-        let successor_norm = if crate::launch::validate_session_id(successor).is_ok() {
-            successor.to_ascii_lowercase()
-        } else {
-            successor.to_owned()
-        };
-        Self {
-            successor: successor_norm,
-            file: self.file.clone(),
-            covered_bytes: self.covered_bytes,
-            digest: self.digest.clone(),
-            skill_tail,
-            prompt_digest: None,
-        }
     }
 
     /// Verifies that `file` is the same canonical transcript, its first `covered_bytes` still
@@ -389,20 +509,26 @@ fn message_text(content: &Value) -> Option<String> {
         .map(|texts| texts.join("\n"))
 }
 
-/// The first actual prompt, once the model has answered it. A local-command envelope can appear
-/// before the handover. The first prompt after that must be the one sent with the handover.
-/// Native transcripts are verified exclusively through the single typed [`crate::native_history`]
-/// reader (Cause A, Blocker 1). Claude transcripts accept both `end_turn` and `stop_sequence` as
-/// well as follow-ups after an initial API error (Blocker 4).
 fn answered_prompt(file: &Path) -> Option<String> {
-    let meta = std::fs::symlink_metadata(file).ok()?;
-    if !meta.is_file() || is_link(&meta) {
-        return None;
+    match answered_prompt_status(file) {
+        AnsweredStatus::Answered(d) => Some(d),
+        AnsweredStatus::Pending | AnsweredStatus::Unreadable => None,
     }
-    let f = File::open(file).ok()?;
-    let before = Stamp::of_file(&f)?;
+}
+
+fn answered_prompt_status(file: &Path) -> AnsweredStatus {
+    let meta = match std::fs::symlink_metadata(file) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return AnsweredStatus::Pending,
+        Err(_) => return AnsweredStatus::Unreadable,
+    };
+    if !meta.is_file() || is_link(&meta) {
+        return AnsweredStatus::Unreadable;
+    }
+    let Ok(f) = File::open(file) else { return AnsweredStatus::Unreadable };
+    let Some(before) = Stamp::of_file(&f) else { return AnsweredStatus::Unreadable };
     if before.size() > MAX_TRANSCRIPT {
-        return None;
+        return AnsweredStatus::Unreadable;
     }
     let mut reader = BufReader::new((&f).take(MAX_TRANSCRIPT.saturating_add(1)));
     let mut line = Vec::new();
@@ -411,14 +537,14 @@ fn answered_prompt(file: &Path) -> Option<String> {
     let mut native_acc: Option<crate::native_history::Accumulator> = None;
     loop {
         line.clear();
-        let n = reader.read_until(b'\n', &mut line).ok()?;
+        let Ok(n) = reader.read_until(b'\n', &mut line) else { return AnsweredStatus::Unreadable };
         if n == 0 {
             break;
         }
         let line_start = total;
         total = total.saturating_add(n as u64);
         if total > MAX_TRANSCRIPT {
-            return None;
+            return AnsweredStatus::Unreadable;
         }
         if line.last() != Some(&b'\n') {
             break;
@@ -426,9 +552,9 @@ fn answered_prompt(file: &Path) -> Option<String> {
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let v = serde_json::from_slice::<Value>(&line).ok()?;
+        let Ok(v) = serde_json::from_slice::<Value>(&line) else { return AnsweredStatus::Unreadable };
         if !v.is_object() {
-            return None;
+            return AnsweredStatus::Unreadable;
         }
         if native_acc.is_none() && crate::native_history::is_native_value(&v) {
             let mut acc = crate::native_history::Accumulator::new();
@@ -444,18 +570,21 @@ fn answered_prompt(file: &Path) -> Option<String> {
         }
     }
     let same_handle = Stamp::of_file(&f) == Some(before);
-    let path_meta = std::fs::symlink_metadata(file).ok()?;
+    let Ok(path_meta) = std::fs::symlink_metadata(file) else { return AnsweredStatus::Unreadable };
     if !path_meta.is_file() || is_link(&path_meta) {
-        return None;
+        return AnsweredStatus::Unreadable;
     }
-    let reopened = File::open(file).ok()?;
+    let Ok(reopened) = File::open(file) else { return AnsweredStatus::Unreadable };
     let same_path = Stamp::of_file(&reopened) == Some(before);
     if !same_handle || !same_path || total != before.size() {
-        return None;
+        return AnsweredStatus::Pending;
     }
 
     if let Some(acc) = native_acc {
-        return acc.finish().first_delivered_prompt();
+        return match acc.finish().first_delivered_prompt() {
+            Some(d) => AnsweredStatus::Answered(d),
+            None => AnsweredStatus::Pending,
+        };
     }
 
     let mut prompt = None;
@@ -467,39 +596,41 @@ fn answered_prompt(file: &Path) -> Option<String> {
             continue;
         }
         let content = &v["message"]["content"];
-        match v["type"].as_str()? {
-            "last-prompt" if crate::records::kind(v) == crate::records::Kind::Conversation => return None,
+        let Some(kind) = v["type"].as_str() else { return AnsweredStatus::Unreadable };
+        match kind {
+            "last-prompt" if crate::records::kind(v) == crate::records::Kind::Conversation => {
+                return AnsweredStatus::Pending;
+            }
             "user" if !answered => {
                 if content.as_array().is_some_and(|blocks| {
                     !blocks.is_empty() && blocks.iter().all(|block| block["type"] == "tool_result")
                 }) {
                     continue;
                 }
-                let text = message_text(content)?;
+                let Some(text) = message_text(content) else { return AnsweredStatus::Pending };
                 let leading = text.trim_start();
                 if leading.starts_with("<command-name>") {
                     if prompt.is_none() && !skipped_clear && crate::transcript::local_clear(&text) {
                         skipped_clear = true;
                         continue;
                     }
-                    return None;
+                    return AnsweredStatus::Pending;
                 }
                 if leading.is_empty() || crate::prompt_clean::internal_prefix(leading) {
                     continue;
                 }
                 if prompt.is_none() {
                     if leading.starts_with("[Request interrupted by user") {
-                        return None;
+                        return AnsweredStatus::Pending;
                     }
                     prompt = Some(prompt_digest(&crate::transcript::unwrap_pastes(
                         &text,
                         crate::transcript::PasteEnvelope::User,
                     )));
                 } else if saw_error_since_prompt {
-                    // Follow-up after an initial API error does not invalidate the handover prompt.
                     continue;
                 } else {
-                    return None;
+                    return AnsweredStatus::Pending;
                 }
             }
             "assistant" if prompt.is_some() && v["isCompactSummary"] != true => {
@@ -521,22 +652,19 @@ fn answered_prompt(file: &Path) -> Option<String> {
             _ => {}
         }
     }
-    prompt.filter(|_| answered)
+    match prompt.filter(|_| answered) {
+        Some(d) => AnsweredStatus::Answered(d),
+        None => AnsweredStatus::Pending,
+    }
 }
 
-fn file_in_allowed_root(file: &Path, projects_roots: &[PathBuf], roots: Option<&Roots>) -> bool {
+fn file_in_account_projects(file: &Path, projects_roots: &[PathBuf]) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(file) else { return false };
     if !meta.is_file() || is_link(&meta) {
         return false;
     }
     let Ok(canonical) = std::fs::canonicalize(file) else { return false };
-    if in_account_projects(&canonical, projects_roots) {
-        return true;
-    }
-    // Support native history transcripts under `<settings>/native/` (L9).
-    roots.is_some_and(|r| {
-        crate::delete::native_root(r).is_some_and(|root| crate::delete::in_native_root(&canonical, &root))
-    })
+    in_account_projects(&canonical, projects_roots)
 }
 
 fn successor_started(
@@ -561,23 +689,9 @@ fn successor_started(
     digest.as_ref().is_some_and(|digest| coverage.is_none_or(|c| c.prompt_digest.as_ref() == Some(digest)))
 }
 
-/// Evaluates all handed-over sessions in `entries` and classifies each as ready to recycle or
-/// kept (with the reason).
+/// Evaluates all handed-over Claude sessions in `entries` and classifies each as ready to recycle
+/// or kept (with the reason). Native sessions are NEVER automatically deleted after handover (`Cause B`).
 pub fn plan(
-    config: &Config,
-    entries: &[Entry],
-    marks: &Marks,
-    running_ids: &HashSet<String>,
-    open_tab_ids: &HashSet<String>,
-    ambiguous_ids: &HashSet<String>,
-) -> Plan {
-    plan_with_roots(None, config, entries, marks, running_ids, open_tab_ids, ambiguous_ids)
-}
-
-/// Like [`plan`], also permitting native history transcripts under `roots` and skipping any
-/// native transcript currently held by a writer lock (L9).
-pub fn plan_with_roots(
-    roots: Option<&Roots>,
     config: &Config,
     entries: &[Entry],
     marks: &Marks,
@@ -600,7 +714,14 @@ pub fn plan_with_roots(
 
     let mut out = Plan::default();
     for entry in entries {
+        // Native sessions are never automatically deleted after handover (only Claude-to-Claude).
+        if crate::native_lock::valid_native_id(&entry.id) {
+            continue;
+        }
         let Some(successor_id) = marks.handed_over_to(&entry.id) else { continue };
+        if crate::native_lock::valid_native_id(successor_id) {
+            continue;
+        }
         let o_key = entry.id.to_ascii_lowercase();
         let s_key = successor_id.to_ascii_lowercase();
 
@@ -614,9 +735,7 @@ pub fn plan_with_roots(
             out.kept.push(keep(KeepReason::Pinned));
             continue;
         }
-        if running.contains(&o_key)
-            || (crate::native_lock::valid_native_id(&entry.id) && crate::native_lock::lock_owner(&entry.file).is_some())
-        {
+        if running.contains(&o_key) {
             out.kept.push(keep(KeepReason::OriginalRunning));
             continue;
         }
@@ -624,7 +743,7 @@ pub fn plan_with_roots(
             out.kept.push(keep(KeepReason::OriginalOpenInTab));
             continue;
         }
-        if !file_in_allowed_root(&entry.file, &projects_roots, roots) {
+        if !file_in_account_projects(&entry.file, &projects_roots) {
             out.kept.push(keep(KeepReason::OutsideAccountRoot));
             continue;
         }
@@ -645,13 +764,10 @@ pub fn plan_with_roots(
                 })
         });
 
-        // Condition 1: the successor's tab has ended (not running, not locked natively, and not open).
-        let successor_native_locked = by_id.get(&s_key).is_some_and(|e| {
-            crate::native_lock::valid_native_id(&e.id) && crate::native_lock::lock_owner(&e.file).is_some()
-        });
+        // Condition 1: the successor's tab has ended (not running and not open).
         let reason = if successor_handed_over {
             ReadyReason::SuccessorHandedOver
-        } else if !running.contains(&s_key) && !open_tabs.contains(&s_key) && !successor_native_locked {
+        } else if !running.contains(&s_key) && !open_tabs.contains(&s_key) {
             ReadyReason::SuccessorEnded
         } else {
             out.kept.push(keep(KeepReason::SuccessorActive));
@@ -686,9 +802,9 @@ pub fn plan_with_roots(
     out
 }
 
-/// Runs one handed-over cleanup pass off the window thread: evaluates candidates against fresh
-/// `marks.json`, recycles each eligible session through [`delete_unattended`], and cleans up its
-/// marks and kept summary.
+/// Runs one handed-over cleanup pass off the window thread for Claude-to-Claude handovers:
+/// evaluates candidates against fresh `marks.json`, re-verifies original AND successor delivery
+/// inside the final guard (Blocker 3), recycles via [`delete_unattended`], and cleans up marks.
 #[allow(clippy::too_many_arguments)]
 pub fn cleanup(
     roots: &Roots,
@@ -704,8 +820,9 @@ pub fn cleanup(
         Ok(m) => m,
         Err(_) => return Report::default(),
     };
-    let planned = plan_with_roots(Some(roots), config, entries, &marks, running_ids, open_tab_ids, ambiguous_ids);
+    let planned = plan(config, entries, &marks, running_ids, open_tab_ids, ambiguous_ids);
     let projects_roots = account_projects_roots(config);
+    let by_id: HashMap<String, &Entry> = entries.iter().map(|e| (e.id.to_ascii_lowercase(), e)).collect();
     let mut report = Report { kept: planned.kept, ..Report::default() };
 
     for item in planned.ready {
@@ -729,10 +846,23 @@ pub fn cleanup(
                 return Err("the handover transcripts no longer prove the original is safe to recycle".into());
             }
             let saved_roots = account_projects_roots(&saved_config);
-            if !file_in_allowed_root(&item.file, &projects_roots, Some(roots))
-                || !file_in_allowed_root(&item.file, &saved_roots, Some(roots))
+            if !file_in_account_projects(&item.file, &projects_roots)
+                || !file_in_account_projects(&item.file, &saved_roots)
             {
                 return Err("transcript is outside configured account folders".into());
+            }
+            // Blocker 3: re-verify the successor's existence, location, and effective delivered
+            // prompt inside the final cleanup guard so a removed or replaced successor stops cleanup.
+            if !file_in_account_projects(&item.successor_file, &projects_roots)
+                || !file_in_account_projects(&item.successor_file, &saved_roots)
+            {
+                return Err("its successor transcript is missing or outside configured account folders".into());
+            }
+            let Some(expected_prompt) = item.coverage.prompt_digest.as_deref() else {
+                return Err("its handover coverage has no prompt digest".into());
+            };
+            if !prompt_delivered(&item.successor_file, expected_prompt) {
+                return Err("its successor no longer proves delivery of the handover prompt".into());
             }
             let saved = Marks::load_for_inventory(roots).map_err(|e| e.to_string())?;
             if saved.pinned(&item.id) {
@@ -744,12 +874,29 @@ pub fn cleanup(
             if saved.handed_over_coverage(&item.id).as_ref() != Some(&item.coverage) {
                 return Err("its handover coverage boundary changed".into());
             }
-            if item.reason == ReadyReason::SuccessorEnded {
-                if crate::native_lock::valid_native_id(&item.successor_id)
-                    && crate::native_lock::lock_owner(&item.successor_file).is_some()
-                {
-                    return Err("its native successor is open or running".into());
+            if item.reason == ReadyReason::SuccessorHandedOver {
+                let Some(next_id) = saved.handed_over_to(&item.successor_id) else {
+                    return Err("its successor's handover chain link is gone".into());
+                };
+                if next_id.eq_ignore_ascii_case(&item.id) || next_id.eq_ignore_ascii_case(&item.successor_id) {
+                    return Err("its successor's handover chain link is cyclic".into());
                 }
+                let Some(next_cov) = saved.handed_over_coverage(&item.successor_id) else {
+                    return Err("its successor's handover coverage is missing".into());
+                };
+                let Some(next_prompt) = next_cov.prompt_digest.as_deref() else {
+                    return Err("its successor's handover prompt digest is missing".into());
+                };
+                let Some(next_entry) = by_id.get(&next_id.to_ascii_lowercase()) else {
+                    return Err("the next session in the handover chain is missing".into());
+                };
+                if !file_in_account_projects(&next_entry.file, &saved_roots)
+                    || !prompt_delivered(&next_entry.file, next_prompt)
+                {
+                    return Err("the next session in the handover chain no longer proves delivery".into());
+                }
+            }
+            if item.reason == ReadyReason::SuccessorEnded {
                 let (running, gap) = crate::running::scan_explained(roots, config);
                 if let Some(gap) = gap {
                     return Err(format!("the running-session check was incomplete ({gap})"));

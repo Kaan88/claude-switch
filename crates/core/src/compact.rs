@@ -140,6 +140,8 @@ pub struct Handover {
     calls: Calls,
     /// The transcript's length when it was read: a prompt recorded at or past it came later.
     basis: u64,
+    /// Unbound SHA-256 digest of the exact `basis` bytes read to generate this handover (Blocker 2).
+    source_digest: Option<crate::handed_over::SourceDigest>,
     /// The goal Claude Switch keeps for the session (`goal`), which the handover names.
     goal: Option<String>,
 }
@@ -163,15 +165,13 @@ impl Handover {
 
     fn reading(mut session: Session, name: String, cancelled: impl Fn() -> bool, notices: bool) -> io::Result<Self> {
         session.file = std::path::absolute(&session.file)?;
-        // Taken before reading: anything appended meanwhile counts as newer than the handover.
-        let basis = std::fs::metadata(&session.file)?.len();
         let mut turns = vec![Turn::default()];
         let mut files = BTreeMap::<String, (usize, usize)>::new();
         let mut commands = VecDeque::new();
         let mut tools = HashMap::<String, &str>::new();
         let mut calls = Calls::default();
         let mut order = 0;
-        let tasks = handover::read(&session.file, cancelled, notices, |entry| {
+        let (tasks, basis, source_digest) = handover::read(&session.file, cancelled, notices, |entry| {
             let turn = turns.last_mut().expect("initial turn");
             match entry {
                 // A reminder Switch sent for the session's goal is not the user's prompt: its work
@@ -253,12 +253,17 @@ impl Handover {
             commands,
             calls,
             basis,
+            source_digest,
             goal: None,
             parts: None,
             summary_only: false,
             defer_context: false,
             checks: Vec::new(),
         })
+    }
+
+    pub fn source_digest(&self) -> Option<&crate::handed_over::SourceDigest> {
+        self.source_digest.as_ref()
     }
 
     /// Native consent covers assistant text, focus and fixed tool categories.

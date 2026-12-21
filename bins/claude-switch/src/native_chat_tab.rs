@@ -841,6 +841,10 @@ impl AppState {
     /// Optionally targets a specific `(endpoint, model)`, sets a custom name, and tracks disk
     /// confirmation for provenance and safe "Delete the original session afterwards".
     #[allow(clippy::too_many_arguments)]
+    /// Continues a session in a new native agent tab with `text` as its first prompt.
+    /// Native handovers NEVER delete the original; when `archive_original` is true, the persisted
+    /// handover receipt archives the original reversibly once delivery is verified (`Cause B`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn continue_in_native_target(
         &mut self,
         session: &claude_switch_core::Session,
@@ -848,7 +852,8 @@ impl AppState {
         target: Option<(String, String)>,
         new_name: Option<&str>,
         saved: Option<PathBuf>,
-        delete: Option<(String, crate::auto_handover::Stamp)>,
+        archive_original: bool,
+        source_digest: Option<claude_switch_core::handed_over::SourceDigest>,
     ) -> Result<u64, String> {
         let (endpoint, model) = match target {
             Some(pair) => pair,
@@ -865,12 +870,11 @@ impl AppState {
             auto: false,
             network: false,
         };
-        // Snapshot the source goal without clearing it yet: ownership transfers ONLY after
-        // verified handover delivery in `complete_handover_delivery` (B14, B15).
-        let carried_goal = self
-            .current_session_goal(&session.id)
-            .map(|text| crate::compact_open::CarriedGoal { source_goal_at_launch: text.clone(), text });
+        let goal_snapshot = self.capture_goal_snapshot(&session.id);
+        let has_goal = matches!(goal_snapshot, claude_switch_core::handed_over::GoalSnapshot::Present { .. });
         let id = self.open_native_agent_tab(&session.cwd, Some(preset), Some(text.into()))?;
+        // Compute expected digest from the prompt as actually stored AFTER redaction (Blocker 4).
+        let persisted_prompt = self.native_session(id).map(|s| s.mask_text(text)).unwrap_or_else(|| text.to_owned());
         if let crate::source::Source::Real(roots) = &self.source {
             let pin_file = claude_switch_core::config::native_history(roots, &session.cwd, &new_id);
             let from = self.title_of(session).to_owned();
@@ -881,29 +885,25 @@ impl AppState {
                 session,
                 &from,
                 new_name,
-                text,
+                &persisted_prompt,
                 saved,
-                delete,
-                carried_goal.clone(),
+                archive_original,
+                source_digest,
+                goal_snapshot,
             ) {
                 self.close_tab_now(id);
                 return Err(e);
             }
-            // Provisionally mark the destination tab's ring while delivery is pending; source
-            // keeps its own goal until `complete_handover_delivery` confirms the prompt.
-            if carried_goal.is_some()
-                && let Some(t) = self.tabs.get_mut(id)
-            {
+            if has_goal && let Some(t) = self.tabs.get_mut(id) {
                 t.native_goal_ring = Some(false);
             }
-        } else if carried_goal.is_some() {
-            // Demo mode has no disk scan to trigger `finish_launched_handovers`.
+        } else if has_goal {
             self.transfer_handover_goal(
                 &session.id,
                 &new_id,
                 Some(id),
                 Some(&claude_switch_core::goal::Handover::new(text, text.to_owned())),
-                carried_goal.as_ref(),
+                Some(&goal_snapshot),
             );
         }
         if let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut()) {
@@ -2514,9 +2514,8 @@ impl AppState {
         }
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let (old, folder) = (tab.native.clone().ok_or("Not a native tab.")?, tab.folder.clone().ok_or("No folder.")?);
-        let carried_goal = self
-            .current_session_goal(&old.session)
-            .map(|text| crate::compact_open::CarriedGoal { source_goal_at_launch: text.clone(), text });
+        let goal_snapshot = self.capture_goal_snapshot(&old.session);
+        let has_goal = matches!(goal_snapshot, claude_switch_core::handed_over::GoalSnapshot::Present { .. });
         let parent_session = self.by_id.get(&old.session).and_then(|&i| self.sessions.get(i)).cloned().or_else(|| {
             self.native_transcript(&old.session).map(|file| claude_switch_core::Session {
                 id: old.session.clone(),
@@ -2566,8 +2565,10 @@ impl AppState {
                     return Err(why);
                 }
             };
-        // Record provenance and staged goal transfer through the same unified completion pipeline
-        // used by "Hand over as… → Native agent" BEFORE committing the pane replacement (B15).
+        // Record persisted receipt and staged goal transfer through the same unified completion
+        // pipeline used by "Hand over as… → Native agent" BEFORE committing pane replacement (`Cause B`).
+        let persisted_prompt =
+            live.meter.session().map(|s| s.mask_text(&summary.text)).unwrap_or_else(|| summary.text.clone());
         if let (crate::source::Source::Real(roots), Some(parent)) = (&self.source, parent_session.as_ref()) {
             let pin_file = claude_switch_core::config::native_history(roots, &folder, &native.session);
             let from = self.title_of(parent).to_owned();
@@ -2578,10 +2579,11 @@ impl AppState {
                 parent,
                 &from,
                 None,
-                &summary.text,
+                &persisted_prompt,
                 None,
+                false,
                 None,
-                carried_goal.clone(),
+                goal_snapshot,
             ) {
                 drop(live);
                 if let Some(pane) = self.tabs.get_mut(id).and_then(|tab| tab.opencode_chat.as_mut()) {
@@ -2617,7 +2619,7 @@ impl AppState {
         let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;
         tab.opencode_chat = Some(pane);
         tab.native = Some(native);
-        if carried_goal.is_some() {
+        if has_goal {
             tab.native_goal_ring = Some(false);
         }
         self.native_lives.insert(id, live);

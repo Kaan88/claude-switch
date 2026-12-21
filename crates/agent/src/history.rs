@@ -169,6 +169,7 @@ impl LockedWriter {
         Self::acquire_mode(path, lock_writer, false)
     }
 
+    #[cfg(test)]
     fn acquire_with(path: &Path, lock: impl FnOnce(&File) -> io::Result<()>) -> io::Result<Self> {
         Self::acquire_mode(path, lock, true)
     }

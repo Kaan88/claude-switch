@@ -604,13 +604,15 @@ fn records_with_a_time_but_no_turn_do_not_start_a_successor() {
     assert_eq!(plan.kept[0].reason, KeepReason::SuccessorNeverStarted);
 }
 
-/// L9: Handed-over housekeeping supports native sessions under `<settings>/native/`, verifying
-/// native writer locks and native completion before recycling the original.
+/// Cause B (Decision + Blocker 3): Automatic handed-over cleanup NEVER touches native originals
+/// or native successors; and for Claude-to-Claude handovers, the final guard re-verifies that the
+/// successor still exists and proves delivery (refusing if the successor was removed or replaced).
 #[test]
-fn l9_native_handed_over_cleanup_checks_locks_and_recycles_eligible_original() {
-    let f = Fixture::new("ho-native-l9");
-    let orig_id = "ses_l9_orig";
-    let succ_id = "ses_l9_succ";
+fn cause_b_cleanup_never_deletes_native_and_blocker3_claude_guard_rechecks_successor() {
+    // 1. Native original / native successor is NEVER planned or recycled by automatic cleanup.
+    let f = Fixture::new("ho-native-never-auto-delete");
+    let orig_id = "ses_b_orig";
+    let succ_id = "ses_b_succ";
     let cwd = f.roots.home.join("project");
     std::fs::create_dir_all(&cwd).unwrap();
     let orig_file = crate::config::native_history(&f.roots, &cwd, orig_id);
@@ -635,7 +637,6 @@ fn l9_native_handed_over_cleanup_checks_locks_and_recycles_eligible_original() {
         ),
     )
     .unwrap();
-
     let mut marks = Marks::default();
     assert!(marks.set_handed_over_to(orig_id, succ_id));
     let cov = Coverage::capture(&orig_file, std::fs::metadata(&orig_file).unwrap().len(), succ_id, false)
@@ -643,22 +644,49 @@ fn l9_native_handed_over_cleanup_checks_locks_and_recycles_eligible_original() {
         .for_prompt(handover_prompt);
     assert!(marks.set_handed_over_coverage(orig_id, &cov));
     f.save_marks(&mut marks);
-
     let entries = vec![
         Entry { id: orig_id.into(), file: orig_file.clone() },
         Entry { id: succ_id.into(), file: succ_file.clone() },
     ];
-
-    // While successor holds its native writer lock, cleanup MUST keep the original.
-    let succ_lock = crate::native_lock::try_lock(&succ_file).unwrap();
-    let rep_locked = cleanup(&f.roots, &f.config, &entries, &set(&[]), &set(&[]), &set(&[]), &f.bin, false);
-    assert!(rep_locked.removed.is_empty(), "must not recycle while native successor is locked");
+    let rep = cleanup(&f.roots, &f.config, &entries, &set(&[]), &set(&[]), &set(&[]), &f.bin, false);
+    assert!(rep.removed.is_empty(), "automatic cleanup must NEVER delete native sessions");
     assert!(orig_file.exists());
-    drop(succ_lock);
 
-    // Once unlocked, cleanup recycles the native original under `<settings>/native/`.
-    let rep_ok = cleanup(&f.roots, &f.config, &entries, &set(&[]), &set(&[]), &set(&[]), &f.bin, false);
-    assert_eq!(rep_ok.removed.len(), 1, "eligible native original should be recycled: {:?}", rep_ok.failed);
-    assert_eq!(rep_ok.removed[0].id, orig_id);
-    assert!(!orig_file.exists(), "native original should have moved to the Recycle Bin");
+    // 2. Blocker 4: Claude `stop_sequence` confirms delivery in `verify_receipt_delivery`.
+    let f2 = Fixture::new("ho-stop-sequence");
+    let claude_succ = f2.write_session(
+        B,
+        &[
+            json!({"type":"user","uuid":"u1","timestamp":"2026-12-14T10:02:00Z","message":{"role":"user","content":handover_prompt}}).to_string(),
+            json!({"type":"assistant","uuid":"a1","timestamp":"2026-12-14T10:02:05Z","message":{"role":"assistant","stop_reason":"stop_sequence","content":[{"type":"text","text":"Done."}]}}).to_string(),
+        ],
+    );
+    assert_eq!(
+        verify_receipt_delivery(&claude_succ.file, &prompt_digest(handover_prompt)),
+        DeliveryCheck::Delivered,
+        "Claude stop_sequence must confirm handover delivery"
+    );
+
+    // 3. Blocker 3: Claude-to-Claude cleanup rechecks the successor inside the final guard
+    // under lock (if the successor's prompt no longer matches or disappears, deletion is refused).
+    let f3 = Fixture::new("ho-blocker3-final-guard");
+    let orig3 = f3.write_session(A, &[turn("user", "u1", "2026-12-14T10:00:00Z")]);
+    let succ3 = f3.write_session(
+        B,
+        &[
+            json!({"type":"user","uuid":"u1","timestamp":"2026-12-14T10:02:00Z","message":{"role":"user","content":"Different prompt"}}).to_string(),
+            json!({"type":"assistant","uuid":"a1","timestamp":"2026-12-14T10:02:05Z","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Reply"}]}}).to_string(),
+        ],
+    );
+    let mut marks3 = Marks::default();
+    assert!(marks3.set_handed_over_to(A, B));
+    assert!(marks3.set_parent(B, A));
+    let cov3 = Coverage::capture(&orig3.file, std::fs::metadata(&orig3.file).unwrap().len(), B, false)
+        .unwrap()
+        .for_prompt(handover_prompt);
+    assert!(marks3.set_handed_over_coverage(A, &cov3));
+    f3.save_marks(&mut marks3);
+    let rep3 = cleanup(&f3.roots, &f3.config, &[orig3.clone(), succ3], &set(&[]), &set(&[]), &set(&[]), &f3.bin, false);
+    assert!(rep3.removed.is_empty(), "mismatched successor prompt must block Claude cleanup");
+    assert!(orig3.file.exists());
 }

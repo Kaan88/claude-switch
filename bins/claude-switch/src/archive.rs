@@ -236,7 +236,7 @@ impl AppState {
         self.toast(format!("Unarchived {n} session(s)"), now);
     }
 
-    fn after_archive_change(&mut self) {
+    pub(crate) fn after_archive_change(&mut self) {
         self.rebuild_view();
         if self.selected.as_deref().is_none_or(|id| self.entry_of(id).is_none()) {
             self.select_first();

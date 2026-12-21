@@ -12,6 +12,51 @@ fn valid_link_id(id: &str) -> bool {
     crate::launch::validate_session_id(id).is_ok() || crate::native_lock::valid_native_id(id)
 }
 
+fn parse_handover_receipt(obj: &serde_json::Map<String, Value>) -> Option<crate::handed_over::HandoverReceipt> {
+    let state = crate::handed_over::ReceiptState::from_str(obj.get("state")?.as_str()?)?;
+    let source_id = obj.get("sourceId")?.as_str()?.to_owned();
+    let destination_id = obj.get("destinationId")?.as_str()?.to_owned();
+    if !valid_link_id(&source_id) || !valid_link_id(&destination_id) {
+        return None;
+    }
+    let source_file = std::path::PathBuf::from(obj.get("sourceFile")?.as_str()?);
+    let destination_file = std::path::PathBuf::from(obj.get("destinationFile")?.as_str()?);
+    let destination_is_native = obj.get("destinationIsNative").and_then(Value::as_bool).unwrap_or(false);
+    let expected_prompt_digest = obj.get("expectedPromptDigest").and_then(Value::as_str).unwrap_or("").to_owned();
+    let source_digest = obj.get("sourceDigest").and_then(Value::as_object).and_then(|d| {
+        Some(crate::handed_over::SourceDigest {
+            file: std::path::PathBuf::from(d.get("file")?.as_str()?),
+            covered_bytes: d.get("coveredBytes")?.as_u64()?,
+            digest: d.get("digest")?.as_str()?.to_ascii_lowercase(),
+        })
+    });
+    let goal_snapshot = match obj.get("goalSnapshot").and_then(Value::as_object) {
+        Some(g) if g.get("kind").and_then(Value::as_str) == Some("present") => {
+            crate::handed_over::GoalSnapshot::Present {
+                text: g.get("text").and_then(Value::as_str).unwrap_or("").to_owned(),
+                active: g.get("active").and_then(Value::as_bool).unwrap_or(true),
+            }
+        }
+        _ => crate::handed_over::GoalSnapshot::Absent,
+    };
+    Some(crate::handed_over::HandoverReceipt {
+        state,
+        source_id,
+        source_file,
+        source_digest,
+        destination_id,
+        destination_file,
+        destination_is_native,
+        expected_prompt_digest,
+        goal_snapshot,
+        had_pin: obj.get("hadPin").and_then(Value::as_bool).unwrap_or(false),
+        saved_doc: obj.get("savedDoc").and_then(Value::as_str).map(std::path::PathBuf::from),
+        archive_original: obj.get("archiveOriginal").and_then(Value::as_bool).unwrap_or(false),
+        earlier_handed_over_to: obj.get("earlierHandedOverTo").and_then(Value::as_str).map(str::to_owned),
+        provisional_name: obj.get("provisionalName").and_then(Value::as_str).map(str::to_owned),
+    })
+}
+
 fn normalise_link_id(id: &str) -> String {
     if crate::launch::validate_session_id(id).is_ok() { id.to_ascii_lowercase() } else { id.to_owned() }
 }
@@ -531,6 +576,97 @@ impl Marks {
 
     pub fn clear_handed_over_coverage(&mut self, id: &str) {
         self.clear_session_key(id, "handedOverCoverage");
+    }
+
+    /// Persists a handover receipt on `receipt.destination_id` before launch, independently of
+    /// archive or delete options (`Cause B`).
+    pub fn set_handover_receipt(&mut self, receipt: &crate::handed_over::HandoverReceipt) -> bool {
+        if !valid_link_id(&receipt.source_id) || !valid_link_id(&receipt.destination_id) {
+            return false;
+        }
+        let goal_json = match &receipt.goal_snapshot {
+            crate::handed_over::GoalSnapshot::Absent => json!({"kind": "absent"}),
+            crate::handed_over::GoalSnapshot::Present { text, active } => {
+                json!({"kind": "present", "text": text, "active": active})
+            }
+        };
+        let digest_json = receipt.source_digest.as_ref().map(|d| {
+            json!({
+                "file": d.file.to_string_lossy(),
+                "coveredBytes": d.covered_bytes,
+                "digest": d.digest.to_ascii_lowercase(),
+            })
+        });
+        let value = json!({
+            "state": receipt.state.as_str(),
+            "sourceId": receipt.source_id,
+            "sourceFile": receipt.source_file.to_string_lossy(),
+            "sourceDigest": digest_json,
+            "destinationId": receipt.destination_id,
+            "destinationFile": receipt.destination_file.to_string_lossy(),
+            "destinationIsNative": receipt.destination_is_native,
+            "expectedPromptDigest": receipt.expected_prompt_digest,
+            "goalSnapshot": goal_json,
+            "hadPin": receipt.had_pin,
+            "savedDoc": receipt.saved_doc.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            "archiveOriginal": receipt.archive_original,
+            "earlierHandedOverTo": receipt.earlier_handed_over_to,
+            "provisionalName": receipt.provisional_name,
+        });
+        self.set("sessions", &receipt.destination_id, "handoverReceipt", value)
+    }
+
+    /// Reads the persisted handover receipt for destination `id`, if present.
+    pub fn handover_receipt(&self, id: &str) -> Option<crate::handed_over::HandoverReceipt> {
+        let obj = self.data["sessions"][id]["handoverReceipt"].as_object()?;
+        parse_handover_receipt(obj)
+    }
+
+    /// All persisted handover receipts across `marks.json`.
+    pub fn handover_receipts(&self) -> Vec<crate::handed_over::HandoverReceipt> {
+        let Some(sessions) = self.data["sessions"].as_object() else { return Vec::new() };
+        sessions
+            .values()
+            .filter_map(|entry| entry.get("handoverReceipt")?.as_object().and_then(parse_handover_receipt))
+            .collect()
+    }
+
+    pub fn clear_handover_receipt(&mut self, dest_id: &str) {
+        self.clear_session_key(dest_id, "handoverReceipt");
+    }
+
+    /// Rolls back ONLY provisional handover fields written for `receipt`, leaving any user-added
+    /// rename, pin, topic, archive, or goal on `receipt.destination_id` intact (Blocker 4).
+    pub fn rollback_provisional_handover(&mut self, receipt: &crate::handed_over::HandoverReceipt) {
+        let dest = &receipt.destination_id;
+        self.clear_session_key(dest, "handoverReceipt");
+        self.clear_session_key(dest, "pendingPinFile");
+        self.clear_session_key(dest, "launchPercent");
+        self.clear_session_key(dest, "handoverLaunchName");
+        if self.data["sessions"][dest]["parentSessionId"]
+            .as_str()
+            .is_some_and(|p| p.eq_ignore_ascii_case(&receipt.source_id))
+        {
+            self.clear_session_key(dest, "parentSessionId");
+        }
+        self.clear_session_key(dest, "handoverFrom");
+        if let Some(prov) = &receipt.provisional_name
+            && self.data["sessions"][dest]["name"].as_str() == Some(prov.as_str())
+        {
+            self.clear_session_key(dest, "name");
+        }
+        // Only clear `file` if no user-added marks remain on `dest`.
+        if self.data["sessions"][dest].as_object().is_some_and(|o| o.len() == 1 && o.contains_key("file")) {
+            self.clear_session_key(dest, "file");
+        }
+        if self.handed_over_to(&receipt.source_id).is_some_and(|to| to.eq_ignore_ascii_case(dest)) {
+            match receipt.earlier_handed_over_to.as_deref() {
+                Some(earlier) => {
+                    let _ = self.set_handed_over_to(&receipt.source_id, earlier);
+                }
+                None => self.clear_handed_over_to(&receipt.source_id),
+            }
+        }
     }
 
     /// Names reserved for new handovers not yet visible in the index. Never overrides a native title.

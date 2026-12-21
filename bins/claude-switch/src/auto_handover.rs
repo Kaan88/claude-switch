@@ -3332,8 +3332,10 @@ impl AppState {
                 percent,
                 json_once: false,
                 delete_original: None,
+                archive_original: false,
                 expected_marks: None,
                 coverage_basis: Some((basis, false)),
+                source_digest: None,
             },
         )?;
         // Automatic handovers keep the original at handover time so the successor can read its

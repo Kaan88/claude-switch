@@ -353,6 +353,26 @@ fn native_delete_covers_agents_undo_and_parts_and_reports_every_sidecar_failure(
     assert!(file.is_file() && undo_dir.is_dir() && agents_dir.is_dir() && parts_file.is_file());
     drop(parts_lock);
 
+    // 1b. B4 completed: even when `.parts` does NOT exist yet on disk, a held `.parts` lock
+    // (e.g. a handover reader just starting to build the summary cache) STILL blocks deletion!
+    let native_id_new_parts = "ses_b4_parts_not_yet_created";
+    let file_np = crate::config::native_history(&roots, Path::new("C:\\work"), native_id_new_parts);
+    put(&file_np, "{\"type\":\"user\"}\n");
+    let parts_np = file_np.with_extension("parts");
+    assert!(!parts_np.exists());
+    let parts_np_lock = crate::util::lock_beside_until(
+        &parts_np,
+        std::time::Instant::now() + std::time::Duration::from_millis(50),
+        || true,
+    )
+    .ok()
+    .expect("lock not-yet-created .parts");
+    let bin_np = FolderBin::new(t.0.join("bin_np"), t.0.clone());
+    let err_np = delete_unattended(&roots, &config, native_id_new_parts, &file_np, &bin_np, || Ok(())).unwrap_err();
+    assert!(err_np.to_string().contains("summary cache"), "{err_np}");
+    assert!(file_np.is_file(), "must not delete while a handover reader holds the .parts lock");
+    drop(parts_np_lock);
+
     // 2. A refused `.agents` sidecar is reported in folder_error (never silently discarded).
     let mut partial_bin = FolderBin::new(t.0.join("bin2"), t.0.clone());
     partial_bin.refuse = Some(format!("{native_id}.agents"));

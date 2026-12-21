@@ -313,10 +313,14 @@ pub(crate) struct HandoverOpen {
     pub percent: Option<u8>,
     pub json_once: bool,
     pub delete_original: Option<(String, Option<crate::auto_handover::Stamp>)>,
+    /// Native sources only: archive the original session reversibly once delivery is verified.
+    pub archive_original: bool,
     pub expected_marks: Option<Marks>,
     /// Covered byte length and `skill_tail` flag of the source transcript, captured into
     /// `handedOverCoverage` when the handover opens (including when deferred behind verification).
     pub coverage_basis: Option<(u64, bool)>,
+    /// Unbound SHA-256 digest captured from the exact same read that produced the summary (Blocker 2).
+    pub source_digest: Option<claude_switch_core::handed_over::SourceDigest>,
 }
 
 impl AppState {
@@ -392,28 +396,43 @@ impl AppState {
             request = request.expecting_marks(marks);
         }
         if let Some((covered_bytes, skill_tail)) = open.coverage_basis {
-            let coverage = self
-                .compact
-                .prepared_coverage
+            let coverage = open
+                .source_digest
                 .as_ref()
-                .filter(|(id, cov)| id.eq_ignore_ascii_case(&open.session.id) && cov.covered_bytes == covered_bytes)
-                .map(|(_, cov)| cov.with_successor(&request.id, skill_tail))
+                .filter(|d| d.covered_bytes == covered_bytes)
+                .map(|d| d.bind(&request.id, skill_tail))
                 .or_else(|| {
-                    claude_switch_core::handed_over::Coverage::capture(
-                        &open.session.file,
-                        covered_bytes,
-                        &request.id,
-                        skill_tail,
-                    )
+                    // Fallback only when no `Handover::read_cancel` digest was available (e.g., CLI/skill).
+                    if open.source_digest.is_some() {
+                        None
+                    } else {
+                        claude_switch_core::handed_over::Coverage::capture(
+                            &open.session.file,
+                            covered_bytes,
+                            &request.id,
+                            skill_tail,
+                        )
+                    }
                 });
             request = request.with_coverage(coverage);
         }
+        // Attach native archive preference onto NewHandover via `archive_original` field.
+        let archive_original = open.archive_original;
+        let source_file = open.session.file.clone();
+        let source_digest = open.source_digest.clone();
         let id = request.id.clone();
         let opened = if open.json_once {
             let refused = self.json_once_refused();
             let mut result = Ok(());
             self.start_json_once(now, refused, |st| {
-                result = st.open_handover_tab_inner(request, open.percent, carried_chain.clone());
+                result = st.open_handover_tab_with_receipt(
+                    request,
+                    open.percent,
+                    carried_chain.clone(),
+                    source_file.clone(),
+                    source_digest.clone(),
+                    archive_original,
+                );
                 result.is_ok()
             });
             if let (Ok(()), Some(why)) = (&result, refused) {
@@ -421,7 +440,14 @@ impl AppState {
             }
             result
         } else {
-            self.open_handover_tab_inner(request, open.percent, carried_chain)
+            self.open_handover_tab_with_receipt(
+                request,
+                open.percent,
+                carried_chain,
+                source_file,
+                source_digest,
+                archive_original,
+            )
         };
         opened?;
         if let Some((from_name, stamp)) = open.delete_original {
@@ -446,9 +472,22 @@ impl AppState {
 
     fn open_handover_tab_inner(
         &mut self,
+        request: NewHandover,
+        percent: Option<u8>,
+        carried_chain: Option<claude_switch_core::rollover::Chain>,
+    ) -> Result<(), String> {
+        let source_file = self.by_id.get(&request.parent).map(|&i| self.sessions[i].file.clone()).unwrap_or_default();
+        self.open_handover_tab_with_receipt(request, percent, carried_chain, source_file, None, false)
+    }
+
+    fn open_handover_tab_with_receipt(
+        &mut self,
         mut request: NewHandover,
         percent: Option<u8>,
         carried_chain: Option<claude_switch_core::rollover::Chain>,
+        source_file: PathBuf,
+        source_digest: Option<claude_switch_core::handed_over::SourceDigest>,
+        archive_original: bool,
     ) -> Result<(), String> {
         if !self.profiles_ready(Some(&request.account)) {
             return Err(
@@ -517,7 +556,31 @@ impl AppState {
         if let Some(percent) = percent {
             self.marks.set_launch_percent(&request.id, percent);
         }
-        // Reserve the links now. The pin stays on the original until a scan sees this transcript.
+        let goal_snapshot = self.capture_goal_snapshot(&request.parent);
+        let had_pin = self.marks.pinned(&request.parent);
+        let expected_prompt_digest = if request.handover.prompt.is_empty() {
+            String::new()
+        } else {
+            claude_switch_core::handed_over::prompt_digest(&request.handover.prompt)
+        };
+        let receipt = claude_switch_core::handed_over::HandoverReceipt {
+            state: claude_switch_core::handed_over::ReceiptState::Sent,
+            source_id: request.parent.clone(),
+            source_file,
+            source_digest,
+            destination_id: request.id.clone(),
+            destination_file: request.pin_file.clone(),
+            destination_is_native: false,
+            expected_prompt_digest: expected_prompt_digest.clone(),
+            goal_snapshot: goal_snapshot.clone(),
+            had_pin,
+            saved_doc: request.saved.clone(),
+            archive_original,
+            earlier_handed_over_to: earlier.clone(),
+            provisional_name: (!request.name.is_empty()).then(|| request.name.clone()),
+        };
+        let _ = self.marks.set_handover_receipt(&receipt);
+        // Reserve the links and persisted receipt BEFORE launching the tab (`Cause B`).
         if let Err(e) = self.marks.save(roots) {
             self.marks = old;
             return Err(e.to_string());
@@ -547,14 +610,10 @@ impl AppState {
             }
         }
         if let Ok(tab) = result {
-            let expected_prompt = (!request.handover.prompt.is_empty())
-                .then(|| claude_switch_core::handed_over::prompt_digest(&request.handover.prompt));
+            let expected_prompt = (!expected_prompt_digest.is_empty()).then_some(expected_prompt_digest);
             let original_canonical = request.coverage.as_ref().map(|c| c.file.clone()).or_else(|| {
                 self.by_id.get(&request.parent).and_then(|&i| std::fs::canonicalize(&self.sessions[i].file).ok())
             });
-            let carried_goal = self
-                .current_session_goal(&request.parent)
-                .map(|text| CarriedGoal { source_goal_at_launch: text.clone(), text });
             self.compact.launched.insert(
                 request.id.clone(),
                 LaunchFollow {
@@ -563,13 +622,15 @@ impl AppState {
                     file: request.pin_file,
                     saved: request.saved,
                     goal: request.handover,
-                    carried_goal,
+                    goal_snapshot,
                     delete: None,
+                    archive_original,
                     earlier,
                     earlier_coverage,
                     expected_prompt,
                     original_canonical,
                     coverage: request.coverage,
+                    receipt,
                 },
             );
         } else {
@@ -613,14 +674,6 @@ impl AppState {
     }
 }
 
-/// Source goal snapshot captured when a handover launches so goal transfer happens ONLY on
-/// verified delivery and never overwrites a newer goal edited on the source meanwhile (B14, B15).
-#[derive(Clone, Debug)]
-pub(crate) struct CarriedGoal {
-    pub(crate) text: String,
-    pub(crate) source_goal_at_launch: String,
-}
-
 /// Operations belonging to this launch, never replayed as a new prompt after a restart.
 pub(crate) struct LaunchFollow {
     pub(crate) tab: u64,
@@ -629,18 +682,23 @@ pub(crate) struct LaunchFollow {
     /// The kept handover note, settled once the new transcript appears or re-marked on failure.
     pub(crate) saved: Option<PathBuf>,
     goal: claude_switch_core::goal::Handover,
-    /// Goal snapshot to transfer on verified delivery (never cleared prematurely at launch).
-    carried_goal: Option<CarriedGoal>,
+    /// Explicit goal snapshot (`Absent` vs `Present`) captured at launch (Blocker 6).
+    goal_snapshot: claude_switch_core::handed_over::GoalSnapshot,
+    /// Claude-to-Claude delete-after-handover only (never set for native handovers).
     pub(crate) delete: Option<(String, crate::auto_handover::Stamp)>,
+    /// Native handovers only: reversible archive applied ONLY on `Delivered`.
+    archive_original: bool,
     /// The session `parent` was handed over to before this launch, put back if it never starts.
     earlier: Option<String>,
     earlier_coverage: Option<claude_switch_core::handed_over::Coverage>,
-    /// SHA-256 prompt digest that must be proven delivered in `file` before settling or deleting.
+    /// SHA-256 prompt digest that must be proven delivered in `file` before settling.
     pub(crate) expected_prompt: Option<String>,
     /// Canonical path of the original transcript captured when the handover was prepared.
     original_canonical: Option<PathBuf>,
-    /// Cryptographic coverage boundary captured for the original transcript.
+    /// Cryptographic coverage boundary captured for Claude-to-Claude original deletion.
     coverage: Option<claude_switch_core::handed_over::Coverage>,
+    /// Persisted handover receipt mirroring this launch on disk (`Cause B`).
+    receipt: claude_switch_core::handed_over::HandoverReceipt,
 }
 
 /// A deferred original-session deletion waiting for the source tab/lock to release, carrying full
@@ -671,10 +729,10 @@ impl AppState {
             .or_else(|| self.marks.goal(id).filter(|g| !g.is_empty()).map(str::to_owned))
     }
 
-    /// Records provenance and tracks a handover opened in a native agent tab so pin moves, goal
-    /// transfer, `handedOverTo` links, and "Delete the original session afterwards" wait until the
-    /// exact handover prompt is proven delivered in the new native transcript on disk. Fails closed
-    /// when marks cannot be refreshed or persisted so an untracked launch is never armed (B14, B15).
+    /// Persists a handover receipt (`Cause B`) and tracks a handover opened in a native agent tab.
+    /// Native handovers NEVER delete the original; when `archive_original` is true, the original is
+    /// archived reversibly ONLY after `expected_prompt_text` (already redacted as persisted) is
+    /// proven delivered. Fails closed if marks cannot be refreshed or persisted.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn track_native_handover(
         &mut self,
@@ -684,10 +742,11 @@ impl AppState {
         parent: &Session,
         from: &str,
         new_name: Option<&str>,
-        text: &str,
+        persisted_prompt_text: &str,
         saved: Option<PathBuf>,
-        delete: Option<(String, crate::auto_handover::Stamp)>,
-        carried_goal: Option<CarriedGoal>,
+        archive_original: bool,
+        source_digest: Option<claude_switch_core::handed_over::SourceDigest>,
+        goal_snapshot: claude_switch_core::handed_over::GoalSnapshot,
     ) -> Result<(), String> {
         let Source::Real(roots) = &self.source else { return Ok(()) };
         let roots = roots.clone();
@@ -698,6 +757,7 @@ impl AppState {
         let old = self.marks.clone();
         let earlier = self.marks.handed_over_to(&parent.id).map(str::to_owned);
         let earlier_coverage = self.marks.handed_over_coverage(&parent.id);
+        let had_pin = self.marks.pinned(&parent.id);
         let ok = self.marks.set_handover_from(&new_id, from)
             && self.marks.set_parent(&new_id, &parent.id)
             && self.marks.set_handed_over_to(&parent.id, &new_id)
@@ -706,29 +766,38 @@ impl AppState {
             self.marks = old;
             return Err("Could not record the new session's handover provenance.".into());
         }
-        if let Some(name) = new_name.filter(|n| !n.trim().is_empty()) {
+        let provisional_name = new_name.filter(|n| !n.trim().is_empty()).map(str::to_owned);
+        if let Some(name) = provisional_name.as_deref() {
             self.marks.rename(&new_id, &pin_file, name);
         }
-        let expected_prompt = (!text.is_empty()).then(|| claude_switch_core::handed_over::prompt_digest(text));
-        let original_canonical = std::fs::canonicalize(&parent.file).ok();
-        let coverage = delete.as_ref().and_then(|(_, stamp)| {
-            let covered_bytes = stamp.covered_bytes();
-            self.compact
-                .prepared_coverage
-                .as_ref()
-                .filter(|(id, cov)| id.eq_ignore_ascii_case(&parent.id) && cov.covered_bytes == covered_bytes)
-                .map(|(_, cov)| cov.with_successor(&new_id, false))
-                .or_else(|| {
-                    claude_switch_core::handed_over::Coverage::capture(&parent.file, covered_bytes, &new_id, false)
-                })
-                .map(|cov| cov.for_prompt(text))
-        });
-        if let Some(cov) = &coverage {
-            let _ = self.marks.set_handed_over_coverage(&parent.id, cov);
+        let expected_prompt_digest = if persisted_prompt_text.is_empty() {
+            String::new()
+        } else {
+            claude_switch_core::handed_over::prompt_digest(persisted_prompt_text)
+        };
+        let receipt = claude_switch_core::handed_over::HandoverReceipt {
+            state: claude_switch_core::handed_over::ReceiptState::Sent,
+            source_id: parent.id.clone(),
+            source_file: parent.file.clone(),
+            source_digest,
+            destination_id: new_id.clone(),
+            destination_file: pin_file.clone(),
+            destination_is_native: true,
+            expected_prompt_digest: expected_prompt_digest.clone(),
+            goal_snapshot: goal_snapshot.clone(),
+            had_pin,
+            saved_doc: saved.clone(),
+            archive_original,
+            earlier_handed_over_to: earlier.clone(),
+            provisional_name,
+        };
+        if !self.marks.set_handover_receipt(&receipt) {
+            self.marks = old;
+            return Err("Could not record the handover receipt.".into());
         }
         if let Err(e) = self.marks.save(&roots) {
             self.marks = old;
-            return Err(format!("Could not save handover provenance: {e}"));
+            return Err(format!("Could not save handover receipt: {e}"));
         }
         self.compact.launched.insert(
             new_id,
@@ -737,97 +806,236 @@ impl AppState {
                 parent: parent.id.clone(),
                 file: pin_file,
                 saved,
-                goal: claude_switch_core::goal::Handover::new(text, text.to_owned()),
-                carried_goal,
-                delete,
+                goal: claude_switch_core::goal::Handover::new(persisted_prompt_text, persisted_prompt_text.to_owned()),
+                goal_snapshot,
+                delete: None,
+                archive_original,
                 earlier,
                 earlier_coverage,
-                expected_prompt,
-                original_canonical,
-                coverage,
+                expected_prompt: (!expected_prompt_digest.is_empty()).then_some(expected_prompt_digest),
+                original_canonical: None,
+                coverage: None,
+                receipt,
             },
         );
         Ok(())
     }
 
+    /// ONE shared handover receipt completion routine for live windows, second windows, and
+    /// restarts (`Cause B`, Blockers 4, 5, 6): settles `Delivered` receipts, rolls back ONLY
+    /// provisional fields on `Failed` receipts, and keeps both sessions intact with a clear user
+    /// notice on `Unknown` receipts.
     pub(crate) fn finish_launched_handovers(&mut self) {
+        use claude_switch_core::handed_over::{DeliveryCheck, ReceiptState, verify_receipt_delivery};
         let Source::Real(roots) = &self.source else { return };
         let roots = roots.clone();
         if self.marks_read_only {
             return;
         }
-        // Settle post-restart pending pins for sessions no longer tracked in `compact.launched`,
-        // verifying the recorded handover prompt digest when one was stored.
-        for s in &self.sessions {
-            if self.compact.launched.contains_key(&s.id) {
-                continue;
-            }
-            if !self.marks.awaits_handover_pin(&s.id, &s.file) {
-                continue;
-            }
-            let expected = self
-                .marks
-                .parent(&s.id)
-                .and_then(|p| self.marks.handed_over_coverage(p))
-                .filter(|c| c.successor.eq_ignore_ascii_case(&s.id))
-                .and_then(|c| c.prompt_digest);
-            if let Some(digest) = expected
-                && !claude_switch_core::handed_over::prompt_delivered(&s.file, &digest)
-            {
-                continue;
-            }
-            if let Err(e) = self.marks.finish_handover_pin(&roots, &s.id, &s.file) {
-                self.error("Could not save the handover pin", e.to_string());
-                return; // A later scan retries with fresh marks.
-            }
-        }
-        let delivered = |job: &LaunchFollow| -> bool {
-            match &job.expected_prompt {
-                Some(digest) => claude_switch_core::handed_over::prompt_delivered(&job.file, digest),
-                None => job.file.exists(),
-            }
-        };
-        // A tab that ended without delivering the expected handover prompt (including writing only
-        // metadata or an unrelated conversation) is rolled back so no ghost link/pin or deletion happens.
-        let ended: Vec<_> = self
-            .compact
-            .launched
-            .iter()
-            .filter(|(id, job)| {
-                let tab_alive = self.tabs.get(job.tab).is_some_and(|tab| {
-                    (tab.session.as_deref() == Some(id.as_str())
-                        && (tab.term.running() || tab.stream.as_ref().is_some_and(|st| st.waiting.is_some())))
-                        || tab.native.as_ref().is_some_and(|n| n.session == id.as_str())
-                });
-                !tab_alive && !delivered(job) && (job.expected_prompt.is_some() || !self.by_id.contains_key(*id))
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in ended {
-            let Some(job) = self.compact.launched.remove(&id) else { continue };
-            self.drop_unwritten_launch(&id, job);
-        }
-        let ready: Vec<_> = self
-            .compact
-            .launched
-            .iter()
-            .filter_map(|(id, job)| {
-                self.by_id.get(id).filter(|&&i| self.sessions[i].file == job.file && delivered(job)).map(|_| id.clone())
-            })
-            .collect();
-        for id in ready {
-            let Some(job) = self.compact.launched.remove(&id) else { continue };
-            if !self.complete_handover_delivery(&roots, id, job) {
-                return;
+
+        // 1. Evaluate active in-window launches first.
+        let launched_ids: Vec<String> = self.compact.launched.keys().cloned().collect();
+        for id in launched_ids {
+            let Some(job) = self.compact.launched.get(&id) else { continue };
+            let tab_alive = self.tabs.get(job.tab).is_some_and(|tab| {
+                (tab.session.as_deref() == Some(id.as_str())
+                    && (tab.term.running() || tab.stream.as_ref().is_some_and(|st| st.waiting.is_some())))
+                    || tab.native.as_ref().is_some_and(|n| n.session == id.as_str())
+            });
+            let check = if !job.receipt.destination_is_native {
+                // Claude-to-Claude keeps exact main behavior: wait for the scan to index the
+                // expected transcript file; if the tab already wrote the file and closed before
+                // the scan arrived, keep waiting for the scan rather than dropping.
+                let indexed_at_expected =
+                    self.by_id.get(&id).and_then(|&i| self.sessions.get(i)).is_some_and(|s| s.file == job.file);
+                if indexed_at_expected {
+                    match &job.expected_prompt {
+                        Some(digest) => verify_receipt_delivery(&job.file, digest),
+                        None => DeliveryCheck::Delivered,
+                    }
+                } else {
+                    DeliveryCheck::Pending
+                }
+            } else {
+                match &job.expected_prompt {
+                    Some(digest) => verify_receipt_delivery(&job.file, digest),
+                    None => DeliveryCheck::Unreadable,
+                }
+            };
+            match check {
+                DeliveryCheck::Delivered => {
+                    if let Some(job) = self.compact.launched.remove(&id)
+                        && !self.complete_handover_delivery(&roots, id, job)
+                    {
+                        return;
+                    }
+                }
+                DeliveryCheck::Mismatch => {
+                    if !tab_alive && let Some(job) = self.compact.launched.remove(&id) {
+                        self.drop_unwritten_launch(&id, job);
+                    }
+                }
+                DeliveryCheck::Pending => {
+                    let wait_for_scan = !job.receipt.destination_is_native && job.file.exists();
+                    if !tab_alive
+                        && !wait_for_scan
+                        && let Some(job) = self.compact.launched.remove(&id)
+                    {
+                        self.drop_unwritten_launch(&id, job);
+                    }
+                }
+                DeliveryCheck::Unreadable => {
+                    if let Some(job) = self.compact.launched.remove(&id) {
+                        self.mark_receipt_unknown(&roots, job.receipt);
+                    }
+                }
             }
         }
+
+        // 2. Evaluate persisted receipts not tracked in `compact.launched` (restarts & second windows).
+        let persisted = self.marks.handover_receipts();
+        for receipt in persisted {
+            if self.compact.launched.contains_key(&receipt.destination_id) {
+                continue;
+            }
+            match receipt.state {
+                ReceiptState::Delivered => {
+                    self.marks.clear_handover_receipt(&receipt.destination_id);
+                    let _ = self.marks.save(&roots);
+                    continue;
+                }
+                ReceiptState::Failed => {
+                    self.marks.rollback_provisional_handover(&receipt);
+                    if let Some(saved) = &receipt.saved_doc {
+                        let _ = compact::mark_unopened(&roots, saved);
+                    }
+                    let _ = self.marks.save(&roots);
+                    continue;
+                }
+                ReceiptState::Unknown => {
+                    // Surface once per window session after restart so the user knows both sessions
+                    // were kept untouched until they choose how to proceed.
+                    if self.compact.warned_unknown.insert(receipt.destination_id.clone()) {
+                        self.warn(
+                            "Handover status could not be confirmed",
+                            format!(
+                                "Could not verify delivery into {}. Both the original session and the new session were kept unchanged; review them before archiving or deleting.",
+                                receipt.destination_id
+                            ),
+                        );
+                    }
+                    continue;
+                }
+                ReceiptState::Prepared | ReceiptState::Sent => {}
+            }
+            let dest_active = self.tabs.by_any_session(&receipt.destination_id, |_| true).is_some()
+                || self.running_ids.contains(&receipt.destination_id)
+                || (receipt.destination_is_native
+                    && claude_switch_core::native_lock::lock_owner(&receipt.destination_file).is_some());
+            let check = if !receipt.destination_is_native {
+                let indexed_at_expected = self
+                    .by_id
+                    .get(&receipt.destination_id)
+                    .and_then(|&i| self.sessions.get(i))
+                    .is_some_and(|s| s.file == receipt.destination_file);
+                if indexed_at_expected {
+                    if receipt.expected_prompt_digest.is_empty() {
+                        DeliveryCheck::Delivered
+                    } else {
+                        verify_receipt_delivery(&receipt.destination_file, &receipt.expected_prompt_digest)
+                    }
+                } else {
+                    DeliveryCheck::Pending
+                }
+            } else {
+                verify_receipt_delivery(&receipt.destination_file, &receipt.expected_prompt_digest)
+            };
+            match check {
+                DeliveryCheck::Delivered => {
+                    if !self.complete_persisted_receipt(&roots, &receipt) {
+                        return;
+                    }
+                }
+                DeliveryCheck::Mismatch => {
+                    if !dest_active {
+                        self.fail_persisted_receipt(&roots, &receipt);
+                    }
+                }
+                DeliveryCheck::Pending => {
+                    if !dest_active && receipt.state == ReceiptState::Prepared {
+                        // Never even launched before restart: roll back provisional fields cleanly.
+                        self.fail_persisted_receipt(&roots, &receipt);
+                    } else if !dest_active && receipt.destination_is_native && !receipt.destination_file.exists() {
+                        self.fail_persisted_receipt(&roots, &receipt);
+                    }
+                }
+                DeliveryCheck::Unreadable => {
+                    self.mark_receipt_unknown(&roots, receipt);
+                }
+            }
+        }
+
         self.delete_left_originals();
     }
 
+    fn complete_persisted_receipt(
+        &mut self,
+        roots: &Roots,
+        receipt: &claude_switch_core::handed_over::HandoverReceipt,
+    ) -> bool {
+        let id = &receipt.destination_id;
+        if self.marks.awaits_handover_pin(id, &receipt.destination_file) {
+            if let Err(e) = self.marks.finish_handover_pin(roots, id, &receipt.destination_file) {
+                self.error("Could not save the handover pin", e.to_string());
+                return false;
+            }
+        } else if receipt.had_pin && self.marks.pinned(&receipt.source_id) {
+            let _ = self.marks.pin(id, &receipt.destination_file, true);
+            let _ = self.marks.pin(&receipt.source_id, &receipt.source_file, false);
+        }
+        if let Some(saved) = &receipt.saved_doc {
+            compact::mark_opened(roots, saved);
+        }
+        let target_tab = self.tabs.by_any_session(id, |_| true).map(|t| t.id);
+        self.transfer_handover_goal(&receipt.source_id, id, target_tab, None, Some(&receipt.goal_snapshot));
+        if receipt.archive_original {
+            let now = crate::list::now_ms();
+            let _ = self.marks.archive(&receipt.source_id, &receipt.source_file, Some(now));
+        }
+        self.marks.clear_handover_receipt(id);
+        let _ = self.marks.save(roots);
+        if receipt.archive_original {
+            self.after_archive_change();
+        }
+        true
+    }
+
+    fn fail_persisted_receipt(&mut self, roots: &Roots, receipt: &claude_switch_core::handed_over::HandoverReceipt) {
+        self.marks.rollback_provisional_handover(receipt);
+        if let Some(saved) = &receipt.saved_doc {
+            let _ = compact::mark_unopened(roots, saved);
+        }
+        let _ = self.marks.save(roots);
+    }
+
+    fn mark_receipt_unknown(&mut self, roots: &Roots, mut receipt: claude_switch_core::handed_over::HandoverReceipt) {
+        receipt.state = claude_switch_core::handed_over::ReceiptState::Unknown;
+        self.compact.warned_unknown.insert(receipt.destination_id.clone());
+        let _ = self.marks.set_handover_receipt(&receipt);
+        let _ = self.marks.save(roots);
+        self.warn(
+            "Handover status could not be confirmed",
+            format!(
+                "Could not verify delivery into {}. Both the original session and the new session were kept unchanged; review them before archiving or deleting.",
+                receipt.destination_id
+            ),
+        );
+    }
+
     /// Unified handover completion routine for all targets (Claude CLI, Native new-tab, Native
-    /// same-tab): transfers pin, settles saved handover note, transfers goal independently of
-    /// destination tab visibility (only clearing source goal if unchanged since launch), and
-    /// queues deferred original deletion with full proof (B14, B15).
+    /// same-tab): transfers pin, settles saved handover note, transfers goal strictly from the
+    /// explicit launch snapshot (`Absent` never steals a newly created goal), archives native
+    /// originals reversibly when requested, and queues Claude-to-Claude delete only (`Cause B`).
     fn complete_handover_delivery(&mut self, roots: &Roots, id: String, job: LaunchFollow) -> bool {
         if self.marks.awaits_handover_pin(&id, &job.file)
             && let Err(e) = self.marks.finish_handover_pin(roots, &id, &job.file)
@@ -839,7 +1047,9 @@ impl AppState {
         if let Some(saved) = &job.saved {
             compact::mark_opened(roots, saved);
         }
+        self.marks.clear_handover_receipt(&id);
         if self.marks.handed_over_to(&job.parent) != Some(&id) {
+            let _ = self.marks.save(roots);
             return true;
         }
         let target_tab = self
@@ -849,7 +1059,15 @@ impl AppState {
                 tab.session.as_deref() == Some(id.as_str()) || tab.native.as_ref().is_some_and(|n| n.session == id)
             })
             .map(|t| t.id);
-        self.transfer_handover_goal(&job.parent, &id, target_tab, Some(&job.goal), job.carried_goal.as_ref());
+        self.transfer_handover_goal(&job.parent, &id, target_tab, Some(&job.goal), Some(&job.goal_snapshot));
+        if job.archive_original {
+            let now = crate::list::now_ms();
+            let _ = self.marks.archive(&job.parent, &job.receipt.source_file, Some(now));
+            let _ = self.marks.save(roots);
+            self.after_archive_change();
+        } else {
+            let _ = self.marks.save(roots);
+        }
         if let Some((name, stamp)) = job.delete {
             self.compact.left_deletes.push(LeftDelete {
                 id: job.parent.clone(),
@@ -1005,7 +1223,7 @@ impl AppState {
             card.stop("The handover’s tab ended before Claude Code wrote the new session.");
             tab.handover_card = Some(card);
         }
-        self.marks.restore_entry(id, &Marks::default());
+        self.marks.rollback_provisional_handover(&job.receipt);
         if self.marks.handed_over_to(&job.parent).is_some_and(|to| to.eq_ignore_ascii_case(id)) {
             match job.earlier.as_deref() {
                 Some(to) => {
@@ -1234,8 +1452,10 @@ impl AppState {
                     percent: None,
                     json_once: false,
                     delete_original: basis_of.map(|basis| (from_name.clone(), Some(stamp_of(basis)))),
+                    archive_original: false,
                     expected_marks: marks,
                     coverage_basis: basis_of.map(|b| (b, stamp_of(b).allows_skill_tail())),
+                    source_digest: None,
                 },
             )
             .map(|()| Outcome::NewTab)

@@ -332,14 +332,23 @@ impl Compact {
         w + 24.0
     }
 
-    /// "Delete the original session afterwards" (Alt+D), stating exact destinations where it applies.
+    /// For native sources: "Archive the original session afterwards" (reversible archive mark,
+    /// unticked by default, applied only once delivery is verified).
+    /// For Claude sources: "Delete the original session afterwards" (Claude CLI only; native agent
+    /// handovers never delete the original).
     fn draw_delete_box(&self, d: &mut Draw<'_>, p: &mut Painter, row: Rect) {
-        let full = format!(
-            "{} (Recycle Bin: CLI & native agent only; kept for Desktop, OpenCode, Codex, ChatGPT)  ·  Alt+D",
-            crate::delete::CHECKBOX
-        );
-        let short = format!("{} (CLI & native only)  ·  Alt+D", crate::delete::CHECKBOX);
-        let label = if p.measure(Face::Ui, FONT, &full) <= row.w - 24.0 { full } else { short };
+        let label = if self.session.is_native() {
+            let full = "Archive the original session afterwards (reversible; once delivered)  ·  Alt+D";
+            let short = "Archive the original session afterwards  ·  Alt+D";
+            if p.measure(Face::Ui, FONT, full) <= row.w - 24.0 { full.to_owned() } else { short.to_owned() }
+        } else {
+            let full = format!(
+                "{} (Recycle Bin: Claude CLI only; native agent, Desktop, OpenCode, Codex, ChatGPT keep the original)  ·  Alt+D",
+                crate::delete::CHECKBOX
+            );
+            let short = format!("{} (Claude CLI only)  ·  Alt+D", crate::delete::CHECKBOX);
+            if p.measure(Face::Ui, FONT, &full) <= row.w - 24.0 { full } else { short }
+        };
         let box_ = Rect::new(row.x, row.cy() - 8.0, 16.0, 16.0);
         let hot = d.hover == Some(Target::Dialog(DELETE_ORIGINAL));
         p.frame(

@@ -1825,31 +1825,75 @@ impl AppState {
         tab.goal_sending = None;
     }
 
-    /// Switch's own handover took the session on as `new`: in the tab `to`, the goal goes on
-    /// there with its counter at nought, and the old session no longer has it.
-    /// Unified handover goal transfer called ONLY after delivery is verified (B14, B15):
-    /// - Persists the goal onto `new` in `marks` even if the destination tab was already closed.
-    /// - Clears the source goal on `old` ONLY if the source goal has not been changed since launch.
-    /// - Updates live Claude or Native tab state when either tab is open.
+    /// Captures an explicit goal snapshot for `id` at handover start, distinguishing "had no goal"
+    /// (`GoalSnapshot::Absent`) from "had this goal" (`GoalSnapshot::Present`) so a goal created
+    /// or edited afterwards is never stolen (Blocker 6).
+    pub(crate) fn capture_goal_snapshot(&self, id: &str) -> claude_switch_core::handed_over::GoalSnapshot {
+        if let Some(tab) = self.native_tab_of(id)
+            && let Some(text) = self.native_goal(tab.id).filter(|g| !g.is_empty())
+        {
+            return claude_switch_core::handed_over::GoalSnapshot::Present {
+                text,
+                active: self.native_goal_active(tab.id),
+            };
+        }
+        if let Some(goal) =
+            self.tabs.list.iter().find_map(|t| t.goal.as_ref().filter(|g| g.session.eq_ignore_ascii_case(id)))
+        {
+            if !goal.text.is_empty() {
+                return claude_switch_core::handed_over::GoalSnapshot::Present {
+                    text: goal.text.clone(),
+                    active: goal.active(),
+                };
+            }
+        }
+        if let Some(text) = self.marks.goal(id).filter(|g| !g.is_empty()) {
+            return claude_switch_core::handed_over::GoalSnapshot::Present { text: text.to_owned(), active: true };
+        }
+        claude_switch_core::handed_over::GoalSnapshot::Absent
+    }
+
+    /// Unified handover goal transfer called ONLY after delivery is verified (`Cause B`, Blocker 6):
+    /// - When `snapshot` is `Some(GoalSnapshot::Absent)`, returns immediately without touching any
+    ///   goal created on `old` after handover start.
+    /// - Transfers ONLY the launch snapshot text (and only when `active` for Claude destinations),
+    ///   applying the exact same result to BOTH live tab state and persisted marks.
+    /// - Clears the source goal on `old` ONLY if `old` still holds the exact launch snapshot text.
     pub(crate) fn transfer_handover_goal(
         &mut self,
         old: &str,
         new: &str,
         to: Option<u64>,
         handover: Option<&goal::Handover>,
-        snapshot: Option<&crate::compact_open::CarriedGoal>,
+        snapshot: Option<&claude_switch_core::handed_over::GoalSnapshot>,
     ) {
+        use claude_switch_core::handed_over::GoalSnapshot;
         self.goal_next = None;
         let same = |goal: &Goal| goal.session.eq_ignore_ascii_case(old);
         let current_source_goal = self.current_session_goal(old);
-        let source_unchanged = match (snapshot, &current_source_goal) {
-            (Some(snap), Some(cur)) => cur == &snap.source_goal_at_launch,
-            (Some(_), None) => false,
-            (None, _) => true,
-        };
-        let carried_text = snapshot.map(|s| s.text.clone()).or_else(|| current_source_goal.clone());
-        let Some(goal_text) = carried_text.filter(|t| !t.is_empty()) else {
-            return;
+
+        let (goal_text, snapshot_active, source_unchanged) = match snapshot {
+            Some(GoalSnapshot::Absent) => return,
+            Some(GoalSnapshot::Present { text, active }) => {
+                if text.is_empty() || !*active {
+                    return;
+                }
+                let unchanged = current_source_goal.as_deref() == Some(text.as_str());
+                (text.clone(), *active, unchanged)
+            }
+            None => {
+                // Legacy synchronous in-place Claude carry_goal (no async launch gap).
+                let Some(text) = current_source_goal.clone().filter(|t| !t.is_empty()) else {
+                    return;
+                };
+                let active = self
+                    .tabs
+                    .list
+                    .iter()
+                    .find_map(|t| t.goal.as_ref().filter(|g| same(g)).map(Goal::active))
+                    .unwrap_or(true);
+                (text, active, true)
+            }
         };
 
         // Determine whether destination already has its own goal set meanwhile.
@@ -1859,10 +1903,7 @@ impl AppState {
                     || self.native_goal(id).is_some_and(|g| !g.is_empty())
             });
 
-        // Capture any Claude Goal struct on the source tab before clearing it.
-        let kept_claude_goal = self.tabs.list.iter().find_map(|tab| tab.goal.as_ref().filter(|g| same(g)).cloned());
-
-        // Clear source goal ONLY when source still holds the same goal captured at launch.
+        // Clear source goal ONLY when source still holds the exact goal captured at launch.
         let mut marks_changed = false;
         if source_unchanged {
             for tab in &mut self.tabs.list {
@@ -1884,20 +1925,21 @@ impl AppState {
                 if let Some(tab_id) = to {
                     self.set_native_tab_goal(tab_id, goal_text.clone());
                 }
-            } else {
-                let carried = match kept_claude_goal {
-                    Some(goal) => goal.carried(new, handover),
-                    None => Goal::restored(&goal_text, new),
-                };
-                if let Some(tab_id) = to
-                    && let Some(tab) = self.tabs.get_mut(tab_id)
-                    && tab.goal.is_none()
-                {
-                    tab.goal = carried;
-                    tab.goal_over = Over::None;
-                    tab.goal_sending = None;
+            } else if snapshot_active {
+                // Build destination Claude Goal strictly from the launch snapshot so live state
+                // and persisted marks always agree, and a paused/completed goal is never revived.
+                let carried = Goal::restored(&goal_text, new).and_then(|g| g.carried(new, handover));
+                if let Some(carried_goal) = carried {
+                    if let Some(tab_id) = to
+                        && let Some(tab) = self.tabs.get_mut(tab_id)
+                        && tab.goal.is_none()
+                    {
+                        tab.goal = Some(carried_goal);
+                        tab.goal_over = Over::None;
+                        tab.goal_sending = None;
+                    }
+                    marks_changed |= self.marks.set_goal(new, &goal_text);
                 }
-                marks_changed |= self.marks.set_goal(new, &goal_text);
             }
         }
         if marks_changed && !self.marks_read_only {

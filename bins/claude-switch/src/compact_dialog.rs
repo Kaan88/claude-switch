@@ -122,8 +122,6 @@ pub struct Cache {
     pub history: Option<(String, Vec<PathBuf>)>,
     /// Handover history listing running off the window thread (L11).
     pub(crate) history_job: Option<(String, Job<Option<Vec<PathBuf>>>)>,
-    /// Precomputed source-prefix SHA-256 coverage boundary from `Compact::load`'s worker (L11).
-    pub(crate) prepared_coverage: Option<(String, claude_switch_core::handed_over::Coverage)>,
     /// Settings › Handovers' agent choice: (name, label), read when that page opens.
     pub settings_agents: Vec<(String, String)>,
     pub auto: crate::auto_handover::Watcher,
@@ -132,14 +130,12 @@ pub struct Cache {
     /// Codex CLI and the ChatGPT app, probed off the window thread (`codex_open::Offers`).
     pub(crate) offers: Option<crate::codex_open::Offers>,
     pub(crate) offers_job: Option<Job<crate::codex_open::Offers>>,
+    /// Persisted `Unknown` handover receipts already surfaced to the user in this window.
+    pub(crate) warned_unknown: std::collections::HashSet<String>,
 }
 
 pub(crate) enum Update {
-    Loaded(
-        Option<std::sync::Arc<compact::Handover>>,
-        Option<claude_switch_core::handed_over::Coverage>,
-        Result<Vec<String>, String>,
-    ),
+    Loaded(Option<std::sync::Arc<compact::Handover>>, Result<Vec<String>, String>),
     Preview(String),
     Agents(String, Vec<agents::Agent>),
 }
@@ -231,11 +227,9 @@ pub struct Compact {
     job: Option<Work>,
     saving: Option<mpsc::Receiver<Result<Option<()>, String>>>,
     message: Option<(String, bool)>,
-    /// "Delete the original session afterwards": off for native sources, on for Claude CLI unless
-    /// targeting a native session without explicit opt-in.
+    /// For native sources: "Archive the original session afterwards" (unticked by default).
+    /// For Claude sources: "Delete the original session afterwards" (Claude CLI only).
     pub(crate) delete_original: bool,
-    /// True once the user explicitly toggled `delete_original` in this dialog.
-    pub(crate) delete_original_explicit: bool,
     /// Where the review's “More ▾” was drawn, when Copy and Save as… were folded into it.
     more_at: Option<Rect>,
     /// Where "Open in… ▾" was drawn, when it was not folded into More.
@@ -661,9 +655,8 @@ impl Compact {
             job: None,
             saving: None,
             message: None,
-            // Starts unticked for native sources (B6); ticked for Claude CLI.
+            // Starts unticked for native sources (Archive); ticked for Claude CLI (Delete).
             delete_original: !is_native_source,
-            delete_original_explicit: false,
             more_at: None,
             open_in_at: None,
             generating: false,
@@ -744,27 +737,21 @@ impl Compact {
         let models = (!refresh).then(|| st.compact.models.clone()).flatten();
         self.message = None;
         self.job = Job::start(st.wake_fn(), move |cancel, _| {
-            let (data, coverage) = if read {
-                let path = session.file.clone();
-                let data = compact::Handover::read_cancel(session, name, || cancel.cancelled())
-                    .map(|data| data.with_goal(goal.as_deref()))
-                    .map(std::sync::Arc::new)
-                    .map_err(|e| format!("Could not read the transcript: {e}"))?;
-                // Precompute source-prefix SHA-256 coverage off the window thread (L11).
-                let coverage = if cancel.cancelled() {
-                    None
-                } else {
-                    claude_switch_core::handed_over::Coverage::capture(&path, data.basis(), "", false)
-                };
-                (Some(data), coverage)
+            let data = if read {
+                Some(
+                    compact::Handover::read_cancel(session, name, || cancel.cancelled())
+                        .map(|data| data.with_goal(goal.as_deref()))
+                        .map(std::sync::Arc::new)
+                        .map_err(|e| format!("Could not read the transcript: {e}"))?,
+                )
             } else {
-                (None, None)
+                None
             };
             let models = match program {
                 Some(program) => models.map_or_else(|| runner::list(&program, || cancel.cancelled()), Ok),
                 None => Ok(Vec::new()),
             };
-            Ok(Update::Loaded(data, coverage, models))
+            Ok(Update::Loaded(data, models))
         })
         .map_err(|_| self.error("Could not start the handover worker.".into()))
         .ok();
@@ -772,10 +759,7 @@ impl Compact {
 
     fn apply(&mut self, st: &mut AppState, result: Result<Update, String>) {
         match result {
-            Ok(Update::Loaded(data, coverage, models)) => {
-                if let Some(cov) = coverage {
-                    st.compact.prepared_coverage = Some((self.session.id.clone(), cov));
-                }
+            Ok(Update::Loaded(data, models)) => {
                 if let Some(data) = data {
                     let picked = data.chosen_focus(&st.config.compact);
                     self.focus.set(picked.1.clone());
@@ -1070,6 +1054,7 @@ impl Compact {
     }
 
     fn open(&mut self, st: &mut AppState, now: Instant) -> Result<(), String> {
+        st.verify_handover_source(self.source_tab, &self.session.id, self.source_version, self.session.is_native())?;
         // Where it continues is judged again now: a ticked JSON box shown for a new tab is never
         // dropped silently because the session's tab can now continue in place.
         let json = self.json_wanted();
@@ -1131,10 +1116,16 @@ impl Compact {
             }
             return Ok(());
         }
-        // What the summary covered, not the transcript at this click: turns added while it was
-        // written in the background must keep the original.
-        let original = basis.filter(|_| self.delete_original).map(crate::auto_handover::Stamp::covered_to);
-        let delete_original = self.delete_original.then(|| (self.name.clone(), original));
+        // Native sources NEVER delete the original after handover; their checkbox archives
+        // reversibly once delivery is verified (`Cause B`). Claude-to-Claude keeps exact `main`
+        // deletion using the pre-captured source digest from the exact read (Blocker 2).
+        let source_digest = self.data.as_ref().and_then(|d| d.source_digest().cloned());
+        let (delete_original, archive_original) = if self.session.is_native() {
+            (None, self.delete_original)
+        } else {
+            let original = basis.filter(|_| self.delete_original).map(crate::auto_handover::Stamp::covered_to);
+            (self.delete_original.then(|| (self.name.clone(), original)), false)
+        };
         st.open_handover_when_ready(
             now,
             compact_open::HandoverOpen {
@@ -1147,8 +1138,10 @@ impl Compact {
                 percent: None,
                 json_once: self.json_wanted(),
                 delete_original,
+                archive_original,
                 expected_marks: None,
                 coverage_basis: basis.map(|b| (b, false)),
+                source_digest,
             },
         )
         .inspect_err(|why| st.stopped_attempt(&self.session.id, Step::Fresh, now, why))?;
@@ -1158,6 +1151,7 @@ impl Compact {
     /// The handover as the first prompt of a new OpenCode tab in the session's folder, kept as
     /// for a Claude handover (the long-text rule names that file).
     fn open_in_opencode(&mut self, st: &mut AppState) -> Result<(), String> {
+        st.verify_handover_source(self.source_tab, &self.session.id, self.source_version, self.session.is_native())?;
         if let Some(why) = st.handover_continuing(&self.session.id) {
             return Err(why);
         }
@@ -1181,9 +1175,11 @@ impl Compact {
     }
 
     /// "In native agent": a new native tab in the session's folder, the handover its first message.
-    /// On real sessions, tracks confirmation of the new native transcript on disk so "Delete the
-    /// original session afterwards" waits until the new session exists and the original is unlocked.
+    /// Handovers to or from a native session NEVER delete the original; when the source is native
+    /// and the user ticked "Archive the original session afterwards", the persisted handover
+    /// receipt archives the original reversibly once delivery is verified (`Cause B`).
     fn open_in_native(&mut self, st: &mut AppState, target: Option<(String, String)>) -> Result<(), String> {
+        st.verify_handover_source(self.source_tab, &self.session.id, self.source_version, self.session.is_native())?;
         if let Some(why) = st.handover_continuing(&self.session.id) {
             return Err(why);
         }
@@ -1204,23 +1200,18 @@ impl Compact {
             self.saved = Some(saved.clone());
             self.arrived = Some(saved);
         }
-        // For handovers to a native agent from a Claude session, require an explicit opt-in
-        // rather than silently inheriting the Claude CLI default checkbox (B6).
-        let should_delete = self.delete_original && (self.session.is_native() || self.delete_original_explicit);
-        let delete = if should_delete && !st.source.is_demo() {
-            self.data.as_ref().map(|d| (self.name.clone(), crate::auto_handover::Stamp::covered_to(d.basis())))
-        } else {
-            None
-        };
+        let archive_original = self.session.is_native() && self.delete_original;
+        let source_digest = self.data.as_ref().and_then(|d| d.source_digest().cloned());
         st.continue_in_native_target(
             &self.session,
             &self.preview.text,
             target,
             Some(&new_name),
             self.saved.clone(),
-            delete,
+            archive_original,
+            source_digest,
         )?;
-        if self.delete_original && (!should_delete || st.source.is_demo()) {
+        if !self.session.is_native() && self.delete_original {
             st.toast(NATIVE_KEEPS.into(), Instant::now());
         }
         Ok(())
@@ -1231,6 +1222,7 @@ impl Compact {
     /// must paste the copied text). Returns `Ok(true)` when opened synchronously/demo, or
     /// `Ok(false)` when a Windows Desktop launch is pending so `take_desktop_job` settles it (B11).
     fn open_in_desktop(&mut self, st: &mut AppState, now: Instant) -> Result<bool, String> {
+        st.verify_handover_source(self.source_tab, &self.session.id, self.source_version, self.session.is_native())?;
         if let Some(why) = st.handover_continuing(&self.session.id) {
             return Err(why);
         }
@@ -1332,6 +1324,7 @@ impl Compact {
     /// when a real opening was queued off the window thread (the review stays marked unopened
     /// until the shell accepts the ChatGPT link or the Codex tab attaches).
     fn open_elsewhere(&mut self, st: &mut AppState, now: Instant, chatgpt: bool) -> Result<bool, String> {
+        st.verify_handover_source(self.source_tab, &self.session.id, self.source_version, self.session.is_native())?;
         let saved = self.keep_for_elsewhere(st)?;
         if chatgpt {
             let on_ok: Option<Box<dyn FnOnce() -> std::io::Result<()> + Send>> = match &st.source {
@@ -1504,7 +1497,6 @@ impl Compact {
             }
             DELETE_ORIGINAL if self.phase == Phase::Preview && self.choice.is_none() && self.import.is_none() => {
                 self.delete_original = !self.delete_original;
-                self.delete_original_explicit = true;
             }
             JSON_BOX if self.phase == Phase::Preview && self.choice.is_none() && self.json_enabled() => {
                 self.json = !self.json;
@@ -1931,6 +1923,11 @@ impl Compact {
 }
 
 impl Compact {
+    #[cfg(test)]
+    pub(crate) fn error_message(&self) -> Option<&str> {
+        self.message.as_ref().filter(|(_, err)| *err).map(|(m, _)| m.as_str())
+    }
+
     /// The focus box's label: which focus it holds.
     pub(super) fn focus_label(&self) -> String {
         match &self.picked {
