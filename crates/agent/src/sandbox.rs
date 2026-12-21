@@ -93,8 +93,7 @@ impl SandboxRefusal {
                 } else {
                     " Do not retry it unchanged."
                 };
-                format!("The {sys} sandbox refused to prepare this command: {reason}.{tail}")
-                    .replace("..", ".")
+                format!("The {sys} sandbox refused to prepare this command: {reason}.{tail}").replace("..", ".")
             }
             Self::Launcher { reason } => {
                 let tail = if unattended {
@@ -104,8 +103,7 @@ impl SandboxRefusal {
                 } else {
                     " Do not retry it unchanged."
                 };
-                format!("The {sys} sandbox launcher could not run this command: {reason}.{tail}")
-                    .replace("..", ".")
+                format!("The {sys} sandbox launcher could not run this command: {reason}.{tail}").replace("..", ".")
             }
             Self::PossibleHint { category } => {
                 let body = match (platform, category) {
@@ -265,10 +263,12 @@ pub fn validate_extra_writable_folder(path: &Path) -> Result<PathBuf, String> {
         }
         if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).and_then(|h| std::fs::canonicalize(h).ok()) {
             if home.starts_with(&real) {
-                return Err("Your home folder or a parent of it cannot be added because it contains private files."
-                    .into());
+                return Err(
+                    "Your home folder or a parent of it cannot be added because it contains private files.".into()
+                );
             }
-            for rel in [".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".claude", ".codex", ".config/claude-switch"]
+            for rel in
+                [".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".claude", ".codex", ".config/claude-switch"]
             {
                 let priv_path = home.join(rel);
                 if real.starts_with(&priv_path) || priv_path.starts_with(&real) {
@@ -324,6 +324,14 @@ pub mod testing {
     }
 
     impl SandboxOverride {
+        /// Serializes a test that asserts real un-overridden availability against other tests that
+        /// install a `SandboxOverride`.
+        pub fn none() -> Self {
+            let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+            let previous = OVERRIDE.write().unwrap().take();
+            Self { _serial: serial, previous }
+        }
+
         pub fn availability(availability: Availability) -> Self {
             Self::with_launcher(availability, None)
         }
@@ -430,12 +438,10 @@ pub fn command(sandbox: &Sandbox, cmd: Command) -> Result<Command, String> {
     #[cfg(any(test, feature = "fake"))]
     if let Some(ov) = testing::current() {
         return match (ov.availability, ov.launcher) {
-            (Availability::Ready, Some(launcher)) => {
-                launcher(sandbox, cmd).map(|p| p.command).map_err(|r| match r {
-                    SandboxRefusal::Preparation { reason } | SandboxRefusal::Launcher { reason } => reason,
-                    SandboxRefusal::PossibleHint { .. } => "Sandbox launcher refused.".into(),
-                })
-            }
+            (Availability::Ready, Some(launcher)) => launcher(sandbox, cmd).map(|p| p.command).map_err(|r| match r {
+                SandboxRefusal::Preparation { reason } | SandboxRefusal::Launcher { reason } => reason,
+                SandboxRefusal::PossibleHint { .. } => "Sandbox launcher refused.".into(),
+            }),
             (Availability::Ready, None) => {
                 Err("No test sandbox launcher injected; refusing to invoke host sandbox.".into())
             }

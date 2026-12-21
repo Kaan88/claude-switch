@@ -31,9 +31,10 @@ fn auto_menu_explains_permissions_before_opt_in() {
             let text = rows.iter().map(|row| row.label.as_str()).collect::<Vec<_>>().join(" ");
             if cfg!(windows) {
                 for warning in [
-                    "project and container temp folder",
-                    "Private user folders, browser profiles, SSH and Switch files are blocked",
+                    "project, container temp, and allowed cache folders",
+                    "Other local files stay readable, except listed credentials, browsers, SSH and Switch",
                     ".git, .claude, .mcp.json, .vscode, .cargo",
+                    "Pre-existing hard links in the project pointing outside are not blocked",
                     "send what they read and accept connections",
                 ] {
                     assert!(text.contains(warning), "{text}");
@@ -2991,12 +2992,7 @@ fn disabling_auto_mode_resets_network_permission_and_demo_fork_shares_rules() {
     let session = st.native_session(id).unwrap();
     session.send("First prompt");
     wait(&mut st, "demo answer", |_| !session.is_running());
-    let prompt_id = session
-        .conversation()
-        .messages()
-        .iter()
-        .find_map(|m| m.id.clone())
-        .expect("saved user prompt id");
+    let prompt_id = session.conversation().messages().iter().find_map(|m| m.id.clone()).expect("saved user prompt id");
     let before_count = st.tabs.list.len();
     st.start_native_fork(id, &prompt_id, crate::opencode_chat::types::DraftText::default());
     assert_eq!(st.tabs.list.len(), before_count + 1);

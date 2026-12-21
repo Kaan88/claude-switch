@@ -735,11 +735,8 @@ impl NativeAgent {
             .iter()
             .map(|p| json!({"name": p.name, "kind": p.kind.name(), "baseUrl": p.base_url, "keyEnv": p.key_env}))
             .collect();
-        let outside_rules: Vec<Value> = self
-            .outside_sandbox_rules
-            .iter()
-            .map(|r| json!({"folder": r.folder, "pattern": r.pattern}))
-            .collect();
+        let outside_rules: Vec<Value> =
+            self.outside_sandbox_rules.iter().map(|r| json!({"folder": r.folder, "pattern": r.pattern})).collect();
         json!({
             "endpoints": endpoints, "rules": rules, "outsideSandboxRules": outside_rules,
             "autoWritable": self.auto_writable, "mcp": mcp,

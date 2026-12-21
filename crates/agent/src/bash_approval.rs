@@ -38,7 +38,14 @@ impl Scope {
         let cwd = cwd.canonicalize().map_err(|_| "The working folder is unavailable.")?;
         let sandbox = (rules.auto && !bash::outside(input))
             .then(|| Sandbox::for_folder_with_extra(&cwd, rules.auto_network, &rules.auto_writable));
-        Ok(Self { command, cwd, sandbox, was_auto: rules.auto, asked_with_network: rules.auto_network, policy_revision })
+        Ok(Self {
+            command,
+            cwd,
+            sandbox,
+            was_auto: rules.auto,
+            asked_with_network: rules.auto_network,
+            policy_revision,
+        })
     }
 
     pub fn with_revision(mut self, policy_revision: u64) -> Self {
@@ -282,22 +289,23 @@ mod tests {
         {
             let rules = shared_rules.read().unwrap();
             let mut p_app = parent.bash_approvals.as_ref().unwrap().lock().unwrap();
-            p_app.ready.insert(
-                "batch-1".into(),
-                Ready::ByAnswer(Scope::new_at(dir.path(), &rules, rev1, &batch_1).unwrap()),
-            );
-            p_app.ready.insert(
-                "batch-2".into(),
-                Ready::ByAnswer(Scope::new_at(dir.path(), &rules, rev1, &batch_2).unwrap()),
-            );
-            p_app.ready.insert(
-                "bg-1".into(),
-                Ready::ByRule(Scope::new_at(dir.path(), &rules, rev1, &bg_input).unwrap()),
-            );
-            subagent.bash_approvals.as_ref().unwrap().lock().unwrap().ready.insert(
-                "sub-1".into(),
-                Ready::ByRule(Scope::new_at(dir.path(), &rules, rev1, &sub_input).unwrap()),
-            );
+            p_app
+                .ready
+                .insert("batch-1".into(), Ready::ByAnswer(Scope::new_at(dir.path(), &rules, rev1, &batch_1).unwrap()));
+            p_app
+                .ready
+                .insert("batch-2".into(), Ready::ByAnswer(Scope::new_at(dir.path(), &rules, rev1, &batch_2).unwrap()));
+            p_app
+                .ready
+                .insert("bg-1".into(), Ready::ByRule(Scope::new_at(dir.path(), &rules, rev1, &bg_input).unwrap()));
+            subagent
+                .bash_approvals
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .ready
+                .insert("sub-1".into(), Ready::ByRule(Scope::new_at(dir.path(), &rules, rev1, &sub_input).unwrap()));
         }
 
         // First call in the batch launches BEFORE settings change -> succeeds at rev1.

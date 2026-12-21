@@ -349,7 +349,8 @@ fn find_path_in_line(line: &str) -> Option<String> {
         }
     }
     for token in line.split_whitespace() {
-        let cleaned = token.trim_matches(|c: char| matches!(c, '\'' | '"' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '.'));
+        let cleaned =
+            token.trim_matches(|c: char| matches!(c, '\'' | '"' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '.'));
         if looks_like_abs_path(cleaned) {
             return Some(cleaned.to_owned());
         }
@@ -367,18 +368,14 @@ fn looks_like_abs_path(s: &str) -> bool {
 
 fn folder_from_mentioned_path(raw: &str) -> String {
     let trimmed = raw.trim_end_matches(['\\', '/']);
+    let Some((parent, name)) = trimmed.rsplit_once(['\\', '/']) else {
+        return trimmed.to_owned();
+    };
     let path = std::path::Path::new(trimmed);
     // If the final segment looks like a filename with an extension (or an existing file), name its parent folder.
-    let is_file_like = path.is_file()
-        || path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| !n.starts_with('.') && n.contains('.'));
-    if is_file_like
-        && let Some(parent) = path.parent()
-        && parent.as_os_str().len() > 3
-    {
-        return parent.display().to_string();
+    let is_file_like = path.is_file() || (!name.starts_with('.') && name.contains('.'));
+    if is_file_like && parent.len() > 3 {
+        return parent.to_owned();
     }
     trimmed.to_owned()
 }
@@ -554,9 +551,8 @@ impl EndResult {
 pub(crate) mod tree {
     use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
     use std::process::{Child, Command, ExitStatus};
-    use std::sync::atomic::{AtomicBool, Ordering};
     #[cfg(test)]
-    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
@@ -570,7 +566,7 @@ pub(crate) mod tree {
     pub struct Tree {
         pgid: i32,
         owned: Mutex<Option<(Child, Registration)>>,
-        end_requested: AtomicBool,
+        end_requested: OnceLock<Result<(), String>>,
         drained: OnceLock<EndResult>,
         #[cfg(test)]
         terminate_calls: AtomicU32,
@@ -593,7 +589,7 @@ pub(crate) mod tree {
                 Tree {
                     pgid: child.id() as i32,
                     owned: Mutex::new(Some((child, registration))),
-                    end_requested: AtomicBool::new(false),
+                    end_requested: OnceLock::new(),
                     drained: OnceLock::new(),
                     #[cfg(test)]
                     terminate_calls: AtomicU32::new(0),
@@ -607,7 +603,7 @@ pub(crate) mod tree {
         /// Waits for the process, then ends what it left running.
         pub fn wait(&self) -> std::io::Result<i32> {
             loop {
-                if self.end_requested.load(Ordering::Acquire) {
+                if self.end_requested.get().is_some() {
                     return Err(std::io::Error::other("ended"));
                 }
                 {
@@ -653,31 +649,42 @@ pub(crate) mod tree {
 
         fn finish(&self, owned: &mut Option<(Child, Registration)>) -> Option<std::io::Result<ExitStatus>> {
             let (mut child, registration) = owned.take()?;
-            if !self.end_requested.swap(true, Ordering::AcqRel) {
+            let _ = self.end_requested.get_or_init(|| {
                 #[cfg(test)]
                 self.terminate_calls.fetch_add(1, Ordering::Relaxed);
                 // SAFETY: the group of a child that is not reaped yet, so the number is still its own.
                 unsafe { libc::killpg(self.pgid, libc::SIGKILL) };
                 let _ = child.kill();
-            }
+                Ok(())
+            });
             drop(registration);
             Some(child.wait())
         }
 
         /// Asks the process group to end without waiting. Idempotent.
         pub fn request_end(&self) -> Result<(), String> {
-            if self.end_requested.swap(true, Ordering::AcqRel) {
-                return Ok(());
-            }
-            #[cfg(test)]
-            self.terminate_calls.fetch_add(1, Ordering::Relaxed);
-            let mut owned = self.owned.lock().unwrap();
-            if let Some((child, _)) = owned.as_mut() {
-                // SAFETY: the group of a child that is not reaped yet, so the number is still its own.
-                unsafe { libc::killpg(self.pgid, libc::SIGKILL) };
-                let _ = child.kill();
-            }
-            Ok(())
+            self.end_requested
+                .get_or_init(|| {
+                    #[cfg(test)]
+                    self.terminate_calls.fetch_add(1, Ordering::Relaxed);
+                    let mut owned = self.owned.lock().unwrap();
+                    if let Some((child, _)) = owned.as_mut() {
+                        // SAFETY: the group of a child that is not reaped yet, so the number is still its own.
+                        let rc = unsafe { libc::killpg(self.pgid, libc::SIGKILL) };
+                        let pg_err = if rc != 0 {
+                            let err = std::io::Error::last_os_error();
+                            (err.raw_os_error() != Some(libc::ESRCH)).then(|| err.to_string())
+                        } else {
+                            None
+                        };
+                        let _ = child.kill();
+                        if let Some(err) = pg_err {
+                            return Err(err);
+                        }
+                    }
+                    Ok(())
+                })
+                .clone()
         }
 
         /// Ends the process group and reaps the leader once within `timeout`. Idempotent.
@@ -686,18 +693,31 @@ pub(crate) mod tree {
                 .get_or_init(|| {
                     #[cfg(test)]
                     self.drain_calls.fetch_add(1, Ordering::Relaxed);
-                    let _ = self.request_end();
+                    let term_res = self.request_end();
                     let Some((mut child, registration)) = self.owned.lock().unwrap().take() else {
-                        return EndResult::Ended;
+                        return match term_res {
+                            Ok(()) => EndResult::Ended,
+                            Err(e) => EndResult::TerminateFailed(e),
+                        };
                     };
                     drop(registration);
                     let deadline = Instant::now() + timeout;
                     loop {
                         match child.try_wait() {
-                            Ok(Some(_)) => return EndResult::Ended,
+                            Ok(Some(_)) => {
+                                return match term_res {
+                                    Ok(()) => EndResult::Ended,
+                                    Err(e) => EndResult::TerminateFailed(e),
+                                };
+                            }
                             Ok(None) => {
                                 if Instant::now() >= deadline {
-                                    return EndResult::TimedOut { active_processes: Some(1), child_reaped: false };
+                                    return match term_res {
+                                        Err(e) => EndResult::TerminateFailed(e),
+                                        Ok(()) => {
+                                            EndResult::TimedOut { active_processes: Some(1), child_reaped: false }
+                                        }
+                                    };
                                 }
                                 std::thread::sleep(Duration::from_millis(10));
                             }
@@ -716,7 +736,7 @@ pub(crate) mod tree {
 
         /// Whether the process still runs, leaving it unreaped.
         pub fn running(&self) -> bool {
-            !self.end_requested.load(Ordering::Acquire)
+            self.end_requested.get().is_none()
                 && self.owned.lock().unwrap().is_some()
                 && self.exited().ok() == Some(false)
         }
@@ -1181,11 +1201,7 @@ pub(crate) mod tree {
             let started = Instant::now();
             assert!(tree.request_end().is_ok());
             assert!(tree.request_end().is_ok());
-            assert!(
-                started.elapsed() < Duration::from_secs(1),
-                "request_end must not block: {:?}",
-                started.elapsed()
-            );
+            assert!(started.elapsed() < Duration::from_secs(1), "request_end must not block: {:?}", started.elapsed());
             assert_eq!(tree.terminate_calls.load(Ordering::Relaxed), 1);
             assert_eq!(tree.drain_calls.load(Ordering::Relaxed), 0);
 
@@ -1208,12 +1224,8 @@ pub(crate) mod tree {
 
         #[test]
         fn drain_reports_terminate_failure_accounting_failure_and_timeout() {
-            let term_err = drain_with_ops(
-                Duration::from_millis(20),
-                || Err("access denied".into()),
-                |_| Ok(true),
-                || Ok(0),
-            );
+            let term_err =
+                drain_with_ops(Duration::from_millis(20), || Err("access denied".into()), |_| Ok(true), || Ok(0));
             assert_eq!(term_err, EndResult::TerminateFailed("access denied".into()));
             assert!(term_err.error_message().unwrap().contains("access denied"));
 
@@ -1226,21 +1238,11 @@ pub(crate) mod tree {
             assert_eq!(acct_err, EndResult::CheckFailed("query failed".into()));
             assert!(acct_err.error_message().unwrap().contains("query failed"));
 
-            let active_timeout = drain_with_ops(
-                Duration::from_millis(25),
-                || Ok(()),
-                |_| Ok(true),
-                || Ok(2),
-            );
+            let active_timeout = drain_with_ops(Duration::from_millis(25), || Ok(()), |_| Ok(true), || Ok(2));
             assert_eq!(active_timeout, EndResult::TimedOut { active_processes: Some(2), child_reaped: true });
             assert!(active_timeout.error_message().unwrap().contains("2 active"));
 
-            let child_timeout = drain_with_ops(
-                Duration::from_millis(25),
-                || Ok(()),
-                |_| Ok(false),
-                || Ok(0),
-            );
+            let child_timeout = drain_with_ops(Duration::from_millis(25), || Ok(()), |_| Ok(false), || Ok(0));
             assert_eq!(child_timeout, EndResult::TimedOut { active_processes: Some(0), child_reaped: false });
             assert!(child_timeout.error_message().unwrap().contains("timed out"));
 
@@ -1423,7 +1425,9 @@ mod failure_note_tests {
             let rendered = hint.render(SandboxPlatform::Windows, false, false, false);
             assert!(rendered.contains("network access off") && !rendered.contains("outside_sandbox"), "{rendered}");
         }
-        assert!(classify_sandbox_exit(SandboxPlatform::Windows, true, 7, "curl: (7) Failed to connect", None).is_none());
+        assert!(
+            classify_sandbox_exit(SandboxPlatform::Windows, true, 7, "curl: (7) Failed to connect", None).is_none()
+        );
         assert!(
             classify_sandbox_exit(SandboxPlatform::Windows, false, 101, "error[E0425]: cannot find value `x`", None)
                 .is_none()

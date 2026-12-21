@@ -44,11 +44,8 @@ impl BudgetLimits {
     pub(crate) fn with_concurrency(total_phys: u64, max_concurrent: usize, per_slot_processes: u32) -> Self {
         let max_concurrent = max_concurrent.max(1);
         let quarter = total_phys / 4;
-        let headroom = if total_phys >= 6 * GIB {
-            quarter.max(MIN_HOST_HEADROOM_BYTES)
-        } else {
-            quarter.max(512 * MIB)
-        };
+        let headroom =
+            if total_phys >= 6 * GIB { quarter.max(MIN_HOST_HEADROOM_BYTES) } else { quarter.max(512 * MIB) };
         let available = total_phys.saturating_sub(headroom);
         let aggregate_memory = available.clamp(MIN_SLOT_MEMORY_BYTES, AGGREGATE_MEMORY_CAP_BYTES);
         let per_slot = (aggregate_memory / (max_concurrent as u64)).max(MIN_SLOT_MEMORY_BYTES);
@@ -153,8 +150,7 @@ pub(crate) fn global() -> &'static SandboxBudget {
 #[cfg(windows)]
 fn physical_memory_bytes() -> u64 {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    let mut status =
-        MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    let mut status = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
     // SAFETY: `status.dwLength` matches the exact struct size.
     if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 && status.ullTotalPhys > 0 {
         status.ullTotalPhys
@@ -183,7 +179,8 @@ mod tests {
                 assert!(b.host_headroom_bytes >= 4 * GIB, "must reserve >= 4 GiB headroom on {ram_gib} GiB");
             }
             assert!(
-                b.aggregate_memory_bytes + b.host_headroom_bytes <= total || b.aggregate_memory_bytes == MIN_SLOT_MEMORY_BYTES,
+                b.aggregate_memory_bytes + b.host_headroom_bytes <= total
+                    || b.aggregate_memory_bytes == MIN_SLOT_MEMORY_BYTES,
                 "aggregate + headroom exceeded physical RAM on {ram_gib} GiB: {b:?}"
             );
             assert!(
@@ -213,10 +210,8 @@ mod tests {
 
             drop(lease1);
             assert_eq!(budget.available_slots(), 1);
-            let lease3 = tokio::time::timeout(std::time::Duration::from_millis(200), budget.acquire())
-                .await
-                .unwrap()
-                .unwrap();
+            let lease3 =
+                tokio::time::timeout(std::time::Duration::from_millis(200), budget.acquire()).await.unwrap().unwrap();
             assert_eq!(lease3.per_slot_processes(), 128);
             assert_eq!(lease3.per_slot_memory_bytes(), lease2.per_slot_memory_bytes());
             drop(lease2);

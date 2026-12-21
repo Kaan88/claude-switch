@@ -78,8 +78,7 @@ impl ToolApproval<Loaded> for Policy {
                                     .to_owned(),
                             };
                         }
-                        if allowed || (rules.auto && self.unattended.is_none() && approvals.is_remembered(&scope))
-                        {
+                        if allowed || (rules.auto && self.unattended.is_none() && approvals.is_remembered(&scope)) {
                             approvals.ready.insert(r.id.clone(), crate::bash_approval::Ready::ByRule(scope));
                             return ApprovalDecision::Allow;
                         }

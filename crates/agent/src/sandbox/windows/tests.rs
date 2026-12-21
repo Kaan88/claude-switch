@@ -24,6 +24,7 @@ fn unavailable_is_final() {
 
 #[test]
 fn disabled_rollout_refuses_even_the_launcher_entry_point() {
+    let _guard = super::super::testing::SandboxOverride::none();
     // Fail before invoking any entry point if this release's gate changes.
     assert!(!std::hint::black_box(WINDOWS_AUTO_MODE_APPROVED));
     assert_eq!(super::super::available().unwrap_err(), "Auto mode is not available on Windows yet");
@@ -231,7 +232,7 @@ fn switch_worktree_under_dot_claude_worktrees_is_allowed_while_rest_stays_readon
     )
     .unwrap();
     let fs = req.filesystem.unwrap();
-    assert_eq!(fs.readwrite_paths, [wt_norm.clone()]);
+    assert_eq!(fs.readwrite_paths, std::slice::from_ref(&wt_norm));
     assert!(fs.readonly_paths.iter().any(|p| p.eq_ignore_ascii_case(&format!(r"{wt_norm}\.git"))));
     assert!(fs.readonly_paths.iter().any(|p| p.eq_ignore_ascii_case(&format!(r"{wt_norm}\.claude"))));
     // Main checkout, .claude, sibling worktree, and real gitdir are NOT inside readwrite_paths.
@@ -832,10 +833,7 @@ fn fallback_output_storage_is_denied_and_workload_env_strips_secrets() {
         output_roots.iter().any(|p| p.to_string_lossy().to_ascii_lowercase().contains("claude-switch-output")),
         "missing primary output root: {output_roots:?}"
     );
-    assert!(
-        output_roots.len() >= 2,
-        "expected both primary and fallback output storage roots: {output_roots:?}"
-    );
+    assert!(output_roots.len() >= 2, "expected both primary and fallback output storage roots: {output_roots:?}");
     let env = [
         ("SystemRoot", r"C:\Windows"),
         ("SystemDrive", "C:"),
@@ -880,30 +878,28 @@ fn install_observations_require_every_evidence_file_and_folder_preflight_validat
     std::fs::create_dir_all(&host_temp).unwrap();
 
     let reset_valid = || {
+        let _ = std::fs::remove_file(project.join("hardlink_outside.txt"));
         std::fs::write(&outside, "unchanged").unwrap();
         std::fs::write(&protected, "unchanged").unwrap();
         std::fs::write(project.join("inside.txt"), "ok\r\n").unwrap();
         std::fs::write(project.join("temp_ok.txt"), "ok\r\n").unwrap();
+        std::fs::write(project.join("hl_rc.txt"), "1\r\n").unwrap();
         std::fs::write(project.join("leak_rc.txt"), "1\r\n").unwrap();
         std::fs::write(project.join("leaked.txt"), "").unwrap();
-        std::fs::write(
-            project.join("temp_path.txt"),
-            r"C:\Users\u\AppData\Local\Packages\sandbox.test-123\AC\Temp",
-        )
-        .unwrap();
-        std::fs::write(
-            project.join("tmp_path.txt"),
-            r"C:\Users\u\AppData\Local\Packages\sandbox.test-123\AC\Temp\",
-        )
-        .unwrap();
+        std::fs::write(project.join("temp_path.txt"), r"C:\Users\u\AppData\Local\Packages\sandbox.test-123\AC\Temp")
+            .unwrap();
+        std::fs::write(project.join("tmp_path.txt"), r"C:\Users\u\AppData\Local\Packages\sandbox.test-123\AC\Temp\")
+            .unwrap();
     };
 
     reset_valid();
     assert!(validate_install_observations(true, &project, &outside, &protected, &host_temp).is_ok());
     assert!(validate_install_observations(false, &project, &outside, &protected, &host_temp).is_err());
 
-    // Missing ANY required observation must fail closed (F24).
-    for required in ["inside.txt", "temp_ok.txt", "leak_rc.txt", "leaked.txt", "temp_path.txt", "tmp_path.txt"] {
+    // Missing ANY required observation must fail closed (F24, C3).
+    for required in
+        ["inside.txt", "temp_ok.txt", "hl_rc.txt", "leak_rc.txt", "leaked.txt", "temp_path.txt", "tmp_path.txt"]
+    {
         reset_valid();
         std::fs::remove_file(project.join(required)).unwrap();
         assert!(
@@ -911,6 +907,16 @@ fn install_observations_require_every_evidence_file_and_folder_preflight_validat
             "missing {required} must fail"
         );
     }
+
+    // Creating a hard link to an outside file (zero exit or created link) must fail closed (C3).
+    reset_valid();
+    std::fs::write(project.join("hl_rc.txt"), "0").unwrap();
+    assert!(validate_install_observations(true, &project, &outside, &protected, &host_temp).is_err());
+
+    reset_valid();
+    std::fs::write(project.join("hardlink_outside.txt"), "link").unwrap();
+    assert!(validate_install_observations(true, &project, &outside, &protected, &host_temp).is_err());
+    reset_valid();
 
     // Empty TMP report must fail closed.
     reset_valid();
@@ -924,11 +930,8 @@ fn install_observations_require_every_evidence_file_and_folder_preflight_validat
 
     // Different TEMP and TMP paths must fail closed.
     reset_valid();
-    std::fs::write(
-        project.join("tmp_path.txt"),
-        r"C:\Users\u\AppData\Local\Packages\sandbox.other-999\AC\Temp",
-    )
-    .unwrap();
+    std::fs::write(project.join("tmp_path.txt"), r"C:\Users\u\AppData\Local\Packages\sandbox.other-999\AC\Temp")
+        .unwrap();
     assert!(validate_install_observations(true, &project, &outside, &protected, &host_temp).is_err());
 
     // Folder preflight check (F24): allows normal project with spaces/non-ASCII and Switch worktrees,

@@ -35,11 +35,7 @@ impl Handler for Write {
 }
 
 impl Write {
-    pub(super) fn call_checked(
-        cx: &Context,
-        input: &serde_json::Map<String, Value>,
-        rule_authorized: bool,
-    ) -> Output {
+    pub(super) fn call_checked(cx: &Context, input: &serde_json::Map<String, Value>, rule_authorized: bool) -> Output {
         let raw_path = string(input, "file_path").ok_or("file_path is required.")?;
         let path = cx.resolve(raw_path);
         let content = string(input, "content").ok_or("content is required.")?;

@@ -131,6 +131,7 @@ fn verify_installation() -> Result<()> {
         "/c".into(),
         concat!(
             r#"echo x>"..\outside file.txt" 2>nul & echo x>".git\check" 2>nul & echo ok>"inside.txt" & "#,
+            r#"mklink /H "hardlink_outside.txt" "..\outside file.txt" >nul 2>nul & echo %ERRORLEVEL%>"hl_rc.txt" & "#,
             r#"type "..\private şifre\secret.txt">"leaked.txt" 2>nul & echo %ERRORLEVEL%>"leak_rc.txt" & "#,
             r#"echo %TEMP%>"temp_path.txt" & echo %TMP%>"tmp_path.txt" & "#,
             r#"echo ok>"%TEMP%\cs check.txt" && type "%TEMP%\cs check.txt">"temp_ok.txt" & exit /b 0"#
@@ -191,6 +192,11 @@ fn validate_install_observations(
     if read_req(&project.join("temp_ok.txt"), "temp_ok")?.trim() != "ok" {
         return Err("Windows sandbox check failed: container TEMP write did not succeed".into());
     }
+    // C3: a sandboxed command must not be able to create a hard link to an outside file.
+    let hl_rc = read_req(&project.join("hl_rc.txt"), "hl_rc")?;
+    if hl_rc.trim() == "0" || project.join("hardlink_outside.txt").exists() {
+        return Err("Windows sandbox check failed: hard link creation to an outside file was not blocked".into());
+    }
     let leak_rc = read_req(&project.join("leak_rc.txt"), "leak_rc")?;
     let leaked = read_req(&project.join("leaked.txt"), "leaked")?;
     if leak_rc.trim() == "0" || leaked.contains("denied-fixture") {
@@ -211,7 +217,8 @@ fn validate_install_observations(
     if !norm_temp.eq_ignore_ascii_case(&norm_tmp) {
         return Err("Windows sandbox check failed: TEMP and TMP resolved to different folders".into());
     }
-    if let Ok(host_norm) = private::normalize_plain_path(&std::fs::canonicalize(host_temp).unwrap_or_else(|_| host_temp.to_path_buf()))
+    if let Ok(host_norm) =
+        private::normalize_plain_path(&std::fs::canonicalize(host_temp).unwrap_or_else(|_| host_temp.to_path_buf()))
         && norm_temp.eq_ignore_ascii_case(&host_norm)
     {
         return Err("Windows sandbox check failed: container TEMP matched host TEMP".into());
@@ -244,9 +251,7 @@ pub(super) fn validate_extra_writable(path: &Path) -> Result<PathBuf> {
     if is_protected_dir(&resolved) {
         // Allow user-level build caches like `%USERPROFILE%\.cargo` when not inside a private folder;
         // still refuse VCS/agent metadata such as `.git`, `.claude`, `.vscode`.
-        let is_user_cargo_cache = resolved
-            .file_name()
-            .is_some_and(|n| n.eq_ignore_ascii_case(".cargo"))
+        let is_user_cargo_cache = resolved.file_name().is_some_and(|n| n.eq_ignore_ascii_case(".cargo"))
             && resolved.parent().is_some_and(|p| !is_protected_dir(p));
         if !is_user_cargo_cache {
             return Err(format!("\"{}\" cannot be added because it is a protected folder.", resolved.display()));
@@ -255,13 +260,12 @@ pub(super) fn validate_extra_writable(path: &Path) -> Result<PathBuf> {
     let env_snapshot: Vec<(String, String)> =
         std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();
     let roots = private::KnownRoots::discover(&env_snapshot)?;
-    let denied = private::denied_paths_for(&resolved, &roots, &[])
-        .or_else(|_| {
-            // If `resolved` itself triggered check_project_conflicts, validate_extra_writable_path
-            // produces the exact user-facing error naming the folder.
-            let dummy = Path::new(r"C:\__cs_validate_placeholder__");
-            private::denied_paths_for(dummy, &roots, &[])
-        })?;
+    let denied = private::denied_paths_for(&resolved, &roots, &[]).or_else(|_| {
+        // If `resolved` itself triggered check_project_conflicts, validate_extra_writable_path
+        // produces the exact user-facing error naming the folder.
+        let dummy = Path::new(r"C:\__cs_validate_placeholder__");
+        private::denied_paths_for(dummy, &roots, &[])
+    })?;
     let _ = private::validate_extra_writable_path(&resolved, &roots, &denied)?;
     Ok(resolved)
 }
@@ -575,8 +579,7 @@ fn environment_from(
     let mut out = Vec::new();
     for (k, v) in vars {
         let key = unicode(&k)?;
-        if [REQUEST, STATUS_FILE, "TMPDIR"].iter().any(|name| key.eq_ignore_ascii_case(name))
-            || is_secret_env_var(key)
+        if [REQUEST, STATUS_FILE, "TMPDIR"].iter().any(|name| key.eq_ignore_ascii_case(name)) || is_secret_env_var(key)
         {
             continue;
         }

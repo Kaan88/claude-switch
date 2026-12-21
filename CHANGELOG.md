@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Native auto mode adds clear sandbox refusal hints (for protected metadata, network off, outside writes, and launch failures) so the model asks once to run outside the sandbox instead of retrying, and moves the auto mode toggle and unavailability status into both the tab menu and Settings › Native agent without blocking startup. Windows auto mode remains off pending disposable-VM verification.
+- Native auto mode adds structured, platform-accurate sandbox refusal reporting (shared across foreground, background, timeout hand-over, and preparation errors without letting untrusted command output recommend widening permissions), extra user-chosen writable build-cache folders in Settings › Native agent, separate "always run outside the sandbox" prefix rules created only from refusal cards (never for shells or interpreters), Switch worktree support under `.claude/worktrees/`, non-blocking bounded process-tree shutdown, and resetting network access when auto mode is switched off. Windows auto mode remains off pending disposable-VM verification.
 
 - On Windows, a successful key save refreshes open native tabs even if Credential Manager cannot immediately read the new key. Search keys follow the same save rule.
 

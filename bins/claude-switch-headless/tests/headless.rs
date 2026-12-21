@@ -376,8 +376,7 @@ fn the_mxc_helper_flag_reaches_the_locked_windows_launcher() {
     assert!(output.stdout.is_empty());
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(
-        err.contains("Auto mode is not available on Windows yet")
-            || err.contains("The launcher job was not confirmed"),
+        err.contains("Auto mode is not available on Windows yet") || err.contains("The launcher job was not confirmed"),
         "{err}"
     );
 }

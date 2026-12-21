@@ -371,16 +371,10 @@ pub(super) fn validate_extra_writable_path(extra: &Path, roots: &KnownRoots, den
     }
     for private in denied {
         if path_contains(private, &norm) {
-            return Err(format!(
-                "\"{}\" cannot be added because it is inside a private folder.",
-                extra.display()
-            ));
+            return Err(format!("\"{}\" cannot be added because it is inside a private folder.", extra.display()));
         }
         if path_contains(&norm, private) {
-            return Err(format!(
-                "\"{}\" cannot be added because it is a parent of a private folder.",
-                extra.display()
-            ));
+            return Err(format!("\"{}\" cannot be added because it is a parent of a private folder.", extra.display()));
         }
     }
     Ok(norm)
@@ -453,10 +447,7 @@ pub(super) fn normalize_plain_path(path: &Path) -> Result<String> {
 fn is_valid_deny_target(path: &str) -> bool {
     let bytes = path.as_bytes();
     // Must be below a local fixed drive root (`X:\something`), never a drive root or UNC/relative path.
-    bytes.len() > 3
-        && bytes[0].is_ascii_alphabetic()
-        && &bytes[1..3] == b":\\"
-        && drive_root(bytes[0]).is_some()
+    bytes.len() > 3 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == b":\\" && drive_root(bytes[0]).is_some()
 }
 
 fn deduplicate_and_prune(mut paths: Vec<String>) -> Vec<String> {

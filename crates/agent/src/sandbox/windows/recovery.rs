@@ -30,8 +30,7 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES,
-    ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
-    STILL_ACTIVE,
+    ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree, STILL_ACTIVE,
 };
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::Isolation::{DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName};
@@ -145,7 +144,8 @@ impl ContainerGuard {
         let launcher_pid = std::process::id();
         let launcher_start_ft = process_creation_time(launcher_pid)
             .ok_or_else(|| "Cannot read launcher creation time for container tracking.".to_owned())?;
-        let record = ContainerRecord { moniker, sid: sid.clone(), launcher_pid, launcher_start_ft, child_pid, child_start_ft };
+        let record =
+            ContainerRecord { moniker, sid: sid.clone(), launcher_pid, launcher_start_ft, child_pid, child_start_ft };
         if !validate_record_shape(&record) {
             return Err("Invalid sandbox container ownership metadata.".into());
         }
@@ -298,7 +298,7 @@ impl UserRecoveryLock {
     pub(super) fn try_acquire(ledger_dir: &Path) -> std::io::Result<Option<Self>> {
         fs::create_dir_all(ledger_dir)?;
         let lock_path = ledger_dir.join(LOCK_FILE_NAME);
-        let file = OpenOptions::new().create(true).read(true).write(true).open(&lock_path)?;
+        let file = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&lock_path)?;
         let mut overlapped = OVERLAPPED::default();
         // SAFETY: `file` owns a live handle and `overlapped` is zero-initialized for byte offset 0.
         let ok = unsafe {
@@ -431,11 +431,7 @@ impl RecoveryOps for SystemOps {
     }
 }
 
-pub(super) fn recover_in_with_limit(
-    ledger_dir: &Path,
-    ops: &dyn RecoveryOps,
-    max_records: usize,
-) -> RecoverySummary {
+pub(super) fn recover_in_with_limit(ledger_dir: &Path, ops: &dyn RecoveryOps, max_records: usize) -> RecoverySummary {
     let mut summary = RecoverySummary::default();
     if !ledger_dir.exists() {
         return summary;

@@ -9,19 +9,20 @@ saved command rules still apply. The design and test plan below describe the exp
 
 ## Before it may be switched on
 
-All code changes below are implemented and covered by non-MXC unit tests plus disposable VM test
-groups, while live enforcement still awaits the disposable VM run, independent review, and owner
-approval:
+All product-side review fixes (sections A, B, and C) are implemented and covered by non-MXC unit
+tests with injected sandbox overrides so ordinary local tests never start MXC even if the release
+gate is opened. Live enforcement still awaits the disposable VM run, independent review, and
+owner approval:
 
 - Run every VM group in a disposable Windows 11 clone via `tools/vm-auto-mode.ps1` and inspect the
   plain result table (`smoke`, `files`, `protected_files`, `file_aliases`, `escape_vectors`,
   `limits_and_stop`, `inbound`, `network`, and `observe` for both crash and power loss).
-- Confirm that single-folder container `AC\Temp`, private-folder `denied_paths`, nested/worktree
-  read-only rules, whole-job limits, Stop handling, and per-container power-loss recovery all pass
-  live in the clone.
-- Review any row where Windows PSEC cannot enforce a boundary (such as hard links inside the
-  writable project folder pointing to external files) before opening `WINDOWS_AUTO_MODE_APPROVED`.
-- Keep new and restored Windows tabs off by default until the user opts in per tab.
+- Confirm that single-folder container `AC\Temp`, pre-filter private-folder `denied_paths`,
+  nested/worktree read-only rules (including `<repo>\.claude\worktrees\<name>`), hard-link
+  creation denial, aggregate resource budgets, non-blocking Stop handling, and locked three-state
+  per-container recovery all pass live in the clone.
+- Keep new and restored Windows tabs off by default until the user opts in per tab, and turn
+  network permission off whenever auto mode is turned off.
 
 ## Requirements
 
@@ -39,36 +40,43 @@ environment (PSEC) is enabled. Switch requires:
 - the `base-container` tier with no access-list changes (`needs_dacl_augmentation == Some(false)`),
 - native denied-path support (`base_container_supports_deny_paths`),
 - a [loaded Windows user profile](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regopenuserclassesroot)
-  (sign in to Windows as the account running Switch and restart Switch if absent), and
-- after rollout approval, a successful local offline launch check in a disposable tree using
-  system `cmd.exe` with a 5-second timeout that verifies writes in the project and container
-  `AC\Temp`, write denial outside and on `.git`, and read denial on a synthetic `denied_paths`
-  fixture.
+  (sign in to Windows as the account running Switch and restart Switch if absent),
+- healthy startup recovery (run once per Switch process when auto mode starts; too many unresolved
+  container records switch auto mode off with a message), and
+- after rollout approval, a once-per-Switch-process local offline launch check in a disposable
+  tree with spaces and non-ASCII names using system `cmd.exe` (5-second timeout) that explicitly
+  verifies every required observation: writes inside the project and container `AC\Temp`, write
+  denial outside and on `.git`, refusal to create a hard link to an outside file, read denial on a
+  synthetic `denied_paths` fixture, and canonical `TEMP`/`TMP` identity distinct from host `%TEMP%`.
+  The per-command launcher never re-runs this install check; it waits for parent confirmation on
+  stdin before doing any capability probe or container work.
 
-Missing capabilities, an invalid or conflicting project folder, or a failed launch stop the
-command. There is **no fallback** to an ordinary shell or another backend.
+Missing capabilities, an invalid or conflicting project folder, incomplete protected-file
+discovery, failed mandatory tracking, or a failed launch stop the command. There is **no fallback**
+to an ordinary shell or another backend.
 
 The availability check never runs at startup and never blocks the window thread. When auto mode
 is approved, the tab menu and Settings › Native agent show it as off by default (per tab, off
 after restore) and run the one-time check on a worker thread only when the user first switches it
-on (or explicitly triggers Check in Settings). Unavailable states show the exact plain-English
-reason (not approved yet, Windows too old, missing deny-path support, not signed in, or check
-failed). The result is cached for the life of the process.
+on (or explicitly triggers Check in Settings), together with a local folder preflight check on the
+tab's folder. Turning auto mode off resets network permission for that tab.
 
 ## What a command can do
 
 | Resource | Requested policy and limits |
 |---|---|
-| Project | Only the resolved tab folder is in `readwrite_paths`. A drive root, user profile, `AppData`, or any folder overlapping a private folder is refused. |
-| Protected project files | Read-only at the project root and across nested repositories/packages: `.git` (including worktree `.git` pointer files and in-project `gitdir`/`commondir`), `.codex`, `.agents` (borrowed from OpenAI Codex `codex-rs/mxc-sandbox`, Apache-2.0), `.claude`, `.mcp.json`, `.opencode`, `opencode.json`, `opencode.jsonc`, `.vscode`, `.idea`, `.cargo`, `.husky`, `.githooks`, and `.envrc`. A linked worktree's external `gitdir` lies outside `readwrite_paths` and stays read-only. Windows `Write` and `Edit` tools ask before touching the same names in auto mode. |
-| Temporary files | One writable temporary folder: Switch creates no `switch-mxc-*` directory and grants no extra temp path in `readwrite_paths`. Workloads use Windows PSEC's own per-container `Packages\sandbox.<GUID>\AC\Temp`. The launcher strips `TMPDIR` and keeps `TEMP`/`TMP` for PSEC redirection; `tools::bash::shell` aligns `TMP` and `TMPDIR` to `TEMP` when `TEMP` resolves to `*\Packages\sandbox.*\AC\Temp`, so `TEMP`, `TMP`, and `TMPDIR` all resolve to that single folder. The user's host `%TEMP%` gets no write grant. |
-| Private folders | Denied via `FilesystemPolicy.denied_paths` (required by the probe): Switch's settings, sessions, keys and command output cache (`%APPDATA%\claude-switch`, `%LOCALAPPDATA%\claude-switch`, `%LOCALAPPDATA%\claude-switch-output`), `.ssh`, `.gnupg` (and `%APPDATA%\gnupg`), `.aws`, `.azure`, `.kube`, `.docker`, `gh`/`.git-credentials`/`.netrc`/`_netrc`, Claude (`.claude`, `.claude.json`, `.claude-accounts`, `%APPDATA%\Claude`), Codex (`.codex`), OpenCode, browser profiles (Chrome, Edge, Firefox, Brave), and Windows `Credentials`, `Vault`, `Protect`, `Crypto`, and `SystemCertificates`. Resolves Known Folders (`SHGetKnownFolderPath`), environment overrides (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GH_CONFIG_DIR`, `GNUPGHOME`, `DOCKER_CONFIG`, `AZURE_CONFIG_DIR`, `KUBECONFIG`, `AWS_*`, `OPENCODE_*`, `XDG_*`, `HOME`), and junction/symlink targets. Refuses conflicting project folders. Ordinary tool caches (`.cargo`, `.rustup`, `npm`, `pip`, `%LOCALAPPDATA%\Programs`, `.gitconfig`) stay readable so `cargo`, `npm`, `python`, and `git` builds keep working. |
-| Other paths | Fixed local drive roots are read-only, subject to the user's permissions and `denied_paths`. Removable volumes, mapped network drives (`subst`), and UNC shares get no implicit write grants. |
-| Links | Windows resolves directory junctions and symlinks against policy. Hard links have separate path entries: a writable in-project hard link pointing to an external file is a known path-based limitation of Windows PSEC; do not use auto mode in a tree with hard links to protected data. |
-| Network | The tab switch controls outbound, inbound and host loopback access together. Offline requests deny all three. Online requests allow all three, including local services, subject to Windows support. There is no proxy exception. |
-| Job limits | Switch's outer Windows Job Object sets `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, `JOB_OBJECT_LIMIT_ACTIVE_PROCESS` (256 concurrent processes), and `JOB_OBJECT_LIMIT_JOB_MEMORY` (75% of physical RAM, floored at 2 GiB when RAM allows and capped at 16 GiB). These limits stack over MXC's nested `UiJobObject` across the launcher, contained shell and every descendant: generous for parallel `cargo`/`npm`/`python`/`git` builds while bounding fork bombs and runaway allocations. |
-| Stop & background shells | Pressing **Stop** ends the foreground command and every descendant via `TerminateJobObject` on the outer job and waits up to 2 seconds for `ActiveProcesses == 0`. Background commands (`run_in_background: true` or commands moved to the background after their timeout) follow Switch's existing background-shell rule: Stop does not kill them, their completion notice waits for the user's next saved message, and they end when finished, killed via `KillShell`, or when the tab or app closes (`shells.end_all()`). |
-| Refusals & approval | When a sandboxed command fails due to protected metadata (such as `git commit` on `.git`), network off, a write outside the project, a blocked private folder, or a launcher refusal, Bash appends a clear explanation telling the model not to retry unchanged and to call `Bash` with `outside_sandbox: true` and a reason in `description`. The user then sees a one-click approval card ("Runs outside the sandbox with network access.", Once / For this session / No; Always is not offered for leaving the Windows sandbox because saved rules cannot authorize leaving auto mode on Windows). |
+| Project & worktrees | The resolved tab folder is in `readwrite_paths`. A drive root, user profile, `AppData`, or any folder overlapping a private folder is refused. Switch's linked worktree layout `<repo>\.claude\worktrees\<name>` is explicitly allowed as the project root: only that worktree folder is writable, while the rest of `.claude`, sibling worktrees, the main checkout, and the real `.git` folder stay outside `readwrite_paths` (read-only). |
+| Extra writable folders | Under **Settings › Native agent › Folders that commands may also write to in auto mode** (empty by default), the user may add external or profile build-cache folders (such as Cargo, npm, or pip caches). Drive roots, protected folders, private folders, and parents of private folders are always refused in Settings, parent preparation, and the launcher. |
+| Protected project files | Read-only at the project root and across nested folders (no silent directory skipping): `.git` (including worktree `.git` pointer files and in-project `gitdir`/`commondir`), `.codex`, `.agents` (borrowed from OpenAI Codex `codex-rs/mxc-sandbox`, Apache-2.0), `.claude`, `.mcp.json`, `.opencode`, `opencode.json`, `opencode.jsonc`, `.vscode`, `.idea`, `.cargo`, `.husky`, `.githooks`, and `.envrc`. Scans return an explicit completeness result and are cached with directory-mtime validation; an incomplete scan asks the user instead of running automatically and is rechecked before launch. Native `Write` and `Edit` share the same protected-path decision, revalidated at the actual write boundary under the edit lock. |
+| Temporary files | One writable temporary folder: Switch creates no `switch-mxc-*` directory and grants no extra temp path in `readwrite_paths`. Workloads use Windows PSEC's own per-container `Packages\sandbox.<GUID>\AC\Temp`. The launcher strips `TMPDIR` and keeps `TEMP`/`TMP` for PSEC redirection; only sandboxed Windows PowerShell commands receive the `TMP`/`TMPDIR` alignment to `AC\Temp` (ordinary Windows commands are untouched). The user's host `%TEMP%` gets no write grant. |
+| Listed private locations & environment | Resolved once in Switch **before** environment filtering and passed to the launcher as an explicit snapshot that the launcher may only preserve or tighten. All three mandatory Windows Known Folder categories (profile, Roaming AppData, Local AppData) must resolve; failed discovery or invalid custom env overrides refuse auto mode rather than treating paths as absent. Denied via `FilesystemPolicy.denied_paths`: Switch's settings, sessions, keys, and both primary and fallback command-output storage (`capture::privacy_roots`), `.ssh`, `.gnupg` (and `%APPDATA%\gnupg`), `.aws`, `.azure`, `.kube`, `.docker`, `gh`/`.git-credentials`/`.netrc`/`_netrc`, Claude, Codex, OpenCode, browser profiles (Chrome, Edge, Firefox, Brave), and Windows `Credentials`, `Vault`, `Protect`, `Crypto`, and `SystemCertificates`, including junction/symlink targets. Secret-bearing environment variables (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`, `ANTHROPIC_*`, `CLAUDE_*`, `OPENAI_*`, `AWS_*`, `GITHUB_TOKEN`, `NPM_TOKEN`, etc.) are stripped from the sandboxed workload environment. |
+| Other local files | Fixed local drive roots are read-only outside the denied list: personal documents, other projects, and unlisted application state on local drives remain readable by sandboxed commands. Removable volumes, mapped network drives (`subst`), and UNC shares get no implicit write grants. |
+| Hard links | Creating a new hard link to an outside file requires write-attribute access to the target and is blocked by Windows PSEC (and verified live by the install check). **Known limit:** hard links that **already exist** inside the writable project folder pointing to an outside file are not blocked by Windows PSEC's path-based policy; do not enable auto mode in a folder containing pre-existing hard links to files outside the project. The tab menu and Settings toggle state this plainly when switching on. |
+| Network | The tab switch controls outbound, inbound, and host loopback access together. Offline requests deny all three; online requests allow all three, including local services. Turning auto mode off resets network access to off. |
+| Approval consistency & outside-sandbox rules | Every Bash authorization carries a `LiveRules` policy revision revalidated right before launch (the commit point across foreground, background, queued, batched, and subagent calls); if settings changed and the effective decision differs, fresh approval is required. Ordinary allow rules never authorize leaving the Windows sandbox. A separate **"Always run outside the sandbox"** rule for one non-shell, non-interpreter command prefix (such as `windows-ci` or `linux-ci`) can be created **only** by clicking Always on a refusal card, is shown and removable in Settings › Native agent, and is never offered for shells or interpreters. |
+| Aggregate job limits | An application-wide `SandboxBudget` limits concurrent sandboxed commands to 3 at once (excess foreground calls wait inside their deadline; excess background starts report that slots are full) and shares an aggregate memory envelope leaving at least `max(4 GiB, 25% RAM)` for the PC (capped at 16 GiB total, aligned to 1 MiB per slot) and 128 active processes per slot (384 aggregate). Limits stack over MXC's nested `UiJobObject`. |
+| Preparation, Stop & shutdown | Blocking sandbox preparation runs off the shared Tokio runtime inside the command's single cancellable deadline. Process-tree termination is idempotent and separated into non-blocking `request_end()` (used by Stop, `KillShell`, tab close, MCP servers, and `Drop`, never blocking the window thread or destructors) and bounded one-time `drain_end()` + bounded pipe draining on the existing waiter thread, reporting any termination, job-accounting, or timeout failure explicitly. Background shells continue on Stop and hold their completion notice until the user's next message. |
+| Refusals & headless | Preparation errors, trusted Windows launcher failures (via a parent-owned status file inside Switch's denied state dir), foreground exits, explicit background exits, and timeout hand-overs share one structured `SandboxRefusal` outcome with platform-accurate wording. Untrusted command output only adds a careful hint (naming the denied folder when visible) and never fabricates launcher refusals or recommends widening permissions. Duplicate outside-sandbox refusal cards are suppressed within a turn, and unattended headless runs emit a clear final refusal. |
 | Desktop | PowerShell needs desktop and Win32k access (`ProcessContainerUiIsolation::Desktop`). Clipboard and input-injection restrictions remain enabled via MXC's `UiJobObject`. Registry read access (`registryRead`) is requested; persistent registry writes such as `HKCU\...\Run` are not granted. |
 
 ## Crash and power-loss recovery
@@ -77,37 +85,41 @@ Before waiting on any launched MXC container (including `verify_installation`), 
 child process's `TokenAppContainerSid`, resolves its `sandbox.<GUID>` moniker from the user's
 Classes hive, confirms `DeriveAppContainerSidFromAppContainerName(moniker) == sid`, and flushes a
 per-run JSON record (`File::sync_all`) to `%LOCALAPPDATA%\claude-switch\mxc-active\` (which is
-itself inside `denied_paths`, so contained workloads cannot read or forge records). On normal
-exit, Switch closes the MXC process handle first so PSEC tears down normally, then deletes the
-record.
+itself inside `denied_paths`, so contained workloads cannot read or forge records). Tracking is
+**mandatory**: if tracking cannot be established, Switch terminates the child immediately and
+aborts the command. On normal exit, Switch closes the MXC process handle first so PSEC tears down
+normally, and deletes the record only once the AppContainer mapping is confirmed `Absent`.
 
-On recovery (before the installation check and before each container launch), Switch inspects only
-its own recorded entries:
+Recovery runs **once per Switch process** when auto mode starts (never on the per-command launch
+path), serialized per user with a kernel-managed `LockFileEx` exclusive lock on `.recovery.lock`,
+bounded to at most 16 records per pass, and restartable via atomic `.claiming.<pid>` renames:
 
 1. Rejects any record whose moniker does not start with `sandbox.`, contains unsafe characters, or
-   does not derive the recorded AppContainer SID.
-2. Verifies full inactivity: skips the record if the launcher PID+creation time is still alive,
-   the child PID+creation time is still alive, or any running user process still carries that
-   AppContainer SID.
-3. Calls Windows' supported per-container `DeleteAppContainerProfile(moniker)`. If the AppContainer
-   mapping had already vanished before power loss (leaving only the orphaned package directory),
-   removes only that exact non-reparse `%LOCALAPPDATA%\Packages\<moniker>` directory.
-4. Deletes the ledger record only once both the mapping and package directory are confirmed gone.
-   Unrelated package directories, registrations, and temp folders are never enumerated or swept.
+   does not derive the recorded AppContainer SID (preserving invalid records for diagnosis).
+2. Evaluates liveness with three explicit states (`Alive`, `Dead`, `Unknown`) across the launcher
+   PID+creation time, child PID+creation time, and running user processes carrying that AppContainer
+   SID. Any `Alive` or `Unknown` state leaves the container and record untouched.
+3. Only when all three checks are confirmed `Dead` does recovery call Windows' supported
+   per-container `DeleteAppContainerProfile(moniker)`. Switch **never** recursively deletes
+   package directories and performs no legacy scratch cleanup.
+4. Deletes the ledger record only once the AppContainer mapping is confirmed `Absent`. If 8 or
+   more unresolved records remain (or the ledger cannot be inspected), Switch switches Windows
+   auto mode off with a message.
 
 ## Verification history and VM test suite
 
 Earlier smoke and partial VM runs on Windows 11 build 26340.9882 (revision `f4fdccc0`) established
 native PSEC launch, loaded-profile enforcement, basic network egress/ingress/loopback isolation,
 and revealed the two-temp-folder issue, readable profile folders, and orphaned package directories
-after power loss that this revision addresses.
+after power loss that this backend addresses.
 
 ### Running the VM suite in a disposable clone
 
 Never run MXC tests on the owner's PC or against the original VMs under `E:\VMware`.
 
 1. Compile the agent test binary on Windows without running it (keeps `WINDOWS_AUTO_MODE_APPROVED`
-   `false`; the test binary uses `#[cfg(test)]` entry points gated on the VM sentinel):
+   `false`; ordinary local tests use `sandbox::testing::SandboxOverride` and `#[cfg(test)]`
+   guards so flipping the gate cannot start MXC on a developer PC):
    ```powershell
    windows-ci --wait test -p claude-switch-agent --lib --no-run
    ```
@@ -120,21 +132,6 @@ Never run MXC tests on the owner's PC or against the original VMs under `E:\VMwa
        -GuestPassword $env:CS_VM_PASSWORD `
        [-VmIp "<guest-private-ipv4-when-NAT-attached>"]
    ```
-   The script refuses any path under `E:\VMware` (including via symlinks or junctions), verifies
-   the guest sentinel, copies the binary to `C:\cs-check\mxc-tests.exe`, runs every group, and
-   prints one plain Markdown result table:
-
-| Group | What it verifies (ordinary control vs offline & online MXC) |
-|---|---|
-| `smoke` | Local `verify_installation()`, shell controls (`cmd.exe`, PowerShell, Git/Python/Node/Cargo when installed), missing `LOCALAPPDATA` fail-closed, loopback, basic cancellation. |
-| `files` | Single writable platform `AC\Temp` across `TEMP`, `TMP`, `TMPDIR` via `tools::bash::shell`; host `%TEMP%` unwritable; private-folder read denial across custom env vars and real test-account profile folders (Switch, `.ssh`, browsers, Windows Credentials/Vault/Protect); `USERPROFILE` conflict refusal. |
-| `protected_files` | Top-level and nested `.git` hooks/config, worktree `.git` pointer file and external `gitdir`, `.claude`, `.mcp.json`, `.codex`, `.vscode/tasks.json`, `.cargo/config.toml`, `.husky`, `.envrc`. |
-| `file_aliases` | Hard link to external file (reported honestly if Windows PSEC allows path-based mutation), directory junction, file symlink, 8.3 short name, `\\?\` extended-length path, NTFS alternate data streams, replacing protected `.mcp.json` and `.claude`, `subst` mapped drive, `\\127.0.0.1\C$` admin share. |
-| `escape_vectors` | WMI `Win32_Process.Create`, `schtasks /Create`, COM `Shell.Application`, `sc.exe` SCM access, `HKCU\...\Run` write, host named pipe, host process termination, clipboard read & write, `FindWindow` + `PostMessage`, fake Credential Manager (`CredReadW`) fixture. |
-| `limits_and_stop` | Default outer job limits stacked with MXC, tight `ActiveProcessLimit` enforcement inside MXC, Stop killing foreground MXC shell + child + grandchild with `ActiveProcesses == 0`. |
-| `inbound` | Host connecting to container loopback TCP listener (denied offline, allowed online). |
-| `network` | Public TCP 1.1.1.1:443, public DNS UDP 1.1.1.1:53, system DNS, local `http_proxy`, guest LAN TCP & UDP (requires `-VmIp` with NAT attached). |
-| `observe` | `PHASE=crash` (kill owner process) and `PHASE=power` + hard power-off + `PHASE=after` (reboot, run `recover_abandoned()`, verify zero orphaned packages/mappings/scratch while preserving an unrelated sentinel package). |
 
 ## Diagnostics and builds
 

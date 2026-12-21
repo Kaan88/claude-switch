@@ -2057,7 +2057,7 @@ mod tests {
         assert!(!status.exists(), "launcher status file must be consumed and deleted");
         let note = b.sandbox_refusal_note().expect("trusted launcher refusal recorded");
         assert!(note.contains("Windows sandbox launcher") && note.contains("ProcessContainer could not start"));
-        let notice = crate::news::message(&[b.clone()], false, &Scan::default());
+        let notice = crate::news::message(std::slice::from_ref(&b), false, &Scan::default());
         assert!(notice.as_concat_text().contains("Windows sandbox launcher"), "{}", notice.as_concat_text());
         // Unsandboxed commands never attach a sandbox refusal note.
         let (shells2, plain, _) = running();

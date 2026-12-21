@@ -941,10 +941,13 @@ fn auto_mode_rows_for(
         }
         Availability::Unchecked => match active_native {
             Some((auto, _)) => {
-                rows.push(
-                    Row::toggle(AUTO_TAB, "Auto mode for this tab", auto)
-                        .help("Off by default and off after restore. Switching it on runs a one-time sandbox check."),
-                );
+                let help = if cfg!(windows) {
+                    "Off by default and off after restore. Switching it on runs a one-time sandbox check. \
+                     Pre-existing hard links in the project pointing outside are not blocked."
+                } else {
+                    "Off by default and off after restore. Switching it on runs a one-time sandbox check."
+                };
+                rows.push(Row::toggle(AUTO_TAB, "Auto mode for this tab", auto).help(help));
             }
             None => {
                 rows.push(Row::action(AUTO_TAB, "Off by default per tab; switch on in a tab’s ⋯ menu", "Check"));
@@ -952,10 +955,13 @@ fn auto_mode_rows_for(
         },
         Availability::Ready => match active_native {
             Some((auto, network)) => {
-                rows.push(
-                    Row::toggle(AUTO_TAB, "Auto mode for this tab", auto)
-                        .help("Runs commands in a sandbox without asking. Off by default and off after restore."),
-                );
+                let help = if cfg!(windows) {
+                    "Runs commands in a sandbox without asking. Off by default and off after restore. \
+                     Pre-existing hard links in the project pointing outside are not blocked."
+                } else {
+                    "Runs commands in a sandbox without asking. Off by default and off after restore."
+                };
+                rows.push(Row::toggle(AUTO_TAB, "Auto mode for this tab", auto).help(help));
                 if auto {
                     rows.push(
                         Row::toggle(AUTO_NETWORK_TAB, "Allow network access in auto mode", network)

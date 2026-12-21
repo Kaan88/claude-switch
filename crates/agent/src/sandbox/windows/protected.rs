@@ -70,9 +70,11 @@ impl Default for WalkBounds {
     }
 }
 
+type StampList = Vec<(PathBuf, Option<SystemTime>)>;
+
 struct CachedScan {
     paths: Vec<String>,
-    stamps: Vec<(PathBuf, Option<SystemTime>)>,
+    stamps: StampList,
     collected_at: Instant,
 }
 
@@ -195,15 +197,10 @@ pub(super) fn collect_protected_paths_with_bounds(cwd: &Path, bounds: WalkBounds
 }
 
 fn stamps_unchanged(stamps: &[(PathBuf, Option<SystemTime>)]) -> bool {
-    stamps.iter().all(|(path, expected)| {
-        fs::symlink_metadata(path).ok().map(|m| m.modified().ok()) == Some(*expected)
-    })
+    stamps.iter().all(|(path, expected)| fs::symlink_metadata(path).ok().map(|m| m.modified().ok()) == Some(*expected))
 }
 
-fn collect_with_bounds(
-    cwd: &Path,
-    bounds: WalkBounds,
-) -> std::result::Result<(Vec<String>, Vec<(PathBuf, Option<SystemTime>)>), String> {
+fn collect_with_bounds(cwd: &Path, bounds: WalkBounds) -> std::result::Result<(Vec<String>, StampList), String> {
     let cwd_norm = normalize_plain_path(cwd)?;
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -230,17 +227,7 @@ fn collect_with_bounds(
     let mut nested_added = 0usize;
     let mut visited_dirs = HashSet::new();
     visited_dirs.insert(cwd.to_path_buf());
-    walk_nested(
-        cwd,
-        &cwd_norm,
-        0,
-        bounds,
-        &mut visited,
-        &mut nested_added,
-        &mut visited_dirs,
-        &mut stamps,
-        &mut push,
-    )?;
+    walk_nested(cwd, &cwd_norm, 0, bounds, &mut visited, &mut nested_added, &mut visited_dirs, &mut stamps, &mut push)?;
     Ok((out, stamps))
 }
 
@@ -259,8 +246,7 @@ fn walk_nested(
     let dir_meta =
         fs::symlink_metadata(dir).map_err(|_| format!("Cannot inspect project directory '{}'.", dir.display()))?;
     stamps.push((dir.to_path_buf(), dir_meta.modified().ok()));
-    let entries =
-        fs::read_dir(dir).map_err(|_| format!("Cannot read project directory '{}'.", dir.display()))?;
+    let entries = fs::read_dir(dir).map_err(|_| format!("Cannot read project directory '{}'.", dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|_| format!("Cannot list entries in '{}'.", dir.display()))?;
         if *visited >= bounds.max_entries {
@@ -270,9 +256,8 @@ fn walk_nested(
             ));
         }
         *visited += 1;
-        let kind = entry
-            .file_type()
-            .map_err(|_| format!("Cannot determine file type for '{}'.", entry.path().display()))?;
+        let kind =
+            entry.file_type().map_err(|_| format!("Cannot determine file type for '{}'.", entry.path().display()))?;
         let name = entry.file_name();
         let path = entry.path();
         if is_protected_name(&name) {

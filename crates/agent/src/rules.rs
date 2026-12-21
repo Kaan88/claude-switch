@@ -370,9 +370,8 @@ impl Rules {
                 commands.iter().all(|words| self.commands.iter().any(|prefix| starts_with(shell, words, prefix)))
             }
             "Write" | "Edit" => {
-                let Some(rel) = input["file_path"]
-                    .as_str()
-                    .and_then(|p| check_unprotected_project_write(cwd, p, self.auto).ok())
+                let Some(rel) =
+                    input["file_path"].as_str().and_then(|p| check_unprotected_project_write(cwd, p, self.auto).ok())
                 else {
                     return false;
                 };

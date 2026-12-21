@@ -233,9 +233,7 @@ impl Context {
         if let Ok(meta) = std::fs::symlink_metadata(resolved_path)
             && meta.file_type().is_symlink()
         {
-            return Err(format!(
-                "{raw_path} is a symbolic link and cannot be modified without explicit approval."
-            ));
+            return Err(format!("{raw_path} is a symbolic link and cannot be modified without explicit approval."));
         }
         Ok(String::new())
     }
@@ -578,10 +576,10 @@ impl ToolProvider<Loaded> for Tools {
                 return Err("The tool was stopped before it ran.".into());
             }
             match tool_name.as_str() {
-                "Write" => write::Write::call_checked(&cx, &input, rule_write)
-                    .map(|text| vec![ContentBlock::text(text)]),
-                "Edit" => edit::Edit::call_checked(&cx, &input, rule_write)
-                    .map(|text| vec![ContentBlock::text(text)]),
+                "Write" => {
+                    write::Write::call_checked(&cx, &input, rule_write).map(|text| vec![ContentBlock::text(text)])
+                }
+                "Edit" => edit::Edit::call_checked(&cx, &input, rule_write).map(|text| vec![ContentBlock::text(text)]),
                 _ => handler.content(&cx, &input),
             }
         })

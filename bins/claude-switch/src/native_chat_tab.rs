@@ -384,10 +384,7 @@ impl AppState {
                 if claude_switch_agent::rules::is_shell_or_interpreter_prefix(&pattern) {
                     continue;
                 }
-                let rule = claude_switch_core::config::NativeOutsideRule {
-                    folder: Some(folder.to_owned()),
-                    pattern,
-                };
+                let rule = claude_switch_core::config::NativeOutsideRule { folder: Some(folder.to_owned()), pattern };
                 if !self.config.native_agent.outside_sandbox_rules.contains(&rule) {
                     self.config.native_agent.outside_sandbox_rules.push(rule);
                     added = true;
@@ -1945,10 +1942,13 @@ fn auto_menu(
         vec![Item::new(NATIVE_AUTO, "Auto mode runs sandboxed commands without asking").checked(auto).sep()];
     if cfg!(windows) {
         items.extend([
-            Item::new(100_040, "Commands can write only in the project and container temp folder.").enabled(false),
+            Item::new(100_040, "Commands can write only in the project, container temp, and allowed cache folders.")
+                .enabled(false),
             Item::new(100_041, "Other local files stay readable, except listed credentials, browsers, SSH and Switch.")
                 .enabled(false),
             Item::new(100_042, "Project metadata (.git, .claude, .mcp.json, .vscode, .cargo) stays read-only.")
+                .enabled(false),
+            Item::new(100_044, "Pre-existing hard links in the project pointing outside are not blocked.")
                 .enabled(false),
         ]);
     } else {
