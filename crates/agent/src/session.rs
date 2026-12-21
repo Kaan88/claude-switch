@@ -30,6 +30,8 @@ use crate::store::{Loaded, Observer, Store};
 use crate::tools::{Context, Tools};
 
 mod autonomy;
+#[cfg(any(test, feature = "fake"))]
+pub use autonomy::AdmittedCall;
 pub use autonomy::Review;
 pub(crate) use autonomy::{Caller, Calls, RESERVED};
 
