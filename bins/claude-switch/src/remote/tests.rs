@@ -1,0 +1,186 @@
+use std::net::Ipv4Addr;
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+use serde_json::{Value, json};
+
+use super::auth::{Access, unix_now};
+use super::*;
+
+const JWK_A: &[u8] = include_bytes!("fixtures/key-a.json");
+const JWK_B: &[u8] = include_bytes!("fixtures/key-b.json");
+const KEY_A: &str = include_str!("fixtures/key-a.test-private");
+const KEY_B: &str = include_str!("fixtures/key-b.test-private");
+
+fn settings(port: u16) -> Remote {
+    Remote {
+        port: port.to_string(),
+        hostname: "switch.example.test".into(),
+        team_domain: "team.cloudflareaccess.com".into(),
+        audience: "switch-app".into(),
+        ..Remote::default()
+    }
+}
+
+fn claims(endpoint: &Endpoint, exp: u64) -> Value {
+    json!({"iss": endpoint.issuer, "aud": [endpoint.audience], "exp": exp, "nbf": unix_now() - 1})
+}
+
+fn token(kid: &str, key: &str, claims: &Value) -> String {
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = Some(kid.into());
+    let key = STANDARD.decode(key.trim()).unwrap();
+    encode(&header, claims, &EncodingKey::from_rsa_der(&key)).unwrap()
+}
+
+#[test]
+fn default_is_off_and_never_binds_and_errors_leave_the_port_available() {
+    let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let mut service = Service::default();
+    let mut settings = settings(port);
+    assert!(!settings.enabled);
+    assert_eq!(Remote::default().port, "47615");
+    service.configure(&settings, true);
+    assert!(service.server.is_none());
+    let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+    settings.enabled = true;
+    service.configure(&settings, true);
+    assert!(service.error.is_some());
+    assert!(service.server.is_none());
+    drop(probe);
+    service.stop();
+    service.configure(&settings, true);
+    assert!(service.server.is_some());
+    assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err());
+    settings.enabled = false;
+    service.configure(&settings, true);
+    assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok());
+
+    settings.enabled = true;
+    for port in ["0", "65536", "nope"] {
+        settings.port = port.into();
+        service.configure(&settings, true);
+        assert!(service.error.is_some());
+        assert!(service.server.is_none());
+    }
+}
+
+#[tokio::test]
+async fn verifies_access_assertions_and_rotates_keys() {
+    let endpoint = Endpoint::read(&settings(47615)).unwrap();
+    let access = Access::fixture(&endpoint, &[JWK_A, JWK_B]);
+    let now = unix_now();
+    let good = claims(&endpoint, now + 120);
+    assert_eq!(access.expires(&token("key-a", KEY_A, &good)).await, Some(now + 120));
+    assert!(access.expires(&token("key-a", KEY_B, &good)).await.is_none());
+    for (field, value) in [
+        ("iss", json!("https://other.cloudflareaccess.com")),
+        ("iss", json!([endpoint.issuer])),
+        ("aud", json!(["another-app"])),
+        ("exp", json!(now - 20)),
+        ("nbf", json!(now + 120)),
+        ("nbf", Value::Null),
+    ] {
+        let mut invalid = good.clone();
+        invalid[field] = value;
+        assert!(access.expires(&token("key-a", KEY_A, &invalid)).await.is_none(), "{field}");
+    }
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let none = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","kid":"key-a"}"#);
+    let body = URL_SAFE_NO_PAD.encode(good.to_string());
+    assert!(access.expires(&format!("{none}.{body}.")).await.is_none());
+    let mut header = Header::new(Algorithm::HS256);
+    header.kid = Some("key-a".into());
+    let hs256 = encode(&header, &good, &EncodingKey::from_secret(b"synthetic test-only HS256 key").unwrap()).unwrap();
+    assert!(access.expires(&hs256).await.is_none());
+    access.allow_refresh().await;
+    assert_eq!(access.expires(&token("key-b", KEY_B, &good)).await, Some(now + 120));
+    assert!(access.expires(&token("key-a", KEY_A, &good)).await.is_none());
+}
+
+#[tokio::test]
+async fn protects_http_routes_and_tears_down_the_stream_and_listener() {
+    use std::time::Duration;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    assert_eq!(addr.ip(), Ipv4Addr::LOCALHOST);
+    let endpoint = Endpoint::read(&settings(addr.port())).unwrap();
+    let access = Access::fixture(&endpoint, &[JWK_A]);
+    let (stop, shutdown) = oneshot::channel();
+    let task = tokio::spawn(http::serve(
+        listener,
+        endpoint.host.clone(),
+        access,
+        "test-server".into(),
+        Arc::new(ArrayQueue::new(1)),
+        shutdown,
+    ));
+    let bearer = token("key-a", KEY_A, &claims(&endpoint, unix_now() + 60));
+    let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(8)).build().unwrap();
+    for path in ["/", "/style.css", "/app.js", "/tabs", "/tabs/1", "/events", "/unknown"] {
+        let response = client.get(format!("http://{addr}{path}")).header("Host", &endpoint.host).send().await.unwrap();
+        assert_eq!(response.status(), 403, "{path}");
+        assert!(response.bytes().await.unwrap().is_empty());
+    }
+    let response =
+        client.get(format!("http://{addr}/")).header("Cf-Access-Jwt-Assertion", &bearer).send().await.unwrap();
+    assert_eq!(response.status(), 403);
+    let response = client
+        .post(format!("http://{addr}/tabs"))
+        .header("Host", &endpoint.host)
+        .header("Cf-Access-Jwt-Assertion", &bearer)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 405);
+    assert_eq!(response.headers()["allow"], "GET");
+    let response = client
+        .get(format!("http://{addr}/"))
+        .header("Host", &endpoint.host)
+        .header("Cf-Access-Jwt-Assertion", &bearer)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(response.headers()["content-security-policy"].to_str().unwrap().contains("default-src 'none'"));
+    assert!(response.text().await.unwrap().contains("Claude Switch"));
+
+    let expires = unix_now() + 3;
+    let bearer = token("key-a", KEY_A, &claims(&endpoint, expires));
+    let mut stream = client
+        .get(format!("http://{addr}/events"))
+        .header("Host", &endpoint.host)
+        .header("Cf-Access-Jwt-Assertion", &bearer)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stream.status(), 200);
+    assert!(stream.chunk().await.unwrap().is_some());
+    assert!(stream.chunk().await.unwrap().is_none());
+    assert!(unix_now() >= expires);
+    drop(stop);
+    task.await.unwrap();
+    assert!(TcpListener::bind(addr).is_ok());
+}
+
+#[test]
+fn slow_and_restarted_readers_resync_replayable_readers_catch_up() {
+    let mut events = events::Events::new("new".into());
+    for _ in 0..32 {
+        events.changed();
+    }
+    let stale = events.cursor("new:1");
+    let (number, event) = events.next(stale).unwrap();
+    assert_eq!(number, 32);
+    assert!(event.contains("event: snapshot"));
+    assert!(events.next(events.cursor("old:32")).unwrap().1.contains("event: snapshot"));
+    assert!(events.next(Some(99)).unwrap().1.contains("event: snapshot"));
+    assert!(events.next(Some(32)).is_none());
+    let (number, event) = events.next(Some(30)).unwrap();
+    assert_eq!(number, 31);
+    assert!(event.contains("event: update"));
+}

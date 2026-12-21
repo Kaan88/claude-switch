@@ -57,6 +57,13 @@ impl Preparing {
 }
 
 impl Port for Preparing {
+    fn remote_parent(&self) -> Option<crate::remote::Parent> {
+        match &*self.state.lock().unwrap() {
+            State::Ready(port) => port.remote_parent(),
+            _ => None,
+        }
+    }
+
     fn native_endpoint(&self, pending: bool) -> Option<claude_switch_core::config::Endpoint> {
         self.meter.submission_endpoint(pending)
     }

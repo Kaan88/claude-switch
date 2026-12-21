@@ -266,6 +266,7 @@ pub struct ViewGroup {
 pub struct AppState {
     pub source: Source,
     pub config: Config,
+    pub(crate) remote: crate::remote::Service,
     config_baseline: Config,
     pub config_damaged: bool,
     /// A save of the settings under way on the writer thread (`save_config`).
@@ -658,6 +659,7 @@ impl AppState {
             mcp_servers: Default::default(),
             native_page: Default::default(),
             native_lives: Default::default(),
+            remote: Default::default(),
             #[cfg(test)]
             test_gather_delay: None,
             native_forks: Default::default(),

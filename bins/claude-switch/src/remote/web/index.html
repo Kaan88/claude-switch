@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Claude Switch</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header>
+    <button id="back" type="button" hidden>← Tabs</button>
+    <h1 id="title">Claude Switch</h1>
+    <p id="status" role="status"></p>
+  </header>
+  <main>
+    <section id="tabs" aria-label="Open native tabs"></section>
+    <section id="chat" aria-label="Conversation" hidden>
+      <button id="earlier" type="button" hidden>Earlier</button>
+      <div id="history"></div>
+      <div id="latest"></div>
+    </section>
+  </main>
+</body>
+</html>

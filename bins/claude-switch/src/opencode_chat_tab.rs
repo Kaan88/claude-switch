@@ -264,6 +264,10 @@ pub trait ChatPane {
     fn restore_anchor(&mut self, _anchor: &mut Option<crate::view::ChatAnchor>) {}
 
     /// Latest server state after draining updates, including for background tabs.
+    fn remote_parent(&self) -> Option<crate::remote::Parent> {
+        None
+    }
+
     fn attention_status(&self) -> Option<&crate::opencode_chat::types::Status> {
         None
     }
@@ -1337,6 +1341,7 @@ impl AppState {
         if save {
             self.autosave_soon(now);
         }
+        self.publish_remote();
         (shown_changed, strip_changed)
     }
 

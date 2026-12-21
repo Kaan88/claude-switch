@@ -3547,6 +3547,10 @@ impl OpenCodePane {
 }
 
 impl ChatPane for OpenCodePane {
+    fn remote_parent(&self) -> Option<crate::remote::Parent> {
+        self.port.remote_parent()
+    }
+
     #[cfg(test)]
     fn pick_native_model(&mut self, model: crate::opencode_chat::types::ModelRef) {
         self.handle_composer_action(ComposerAction::PickModel(model), Instant::now());

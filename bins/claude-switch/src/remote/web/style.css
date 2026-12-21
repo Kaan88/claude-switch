@@ -1,0 +1,46 @@
+:root {
+  color-scheme: light dark;
+  font: 100%/1.55 system-ui, sans-serif;
+  --muted: light-dark(#53555e, #b5b6bf);
+  --border: light-dark(#d6d6df, #3a3c46);
+  --surface: light-dark(#f6f6f9, #202127);
+  --accent: light-dark(#344fa9, #b7c6ff);
+}
+body { margin: 0; background: Canvas; color: CanvasText; }
+header, main { box-sizing: border-box; max-width: 52rem; margin: auto; padding: .8rem 1rem; }
+header { display: grid; grid-template-columns: auto 1fr; gap: .3rem .75rem; align-items: center; }
+h1 { margin: 0; font-size: 1.35rem; overflow-wrap: anywhere; }
+#status { grid-column: 1 / -1; color: var(--muted); font-size: .9rem; margin: 0; }
+#status:empty { display: none; }
+button {
+  color: inherit;
+  font: inherit;
+  min-height: 44px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: .55rem;
+  padding: .4rem .8rem;
+  cursor: pointer;
+}
+button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button:disabled { opacity: .65; cursor: default; }
+#tabs { display: grid; gap: .6rem; }
+.tab { text-align: start; display: grid; gap: .12rem; overflow-wrap: anywhere; }
+.tab span { color: var(--muted); font-size: .88rem; }
+.tab .state { color: var(--accent); }
+#chat { overflow-anchor: none; }
+#earlier { margin: 0 0 .8rem; }
+article { padding: .65rem .8rem; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+article[data-kind="Permission"], article[data-kind="Question"] {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: .55rem;
+  margin-top: .5rem;
+}
+article h2 { color: var(--muted); font-size: .86rem; margin: 0 0 .2rem; }
+article p { margin: .35rem 0; }
+.lines, pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+pre, code { font-family: ui-monospace, monospace; background: var(--surface); }
+pre { padding: .6rem; border-radius: .35rem; }
+blockquote { margin-inline: 0; padding-inline-start: .7rem; border-inline-start: 2px solid var(--border); }
+[hidden] { display: none !important; }

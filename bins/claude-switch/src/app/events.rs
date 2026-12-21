@@ -35,6 +35,7 @@ impl App for AppState {
         self.setup_notifications(cx);
         self.install_menu_bar();
         self.autosave_start(now);
+        self.configure_remote();
         self.timers(cx);
     }
 
@@ -873,6 +874,7 @@ impl AppState {
             cx.request_redraw_all();
             return;
         }
+        self.remote.stop();
         let restarting = std::mem::take(&mut self.switch_update.restarting);
         if restarting {
             let forced_dark = self.forced_dark;
@@ -889,6 +891,7 @@ impl AppState {
                 }
                 self.quit = false;
                 self.park_cancelled_codex_reviews(cx.now());
+                self.configure_remote();
                 self.error("Could not restart Claude Switch", error.to_string());
                 cx.request_redraw_all();
                 return;

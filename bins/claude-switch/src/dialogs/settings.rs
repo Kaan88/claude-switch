@@ -22,6 +22,7 @@ mod native_page;
 mod native_providers;
 mod pages;
 pub(crate) mod peek;
+mod remote;
 mod theme_editor;
 mod tiles;
 pub(crate) use cc_advanced::Page as CcPage;
@@ -68,6 +69,7 @@ const PAGES: &[Page] = &[
     (HANDOVERS, handovers),
     (OPENCODE, opencode),
     (native_page::NATIVE_AGENT, native_page::rows),
+    (remote::NAME, remote::rows),
     (crate::workers_page::WORKERS, crate::workers_page::rows),
     ("Notification area", notifications),
 ];
@@ -735,6 +737,7 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
         Outcome::Action(OPEN_HOUSEKEEPING) => st.ask_housekeeping(),
         Outcome::Action(id) if crate::workers_page::owns(id) => crate::workers_page::apply(st, id),
         Outcome::Action(id) if mcp::is_action(id) => mcp::apply(st, id),
+        Outcome::Changed { id, value } if remote::owns(id) => remote::apply(st, id, value),
         Outcome::Changed { id, value } if native_page::owns(id) => native_page::apply(st, id, Some(value)),
         Outcome::Action(id) if native_page::owns(id) => native_page::apply(st, id, None),
         Outcome::Changed { id, value } if chat_page::owns(id) => {
@@ -1339,6 +1342,7 @@ mod tests {
                 native_page::NEW_SEARCH_URL,
                 native_page::ADD_SEARCH,
             ],
+            &[remote::ENABLED, remote::PORT, remote::HOSTNAME, remote::TEAM, remote::AUD],
             // Settings › Workers: its rows follow workers.json (`workers_page::tests`).
             &[],
             &[SET_TRAY, SET_CLOSE_TO_TRAY],

@@ -1,0 +1,169 @@
+use std::collections::HashMap;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
+use serde::Deserialize;
+use tokio::sync::Mutex;
+use tokio::time::Instant;
+
+use super::Endpoint;
+
+const MAX_CERTS_BYTES: usize = 128 * 1024;
+const MAX_ASSERTION: usize = 16 * 1024;
+const KEY_LIFETIME: Duration = Duration::from_secs(900);
+const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+
+pub(super) struct Access {
+    validation: Validation,
+    cache: Mutex<Keys>,
+    client: reqwest::Client,
+    certs: String,
+    issuer: String,
+    #[cfg(test)]
+    fixtures: Option<std::sync::Mutex<std::collections::VecDeque<&'static [u8]>>>,
+}
+
+#[derive(Default)]
+struct Keys {
+    loaded: Option<Instant>,
+    attempted: Option<Instant>,
+    by_id: HashMap<String, DecodingKey>,
+}
+
+#[derive(Deserialize)]
+struct Claims {
+    exp: u64,
+    iss: String,
+    nbf: u64,
+}
+
+#[derive(Deserialize)]
+struct CertificateSet {
+    keys: Vec<RsaKey>,
+}
+
+#[derive(Deserialize)]
+struct RsaKey {
+    kid: String,
+    kty: String,
+    n: Option<String>,
+    e: Option<String>,
+    alg: Option<String>,
+    #[serde(rename = "use")]
+    usage: Option<String>,
+}
+
+impl Access {
+    pub(super) fn new(endpoint: &Endpoint) -> Result<Self, reqwest::Error> {
+        claude_switch_agent::runtime::install_crypto();
+        let client = reqwest::Client::builder()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()?;
+        let mut validation = Validation::new(Algorithm::RS256);
+        validation.set_issuer(&[&endpoint.issuer]);
+        validation.set_audience(&[&endpoint.audience]);
+        validation.set_required_spec_claims(&["exp", "iss", "aud", "nbf"]);
+        validation.validate_nbf = true;
+        validation.leeway = 0;
+        Ok(Self {
+            client,
+            certs: format!("{}/cdn-cgi/access/certs", endpoint.issuer),
+            validation,
+            issuer: endpoint.issuer.clone(),
+            cache: Mutex::default(),
+            #[cfg(test)]
+            fixtures: None,
+        })
+    }
+
+    pub(super) async fn expires(&self, value: &str) -> Option<u64> {
+        if value.len() > MAX_ASSERTION {
+            return None;
+        }
+        let header = decode_header(value).ok()?;
+        let kid = header.kid?;
+        if header.alg != Algorithm::RS256 || kid.is_empty() || kid.len() > 128 {
+            return None;
+        }
+        let mut cache = self.cache.lock().await;
+        if cache.refresh_due(&kid) {
+            cache.attempted = Some(Instant::now());
+            if let Some(keys) = self.fetch_keys().await {
+                cache.install(keys);
+            }
+        }
+        let key = cache.key(&kid)?;
+        let claims = decode::<Claims>(value, key, &self.validation).ok()?.claims;
+        let now = unix_now();
+        (claims.exp > now && claims.nbf <= now && claims.iss == self.issuer).then_some(claims.exp)
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture(endpoint: &Endpoint, keys: &[&'static [u8]]) -> Self {
+        let mut access = Self::new(endpoint).unwrap();
+        access.fixtures = Some(std::sync::Mutex::new(keys.iter().copied().collect()));
+        access
+    }
+
+    #[cfg(test)]
+    pub(super) async fn allow_refresh(&self) {
+        self.cache.lock().await.attempted = None;
+    }
+
+    async fn fetch_keys(&self) -> Option<HashMap<String, DecodingKey>> {
+        #[cfg(test)]
+        if let Some(fixtures) = &self.fixtures {
+            return parse_keys(fixtures.lock().unwrap().pop_front()?);
+        }
+        let mut response = self.client.get(&self.certs).send().await.ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if body.len() + chunk.len() > MAX_CERTS_BYTES {
+                return None;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        parse_keys(&body)
+    }
+}
+
+fn parse_keys(body: &[u8]) -> Option<HashMap<String, DecodingKey>> {
+    let mut keys = HashMap::new();
+    for jwk in serde_json::from_slice::<CertificateSet>(body).ok()?.keys {
+        if jwk.kty == "RSA"
+            && jwk.alg.as_deref().is_none_or(|alg| alg == "RS256")
+            && jwk.usage.as_deref().is_none_or(|usage| usage == "sig")
+            && let (Some(n), Some(e)) = (jwk.n, jwk.e)
+            && let Ok(key) = DecodingKey::from_rsa_components(&n, &e)
+            && keys.insert(jwk.kid, key).is_some()
+        {
+            return None;
+        }
+    }
+    (!keys.is_empty()).then_some(keys)
+}
+
+impl Keys {
+    fn refresh_due(&self, kid: &str) -> bool {
+        self.key(kid).is_none() && self.attempted.is_none_or(|when| when.elapsed() >= REFRESH_INTERVAL)
+    }
+
+    fn install(&mut self, by_id: HashMap<String, DecodingKey>) {
+        self.loaded = Some(Instant::now());
+        self.by_id = by_id;
+    }
+
+    fn key(&self, kid: &str) -> Option<&DecodingKey> {
+        self.loaded.filter(|when| when.elapsed() < KEY_LIFETIME)?;
+        self.by_id.get(kid)
+    }
+}
+
+pub(super) fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
