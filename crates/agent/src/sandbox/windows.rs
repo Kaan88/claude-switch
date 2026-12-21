@@ -24,6 +24,7 @@ use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
 use super::Sandbox;
 
 mod private;
+pub(crate) mod recovery;
 
 /// Leave off until VM enforcement and the independent review have passed.
 const WINDOWS_AUTO_MODE_APPROVED: bool = false;
@@ -111,8 +112,14 @@ fn verify_installation() -> Result<()> {
     let roots = private::KnownRoots::discover(&env);
     let mut request = policy_with_roots(&cwd, false, &argv, env, &roots, &[denied_fixture])?;
     request.timeout_ms = Some(5000);
-    let output = v1::run(request, Default::default())
+    let _ = recovery::recover_abandoned();
+    let child = v1::spawn(request, Default::default())
         .map_err(|e| format!("MXC launch check failed ({})", e.native_code.as_deref().unwrap_or("ProcessContainer")))?;
+    let guard = recovery::ContainerGuard::track_child(child.id());
+    let output = child.wait_with_output().map_err(|_| "Windows sandbox launch check wait failed".to_owned())?;
+    if let Some(guard) = guard {
+        guard.finish();
+    }
     let reported_temp = std::fs::read_to_string(project.join("temp_path.txt")).unwrap_or_default();
     let reported_tmp = std::fs::read_to_string(project.join("tmp_path.txt")).unwrap_or_default();
     let leaked = std::fs::read_to_string(project.join("leaked.txt")).unwrap_or_default();
@@ -287,6 +294,7 @@ fn run() -> Result<i32> {
     if cwd != Path::new(&expected) || protected(&cwd) {
         return Err("The sandbox's working folder changed.".into());
     }
+    let _ = recovery::recover_abandoned();
     let request = policy(&cwd, network, &argv, environment()?)?;
     let mut options = v1::SpawnExtendedOptions::default();
     options.stdio = v1::SpawnStdio::Inherit;
@@ -300,7 +308,14 @@ fn run() -> Result<i32> {
         let status = e.native_code.as_deref().unwrap_or("no platform status");
         format!("ProcessContainer could not start ({:?}, {operation}, {status}).", e.code)
     })?;
-    match child.wait().map_err(|_| "Cannot wait for ProcessContainer.")? {
+    let guard = recovery::ContainerGuard::track_child(child.id());
+    let waited = child.wait().map_err(|_| "Cannot wait for ProcessContainer.".to_owned());
+    // Close the PSEC handle before removing the ownership record.
+    drop(child);
+    if let Some(guard) = guard {
+        guard.finish();
+    }
+    match waited? {
         v1::WaitResult::Exited(code) => Ok(code),
         v1::WaitResult::TimedOut => Err("ProcessContainer timed out.".into()),
     }

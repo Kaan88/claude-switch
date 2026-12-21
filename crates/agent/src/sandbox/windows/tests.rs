@@ -200,6 +200,195 @@ fn redirected_private_folder_junction_denies_both_logical_and_real_target() {
 }
 
 #[test]
+fn recovery_cleans_only_verified_inactive_owned_containers_and_leaves_unrelated_alone() {
+    use std::cell::RefCell;
+    use std::collections::{HashMap, HashSet};
+
+    struct FakeOps {
+        sids: HashMap<String, String>,
+        alive_procs: HashSet<(u32, u64)>,
+        alive_sids: HashSet<String>,
+        fail_delete: HashSet<String>,
+        mappings: RefCell<HashSet<String>>,
+        deleted: RefCell<Vec<String>>,
+    }
+
+    impl recovery::RecoveryOps for FakeOps {
+        fn derive_sid(&self, moniker: &str) -> Option<String> {
+            self.sids.get(moniker).cloned()
+        }
+        fn is_process_alive(&self, pid: u32, start_ft: u64) -> bool {
+            self.alive_procs.contains(&(pid, start_ft))
+        }
+        fn any_process_with_sid(&self, sid: &str) -> bool {
+            self.alive_sids.contains(sid)
+        }
+        fn delete_appcontainer_profile(&self, moniker: &str) -> std::result::Result<(), i32> {
+            if self.fail_delete.contains(moniker) {
+                return Err(-1);
+            }
+            self.deleted.borrow_mut().push(moniker.to_owned());
+            if let Some(sid) = self.sids.get(moniker) {
+                self.mappings.borrow_mut().remove(sid);
+            }
+            Ok(())
+        }
+        fn mapping_exists(&self, sid: &str) -> bool {
+            self.mappings.borrow().contains(sid)
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let ledger = root.path().join("ledger");
+    let packages = root.path().join("Packages");
+    let host_temp = root.path().join("Temp");
+    std::fs::create_dir_all(&ledger).unwrap();
+    std::fs::create_dir_all(&packages).unwrap();
+    std::fs::create_dir_all(&host_temp).unwrap();
+
+    // Unrelated package & temp folders that Switch must never touch.
+    let unrelated_pkg = packages.join("sandbox.other-app-1111");
+    let unrelated_scratch = host_temp.join("switch-mxc-unrelated");
+    std::fs::create_dir_all(&unrelated_pkg).unwrap();
+    std::fs::create_dir_all(&unrelated_scratch).unwrap();
+
+    // 1. Valid inactive owned container with leftover package dir and legacy scratch dir.
+    let dead_moniker = "sandbox.dead-0001";
+    let dead_sid = "S-1-15-2-1001";
+    let dead_pkg = packages.join(dead_moniker);
+    let dead_scratch = host_temp.join("switch-mxc-dead0001");
+    std::fs::create_dir_all(dead_pkg.join("AC\\Temp")).unwrap();
+    std::fs::create_dir_all(&dead_scratch).unwrap();
+    let dead_rec = recovery::write_record(
+        &ledger,
+        &recovery::ContainerRecord {
+            moniker: dead_moniker.into(),
+            sid: dead_sid.into(),
+            launcher_pid: 10,
+            launcher_start_ft: 100,
+            child_pid: 11,
+            child_start_ft: 101,
+            scratch: Some(dead_scratch.to_string_lossy().into_owned()),
+        },
+    )
+    .unwrap();
+
+    // 2. Active container (child still running): must be skipped.
+    let live_moniker = "sandbox.live-0002";
+    let live_sid = "S-1-15-2-1002";
+    let live_pkg = packages.join(live_moniker);
+    std::fs::create_dir_all(&live_pkg).unwrap();
+    let live_rec = recovery::write_record(
+        &ledger,
+        &recovery::ContainerRecord {
+            moniker: live_moniker.into(),
+            sid: live_sid.into(),
+            launcher_pid: 20,
+            launcher_start_ft: 200,
+            child_pid: 21,
+            child_start_ft: 201,
+            scratch: None,
+        },
+    )
+    .unwrap();
+
+    // 3. Active container by SID scan (launcher & child exited, grandchild holds SID): must be skipped.
+    let sid_live_moniker = "sandbox.grandchild-0003";
+    let sid_live_sid = "S-1-15-2-1003";
+    let sid_live_pkg = packages.join(sid_live_moniker);
+    std::fs::create_dir_all(&sid_live_pkg).unwrap();
+    let sid_live_rec = recovery::write_record(
+        &ledger,
+        &recovery::ContainerRecord {
+            moniker: sid_live_moniker.into(),
+            sid: sid_live_sid.into(),
+            launcher_pid: 30,
+            launcher_start_ft: 300,
+            child_pid: 31,
+            child_start_ft: 301,
+            scratch: None,
+        },
+    )
+    .unwrap();
+
+    // 4. Forged / invalid records: wrong prefix, mismatched SID, traversal -> all rejected.
+    let bad_prefix_rec = recovery::write_record(
+        &ledger,
+        &recovery::ContainerRecord {
+            moniker: "Microsoft.WindowsTerminal_123".into(),
+            sid: "S-1-15-2-9999".into(),
+            launcher_pid: 40,
+            launcher_start_ft: 400,
+            child_pid: 41,
+            child_start_ft: 401,
+            scratch: None,
+        },
+    )
+    .unwrap();
+    let bad_sid_rec = recovery::write_record(
+        &ledger,
+        &recovery::ContainerRecord {
+            moniker: "sandbox.mismatch-0004".into(),
+            sid: "S-1-15-2-8888".into(),
+            launcher_pid: 50,
+            launcher_start_ft: 500,
+            child_pid: 51,
+            child_start_ft: 501,
+            scratch: None,
+        },
+    )
+    .unwrap();
+
+    // 5. Failed delete: record must stay for retry.
+    let fail_moniker = "sandbox.locked-0005";
+    let fail_sid = "S-1-15-2-1005";
+    let fail_pkg = packages.join(fail_moniker);
+    std::fs::create_dir_all(&fail_pkg).unwrap();
+    let fail_rec = recovery::write_record(
+        &ledger,
+        &recovery::ContainerRecord {
+            moniker: fail_moniker.into(),
+            sid: fail_sid.into(),
+            launcher_pid: 60,
+            launcher_start_ft: 600,
+            child_pid: 61,
+            child_start_ft: 601,
+            scratch: None,
+        },
+    )
+    .unwrap();
+
+    let ops = FakeOps {
+        sids: HashMap::from([
+            (dead_moniker.into(), dead_sid.into()),
+            (live_moniker.into(), live_sid.into()),
+            (sid_live_moniker.into(), sid_live_sid.into()),
+            ("sandbox.mismatch-0004".into(), "S-1-15-2-7777".into()),
+            (fail_moniker.into(), fail_sid.into()),
+        ]),
+        alive_procs: HashSet::from([(21, 201)]),
+        alive_sids: HashSet::from([sid_live_sid.into()]),
+        fail_delete: HashSet::from([fail_moniker.into()]),
+        mappings: RefCell::new(HashSet::from([dead_sid.into(), live_sid.into(), sid_live_sid.into(), fail_sid.into()])),
+        deleted: RefCell::new(Vec::new()),
+    };
+
+    let summary = recovery::recover_in(&ledger, &packages, &host_temp, &ops);
+    assert_eq!(summary.inspected, 6);
+    assert_eq!(summary.cleaned, 1);
+    assert_eq!(summary.active_skipped, 2);
+    assert_eq!(summary.rejected_invalid, 2);
+    assert_eq!(summary.failed, 1);
+    assert_eq!(*ops.deleted.borrow(), vec![dead_moniker.to_owned()]);
+    assert!(!dead_pkg.exists() && !dead_scratch.exists() && !dead_rec.exists());
+    assert!(live_pkg.exists() && live_rec.exists());
+    assert!(sid_live_pkg.exists() && sid_live_rec.exists());
+    assert!(fail_pkg.exists() && fail_rec.exists());
+    assert!(bad_prefix_rec.exists() && bad_sid_rec.exists());
+    assert!(unrelated_pkg.exists() && unrelated_scratch.exists());
+}
+
+#[test]
 fn environment_strips_tmpdir_and_request_and_keeps_platform_temp_vars() {
     use std::ffi::OsString;
     let base = || {
