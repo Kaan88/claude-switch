@@ -122,12 +122,116 @@ pub struct Meter {
     notices: Mutex<TranscriptNotices>,
 }
 
+/// How a live native tab is being replaced in place.
+pub(crate) enum ReplaceKind {
+    /// Model or endpoint switch (including startup switch and credential rebind).
+    ModelSwitch { reviewer: Option<claude_switch_agent::Config> },
+    /// Same-endpoint, same-model restart after `/mcp allow`.
+    McpRestart,
+    /// Handover into a new session on the same tab.
+    Handover,
+}
+
 impl Meter {
     pub(crate) fn for_endpoint(
         opened: &claude_switch_core::config::Endpoint,
         choices: &[claude_switch_core::config::Endpoint],
     ) -> Self {
         Self { opened: Some(opened.clone()), destinations: Mutex::new(choices.to_vec()), ..Self::default() }
+    }
+
+    /// Transfers every piece of `self` to `next` on a live tab replacement.
+    /// Exhaustively destructured so any new `Meter` field fails to compile until decided.
+    pub(crate) fn transfer_to(&self, next: &Self, kind: ReplaceKind) {
+        use std::sync::atomic::Ordering;
+        let Self {
+            limit,                 // carried on McpRestart; dropped on ModelSwitch/Handover (account/model specific)
+            goal,                  // carried on ModelSwitch/McpRestart (with switched reviewer); dropped on Handover
+            title_waits,           // carried on ModelSwitch/McpRestart; dropped on Handover (new session titles itself)
+            writer,                // carried on ModelSwitch/McpRestart; dropped on Handover (old session usage)
+            endpoint_changed: _,   // dropped: recomputed for the new Live's bound endpoint
+            history_changed: _,    // dropped: verified fresh by prepare_history_read
+            tokens,                // carried on ModelSwitch/McpRestart; dropped on Handover (fresh context)
+            full: _,               // dropped: re-evaluated on the new model's context window
+            idle: _,               // dropped: recomputed on the new pane's first drain
+            opened_for_switch: _,  // dropped: startup deferral flag for the replaced Preparing port
+            jobs: _,               // waited for: replacements wait while meter.jobs is true
+            always,                // carried defensively (keep_native_always drains beforehand)
+            switch,                // carried and synced onto next.session()
+            selection_invalid,     // carried and synced onto next.session()
+            opened: _,             // dropped: next holds the destination endpoint
+            destinations: _,       // dropped: next holds the current endpoint list
+            switch_key,            // carried: any pending credential lookup travels with switch
+            switch_sends,          // carried on ModelSwitch/McpRestart; dropped on Handover
+            allow_mcp,             // carried (any valid switch/handover already applied them before opening)
+            compact,               // carried on ModelSwitch/McpRestart; dropped on Handover
+            session: _,            // dropped: old session is closed by reopen_file/handover_to
+            opening_keys: _,       // dropped: already protected on old session and merged into file redactor
+            idle_since,            // carried on ModelSwitch/McpRestart; dropped on Handover
+            compacted: _,          // waited for: replacements wait while live.writing()
+            compaction_outcome: _, // waited for: replacements wait while live.writing()
+            notices: _,            // carried on ModelSwitch/McpRestart via inherit_notices in native_pane_with_session
+        } = self;
+
+        // Carry pending selection and invalid-selection gate under the unified switch -> session lock order.
+        let pending_switch = switch.lock().unwrap().take();
+        let pending_key = switch_key.lock().unwrap().take();
+        let invalid = self.is_selection_invalid();
+        selection_invalid.store(false, Ordering::Release);
+        let next_session = {
+            let mut next_switch = next.switch.lock().unwrap();
+            let slot = next.session.lock().unwrap();
+            *next_switch = pending_switch.clone();
+            *next.switch_key.lock().unwrap() = pending_key;
+            next.selection_invalid.store(invalid, Ordering::Release);
+            slot.upgrade()
+        };
+        if let Some(session) = next_session {
+            if invalid {
+                session.selection_invalid(true);
+            }
+            if pending_switch.is_some() {
+                session.switching(true);
+            }
+        }
+
+        next.always.lock().unwrap().append(&mut *always.lock().unwrap());
+        *next.allow_mcp.lock().unwrap() = std::mem::take(&mut *allow_mcp.lock().unwrap());
+
+        match kind {
+            ReplaceKind::ModelSwitch { reviewer } => {
+                if let Some(mut g) = goal.lock().unwrap().take() {
+                    g.switched(reviewer);
+                    *next.goal.lock().unwrap() = Some(g);
+                }
+                *next.switch_sends.lock().unwrap() = std::mem::take(&mut *switch_sends.lock().unwrap());
+                next.title_waits.store(title_waits.swap(false, Ordering::AcqRel), Ordering::Release);
+                let usage = std::mem::take(&mut *writer.lock().unwrap());
+                if usage != Default::default() {
+                    next.writer.lock().unwrap().add(usage);
+                }
+                next.tokens.store(tokens.load(Ordering::Relaxed), Ordering::Relaxed);
+                *next.idle_since.lock().unwrap() = *idle_since.lock().unwrap();
+                next.compact.store(compact.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+            ReplaceKind::McpRestart => {
+                *next.limit.lock().unwrap() = std::mem::take(&mut *limit.lock().unwrap());
+                if let Some(mut g) = goal.lock().unwrap().take() {
+                    g.switched(None);
+                    *next.goal.lock().unwrap() = Some(g);
+                }
+                *next.switch_sends.lock().unwrap() = std::mem::take(&mut *switch_sends.lock().unwrap());
+                next.title_waits.store(title_waits.swap(false, Ordering::AcqRel), Ordering::Release);
+                let usage = std::mem::take(&mut *writer.lock().unwrap());
+                if usage != Default::default() {
+                    next.writer.lock().unwrap().add(usage);
+                }
+                next.tokens.store(tokens.load(Ordering::Relaxed), Ordering::Relaxed);
+                *next.idle_since.lock().unwrap() = *idle_since.lock().unwrap();
+                next.compact.store(compact.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+            ReplaceKind::Handover => {}
+        }
     }
 
     pub(crate) fn is_selection_invalid(&self) -> bool {

@@ -446,6 +446,10 @@ impl AppState {
     }
 
     fn switch_native_model(&mut self, id: u64, m: ModelRef) -> Result<(), String> {
+        self.switch_native_model_kind(id, m, false)
+    }
+
+    fn switch_native_model_kind(&mut self, id: u64, m: ModelRef, mcp_only: bool) -> Result<(), String> {
         if self.source.is_demo() {
             return Err("The demo keeps one model.".into());
         }
@@ -491,7 +495,7 @@ impl AppState {
         let (draft, unsent) = tab.opencode_chat.as_ref().map(|p| (p.draft(), p.attach().unsent)).unwrap_or_default();
         let handover = tab.opencode_chat.as_ref().is_some_and(|p| p.handover_armed());
         let native = NativeTab {
-            scheduled: None,
+            scheduled: if mcp_only { old.scheduled.clone() } else { None },
             endpoint: endpoint.name.clone(),
             model: m.id.clone(),
             effort: m.variant.clone(),
@@ -509,32 +513,49 @@ impl AppState {
         if let Some(names) = queued_mcp {
             self.apply_mcp_approvals(&folder, &names);
         }
-        let (mut pane, live) = self.native_pane(&folder, &native, draft, unsent, handover, None, Some(&session))?;
-        let meter = &live.meter;
-        if let Some(live) = self.native_lives.get(&id)
-            && let Some(mut goal) = live.meter.goal.lock().unwrap().take()
-        {
+        let (pane, live) = self.native_pane(&folder, &native, draft, unsent, handover, None, Some(&session))?;
+        let kind = if mcp_only {
+            crate::native_chat::ReplaceKind::McpRestart
+        } else {
             let reviewer = if self.config.native_agent.goal_reviewer.is_none() {
-                meter.session().map(|s| s.reviewer())
+                live.meter.session().map(|s| s.reviewer())
             } else {
                 None
             };
-            goal.switched(reviewer);
-            *meter.goal.lock().unwrap() = Some(goal);
-            self.opencode_chat_wake()();
-        }
-        // The same conversation, reopened on another model or endpoint: what its last turn left in
-        // the meter comes along, the token count and since when it is idle. So a summary that
-        // waited for the cache to go cold keeps waiting, by the new endpoint's window and wait,
-        // instead of being forgotten until the next turn.
-        if let Some(old) = self.native_lives.get(&id) {
-            Self::carry_selection(&old.meter, &live.meter);
-            *live.meter.switch_sends.lock().unwrap() = std::mem::take(&mut *old.meter.switch_sends.lock().unwrap());
-            live.meter.title_waits.store(old.meter.title_waits.swap(false, Ordering::AcqRel), Ordering::Release);
-            live.meter.tokens.store(old.meter.tokens.load(Ordering::Relaxed), Ordering::Relaxed);
-            *live.meter.idle_since.lock().unwrap() = *old.meter.idle_since.lock().unwrap();
-            *live.meter.allow_mcp.lock().unwrap() = std::mem::take(&mut *old.meter.allow_mcp.lock().unwrap());
-            live.meter.compact.store(old.meter.compact.load(Ordering::Relaxed), Ordering::Relaxed);
+            crate::native_chat::ReplaceKind::ModelSwitch { reviewer }
+        };
+        self.replace_native_tab(id, native, pane, live, kind)
+    }
+
+    /// One replacement path for every in-place native tab rebuild (model switch, startup switch,
+    /// credential rebind, MCP restart, and handover). Exhaustively destructures `Live` and
+    /// transfers `Meter` via `Meter::transfer_to` so new fields cannot be silently dropped.
+    fn replace_native_tab(
+        &mut self,
+        id: u64,
+        native: NativeTab,
+        mut pane: Box<dyn ChatPane>,
+        live: Live,
+        kind: crate::native_chat::ReplaceKind,
+    ) -> Result<(), String> {
+        let recheck_wake = !matches!(kind, crate::native_chat::ReplaceKind::Handover);
+        if let Some(old_live) = self.native_lives.remove(&id) {
+            let Live {
+                meter: old_meter,    // transferred exhaustively via Meter::transfer_to
+                endpoint: _,         // dropped: new Live holds the destination endpoint
+                key_changed: _,      // dropped: new Live holds the new session's key_changed flag
+                handover_changed: _, // waited for: only active while handover is writing
+                goal_revision: _,    // dropped: recomputed on next mask_native_goals() pass
+                rules: _,            // dropped: new Live builds fresh SharedRules from Settings
+                offered: _,          // dropped: handover point re-evaluated for the new model/session
+                handover,            // waited for: replacements wait while live.writing()
+                compaction,          // waited for: replacements wait while live.writing()
+                compaction_point: _, // waited for: only Some while compaction is writing
+                retry: _,            // dropped: compaction backoff belongs to the old model/endpoint
+                cold_at: _,          // dropped: recomputed from carried tokens and idle_since
+            } = old_live;
+            debug_assert!(handover.is_none() && compaction.is_none());
+            old_meter.transfer_to(&live.meter, kind);
         }
         let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;
         if let Some(side) = tab.opencode_chat.as_mut().and_then(|old| old.take_side_question()) {
@@ -544,7 +565,7 @@ impl AppState {
         tab.native = Some(native);
         let next_session = live.meter.session();
         self.native_lives.insert(id, live);
-        if let Some(session) = next_session {
+        if recheck_wake && let Some(session) = next_session {
             session.recheck_wake();
         }
         self.autosave_soon(Instant::now());
@@ -589,25 +610,6 @@ impl AppState {
         }
         agent.mcp_imported = true;
         self.save_config();
-    }
-
-    /// Carries any pending selection and invalid-selection gate across a tab rebuild.
-    fn carry_selection(old: &crate::native_chat::Meter, next: &crate::native_chat::Meter) {
-        let pending_switch = old.switch.lock().unwrap().take();
-        let pending_key = old.switch_key.lock().unwrap().take();
-        let invalid = old.is_selection_invalid();
-        old.selection_invalid.store(false, Ordering::Release);
-        *next.switch.lock().unwrap() = pending_switch.clone();
-        *next.switch_key.lock().unwrap() = pending_key;
-        next.selection_invalid.store(invalid, Ordering::Release);
-        if let Some(session) = next.session() {
-            if invalid {
-                session.selection_invalid(true);
-            }
-            if pending_switch.is_some() {
-                session.switching(true);
-            }
-        }
     }
 
     fn apply_mcp_approvals(&mut self, folder: &Path, names: &[(String, String)]) -> bool {
@@ -658,7 +660,7 @@ impl AppState {
                 variant: native.effort.clone(),
             };
             let bound = self.bound_endpoint(&self.native_lives[&id]).map(|_| ());
-            if let Err(why) = bound.and_then(|()| self.switch_native_model(id, m)) {
+            if let Err(why) = bound.and_then(|()| self.switch_native_model_kind(id, m, true)) {
                 self.error("The MCP server was not started", why);
             }
         }
@@ -1672,16 +1674,8 @@ impl AppState {
             }
             return Err(why);
         }
-        if let Some(old) = self.native_lives.get(&id) {
-            Self::carry_selection(&old.meter, &live.meter);
-            *live.meter.allow_mcp.lock().unwrap() = std::mem::take(&mut *old.meter.allow_mcp.lock().unwrap());
-        }
-        let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;
-        tab.opencode_chat = Some(pane);
-        tab.native = Some(native);
-        self.native_lives.insert(id, live);
+        self.replace_native_tab(id, native, pane, live, crate::native_chat::ReplaceKind::Handover)?;
         let now = Instant::now();
-        self.autosave_soon(now);
         self.toast(
             if sends {
                 "Opened a new session. The earlier conversation stays in its file."

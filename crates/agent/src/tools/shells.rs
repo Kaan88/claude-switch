@@ -975,7 +975,19 @@ impl Shells {
         (!ended.is_empty()).then(|| crate::news::message(&ended, steered, scan))
     }
 
-    pub(crate) fn restore(&self, cx: &Context, store: crate::store::Store, records: Vec<Record>, known: usize) {
+    /// Running commands currently owned by this session.
+    pub(crate) fn running(&self) -> Vec<Arc<Background>> {
+        self.list.lock().unwrap().iter().filter(|b| b.ending().is_none()).cloned().collect()
+    }
+
+    pub(crate) fn restore(
+        &self,
+        cx: &Context,
+        store: crate::store::Store,
+        records: Vec<Record>,
+        known: usize,
+        skip_live: &std::collections::HashSet<String>,
+    ) {
         let _ = self.store.set(store);
         // Commands and calls share a counter. Child runs (including resumes)
         // have their own UUIDs. Preserve launch order and key by the full ID.
@@ -994,6 +1006,9 @@ impl Shells {
             }
         }
         for (record, imported) in latest {
+            if skip_live.contains(&record.id) {
+                continue;
+            }
             self.install(cx, record, imported);
         }
     }

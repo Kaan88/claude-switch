@@ -657,7 +657,7 @@ impl Session {
     /// A session kept in memory only, with the given history.
     pub fn open(id: impl Into<String>, config: Config, history: Conversation, wake: Wake) -> anyhow::Result<Session> {
         anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
-        Self::with_store(id.into(), config, history, None, wake, false, None)
+        Self::with_store(id.into(), config, history, None, wake, false, None, &std::collections::HashSet::new())
     }
 
     /// A session kept in a JSONL file: read back if it exists, every change appended to it.
@@ -710,7 +710,16 @@ impl Session {
                 let (history, conversation) = History::open(file, &id, &config.cwd, &config.model, redactor)?;
                 Self::with_history(id, config, history, conversation, wake, true, key_loader)
             }
-            None => Self::with_store(id, config, Conversation::empty(), None, wake, true, key_loader),
+            None => Self::with_store(
+                id,
+                config,
+                Conversation::empty(),
+                None,
+                wake,
+                true,
+                key_loader,
+                &std::collections::HashSet::new(),
+            ),
         }
     }
 
@@ -728,7 +737,16 @@ impl Session {
         if file.writer_status().is_ok() {
             Self::recover_results(&file, &mut conversation)?;
         }
-        Self::with_store(id, config, conversation, Some(file), wake, defer_client, key_loader)
+        Self::with_store(
+            id,
+            config,
+            conversation,
+            Some(file),
+            wake,
+            defer_client,
+            key_loader,
+            &std::collections::HashSet::new(),
+        )
     }
 
     fn recover_results(history: &History, conversation: &mut Conversation) -> anyhow::Result<()> {
@@ -755,7 +773,6 @@ impl Session {
     }
 
     /// Changes models while retaining the writer. A failed rebuild leaves the old session usable.
-    /// Changes models while retaining the writer. A failed rebuild leaves the old session usable.
     /// `key_loader` reads the key of the endpoint chosen: the new session's key, client and
     /// redaction all come from it, so nothing of the endpoint before remains.
     pub fn reopen_file(
@@ -765,42 +782,65 @@ impl Session {
         key_loader: Option<KeyLoader>,
     ) -> anyhow::Result<Session> {
         anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
-        let file = self.inner.file.as_ref().ok_or_else(|| anyhow::anyhow!("The session has no history file."))?;
-        // The call budget goes along: what was used, and that Stop holds.
-        config.calls = Some(self.inner.calls.clone());
+        // Exhaustively destructure Inner so any new field forces an explicit carry/wait/drop choice.
+        let Inner {
+            caller: _,          // dropped: replacement tab session is always a parent session
+            handover: _,        // dropped: bound handover belongs to the old session's destination
+            id,                 // carried: same session id
+            config: old_config, // carried below: capture_scope, command_output, refused_reasoning
+            keys: _,            // dropped: rebuilt for the new endpoint/key
+            key_loader: _,      // dropped: replaced by incoming key_loader
+            used: _,            // carried via file.replace_writer's merged redactor
+            store: _,           // carried via history file reload
+            tools: old_tools,   // carried: running shells handed over + bash_approvals.remembered copied
+            events: _,          // dropped: old pane's event channel ends with old port
+            turn: _,            // dropped: switch_model requires !state.running
+            state: _,           // carried/waited for via switch_model's exhaustive State destructuring
+            file,               // carried via file.replace_writer
+            undo: _,            // carried: staged undo reloaded from history file
+            subagents: _,       // waited for: window waits for active children before switching
+            temp_undo: _,       // dropped: file-backed sessions always have temp_undo == false
+            titling: _,         // dropped: derived from file.title().is_some() in with_store
+            notes: _,           // carried by Meter::inherit_notices -> inherit_instruction_notes
+            streamed_saved: _,  // dropped: switch_model requires !state.running
+            unsaved,            // carried: copied to replacement session below
+            calls,              // carried: shared call budget and Stop flag via config.calls
+        } = &*self.inner;
+        let file = file.as_ref().ok_or_else(|| anyhow::anyhow!("The session has no history file."))?;
+        config.calls = Some(calls.clone());
         let cwd = config.cwd.clone();
         let model = config.model.clone();
-        config.capture_scope.clone_from(&self.inner.config.capture_scope);
-        config.command_output.clone_from(&self.inner.config.command_output);
-        config.refused_reasoning.clone_from(&self.inner.config.refused_reasoning);
+        config.capture_scope.clone_from(&old_config.capture_scope);
+        config.command_output.clone_from(&old_config.command_output);
+        config.refused_reasoning.clone_from(&old_config.refused_reasoning);
         // No wake or publication can slip between the final save and opening the file again.
         let incoming = config.api_key.clone();
         let deferred = key_loader.is_some() && incoming.is_empty();
-        let (session, quiet) = self
-            .switch_model(&incoming, deferred, || {
+        let session = self
+            .switch_model(&incoming, deferred, |skip_live| {
                 file.replace_writer(
                     &model,
                     &cwd,
                     crate::redact::Redactor::new(&config.api_key),
                     |history, conversation| {
                         Self::with_store(
-                            self.inner.id.clone(),
+                            id.clone(),
                             config,
                             conversation,
                             Some(Arc::new(history)),
                             wake,
                             key_loader.is_some(),
                             key_loader,
+                            skip_live,
                         )
                     },
                 )
                 .map_err(|e| e.to_string())
             })
             .map_err(anyhow::Error::msg)?;
-        session.inner.state.lock().unwrap().quiet = quiet;
         session.inner.bash_approvals().lock().unwrap().remembered =
-            self.inner.bash_approvals().lock().unwrap().remembered.clone();
-        *session.inner.unsaved.lock().unwrap() = self.inner.unsaved.lock().unwrap().clone();
+            old_tools.cx.bash_approvals.as_ref().unwrap().lock().unwrap().remembered.clone();
+        *session.inner.unsaved.lock().unwrap() = unsaved.lock().unwrap().clone();
         Ok(session)
     }
 
@@ -862,7 +902,13 @@ impl Session {
         let known = records.len();
         if self.inner.config.wake {
             crate::news::legacy(&mut conversation, &mut records);
-            self.inner.tools.context().shells.restore(cx, self.inner.store.clone(), records, known);
+            self.inner.tools.context().shells.restore(
+                cx,
+                self.inner.store.clone(),
+                records,
+                known,
+                &std::collections::HashSet::new(),
+            );
         }
         let title = file.title();
         self.inner.store.reload(
@@ -895,6 +941,7 @@ impl Session {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_store(
         id: String,
         mut config: Config,
@@ -903,6 +950,7 @@ impl Session {
         wake: Wake,
         defer_client: bool,
         key_loader: Option<KeyLoader>,
+        skip_live: &std::collections::HashSet<String>,
     ) -> anyhow::Result<Session> {
         // What the session loads by itself (instructions, skills) is checked against the tools'
         // rules, so the context comes first.
@@ -1033,7 +1081,7 @@ impl Session {
         tools = tools.without(&config.tools_without);
         let tools = Arc::new(tools);
         if config.wake && writable {
-            tools.context().shells.restore(tools.context(), store.clone(), records, known);
+            tools.context().shells.restore(tools.context(), store.clone(), records, known, skip_live);
         }
         if let Some(s) = &subagents {
             let events = events.clone();
@@ -1474,18 +1522,34 @@ impl Session {
     }
 
     /// No wake or publication can slip between the final save and opening
-    /// the file again. On failure the old session retains ownership.
-    fn switch_model<T>(
+    /// the file again. Running background shell commands are handed over to the
+    /// replacement while the source ledger stays sealed. On failure the old
+    /// session retains ownership and its running commands.
+    fn switch_model(
         &self,
         incoming: &crate::Secret,
         deferred: bool,
-        open: impl FnOnce() -> Result<T, String>,
-    ) -> Result<(T, bool), String> {
+        open: impl FnOnce(&std::collections::HashSet<String>) -> Result<Session, String>,
+    ) -> Result<Session, String> {
         let (mut state, _) = self.action_state().map_err(|e| e.to_string())?;
-        if state.running || !state.asking.is_empty() {
+        // Exhaustively destructure State so any new field forces an explicit carry/wait/drop choice.
+        let State {
+            running,              // waited for: checked below
+            cancel: _,            // dropped: no turn is running
+            idle_summary: _,      // waited for: window waits while live.writing()
+            queue: _,             // dropped: no turn is running / empty at rest
+            asking,               // waited for: checked below
+            quiet,                // carried: copied to replacement after adopt_running
+            handing_over: _,      // waited for: window waits while live.writing()
+            closed: _,            // dropped: old session is marked closed once open succeeds
+            answered: _,          // dropped: no turn is running
+            switching: _,         // carried by window's Meter::transfer_to into replacement
+            selection_invalid: _, // carried by window's Meter::transfer_to into replacement
+        } = &*state;
+        if *running || !asking.is_empty() {
             return Err("Wait for the turn to finish.".into());
         }
-        let quiet = state.quiet;
+        let quiet = *quiet;
         let shells = &self.inner.tools.context().shells;
         let mut sealed = shells.sealed.lock().unwrap();
         self.protect_key(incoming);
@@ -1496,8 +1560,10 @@ impl Session {
         if !deferred {
             self.inner.save_news()?;
         }
+        let running_shells = shells.running();
+        let skip_live: std::collections::HashSet<String> = running_shells.iter().map(|b| b.id().to_owned()).collect();
         let _edit = self.inner.undo.edits.lock().unwrap();
-        let next = match open() {
+        let next = match open(&skip_live) {
             Ok(next) => next,
             Err(error) => {
                 // The saved notice still belongs to the old session. It can
@@ -1508,9 +1574,14 @@ impl Session {
                 return Err(error);
             }
         };
+        // Hand running commands over while next.state.quiet is still true and source is sealed,
+        // so target.notify() refreshes panels without waking before the window installs the gate,
+        // and any command that finishes during replacement redirects cleanly to `next`.
+        shells.adopt_running(next.inner.tools.context(), running_shells);
+        next.inner.state.lock().unwrap().quiet = quiet;
         *sealed = true;
         state.closed = true;
-        Ok((next, quiet))
+        Ok(next)
     }
 
     /// Keep completions for the destination while the pane writes the summary.

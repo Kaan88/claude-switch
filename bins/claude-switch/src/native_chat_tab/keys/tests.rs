@@ -1486,6 +1486,193 @@ fn model_switch_and_mcp_restart_wait_for_in_flight_handover() {
 }
 
 #[test]
+fn running_background_shell_survives_model_switch_and_mcp_restart() {
+    use claude_switch_agent::Answer;
+    use claude_switch_agent::tools::shells::Ending;
+
+    let cmd = |trigger: &str| {
+        if cfg!(windows) {
+            format!(
+                "Write-Output 'SHELL_LIVE_START'; while (!(Test-Path '{trigger}')) {{ Start-Sleep -Milliseconds 50 }}; Write-Output 'SHELL_LIVE_DONE'; exit 0"
+            )
+        } else {
+            format!(
+                "echo 'SHELL_LIVE_START'; while [ ! -e '{trigger}' ]; do sleep 0.05; done; echo 'SHELL_LIVE_DONE'; exit 0"
+            )
+        }
+    };
+
+    for mode in ["switch-finish", "mcp-finish", "switch-killshell", "switch-stop"] {
+        let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+        let trigger = format!("go_{mode}");
+        let start_bash = fake::anthropic_turn(
+            &[],
+            &[Call(
+                "call_bg",
+                "Bash",
+                serde_json::json!({"command": cmd(&trigger), "run_in_background": true, "description": "bg test"}),
+            )],
+            Tokens::default(),
+        );
+        let read_out = || {
+            fake::anthropic_turn(
+                &[],
+                &[Call("call_out", "BashOutput", serde_json::json!({"bash_id": "bash_1"}))],
+                Tokens::default(),
+            )
+        };
+        let kill_it = fake::anthropic_turn(
+            &[],
+            &[Call("call_kill", "KillShell", serde_json::json!({"shell_id": "bash_1"}))],
+            Tokens::default(),
+        );
+        let a_replies = if mode == "mcp-finish" {
+            vec![
+                start_bash,
+                say("Started."),
+                say("Title"),
+                read_out(),
+                say("Read ok."),
+                say("Woke on A."),
+                say("Extra"),
+            ]
+        } else {
+            vec![start_bash, say("Started."), say("Title"), say("Extra A")]
+        };
+        let b_replies = match mode {
+            "switch-finish" => vec![read_out(), say("Read on B."), say("Woke on B."), say("Extra B")],
+            "switch-killshell" => vec![kill_it, say("Killed on B."), say("Extra B")],
+            _ => vec![say("Unexpected wake on B.")],
+        };
+        let mut f = fixture_with(&format!("bg-shell-{mode}"), a_replies, b_replies, &|_, _| {});
+        let id = f.id;
+        let pick = |f: &mut Fixture, provider: String| {
+            f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+                provider,
+                id: "sonnet".into(),
+                variant: None,
+            });
+        };
+        let b = f.b_name.clone();
+        f.say(id, "Start background shell");
+        // Approve the Bash tool call once it asks.
+        wait(&mut f, "bash started and foreground turn ended", |f| {
+            let s = f.st.native_session(id).unwrap();
+            if let Some(status) =
+                f.st.tabs.get(id).and_then(|t| t.opencode_chat.as_ref()).and_then(|p| p.attention_status())
+            {
+                for ask in &status.asks {
+                    if let crate::opencode_chat::types::Ask::Permission(p) = ask {
+                        s.answer(&p.key.id, Answer::Once);
+                    }
+                }
+            }
+            !s.is_running() && s.shells().iter().any(|sh| sh.id == "bash_1" && sh.ended.is_none())
+        });
+        f.turn_ends(id);
+        wait(&mut f, "title settled", |f| f.st.native_session(id).is_some_and(|s| s.title().is_some()));
+        let old = f.st.native_session(id).unwrap();
+        let baseline_a = f.a.model_requests().len();
+
+        if mode == "switch-stop" {
+            f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().send_stop();
+            f.st.drain_opencode_chats(Instant::now());
+        }
+
+        if mode == "mcp-finish" {
+            std::fs::write(f.dir.join(".mcp.json"), r#"{"mcpServers":{"fixture":{"command":"stand-in"}}}"#).unwrap();
+            let server = claude_switch_core::config::project_mcp(&f.dir).pop().unwrap();
+            let mark = server.fingerprint();
+            f.st.native_meter(id).unwrap().allow_mcp.lock().unwrap().push((server.name, mark));
+            wait(&mut f, "MCP restart replaced session immediately", |f| {
+                f.st.native_session(id)
+                    .is_some_and(|s| !std::sync::Arc::ptr_eq(&old, &s) && s.mcp().iter().any(|m| m.name == "fixture"))
+            });
+        } else {
+            pick(&mut f, b.clone());
+            wait(&mut f, "switch to B completed without waiting for running shell", |f| {
+                f.st.native_lives[&id].endpoint.as_ref().is_some_and(|e| e.base_url == f.b.url)
+            });
+        }
+        // Drop old handle so old Session::Drop runs immediately if it wasn't already dropped.
+        drop(old);
+
+        // Must NOT have been killed or produced a false "lost" wake.
+        let since = Instant::now();
+        wait(&mut f, "no false lost wake", |_| since.elapsed() >= Duration::from_millis(800));
+        let next = f.st.native_session(id).unwrap();
+        assert!(
+            next.shells().iter().any(|sh| sh.id == "bash_1" && sh.ended.is_none()),
+            "{mode}: background shell must still be running after replacement: {:?}",
+            next.shells()
+        );
+        if mode == "mcp-finish" {
+            assert_eq!(f.a.model_requests().len(), baseline_a, "no false lost wake on MCP restart");
+        } else {
+            assert!(f.b.model_requests().is_empty(), "{mode}: no false lost wake on B");
+        }
+
+        match mode {
+            "switch-finish" | "mcp-finish" => {
+                // Verify BashOutput reads live output from the handed-over command.
+                let before_read =
+                    if mode == "mcp-finish" { f.a.model_requests().len() } else { f.b.model_requests().len() };
+                f.say(id, "Check shell output");
+                f.turn_ends(id);
+                let reqs = if mode == "mcp-finish" { f.a.model_requests() } else { f.b.model_requests() };
+                assert!(
+                    reqs[before_read..].iter().any(|r| r.json()["messages"].to_string().contains("SHELL_LIVE_START")),
+                    "{mode}: BashOutput on replacement must read live shell output"
+                );
+                // Now let the real command finish and verify it wakes the replacement exactly once.
+                let before_wake = reqs.len();
+                std::fs::write(f.dir.join(&trigger), "go").unwrap();
+                wait(&mut f, "replacement woke with real shell completion", |f| {
+                    let reqs = if mode == "mcp-finish" { f.a.model_requests() } else { f.b.model_requests() };
+                    reqs[before_wake..].iter().any(|r| r.json()["messages"].to_string().contains("SHELL_LIVE_DONE"))
+                });
+                f.turn_ends(id);
+                let since = Instant::now();
+                wait(&mut f, "no duplicate wake", |_| since.elapsed() >= Duration::from_millis(800));
+                let reqs = if mode == "mcp-finish" { f.a.model_requests() } else { f.b.model_requests() };
+                let wakes = reqs[before_wake..]
+                    .iter()
+                    .filter(|r| r.json()["messages"].to_string().contains("SHELL_LIVE_DONE"))
+                    .count();
+                assert_eq!(wakes, 1, "{mode}: real completion must wake replacement exactly once");
+                assert!(
+                    next.shells().iter().any(|sh| sh.id == "bash_1" && matches!(sh.ended, Some((Ending::Exit(0), _)))),
+                    "{mode}: real Exit(0) recorded on replacement"
+                );
+            }
+            "switch-killshell" => {
+                f.say(id, "Kill the background shell");
+                f.turn_ends(id);
+                assert!(
+                    next.shells().iter().any(|sh| sh.id == "bash_1" && matches!(sh.ended, Some((Ending::Killed, _)))),
+                    "KillShell on replacement must kill the handed-over shell: {:?}",
+                    next.shells()
+                );
+                let count = f.b.model_requests().len();
+                let since = Instant::now();
+                wait(&mut f, "KillShell causes no wake", |_| since.elapsed() >= Duration::from_millis(800));
+                assert_eq!(f.b.model_requests().len(), count, "KillShell must not wake B");
+            }
+            "switch-stop" => {
+                std::fs::write(f.dir.join(&trigger), "go").unwrap();
+                wait(&mut f, "stopped shell finished", |_| {
+                    next.shells().iter().any(|sh| sh.id == "bash_1" && matches!(sh.ended, Some((Ending::Exit(0), _))))
+                });
+                let since = Instant::now();
+                wait(&mut f, "Stop hold prevents wake on B", |_| since.elapsed() >= Duration::from_millis(900));
+                assert!(f.b.model_requests().is_empty(), "Stop hold must prevent wake on B");
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
 fn same_name_replacement_holds_checkpointed_prompts_and_generated_handovers() {
     use super::super::tests::{dispatch_send, stage_send};
     use crate::opencode_chat::types::{SendState, Unsent};

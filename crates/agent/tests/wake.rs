@@ -1209,6 +1209,54 @@ fn invalid_selection_lets_running_turn_finish_holds_queue_and_controls_do_not_ha
 }
 
 #[test]
+fn background_shell_ending_during_reopen_file_wakes_replacement_once() {
+    let model_a = FakeModel::start(vec![turn(&[start("b1", &after("go", "ENDED_DURING_SWITCH", 0))]), say("running")]);
+    let model_b = FakeModel::start(vec![say("handled on B"), say("unexpected second wake")]);
+    let dir = folder("reopen-during-exit");
+    let mut t = open(&model_a, &dir);
+    t.s.send("start");
+    t.turns(1);
+    assert!(t.s.shells().iter().any(|s| s.id == "bash_1" && s.ended.is_none()));
+
+    // Trigger the shell exit right as reopen_file runs (raced with replacement).
+    let trigger_dir = dir.clone();
+    let racer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(10));
+        let _ = std::fs::write(trigger_dir.join("go"), "go");
+    });
+
+    let (tx, rx) = mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let mut next_config = Config::new(Format::Anthropic, &model_b.url, Secret::new("synthetic-wake-key-b"), "sonnet");
+    next_config.cwd = dir.clone();
+    next_config.claude_home = None;
+    let next = t.s.reopen_file(next_config, wake, None).unwrap();
+    drop(t);
+    racer.join().unwrap();
+
+    let mut next_tab = Tab { s: next, woke: rx, events: Vec::new(), dir: dir.clone(), hold: "AskUserQuestion" };
+    next_tab.s.recheck_wake();
+    next_tab.turns(1);
+    assert_eq!(next_tab.wakes(), 1, "replacement must wake exactly once for the command ending during switch");
+    assert!(
+        next_tab.s.shells().iter().any(|s| s.id == "bash_1" && matches!(s.ended, Some((Ending::Exit(0), _)))),
+        "real Exit(0) must be recorded instead of Lost: {:?}",
+        next_tab.s.shells()
+    );
+    assert!(
+        model_b.model_requests()[0].json()["messages"].to_string().contains("ENDED_DURING_SWITCH"),
+        "replacement must receive the command's real output"
+    );
+    next_tab.calm();
+    assert_eq!(model_b.model_requests().len(), 1, "no duplicate wake on B");
+    assert_eq!(model_a.model_requests().len(), 2, "old session must not wake");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn title_consumes_a_call_and_cannot_exceed_the_limit() {
     for limit in [1, 2] {
         let model = FakeModel::start(vec![say("ok"), say("title")]);
