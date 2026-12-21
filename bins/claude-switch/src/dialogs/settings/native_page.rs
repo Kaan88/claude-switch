@@ -82,7 +82,7 @@ pub(super) const GOAL_REVIEWER: u32 = 15097;
 pub(super) const AUTO_TAB: u32 = 15098;
 pub(super) const AUTO_NETWORK_TAB: u32 = 15099;
 pub(super) const AUTO_WRITABLE_ADD: u32 = 15420;
-const AUTO_WRITABLE_REMOVE: u32 = 15421;
+pub(super) const AUTO_WRITABLE_REMOVE: u32 = 15421;
 const SHOWN_AUTO_WRITABLE: usize = 64;
 const SHOWN_ALLOWED: usize = 300;
 
@@ -253,7 +253,24 @@ fn reviewers(st: &AppState) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Whether auto mode is offered on this build at all (not locked behind Windows rollout approval).
+/// A machine where the sandbox check has not run yet or failed still counts as offered.
+pub(super) fn auto_mode_offered() -> bool {
+    #[cfg(windows)]
+    {
+        claude_switch_agent::sandbox::note_included()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
 pub(super) fn rows(st: &AppState) -> Vec<Row> {
+    rows_with_auto_offered(st, auto_mode_offered())
+}
+
+pub(super) fn rows_with_auto_offered(st: &AppState, auto_offered: bool) -> Vec<Row> {
     let page = &st.native_page;
     let models = reviewers(st);
     let labels: Vec<_> = models.iter().map(|(e, m)| format!("{e} · {m}")).collect();
@@ -299,9 +316,9 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
     }
     rows.extend(native_providers::add_rows(st));
     rows.push(Row::choice(GOAL_REVIEWER, "Goal reviewer", &names, selected).help("Use the tab’s endpoint."));
-    rows.extend(auto_mode_rows(st));
+    rows.extend(auto_mode_rows(st, auto_offered));
     rows.extend(native_instructions::rows(st));
-    rows.extend(rule_rows(st));
+    rows.extend(rule_rows(st, auto_offered));
     rows.extend(mcp_rows(st));
     rows.extend(search_rows(st));
     rows
@@ -907,18 +924,21 @@ fn active_native_tab(st: &AppState) -> Option<(u64, bool, bool)> {
     Some((id, native.auto, native.network))
 }
 
-fn auto_mode_rows(st: &AppState) -> Vec<Row> {
+fn auto_mode_rows(st: &AppState, auto_offered: bool) -> Vec<Row> {
     let active = active_native_tab(st).map(|(_, auto, network)| (auto, network));
     let mut rows = auto_mode_rows_for(
         claude_switch_agent::sandbox::cached_availability(),
         st.native_page.auto_check.is_some(),
         active,
     );
-    rows.extend(auto_writable_rows(&st.config.native_agent.auto_writable));
+    rows.extend(auto_writable_rows_for(&st.config.native_agent.auto_writable, auto_offered));
     rows
 }
 
-fn auto_writable_rows(folders: &[String]) -> Vec<Row> {
+fn auto_writable_rows_for(folders: &[String], offered: bool) -> Vec<Row> {
+    if !offered && folders.is_empty() {
+        return Vec::new();
+    }
     let mut rows = vec![Row::header("Folders that commands may also write to in auto mode")];
     if folders.is_empty() {
         rows.push(Row::header(
@@ -929,10 +949,12 @@ fn auto_writable_rows(folders: &[String]) -> Vec<Row> {
             rows.push(Row::action(AUTO_WRITABLE_REMOVE + i as u32, folder.clone(), "Remove"));
         }
     }
-    rows.push(
-        Row::action(AUTO_WRITABLE_ADD, "Allow an extra folder in auto mode", "Add folder…")
-            .help("Never a drive root, a private folder, or a parent of one."),
-    );
+    if offered {
+        rows.push(
+            Row::action(AUTO_WRITABLE_ADD, "Allow an extra folder in auto mode", "Add folder…")
+                .help("Never a drive root, a private folder, or a parent of one."),
+        );
+    }
     rows
 }
 
@@ -994,7 +1016,7 @@ fn auto_mode_rows_for(
 }
 
 /// The saved rules, newest last, each with Remove.
-fn rule_rows(st: &AppState) -> Vec<Row> {
+fn rule_rows(st: &AppState, auto_offered: bool) -> Vec<Row> {
     let rules = &st.config.native_agent.rules;
     let mut rows = vec![Row::header("Saved rules")];
     if rules.is_empty() {
@@ -1033,13 +1055,15 @@ fn rule_rows(st: &AppState) -> Vec<Row> {
             rows.push(Row::header(format!("{} more not shown", rules.len() - SHOWN_RULES)));
         }
     }
-    rows.extend(outside_rule_rows(st));
+    rows.extend(outside_rule_rows_for(&st.config.native_agent.outside_sandbox_rules, auto_offered));
     rows
 }
 
 /// Separate saved rules allowing specific non-shell prefixes outside auto mode's sandbox (C2).
-fn outside_rule_rows(st: &AppState) -> Vec<Row> {
-    let outside = &st.config.native_agent.outside_sandbox_rules;
+fn outside_rule_rows_for(outside: &[claude_switch_core::config::NativeOutsideRule], offered: bool) -> Vec<Row> {
+    if !offered && outside.is_empty() {
+        return Vec::new();
+    }
     let mut rows = vec![Row::header("Always run outside the sandbox")];
     if outside.is_empty() {
         rows.push(Row::header(
@@ -2201,5 +2225,32 @@ mod tests {
         let ready_on = auto_mode_rows_for(Availability::Ready, false, Some((true, false)));
         assert!(ready_on.iter().any(|r| r.id() == Some(AUTO_TAB)));
         assert!(ready_on.iter().any(|r| r.id() == Some(AUTO_NETWORK_TAB)));
+    }
+
+    #[test]
+    fn auto_writable_and_outside_rules_hide_when_locked_unless_entries_are_saved() {
+        // Locked (not offered) with no saved entries: neither section is shown.
+        assert!(auto_writable_rows_for(&[], false).is_empty());
+        assert!(outside_rule_rows_for(&[], false).is_empty());
+
+        // Locked (not offered) with saved entries: still shows Remove rows so the user can clean
+        // them up, without offering Add folder.
+        let saved_folders = vec!["C:\\cache\\cargo".to_owned()];
+        let locked_saved = auto_writable_rows_for(&saved_folders, false);
+        assert!(locked_saved.iter().any(|r| r.id() == Some(AUTO_WRITABLE_REMOVE)));
+        assert!(!locked_saved.iter().any(|r| r.id() == Some(AUTO_WRITABLE_ADD)));
+
+        let saved_rules =
+            vec![claude_switch_core::config::NativeOutsideRule { folder: None, pattern: "windows-ci".into() }];
+        let locked_outside = outside_rule_rows_for(&saved_rules, false);
+        assert!(locked_outside.iter().any(|r| r.id() == Some(OUTSIDE_RULE)));
+
+        // Offered (unlocked build): shows Add folder and headers even with no saved entries.
+        let offered_empty = auto_writable_rows_for(&[], true);
+        assert!(offered_empty.iter().any(|r| r.id() == Some(AUTO_WRITABLE_ADD)));
+        let offered_saved = auto_writable_rows_for(&saved_folders, true);
+        assert!(offered_saved.iter().any(|r| r.id() == Some(AUTO_WRITABLE_REMOVE)));
+        assert!(offered_saved.iter().any(|r| r.id() == Some(AUTO_WRITABLE_ADD)));
+        assert!(!outside_rule_rows_for(&[], true).is_empty());
     }
 }
