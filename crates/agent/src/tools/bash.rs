@@ -414,8 +414,9 @@ pub(crate) mod tree {
     };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_JOB_MEMORY,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, TerminateJobObject,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+        QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
     };
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::{
@@ -500,7 +501,6 @@ pub(crate) mod tree {
 
         #[cfg(test)]
         pub(crate) fn query_limits(&self) -> io::Result<(u32, usize)> {
-            use windows_sys::Win32::System::JobObjects::QueryInformationJobObject;
             let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             // SAFETY: `self.job` is a live job handle and `info` matches the queried class.
             let ok = unsafe {
@@ -516,6 +516,11 @@ pub(crate) mod tree {
                 return Err(io::Error::last_os_error());
             }
             Ok((info.BasicLimitInformation.ActiveProcessLimit, info.JobMemoryLimit))
+        }
+
+        #[cfg(test)]
+        pub(crate) fn active_processes(&self) -> io::Result<u32> {
+            job_active_processes(self.job.as_raw_handle())
         }
 
         pub fn wait(&self) -> std::io::Result<i32> {
@@ -542,11 +547,38 @@ pub(crate) mod tree {
                 let _ = child.kill();
                 let _ = child.wait();
             }
+            // TerminateJobObject is asynchronous; wait briefly until every descendant exits.
+            wait_for_job_empty(self.job.as_raw_handle(), std::time::Duration::from_secs(2));
         }
 
         /// Whether the process still runs.
         pub fn running(&self) -> bool {
             self.child.lock().unwrap().as_mut().is_some_and(|c| c.try_wait().is_ok_and(|s| s.is_none()))
+        }
+    }
+
+    fn job_active_processes(job: HANDLE) -> io::Result<u32> {
+        let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // SAFETY: `job` is a live job handle and `accounting` matches `JobObjectBasicAccountingInformation`.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job,
+                JobObjectBasicAccountingInformation,
+                std::ptr::from_mut(&mut accounting).cast(),
+                std::mem::size_of_val(&accounting) as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(accounting.ActiveProcesses)
+    }
+
+    fn wait_for_job_empty(job: HANDLE, timeout: std::time::Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        while matches!(job_active_processes(job), Ok(n) if n > 0) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
 
@@ -709,6 +741,52 @@ pub(crate) mod tree {
             fork_cmd.args(["/D", "/C", "cmd.exe /D /C exit 0"]);
             let (tree, _) = Tree::spawn_with_limits(fork_cmd, false, Some(tight)).unwrap();
             assert_ne!(tree.wait().unwrap(), 0, "active process limit of 1 must block spawning a child");
+        }
+
+        #[test]
+        fn ending_the_tree_terminates_all_descendants_and_drains_the_job() {
+            use std::time::{Duration, Instant};
+            use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+            use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+
+            let dir = tempfile::tempdir().unwrap();
+            let script = concat!(
+                r#"$inner = '$g = Start-Process powershell.exe -NoNewWindow -ArgumentList ''-NoProfile -Command Start-Sleep 90'' -PassThru; "#,
+                r#"Set-Content -Encoding ascii grandchild.pid $g.Id; $g.WaitForExit()'; "#,
+                r#"$c = Start-Process powershell.exe -NoNewWindow -ArgumentList @('-NoProfile', '-Command', $inner) -PassThru; "#,
+                r#"Set-Content -Encoding ascii child.pid $c.Id; $c.WaitForExit()"#,
+            );
+            let mut cmd = super::super::shell(script);
+            cmd.current_dir(dir.path());
+            let (tree, _) = Tree::spawn(cmd, false).unwrap();
+            let read_pid = |name: &str| {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                loop {
+                    if let Ok(text) = std::fs::read_to_string(dir.path().join(name))
+                        && let Ok(pid) = text.trim().parse::<u32>()
+                    {
+                        return pid;
+                    }
+                    assert!(Instant::now() < deadline, "timed out waiting for {name}");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            };
+            let child_pid = read_pid("child.pid");
+            let grandchild_pid = read_pid("grandchild.pid");
+            // SAFETY: synchronize-only handles to processes spawned by this test.
+            unsafe {
+                let child_h = OpenProcess(PROCESS_SYNCHRONIZE, 0, child_pid);
+                let grand_h = OpenProcess(PROCESS_SYNCHRONIZE, 0, grandchild_pid);
+                assert!(!child_h.is_null() && !grand_h.is_null());
+                assert_eq!(WaitForSingleObject(child_h, 0), WAIT_TIMEOUT);
+                assert_eq!(WaitForSingleObject(grand_h, 0), WAIT_TIMEOUT);
+                tree.end();
+                assert_eq!(tree.active_processes().unwrap(), 0);
+                assert_eq!(WaitForSingleObject(child_h, 2000), WAIT_OBJECT_0);
+                assert_eq!(WaitForSingleObject(grand_h, 2000), WAIT_OBJECT_0);
+                CloseHandle(child_h);
+                CloseHandle(grand_h);
+            }
         }
     }
 }
