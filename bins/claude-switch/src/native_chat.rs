@@ -165,6 +165,7 @@ impl Meter {
             writing: _,            // waited for: replacements wait while live.writing() is true
             handover_waiting: _,   // waited for: replacements wait while live.writing() is true
             always,                // carried defensively (keep_native_always drains beforehand)
+            always_outside,        // carried defensively (keep_native_always drains beforehand)
             switch,                // carried and synced onto next.session()
             selection_invalid,     // carried and synced onto next.session()
             opened: _,             // dropped: next holds the destination endpoint
@@ -208,6 +209,7 @@ impl Meter {
         }
 
         next.always.lock().unwrap().append(&mut *always.lock().unwrap());
+        next.always_outside.lock().unwrap().append(&mut *always_outside.lock().unwrap());
         *next.allow_mcp.lock().unwrap() = std::mem::take(&mut *allow_mcp.lock().unwrap());
 
         let allowed_sends = next.submission_endpoint(true);
