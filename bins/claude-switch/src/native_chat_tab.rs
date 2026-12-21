@@ -313,7 +313,9 @@ impl AppState {
             let Some(tab) = self.tabs.get(*id) else { continue };
             let (Some(native), Some(folder)) = (&tab.native, &tab.folder) else { continue };
             *live.rules.write().unwrap() = self.native_rules(folder, native);
+            live.meter.rules_changed.store(true, Ordering::Release);
         }
+        self.opencode_chat_wake()();
     }
 
     /// Keeps in Settings what "Always" saved in the native tabs, for their folders, and gives the

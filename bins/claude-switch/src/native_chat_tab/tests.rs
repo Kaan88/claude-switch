@@ -1030,6 +1030,34 @@ fn a_question_marks_the_tab_and_its_seen_mark_is_kept_over_a_restart() {
 }
 
 #[test]
+fn native_switch_resumes_the_waiting_call_and_covers_the_next_call() {
+    let call = |id, command: &str| {
+        fake::anthropic_turn(&[], &[fake::Call(id, "Bash", serde_json::json!({"command":command}))], Tokens::default())
+    };
+    let model = FakeModel::start(vec![
+        call("first", "echo first"),
+        call("next", "cd sub; echo second"),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let (mut st, id, _) = tab_with_history("live-rules", &model);
+    let session = live_session(&st, id);
+    std::fs::create_dir_all(session.cwd().join("sub")).unwrap();
+    session.send("Run the two commands");
+    wait(&mut st, "permission", |_| session.is_asking());
+    st.toggle_native_all_tools(id);
+    wait(&mut st, "same turn continued", |_| model.model_requests().len() >= 3);
+    assert!(!session.is_asking());
+    let request = model.model_requests()[2].json();
+    assert!(request["messages"].as_array().unwrap().iter().any(|message| {
+        message["content"].as_array().into_iter().flatten().any(|block| {
+            block["type"] == "tool_result"
+                && block["tool_use_id"] == "next"
+                && block["content"].to_string().contains("second")
+        })
+    }));
+}
+
+#[test]
 fn always_is_kept_for_the_folder_and_reaches_its_other_tabs() {
     use claude_switch_agent::command_safety::Shell;
     use claude_switch_core::config::{NativeRule, NativeRuleKind};
@@ -1064,6 +1092,9 @@ fn always_is_kept_for_the_folder_and_reaches_its_other_tabs() {
     st.toggle_native_all_tools(a);
     assert!(allows(&st, b, tool, &serde_json::Value::Null));
     assert!(!allows(&st, c, tool, &serde_json::Value::Null));
+    let command = serde_json::json!({"command":"cd sub; git merge release-038"});
+    assert!(allows(&st, b, "Bash", &command));
+    assert!(!allows(&st, c, "Bash", &command));
     st.toggle_native_all_tools(b);
     assert!(!allows(&st, a, tool, &serde_json::Value::Null));
 
