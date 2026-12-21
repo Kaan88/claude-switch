@@ -540,10 +540,27 @@ fn prepare_command_inner(
     if cwd != local_dir(folder)? || is_protected_dir(&cwd) {
         return Err("The working folder is protected or differs from the tab's folder.".into());
     }
-    let env_snapshot: Vec<(String, String)> =
+    let base_env: Vec<(String, String)> =
         std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();
-    let roots = private::KnownRoots::discover(&env_snapshot)?;
-    let parent_denied = private::denied_paths_for(&cwd, &roots, &[])?;
+    let roots = private::KnownRoots::discover(&base_env)?;
+    let mut parent_denied = private::denied_paths_for(&cwd, &roots, &[])?;
+    let cmd_env_overrides: Vec<(String, String)> = cmd
+        .get_envs()
+        .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v?.to_str()?.to_owned())))
+        .collect();
+    if !cmd_env_overrides.is_empty() {
+        let mut overlaid = base_env;
+        for (k, v) in cmd_env_overrides {
+            overlaid.retain(|(ek, _)| !ek.eq_ignore_ascii_case(&k));
+            overlaid.push((k, v));
+        }
+        let cmd_roots = private::KnownRoots::discover(&overlaid)?;
+        for path in private::denied_paths_for(&cwd, &cmd_roots, &[])? {
+            if !parent_denied.iter().any(|existing| existing.eq_ignore_ascii_case(&path)) {
+                parent_denied.push(path);
+            }
+        }
+    }
     let mut extra_writable = Vec::new();
     for extra in extras {
         let extra_dir = local_dir(extra)?;
@@ -647,11 +664,18 @@ fn run() -> Result<i32> {
         return Err("The sandbox's working folder changed.".into());
     }
     recovery::check_health_for_launch()?;
+    let raw_vars: Vec<_> = std::env::vars_os().collect();
+    let discovery_env: Vec<(String, String)> = raw_vars
+        .iter()
+        .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v.to_str()?.to_owned())))
+        .collect();
+    let child_env = environment_from(raw_vars, &std::env::temp_dir())?;
     let request = policy_with_parent_snapshot(
         &cwd,
         req.network,
         &req.argv,
-        environment()?,
+        &discovery_env,
+        child_env,
         &req.parent_denied,
         &req.extra_writable,
     )?;
@@ -801,11 +825,12 @@ fn policy_with_parent_snapshot(
     cwd: &Path,
     network: bool,
     argv: &[String],
-    env: Vec<(String, String)>,
+    discovery_env: &[(String, String)],
+    child_env: Vec<(String, String)>,
     parent_denied: &[String],
     extra_writable: &[String],
 ) -> Result<ContainerRequest> {
-    let roots = private::KnownRoots::discover(&env)?;
+    let roots = private::KnownRoots::discover(discovery_env)?;
     let launcher_denied = private::denied_paths_for(cwd, &roots, &[])?;
     let merged = private::merge_tightened_denied(cwd, &roots, parent_denied, &launcher_denied)?;
     let mut validated_extras = Vec::new();
@@ -816,7 +841,7 @@ fn policy_with_parent_snapshot(
             validated_extras.push(norm);
         }
     }
-    build_container_request(cwd, network, argv, env, merged, validated_extras)
+    build_container_request(cwd, network, argv, child_env, merged, validated_extras)
 }
 
 fn policy_with_roots(

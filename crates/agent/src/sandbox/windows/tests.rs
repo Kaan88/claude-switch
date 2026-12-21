@@ -1219,6 +1219,78 @@ fn parent_denied_snapshot_survives_env_filtering_and_launcher_only_tightens() {
 
     // Empty parent snapshot is refused (launcher cannot fabricate from scratch without parent).
     assert!(private::merge_tightened_denied(cwd, &launcher_roots, &[], &launcher_denied).is_err());
+
+    // Custom credential env vars that are ALSO stripped as secrets (CLAUDE_CONFIG_DIR,
+    // AWS_SHARED_CREDENTIALS_FILE, KUBECONFIG) must still be captured in parent_denied when
+    // set on the Command, and discovered by the launcher before secret stripping.
+    let root = tempfile::tempdir().unwrap();
+    let proj = root.path().join("proj");
+    let custom_claude = root.path().join("custom-claude");
+    let custom_aws = root.path().join("custom-aws");
+    let custom_kube = root.path().join("custom-kube");
+    for d in [&proj, &custom_claude, &custom_aws, &custom_kube] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let aws_file = custom_aws.join("credentials");
+    let kube_file = custom_kube.join("config");
+    std::fs::write(&aws_file, "secret").unwrap();
+    std::fs::write(&kube_file, "secret").unwrap();
+    let mut cmd = Command::new("cmd.exe");
+    cmd.args(["/d", "/c", "echo ok"])
+        .current_dir(&proj)
+        .env("CLAUDE_CONFIG_DIR", &custom_claude)
+        .env("AWS_SHARED_CREDENTIALS_FILE", &aws_file)
+        .env("KUBECONFIG", &kube_file);
+    let wrapped = command(&Sandbox::for_folder(&proj, false), cmd).unwrap();
+    let req_raw = wrapped
+        .get_envs()
+        .find_map(|(k, v)| (k == REQUEST).then(|| v.unwrap().to_string_lossy().into_owned()))
+        .unwrap();
+    let parsed: LauncherRequest = serde_json::from_str(&req_raw).unwrap();
+    for expected in [&custom_claude, &aws_file, &kube_file] {
+        let norm = private::normalize_plain_path(&std::fs::canonicalize(expected).unwrap()).unwrap();
+        assert!(
+            parsed.parent_denied.iter().any(|p| p.eq_ignore_ascii_case(&norm)),
+            "parent_denied missing {norm}: {:?}",
+            parsed.parent_denied
+        );
+    }
+    // And on the launcher side, policy_with_parent_snapshot discovers roots from unfiltered
+    // discovery_env while passing secret-stripped child_env to the container.
+    let raw_launcher_vars = vec![
+        (std::ffi::OsString::from("SystemRoot"), std::ffi::OsString::from(r"C:\Windows")),
+        (std::ffi::OsString::from("SystemDrive"), std::ffi::OsString::from("C:")),
+        (std::ffi::OsString::from("USERPROFILE"), std::ffi::OsString::from(r"C:\Users\sample")),
+        (std::ffi::OsString::from("APPDATA"), std::ffi::OsString::from(r"C:\Users\sample\AppData\Roaming")),
+        (std::ffi::OsString::from("LOCALAPPDATA"), std::ffi::OsString::from(r"C:\Users\sample\AppData\Local")),
+        (std::ffi::OsString::from("CLAUDE_CONFIG_DIR"), custom_claude.as_os_str().to_os_string()),
+        (std::ffi::OsString::from("AWS_SHARED_CREDENTIALS_FILE"), aws_file.as_os_str().to_os_string()),
+        (std::ffi::OsString::from("KUBECONFIG"), kube_file.as_os_str().to_os_string()),
+    ];
+    let disc_env: Vec<(String, String)> = raw_launcher_vars
+        .iter()
+        .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+        .collect();
+    let child_env = environment_from(raw_launcher_vars, Path::new(r"C:\Temp")).unwrap();
+    for stripped in ["CLAUDE_CONFIG_DIR", "AWS_SHARED_CREDENTIALS_FILE", "KUBECONFIG"] {
+        assert!(!child_env.iter().any(|(k, _)| k.eq_ignore_ascii_case(stripped)));
+    }
+    let proj_local = local_dir(&proj).unwrap();
+    let req = policy_with_parent_snapshot(
+        &proj_local,
+        false,
+        &["cmd.exe".into(), "/d".into(), "/c".into(), "echo ok".into()],
+        &disc_env,
+        child_env,
+        &[r"C:\Users\sample\.ssh".into()],
+        &[],
+    )
+    .unwrap();
+    let denied = &req.filesystem.unwrap().denied_paths;
+    for expected in [&custom_claude, &aws_file, &kube_file] {
+        let norm = private::normalize_plain_path(&std::fs::canonicalize(expected).unwrap()).unwrap();
+        assert!(denied.iter().any(|p| p.eq_ignore_ascii_case(&norm)), "container denied_paths missing {norm}: {denied:?}");
+    }
 }
 
 #[test]
