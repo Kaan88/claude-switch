@@ -188,9 +188,7 @@ impl AppState {
         let snap = self.native_clear_snapshot(tab, from_editor);
 
         if !snap.anything_to_warn() {
-            if from_editor
-                && let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut())
-            {
+            if from_editor && let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut()) {
                 pane.clear_editor_command_text("clear");
                 pane.clear_editor_command_text("new");
                 pane.clear_editor_command_text("reset");
@@ -259,7 +257,10 @@ impl AppState {
         let current = self.native_clear_snapshot(tab, from_editor);
         if current != *warned {
             self.ask_native_clear(id, from_editor);
-            self.toast("Work or draft changed while the dialog was open — please confirm again.".into(), Instant::now());
+            self.toast(
+                "Work or draft changed while the dialog was open — please confirm again.".into(),
+                Instant::now(),
+            );
             return;
         }
         let Some(folder) = tab.folder.clone() else { return };

@@ -2036,7 +2036,10 @@ mod tests {
 
         // A learned limit is dropped when the endpoint's address changes under the same display name.
         assert!(st.config.native_agent.set_learned_window(&ep, &model_id, 150_000));
-        assert_eq!(st.config.native_agent.learned_window(&st.config.native_agent.endpoints[0], &model_id), Some(150_000));
+        assert_eq!(
+            st.config.native_agent.learned_window(&st.config.native_agent.endpoints[0], &model_id),
+            Some(150_000)
+        );
         apply(&mut st, id(0, URL), Some(Value::Text("http://127.0.0.1:9999".into())));
         assert_eq!(st.config.native_agent.learned_window(&st.config.native_agent.endpoints[0], &model_id), None);
         assert!(st.config.native_agent.learned_windows.is_empty());

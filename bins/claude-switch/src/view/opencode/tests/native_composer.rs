@@ -1216,7 +1216,8 @@ fn native_composer_offscreen_screenshots() {
 #[test]
 fn duplicate_model_ids_across_endpoints_require_disambiguation_and_chips_carry_endpoint() {
     let mut status = native_status();
-    status.model = Some(ModelRef { provider: "Primary".into(), id: "shared-sonnet".into(), variant: Some("high".into()) });
+    status.model =
+        Some(ModelRef { provider: "Primary".into(), id: "shared-sonnet".into(), variant: Some("high".into()) });
     status.models = vec![
         ModelInfo {
             provider: "Primary".into(),
@@ -1603,7 +1604,8 @@ fn slash_commands_shortcuts_and_attachments_share_one_ownership_and_send_gate() 
     let _ = pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
     let cmds = port.take_commands();
     assert!(
-        cmds.iter().any(|c| matches!(c, Command::Slash { name, text, .. } if name == "review" && text.contains("main.rs"))),
+        cmds.iter()
+            .any(|c| matches!(c, Command::Slash { name, text, .. } if name == "review" && text.contains("main.rs"))),
         "open slash menu Enter must carry attached file path into /review args: {cmds:?}"
     );
 
@@ -1655,8 +1657,8 @@ fn slash_commands_shortcuts_and_attachments_share_one_ownership_and_send_gate() 
 
 #[test]
 fn native_clear_warns_on_attachments_pending_pictures_unfinished_answers_and_rechecks_on_confirm() {
-    use crate::opencode_chat::types::{Ask, AskKey, Field, FieldKind, FormAsk};
     use crate::native_chat_tab::NativeTab;
+    use crate::opencode_chat::types::{Ask, AskKey, Field, FieldKind, FormAsk};
     use crate::view::chat::clipboard::{Picture as ClipPicture, worker::Task};
     use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel};
 
@@ -1770,7 +1772,10 @@ fn native_clear_warns_on_attachments_pending_pictures_unfinished_answers_and_rec
         "changing draft while Clear dialog is open must abort clearing"
     );
     assert!(
-        matches!(st.dialog, Some(crate::dialogs::Dialog::Confirm { then: crate::dialogs::Pending::NativeClear { .. }, .. })),
+        matches!(
+            st.dialog,
+            Some(crate::dialogs::Dialog::Confirm { then: crate::dialogs::Pending::NativeClear { .. }, .. })
+        ),
         "aborted clear must re-open updated confirmation dialog"
     );
 
@@ -1883,20 +1888,14 @@ fn native_file_detection_runs_off_ui_thread_and_retains_corrupt_picture_failure(
 
     let (mut pane, _) = make_native_pane(native_status());
     pane.composer.attach_files(&[txt.clone(), bad_png.clone()]);
-    assert!(
-        pane.composer.unsaved_pictures(),
-        "attach_files must classify off the UI thread via an async chip"
-    );
+    assert!(pane.composer.unsaved_pictures(), "attach_files must classify off the UI thread via an async chip");
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
     while !pane.composer.prompt().full.contains("readme.md") || pane.composer.limit_notice().is_none() {
         pane.composer.collect_pictures();
         assert!(Instant::now() < deadline, "async file classification should finish");
         std::thread::yield_now();
     }
-    assert!(
-        pane.composer.prompt().full.contains("readme.md"),
-        "non-image file becomes an attached file path"
-    );
+    assert!(pane.composer.prompt().full.contains("readme.md"), "non-image file becomes an attached file path");
     assert!(
         pane.composer.picture_issue().is_some() && pane.composer.limit_notice().is_some(),
         "corrupt image failure must stay visible in composer state and notice"
@@ -1983,10 +1982,7 @@ fn next_prompt_suggestion_never_executes_as_command_counts_cost_and_cancels_on_s
     let (release, gate) = mpsc::channel();
     let model2 = FakeModel::start(vec![
         fake::anthropic_turn(&["All set."], &[], Tokens { input: 100, output: 20, ..Default::default() }),
-        fake::Reply::Gate(
-            gate,
-            Box::new(fake::anthropic_turn(&["Should never appear"], &[], Tokens::default())),
-        ),
+        fake::Reply::Gate(gate, Box::new(fake::anthropic_turn(&["Should never appear"], &[], Tokens::default()))),
     ]);
     let (tx2, rx2) = mpsc::channel::<()>();
     let wake2: crate::opencode_chat_tab::Wake = Arc::new(move || {

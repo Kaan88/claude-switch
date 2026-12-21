@@ -163,12 +163,8 @@ impl Goal {
     /// Records background shells already running when this goal starts so unrelated long-running
     /// servers do not hold the goal from reviewing.
     pub fn with_baseline_shells(mut self, session: &Session) -> Self {
-        self.baseline_ids = session
-            .shells()
-            .into_iter()
-            .filter(|s| s.ended.is_none())
-            .map(|s| format!("shell:{}", s.id))
-            .collect();
+        self.baseline_ids =
+            session.shells().into_iter().filter(|s| s.ended.is_none()).map(|s| format!("shell:{}", s.id)).collect();
         self
     }
 
@@ -548,12 +544,8 @@ mod tests {
         goal.ended(true);
 
         // Snapshot while the background shell is still running -> enters Waiting::Work.
-        let running: BTreeSet<String> = session
-            .shells()
-            .into_iter()
-            .filter(|s| s.ended.is_none())
-            .map(|s| format!("shell:{}", s.id))
-            .collect();
+        let running: BTreeSet<String> =
+            session.shells().into_iter().filter(|s| s.ended.is_none()).map(|s| format!("shell:{}", s.id)).collect();
         assert!(!running.is_empty(), "background shell must still be running");
         let bg_running = BackgroundWork { running_ids: running, wake_pending: false, unwoken_news: false };
         assert!(!goal.advance(&session, wake.clone(), &bg_running));

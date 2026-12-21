@@ -503,8 +503,7 @@ impl Tools {
     pub(crate) fn bind_and_check_quiet(&self, call_id: &str, call_name: &str) -> bool {
         let snap = self.offered.lock().unwrap().clone();
         if call_name == search::NAME {
-            let search =
-                if snap.version > 0 { snap.search } else { self.search.lock().unwrap().clone() };
+            let search = if snap.version > 0 { snap.search } else { self.search.lock().unwrap().clone() };
             self.bound_calls.lock().unwrap().insert(call_id.to_owned(), BoundCall::Search(search));
             return false;
         }
@@ -517,9 +516,8 @@ impl Tools {
             } else {
                 mcp.snapshot().into_iter().find(|s| s.tool_name(call_name).is_some())
             };
-            let quiet = offered
-                .as_ref()
-                .is_some_and(|s| s.is_quiet(call_name) && mcp.is_current(s.generation, &s.spec));
+            let quiet =
+                offered.as_ref().is_some_and(|s| s.is_quiet(call_name) && mcp.is_current(s.generation, &s.spec));
             self.bound_calls.lock().unwrap().insert(call_id.to_owned(), BoundCall::Mcp(offered));
             return quiet;
         }
@@ -563,8 +561,7 @@ impl ToolProvider<Loaded> for Tools {
         let search = if self.search_allowed() { self.search.lock().unwrap().clone() } else { None };
         let mcp_snap = self.mcp.as_ref().map(|m| m.snapshot()).unwrap_or_default();
         let version = self.snapshot_version.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-        *self.offered.lock().unwrap() =
-            OfferedSnapshot { version, mcp: mcp_snap.clone(), search: search.clone() };
+        *self.offered.lock().unwrap() = OfferedSnapshot { version, mcp: mcp_snap.clone(), search: search.clone() };
         let mut all = self.base_definitions_with(search.as_ref());
         if self.mcp.is_some() {
             let offered = |name: &str| {

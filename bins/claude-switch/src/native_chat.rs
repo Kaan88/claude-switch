@@ -64,6 +64,7 @@ const PICTURES_UNKNOWN: &str =
 const PICTURES_UNSUPPORTED: &str = "This model can’t take pictures. Your message and pictures were kept unsent.";
 
 pub(crate) type ModelLookupEntry = (String, bool, ModelInfo);
+type PendingMcp = (Vec<claude_switch_agent::mcp::ServerSpec>, Vec<(String, String, String)>);
 
 type ModelLookup = mdshared_app::job::Job<Vec<ModelInfo>>;
 
@@ -126,7 +127,7 @@ pub struct Meter {
     // A save may finish between the opening worker's read and publication.
     opening_keys: Mutex<Vec<claude_switch_agent::Secret>>,
     /// Latest MCP tool configuration pushed while the tab was still opening on a worker.
-    pending_mcp: Mutex<Option<(Vec<claude_switch_agent::mcp::ServerSpec>, Vec<(String, String, String)>)>>,
+    pending_mcp: Mutex<Option<PendingMcp>>,
     /// Latest WebSearch provider pushed while the tab was still opening on a worker.
     pending_search: Mutex<Option<Option<claude_switch_agent::tools::SearchProvider>>>,
     /// Since when the tab is idle, for the cold-cache rule; `None` while a turn runs.

@@ -358,14 +358,12 @@ impl AppState {
             _ => {
                 let loaded = match (&p.key_env, &self.source) {
                     (Some(var), _) => std::env::var(var).ok(),
-                    (None, crate::source::Source::Real(roots)) => {
-                        claude_switch_core::secret::read_unbound(
-                            roots,
-                            &claude_switch_core::config::search_secret(&p.name),
-                        )
-                        .ok()
-                        .flatten()
-                    }
+                    (None, crate::source::Source::Real(roots)) => claude_switch_core::secret::read_unbound(
+                        roots,
+                        &claude_switch_core::config::search_secret(&p.name),
+                    )
+                    .ok()
+                    .flatten(),
                     (None, crate::source::Source::Demo) => None,
                 };
                 self.search_key_cache = Some((p.name.clone(), p.key_env.clone(), loaded.clone()));
@@ -433,6 +431,7 @@ impl AppState {
 
     /// Applies changed WebSearch and MCP settings to every open or opening native tab from its
     /// next request. Unchanged settings leave the tool list and live MCP connections untouched.
+    #[cfg(test)]
     pub(crate) fn sync_native_tools(&mut self) {
         self.sync_native_mcp();
         self.sync_native_search();
@@ -1921,10 +1920,10 @@ impl AppState {
             if native.model != model {
                 continue;
             }
-            let same_dest = live.endpoint.as_ref().map_or_else(
-                || native.endpoint == endpoint.name,
-                |opened| opened.window_identity() == target_id,
-            );
+            let same_dest = live
+                .endpoint
+                .as_ref()
+                .map_or_else(|| native.endpoint == endpoint.name, |opened| opened.window_identity() == target_id);
             if !same_dest {
                 continue;
             }
@@ -1957,9 +1956,10 @@ impl AppState {
                 continue;
             }
             let Some(native) = self.tabs.get(*id).and_then(|t| t.native.as_ref()) else { continue };
-            let opened = live.endpoint.clone().or_else(|| {
-                self.config.native_agent.endpoints.iter().find(|e| e.name == native.endpoint).cloned()
-            });
+            let opened = live
+                .endpoint
+                .clone()
+                .or_else(|| self.config.native_agent.endpoints.iter().find(|e| e.name == native.endpoint).cloned());
             let Some(opened) = opened else { continue };
             lowered.push((opened, native.model.clone(), window));
         }
@@ -1993,10 +1993,7 @@ impl AppState {
                 if native.model != model_id {
                     continue;
                 }
-                let same_dest = live
-                    .endpoint
-                    .as_ref()
-                    .is_some_and(|e| e.window_identity() == target_id);
+                let same_dest = live.endpoint.as_ref().is_some_and(|e| e.window_identity() == target_id);
                 if same_dest {
                     if let Some(session) = live.meter.session()
                         && session.effective_window().is_none_or(|cur| effective.is_some_and(|e| e < cur))

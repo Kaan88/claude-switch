@@ -233,13 +233,8 @@ impl Subagents {
 
     pub(crate) fn set_search(&self, provider: Option<crate::tools::SearchProvider>) {
         *self.search.lock().unwrap() = provider.clone();
-        let sessions: Vec<Arc<Session>> = self
-            .children
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|c| c.session.get().cloned())
-            .collect();
+        let sessions: Vec<Arc<Session>> =
+            self.children.lock().unwrap().iter().filter_map(|c| c.session.get().cloned()).collect();
         for session in sessions {
             session.update_search(provider.clone());
         }

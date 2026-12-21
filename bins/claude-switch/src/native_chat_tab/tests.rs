@@ -2978,7 +2978,9 @@ fn prompt_too_long_refusal_remembers_lower_window_for_endpoint_and_model_and_not
     assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, Some(1_000_000));
     let notice = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().notice.clone();
     assert!(
-        notice.as_deref().is_some_and(|n| n.contains("lowered the effective window") && n.contains("compacted, and continued")),
+        notice
+            .as_deref()
+            .is_some_and(|n| n.contains("lowered the effective window") && n.contains("compacted, and continued")),
         "expected completion notice after retry succeeded, got {notice:?}"
     );
     // A second tab opened on the same endpoint and model inherits the lowered effective window.
@@ -3267,17 +3269,12 @@ fn changed_mcp_server_loses_quiet_approval_and_pending_search_keeps_offered_prov
 
     // Part A: m1 runs quietly, b1 pauses inside the turn, demo is replaced without quiet -> m2 must ask!
     session.send("run mcp sequence");
-    wait_until("b1 bash ask (m1 must have run quietly)", &|| {
-        session.is_asking() && model.model_requests().len() >= 2
-    });
+    wait_until("b1 bash ask (m1 must have run quietly)", &|| session.is_asking() && model.model_requests().len() >= 2);
     assert_eq!(model.model_requests().len(), 2, "m1 must have executed without asking");
     assert!(session.update_mcp(vec![make_spec(Vec::new(), Some(("CHANGED", "1")))]));
     session.answer("b1", Answer::Once);
     wait_until("m2 ask on changed server", &|| session.is_asking() && model.model_requests().len() >= 3);
-    assert!(
-        session.is_asking(),
-        "replaced MCP server with same name must lose old quiet approval and ask"
-    );
+    assert!(session.is_asking(), "replaced MCP server with same name must lose old quiet approval and ask");
     session.answer("m2", Answer::Once);
     wait_until("turn 1 ends", &|| !session.is_running() && model.model_requests().len() >= 4);
 
@@ -3362,11 +3359,7 @@ fn opening_tab_and_running_subagent_take_live_tool_changes_on_next_request() {
         // Parent launches a subagent.
         fake::anthropic_turn(
             &[],
-            &[fake::Call(
-                "t1",
-                "Task",
-                serde_json::json!({"description": "check", "prompt": "run bash then finish"}),
-            )],
+            &[fake::Call("t1", "Task", serde_json::json!({"description": "check", "prompt": "run bash then finish"}))],
             Tokens::default(),
         ),
         // Subagent Step 1: calls Bash so it pauses asking while parent updates search settings.
@@ -3670,10 +3663,7 @@ fn native_goal_releases_wait_when_budget_blocks_automatic_wake() {
         st.drain_opencode_chats(Instant::now());
         !st.native_session(id).unwrap().is_running() && model.model_requests().len() >= 2
     });
-    assert!(
-        st.native_session(id).unwrap().shells().iter().any(|s| s.ended.is_none()),
-        "shell must still be running"
-    );
+    assert!(st.native_session(id).unwrap().shells().iter().any(|s| s.ended.is_none()), "shell must still be running");
     // Exhaust automatic budget so automatic wake is no longer permitted when the shell ends.
     let s = st.native_session(id).unwrap();
     while let Ok(Some(permit)) = s.begin_review() {
@@ -3799,14 +3789,9 @@ fn extra_cost_write_failure_surfaces_error_instead_of_silently_discarding() {
     // Close the first tab, hold the file's writer lock from a second History, and reopen the tab
     // read-only so extra-cost writes fail deterministically on both Windows and Linux.
     st.close_tab_now(id);
-    let (_holder, _) = claude_switch_agent::history::History::open(
-        &file,
-        &saved.session,
-        &folder,
-        &saved.model,
-        Default::default(),
-    )
-    .unwrap();
+    let (_holder, _) =
+        claude_switch_agent::history::History::open(&file, &saved.session, &folder, &saved.model, Default::default())
+            .unwrap();
     let id2 = st.open_native_agent_tab(&folder, Some(saved), None).unwrap();
     wait(&mut st, "read-only tab ready", |st| st.native_lives[&id2].meter.idle.load(Ordering::Relaxed));
     let session = st.native_session(id2).unwrap();
@@ -3907,10 +3892,8 @@ fn model_switch_via_composer_succeeds_while_background_mcp_call_runs_and_new_mod
     let reqs = model.model_requests();
     assert_eq!(reqs.len(), 3, "exact request count: 2 initial + 1 wake on opus");
     assert_eq!(reqs[2].json()["model"].as_str(), Some("opus"), "wake request must target opus");
-    let deliveries: usize = reqs
-        .iter()
-        .map(|r| r.json()["messages"].to_string().matches("UNIQUE_SWITCH_MCP_DONE").count())
-        .sum();
+    let deliveries: usize =
+        reqs.iter().map(|r| r.json()["messages"].to_string().matches("UNIQUE_SWITCH_MCP_DONE").count()).sum();
     assert_eq!(deliveries, 1, "worker completion must be delivered exactly once");
     drop(next);
     st.close_tab_now(id);

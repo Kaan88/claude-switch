@@ -81,7 +81,10 @@ pub enum HostAction {
     Clear {
         from_editor: bool,
     },
-    OpenGoal { text: Option<String>, from_editor: bool },
+    OpenGoal {
+        text: Option<String>,
+        from_editor: bool,
+    },
     TogglePinCommand(String),
 }
 

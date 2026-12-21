@@ -32,12 +32,8 @@ pub(super) struct SavedDraft {
 
 impl SavedDraft {
     fn refresh_durable(&mut self) {
-        self.durable = Arc::new(self.cards.expand_all(
-            &self.text,
-            &self.pictures,
-            &self.attached_files,
-            &self.deferred_returns,
-        ));
+        self.durable =
+            Arc::new(self.cards.expand_all(&self.text, &self.pictures, &self.attached_files, &self.deferred_returns));
     }
 }
 

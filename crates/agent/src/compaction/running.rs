@@ -489,7 +489,8 @@ impl Inference<Loaded, Effect> for Running {
                         } else {
                             crate::config::effective_window(self.window_snapshot().0)
                         };
-                        let next_point = super::running_point(self.policy.point(), Some(effective)).unwrap_or(effective / 2);
+                        let next_point =
+                            super::running_point(self.policy.point(), Some(effective)).unwrap_or(effective / 2);
                         return self.summarize(c, next_point, false).await;
                     }
                     *m = Message::assistant().with_error(MessageErrorKind::ContextLengthExceeded, TOO_LARGE);

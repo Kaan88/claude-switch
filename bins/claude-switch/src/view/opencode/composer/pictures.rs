@@ -399,13 +399,7 @@ impl Composer {
         let mut i = 0;
         while i < self.pictures.len() {
             let room = if matches!(self.pictures[i].state, State::Classifying(..)) {
-                let used: usize = self
-                    .pictures
-                    .iter()
-                    .enumerate()
-                    .filter(|&(j, _)| j != i)
-                    .map(|(_, p)| p.bytes)
-                    .sum();
+                let used: usize = self.pictures.iter().enumerate().filter(|&(j, _)| j != i).map(|(_, p)| p.bytes).sum();
                 Some(clipboard::MAX_DRAFT_BYTES.saturating_sub(used))
             } else {
                 None
@@ -443,8 +437,7 @@ impl Composer {
     }
 
     pub(in crate::view::opencode) fn unsaved_pictures(&self) -> bool {
-        self.pictures.iter().any(|p| p.picture().is_none() && !p.is_unavailable())
-            || self.recall.has_unsaved_pictures()
+        self.pictures.iter().any(|p| p.picture().is_none() && !p.is_unavailable()) || self.recall.has_unsaved_pictures()
     }
 
     pub(in crate::view::opencode) fn picture_issue(&self) -> Option<&'static str> {

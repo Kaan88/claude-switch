@@ -2241,20 +2241,21 @@ impl Composer {
 
     /// Single validation gate for prompt-sending submissions (plain prompts, custom commands,
     /// skills, and configured shortcuts): link readiness, 1 MiB limit, and unresolved queue cap.
-    fn check_send_gate(&mut self, status: &Status, outgoing_count: usize, bytes: usize) -> Result<(), ComposerAction> {
+    /// Returns `Some(action)` when the submission is refused, or `None` when permitted.
+    fn check_send_gate(&mut self, status: &Status, outgoing_count: usize, bytes: usize) -> Option<ComposerAction> {
         if !matches!(status.link, LinkState::Ready { .. }) {
-            return Err(ComposerAction::Taken);
+            return Some(ComposerAction::Taken);
         }
         if bytes > MAX_DRAFT_BYTES {
             self.limit_notice = Some(SEND_SIZE_LIMIT_MSG.into());
-            return Err(ComposerAction::Redraw);
+            return Some(ComposerAction::Redraw);
         }
         if outgoing_count >= MAX_OUTGOING_UNSENT {
             self.limit_notice = Some(OUTGOING_LIMIT_MSG.into());
-            return Err(ComposerAction::Redraw);
+            return Some(ComposerAction::Redraw);
         }
         self.limit_notice = None;
-        Ok(())
+        None
     }
 
     /// Runs a configured shortcut line through the exact same slash grammar and send gate as
@@ -2267,15 +2268,13 @@ impl Composer {
     ) -> ComposerAction {
         self.slash.close();
         match super::slash::resolve_line_for(line, status, self.native) {
-            SlashResolution::Dispatch(dispatch) => {
-                self.dispatch_slash_inner(dispatch, status, outgoing_count, false)
-            }
+            SlashResolution::Dispatch(dispatch) => self.dispatch_slash_inner(dispatch, status, outgoing_count, false),
             SlashResolution::Invalid(msg) => {
                 self.set_notice(msg);
                 ComposerAction::Redraw
             }
             SlashResolution::NotCommand => {
-                if let Err(act) = self.check_send_gate(status, outgoing_count, line.len()) {
+                if let Some(act) = self.check_send_gate(status, outgoing_count, line.len()) {
                     return act;
                 }
                 ComposerAction::Send {
@@ -2469,16 +2468,10 @@ impl Composer {
                     return ComposerAction::RunSlash { name, text, raw, prompt: None, cleanup };
                 }
                 if !from_editor {
-                    if let Err(act) = self.check_send_gate(status, outgoing_count, raw.len()) {
+                    if let Some(act) = self.check_send_gate(status, outgoing_count, raw.len()) {
                         return act;
                     }
-                    return ComposerAction::RunSlash {
-                        name,
-                        text,
-                        raw,
-                        prompt: None,
-                        cleanup: DraftCleanup::Keep,
-                    };
+                    return ComposerAction::RunSlash { name, text, raw, prompt: None, cleanup: DraftCleanup::Keep };
                 }
                 let prompt = self.prompt();
                 if let Some(error) =
@@ -2499,7 +2492,7 @@ impl Composer {
                 } else {
                     (text, raw)
                 };
-                if let Err(act) = self.check_send_gate(status, outgoing_count, prompt.full.len()) {
+                if let Some(act) = self.check_send_gate(status, outgoing_count, prompt.full.len()) {
                     return act;
                 }
                 self.end_recall();
@@ -2562,7 +2555,7 @@ impl Composer {
             }
             return ComposerAction::Taken;
         }
-        if let Err(act) = self.check_send_gate(status, outgoing_count, text.len()) {
+        if let Some(act) = self.check_send_gate(status, outgoing_count, text.len()) {
             return act;
         }
         self.end_recall();

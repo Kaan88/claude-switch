@@ -134,9 +134,8 @@ pub(super) fn catalog_for(status: &Status, native: bool, pins: &[String]) -> Vec
         });
     }
     for cmd in &status.commands {
-        let clashes = BUILTIN_CLIENT_COMMANDS
-            .iter()
-            .any(|(b, _, _)| b.eq_ignore_ascii_case(&cmd.name) && answers(status, b));
+        let clashes =
+            BUILTIN_CLIENT_COMMANDS.iter().any(|(b, _, _)| b.eq_ignore_ascii_case(&cmd.name) && answers(status, b));
         if clashes {
             continue;
         }
@@ -210,9 +209,7 @@ pub(super) fn resolve_line_for(draft: &str, status: &Status, native: bool) -> Sl
             let msg = if word.is_empty() {
                 "Type a command name after /, or start with a space before / to send it as text.".into()
             } else {
-                format!(
-                    "Remove the space after / to run /{word}, or start with a space before / to send it as text."
-                )
+                format!("Remove the space after / to run /{word}, or start with a space before / to send it as text.")
             };
             return SlashResolution::Invalid(msg);
         }

@@ -1714,7 +1714,10 @@ fn overflow_lowers_claimed_million_window_splits_only_refused_range_and_retries_
     let split_left = reqs[5].json().to_string();
     let split_right = reqs[6].json().to_string();
     assert!(summary_part1.contains(part1_marker), "request 4 summarizes part 1");
-    assert!(!split_left.contains(part1_marker) && !split_right.contains(part1_marker), "part 1 must not be re-summarized");
+    assert!(
+        !split_left.contains(part1_marker) && !split_right.contains(part1_marker),
+        "part 1 must not be re-summarized"
+    );
     // Final answer is specifically "recovered" and compaction preserves both paid summaries in order.
     let shown = s.shown();
     let compacted = shown.iter().find_map(|x| match &x.kind {

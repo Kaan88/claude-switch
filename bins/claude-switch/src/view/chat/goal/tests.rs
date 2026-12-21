@@ -4639,9 +4639,9 @@ fn a_shell_that_runs_for_hours_never_pauses_the_goal() {
 
 #[test]
 fn finished_worker_job_without_task_notification_nudges_waiting_goal_immediately() {
-    use std::sync::Arc;
     use claude_switch_core::bridge::WorkerCall;
     use claude_switch_core::transcript::Reader;
+    use std::sync::Arc;
 
     let scratch = crate::testing::Scratch::created("cs-goal-k1-k2");
     let bridge_dir = scratch.join("claude-workers");
