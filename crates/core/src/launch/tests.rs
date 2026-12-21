@@ -25,6 +25,7 @@ fn session(cwd: &Path) -> Session {
         owner_uuid: None,
         model: None,
         endpoint: None,
+        endpoint_id: None,
     }
 }
 

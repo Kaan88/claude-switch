@@ -655,6 +655,7 @@ impl Session {
         let id = id.into();
         let (history, conversation) =
             History::open(file, &id, &config.cwd, &config.model, crate::redact::Redactor::new(&config.api_key))?;
+        let history = history.with_endpoint(config.endpoint_name.clone(), config.endpoint_id.clone());
         Self::with_history(id, config, history, conversation, wake, false, None)
     }
 
@@ -676,6 +677,7 @@ impl Session {
             writer,
             crate::redact::Redactor::new(&config.api_key),
         )?;
+        let history = history.with_endpoint(config.endpoint_name.clone(), config.endpoint_id.clone());
         Self::with_history(id, config, history, conversation, wake, false, None)
     }
 
@@ -692,6 +694,7 @@ impl Session {
             Some(file) => {
                 let redactor = crate::redact::Redactor::new(&config.api_key);
                 let (history, conversation) = History::open(file, &id, &config.cwd, &config.model, redactor)?;
+                let history = history.with_endpoint(config.endpoint_name.clone(), config.endpoint_id.clone());
                 Self::with_history(id, config, history, conversation, wake, true, key_loader)
             }
             None => Self::with_store(id, config, Conversation::empty(), None, wake, true, key_loader),

@@ -126,6 +126,40 @@ impl Endpoint {
             && providers
     }
 
+    /// Stable fingerprint of the service this endpoint points to (format, normalized address,
+    /// ChatGPT flag, and provider choice), recorded alongside the endpoint name in native history
+    /// so reopening detects if an endpoint name was repointed to a different service (B17).
+    pub fn identity_fingerprint(&self) -> String {
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut eat = |kind: u8, s: &str| {
+            ctx.update(&[kind]);
+            ctx.update(&(s.len() as u64).to_le_bytes());
+            ctx.update(s.as_bytes());
+        };
+        eat(
+            b'f',
+            match self.format {
+                Format::Anthropic => "anthropic",
+                Format::OpenAi => "openai",
+                Format::Responses => "responses",
+                Format::Provider => "provider",
+            },
+        );
+        let url = self.base_url.trim().trim_end_matches('/').to_ascii_lowercase();
+        eat(b'u', &url);
+        eat(b'c', if self.chatgpt { "chatgpt" } else { "key" });
+        if let Some(p) = &self.provider {
+            eat(b'p', &p.id);
+            let mut pairs: Vec<_> = p.values.iter().collect();
+            pairs.sort_by(|a, b| a.0.cmp(&b.0));
+            for (k, v) in pairs {
+                eat(b'k', k);
+                eat(b'v', v);
+            }
+        }
+        ctx.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
     /// The endpoint's cold wait in minutes: its own, else its format's default.
     pub fn cold_wait_minutes(&self) -> u32 {
         self.cold_minutes.unwrap_or_else(|| self.format.cold_minutes())

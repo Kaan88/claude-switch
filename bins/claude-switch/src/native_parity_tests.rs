@@ -350,7 +350,8 @@ fn bug5_continue_in_folder_on_open_native_tab_stays_native() {
     std::fs::create_dir_all(&project).unwrap();
     std::fs::create_dir_all(&next).unwrap();
     let id = "ses_bug5_open_1";
-    let old_file = write_native_transcript(&roots, &project, id, "Work in A", "Done in A.", "test-model");
+    let old_file =
+        write_production_native_transcript(&roots, &project, id, &[("Work in A", "Done in A.")], "test-model");
     st.config.native_agent.endpoints.push(Endpoint {
         name: "TestGW".into(),
         base_url: "http://127.0.0.1:9".into(),
@@ -521,7 +522,13 @@ fn native_handover_delete_original_waits_for_confirmation_and_respects_lock() {
     let project = scratch.join("proj");
     std::fs::create_dir_all(&project).unwrap();
     let src_id = "ses_ho_source_1";
-    let src_file = write_native_transcript(&roots, &project, src_id, "Build feature X", "Half done.", "test-model");
+    let src_file = write_production_native_transcript(
+        &roots,
+        &project,
+        src_id,
+        &[("Build feature X", "Half done.")],
+        "test-model",
+    );
     let src_bytes = std::fs::metadata(&src_file).unwrap().len();
     let bin = Arc::new(FolderBin::new(scratch.join("bin"), scratch.to_path_buf()));
     st.recycle = bin.clone();
@@ -697,6 +704,13 @@ fn render_native_parity_shots(out_dir: Option<&Path>) {
                 NativeModel { id: "claude-sonnet-4-6".into(), context_window: Some(200_000), ..Default::default() },
                 NativeModel { id: "gpt-5.4".into(), context_window: Some(128_000), ..Default::default() },
             ],
+            ..Default::default()
+        });
+        st.config.native_agent.endpoints.push(Endpoint {
+            name: "ChatGPT".into(),
+            base_url: "http://127.0.0.1:9".into(),
+            format: NativeFormat::Responses,
+            models: vec![NativeModel { id: "gpt-5.4".into(), context_window: Some(128_000), ..Default::default() }],
             ..Default::default()
         });
         let native = st.sessions.iter().find(|s| s.is_native()).expect("demo native session").clone();
@@ -1786,4 +1800,93 @@ fn b10_moved_native_session_reopens_under_current_folder_in_picker_and_parked_ha
     let tab2_id = tab2.id;
     st.close_tab_now(tab2_id);
     st.close_tab_now(tab1);
+}
+
+#[test]
+fn b17_recorded_endpoint_reopens_exact_service_and_ambiguous_or_repointed_history_asks() {
+    use claude_switch_agent::fake::{self, FakeModel, Tokens};
+    use claude_switch_agent::{Config, Format, Prompt, Secret, Session};
+
+    let (scratch, roots, mut st) = real_app("cs-b17-endpoint");
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let ep1 = config::Endpoint {
+        name: "FirstProvider".into(),
+        base_url: "http://127.0.0.1:19001".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "shared-model".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    let ep2 = config::Endpoint {
+        name: "SecondProvider".into(),
+        base_url: "http://127.0.0.1:19002".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "shared-model".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    let ep2_fp = ep2.identity_fingerprint();
+    st.config.native_agent.endpoints = vec![ep1.clone(), ep2.clone()];
+
+    // 1. Production writer records `nativeEndpoint` + `nativeEndpointId` for SecondProvider.
+    let id_recorded = "ses_b17_recorded";
+    let file_recorded = config::native_history(&roots, &project, id_recorded);
+    std::fs::create_dir_all(file_recorded.parent().unwrap()).unwrap();
+    let fake = FakeModel::start(vec![fake::anthropic_turn(&["Reply from EP2"], &[], Tokens::default())]);
+    let mut cfg = Config::new(Format::Anthropic, format!("{}/v1", fake.url), Secret::new("k"), "shared-model");
+    cfg.cwd = project.clone();
+    cfg.claude_home = None;
+    cfg.endpoint_name = Some(ep2.name.clone());
+    cfg.endpoint_id = Some(ep2_fp.clone());
+    let session = Session::open_file(id_recorded, cfg, &file_recorded, Arc::new(|| {})).unwrap();
+    let _ = session.send(Prompt::from("Hello EP2"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !session.drain().iter().any(|e| matches!(e, claude_switch_agent::Event::Idle(_))) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    session.flush_results().unwrap();
+    drop(session);
+
+    rescan(&mut st);
+    let s = &st.sessions[st.by_id[id_recorded]];
+    assert_eq!(s.endpoint.as_deref(), Some("SecondProvider"), "production writer must record nativeEndpoint");
+    assert_eq!(s.endpoint_id.as_deref(), Some(ep2_fp.as_str()), "production writer must record nativeEndpointId");
+
+    // Reopening from history MUST select SecondProvider (NOT FirstProvider)!
+    let tab = st.open_native_session(&project, id_recorded.into(), Some("shared-model".into())).unwrap();
+    assert_eq!(st.tabs.get(tab).unwrap().native.as_ref().unwrap().endpoint, "SecondProvider");
+    st.close_tab_now(tab);
+
+    // 2. If SecondProvider is repointed to a different service URL, reopening MUST ask instead of guessing!
+    st.config.native_agent.endpoints[1].base_url = "http://127.0.0.1:29999".into();
+    assert!(
+        st.open_native_session(&project, id_recorded.into(), Some("shared-model".into())).is_err(),
+        "repointed endpoint must not silently reopen"
+    );
+    assert!(
+        matches!(st.menu, Some((MenuKind::NativeEndpoint, _))),
+        "repointed endpoint must open the NativeEndpoint chooser"
+    );
+    st.menu = None;
+    st.pending_native_endpoint = None;
+    st.config.native_agent.endpoints[1].base_url = ep2.base_url.clone();
+
+    // 3. Legacy history with NO recorded endpoint when TWO endpoints offer `shared-model` MUST ask!
+    let id_legacy = "ses_b17_legacy";
+    write_production_native_transcript(&roots, &project, id_legacy, &[("Legacy", "Reply")], "shared-model");
+    rescan(&mut st);
+    assert_eq!(st.sessions[st.by_id[id_legacy]].endpoint, None);
+    assert!(
+        st.open_native_session(&project, id_legacy.into(), Some("shared-model".into())).is_err(),
+        "ambiguous legacy history must not guess FirstProvider"
+    );
+    assert!(st.tabs.list.is_empty(), "must not open a tab on a guessed endpoint");
+    assert!(matches!(st.menu, Some((MenuKind::NativeEndpoint, _))), "must ask via NativeEndpoint menu");
+    // Picking the 2nd candidate (SecondProvider) opens on SecondProvider explicitly.
+    st.menu = None;
+    st.choose_native_endpoint(crate::native_chat_tab::NATIVE_ENDPOINT_BASE + 1);
+    let chosen_tab = st.native_tab_of(id_legacy).expect("explicitly chosen endpoint opens tab");
+    assert_eq!(chosen_tab.native.as_ref().unwrap().endpoint, "SecondProvider");
+    let chosen_id = chosen_tab.id;
+    st.close_tab_now(chosen_id);
 }

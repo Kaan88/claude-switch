@@ -84,13 +84,17 @@ pub fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {
             .map(|n| n.endpoint.clone())
             .or_else(|| s.endpoint.clone())
             .or_else(|| {
+                // Only infer an endpoint for legacy history when EXACTLY ONE configured endpoint
+                // offers the model; never guess the first configured service (B17).
                 s.model.as_deref().and_then(|m| {
-                    st.config
+                    let mut matches = st
+                        .config
                         .native_agent
                         .endpoints
                         .iter()
-                        .find(|e| e.models.iter().any(|x| x.id == m))
-                        .map(|e| e.name.clone())
+                        .filter(|e| e.models.iter().any(|x| x.id == m));
+                    let first = matches.next()?;
+                    matches.next().is_none().then(|| first.name.clone())
                 })
             })
             .unwrap_or_else(|| "Unknown".into());

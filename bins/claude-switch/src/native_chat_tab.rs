@@ -261,6 +261,7 @@ pub(crate) fn agent_config_at(
         (None, NativeFormat::Responses) => Config::new(Format::Responses, e.base_url.clone(), key, model),
     };
     c.endpoint_name = Some(e.name.clone());
+    c.endpoint_id = Some(e.identity_fingerprint());
     c.context_window = e.models.iter().find(|m| m.id == model).and_then(|m| m.context_window);
     // A subagent may run on another model of the same endpoint (E10).
     c.subagent_models = e.models.iter().map(|m| m.id.clone()).filter(|m| m != model).collect();
@@ -926,6 +927,7 @@ impl AppState {
                         owner_uuid: None,
                         model: (!native.model.is_empty()).then(|| native.model.clone()),
                         endpoint: (!native.endpoint.is_empty()).then(|| native.endpoint.clone()),
+                        endpoint_id: None,
                     },
                     Some(tid),
                     prepared_version,
@@ -980,22 +982,146 @@ impl AppState {
         }
         Ok(())
     }
+}
+
+/// Base item ID for the native endpoint chooser menu (B17).
+pub(crate) const NATIVE_ENDPOINT_BASE: u32 = 100_300;
+const NATIVE_ENDPOINT_HEADER: u32 = 100_299;
+
+/// Native session waiting for the user to choose which configured endpoint should receive it (B17).
+#[derive(Clone, Debug)]
+pub(crate) struct PendingNativeEndpoint {
+    pub(crate) folder: PathBuf,
+    pub(crate) session: String,
+    pub(crate) candidates: Vec<(String, String)>,
+    pub(crate) sync_open: bool,
+}
+
+enum EndpointResolution {
+    Exact(String, String),
+    Ask { reason: String, candidates: Vec<(String, String)> },
+    NoneConfigured,
+}
+
+impl AppState {
+    fn recorded_native_identity(&self, folder: &Path, session: &str) -> (Option<String>, Option<String>, Option<String>) {
+        if let Some(&i) = self.by_id.get(session) {
+            let s = &self.sessions[i];
+            if s.endpoint.is_some() || s.endpoint_id.is_some() || s.model.is_some() {
+                return (s.endpoint.clone(), s.endpoint_id.clone(), s.model.clone());
+            }
+        }
+        if let crate::source::Source::Real(roots) = &self.source {
+            let origin = self.marks.native_origin(session).unwrap_or(folder);
+            let file = claude_switch_core::config::native_history(roots, origin, session);
+            if let Some(s) = claude_switch_core::sessions::read_transcript(&file) {
+                return (s.endpoint, s.endpoint_id, s.model);
+            }
+        }
+        (None, None, None)
+    }
+
+    fn resolve_native_endpoint(&self, folder: &Path, session: &str, model_hint: Option<&str>) -> EndpointResolution {
+        let endpoints = &self.config.native_agent.endpoints;
+        let (rec_ep, rec_id, rec_model) = self.recorded_native_identity(folder, session);
+        let model = model_hint.map(str::to_owned).or(rec_model);
+
+        if endpoints.is_empty() {
+            if self.source.is_demo() {
+                return EndpointResolution::Exact(
+                    rec_ep.unwrap_or_else(|| "Gateway".to_owned()),
+                    model.unwrap_or_else(|| "claude-sonnet-4-6".to_owned()),
+                );
+            }
+            return EndpointResolution::NoneConfigured;
+        }
+
+        let all_candidates = |preferred_model: Option<&str>| -> Vec<(String, String)> {
+            let mut matching: Vec<(String, String)> = Vec::new();
+            if let Some(m) = preferred_model {
+                for e in endpoints {
+                    if e.models.iter().any(|x| x.id == m) {
+                        matching.push((e.name.clone(), m.to_owned()));
+                    }
+                }
+            }
+            if !matching.is_empty() {
+                return matching;
+            }
+            endpoints
+                .iter()
+                .flat_map(|e| e.models.iter().map(move |m| (e.name.clone(), m.id.clone())))
+                .collect()
+        };
+
+        // 1. Transcript recorded its endpoint identity: verify it still exists, points to the
+        //    same service (fingerprint), and offers the model. Never silently fall back to a
+        //    different service when the recorded endpoint disappeared or changed (B17).
+        if let Some(ep_name) = rec_ep {
+            if let Some(e) = endpoints.iter().find(|e| e.name == ep_name) {
+                let id_matches = rec_id.as_deref().is_none_or(|id| e.identity_fingerprint() == id);
+                let chosen_model = match model.as_deref() {
+                    Some(m) if e.models.iter().any(|x| x.id == m) => Some(m.to_owned()),
+                    None => e.models.first().map(|x| x.id.clone()),
+                    Some(_) => None,
+                };
+                if id_matches && let Some(m) = chosen_model {
+                    return EndpointResolution::Exact(e.name.clone(), m);
+                }
+                let reason = if !id_matches {
+                    format!("Endpoint \u{201c}{ep_name}\u{201d} now points to a different service. Choose an endpoint:")
+                } else {
+                    format!("Endpoint \u{201c}{ep_name}\u{201d} no longer lists this model. Choose an endpoint:")
+                };
+                return EndpointResolution::Ask { reason, candidates: all_candidates(model.as_deref()) };
+            }
+            return EndpointResolution::Ask {
+                reason: format!("Original endpoint \u{201c}{ep_name}\u{201d} is no longer configured. Choose an endpoint:"),
+                candidates: all_candidates(model.as_deref()),
+            };
+        }
+
+        // 2. Legacy history without a recorded endpoint: reopen automatically ONLY if a single
+        //    configured endpoint matches unambiguously; otherwise ask the user (B17).
+        if let Some(m) = model.as_deref() {
+            let matching: Vec<_> = endpoints.iter().filter(|e| e.models.iter().any(|x| x.id == m)).collect();
+            if matching.len() == 1 {
+                return EndpointResolution::Exact(matching[0].name.clone(), m.to_owned());
+            }
+            let reason = if matching.len() > 1 {
+                format!("Multiple endpoints offer \u{201c}{m}\u{201d} and this history has no recorded endpoint. Choose one:")
+            } else {
+                format!("No configured endpoint lists \u{201c}{m}\u{201d}. Choose an endpoint:")
+            };
+            return EndpointResolution::Ask { reason, candidates: all_candidates(Some(m)) };
+        }
+        let with_models: Vec<_> = endpoints.iter().filter(|e| !e.models.is_empty()).collect();
+        if with_models.len() == 1 {
+            return EndpointResolution::Exact(with_models[0].name.clone(), with_models[0].models[0].id.clone());
+        }
+        if with_models.is_empty() {
+            return EndpointResolution::NoneConfigured;
+        }
+        EndpointResolution::Ask {
+            reason: "This history has no recorded endpoint. Choose an endpoint:".into(),
+            candidates: all_candidates(None),
+        }
+    }
 
     /// Validates that `session` can be opened in `folder` on a configured endpoint BEFORE any
-    /// destructive/mark mutation happens (B7).
-    pub(crate) fn validate_native_session_open(&self, model: Option<&str>) -> Result<(String, String), String> {
-        let endpoints = &self.config.native_agent.endpoints;
-        let found = model
-            .and_then(|m| {
-                endpoints.iter().find(|e| e.models.iter().any(|x| x.id == *m)).map(|e| (e.name.clone(), m.to_owned()))
-            })
-            .or_else(|| endpoints.iter().find_map(|e| Some((e.name.clone(), e.models.first()?.id.clone()))));
-        let (endpoint_name, model_id) = match found {
-            Some(pair) => pair,
-            None if self.source.is_demo() => {
-                ("Gateway".to_owned(), model.unwrap_or("claude-sonnet-4-6").to_owned())
+    /// destructive/mark mutation happens (B7, B17).
+    pub(crate) fn validate_native_session_open(
+        &self,
+        folder: &Path,
+        session: &str,
+        model: Option<&str>,
+    ) -> Result<(String, String), String> {
+        let (endpoint_name, model_id) = match self.resolve_native_endpoint(folder, session, model) {
+            EndpointResolution::Exact(ep, m) => (ep, m),
+            EndpointResolution::Ask { reason, .. } => return Err(reason),
+            EndpointResolution::NoneConfigured => {
+                return Err("No endpoint of Settings › Native agent has a model read.".into());
             }
-            None => return Err("No endpoint of Settings › Native agent has a model read.".into()),
         };
         if !self.source.is_demo() {
             let endpoint = self.endpoint(&endpoint_name)?;
@@ -1004,8 +1130,54 @@ impl AppState {
         Ok((endpoint_name, model_id))
     }
 
-    /// A saved native session, in its tab: reopened on the endpoint that has `model` (else the
-    /// first with a model), with its conversation from the file.
+    /// Opens a saved native session on an explicitly selected `(endpoint, model)`.
+    pub(crate) fn open_native_session_on(
+        &mut self,
+        folder: &Path,
+        session: String,
+        endpoint: String,
+        model: String,
+        sync_open: bool,
+    ) -> Result<u64, String> {
+        if !self.source.is_demo() {
+            let ep = self.endpoint(&endpoint)?;
+            let _ = config_for(&self.source, &ep, &model, None)?;
+        }
+        let native = NativeTab {
+            scheduled: None,
+            session,
+            endpoint,
+            model,
+            edits: false,
+            effort: None,
+            auto: false,
+            network: false,
+        };
+        if sync_open {
+            let (pane, live) =
+                self.native_pane_full(folder, None, &native, None, Vec::new(), false, None, None, None, true)?;
+            let id = self.show_native_tab(folder.to_path_buf(), pane, native);
+            self.native_lives.insert(id, live);
+            Ok(id)
+        } else {
+            self.open_native_agent_tab(folder, Some(native), None)
+        }
+    }
+
+    /// Handles a user selection from [`crate::state::MenuKind::NativeEndpoint`] (B17).
+    pub(crate) fn choose_native_endpoint(&mut self, item_id: u32) {
+        let Some(pending) = self.pending_native_endpoint.take() else { return };
+        let Some(idx) = item_id.checked_sub(NATIVE_ENDPOINT_BASE).map(|i| i as usize) else { return };
+        let Some((endpoint, model)) = pending.candidates.get(idx).cloned() else { return };
+        if let Err(why) =
+            self.open_native_session_on(&pending.folder, pending.session, endpoint, model, pending.sync_open)
+        {
+            self.error("The session was not opened", why);
+        }
+    }
+
+    /// A saved native session, in its tab: reopened on its recorded endpoint (verifying service
+    /// fingerprint), or asking the user when legacy history is ambiguous or its endpoint changed (B17).
     pub(crate) fn open_native_session(
         &mut self,
         folder: &Path,
@@ -1045,24 +1217,37 @@ impl AppState {
                 );
             }
         }
-        let (endpoint, model) = self.validate_native_session_open(model.as_deref())?;
-        let native = NativeTab {
-            scheduled: None,
-            session,
-            endpoint,
-            model,
-            edits: false,
-            effort: None,
-            auto: false,
-            network: false,
-        };
-        if sync_open {
-            let (pane, live) = self.native_pane_full(folder, None, &native, None, Vec::new(), false, None, None, None, true)?;
-            let id = self.show_native_tab(folder.to_path_buf(), pane, native);
-            self.native_lives.insert(id, live);
-            Ok(id)
-        } else {
-            self.open_native_agent_tab(folder, Some(native), None)
+        match self.resolve_native_endpoint(folder, &session, model.as_deref()) {
+            EndpointResolution::Exact(endpoint, model) => {
+                self.open_native_session_on(folder, session, endpoint, model, sync_open)
+            }
+            EndpointResolution::Ask { reason, candidates } => {
+                if candidates.is_empty() {
+                    return Err("No endpoint of Settings › Native agent has a model read.".into());
+                }
+                let mut items = vec![mdshared_ui::menu::Item::new(NATIVE_ENDPOINT_HEADER, &reason).enabled(false)];
+                for (i, (ep, m)) in candidates.iter().enumerate() {
+                    items.push(mdshared_ui::menu::Item::new(
+                        NATIVE_ENDPOINT_BASE + i as u32,
+                        format!("{ep} · {m}"),
+                    ));
+                }
+                let anchor = mdshared_ui::gfx::Rect::new(self.mouse.0, self.mouse.1, 0.0, 0.0);
+                self.pending_native_endpoint = Some(PendingNativeEndpoint {
+                    folder: folder.to_path_buf(),
+                    session,
+                    candidates,
+                    sync_open,
+                });
+                self.menu = Some((
+                    crate::state::MenuKind::NativeEndpoint,
+                    mdshared_ui::menu::Menu::new(items, 0.0, 0.0, false).around(anchor),
+                ));
+                Err(reason)
+            }
+            EndpointResolution::NoneConfigured => {
+                Err("No endpoint of Settings › Native agent has a model read.".into())
+            }
         }
     }
 
@@ -1103,6 +1288,7 @@ impl AppState {
             }
         };
         match opened {
+            Err(_) if self.menu.as_ref().is_some_and(|(k, _)| *k == crate::state::MenuKind::NativeEndpoint) => {}
             Err(why) => self.error("The session was not opened", why),
             Ok(_) => {
                 if let Some(pane) = self.tabs.get_mut(tab_id).and_then(|t| t.opencode_chat.as_mut()) {
@@ -2202,6 +2388,7 @@ impl AppState {
                     owner_uuid: None,
                     model: Some(old.model.clone()),
                     endpoint: Some(old.endpoint.clone()),
+                    endpoint_id: None,
                 })
             });
         let native = NativeTab { scheduled: None, session: crate::opencode_chat::new_session_id(), ..old.clone() };

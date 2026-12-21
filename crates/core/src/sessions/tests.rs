@@ -298,6 +298,7 @@ fn session(id: &str, cwd: &str, at: u64) -> Session {
         owner_uuid: None,
         model: None,
         endpoint: None,
+        endpoint_id: None,
     }
 }
 

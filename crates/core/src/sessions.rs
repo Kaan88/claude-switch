@@ -240,14 +240,17 @@ fn read_inner(file: &Path, stamp: Stamp, lines: &Lines) -> Option<(Session, Titl
             _ => {}
         }
     }
-    let (mut cwd, mut branch, mut entrypoint, mut model, mut endpoint) =
-        (None::<String>, None::<String>, None::<String>, None::<String>, None::<String>);
+    let (mut cwd, mut branch, mut entrypoint, mut model, mut endpoint, mut endpoint_id) =
+        (None::<String>, None::<String>, None::<String>, None::<String>, None::<String>, None::<String>);
+    let is_native_id = id.starts_with("ses_");
     for line in lines.iter().rev() {
         let needed = (!is_session || cwd.is_none()) && contains(line, b"\"cwd\"")
             || (!is_session || entrypoint.is_none()) && contains(line, b"\"entrypoint\"")
-            || (!is_session || branch.is_none()) && contains(line, b"\"gitBranch\"")
+            || (!is_session || branch.is_none())
+                && (contains(line, b"\"gitBranch\"") || contains(line, b"\"initial-environment\""))
             || model.is_none() && contains(line, b"\"model\"")
-            || endpoint.is_none() && contains(line, b"\"nativeEndpoint\"");
+            || endpoint.is_none() && contains(line, b"\"nativeEndpoint\"")
+            || endpoint_id.is_none() && contains(line, b"\"nativeEndpointId\"");
         if !needed {
             continue;
         }
@@ -266,15 +269,28 @@ fn read_inner(file: &Path, stamp: Stamp, lines: &Lines) -> Option<(Session, Titl
         };
         take(&mut cwd, "cwd");
         take(&mut branch, "gitBranch");
+        if branch.is_none()
+            && kind == Some("claude-switch-native")
+            && str_field(&v, "op") == Some("initial-environment")
+        {
+            branch = str_field(&v, "branch").map(str::to_string);
+        }
         take(&mut entrypoint, "entrypoint");
         take(&mut endpoint, "nativeEndpoint");
+        take(&mut endpoint_id, "nativeEndpointId");
         if model.is_none()
             && kind == Some("assistant")
             && let Some(m) = v["message"]["model"].as_str().filter(|s| !s.is_empty())
         {
             model = Some(m.to_owned());
         }
-        if is_session && cwd.is_some() && entrypoint.is_some() && branch.is_some() && model.is_some() {
+        if is_session
+            && cwd.is_some()
+            && entrypoint.is_some()
+            && branch.is_some()
+            && model.is_some()
+            && (!is_native_id || (endpoint.is_some() && endpoint_id.is_some()))
+        {
             break;
         }
     }
@@ -307,6 +323,7 @@ fn read_inner(file: &Path, stamp: Stamp, lines: &Lines) -> Option<(Session, Titl
         owner_uuid: None,
         model,
         endpoint,
+        endpoint_id,
         id,
     };
     Some((session, from))

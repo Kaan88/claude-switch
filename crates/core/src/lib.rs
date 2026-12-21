@@ -252,6 +252,8 @@ pub struct Session {
     pub model: Option<String>,
     /// The native endpoint name recorded in the transcript, when found.
     pub endpoint: Option<String>,
+    /// The stable native endpoint identity fingerprint recorded in the transcript, when found.
+    pub endpoint_id: Option<String>,
 }
 
 impl Session {

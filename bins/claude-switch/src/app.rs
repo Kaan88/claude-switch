@@ -377,6 +377,10 @@ impl AppState {
                     dialogs::click(self, now, id, 0.0);
                     return MouseAction::Done;
                 }
+                MenuKind::NativeEndpoint => {
+                    self.choose_native_endpoint(id);
+                    return MouseAction::Done;
+                }
             };
             self.command(now, id, anchor);
         }

@@ -244,6 +244,8 @@ pub enum MenuKind {
     Conversation(u64),
     /// Copy and Save as… from the Review handover dialog's “More ▾”.
     HandoverMore,
+    /// Endpoint chooser when reopening native history whose endpoint is ambiguous or unavailable (B17).
+    NativeEndpoint,
 }
 
 /// A folder of the list as it is shown: the rows left after the filter.
@@ -269,6 +271,8 @@ pub struct AppState {
     pub desktop_folder_open: Option<(std::path::PathBuf, String, claude_switch_core::App, bool)>,
     /// Pending handover saved note awaiting completion of a Windows Desktop launch (B11).
     pub(crate) desktop_handover: Option<crate::actions::DesktopHandoverPending>,
+    /// Pending native session open awaiting explicit endpoint selection (B17).
+    pub(crate) pending_native_endpoint: Option<crate::native_chat_tab::PendingNativeEndpoint>,
     /// A launch refused because the running check could not read everything, for "Check again".
     pub(crate) check_again: Option<crate::actions::OpenIntent>,
     /// Failures of shell calls (`shell_open`), shown until dismissed, apart from `info`.
@@ -544,6 +548,7 @@ impl AppState {
             desktop_approval: None,
             desktop_folder_open: None,
             desktop_handover: None,
+            pending_native_endpoint: None,
             check_again: None,
             shell_notice: Default::default(),
             // Under test every AppState has a queue of its own: one test's shell failure is

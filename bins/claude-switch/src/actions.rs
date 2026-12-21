@@ -708,7 +708,9 @@ impl AppState {
                 self.show_tab(tab_id);
                 return;
             }
-            if let Err(why) = self.open_native_session(&s.cwd, s.id, s.model) {
+            if let Err(why) = self.open_native_session(&s.cwd, s.id, s.model)
+                && !self.menu.as_ref().is_some_and(|(k, _)| *k == MenuKind::NativeEndpoint)
+            {
                 self.error("The session was not opened", why);
             }
             return;
@@ -2392,8 +2394,8 @@ impl AppState {
             };
             let current = self.sessions[i].cwd.clone();
             let model = self.sessions[i].model.clone();
-            // Validate endpoint/config BEFORE mutating marks or releasing the lock (B7).
-            if let Err(why) = self.validate_native_session_open(model.as_deref()) {
+            // Validate endpoint/config BEFORE mutating marks or releasing the lock (B7, B17).
+            if let Err(why) = self.validate_native_session_open(folder, id, model.as_deref()) {
                 drop(lock);
                 return self.error("The session was not moved", why);
             }

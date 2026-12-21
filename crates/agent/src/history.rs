@@ -58,6 +58,8 @@ pub struct History {
     session_id: String,
     cwd: String,
     model: String,
+    endpoint_name: Option<String>,
+    endpoint_id: Option<String>,
     state: Mutex<State>,
     title: Mutex<Option<String>>,
     /// The notices about instruction files already shown in this session, by their keys.
@@ -628,6 +630,8 @@ impl History {
             session_id: session_id.into(),
             cwd: cwd.to_string_lossy().into_owned(),
             model: model.into(),
+            endpoint_name: None,
+            endpoint_id: None,
             state: Mutex::new(state),
             title: Mutex::new(title),
             told: Mutex::new(told),
@@ -733,6 +737,12 @@ impl History {
         self.state.lock().unwrap().writer = Writer::Closed;
     }
 
+    pub(crate) fn with_endpoint(mut self, name: Option<String>, id: Option<String>) -> Self {
+        self.endpoint_name = name;
+        self.endpoint_id = id;
+        self
+    }
+
     /// Whether the notice `key` was shown in this session before.
     pub(crate) fn remember_environment(&self, env: &mut crate::prompt::Environment) -> io::Result<()> {
         if let Some((date, branch)) = &self.environment {
@@ -746,10 +756,16 @@ impl History {
         if self.writer_status().is_err() {
             return Ok(());
         }
-        let record = json!({
+        let mut record = json!({
             "type": OWN_TYPE, "op": "initial-environment", "date": env.date,
             "branch": branch, "sessionId": self.session_id,
         });
+        if let Some(name) = &self.endpoint_name {
+            record["nativeEndpoint"] = json!(name);
+        }
+        if let Some(id) = &self.endpoint_id {
+            record["nativeEndpointId"] = json!(id);
+        }
         self.write(&mut self.state.lock().unwrap(), record, false)
     }
 
@@ -1043,6 +1059,14 @@ impl History {
             "sessionId": self.session_id, "cwd": self.cwd, "isSidechain": false, "userType": "external",
             "version": "claude-switch-native", "message": body, "native": native,
         });
+        if role == "assistant" {
+            if let Some(name) = &self.endpoint_name {
+                record["nativeEndpoint"] = json!(name);
+            }
+            if let Some(id) = &self.endpoint_id {
+                record["nativeEndpointId"] = json!(id);
+            }
+        }
         if crate::news::is_news(message) {
             // As Claude Code marks one: Switch's readers do not take it for the user's words.
             record["origin"] = json!({"kind": "task-notification"});

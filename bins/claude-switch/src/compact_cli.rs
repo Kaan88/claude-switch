@@ -996,6 +996,7 @@ mod tests {
             owner_uuid: None,
             model: None,
             endpoint: None,
+            endpoint_id: None,
         };
         let all = [make("a", "C:/Work", 3, 100), make("b", "c:/work/", 4, 4), make("c", "C:/Other", 10, 10)];
         assert_eq!(find(&all, "latest", Some(Path::new("C:\\Work"))).unwrap().id, "b");

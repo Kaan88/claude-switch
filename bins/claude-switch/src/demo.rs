@@ -218,6 +218,7 @@ fn sessions() -> Vec<Session> {
             owner_uuid: None,
             model: None,
             endpoint: None,
+            endpoint_id: None,
         });
     }
     // Native agent sessions in demo mode, placed after index 6 so existing index-based tests stay intact.
@@ -280,6 +281,7 @@ fn sessions() -> Vec<Session> {
             owner_uuid: None,
             model: Some(model.into()),
             endpoint: Some(endpoint.into()),
+            endpoint_id: None,
         });
     }
     out.sort_by_key(|s| std::cmp::Reverse(s.last_active_ms));
