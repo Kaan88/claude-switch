@@ -1311,3 +1311,231 @@ fn observe() {
     group_done(group_tag);
     assert!(failures.is_empty(), "observe ({phase}) failures: {failures:?}");
 }
+
+/// B5 live VM proof:
+/// 1. Two Switch processes at once: Process B runs `recover_abandoned()` while Process A holds
+///    a live MXC container -> Process B skips Process A's live container (`active_skipped >= 1`),
+///    Process A continues running and completes cleanly.
+/// 2. Refused inspection: wraps real `SystemOps` with a refused `any_process_with_sid` returning
+///    `Unknown` against a real abandoned container -> record, mapping, and package are ALL kept
+///    untouched (`unknown_skipped >= 1`, `cleaned == 0`); normal recovery then cleans it.
+/// 3. Interrupted settlement: holds `UserRecoveryLock` when a cancelled job attempts settlement ->
+///    settlement returns `Retained` and keeps the record; once unlocked, recovery/settlement clears it.
+#[test]
+#[ignore = "B5 ownership and liveness contract proof in the disposable guest only"]
+fn recovery_contract() {
+    guest();
+    let _ = recovery::recover_abandoned();
+    let ledger = recovery::ledger_dir().expect("ledger dir");
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("b5-proj");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let mut failures = Vec::new();
+
+    // 1. Two Switch processes at once: live container in Process A while Process B runs recovery.
+    {
+        let marker = cwd.join("alive.txt");
+        let go_file = cwd.join("go.txt");
+        let done_file = cwd.join("done.txt");
+        let script = format!(
+            r#"[IO.File]::WriteAllText('{}','live')
+            $dl = (Get-Date).AddSeconds(20)
+            while (-not (Test-Path '{}') -and (Get-Date) -lt $dl) {{ Start-Sleep -Milliseconds 50 }}
+            [IO.File]::WriteAllText('{}','finished')"#,
+            marker.display().to_string().replace('\'', "''"),
+            go_file.display().to_string().replace('\'', "''"),
+            done_file.display().to_string().replace('\'', "''"),
+        );
+        let mut cmd = crate::tools::bash::shell(&script);
+        cmd.current_dir(&cwd);
+        let prepared = prepare_command(&Sandbox::for_folder(&cwd, false), cmd).unwrap();
+        let mut wrapped = prepared.command;
+        wrapped.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let (tree, _pipes) = crate::tools::bash::tree::Tree::spawn(wrapped, true).unwrap();
+        let dl = Instant::now() + Duration::from_secs(20);
+        while !marker.exists() && Instant::now() < dl {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let rec_exists_live = prepared.container_record.as_ref().is_some_and(|p| p.exists());
+        // Spawn a separate Switch process (second `mxc-tests.exe` running recovery helper via PowerShell
+        // or calling recover_abandoned in a second process via `observe`? We invoke `recover_abandoned`
+        // directly from a child `mxc-tests.exe --ignored --exact sandbox::windows::tests::vm::recovery_probe_child`).
+        let exe = std::env::current_exe().unwrap();
+        let child_out = Command::new(exe)
+            .args(["--ignored", "--exact", "sandbox::windows::tests::vm::recovery_probe_child", "--nocapture"])
+            .output()
+            .unwrap();
+        let child_stdout = String::from_utf8_lossy(&child_out.stdout);
+        let skipped_live = child_out.status.success() && child_stdout.contains("ACTIVE_SKIPPED=1");
+        let still_running = !tree.has_exited();
+        std::fs::write(&go_file, "finish").unwrap();
+        let exit_ok = tree.wait().ok() == Some(0);
+        let ended = tree.drain_end(Duration::from_secs(2)) == crate::tools::bash::EndResult::Ended;
+        if let Some(st) = prepared.launcher_status {
+            let _ = std::fs::remove_file(st);
+        }
+        if ended && let Some(ref rec) = prepared.container_record {
+            crate::sandbox::settle_container_record(rec);
+        }
+        let rec_gone_after = prepared.container_record.as_ref().is_none_or(|p| !p.exists());
+        let ok = marker.exists()
+            && rec_exists_live
+            && skipped_live
+            && still_running
+            && exit_ok
+            && done_file.exists()
+            && rec_gone_after;
+        let note = format!(
+            "live={rec_exists_live} skipped_by_peer={skipped_live} still_running={still_running} done={} rec_gone={rec_gone_after} peer=({})",
+            done_file.exists(),
+            child_stdout.trim().replace(['\r', '\n', '|'], " ")
+        );
+        row(
+            "recovery_contract",
+            "b5_two_switch_processes",
+            "n/a",
+            if ok { "peer-skipped-live" } else { "FAILED" },
+            "n/a",
+            if ok { "PASS" } else { "FAIL" },
+            &note,
+        );
+        if !ok {
+            failures.push("b5_two_switch_processes");
+        }
+    }
+
+    // 2. Refused process inspection against a real container record keeps record and deletes nothing.
+    {
+        struct RefusedInspectOps;
+        impl recovery::RecoveryOps for RefusedInspectOps {
+            fn derive_sid(&self, m: &str) -> Option<String> {
+                recovery::SystemOps.derive_sid(m)
+            }
+            fn process_state(&self, pid: u32, start_ft: u64) -> recovery::ProcessState {
+                recovery::SystemOps.process_state(pid, start_ft)
+            }
+            fn pid_exists(&self, pid: u32) -> recovery::ProcessState {
+                recovery::SystemOps.pid_exists(pid)
+            }
+            fn any_process_with_sid(&self, _sid: &str) -> recovery::ProcessState {
+                recovery::ProcessState::Unknown
+            }
+            fn delete_appcontainer_profile(&self, m: &str) -> std::result::Result<(), i32> {
+                recovery::SystemOps.delete_appcontainer_profile(m)
+            }
+            fn mapping_state(&self, sid: &str) -> recovery::MappingState {
+                recovery::SystemOps.mapping_state(sid)
+            }
+            fn package_state(&self, m: &str) -> recovery::MappingState {
+                recovery::SystemOps.package_state(m)
+            }
+        }
+        let marker = cwd.join("refuse-live.txt");
+        let script = format!(
+            "[IO.File]::WriteAllText('{}','live'); Start-Sleep -Seconds 30",
+            marker.display().to_string().replace('\'', "''")
+        );
+        let mut cmd = crate::tools::bash::shell(&script);
+        cmd.current_dir(&cwd);
+        let prepared = prepare_command(&Sandbox::for_folder(&cwd, false), cmd).unwrap();
+        let rec_path = prepared.container_record.clone().expect("record path");
+        let mut wrapped = prepared.command;
+        wrapped.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let (tree, _pipes) = crate::tools::bash::tree::Tree::spawn(wrapped, true).unwrap();
+        let dl = Instant::now() + Duration::from_secs(20);
+        while !marker.exists() && Instant::now() < dl {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // Kill job without settling so the real record remains on disk.
+        let _ = tree.drain_end(Duration::from_secs(2));
+        if let Some(st) = prepared.launcher_status {
+            let _ = std::fs::remove_file(st);
+        }
+        let rec_present_before = rec_path.exists();
+        let sum_refused = recovery::recover_bounded(&ledger, &RefusedInspectOps, 16, 2);
+        let kept_on_refused = rec_path.exists() && sum_refused.unknown_skipped >= 1 && sum_refused.cleaned == 0;
+        let settle_refused = recovery::settle_record_with_retries(&rec_path, &RefusedInspectOps, 1, Duration::ZERO);
+        let kept_after_settle = rec_path.exists() && settle_refused == recovery::SettleOutcome::Retained;
+        // Now run real recovery with SystemOps -> cleans cleanly.
+        let sum_real = recovery::recover_abandoned();
+        let cleaned_after = !rec_path.exists() && sum_real.cleaned >= 1 && sum_real.unresolved() == 0;
+        let ok = rec_present_before && kept_on_refused && kept_after_settle && cleaned_after;
+        let note = format!(
+            "before={rec_present_before} refused={sum_refused:?} settle_refused={settle_refused:?} real={sum_real:?}"
+        );
+        row(
+            "recovery_contract",
+            "b5_refused_inspection_keeps_record",
+            "n/a",
+            if ok { "preserved-then-cleaned" } else { "FAILED" },
+            "n/a",
+            if ok { "PASS" } else { "FAIL" },
+            &note,
+        );
+        if !ok {
+            failures.push("b5_refused_inspection_keeps_record");
+        }
+    }
+
+    // 3. Interrupted settlement (lock held during settlement) retains record, then recovers cleanly.
+    {
+        let marker = cwd.join("interrupted-live.txt");
+        let script = format!(
+            "[IO.File]::WriteAllText('{}','live'); Start-Sleep -Seconds 30",
+            marker.display().to_string().replace('\'', "''")
+        );
+        let mut cmd = crate::tools::bash::shell(&script);
+        cmd.current_dir(&cwd);
+        let prepared = prepare_command(&Sandbox::for_folder(&cwd, false), cmd).unwrap();
+        let rec_path = prepared.container_record.clone().expect("record path");
+        let mut wrapped = prepared.command;
+        wrapped.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let (tree, _pipes) = crate::tools::bash::tree::Tree::spawn(wrapped, true).unwrap();
+        let dl = Instant::now() + Duration::from_secs(20);
+        while !marker.exists() && Instant::now() < dl {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let ended = tree.drain_end(Duration::from_secs(2)) == crate::tools::bash::EndResult::Ended;
+        if let Some(st) = prepared.launcher_status {
+            let _ = std::fs::remove_file(st);
+        }
+        // Hold per-user recovery lock to simulate interrupted/contended settlement.
+        let lock = recovery::UserRecoveryLock::try_acquire(&ledger).unwrap().expect("acquire recovery lock");
+        let interrupted_outcome =
+            recovery::settle_record_with_retries(&rec_path, &recovery::SystemOps, 1, Duration::ZERO);
+        let kept_while_locked = rec_path.exists() && interrupted_outcome == recovery::SettleOutcome::Retained;
+        drop(lock);
+        let sum_after = recovery::recover_abandoned();
+        let cleaned_after = !rec_path.exists() && sum_after.cleaned >= 1 && sum_after.unresolved() == 0;
+        let ok = ended && kept_while_locked && cleaned_after;
+        let note = format!("ended={ended} while_locked={interrupted_outcome:?} after={sum_after:?}");
+        row(
+            "recovery_contract",
+            "b5_interrupted_settlement_recovers",
+            "n/a",
+            if ok { "retained-then-recovered" } else { "FAILED" },
+            "n/a",
+            if ok { "PASS" } else { "FAIL" },
+            &note,
+        );
+        if !ok {
+            failures.push("b5_interrupted_settlement_recovers");
+        }
+    }
+
+    group_done("recovery_contract");
+    assert!(failures.is_empty(), "recovery_contract failures: {failures:?}");
+}
+
+#[test]
+#[ignore = "helper child for B5 two-Switch-processes VM test"]
+fn recovery_probe_child() {
+    guest();
+    let summary = recovery::recover_abandoned();
+    println!(
+        "ACTIVE_SKIPPED={} CLEANED={} UNRESOLVED={}",
+        summary.active_skipped,
+        summary.cleaned,
+        summary.unresolved()
+    );
+}

@@ -30,29 +30,51 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES,
-    ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree, STILL_ACTIVE,
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, FILETIME,
+    GetLastError, HANDLE, LocalFree, STILL_ACTIVE,
 };
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::Isolation::{DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName};
 use windows_sys::Win32::Security::{
-    FreeSid, GetTokenInformation, PSID, TOKEN_APPCONTAINER_INFORMATION, TOKEN_QUERY, TokenAppContainerSid,
-    TokenIsAppContainer,
+    FreeSid, GetTokenInformation, PSID, TOKEN_APPCONTAINER_INFORMATION, TOKEN_QUERY, TOKEN_USER, TokenAppContainerSid,
+    TokenIsAppContainer, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, UnlockFileEx,
-};
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 use windows_sys::Win32::System::Registry::{
     KEY_READ, REG_SZ, RegCloseKey, RegOpenKeyExW, RegOpenUserClassesRoot, RegQueryValueExW,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
+    GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
 };
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn ProcessIdToSessionId(dw_process_id: u32, p_session_id: *mut u32) -> i32;
+}
+
+#[repr(C)]
+struct WtsProcessInfoW {
+    session_id: u32,
+    process_id: u32,
+    p_process_name: *mut u16,
+    p_user_sid: PSID,
+}
+
+#[link(name = "wtsapi32")]
+unsafe extern "system" {
+    fn WTSEnumerateProcessesW(
+        h_server: HANDLE,
+        reserved: u32,
+        version: u32,
+        pp_process_info: *mut *mut WtsProcessInfoW,
+        p_count: *mut u32,
+    ) -> i32;
+    fn WTSFreeMemory(p_memory: *mut std::ffi::c_void);
+}
 
 const LEDGER_SUBDIR: &str = r"claude-switch\mxc-active";
 const LOCK_FILE_NAME: &str = ".recovery.lock";
@@ -128,13 +150,70 @@ impl RecoverySummary {
     }
 }
 
+/// Unified ownership + liveness + teardown contract (B5) shared across normal
+/// completion (`ContainerGuard::finish_with`), parent settlement (`settle_record_with_retries`),
+/// and startup recovery (`recover_bounded`).
+///
+/// A container is "ours and has ended" ONLY when ALL of the following hold:
+/// 1. Ownership: canonical `sandbox.{<uuid>}` moniker, `S-1-15-2-...` SID, non-zero PIDs and
+///    creation timestamps, and `DeriveAppContainerSidFromAppContainerName(moniker) == sid`.
+/// 2. Liveness: launcher (skipped ONLY for the currently-executing launcher inside normal
+///    `ContainerGuard::finish`), child, AND every inspectable process in our logon session
+///    for our user are confirmed `Dead` / not running under `sid`. Any refused process or
+///    token inspection counts strictly as `Unknown` (`Uncertain`) and deletes NOTHING.
+/// 3. Absence: both the AppContainer registry mapping AND `Packages\<moniker>` are confirmed
+///    `Absent`. Only `OwnedAndAbsent` permits removing the ledger record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ContainerAssessment {
+    InvalidOwnership,
+    Active,
+    Uncertain,
+    OwnedAndDeadNeedsCleanup,
+    OwnedAndAbsent,
+}
+
+/// Evaluates the single shared ownership/liveness/absence contract (B5).
+pub(super) fn assess_container(
+    record: &ContainerRecord,
+    ops: &dyn RecoveryOps,
+    launcher_is_current_process: bool,
+) -> ContainerAssessment {
+    if !validate_record_shape(record)
+        || ops.derive_sid(&record.moniker).is_none_or(|derived| !derived.eq_ignore_ascii_case(&record.sid))
+    {
+        return ContainerAssessment::InvalidOwnership;
+    }
+    let launcher_state = if launcher_is_current_process {
+        ProcessState::Dead
+    } else {
+        ops.process_state(record.launcher_pid, record.launcher_start_ft)
+    };
+    let states = [
+        launcher_state,
+        ops.process_state(record.child_pid, record.child_start_ft),
+        ops.any_process_with_sid(&record.sid),
+    ];
+    if states.contains(&ProcessState::Alive) {
+        return ContainerAssessment::Active;
+    }
+    if states.contains(&ProcessState::Unknown) {
+        return ContainerAssessment::Uncertain;
+    }
+    if ops.mapping_state(&record.sid) == MappingState::Absent
+        && ops.package_state(&record.moniker) == MappingState::Absent
+    {
+        ContainerAssessment::OwnedAndAbsent
+    } else {
+        ContainerAssessment::OwnedAndDeadNeedsCleanup
+    }
+}
+
 /// Holds the active ledger file for one running container and deletes it on
-/// normal exit ONLY after the container process handle has been closed and both
-/// the AppContainer mapping and its package directory are confirmed absent.
+/// normal exit ONLY when the unified B5 contract confirms ownership, child/SID
+/// inactivity, and absence of both the AppContainer mapping and package folder.
 pub(super) struct ContainerGuard {
     record_path: PathBuf,
-    moniker: String,
-    sid: String,
+    record: ContainerRecord,
 }
 
 impl ContainerGuard {
@@ -155,14 +234,7 @@ impl ContainerGuard {
         let launcher_pid = std::process::id();
         let launcher_start_ft = process_creation_time(launcher_pid)
             .ok_or_else(|| "Cannot read launcher creation time for container tracking.".to_owned())?;
-        let record = ContainerRecord {
-            moniker: moniker.clone(),
-            sid: sid.clone(),
-            launcher_pid,
-            launcher_start_ft,
-            child_pid,
-            child_start_ft,
-        };
+        let record = ContainerRecord { moniker, sid, launcher_pid, launcher_start_ft, child_pid, child_start_ft };
         if !validate_record_shape(&record) {
             return Err("Invalid sandbox container ownership metadata.".into());
         }
@@ -171,25 +243,22 @@ impl ContainerGuard {
             None => write_record(&dir, &record),
         }
         .map_err(|e| format!("Cannot persist sandbox container tracking record: {e}"))?;
-        Ok(Self { record_path: path, moniker, sid })
+        Ok(Self { record_path: path, record })
     }
 
     #[cfg(test)]
-    pub(super) fn for_test(record_path: PathBuf, moniker: String, sid: String) -> Self {
-        Self { record_path, moniker, sid }
+    pub(super) fn for_test(record_path: PathBuf, record: ContainerRecord) -> Self {
+        Self { record_path, record }
     }
 
-    /// Removes the ledger record only when Windows teardown has confirmed both
-    /// the AppContainer mapping and its package folder are absent; otherwise
-    /// retains it for recovery.
+    /// Removes the ledger record ONLY when the unified B5 contract returns `OwnedAndAbsent`
+    /// (child and container SID confirmed Dead, mapping and package confirmed Absent).
     pub(super) fn finish(self) {
         self.finish_with(&SystemOps);
     }
 
     pub(super) fn finish_with(self, ops: &dyn RecoveryOps) {
-        if ops.mapping_state(&self.sid) == MappingState::Absent
-            && ops.package_state(&self.moniker) == MappingState::Absent
-        {
+        if assess_container(&self.record, ops, true) == ContainerAssessment::OwnedAndAbsent {
             let _ = fs::remove_file(&self.record_path);
         }
     }
@@ -308,32 +377,47 @@ pub(super) fn settle_record_with_retries(
     if !record_path.exists() {
         return SettleOutcome::AlreadyGone;
     }
-    let Ok(bytes) = fs::read(record_path) else {
-        return if !record_path.exists() { SettleOutcome::AlreadyGone } else { SettleOutcome::Retained };
-    };
-    let Ok(record) = serde_json::from_slice::<ContainerRecord>(&bytes) else {
+    let Some(dir) = record_path.parent() else {
         return SettleOutcome::Retained;
     };
-    if !validate_record_shape(&record)
-        || ops.derive_sid(&record.moniker).is_none_or(|derived| !derived.eq_ignore_ascii_case(&record.sid))
-    {
-        return SettleOutcome::Retained;
-    }
     for attempt in 0..max_attempts.max(1) {
-        let gone = ops.process_state(record.launcher_pid, record.launcher_start_ft) == ProcessState::Dead
-            && ops.process_state(record.child_pid, record.child_start_ft) == ProcessState::Dead
-            && ops.any_process_with_sid(&record.sid) == ProcessState::Dead
-            && ops.mapping_state(&record.sid) == MappingState::Absent
-            && ops.package_state(&record.moniker) == MappingState::Absent;
-        if gone {
-            return match fs::remove_file(record_path) {
-                Ok(()) => SettleOutcome::Settled,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => SettleOutcome::AlreadyGone,
-                Err(_) => SettleOutcome::Retained,
-            };
+        if !record_path.exists() {
+            return SettleOutcome::AlreadyGone;
         }
-        if attempt + 1 < max_attempts && !delay.is_zero() {
-            std::thread::sleep(delay);
+        // Synchronize with startup recovery under the same per-user exclusive lock (B5).
+        let _lock = match UserRecoveryLock::try_acquire(dir) {
+            Ok(Some(lock)) => lock,
+            Ok(None) | Err(_) => {
+                if attempt + 1 < max_attempts && !delay.is_zero() {
+                    std::thread::sleep(delay);
+                    continue;
+                }
+                return SettleOutcome::Retained;
+            }
+        };
+        let Ok(bytes) = fs::read(record_path) else {
+            return if !record_path.exists() { SettleOutcome::AlreadyGone } else { SettleOutcome::Retained };
+        };
+        let Ok(record) = serde_json::from_slice::<ContainerRecord>(&bytes) else {
+            return SettleOutcome::Retained;
+        };
+        match assess_container(&record, ops, false) {
+            ContainerAssessment::OwnedAndAbsent => {
+                return match fs::remove_file(record_path) {
+                    Ok(()) => SettleOutcome::Settled,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => SettleOutcome::AlreadyGone,
+                    Err(_) => SettleOutcome::Retained,
+                };
+            }
+            ContainerAssessment::InvalidOwnership | ContainerAssessment::Uncertain => {
+                return SettleOutcome::Retained;
+            }
+            ContainerAssessment::Active | ContainerAssessment::OwnedAndDeadNeedsCleanup => {
+                drop(_lock);
+                if attempt + 1 < max_attempts && !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+            }
         }
     }
     SettleOutcome::Retained
@@ -484,6 +568,8 @@ pub(super) fn validate_record_shape(record: &ContainerRecord) -> bool {
         && is_valid_appcontainer_sid(&record.sid)
         && record.launcher_pid != 0
         && record.child_pid != 0
+        && record.launcher_start_ft != 0
+        && record.child_start_ft != 0
 }
 
 fn is_valid_ledger_record_path(dir: &Path, path: &Path) -> bool {
@@ -569,7 +655,7 @@ pub(super) trait RecoveryOps {
     fn package_state(&self, moniker: &str) -> MappingState;
 }
 
-struct SystemOps;
+pub(super) struct SystemOps;
 
 impl RecoveryOps for SystemOps {
     fn derive_sid(&self, moniker: &str) -> Option<String> {
@@ -633,42 +719,54 @@ impl RecoveryOps for SystemOps {
     }
 
     fn any_process_with_sid(&self, sid: &str) -> ProcessState {
-        // SAFETY: ToolHelp snapshot enumerates PIDs; per-process inspection is read-only.
+        let Some((our_session, our_user_sid)) = current_session_and_user_sid() else {
+            return ProcessState::Unknown;
+        };
+        // SAFETY: WTSEnumerateProcessesW allocates a process snapshot freed by WTSFreeMemory.
         unsafe {
-            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-            if snap == INVALID_HANDLE_VALUE {
+            let mut raw_infos: *mut WtsProcessInfoW = null_mut();
+            let mut count = 0u32;
+            if WTSEnumerateProcessesW(null_mut(), 0, 1, &mut raw_infos, &mut count) == 0 || raw_infos.is_null() {
                 return ProcessState::Unknown;
             }
-            let mut entry =
-                PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-            let mut ok = Process32FirstW(snap, &mut entry);
-            if ok == 0 {
-                let err = GetLastError();
-                CloseHandle(snap);
-                return if err == ERROR_NO_MORE_FILES { ProcessState::Dead } else { ProcessState::Unknown };
-            }
+            let slice = std::slice::from_raw_parts(raw_infos, count as usize);
             let mut saw_unknown = false;
-            loop {
-                match inspect_process_sid(entry.th32ProcessID) {
-                    SidInspect::AppContainer(proc_sid) if proc_sid.eq_ignore_ascii_case(sid) => {
-                        CloseHandle(snap);
-                        return ProcessState::Alive;
+            let mut result = ProcessState::Dead;
+            for info in slice {
+                // Skip kernel/Session 0 and other logon sessions; an AppContainer launched by
+                // this interactive user always runs in our own logon session.
+                if info.session_id != our_session || info.process_id == 0 {
+                    continue;
+                }
+                // Skip processes proven by the kernel to belong to a different user (e.g. DWM/SYSTEM).
+                if !info.p_user_sid.is_null() {
+                    match sid_to_string(info.p_user_sid) {
+                        Some(owner_sid) if !owner_sid.eq_ignore_ascii_case(&our_user_sid) => continue,
+                        Some(_) => {}
+                        None => {
+                            saw_unknown = true;
+                            continue;
+                        }
                     }
-                    SidInspect::AppContainer(_) | SidInspect::NotAppContainer | SidInspect::GoneOrSystem => {}
+                }
+                match inspect_process_sid(info.process_id) {
+                    SidInspect::AppContainer(proc_sid) if proc_sid.eq_ignore_ascii_case(sid) => {
+                        result = ProcessState::Alive;
+                        break;
+                    }
+                    SidInspect::AppContainer(_) | SidInspect::NotAppContainer | SidInspect::Gone => {}
                     SidInspect::Unknown => {
                         saw_unknown = true;
                     }
                 }
-                entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-                ok = Process32NextW(snap, &mut entry);
-                if ok == 0 {
-                    let err = GetLastError();
-                    CloseHandle(snap);
-                    if err != ERROR_NO_MORE_FILES {
-                        return ProcessState::Unknown;
-                    }
-                    return if saw_unknown { ProcessState::Unknown } else { ProcessState::Dead };
-                }
+            }
+            WTSFreeMemory(raw_infos.cast());
+            if result == ProcessState::Alive {
+                ProcessState::Alive
+            } else if saw_unknown {
+                ProcessState::Unknown
+            } else {
+                ProcessState::Dead
             }
         }
     }
@@ -726,36 +824,37 @@ fn reconcile_tmp_file(tmp_path: &Path, ops: &dyn RecoveryOps, summary: &mut Reco
         return;
     };
     // Case A: `.tmp` holds a complete valid ContainerRecord (crashed right before rename).
-    if let Ok(record) = serde_json::from_slice::<ContainerRecord>(&bytes)
-        && validate_record_shape(&record)
-        && ops.derive_sid(&record.moniker).is_some_and(|derived| derived.eq_ignore_ascii_case(&record.sid))
-    {
-        let states = [
-            ops.process_state(record.launcher_pid, record.launcher_start_ft),
-            ops.process_state(record.child_pid, record.child_start_ft),
-            ops.any_process_with_sid(&record.sid),
-        ];
-        if states.contains(&ProcessState::Alive) {
-            summary.active_skipped += 1;
-            return;
+    if let Ok(record) = serde_json::from_slice::<ContainerRecord>(&bytes) {
+        match assess_container(&record, ops, false) {
+            ContainerAssessment::InvalidOwnership => {}
+            ContainerAssessment::Active => {
+                summary.active_skipped += 1;
+                return;
+            }
+            ContainerAssessment::Uncertain => {
+                summary.unknown_skipped += 1;
+                return;
+            }
+            ContainerAssessment::OwnedAndAbsent => {
+                if fs::remove_file(tmp_path).is_ok() {
+                    summary.cleaned += 1;
+                } else {
+                    summary.failed += 1;
+                }
+                return;
+            }
+            ContainerAssessment::OwnedAndDeadNeedsCleanup => {
+                if ops.delete_appcontainer_profile(&record.moniker).is_ok()
+                    && assess_container(&record, ops, false) == ContainerAssessment::OwnedAndAbsent
+                    && fs::remove_file(tmp_path).is_ok()
+                {
+                    summary.cleaned += 1;
+                } else {
+                    summary.failed += 1;
+                }
+                return;
+            }
         }
-        if states.contains(&ProcessState::Unknown) {
-            summary.unknown_skipped += 1;
-            return;
-        }
-        if ops.delete_appcontainer_profile(&record.moniker).is_err()
-            || ops.mapping_state(&record.sid) != MappingState::Absent
-            || ops.package_state(&record.moniker) != MappingState::Absent
-        {
-            summary.failed += 1;
-            return;
-        }
-        if fs::remove_file(tmp_path).is_ok() {
-            summary.cleaned += 1;
-        } else {
-            summary.failed += 1;
-        }
-        return;
     }
     // Case B: truncated/incomplete `.tmp` write; remove ONLY if the owning launcher PID is confirmed Dead.
     if let Some(writer_pid) = parse_leading_pid(name)
@@ -791,50 +890,48 @@ fn process_record_file(ledger_dir: &Path, path: &Path, pid: u32, ops: &dyn Recov
         summary.rejected_invalid += 1;
         return;
     };
-    if !validate_record_shape(&record)
-        || ops.derive_sid(&record.moniker).is_none_or(|derived| !derived.eq_ignore_ascii_case(&record.sid))
-    {
-        restore(&claimed, path);
-        summary.rejected_invalid += 1;
-        return;
-    }
-    let states = [
-        ops.process_state(record.launcher_pid, record.launcher_start_ft),
-        ops.process_state(record.child_pid, record.child_start_ft),
-        ops.any_process_with_sid(&record.sid),
-    ];
-    if states.contains(&ProcessState::Alive) {
-        restore(&claimed, path);
-        summary.active_skipped += 1;
-        return;
-    }
-    if states.contains(&ProcessState::Unknown) {
-        // Unknown liveness: leave the container and record completely untouched.
-        restore(&claimed, path);
-        summary.unknown_skipped += 1;
-        return;
-    }
-    // All three checks confirmed Dead: invoke ONLY Windows' supported DeleteAppContainerProfile.
-    // Never delete %LOCALAPPDATA%\Packages\<moniker> ourselves; if DeleteAppContainerProfile
-    // leaves either the registry mapping or the package folder behind, keep the record and
-    // report it as unresolved.
-    if ops.delete_appcontainer_profile(&record.moniker).is_err() {
-        restore(&claimed, path);
-        summary.failed += 1;
-        return;
-    }
-    if ops.mapping_state(&record.sid) != MappingState::Absent
-        || ops.package_state(&record.moniker) != MappingState::Absent
-    {
-        restore(&claimed, path);
-        summary.failed += 1;
-        return;
-    }
-    if fs::remove_file(&claimed).is_ok() {
-        summary.cleaned += 1;
-    } else {
-        restore(&claimed, path);
-        summary.failed += 1;
+    match assess_container(&record, ops, false) {
+        ContainerAssessment::InvalidOwnership => {
+            restore(&claimed, path);
+            summary.rejected_invalid += 1;
+        }
+        ContainerAssessment::Active => {
+            restore(&claimed, path);
+            summary.active_skipped += 1;
+        }
+        ContainerAssessment::Uncertain => {
+            // Unknown liveness (including refused inspection): leave container and record untouched.
+            restore(&claimed, path);
+            summary.unknown_skipped += 1;
+        }
+        ContainerAssessment::OwnedAndAbsent => {
+            if fs::remove_file(&claimed).is_ok() {
+                summary.cleaned += 1;
+            } else {
+                restore(&claimed, path);
+                summary.failed += 1;
+            }
+        }
+        ContainerAssessment::OwnedAndDeadNeedsCleanup => {
+            // Owned and all three liveness checks confirmed Dead: invoke ONLY Windows' supported
+            // DeleteAppContainerProfile, then re-verify the full B5 contract before deleting record.
+            if ops.delete_appcontainer_profile(&record.moniker).is_err() {
+                restore(&claimed, path);
+                summary.failed += 1;
+                return;
+            }
+            if assess_container(&record, ops, false) != ContainerAssessment::OwnedAndAbsent {
+                restore(&claimed, path);
+                summary.failed += 1;
+                return;
+            }
+            if fs::remove_file(&claimed).is_ok() {
+                summary.cleaned += 1;
+            } else {
+                restore(&claimed, path);
+                summary.failed += 1;
+            }
+        }
     }
 }
 
@@ -884,11 +981,51 @@ unsafe fn creation_time_of_handle(handle: HANDLE) -> Option<u64> {
     Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
 }
 
-enum SidInspect {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SidInspect {
     AppContainer(String),
     NotAppContainer,
-    GoneOrSystem,
+    Gone,
     Unknown,
+}
+
+/// Maps `OpenProcess` / `OpenProcessToken` failure codes for a process in our user/session.
+/// ONLY `ERROR_INVALID_PARAMETER` (process already exited) counts as `Gone`; `ERROR_ACCESS_DENIED`
+/// and every other refusal count strictly as `Unknown` so recovery never guesses (B5).
+pub(super) fn classify_process_inspect_error(err: u32) -> SidInspect {
+    if err == ERROR_INVALID_PARAMETER { SidInspect::Gone } else { SidInspect::Unknown }
+}
+
+fn current_session_and_user_sid() -> Option<(u32, String)> {
+    // SAFETY: queries session ID and TokenUser SID of the current process; frees token handle.
+    unsafe {
+        let mut session = 0u32;
+        if ProcessIdToSessionId(GetCurrentProcessId(), &mut session) == 0 {
+            return None;
+        }
+        let mut token = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token.is_null() {
+            return None;
+        }
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed);
+        if needed == 0 {
+            CloseHandle(token);
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), needed, &mut needed) != 0;
+        CloseHandle(token);
+        if !ok || (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+            return None;
+        }
+        let info = &*(buf.as_ptr().cast::<TOKEN_USER>());
+        if info.User.Sid.is_null() {
+            return None;
+        }
+        let sid = sid_to_string(info.User.Sid)?;
+        Some((session, sid))
+    }
 }
 
 fn inspect_process_sid(pid: u32) -> SidInspect {
@@ -896,20 +1033,17 @@ fn inspect_process_sid(pid: u32) -> SidInspect {
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if process.is_null() {
-            let err = GetLastError();
-            return if err == ERROR_INVALID_PARAMETER || err == ERROR_ACCESS_DENIED {
-                SidInspect::GoneOrSystem
-            } else {
-                SidInspect::Unknown
-            };
+            return classify_process_inspect_error(GetLastError());
         }
         let mut token = null_mut();
         let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token) != 0;
         let token_err = if opened { 0 } else { GetLastError() };
         CloseHandle(process);
         if !opened || token.is_null() {
-            return if token_err == ERROR_ACCESS_DENIED { SidInspect::GoneOrSystem } else { SidInspect::Unknown };
+            // Refused token inspection (including ERROR_ACCESS_DENIED) counts as Unknown (B5).
+            return SidInspect::Unknown;
         }
+        let _ = token_err;
         let mut is_ac = 0u32;
         let mut out_len = 0u32;
         let ok_flag = GetTokenInformation(

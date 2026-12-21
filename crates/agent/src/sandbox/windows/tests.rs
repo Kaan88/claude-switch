@@ -1060,34 +1060,123 @@ fn recovery_cleans_only_verified_dead_owned_containers_and_handles_unknown_claim
         .expect_err("reaching MAX_UNRESOLVED_RECORDS retained settlements must switch auto mode off");
     assert!(settle_err.contains("switched off"), "{settle_err}");
 
-    // Per-user exclusive lock prevents overlapping recovery passes (F18).
+    // Per-user exclusive lock prevents overlapping recovery passes (F18) and interrupts settlement (B5).
     let lock = recovery::UserRecoveryLock::try_acquire(&capped_ledger).unwrap().expect("acquire first lock");
     let blocked = recovery::recover_in_with_limit(&capped_ledger, &ops, 16);
     assert!(blocked.locked_out, "second concurrent pass must see locked_out");
     drop(lock);
 
-    // ContainerGuard keeps its record on disk unless teardown confirms both mapping AND package Absent (F17).
+    // B5: refused process inspection (ERROR_ACCESS_DENIED) counts strictly as Unknown, never Gone.
+    assert_eq!(
+        recovery::classify_process_inspect_error(windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED),
+        recovery::SidInspect::Unknown
+    );
+    assert_eq!(
+        recovery::classify_process_inspect_error(windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER),
+        recovery::SidInspect::Gone
+    );
+
+    // B5: interrupted settlement (UserRecoveryLock held) keeps the record intact until lock releases.
+    let settle_lock = recovery::UserRecoveryLock::try_acquire(&settle_dir).unwrap().expect("hold lock");
+    let locked_rec = recovery::write_record(
+        &settle_dir,
+        &recovery::ContainerRecord {
+            moniker: gone_moniker.into(),
+            sid: gone_sid.into(),
+            launcher_pid: 310,
+            launcher_start_ft: 3100,
+            child_pid: 311,
+            child_start_ft: 3110,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        recovery::settle_record_with_retries(&locked_rec, &settle_ops, 1, Duration::ZERO),
+        recovery::SettleOutcome::Retained
+    );
+    assert!(locked_rec.exists(), "interrupted/contended settlement must keep record");
+    drop(settle_lock);
+    assert_eq!(
+        recovery::settle_record_with_retries(&locked_rec, &settle_ops, 1, Duration::ZERO),
+        recovery::SettleOutcome::Settled
+    );
+    assert!(!locked_rec.exists(), "record must settle once lock releases and container is confirmed gone");
+
+    // B5: ContainerGuard::finish_with obeys the same unified contract as settlement and recovery.
     let guard_rec_present = root.path().join("present.json");
     std::fs::write(&guard_rec_present, b"{}").unwrap();
-    recovery::ContainerGuard::for_test(guard_rec_present.clone(), fail_moniker.into(), fail_sid.into())
-        .finish_with(&ops);
+    recovery::ContainerGuard::for_test(
+        guard_rec_present.clone(),
+        recovery::ContainerRecord {
+            moniker: fail_moniker.into(),
+            sid: fail_sid.into(),
+            launcher_pid: 60,
+            launcher_start_ft: 600,
+            child_pid: 61,
+            child_start_ft: 601,
+        },
+    )
+    .finish_with(&ops);
     assert!(guard_rec_present.exists(), "record must stay when mapping is still Present");
 
     let guard_rec_pkg_left = root.path().join("pkg-left.json");
     std::fs::write(&guard_rec_pkg_left, b"{}").unwrap();
     recovery::ContainerGuard::for_test(
         guard_rec_pkg_left.clone(),
-        leftover_pkg_moniker.into(),
-        leftover_pkg_sid.into(),
+        recovery::ContainerRecord {
+            moniker: leftover_pkg_moniker.into(),
+            sid: leftover_pkg_sid.into(),
+            launcher_pid: 70,
+            launcher_start_ft: 700,
+            child_pid: 71,
+            child_start_ft: 701,
+        },
     )
     .finish_with(&ops);
     assert!(guard_rec_pkg_left.exists(), "record must stay when package dir is still Present");
 
+    // Unknown liveness (refused inspection) keeps the record EVEN on normal completion!
+    let guard_rec_unknown = root.path().join("unknown.json");
+    std::fs::write(&guard_rec_unknown, b"{}").unwrap();
+    let unk_absent_ops = FakeOps {
+        sids: HashMap::from([(unk_moniker.into(), unk_sid.into())]),
+        proc_states: HashMap::new(),
+        sid_states: HashMap::from([(unk_sid.into(), recovery::ProcessState::Unknown)]),
+        fail_delete: HashSet::new(),
+        keep_pkg_after_delete: HashSet::new(),
+        mappings: RefCell::new(HashMap::from([(unk_sid.into(), recovery::MappingState::Absent)])),
+        packages: RefCell::new(HashMap::from([(unk_moniker.into(), recovery::MappingState::Absent)])),
+        deleted: RefCell::new(Vec::new()),
+    };
+    recovery::ContainerGuard::for_test(
+        guard_rec_unknown.clone(),
+        recovery::ContainerRecord {
+            moniker: unk_moniker.into(),
+            sid: unk_sid.into(),
+            launcher_pid: 30,
+            launcher_start_ft: 300,
+            child_pid: 31,
+            child_start_ft: 301,
+        },
+    )
+    .finish_with(&unk_absent_ops);
+    assert!(guard_rec_unknown.exists(), "refused/unknown liveness must keep record even on normal completion (B5)");
+
     let guard_rec_absent = root.path().join("absent.json");
     std::fs::write(&guard_rec_absent, b"{}").unwrap();
-    recovery::ContainerGuard::for_test(guard_rec_absent.clone(), dead_moniker.into(), dead_sid.into())
-        .finish_with(&ops);
-    assert!(!guard_rec_absent.exists(), "record must be removed once mapping and package are confirmed Absent");
+    recovery::ContainerGuard::for_test(
+        guard_rec_absent.clone(),
+        recovery::ContainerRecord {
+            moniker: dead_moniker.into(),
+            sid: dead_sid.into(),
+            launcher_pid: 10,
+            launcher_start_ft: 100,
+            child_pid: 11,
+            child_start_ft: 101,
+        },
+    )
+    .finish_with(&ops);
+    assert!(!guard_rec_absent.exists(), "record must be removed once B5 contract confirms OwnedAndAbsent");
 }
 
 #[test]
