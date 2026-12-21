@@ -856,17 +856,66 @@ fn policy_with_roots(
     build_container_request(cwd, network, argv, env, denied, Vec::new())
 }
 
+/// Adds scoped `safe.directory` Git config entries via `GIT_CONFIG_*` ONLY for the
+/// validated project folder and its own repository / linked-worktree gitdir so `git status`
+/// and `git diff` work under a Windows AppContainer token (whose SID differs from the
+/// NTFS file owner). Never uses `*` and never loosens `.git` read-only protection.
+fn inject_sandbox_git_safe_directories(cwd: &Path, env: &mut Vec<(String, String)>) {
+    let mut dirs: Vec<String> = Vec::new();
+    let mut push_path = |p: &Path| {
+        let raw = p.to_string_lossy();
+        let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw).replace('\\', "/");
+        let trimmed = clean.trim_end_matches('/').to_owned();
+        if !trimmed.is_empty() && !dirs.iter().any(|existing| existing.eq_ignore_ascii_case(&trimmed)) {
+            dirs.push(trimmed);
+        }
+    };
+    push_path(cwd);
+    for ancestor in cwd.ancestors() {
+        let dot_git = ancestor.join(".git");
+        if dot_git.exists() {
+            push_path(ancestor);
+            for target in protected::resolve_git_pointer_targets(&dot_git) {
+                push_path(&target);
+                if target.file_name().is_some_and(|n| n.eq_ignore_ascii_case(".git"))
+                    && let Some(repo_root) = target.parent()
+                {
+                    push_path(repo_root);
+                }
+            }
+            break;
+        }
+    }
+    if dirs.is_empty() {
+        return;
+    }
+    let existing_count = env
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("GIT_CONFIG_COUNT"))
+        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut count = existing_count;
+    for dir in dirs {
+        env.push((format!("GIT_CONFIG_KEY_{count}"), "safe.directory".into()));
+        env.push((format!("GIT_CONFIG_VALUE_{count}"), dir));
+        count += 1;
+    }
+    env.retain(|(k, _)| !k.eq_ignore_ascii_case("GIT_CONFIG_COUNT"));
+    env.push(("GIT_CONFIG_COUNT".into(), count.to_string()));
+}
+
 fn build_container_request(
     cwd: &Path,
     network: bool,
     argv: &[String],
-    env: Vec<(String, String)>,
+    mut env: Vec<(String, String)>,
     denied: Vec<String>,
     extra_writable: Vec<String>,
 ) -> Result<ContainerRequest> {
     if argv.first().is_none_or(String::is_empty) {
         return Err("Missing MXC command.".into());
     }
+    inject_sandbox_git_safe_directories(cwd, &mut env);
     let command = cmdline_from_argv_for_context(argv, CommandLineContext::WindowsCreateProcess)
         .map_err(|_| "Cannot quote the MXC command.")?;
     // SAFETY: no parameters. An unavailable drive gets no grant.

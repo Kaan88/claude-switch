@@ -1187,6 +1187,54 @@ fn sandbox_command_injects_temp_alignment_only_for_powershell() {
 }
 
 #[test]
+fn sandbox_container_request_injects_scoped_git_safe_directories_for_worktree() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    let wt = repo.join(r".claude\worktrees\feat-1");
+    let git_wt = repo.join(r".git\worktrees\feat-1");
+    std::fs::create_dir_all(&git_wt).unwrap();
+    std::fs::create_dir_all(&wt).unwrap();
+    std::fs::write(git_wt.join("commondir"), "../..").unwrap();
+    std::fs::write(wt.join(".git"), format!("gitdir: {}\n", git_wt.display())).unwrap();
+
+    let wt_local = local_dir(&wt).unwrap();
+    let mut env = vec![
+        ("GIT_CONFIG_COUNT".into(), "1".into()),
+        ("GIT_CONFIG_KEY_0".into(), "core.autocrlf".into()),
+        ("GIT_CONFIG_VALUE_0".into(), "false".into()),
+    ];
+    inject_sandbox_git_safe_directories(&wt_local, &mut env);
+
+    let count: usize = env
+        .iter()
+        .find(|(k, _)| k == "GIT_CONFIG_COUNT")
+        .map(|(_, v)| v.parse().unwrap())
+        .expect("GIT_CONFIG_COUNT");
+    assert!(count >= 4, "expected existing entry + worktree + gitdir + commondir/repo: {env:?}");
+    // Preserves pre-existing entry at index 0.
+    assert!(env.iter().any(|(k, v)| k == "GIT_CONFIG_KEY_0" && v == "core.autocrlf"));
+    let safe_vals: Vec<&str> = (1..count)
+        .filter_map(|i| {
+            let key = env.iter().find(|(k, _)| k == &format!("GIT_CONFIG_KEY_{i}"))?;
+            assert_eq!(key.1, "safe.directory");
+            env.iter().find(|(k, _)| k == &format!("GIT_CONFIG_VALUE_{i}")).map(|(_, v)| v.as_str())
+        })
+        .collect();
+    assert!(!safe_vals.contains(&"*"), "safe.directory must never use wildcard '*': {safe_vals:?}");
+    let to_slash = |p: &Path| {
+        let real = std::fs::canonicalize(p).unwrap();
+        let s = real.to_string_lossy();
+        s.strip_prefix(r"\\?\").unwrap_or(&s).replace('\\', "/")
+    };
+    for expected in [to_slash(&wt), to_slash(&git_wt), to_slash(&repo.join(".git")), to_slash(&repo)] {
+        assert!(
+            safe_vals.iter().any(|v| v.eq_ignore_ascii_case(&expected)),
+            "safe.directory missing {expected}: {safe_vals:?}"
+        );
+    }
+}
+
+#[test]
 fn parent_denied_snapshot_survives_env_filtering_and_launcher_only_tightens() {
     let cwd = Path::new(r"C:\work\app");
     // Parent sees CLAUDE_CONFIG_DIR and CLAUDE_SWITCH_CONFIG_DIR before production env_remove strips them.
