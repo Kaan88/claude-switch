@@ -1839,6 +1839,7 @@ Keep going.",
     #[test]
     fn same_tab_claude_handover_verifies_original_content_and_successor_before_deleting() {
         use claude_switch_core::delete::FolderBin;
+        use std::sync::Arc;
 
         const OLD_ID: &str = "aaaaaaaa-1111-4000-8000-000000000001";
         const NEW_ID: &str = "bbbbbbbb-2222-4000-8000-000000000002";
@@ -1918,7 +1919,7 @@ Keep going.",
             st.in_place_done(tab, NEW_ID);
             let deadline = Instant::now() + Duration::from_secs(5);
             while !st.delete_jobs.is_empty() {
-                st.take_deletes(Instant::now());
+                st.take_delete_jobs(Instant::now());
                 assert!(Instant::now() < deadline, "delete worker timed out");
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -1953,7 +1954,7 @@ Keep going.",
         // 1. Equal-length content mutation of the original transcript must keep the original and say so.
         let (root1, orig1, st1) = setup("mutated", &orig_line, Some(&good_succ), Some(&mutated_line));
         assert!(orig1.is_file(), "mutated original must NOT be deleted");
-        let (title1, body1) = st1.info.as_ref().map(|i| (i.title.as_str(), i.text.as_str())).unwrap_or_default();
+        let (title1, body1) = st1.info.as_ref().map(|i| (i.title(), i.message())).unwrap_or_default();
         assert_eq!(title1, "The original session was kept", "{title1}: {body1}");
         assert!(body1.contains("changed"), "{body1}");
         let _ = std::fs::remove_dir_all(&root1);
@@ -1961,7 +1962,7 @@ Keep going.",
         // 2. Unverified successor prompt delivery must keep the original and say so.
         let (root2, orig2, st2) = setup("wrong-succ", &orig_line, Some(&wrong_succ), None);
         assert!(orig2.is_file(), "original with unverified successor prompt must NOT be deleted");
-        let (title2, body2) = st2.info.as_ref().map(|i| (i.title.as_str(), i.text.as_str())).unwrap_or_default();
+        let (title2, body2) = st2.info.as_ref().map(|i| (i.title(), i.message())).unwrap_or_default();
         assert_eq!(title2, "The original session was kept", "{title2}: {body2}");
         assert!(body2.contains("could not be verified"), "{body2}");
         let _ = std::fs::remove_dir_all(&root2);

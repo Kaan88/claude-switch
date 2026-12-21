@@ -3830,6 +3830,7 @@ impl ChatPane for OpenCodePane {
     fn send_port_command(&mut self, cmd: Command) -> bool {
         self.port.send(cmd)
     }
+    #[cfg(test)]
     fn take_side_question(&mut self) -> Option<btw::SideQuestion> {
         Some(std::mem::take(&mut self.side_question))
     }

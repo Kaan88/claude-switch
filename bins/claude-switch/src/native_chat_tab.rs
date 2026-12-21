@@ -123,6 +123,13 @@ pub(crate) struct Live {
     session_only_rules: Vec<NativeRule>,
 }
 
+#[cfg(test)]
+impl Default for Live {
+    fn default() -> Self {
+        Self::for_preparing(Default::default(), None, None, None, Default::default())
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum CompactionPoint {
     Early,
@@ -3868,44 +3875,6 @@ impl AppState {
             false,
             false,
             true,
-            true,
-        )
-    }
-
-    /// Full pane constructor accepting an exact validated `exact_file` (never reconstructing from
-    /// `cwd` for existing opens), `sync_open` (load history synchronously), `require_writer`
-    /// (refuse read-only sessions for moves), and `reuse_prompt` (false when changing folders so
-    /// the new folder's instructions and project memory load fresh).
-    #[allow(clippy::too_many_arguments)]
-    fn native_pane_full(
-        &mut self,
-        folder: &Path,
-        exact_file: Option<PathBuf>,
-        native: &NativeTab,
-        draft: Option<DraftText>,
-        unsent: Vec<crate::opencode_chat::types::Unsent>,
-        handover: bool,
-        summary: Option<(&Written, Arc<AtomicBool>, bool)>,
-        previous: Option<&claude_switch_agent::Session>,
-        preview: Option<claude_switch_agent::Session>,
-        sync_open: bool,
-        require_writer: bool,
-        reuse_prompt: bool,
-    ) -> Result<NativeParts, String> {
-        self.native_pane_full_mode(
-            folder,
-            exact_file,
-            native,
-            draft,
-            unsent,
-            handover,
-            summary,
-            previous,
-            preview,
-            None,
-            sync_open,
-            require_writer,
-            reuse_prompt,
             true,
         )
     }

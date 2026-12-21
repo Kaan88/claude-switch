@@ -944,31 +944,32 @@ impl Session {
         anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
         // Exhaustively destructure Inner so any new field forces an explicit carry/wait/drop choice.
         let Inner {
-            caller: _,           // dropped: replacement tab session is always a parent session
-            handover: _,         // dropped: bound handover belongs to the old session's destination
-            id,                  // carried: same session id
-            config: old_config,  // carried below: capture_scope, command_output, refused_reasoning
-            cwd_id: old_cwd_id,  // compared against new folder's identity before carrying bash approvals
-            keys: _,             // dropped: rebuilt for the new endpoint/key
-            key_loader: _,       // dropped: replaced by incoming key_loader
-            used: _,             // carried via file.replace_writer's merged redactor
-            store: _,            // carried via history file reload
-            tools: old_tools,    // carried: running shells handed over + bash_approvals.remembered copied
-            events: _,           // dropped: old pane's event channel ends with old port
-            turn: _,             // dropped: switch_model requires !state.running
-            state: _,            // carried/waited for via switch_model's exhaustive State destructuring
-            close_cancel: _,     // dropped: old session's in-flight title is cancelled on replacement
-            turn_done: _,        // dropped: switch_model requires !state.running
-            file,                // carried via file.replace_writer
-            undo: _,             // carried: staged undo reloaded from history file
-            subagents: _,        // waited for: window waits for active children before switching
-            temp_undo: _,        // dropped: file-backed sessions always have temp_undo == false
-            titling: _,          // dropped: derived from file.title().is_some() in with_store
-            notes: _,            // carried by Meter::inherit_notices -> inherit_instruction_notes
-            streamed_saved: _,   // dropped: switch_model requires !state.running
-            unsaved,             // carried: copied to replacement session below
-            calls,               // carried: shared call budget and Stop flag via config.calls
-            effective_window: _, // recomputed for destination endpoint/model
+            caller: _,            // dropped: replacement tab session is always a parent session
+            handover: _,          // dropped: bound handover belongs to the old session's destination
+            id,                   // carried: same session id
+            config: old_config,   // carried below: capture_scope, command_output, refused_reasoning
+            cwd_id: old_cwd_id,   // compared against new folder's identity before carrying bash approvals
+            keys: _,              // dropped: rebuilt for the new endpoint/key
+            key_loader: _,        // dropped: replaced by incoming key_loader
+            used: _,              // carried via file.replace_writer's merged redactor
+            store: _,             // carried via history file reload
+            tools: old_tools,     // carried: running shells handed over + bash_approvals.remembered copied
+            events: _,            // dropped: old pane's event channel ends with old port
+            turn: _,              // dropped: switch_model requires !state.running
+            state: _,             // carried/waited for via switch_model's exhaustive State destructuring
+            close_cancel: _,      // dropped: old session's in-flight title is cancelled on replacement
+            turn_done: _,         // dropped: switch_model requires !state.running
+            file,                 // carried via file.replace_writer
+            undo: _,              // carried: staged undo reloaded from history file
+            subagents: _,         // waited for: window waits for active children before switching
+            temp_undo: _,         // dropped: file-backed sessions always have temp_undo == false
+            titling: _,           // dropped: derived from file.title().is_some() in with_store
+            notes: _,             // carried by Meter::inherit_notices -> inherit_instruction_notes
+            streamed_saved: _,    // dropped: switch_model requires !state.running
+            unsaved,              // carried: copied to replacement session below
+            calls,                // carried: shared call budget and Stop flag via config.calls
+            effective_window: _,  // recomputed for destination endpoint/model
+            suggested_version: _, // dropped: replacement recomputes suggestions for the new model
         } = &*self.inner;
         let file = file.as_ref().ok_or_else(|| anyhow::anyhow!("The session has no history file."))?;
         config.calls = Some(calls.clone());
