@@ -469,12 +469,21 @@ mod tests {
         assert!(c.limit_notice().unwrap().contains("can’t take pictures"));
         assert_eq!(c.prompt(), prompt);
         status.models[0].images = None;
-        assert_eq!(c.try_send(&status, 0), ComposerAction::Send(prompt.clone()));
+        assert_eq!(
+            c.try_send(&status, 0),
+            ComposerAction::Send { prompt: prompt.clone(), cleanup: super::super::DraftCleanup::FullDraft }
+        );
         status.models[0].images = Some(true);
-        assert_eq!(c.try_send(&status, 0), ComposerAction::Send(prompt.clone()));
+        assert_eq!(
+            c.try_send(&status, 0),
+            ComposerAction::Send { prompt: prompt.clone(), cleanup: super::super::DraftCleanup::FullDraft }
+        );
         status.models.clear();
         status.model = None;
-        assert_eq!(c.try_send(&status, 0), ComposerAction::Send(prompt.clone()));
+        assert_eq!(
+            c.try_send(&status, 0),
+            ComposerAction::Send { prompt: prompt.clone(), cleanup: super::super::DraftCleanup::FullDraft }
+        );
         c.clear_draft();
         assert!(c.put_back(&prompt));
         c.remove_picture(1);

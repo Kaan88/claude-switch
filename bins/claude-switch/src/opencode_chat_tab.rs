@@ -81,7 +81,7 @@ pub enum HostAction {
     Clear {
         from_editor: bool,
     },
-    OpenGoal(Option<String>),
+    OpenGoal { text: Option<String>, from_editor: bool },
     TogglePinCommand(String),
 }
 
@@ -276,6 +276,9 @@ pub trait ChatPane {
 
     /// Session title from OpenCode, if known; the tab strip falls back to the launch label when None.
     fn title(&self) -> Option<&str>;
+
+    /// Clears only a host-accepted `/command` line from the editor, preserving attachments.
+    fn clear_editor_command_text(&mut self, _name: &str) {}
 
     /// The recoverable part of the message box, including ready pictures.
     fn draft(&self) -> Option<DraftText>;
@@ -1444,8 +1447,22 @@ impl AppState {
                 HostAction::PickMode(mode) => self.set_native_mode(tab_id, mode),
                 HostAction::Handover => self.ask_tab_compact(tab_id, None),
                 HostAction::Clear { from_editor } => self.ask_native_clear(tab_id, from_editor),
-                HostAction::OpenGoal(None) => self.goal_dialog(tab_id),
-                HostAction::OpenGoal(Some(text)) => self.set_native_goal(tab_id, &text),
+                HostAction::OpenGoal { text: None, from_editor } => {
+                    if self.goal_dialog(tab_id)
+                        && from_editor
+                        && let Some(pane) = self.tabs.get_mut(tab_id).and_then(|t| t.opencode_chat.as_mut())
+                    {
+                        pane.clear_editor_command_text("goal");
+                    }
+                }
+                HostAction::OpenGoal { text: Some(text), from_editor } => {
+                    if self.set_native_goal(tab_id, &text)
+                        && from_editor
+                        && let Some(pane) = self.tabs.get_mut(tab_id).and_then(|t| t.opencode_chat.as_mut())
+                    {
+                        pane.clear_editor_command_text("goal");
+                    }
+                }
                 HostAction::TogglePinCommand(name) => self.toggle_native_pin(tab_id, name),
                 HostAction::Copy(text) => {
                     if !copy(&text) {

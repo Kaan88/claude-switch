@@ -134,6 +134,13 @@ impl AppState {
         let has_draft = !from_editor && pane.and_then(|p| p.draft()).is_some_and(|d| d.has_content());
 
         if !work.any() && !has_session && !has_outgoing && !has_staged_undo && !has_draft {
+            if from_editor
+                && let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut())
+            {
+                pane.clear_editor_command_text("clear");
+                pane.clear_editor_command_text("new");
+                pane.clear_editor_command_text("reset");
+            }
             self.toast("Already in a fresh conversation.".into(), Instant::now());
             return;
         }

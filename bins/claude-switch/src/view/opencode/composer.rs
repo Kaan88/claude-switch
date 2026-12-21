@@ -151,6 +151,17 @@ struct PickerMenu {
     has_preedit: bool,
 }
 
+/// How much of the composer draft a staged send or slash command owns and consumes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DraftCleanup {
+    /// Leave editor text, cards, files, and pictures untouched (shortcuts, buttons, auto handovers).
+    Keep,
+    /// Consume only the command text in the editor while preserving attached files and pictures.
+    CommandTextOnly,
+    /// Consume the entire composer draft (text, cards, attached files, and pictures).
+    FullDraft,
+}
+
 /// What the composer wants `OpenCodePane` to act on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ComposerAction {
@@ -159,17 +170,17 @@ pub(super) enum ComposerAction {
     Taken,
     Redraw,
     Inserted,
-    Send(PromptText),
+    Send { prompt: PromptText, cleanup: DraftCleanup },
     OpenPaste(std::sync::Arc<pasted::Paste>),
-    RunSlash { name: String, text: String, raw: String, prompt: Option<PromptText> },
+    RunSlash { name: String, text: String, raw: String, prompt: Option<PromptText>, cleanup: DraftCleanup },
     RunOwn(String),
     TogglePin(String),
-    Compact(Option<String>),
+    Compact { raw: Option<String>, cleanup: DraftCleanup },
     Handover,
     Clear { from_editor: bool },
     OpenContext,
     OpenTasks,
-    OpenGoal(Option<String>),
+    OpenGoal { text: Option<String>, from_editor: bool },
     ToggleDetails,
     PickMode(NativeMode),
     Undo,
@@ -1341,8 +1352,9 @@ impl Composer {
         }
         if self.slash.is_open() {
             if self.slash.contains(x, y) {
+                let was_toolbar = self.slash.is_toolbar();
                 let so = self.slash.pointer_press(x, y, button);
-                return self.apply_slash_outcome(so, status);
+                return self.apply_slash_outcome(so, status, 0, was_toolbar);
             }
             if button == Button::Left && self.hit_toolbar(x, y) == Some(ToolbarHit::Commands) {
                 self.slash.close();
@@ -1552,6 +1564,7 @@ impl Composer {
             return ComposerAction::Taken;
         }
         if self.slash.is_open() {
+            let was_toolbar = self.slash.is_toolbar();
             let so = self.slash.pointer_release(
                 x,
                 y,
@@ -1562,7 +1575,7 @@ impl Composer {
                 &self.native_prefs.pins,
             );
             if !matches!(so, SlashOutcome::Unused) {
-                return self.apply_slash_outcome(so, status);
+                return self.apply_slash_outcome(so, status, outgoing_count, was_toolbar);
             }
         }
         if let Some(area) = self.area {
@@ -1613,7 +1626,7 @@ impl Composer {
                             ComposerAction::Redraw
                         }
                     }
-                    ToolbarHit::Compact => ComposerAction::Compact(None),
+                    ToolbarHit::Compact => ComposerAction::Compact { raw: None, cleanup: DraftCleanup::Keep },
                     ToolbarHit::Handover => ComposerAction::Handover,
                     ToolbarHit::Clear => ComposerAction::Clear { from_editor: false },
                     ToolbarHit::Context => ComposerAction::OpenContext,
@@ -1670,8 +1683,9 @@ impl Composer {
             return ComposerAction::Redraw;
         }
         if self.slash.is_open() && self.slash.contains(x, y) {
+            let was_toolbar = self.slash.is_toolbar();
             let so = self.slash.wheel((x, y), dy, self.editor.text(), status, self.native, &self.native_prefs.pins);
-            return self.apply_slash_outcome(so, status);
+            return self.apply_slash_outcome(so, status, 0, was_toolbar);
         }
         if let Some(picker) = &mut self.picker {
             if picker.filter_input.menu_open() {
@@ -1745,6 +1759,7 @@ impl Composer {
                     }
                 }
                 if self.slash.is_open() {
+                    let was_toolbar = self.slash.is_toolbar();
                     let so = self.slash.key(
                         name,
                         mods,
@@ -1755,7 +1770,7 @@ impl Composer {
                         &self.native_prefs.pins,
                     );
                     if !matches!(so, SlashOutcome::Unused) {
-                        return self.apply_slash_outcome(so, status);
+                        return self.apply_slash_outcome(so, status, outgoing_count, was_toolbar);
                     }
                 }
                 if !self.slash.is_open() && !self.files.is_open() && self.recall_key(model, name, mods) {
@@ -1926,7 +1941,7 @@ impl Composer {
                             ComposerAction::Redraw
                         }
                         OverflowItem::Handover => ComposerAction::Handover,
-                        OverflowItem::Compact => ComposerAction::Compact(None),
+                        OverflowItem::Compact => ComposerAction::Compact { raw: None, cleanup: DraftCleanup::Keep },
                         OverflowItem::Clear => ComposerAction::Clear { from_editor: false },
                         OverflowItem::Commands => {
                             self.slash.toggle();
@@ -2024,7 +2039,7 @@ impl Composer {
             }
             Outcome::AppMenu(MENU_PASTE) => self.paste_clipboard(false),
             Outcome::AppMenu(MENU_PASTE_PLAIN) => self.paste_clipboard(true),
-            Outcome::AppMenu(MENU_GOAL) => ComposerAction::OpenGoal(None),
+            Outcome::AppMenu(MENU_GOAL) => ComposerAction::OpenGoal { text: None, from_editor: false },
             Outcome::Edited => {
                 self.limit_notice = None;
                 self.end_recall();
@@ -2098,7 +2113,13 @@ impl Composer {
         self.paste_from(text, platform::clipboard_html, as_plain)
     }
 
-    fn apply_slash_outcome(&mut self, outcome: SlashOutcome, status: &Status) -> ComposerAction {
+    fn apply_slash_outcome(
+        &mut self,
+        outcome: SlashOutcome,
+        status: &Status,
+        outgoing_count: usize,
+        was_toolbar: bool,
+    ) -> ComposerAction {
         match outcome {
             SlashOutcome::Unused => ComposerAction::Unused,
             SlashOutcome::Taken => ComposerAction::Taken,
@@ -2111,13 +2132,15 @@ impl Composer {
                 self.editor.set_caret(end);
                 ComposerAction::Redraw
             }
-            SlashOutcome::Dispatch(dispatch) => self.apply_slash_dispatch(dispatch, status),
+            SlashOutcome::Dispatch(dispatch) => {
+                self.apply_slash_dispatch(dispatch, status, outgoing_count, !was_toolbar)
+            }
             SlashOutcome::TogglePin(name) => ComposerAction::TogglePin(name),
         }
     }
 
-    /// Clears only the editor text and paste cards, keeping any attached pictures (for native
-    /// local commands like `/model sonnet` or `/effort high` run with attachments present).
+    /// Clears only the editor text and paste cards, keeping any attached pictures and files (for
+    /// native local commands like `/model sonnet` or `/effort high` run with attachments present).
     pub(super) fn clear_command_text_keep_attachments(&mut self) {
         self.limit_notice = None;
         self.slash.close();
@@ -2127,11 +2150,29 @@ impl Composer {
         self.cards = Cards::default();
     }
 
+    /// Restores a local command line after staging or dispatch failed, without touching any
+    /// attached files or pictures or overwriting text the user already typed.
+    pub(super) fn put_back_command_text(&mut self, raw: &str) {
+        if self.editor.text().is_empty() && !raw.is_empty() {
+            self.editor.set_text(raw);
+            let end = self.editor.text().len();
+            self.editor.set_caret(end);
+            self.cards.invalidate();
+        }
+    }
+
+    /// Clears only the command text from the editor after the host accepted a host-handled command
+    /// (such as `/goal ...` or `/clear`), preserving attached files, pictures, and any unrelated
+    /// draft text.
+    pub(super) fn clear_editor_command_text(&mut self, name: &str) {
+        self.clear_if_slash_command(name);
+    }
+
     /// Clears the draft only when the box holds a single `/<token>` (no arguments or extra text),
     /// ensuring built-in actions opened from the `/ …` button never discard an existing draft.
     fn clear_if_slash_token(&mut self, token: &str) {
         let matches = if self.native {
-            self.editor.text().trim().eq_ignore_ascii_case(token)
+            self.editor.text().trim_end().eq_ignore_ascii_case(token)
         } else {
             self.editor.text().eq_ignore_ascii_case(token)
         };
@@ -2147,7 +2188,7 @@ impl Composer {
     }
 
     fn clear_if_slash_command(&mut self, name: &str) {
-        let trimmed = self.editor.text().trim();
+        let trimmed = self.editor.text().trim_end();
         let matches = trimmed
             .strip_prefix('/')
             .and_then(|s| s.split_whitespace().next())
@@ -2163,13 +2204,62 @@ impl Composer {
         }
     }
 
-    pub(super) fn dispatch_external_slash(&mut self, dispatch: SlashDispatch, status: &Status) -> ComposerAction {
-        self.slash.close();
-        self.dispatch_slash_inner(dispatch, status, false)
+    /// Single validation gate for prompt-sending submissions (plain prompts, custom commands,
+    /// skills, and configured shortcuts): link readiness, 1 MiB limit, and unresolved queue cap.
+    fn check_send_gate(&mut self, status: &Status, outgoing_count: usize, bytes: usize) -> Result<(), ComposerAction> {
+        if !matches!(status.link, LinkState::Ready { .. }) {
+            return Err(ComposerAction::Taken);
+        }
+        if bytes > MAX_DRAFT_BYTES {
+            self.limit_notice = Some(SEND_SIZE_LIMIT_MSG.into());
+            return Err(ComposerAction::Redraw);
+        }
+        if outgoing_count >= MAX_OUTGOING_UNSENT {
+            self.limit_notice = Some(OUTGOING_LIMIT_MSG.into());
+            return Err(ComposerAction::Redraw);
+        }
+        self.limit_notice = None;
+        Ok(())
     }
 
-    fn apply_slash_dispatch(&mut self, dispatch: SlashDispatch, status: &Status) -> ComposerAction {
+    /// Runs a configured shortcut line through the exact same slash grammar and send gate as
+    /// Enter, while keeping any unrelated editor draft and attachments untouched.
+    pub(super) fn dispatch_external_line(
+        &mut self,
+        line: &str,
+        status: &Status,
+        outgoing_count: usize,
+    ) -> ComposerAction {
+        self.slash.close();
+        match super::slash::resolve_line_for(line, status, self.native) {
+            SlashResolution::Dispatch(dispatch) => {
+                self.dispatch_slash_inner(dispatch, status, outgoing_count, false)
+            }
+            SlashResolution::Invalid(msg) => {
+                self.set_notice(msg);
+                ComposerAction::Redraw
+            }
+            SlashResolution::NotCommand => {
+                if let Err(act) = self.check_send_gate(status, outgoing_count, line.len()) {
+                    return act;
+                }
+                ComposerAction::Send {
+                    prompt: PromptText { full: line.to_owned(), ..Default::default() },
+                    cleanup: DraftCleanup::Keep,
+                }
+            }
+        }
+    }
+
+    fn apply_slash_dispatch(
+        &mut self,
+        dispatch: SlashDispatch,
+        status: &Status,
+        outgoing_count: usize,
+        from_editor: bool,
+    ) -> ComposerAction {
         if !self.native
+            && from_editor
             && !self.pictures.is_empty()
             && (matches!(dispatch, SlashDispatch::ServerCommand { .. }) || self.text().trim().starts_with('/'))
         {
@@ -2177,24 +2267,36 @@ impl Composer {
             self.set_notice("Remove attachments before running a slash command.");
             return ComposerAction::Redraw;
         }
-        self.dispatch_slash_inner(dispatch, status, true)
+        self.dispatch_slash_inner(dispatch, status, outgoing_count, from_editor)
     }
 
-    fn dispatch_slash_inner(&mut self, dispatch: SlashDispatch, status: &Status, from_editor: bool) -> ComposerAction {
+    fn dispatch_slash_inner(
+        &mut self,
+        dispatch: SlashDispatch,
+        status: &Status,
+        outgoing_count: usize,
+        from_editor: bool,
+    ) -> ComposerAction {
         match dispatch {
             SlashDispatch::Compact => {
+                if !matches!(status.link, LinkState::Ready { .. }) {
+                    self.slash.close();
+                    return ComposerAction::Taken;
+                }
                 let text = self.editor.text();
-                let raw = (from_editor && text.trim().eq_ignore_ascii_case("/compact")).then(|| text.to_owned());
+                let raw = (from_editor && text.trim_end().eq_ignore_ascii_case("/compact")).then(|| text.to_owned());
+                let cleanup = if raw.is_none() {
+                    DraftCleanup::Keep
+                } else if self.native {
+                    DraftCleanup::CommandTextOnly
+                } else {
+                    DraftCleanup::FullDraft
+                };
                 self.slash.close();
-                ComposerAction::Compact(raw)
+                ComposerAction::Compact { raw, cleanup }
             }
             SlashDispatch::Clear => {
                 self.slash.close();
-                if from_editor {
-                    self.clear_if_slash_command("clear");
-                    self.clear_if_slash_command("new");
-                    self.clear_if_slash_command("reset");
-                }
                 ComposerAction::Clear { from_editor }
             }
             SlashDispatch::OpenContext => {
@@ -2210,10 +2312,8 @@ impl Composer {
                 ComposerAction::OpenTasks
             }
             SlashDispatch::Goal(arg) => {
-                if from_editor {
-                    self.clear_if_slash_command("goal");
-                }
-                ComposerAction::OpenGoal(arg)
+                self.slash.close();
+                ComposerAction::OpenGoal { text: arg, from_editor }
             }
             SlashDispatch::Permissions(None) => {
                 if from_editor {
@@ -2322,8 +2422,60 @@ impl Composer {
             }
             SlashDispatch::ServerCommand { name, text, raw } => {
                 self.slash.close();
-                let prompt = (self.native && from_editor && !self.pictures.is_empty()).then(|| self.prompt());
-                ComposerAction::RunSlash { name, text, raw, prompt }
+                let is_native_local = self.native
+                    && (name.eq_ignore_ascii_case(crate::native_chat::BTW)
+                        || name.eq_ignore_ascii_case(crate::native_chat::MCP)
+                        || name.eq_ignore_ascii_case(crate::native_chat::SUBAGENTS));
+                if is_native_local {
+                    if !matches!(status.link, LinkState::Ready { .. }) {
+                        return ComposerAction::Taken;
+                    }
+                    let cleanup = if from_editor { DraftCleanup::CommandTextOnly } else { DraftCleanup::Keep };
+                    return ComposerAction::RunSlash { name, text, raw, prompt: None, cleanup };
+                }
+                if !from_editor {
+                    if let Err(act) = self.check_send_gate(status, outgoing_count, raw.len()) {
+                        return act;
+                    }
+                    return ComposerAction::RunSlash {
+                        name,
+                        text,
+                        raw,
+                        prompt: None,
+                        cleanup: DraftCleanup::Keep,
+                    };
+                }
+                let prompt = self.prompt();
+                if let Some(error) =
+                    self.picture_issue().or_else(|| prompt.picture_error(status.model.as_ref(), &status.models))
+                {
+                    self.set_notice(error);
+                    return ComposerAction::Redraw;
+                }
+                // Re-derive args from the expanded prompt so attached file paths and paste cards
+                // travel into custom commands and skills even when dispatched via the slash menu.
+                let (full_args, full_raw) = if self.native {
+                    let trimmed = prompt.full.trim_end();
+                    let args = trimmed
+                        .strip_prefix('/')
+                        .and_then(|rest| rest.find(char::is_whitespace).map(|i| rest[i..].trim()))
+                        .unwrap_or(&text);
+                    (args.to_owned(), trimmed.to_owned())
+                } else {
+                    (text, raw)
+                };
+                if let Err(act) = self.check_send_gate(status, outgoing_count, prompt.full.len()) {
+                    return act;
+                }
+                self.end_recall();
+                let attached_prompt = self.native.then_some(prompt);
+                ComposerAction::RunSlash {
+                    name,
+                    text: full_args,
+                    raw: full_raw,
+                    prompt: attached_prompt,
+                    cleanup: DraftCleanup::FullDraft,
+                }
             }
         }
     }
@@ -2334,34 +2486,14 @@ impl Composer {
         }
         let text = self.prompt();
         if self.native {
-            // Check local built-in commands against editor text first so they work even with
-            // attached files or pictures without treating attached paths as command arguments.
+            // Evaluate the single native slash grammar against the editor line (before file paths
+            // are appended) so local commands work with attachments, leading-space escapes pass
+            // through as literal text, and malformed commands stay in the editor with a hint.
             let editor_line = self.editor.text();
-            if editor_line.trim_start().starts_with('/') {
+            if editor_line.starts_with('/') {
                 match super::slash::resolve_line_for(editor_line, status, true) {
-                    SlashResolution::Dispatch(SlashDispatch::ServerCommand { .. }) => {
-                        if matches!(status.link, LinkState::Ready { .. }) {
-                            if let Some(error) = self
-                                .picture_issue()
-                                .or_else(|| text.picture_error(status.model.as_ref(), &status.models))
-                            {
-                                self.set_notice(error);
-                                return ComposerAction::Redraw;
-                            }
-                            if let SlashResolution::Dispatch(dispatch) =
-                                super::slash::resolve_line_for(&text, status, true)
-                            {
-                                return self.apply_slash_dispatch(dispatch, status);
-                            }
-                        }
-                        return ComposerAction::Taken;
-                    }
                     SlashResolution::Dispatch(dispatch) => {
-                        let is_local = !matches!(dispatch, SlashDispatch::Compact);
-                        if is_local || matches!(status.link, LinkState::Ready { .. }) {
-                            return self.apply_slash_dispatch(dispatch, status);
-                        }
-                        return ComposerAction::Taken;
+                        return self.apply_slash_dispatch(dispatch, status, outgoing_count, true);
                     }
                     SlashResolution::Invalid(msg) => {
                         self.slash.close();
@@ -2391,24 +2523,15 @@ impl Composer {
                     | SlashDispatch::OpenTerminal
             ) || matches!(status.link, LinkState::Ready { .. })
             {
-                return self.apply_slash_dispatch(dispatch, status);
+                return self.apply_slash_dispatch(dispatch, status, outgoing_count, true);
             }
             return ComposerAction::Taken;
         }
-        if !matches!(status.link, LinkState::Ready { .. }) {
-            return ComposerAction::Taken;
+        if let Err(act) = self.check_send_gate(status, outgoing_count, text.len()) {
+            return act;
         }
-        if text.len() > MAX_DRAFT_BYTES {
-            self.limit_notice = Some(SEND_SIZE_LIMIT_MSG.into());
-            return ComposerAction::Redraw;
-        }
-        if outgoing_count >= MAX_OUTGOING_UNSENT {
-            self.limit_notice = Some(OUTGOING_LIMIT_MSG.into());
-            return ComposerAction::Redraw;
-        }
-        self.limit_notice = None;
         self.end_recall();
-        ComposerAction::Send(text)
+        ComposerAction::Send { prompt: text, cleanup: DraftCleanup::FullDraft }
     }
 
     fn editor_area_or_default(&self) -> Area {

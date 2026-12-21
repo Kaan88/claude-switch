@@ -113,7 +113,10 @@ pub enum PaneEvent {
     Clear {
         from_editor: bool,
     },
-    OpenGoal(Option<String>),
+    OpenGoal {
+        text: Option<String>,
+        from_editor: bool,
+    },
     TogglePinCommand(String),
     Redraw,
 }
@@ -195,22 +198,33 @@ enum ImeSurface {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum StagedOpKind {
-    Send(Unsent),
+    Send { record: Unsent, cleanup: composer::DraftCleanup },
     Handover { record: Unsent, separate: bool },
     SendCommitRevert { record: Unsent, expected: RevertInfo, from_composer: bool },
-    Slash { record: Unsent, name: String, text: String },
-    Compact { record: Unsent, restore_draft: bool },
+    Slash { record: Unsent, name: String, text: String, cleanup: composer::DraftCleanup },
+    Compact { record: Unsent, cleanup: composer::DraftCleanup },
     TakeBack(Unsent),
 }
 
 impl StagedOpKind {
-    fn restore_draft(&self) -> bool {
+    fn draft_cleanup(&self) -> composer::DraftCleanup {
         match self {
-            Self::TakeBack(_) => false,
-            Self::Handover { separate, .. } => !separate,
-            Self::SendCommitRevert { from_composer, .. } => *from_composer,
-            Self::Compact { restore_draft, .. } => *restore_draft,
-            _ => true,
+            Self::TakeBack(_) => composer::DraftCleanup::Keep,
+            Self::Handover { separate, .. } => {
+                if *separate {
+                    composer::DraftCleanup::Keep
+                } else {
+                    composer::DraftCleanup::FullDraft
+                }
+            }
+            Self::SendCommitRevert { from_composer, .. } => {
+                if *from_composer {
+                    composer::DraftCleanup::FullDraft
+                } else {
+                    composer::DraftCleanup::Keep
+                }
+            }
+            Self::Send { cleanup, .. } | Self::Slash { cleanup, .. } | Self::Compact { cleanup, .. } => *cleanup,
         }
     }
 }
@@ -225,8 +239,10 @@ struct StagedOp {
 impl StagedOp {
     fn unsent(&self) -> &Unsent {
         match &self.kind {
-            StagedOpKind::Send(u) | StagedOpKind::TakeBack(u) | StagedOpKind::Handover { record: u, .. } => u,
-            StagedOpKind::SendCommitRevert { record, .. }
+            StagedOpKind::TakeBack(u) => u,
+            StagedOpKind::Send { record, .. }
+            | StagedOpKind::Handover { record, .. }
+            | StagedOpKind::SendCommitRevert { record, .. }
             | StagedOpKind::Slash { record, .. }
             | StagedOpKind::Compact { record, .. } => record,
         }
@@ -722,7 +738,8 @@ impl OpenCodePane {
             let id = record.id.clone();
             let take_back = matches!(op.kind, StagedOpKind::TakeBack(_));
             let separate_handover = matches!(op.kind, StagedOpKind::Handover { separate: true, .. });
-            let restore_draft = op.kind.restore_draft();
+            let cleanup = op.kind.draft_cleanup();
+            let restore_draft = cleanup != composer::DraftCleanup::Keep;
             let command = match op.kind {
                 StagedOpKind::TakeBack(_) => Command::TakeBack { operation, id },
                 StagedOpKind::Compact { .. } => {
@@ -738,7 +755,7 @@ impl OpenCodePane {
                     Command::Adopt { operation, unsent: vec![record.clone()] }
                 }
                 StagedOpKind::Handover { .. } => Command::Handover { operation, id, text: record.text.clone() },
-                StagedOpKind::Send(_) => Command::Send { operation, id, text: record.text.clone() },
+                StagedOpKind::Send { .. } => Command::Send { operation, id, text: record.text.clone() },
                 StagedOpKind::SendCommitRevert { expected, .. } => {
                     Command::SendCommitRevert { operation, id, text: record.text.clone(), expected }
                 }
@@ -757,8 +774,16 @@ impl OpenCodePane {
             } else {
                 if separate_handover {
                     self.hold_native_messages(vec![record]);
-                } else if restore_draft {
-                    self.composer.put_back(&record.text);
+                } else {
+                    match cleanup {
+                        composer::DraftCleanup::FullDraft => {
+                            self.composer.put_back(&record.text);
+                        }
+                        composer::DraftCleanup::CommandTextOnly => {
+                            self.composer.put_back_command_text(&record.text.full);
+                        }
+                        composer::DraftCleanup::Keep => {}
+                    }
                 }
                 self.composer.set_notice(if take_back {
                     "Could not take back right now — try again."
@@ -793,8 +818,16 @@ impl OpenCodePane {
         for op in failed.into_iter().rev() {
             if matches!(op.kind, StagedOpKind::Handover { separate: true, .. }) {
                 self.hold_native_messages(vec![op.unsent().clone()]);
-            } else if op.kind.restore_draft() {
-                self.composer.put_back(&op.unsent().text);
+            } else {
+                match op.kind.draft_cleanup() {
+                    composer::DraftCleanup::FullDraft => {
+                        self.composer.put_back(&op.unsent().text);
+                    }
+                    composer::DraftCleanup::CommandTextOnly => {
+                        self.composer.put_back_command_text(&op.unsent().text.full);
+                    }
+                    composer::DraftCleanup::Keep => {}
+                }
             }
         }
         if had_send {
@@ -2058,7 +2091,7 @@ impl OpenCodePane {
             return None;
         }
         if self.native
-            && let ComposerAction::RunSlash { name, text, .. } = &action
+            && let ComposerAction::RunSlash { name, text, cleanup, .. } = &action
             && name.eq_ignore_ascii_case(crate::native_chat::BTW)
         {
             if text.is_empty() {
@@ -2067,7 +2100,9 @@ impl OpenCodePane {
                 self.side_question.open = true;
                 self.composer.set_notice("A side question is already running.");
             } else if let Some(job) = self.port.ask_side_question(text.clone()) {
-                self.composer.clear_command_text_keep_attachments();
+                if *cleanup != composer::DraftCleanup::Keep {
+                    self.composer.clear_command_text_keep_attachments();
+                }
                 self.side_question.start(job);
             } else {
                 self.composer.set_notice("Could not start the side question.");
@@ -2077,9 +2112,9 @@ impl OpenCodePane {
         if self.status.session_sync_pending
             && matches!(
                 action,
-                ComposerAction::Send(_)
+                ComposerAction::Send { .. }
                     | ComposerAction::RunSlash { .. }
-                    | ComposerAction::Compact(_)
+                    | ComposerAction::Compact { .. }
                     | ComposerAction::Undo
                     | ComposerAction::Redo
             )
@@ -2106,13 +2141,20 @@ impl OpenCodePane {
                 self.ui.blur();
                 Some(PaneEvent::Redraw)
             }
-            ComposerAction::Send(text) => {
-                if !self.confirm_send(text.clone(), None, now) {
+            ComposerAction::Send { prompt: text, cleanup } => {
+                if cleanup == composer::DraftCleanup::Keep {
+                    if self.status.revert.is_some() {
+                        self.composer
+                            .set_notice("An undo is staged — Redo first, or send a new prompt to commit the undo.");
+                    } else {
+                        self.stage_prompt_with_cleanup(text, false, cleanup);
+                    }
+                } else if !self.confirm_send(text.clone(), None, now) {
                     self.stage_prompt(text, false);
                 }
                 Some(PaneEvent::Redraw)
             }
-            ComposerAction::RunSlash { name, text, raw, prompt } => {
+            ComposerAction::RunSlash { name, text, raw, prompt, cleanup } => {
                 if self.status.revert.is_some() {
                     self.composer
                         .set_notice("An undo is staged — Redo first, or send a new prompt to commit the undo.");
@@ -2125,28 +2167,13 @@ impl OpenCodePane {
                     Some(prompt) => Unsent::new(crate::opencode_chat::new_message_id(), prompt),
                     None => action_record(raw),
                 };
-                self.stage_send(StagedOpKind::Slash { record, name, text });
+                self.stage_send(StagedOpKind::Slash { record, name, text, cleanup });
                 Some(PaneEvent::Redraw)
             }
             ComposerAction::RunOwn(line) => {
-                match slash::resolve_line_for(&line, &self.status, self.native) {
-                    slash::SlashResolution::Dispatch(dispatch) => {
-                        let next = self.composer.dispatch_external_slash(dispatch, &self.status);
-                        return self.handle_composer_action(next, now);
-                    }
-                    slash::SlashResolution::Invalid(msg) => {
-                        self.composer.set_notice(msg);
-                        return Some(PaneEvent::Redraw);
-                    }
-                    slash::SlashResolution::NotCommand => {}
-                }
-                if matches!(self.status.link, LinkState::Ready { .. }) {
-                    let prompt = PromptText { full: line, ..Default::default() };
-                    if !self.confirm_send(prompt.clone(), None, now) {
-                        self.stage_prompt(prompt, false);
-                    }
-                }
-                Some(PaneEvent::Redraw)
+                let outgoing_count = self.outgoing_count();
+                let next = self.composer.dispatch_external_line(&line, &self.status, outgoing_count);
+                self.handle_composer_action(next, now)
             }
             ComposerAction::TogglePin(name) => Some(PaneEvent::TogglePinCommand(name)),
             ComposerAction::Handover => Some(PaneEvent::Handover),
@@ -2159,7 +2186,7 @@ impl OpenCodePane {
                 self.panel.open_tab(crate::view::chat::Side::Tasks);
                 Some(PaneEvent::Redraw)
             }
-            ComposerAction::OpenGoal(text) => Some(PaneEvent::OpenGoal(text)),
+            ComposerAction::OpenGoal { text, from_editor } => Some(PaneEvent::OpenGoal { text, from_editor }),
             ComposerAction::ToggleDetails => {
                 self.panel.toggle();
                 Some(PaneEvent::Redraw)
@@ -2168,15 +2195,14 @@ impl OpenCodePane {
                 self.composer.native_prefs.mode = mode;
                 Some(PaneEvent::PickMode(mode))
             }
-            ComposerAction::Compact(raw) => {
+            ComposerAction::Compact { raw, cleanup } => {
                 if self.status.revert.is_some() {
                     self.composer
                         .set_notice("An undo is staged — Redo first, or send a new prompt to commit the undo.");
                     return Some(PaneEvent::Redraw);
                 }
-                let restore_draft = raw.is_some();
                 let record = action_record(raw.unwrap_or_else(|| "/compact".to_owned()));
-                self.stage_send(StagedOpKind::Compact { record, restore_draft });
+                self.stage_send(StagedOpKind::Compact { record, cleanup });
                 Some(PaneEvent::Redraw)
             }
             ComposerAction::Undo => {
@@ -2258,7 +2284,11 @@ impl OpenCodePane {
         }
     }
 
-    fn stage_prompt(&mut self, mut text: PromptText, handover: bool) {
+    fn stage_prompt(&mut self, text: PromptText, handover: bool) {
+        self.stage_prompt_with_cleanup(text, handover, composer::DraftCleanup::FullDraft);
+    }
+
+    fn stage_prompt_with_cleanup(&mut self, mut text: PromptText, handover: bool, cleanup: composer::DraftCleanup) {
         if self.status.session.is_none() && self.planned_session.is_none() {
             self.planned_session = Some(crate::opencode_chat::new_session_id());
         }
@@ -2269,14 +2299,16 @@ impl OpenCodePane {
         self.stage_send(if handover {
             StagedOpKind::Handover { record, separate: false }
         } else {
-            StagedOpKind::Send(record)
+            StagedOpKind::Send { record, cleanup }
         });
     }
 
     fn stage_send(&mut self, kind: StagedOpKind) {
         // The checkpoint gives ownership to the staged record in the same snapshot.
-        if kind.restore_draft() {
-            self.composer.clear_draft();
+        match kind.draft_cleanup() {
+            composer::DraftCleanup::FullDraft => self.composer.clear_draft(),
+            composer::DraftCleanup::CommandTextOnly => self.composer.clear_command_text_keep_attachments(),
+            composer::DraftCleanup::Keep => {}
         }
         // An automatic summary was verified for the writing endpoint. A
         // pending picker choice cannot claim it as a new user submission.
@@ -3675,7 +3707,7 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
             PaneEvent::PickMode(mode) => out.actions.push(HostAction::PickMode(mode)),
             PaneEvent::Handover => out.actions.push(HostAction::Handover),
             PaneEvent::Clear { from_editor } => out.actions.push(HostAction::Clear { from_editor }),
-            PaneEvent::OpenGoal(text) => out.actions.push(HostAction::OpenGoal(text)),
+            PaneEvent::OpenGoal { text, from_editor } => out.actions.push(HostAction::OpenGoal { text, from_editor }),
             PaneEvent::TogglePinCommand(name) => out.actions.push(HostAction::TogglePinCommand(name)),
             PaneEvent::Redraw => {}
         }
@@ -3921,7 +3953,9 @@ impl ChatPane for OpenCodePane {
         self.defer_checkpoint = true;
         if separate {
             self.stage_send(StagedOpKind::Handover { record, separate });
-        } else if let ComposerAction::Send(text) = self.composer.try_send(&self.status, self.outgoing_count()) {
+        } else if let ComposerAction::Send { prompt: text, .. } =
+            self.composer.try_send(&self.status, self.outgoing_count())
+        {
             self.stage_prompt(text, true);
         }
         self.defer_checkpoint = false;
@@ -4112,6 +4146,10 @@ impl ChatPane for OpenCodePane {
 
     fn title(&self) -> Option<&str> {
         self.status.title.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    fn clear_editor_command_text(&mut self, name: &str) {
+        self.composer.clear_editor_command_text(name);
     }
 
     fn draft(&self) -> Option<DraftText> {

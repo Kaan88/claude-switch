@@ -510,8 +510,11 @@ fn native_slash_commands_with_args_choices_validation_and_attachments() {
     assert!(port.take_commands().is_empty());
 
     // 5. /goal with and without args.
-    assert_eq!(send_line(&mut pane, "/goal"), Some(PaneEvent::OpenGoal(None)));
-    assert_eq!(send_line(&mut pane, "/goal finish tests"), Some(PaneEvent::OpenGoal(Some("finish tests".into()))));
+    assert_eq!(send_line(&mut pane, "/goal"), Some(PaneEvent::OpenGoal { text: None, from_editor: true }));
+    assert_eq!(
+        send_line(&mut pane, "/goal finish tests"),
+        Some(PaneEvent::OpenGoal { text: Some("finish tests".into()), from_editor: true })
+    );
 
     // 6. /effort with and without args.
     let _ = send_line(&mut pane, "/effort");
@@ -839,7 +842,7 @@ fn native_goal_commands_in_composer_context_menu_and_command_palette() {
     // Up wraps to the last item ("Set goal…") and Enter chooses it.
     pane.key(Some(&KeyName::Up), Mods::default(), None, false, now);
     let ev = pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
-    assert_eq!(ev, Some(PaneEvent::OpenGoal(None)));
+    assert_eq!(ev, Some(PaneEvent::OpenGoal { text: None, from_editor: false }));
 
     // With an active native goal, the context menu item still dispatches OpenGoal(None).
     status.native_goal = Some(crate::native_chat::goal::Line {
@@ -854,7 +857,7 @@ fn native_goal_commands_in_composer_context_menu_and_command_palette() {
     pane.menu_key(now);
     pane.key(Some(&KeyName::Up), Mods::default(), None, false, now);
     let ev = pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
-    assert_eq!(ev, Some(PaneEvent::OpenGoal(None)));
+    assert_eq!(ev, Some(PaneEvent::OpenGoal { text: None, from_editor: false }));
 
     // 2. Command palette includes Set goal… / Edit goal… on native tabs and opens the goal dialog.
     let mut st = crate::state::AppState::new(crate::source::Source::Demo, None, Default::default());
@@ -1439,4 +1442,164 @@ fn ctrl_r_history_popup_loads_older_history_on_up() {
     pane.drain();
     let _ = pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
     assert_eq!(pane.composer.text(), "ancient deploy script");
+}
+
+#[test]
+fn native_slash_grammar_handles_malformed_escape_and_real_paths() {
+    let (mut pane, port) = make_native_pane(native_status());
+    let now = Instant::now();
+    let send = |pane: &mut OpenCodePane, line: &str| {
+        pane.composer.clear_draft();
+        pane.text(line, now);
+        pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now)
+    };
+
+    // 1. Malformed command forms stay in the editor with an explanatory hint and send nothing.
+    for bad in ["/compact/", "/model/opus", "/ compact", "/"] {
+        pane.composer.clear_draft();
+        pane.text(bad, now);
+        if pane.composer.popup_open() {
+            let _ = pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
+        }
+        let _ = pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+        assert!(port.take_commands().is_empty(), "malformed `{bad}` must not send");
+        assert_eq!(pane.composer.text(), bad, "malformed `{bad}` must stay in editor");
+        assert!(pane.composer.limit_notice().is_some(), "malformed `{bad}` must show a hint");
+    }
+
+    // 2. Leading-space escape really sends literal text without running any command.
+    for escaped in [" /compact", " /unknown"] {
+        let _ = send(&mut pane, escaped);
+        let cmds = port.take_commands();
+        assert!(
+            cmds.iter().any(|c| matches!(c, Command::Send { text, .. } if text.full == escaped)),
+            "leading-space escape `{escaped}` must send literal text: {cmds:?}"
+        );
+    }
+
+    // 3. Prompts starting with a real absolute path still send as normal prompts.
+    for path_prompt in ["/usr/local/bin/foo", "/tmp/report.txt please check this"] {
+        let _ = send(&mut pane, path_prompt);
+        let cmds = port.take_commands();
+        assert!(
+            cmds.iter().any(|c| matches!(c, Command::Send { text, .. } if text.full == path_prompt)),
+            "real path prompt `{path_prompt}` must send as normal text: {cmds:?}"
+        );
+    }
+}
+
+#[test]
+fn slash_commands_shortcuts_and_attachments_share_one_ownership_and_send_gate() {
+    use crate::opencode_chat::types::{CommandInfo, Outgoing, SendState};
+    use crate::opencode_chat_tab::ChatPane;
+    use crate::view::chat::clipboard::{Picture as ClipPicture, worker::Task};
+    use crate::view::opencode::composer;
+
+    let mut status = native_status();
+    status.commands.push(CommandInfo { name: "review".into(), description: "Review code".into() });
+    status.commands.push(CommandInfo { name: "mcp".into(), description: "MCP servers".into() });
+    status.commands.push(CommandInfo { name: "subagents".into(), description: "Subagent limit".into() });
+    let (mut pane, port) = make_native_pane(status.clone());
+    let now = Instant::now();
+
+    let dir = std::env::temp_dir().join(format!("cs-slash-own-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let sample_file = dir.join("main.rs");
+    std::fs::write(&sample_file, "fn main() {}").unwrap();
+
+    let attach_ready_pic = |pane: &mut OpenCodePane| {
+        let sample = ClipPicture::sample_png(48);
+        let (tx, task) = Task::controlled();
+        pane.composer.add_controlled_picture_for_test(sample.bytes(), task);
+        tx.send(Ok(sample)).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while ChatPane::unsaved_pictures(pane) {
+            pane.composer.collect_pictures();
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    };
+
+    // 1. `/compact` with attached file + picture consumes ONLY `/compact` and keeps BOTH.
+    pane.composer.attach_files(std::slice::from_ref(&sample_file));
+    attach_ready_pic(&mut pane);
+    pane.text("/compact", now);
+    let _ = pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    let cmds = port.take_commands();
+    assert!(cmds.iter().any(|c| matches!(c, Command::Compact { .. })), "{cmds:?}");
+    let kept = ChatPane::draft(&pane).expect("attachments must remain after /compact");
+    assert!(kept.prompt.full.contains("main.rs") && !kept.prompt.full.contains("/compact"), "{:?}", kept.prompt.full);
+    assert_eq!(kept.prompt.pictures.len(), 1, "picture must remain after /compact");
+
+    // 2. `/mcp` and `/subagents` with attached picture consume only command text and keep picture.
+    for cmd_line in ["/mcp", "/subagents 4"] {
+        pane.text(cmd_line, now);
+        let _ = pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+        let cmds = port.take_commands();
+        assert!(
+            cmds.iter().any(|c| matches!(c, Command::Slash { .. })),
+            "`{cmd_line}` with picture must dispatch cleanly: {cmds:?}"
+        );
+        let kept = ChatPane::draft(&pane).expect("attachments must remain after local server command");
+        assert_eq!(kept.prompt.pictures.len(), 1);
+        assert!(kept.prompt.full.contains("main.rs"));
+    }
+
+    // 3. Exact-token custom command `/review` submitted via the OPEN slash menu with an attached
+    //    file expands the file path into `text` and `raw`.
+    pane.composer.clear_draft();
+    pane.composer.attach_files(std::slice::from_ref(&sample_file));
+    pane.text("/review", now);
+    assert!(pane.composer.popup_open(), "slash menu must be open for exact /review");
+    let _ = pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    let cmds = port.take_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(c, Command::Slash { name, text, .. } if name == "review" && text.contains("main.rs"))),
+        "open slash menu Enter must carry attached file path into /review args: {cmds:?}"
+    );
+
+    // 4. Configured shortcut (`RunOwn`) keeps unrelated editor draft and attachments untouched.
+    pane.composer.clear_draft();
+    pane.text("unrelated draft", now);
+    pane.composer.attach_files(std::slice::from_ref(&sample_file));
+    pane.composer.native_prefs.own_commands = vec!["ping".into()];
+    draw_at(&mut pane, 1100, 640, true);
+    let own_rect = pane.composer.hit_rect(ToolbarHit::Own(0)).expect("configured shortcut button");
+    let _ = click(&mut pane, own_rect);
+    let cmds = port.take_commands();
+    assert!(cmds.iter().any(|c| matches!(c, Command::Send { text, .. } if text.full == "ping")), "{cmds:?}");
+    let kept = ChatPane::draft(&pane).expect("shortcut must not clear unrelated draft");
+    assert!(kept.prompt.full.contains("unrelated draft") && kept.prompt.full.contains("main.rs"));
+
+    // 5. Queue cap (`MAX_OUTGOING_UNSENT`) and size limit (`MAX_DRAFT_BYTES`) apply to custom slash
+    //    commands AND configured shortcuts too.
+    let mut full_status = status.clone();
+    full_status.outgoing = (0..composer::MAX_OUTGOING_UNSENT)
+        .map(|i| Outgoing { id: format!("u{i}"), text: format!("msg {i}").into(), state: SendState::Queued })
+        .collect();
+    port.push_status(full_status);
+    pane.drain();
+    pane.composer.clear_draft();
+    pane.text("/review check this", now);
+    let _ = pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert!(port.take_commands().is_empty(), "/review must obey MAX_OUTGOING_UNSENT");
+    assert!(pane.composer.limit_notice().is_some());
+
+    draw_at(&mut pane, 1100, 640, true);
+    let own_rect = pane.composer.hit_rect(ToolbarHit::Own(0)).unwrap();
+    let _ = click(&mut pane, own_rect);
+    assert!(port.take_commands().is_empty(), "configured shortcut must obey MAX_OUTGOING_UNSENT");
+
+    // Size limit on `/review` via shortcut.
+    port.push_status(status);
+    pane.drain();
+    let huge = format!("/review {}", "a".repeat(composer::MAX_DRAFT_BYTES + 16));
+    pane.composer.native_prefs.own_commands = vec![huge];
+    draw_at(&mut pane, 1100, 640, true);
+    let own_rect = pane.composer.hit_rect(ToolbarHit::Own(0)).unwrap();
+    let _ = click(&mut pane, own_rect);
+    assert!(port.take_commands().is_empty(), "oversized slash command must obey MAX_DRAFT_BYTES");
+    assert!(pane.composer.limit_notice().is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

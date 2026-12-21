@@ -1805,30 +1805,32 @@ impl AppState {
         }
     }
 
-    /// The dialog that sets or edits a tab's goal.
-    pub(crate) fn goal_dialog(&mut self, id: u64) {
+    /// The dialog that sets or edits a tab's goal. Returns `true` when the dialog opened.
+    pub(crate) fn goal_dialog(&mut self, id: u64) -> bool {
         if let Some(text) = self.native_goal(id) {
             self.dialog = Some(dialogs::name_dialog(
                 if text.is_empty() { "Set goal" } else { "Edit goal" },
                 &text,
                 NameFor::Goal(id),
             ));
-            return;
+            return true;
         }
-        let Some(tab) = self.tabs.get(id) else { return };
+        let Some(tab) = self.tabs.get(id) else { return false };
         if goal_session(tab).is_none() {
             self.toast("A goal needs a Claude session this tab is verified to run.".into(), Instant::now());
-            return;
+            return false;
         }
         let text = tab.goal.as_ref().map_or("", |goal| goal.text.as_str());
         self.dialog =
             Some(dialogs::name_dialog(if text.is_empty() { "Set goal" } else { "Edit goal" }, text, NameFor::Goal(id)));
+        true
     }
 
     /// Sets the tab's goal (blank text clears it). It starts running, with the counter at nought.
     pub(crate) fn set_goal(&mut self, now: Instant, id: u64, text: &str) {
         if self.native_goal(id).is_some() {
-            return self.set_native_goal(id, text);
+            let _ = self.set_native_goal(id, text);
+            return;
         }
         self.goal_next = None;
         if goal::clean(text).is_none() {
@@ -1859,7 +1861,8 @@ impl AppState {
 
     pub(crate) fn clear_goal(&mut self, id: u64) {
         if self.native_goal(id).is_some() {
-            return self.set_native_goal(id, "");
+            let _ = self.set_native_goal(id, "");
+            return;
         }
         self.goal_next = None;
         let Some(tab) = self.tabs.get_mut(id) else { return };
@@ -2004,7 +2007,9 @@ impl AppState {
             return self.native_goal_action(id, item);
         }
         match item {
-            EDIT => self.goal_dialog(id),
+            EDIT => {
+                let _ = self.goal_dialog(id);
+            }
             TOGGLE => self.toggle_goal(id),
             CLEAR => self.clear_goal(id),
             _ => {}

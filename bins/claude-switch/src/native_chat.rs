@@ -1150,7 +1150,10 @@ impl Inner {
                 self.status.session_check = Some(SessionCheck { request, target });
                 self.status_changed = true;
             }
-            Command::Slash { operation, id, name, text, .. } if name.eq_ignore_ascii_case(SUBAGENTS) => {
+            Command::Slash { operation, id, name, text, .. }
+            | Command::NativeSlash { operation, id, name, text, .. }
+                if name.eq_ignore_ascii_case(SUBAGENTS) =>
+            {
                 self.ack(operation);
                 let _ = id;
                 match text.trim().parse::<usize>() {
@@ -1168,7 +1171,9 @@ impl Inner {
                     }
                 }
             }
-            Command::Slash { operation, name, text, .. } if name.eq_ignore_ascii_case(MCP) => {
+            Command::Slash { operation, name, text, .. } | Command::NativeSlash { operation, name, text, .. }
+                if name.eq_ignore_ascii_case(MCP) =>
+            {
                 self.ack(operation);
                 self.mcp_command(text.trim());
             }

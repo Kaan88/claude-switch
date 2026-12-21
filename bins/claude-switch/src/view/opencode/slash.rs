@@ -186,10 +186,99 @@ pub(super) fn resolve_line(draft: &str, status: &Status) -> Option<SlashDispatch
 }
 
 /// Resolves a submitted draft for either OpenCode (`native == false`) or a native agent tab
-/// (`native == true`). In native mode, built-ins accept arguments where supported and mistyped or
-/// unsupported `/command` lines return [`SlashResolution::Invalid`] instead of falling through to
-/// the model as ordinary text.
+/// (`native == true`). In native mode, built-ins accept arguments where supported, a leading space
+/// before `/` escapes literal text, real filesystem paths pass through, and malformed or unknown
+/// `/command` lines return [`SlashResolution::Invalid`] instead of falling through to the model.
 pub(super) fn resolve_line_for(draft: &str, status: &Status, native: bool) -> SlashResolution {
+    if native {
+        // Leading whitespace before `/` is the explicit escape to send literal text.
+        if draft.starts_with(char::is_whitespace) {
+            return SlashResolution::NotCommand;
+        }
+        let trimmed = draft.trim_end();
+        let Some(rest) = trimmed.strip_prefix('/') else {
+            return SlashResolution::NotCommand;
+        };
+        if rest.is_empty() {
+            return SlashResolution::Invalid(
+                "Type a command name after /, or start with a space to send \"/\" as text.".into(),
+            );
+        }
+        if rest.starts_with(char::is_whitespace) {
+            let after = rest.trim_start();
+            let word = after.split_whitespace().next().unwrap_or("");
+            let msg = if word.is_empty() {
+                "Type a command name after /, or start with a space before / to send it as text.".into()
+            } else {
+                format!(
+                    "Remove the space after / to run /{word}, or start with a space before / to send it as text."
+                )
+            };
+            return SlashResolution::Invalid(msg);
+        }
+        let split = rest.find(char::is_whitespace);
+        let (raw_name, raw_args) = match split {
+            Some(idx) => (&rest[..idx], rest[idx..].trim()),
+            None => (rest, ""),
+        };
+        if let Some((head, tail)) = raw_name.split_once('/') {
+            if head.is_empty() {
+                return SlashResolution::NotCommand;
+            }
+            let head_lookup = if head.eq_ignore_ascii_case("reset") { "clear" } else { head };
+            let known_builtin = BUILTIN_CLIENT_COMMANDS
+                .iter()
+                .any(|(name, _, _)| head_lookup.eq_ignore_ascii_case(name) && answers(status, name));
+            let known_server = status.commands.iter().any(|c| c.name.eq_ignore_ascii_case(head));
+            if known_builtin || known_server {
+                let msg = if tail.is_empty() {
+                    format!("Remove the trailing / to run /{head}, or start with a space to send it as text.")
+                } else {
+                    format!(
+                        "Use a space instead of / (for example: /{head} {tail}), or start with a space to send it as text."
+                    )
+                };
+                return SlashResolution::Invalid(msg);
+            }
+            // Real path starting with `/` (e.g. `/usr/local/bin/foo`, `/tmp/report.txt`).
+            return SlashResolution::NotCommand;
+        }
+        let lookup_name = if raw_name.eq_ignore_ascii_case("reset") { "clear" } else { raw_name };
+        for &(name, _, action) in BUILTIN_CLIENT_COMMANDS {
+            if lookup_name.eq_ignore_ascii_case(name) && answers(status, name) {
+                let takes_args = matches!(
+                    action,
+                    ClientAction::Model | ClientAction::Effort | ClientAction::Permissions | ClientAction::Goal
+                );
+                if !raw_args.is_empty() && !takes_args {
+                    return SlashResolution::Invalid(format!(
+                        "/{name} does not take arguments. Remove the extra text or add a space before / to send as text."
+                    ));
+                }
+                let arg = (!raw_args.is_empty()).then(|| raw_args.to_owned());
+                return SlashResolution::Dispatch(client_dispatch(action, arg));
+            }
+        }
+        if let Some(cmd) = status.commands.iter().find(|c| c.name.eq_ignore_ascii_case(raw_name)) {
+            return SlashResolution::Dispatch(SlashDispatch::ServerCommand {
+                name: cmd.name.clone(),
+                text: raw_args.to_owned(),
+                raw: trimmed.to_owned(),
+            });
+        }
+        let entries = catalog_for(status, true, &[]);
+        let suggestion = closest_command(raw_name, &entries);
+        let msg = match suggestion {
+            Some(best) => {
+                format!("Unknown command \"/{raw_name}\". Did you mean /{best}? Type / to see available commands.")
+            }
+            None => format!(
+                "Unknown command \"/{raw_name}\". Type / to see available commands, or start with a space to send it as text."
+            ),
+        };
+        return SlashResolution::Invalid(msg);
+    }
+
     let trimmed = draft.trim();
     let Some(rest) = trimmed.strip_prefix('/') else {
         return SlashResolution::NotCommand;
@@ -205,26 +294,12 @@ pub(super) fn resolve_line_for(draft: &str, status: &Status, native: bool) -> Sl
     if raw_name.is_empty() || raw_name.contains('/') {
         return SlashResolution::NotCommand;
     }
-    let lookup_name = if native && raw_name.eq_ignore_ascii_case("reset") { "clear" } else { raw_name };
     for &(name, _, action) in BUILTIN_CLIENT_COMMANDS {
-        if lookup_name.eq_ignore_ascii_case(name) && answers(status, name) {
-            if !native {
-                if !raw_args.is_empty() {
-                    return SlashResolution::NotCommand;
-                }
-                return SlashResolution::Dispatch(client_dispatch(action, None));
+        if raw_name.eq_ignore_ascii_case(name) && answers(status, name) {
+            if !raw_args.is_empty() {
+                return SlashResolution::NotCommand;
             }
-            let takes_args = matches!(
-                action,
-                ClientAction::Model | ClientAction::Effort | ClientAction::Permissions | ClientAction::Goal
-            );
-            if !raw_args.is_empty() && !takes_args {
-                return SlashResolution::Invalid(format!(
-                    "/{name} does not take arguments. Remove the extra text or add a space before / to send as text."
-                ));
-            }
-            let arg = (!raw_args.is_empty()).then(|| raw_args.to_owned());
-            return SlashResolution::Dispatch(client_dispatch(action, arg));
+            return SlashResolution::Dispatch(client_dispatch(action, None));
         }
     }
     if let Some(cmd) = status.commands.iter().find(|c| c.name.eq_ignore_ascii_case(raw_name)) {
@@ -233,19 +308,6 @@ pub(super) fn resolve_line_for(draft: &str, status: &Status, native: bool) -> Sl
             text: raw_args.to_owned(),
             raw: trimmed.to_owned(),
         });
-    }
-    if native {
-        let entries = catalog_for(status, true, &[]);
-        let suggestion = closest_command(raw_name, &entries);
-        let msg = match suggestion {
-            Some(best) => {
-                format!("Unknown command \"/{raw_name}\". Did you mean /{best}? Type / to see available commands.")
-            }
-            None => format!(
-                "Unknown command \"/{raw_name}\". Type / to see available commands, or start with a space to send it as text."
-            ),
-        };
-        return SlashResolution::Invalid(msg);
     }
     SlashResolution::NotCommand
 }
@@ -307,6 +369,10 @@ pub(super) struct SlashMenu {
 impl SlashMenu {
     pub fn is_open(&self) -> bool {
         self.open
+    }
+
+    pub fn is_toolbar(&self) -> bool {
+        self.toolbar
     }
 
     pub fn close(&mut self) {

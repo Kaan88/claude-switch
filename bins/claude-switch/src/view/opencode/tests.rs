@@ -2243,7 +2243,10 @@ fn only_operations_covered_by_a_save_leave_the_pending_queue() {
         pane.pending_ops.push(StagedOp {
             destination: None,
             checkpoint_gen: None,
-            kind: StagedOpKind::Send(a.clone()),
+            kind: StagedOpKind::Send {
+                record: a.clone(),
+                cleanup: crate::view::opencode::composer::DraftCleanup::FullDraft,
+            },
         });
         pane.tag_staged_ops(1);
         pane.pending_ops.push(StagedOp {

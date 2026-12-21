@@ -15,22 +15,22 @@ impl AppState {
             .is_some_and(|live| live.meter.goal.lock().unwrap().as_ref().is_some_and(|g| g.active))
     }
 
-    pub(crate) fn set_native_goal(&mut self, id: u64, text: &str) {
-        self.start_native_goal(id, text, false);
+    pub(crate) fn set_native_goal(&mut self, id: u64, text: &str) -> bool {
+        self.start_native_goal(id, text, false)
     }
 
     pub(crate) fn native_goal_exhausted(&self, id: u64) -> bool {
         self.native_lives.get(&id).is_some_and(|l| l.meter.goal.lock().unwrap().as_ref().is_some_and(Goal::exhausted))
     }
 
-    fn start_native_goal(&mut self, id: u64, text: &str, fresh: bool) {
-        let Some(native) = self.tabs.get(id).and_then(|t| t.native.clone()) else { return };
-        let Some(live) = self.native_lives.get(&id) else { return };
-        let Some(session) = live.meter.session() else { return };
+    fn start_native_goal(&mut self, id: u64, text: &str, fresh: bool) -> bool {
+        let Some(native) = self.tabs.get(id).and_then(|t| t.native.clone()) else { return false };
+        let Some(live) = self.native_lives.get(&id) else { return false };
+        let Some(session) = live.meter.session() else { return false };
         let changed = if let Some(text) = claude_switch_core::goal::clean(&session.mask_text(text)) {
             if live.writing() {
                 self.toast("Wait for the summary to finish.".into(), std::time::Instant::now());
-                return;
+                return false;
             }
             let config = if let Some((name, model)) = &self.config.native_agent.goal_reviewer {
                 self.bound_endpoint(live).and_then(|e| {
@@ -49,16 +49,16 @@ impl AppState {
                 Ok(config) => config,
                 Err(e) => {
                     self.error("Could not start the goal", e);
-                    return;
+                    return false;
                 }
             };
             if let Err(why) = session.writer_status() {
                 self.error("Could not start the goal", why);
-                return;
+                return false;
             }
             let text = session.mask_text(&text);
             if !session.request_goal(fresh) {
-                return;
+                return false;
             }
             live.meter.limit.lock().unwrap().clear();
             *live.meter.goal.lock().unwrap() =
@@ -72,6 +72,7 @@ impl AppState {
             self.save_marks();
         }
         self.opencode_chat_wake()();
+        true
     }
 
     pub(crate) fn native_goal_action(&mut self, id: u64, action: u32) {

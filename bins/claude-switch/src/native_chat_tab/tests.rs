@@ -3735,3 +3735,50 @@ fn model_switch_during_inflight_goal_review_keeps_valid_review_without_duplicate
         st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().native_goal.clone();
     assert!(goal_bar.as_ref().is_some_and(|g| g.title.contains("Met")), "{goal_bar:?}");
 }
+
+#[test]
+fn native_goal_slash_command_clears_only_after_host_acceptance_and_keeps_attachments() {
+    use mdshared_ui::host::KeyPress;
+    use mdshared_ui::keys::{KeyName, Mods};
+
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Started."], &[], Tokens::default())]);
+    let (mut st, id, _) = tab_with_endpoint("goal-accept-gate", endpoint(&model.url));
+    st.native_session(id).unwrap().history_file().unwrap().set_title("Goal gate").unwrap();
+    st.native_lives[&id].meter.prompt_suggestions.store(false, Ordering::Relaxed);
+
+    let dir = st.tabs.get(id).unwrap().folder.clone().unwrap();
+    let note = dir.join("spec.txt");
+    std::fs::write(&note, "requirements").unwrap();
+
+    // Configure an invalid goal reviewer so the host refuses `/goal ship it`.
+    st.config.native_agent.goal_reviewer = Some(("WrongEndpoint".into(), "missing-model".into()));
+    let now = Instant::now();
+    {
+        let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
+        pane.attach_pictures(std::slice::from_ref(&note));
+        pane.text(now, "/goal ship it");
+    }
+    let enter = KeyPress { name: Some(KeyName::Enter), mods: Mods::default(), text: None, repeat: false };
+    let out = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().key(now, &enter);
+    st.apply_opencode_actions(id, now, out.actions);
+    assert!(!st.native_goal_active(id), "invalid reviewer must refuse goal");
+    let after_refusal = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().draft().unwrap();
+    assert!(
+        after_refusal.prompt.full.contains("/goal ship it") && after_refusal.prompt.full.contains("spec.txt"),
+        "refused /goal must keep both command text and attachments: {:?}",
+        after_refusal.prompt.full
+    );
+
+    // Fix reviewer and submit again -> accepted -> clears ONLY `/goal ship it`, keeps attachment!
+    st.config.native_agent.goal_reviewer = None;
+    st.dialog = None;
+    let out = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().key(now, &enter);
+    st.apply_opencode_actions(id, now, out.actions);
+    assert!(st.native_goal_active(id), "valid reviewer must accept goal");
+    let after_accept = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().draft().unwrap();
+    assert!(
+        !after_accept.prompt.full.contains("/goal") && after_accept.prompt.full.contains("spec.txt"),
+        "accepted /goal must consume only its own text and preserve attachments: {:?}",
+        after_accept.prompt.full
+    );
+}

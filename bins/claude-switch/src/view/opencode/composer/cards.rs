@@ -111,7 +111,7 @@ impl Cards {
         if !paths.is_empty() {
             if draft.prompt.full.is_empty() {
                 draft.prompt.full = paths;
-            } else if draft.prompt.full.trim_start().starts_with('/') {
+            } else if draft.prompt.full.starts_with('/') {
                 if !draft.prompt.full.ends_with(char::is_whitespace) {
                     draft.prompt.full.push(' ');
                 }
