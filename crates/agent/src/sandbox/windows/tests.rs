@@ -595,6 +595,31 @@ fn failed_launch(cwd: &Path) {
     println!("Missing required environment stopped launch without running the command");
 }
 
+#[test]
+fn sandbox_command_injects_temp_alignment_only_for_powershell() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ps_cmd = crate::tools::bash::shell("Write-Output ok");
+    ps_cmd.current_dir(dir.path());
+    let wrapped = command(&Sandbox::for_folder(dir.path(), false), ps_cmd).unwrap();
+    let req = wrapped
+        .get_envs()
+        .find_map(|(k, v)| (k == REQUEST).then(|| v.unwrap().to_string_lossy().into_owned()))
+        .expect("encoded MXC request");
+    let (_, _, argv): (String, bool, Vec<String>) = serde_json::from_str(&req).unwrap();
+    let script = argv.last().unwrap();
+    assert!(script.contains(PS_SANDBOX_TEMP_ALIGN), "sandboxed PowerShell must align TMP/TMPDIR: {script}");
+
+    let mut plain_cmd = Command::new("cmd.exe");
+    plain_cmd.args(["/D", "/C", "echo ok"]).current_dir(dir.path());
+    let wrapped_cmd = command(&Sandbox::for_folder(dir.path(), false), plain_cmd).unwrap();
+    let req_cmd = wrapped_cmd
+        .get_envs()
+        .find_map(|(k, v)| (k == REQUEST).then(|| v.unwrap().to_string_lossy().into_owned()))
+        .expect("encoded MXC request");
+    let (_, _, argv_cmd): (String, bool, Vec<String>) = serde_json::from_str(&req_cmd).unwrap();
+    assert!(!argv_cmd.join(" ").contains("Packages\\sandbox."), "non-PowerShell argv must stay untouched");
+}
+
 fn cancellation(cwd: &Path) {
     let mut cmd = crate::tools::bash::shell(
         r#"$p=Start-Process powershell.exe -NoNewWindow -ArgumentList '-NoProfile -Command Start-Sleep 90' -PassThru; Set-Content -Encoding ascii child.pid $p.Id; $p.WaitForExit()"#,

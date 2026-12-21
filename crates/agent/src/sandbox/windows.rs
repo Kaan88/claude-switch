@@ -235,6 +235,37 @@ fn is_protected_dir(path: &Path) -> bool {
     protected::is_protected_path(path)
 }
 
+const PS_SANDBOX_TEMP_ALIGN: &str =
+    r#"if ($env:TEMP -like '*\Packages\sandbox.*\AC\Temp') { $env:TMP = $env:TEMP; $env:TMPDIR = $env:TEMP }"#;
+
+/// Aligns `TMP` and `TMPDIR` to PSEC's redirected `AC\Temp` inside PowerShell `-Command`
+/// scripts ONLY when wrapping a command for the Windows sandbox, leaving ordinary shells untouched.
+fn align_sandbox_powershell_temp(argv: &mut [String]) {
+    let Some(program) = argv.first() else { return };
+    let exe = Path::new(program).file_name().and_then(|n| n.to_str()).unwrap_or(program);
+    if !exe.eq_ignore_ascii_case("pwsh.exe")
+        && !exe.eq_ignore_ascii_case("powershell.exe")
+        && !exe.eq_ignore_ascii_case("pwsh")
+        && !exe.eq_ignore_ascii_case("powershell")
+    {
+        return;
+    }
+    let Some(cmd_idx) = argv.iter().position(|a| a.eq_ignore_ascii_case("-Command")) else {
+        return;
+    };
+    let Some(script) = argv.get_mut(cmd_idx + 1) else { return };
+    if script.contains(PS_SANDBOX_TEMP_ALIGN) {
+        return;
+    }
+    if let Some(pos) = script.find('\n')
+        && script[..pos].contains("OutputEncoding")
+    {
+        script.insert_str(pos + 1, &format!("{PS_SANDBOX_TEMP_ALIGN}\n"));
+    } else {
+        script.insert_str(0, &format!("{PS_SANDBOX_TEMP_ALIGN}\n"));
+    }
+}
+
 /// Both Bash and Shells use this wrapper. The original filtered environment
 /// travels to the launcher. Its request is never passed on to the workload.
 pub(super) fn command(sandbox: &Sandbox, cmd: Command) -> Result<Command> {
@@ -266,7 +297,11 @@ fn prepare_command_inner(sandbox: &Sandbox, cmd: Command, status_path: Option<&P
         std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();
     let roots = private::KnownRoots::discover(&env_snapshot);
     let _ = private::denied_paths_for(&cwd, &roots, &[])?;
-    let argv = std::iter::once(cmd.get_program()).chain(cmd.get_args()).map(unicode).collect::<Result<Vec<_>>>()?;
+    let mut argv: Vec<String> = std::iter::once(cmd.get_program())
+        .chain(cmd.get_args())
+        .map(|s| unicode(s).map(str::to_owned))
+        .collect::<Result<Vec<_>>>()?;
+    align_sandbox_powershell_temp(&mut argv);
     let request = serde_json::to_string(&(unicode(cwd.as_os_str())?, sandbox.network, argv))
         .map_err(|_| "Cannot encode the MXC request.")?;
     if request.encode_utf16().count() > 32_000 {

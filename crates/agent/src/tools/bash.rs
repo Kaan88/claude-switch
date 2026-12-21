@@ -317,11 +317,8 @@ pub(crate) fn shell(command: &str) -> Command {
     {
         let program = if which("pwsh.exe") { "pwsh.exe" } else { "powershell.exe" };
         let mut c = Command::new(program);
-        // Windows PSEC redirects TEMP to the container's private AC\Temp folder; align TMP and
-        // TMPDIR to the exact same path so every child tool sees one writable temporary folder.
         let script = format!(
             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8\n\
-             if ($env:TEMP -like '*\\Packages\\sandbox.*\\AC\\Temp') {{ $env:TMP = $env:TEMP; $env:TMPDIR = $env:TEMP }}\n\
              {command}\n\
              $succeeded = $?\n\
              if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n\
@@ -1309,5 +1306,15 @@ mod failure_note_tests {
         assert!(again.contains("already reported"), "{again}");
         let headless = prep.render(SandboxPlatform::Windows, false, true, false);
         assert!(headless.contains("unattended") && headless.contains("do not retry"), "{headless}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ordinary_windows_shell_has_no_sandbox_temp_setup() {
+        let cmd = super::shell("Write-Output hello");
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let joined = args.join(" ");
+        assert!(!joined.contains("Packages\\sandbox."), "ordinary shell must not include MXC temp setup: {joined}");
+        assert!(!joined.contains("$env:TMPDIR"), "ordinary shell must not touch TMPDIR: {joined}");
     }
 }
