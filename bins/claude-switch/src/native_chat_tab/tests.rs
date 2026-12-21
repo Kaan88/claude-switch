@@ -4640,3 +4640,104 @@ fn b4_reopen_via_worker_reconciles_learned_window_mcp_search_suggestions_ui_memo
 
     st.close_tab_now(tab_id);
 }
+
+#[test]
+fn renamed_folder_with_same_identity_asks_again_for_project_mcp_on_both_open_paths() {
+    use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel};
+
+    let scratch = crate::testing::Scratch::created("cs-mcp-rename-both-paths");
+    let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+    let proj_a = scratch.join("proj-a");
+    let proj_b = scratch.join("proj-b");
+    std::fs::create_dir_all(&proj_a).unwrap();
+    std::fs::write(
+        proj_a.join(".mcp.json"),
+        r#"{"mcpServers": {"proj_db": {"command": "nonexistent-db-mcp", "args": ["--ro"]}}}"#,
+    )
+    .unwrap();
+
+    let model = FakeModel::start(vec![]);
+    let endpoint = Endpoint {
+        name: "RenameGW".into(),
+        format: NativeFormat::Anthropic,
+        base_url: model.url.clone(),
+        key_env: Some("CS_MCP_RENAME_KEY".into()),
+        models: vec![NativeModel {
+            id: "claude-sonnet-4-5".into(),
+            context_window: Some(200_000),
+            manual_window: false,
+            efforts: Vec::new(),
+        }],
+        ..Default::default()
+    };
+    unsafe { std::env::set_var("CS_MCP_RENAME_KEY", "test-key-rename") };
+
+    let mut st = AppState::new(crate::source::Source::Real(roots.clone()), None, Default::default());
+    st.config.native_agent.endpoints.push(endpoint.clone());
+
+    // Approve the project MCP server while the directory lives at `proj_a`.
+    let orig_id = claude_switch_core::config::permission_folder_key(&proj_a);
+    assert!(orig_id.is_some());
+    let (_, waiting_a) = st.config.native_agent.mcp_for(&proj_a);
+    assert_eq!(waiting_a.len(), 1);
+    assert!(st.config.native_agent.allow_mcp(&proj_a, "proj_db", &waiting_a[0].fingerprint()));
+
+    // Rename `proj_a` -> `proj_b`, keeping the exact same filesystem identity.
+    std::fs::rename(&proj_a, &proj_b).unwrap();
+    let renamed_id = claude_switch_core::config::permission_folder_key(&proj_b);
+    assert_eq!(renamed_id, orig_id, "renamed folder preserves filesystem identity");
+
+    // Seed an existing session in `proj_b` so we can test the off-thread reopen path as well.
+    let session_id = "ses_mcp_rename_existing";
+    let hist_file = claude_switch_core::config::native_history(&roots, &proj_b, session_id);
+    std::fs::create_dir_all(hist_file.parent().unwrap()).unwrap();
+    {
+        let mut cfg = claude_switch_agent::Config::new(
+            claude_switch_agent::Format::Anthropic,
+            &model.url,
+            claude_switch_agent::Secret::new("test-key-rename"),
+            "claude-sonnet-4-5",
+        );
+        cfg.cwd = proj_b.clone();
+        cfg.endpoint_name = Some("RenameGW".into());
+        cfg.endpoint_id = Some(endpoint.identity_fingerprint());
+        let s = claude_switch_agent::Session::open_file(session_id, cfg, &hist_file, Arc::new(|| {})).unwrap();
+        s.close();
+    }
+
+    // Path 1: opening a new tab directly in `proj_b` must NOT start `proj_db` and must ask again.
+    let new_tab = st.open_native_agent_tab(&proj_b, None, None).unwrap();
+    let new_session = st.native_lives[&new_tab].meter.session().expect("new tab session");
+    assert!(new_session.mcp().is_empty(), "direct open after rename must not auto-start project MCP");
+    st.drain_opencode_chats(Instant::now());
+    let new_status = st.tabs.get(new_tab).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+    assert!(
+        matches!(
+            &new_status.panels.mcp,
+            crate::opencode_chat::panels::McpLoadState::Ready(rows)
+                if rows.iter().any(|m| m.name == "proj_db" && matches!(m.status, crate::opencode_chat::panels::McpStatus::Other(_)))
+        ),
+        "direct open after rename must ask for approval again: {:?}",
+        new_status.panels.mcp
+    );
+    st.close_tab_now(new_tab);
+
+    // Path 2: reopening the existing session via the off-thread worker must enforce the exact same check.
+    let reopened = st.open_native_session(&proj_b, session_id.into(), None).unwrap();
+    st.wait_native_open_workers_done();
+    st.drain_native_open_jobs();
+    let reopened_session = st.native_lives[&reopened].meter.session().expect("reopened session");
+    assert!(reopened_session.mcp().is_empty(), "worker reopen after rename must not auto-start project MCP");
+    st.drain_opencode_chats(Instant::now());
+    let reopened_status = st.tabs.get(reopened).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+    assert!(
+        matches!(
+            &reopened_status.panels.mcp,
+            crate::opencode_chat::panels::McpLoadState::Ready(rows)
+                if rows.iter().any(|m| m.name == "proj_db" && matches!(m.status, crate::opencode_chat::panels::McpStatus::Other(_)))
+        ),
+        "worker reopen after rename must ask for approval again: {:?}",
+        reopened_status.panels.mcp
+    );
+    st.close_tab_now(reopened);
+}

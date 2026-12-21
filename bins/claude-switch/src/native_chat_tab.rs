@@ -646,14 +646,16 @@ impl AppState {
         (specs, waiting)
     }
 
-    /// Like [`Self::native_mcp_for`], using project MCP servers and folder identity already read
-    /// off the window thread so publication never touches project files on the UI thread (B4).
+    /// Like [`Self::native_mcp_for`], using project MCP servers, folder identity, and validated
+    /// grant-folder identities already read off the window thread so publication enforces the
+    /// exact same policy without touching project files on the UI thread (B4).
     fn native_mcp_for_preloaded(
         &self,
         folder_key: Option<&str>,
         project_servers: &[claude_switch_core::config::NativeMcpServer],
+        grant_folders: &std::collections::HashMap<String, Option<String>>,
     ) -> (Vec<claude_switch_agent::mcp::ServerSpec>, Vec<(String, String, String)>) {
-        let (run, waiting) = self.config.native_agent.mcp_for_preloaded(folder_key, project_servers);
+        let (run, waiting) = self.config.native_agent.mcp_for_preloaded(folder_key, project_servers, grant_folders);
         let specs = Self::mcp_specs_from(&self.config.native_agent.mcp, run);
         let waiting = waiting.into_iter().map(|s| (s.name.clone(), s.shown(), s.fingerprint())).collect();
         (specs, waiting)
@@ -2010,6 +2012,7 @@ struct NativeOpenReady {
     uncertain_rules: Vec<String>,
     folder_id: Option<String>,
     project_mcp: Vec<claude_switch_core::config::NativeMcpServer>,
+    mcp_grant_folders: std::collections::HashMap<String, Option<String>>,
 }
 
 enum NativeOpenWorkerResult {
@@ -3022,11 +3025,13 @@ impl AppState {
             config.own_folder = Some(claude_switch_core::config::native_folder(&roots));
             config.global = global_instructions;
 
-            // Read folder identity and project `.mcp.json` on the worker so UI-thread publication
-            // performs zero project-file I/O while still reconciling live Settings edits (B4).
+            // Read folder identity, saved grant-folder identities, and project `.mcp.json` on the
+            // worker so UI-thread publication enforces the exact same check as `mcp_for` without
+            // project-file I/O on the window thread (B4).
             let folder_id = claude_switch_core::config::permission_folder_key(&resolved.folder);
             let project_mcp = claude_switch_core::config::project_mcp(&resolved.folder);
-            let (run, _) = native_agent_cfg.mcp_for_preloaded(folder_id.as_deref(), &project_mcp);
+            let mcp_grant_folders = native_agent_cfg.preload_mcp_grant_folders();
+            let (run, _) = native_agent_cfg.mcp_for_preloaded(folder_id.as_deref(), &project_mcp, &mcp_grant_folders);
             config.mcp_servers = Self::mcp_specs_from(&native_agent_cfg.mcp, run);
             config.search = search_provider(&source, &native_agent_cfg);
 
@@ -3090,6 +3095,7 @@ impl AppState {
                 uncertain_rules,
                 folder_id,
                 project_mcp,
+                mcp_grant_folders,
             }))
         })
         .map_err(|e| format!("Could not start the session opener: {e}"))?;
@@ -3299,6 +3305,7 @@ impl AppState {
                     uncertain_rules,
                     folder_id,
                     project_mcp,
+                    mcp_grant_folders,
                 } = *ready;
                 if !tab_alive {
                     session.close();
@@ -3383,6 +3390,7 @@ impl AppState {
                     &meter,
                     folder_id.as_deref(),
                     &project_mcp,
+                    &mcp_grant_folders,
                 );
                 let wake = self.opencode_chat_wake();
                 let model = ModelRef {
@@ -5402,6 +5410,7 @@ impl AppState {
         meter: &crate::native_chat::Meter,
         folder_key: Option<&str>,
         project_mcp: &[claude_switch_core::config::NativeMcpServer],
+        mcp_grant_folders: &std::collections::HashMap<String, Option<String>>,
     ) -> (Option<u64>, Vec<(String, String, String)>) {
         let current_ep = self.config.native_agent.endpoints.iter().find(|e| e.fits(opened)).cloned();
         if current_ep.is_none() && !self.source.is_demo() {
@@ -5413,7 +5422,7 @@ impl AppState {
         let ver = session.set_context_window(window);
         meter.window_version.fetch_max(ver, std::sync::atomic::Ordering::AcqRel);
         *meter.window_override.lock().unwrap() = Some(window);
-        let (mcp_specs, waiting_mcp) = self.native_mcp_for_preloaded(folder_key, project_mcp);
+        let (mcp_specs, waiting_mcp) = self.native_mcp_for_preloaded(folder_key, project_mcp, mcp_grant_folders);
         session.update_mcp(mcp_specs);
         let search = self.search_provider_cached();
         session.update_search(search);

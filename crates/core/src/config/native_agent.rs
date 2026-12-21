@@ -877,37 +877,14 @@ impl NativeAgent {
         named.or(self.search.first())
     }
 
-    /// The servers a native tab in `folder` starts: Switch's enabled ones, then the project's
-    /// that were allowed there as they are now. The project's not allowed come back apart.
-    pub fn mcp_for(&self, folder: &std::path::Path) -> (Vec<McpServer>, Vec<McpServer>) {
-        let mut run: Vec<McpServer> = self.mcp.iter().filter(|s| s.enabled).cloned().collect();
-        let mut waiting = Vec::new();
-        let key = permission_folder_key(folder);
-        for s in project_mcp(folder) {
-            if run.iter().any(|x| x.name == s.name) {
-                continue;
-            }
-            let fp = s.fingerprint();
-            let allowed = key.as_deref().is_some_and(|folder_key| {
-                self.mcp_allowed.iter().any(|a| {
-                    a.name == s.name
-                        && a.fingerprint == fp
-                        && a.folder_id.as_deref() == Some(folder_key)
-                        && permission_folder_key(std::path::Path::new(&a.folder)).as_deref() == Some(folder_key)
-                })
-            });
-            if allowed { run.push(s) } else { waiting.push(s) }
-        }
-        (run, waiting)
-    }
-
-    /// Like [`Self::mcp_for`], using a folder identity and project `.mcp.json` list already read
-    /// off the window thread so session publication never performs project-file I/O on the UI
-    /// thread while still reconciling live Settings edits (B4).
-    pub fn mcp_for_preloaded(
+    /// Shared authorization predicate for project `.mcp.json` servers: a project server runs
+    /// automatically only when the opened folder's filesystem identity matches a saved grant AND
+    /// the grant's recorded folder path still resolves to that same filesystem identity.
+    fn partition_mcp_servers(
         &self,
         folder_key: Option<&str>,
         project_servers: &[McpServer],
+        mut grant_folder_key: impl FnMut(&str) -> Option<String>,
     ) -> (Vec<McpServer>, Vec<McpServer>) {
         let mut run: Vec<McpServer> = self.mcp.iter().filter(|s| s.enabled).cloned().collect();
         let mut waiting = Vec::new();
@@ -917,13 +894,56 @@ impl NativeAgent {
             }
             let fp = s.fingerprint();
             let allowed = folder_key.is_some_and(|fk| {
-                self.mcp_allowed
-                    .iter()
-                    .any(|a| a.name == s.name && a.fingerprint == fp && a.folder_id.as_deref() == Some(fk))
+                self.mcp_allowed.iter().any(|a| {
+                    a.name == s.name
+                        && a.fingerprint == fp
+                        && a.folder_id.as_deref() == Some(fk)
+                        && grant_folder_key(&a.folder).as_deref() == Some(fk)
+                })
             });
             if allowed { run.push(s.clone()) } else { waiting.push(s.clone()) }
         }
         (run, waiting)
+    }
+
+    /// Precomputes the current filesystem identity of every saved project-MCP grant's folder path
+    /// off the window thread so [`Self::mcp_for_preloaded`] enforces the exact same check as
+    /// [`Self::mcp_for`] without touching project files during UI publication.
+    pub fn preload_mcp_grant_folders(&self) -> std::collections::HashMap<String, Option<String>> {
+        let mut out = std::collections::HashMap::new();
+        for a in &self.mcp_allowed {
+            out.entry(a.folder.clone()).or_insert_with(|| permission_folder_key(std::path::Path::new(&a.folder)));
+        }
+        out
+    }
+
+    /// The servers a native tab in `folder` starts: Switch's enabled ones, then the project's
+    /// that were allowed there as they are now. The project's not allowed come back apart.
+    pub fn mcp_for(&self, folder: &std::path::Path) -> (Vec<McpServer>, Vec<McpServer>) {
+        let key = permission_folder_key(folder);
+        let project = project_mcp(folder);
+        let mut cache: std::collections::HashMap<String, Option<String>> = std::collections::HashMap::new();
+        self.partition_mcp_servers(key.as_deref(), &project, |path| {
+            cache.entry(path.to_owned()).or_insert_with(|| permission_folder_key(std::path::Path::new(path))).clone()
+        })
+    }
+
+    /// Like [`Self::mcp_for`], using a folder identity, project `.mcp.json` list, and validated
+    /// grant-folder identities already read off the window thread so session publication shares
+    /// the exact same authorization predicate without project-file I/O on the UI thread.
+    pub fn mcp_for_preloaded(
+        &self,
+        folder_key: Option<&str>,
+        project_servers: &[McpServer],
+        grant_folders: &std::collections::HashMap<String, Option<String>>,
+    ) -> (Vec<McpServer>, Vec<McpServer>) {
+        let mut extra: std::collections::HashMap<String, Option<String>> = std::collections::HashMap::new();
+        self.partition_mcp_servers(folder_key, project_servers, |path| {
+            if let Some(cached) = grant_folders.get(path) {
+                return cached.clone();
+            }
+            extra.entry(path.to_owned()).or_insert_with(|| permission_folder_key(std::path::Path::new(path))).clone()
+        })
     }
 
     /// Allows the project server `name` of `folder` as the user was shown it (`fingerprint`):
@@ -1574,5 +1594,48 @@ mod mcp_tests {
         assert!(is_browse(&s) && s.enabled);
         assert_eq!(s.args, ["mcp", "--tools", "plain"]);
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn renamed_folder_with_same_identity_asks_again_in_both_mcp_for_and_mcp_for_preloaded() {
+        let root = dir("mcp-rename");
+        let original = root.join("proj-a");
+        let renamed = root.join("proj-b");
+        std::fs::create_dir_all(&original).unwrap();
+        std::fs::write(
+            original.join(".mcp.json"),
+            r#"{"mcpServers": {"db": {"command": "db-mcp", "args": ["--ro"]}}}"#,
+        )
+        .unwrap();
+
+        let mut cfg = NativeAgent::default();
+        let (run, waiting) = cfg.mcp_for(&original);
+        assert!(run.is_empty() && waiting.len() == 1);
+        assert!(cfg.allow_mcp(&original, "db", &waiting[0].fingerprint()));
+
+        // While the original path still exists, both mcp_for and mcp_for_preloaded authorize it.
+        let orig_id = permission_folder_key(&original);
+        assert!(orig_id.is_some());
+        let orig_proj = project_mcp(&original);
+        let orig_grants = cfg.preload_mcp_grant_folders();
+        assert_eq!(cfg.mcp_for(&original).0.len(), 1);
+        assert_eq!(cfg.mcp_for_preloaded(orig_id.as_deref(), &orig_proj, &orig_grants).0.len(), 1);
+
+        // Rename the directory so its filesystem identity stays identical while the saved path moves.
+        std::fs::rename(&original, &renamed).unwrap();
+        let renamed_id = permission_folder_key(&renamed);
+        assert_eq!(renamed_id, orig_id, "renaming within the same directory keeps the filesystem identity");
+        let renamed_proj = project_mcp(&renamed);
+        let renamed_grants = cfg.preload_mcp_grant_folders();
+
+        let (run_direct, waiting_direct) = cfg.mcp_for(&renamed);
+        let (run_preloaded, waiting_preloaded) =
+            cfg.mcp_for_preloaded(renamed_id.as_deref(), &renamed_proj, &renamed_grants);
+        assert!(run_direct.is_empty() && waiting_direct.len() == 1, "mcp_for must ask again after rename");
+        assert!(
+            run_preloaded.is_empty() && waiting_preloaded.len() == 1,
+            "mcp_for_preloaded must ask again after rename just like mcp_for"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }
