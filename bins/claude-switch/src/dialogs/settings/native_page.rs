@@ -78,6 +78,9 @@ pub(super) const BROWSER: u32 = 15095;
 pub(super) const GOAL_REVIEWER: u32 = 15097;
 pub(super) const AUTO_TAB: u32 = 15098;
 pub(super) const AUTO_NETWORK_TAB: u32 = 15099;
+pub(super) const AUTO_WRITABLE_ADD: u32 = 15420;
+const AUTO_WRITABLE_REMOVE: u32 = 15421;
+const SHOWN_AUTO_WRITABLE: usize = 64;
 const SHOWN_ALLOWED: usize = 300;
 
 /// A search provider's rows (M5 L9): `SEARCH_FIRST + place * SEARCH_STRIDE + part`.
@@ -891,7 +894,31 @@ fn active_native_tab(st: &AppState) -> Option<(u64, bool, bool)> {
 
 fn auto_mode_rows(st: &AppState) -> Vec<Row> {
     let active = active_native_tab(st).map(|(_, auto, network)| (auto, network));
-    auto_mode_rows_for(claude_switch_agent::sandbox::cached_availability(), st.native_page.auto_check.is_some(), active)
+    let mut rows = auto_mode_rows_for(
+        claude_switch_agent::sandbox::cached_availability(),
+        st.native_page.auto_check.is_some(),
+        active,
+    );
+    rows.extend(auto_writable_rows(&st.config.native_agent.auto_writable));
+    rows
+}
+
+fn auto_writable_rows(folders: &[String]) -> Vec<Row> {
+    let mut rows = vec![Row::header("Folders that commands may also write to in auto mode")];
+    if folders.is_empty() {
+        rows.push(Row::header(
+            "None yet — add build-cache folders (such as Cargo, npm, or pip caches) outside the project.",
+        ));
+    } else {
+        for (i, folder) in folders.iter().enumerate().take(SHOWN_AUTO_WRITABLE) {
+            rows.push(Row::action(AUTO_WRITABLE_REMOVE + i as u32, folder.clone(), "Remove"));
+        }
+    }
+    rows.push(
+        Row::action(AUTO_WRITABLE_ADD, "Allow an extra folder in auto mode", "Add folder…")
+            .help("Never a drive root, a private folder, or a parent of one."),
+    );
+    rows
 }
 
 fn auto_mode_rows_for(
@@ -1014,6 +1041,25 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
             if let Some((id, _, _)) = active_native_tab(st) {
                 st.toggle_native_network(id);
             }
+        }
+        (AUTO_WRITABLE_ADD, None) => {
+            if !st.source.is_demo() {
+                let proxy = st.proxy.clone();
+                mdshared_ui::platform::pick_folder_async(None, move |folder| {
+                    if let Some(folder) = folder
+                        && let Some(proxy) = proxy
+                        && let Ok(proxy) = proxy.lock()
+                    {
+                        proxy.send(crate::state::Msg::AutoWritableFolderPicked(folder));
+                    }
+                });
+            }
+            return;
+        }
+        (id, None) if (AUTO_WRITABLE_REMOVE..AUTO_WRITABLE_REMOVE + SHOWN_AUTO_WRITABLE as u32).contains(&id) => {
+            st.remove_auto_writable_folder((id - AUTO_WRITABLE_REMOVE) as usize);
+            refresh(st);
+            return;
         }
         (id, value) if (native_providers::PICK..native_providers::ADD_ROWS_END).contains(&id) => {
             if !native_providers::new_change(st, id, value) {
@@ -1317,6 +1363,10 @@ pub(crate) fn take_job(st: &mut AppState) -> bool {
         revoked = true;
     }
     revoked | key_jobs::take(st) | take_endpoint_job(st) | take_auto_check_job(st)
+}
+
+pub(crate) fn refresh_open(st: &mut AppState) {
+    refresh(st);
 }
 
 fn take_auto_check_job(st: &mut AppState) -> bool {

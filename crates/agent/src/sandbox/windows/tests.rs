@@ -943,6 +943,68 @@ fn install_observations_require_every_evidence_file_and_folder_preflight_validat
     }
 }
 
+#[test]
+fn extra_writable_folders_allow_build_caches_and_refuse_roots_and_private_ancestors() {
+    let roots = synthetic_roots();
+    let cwd = Path::new(r"C:\work\my-app");
+    let denied = private::denied_paths_for(cwd, &roots, &[]).unwrap();
+
+    // Valid external / profile build-cache folders are allowed (C1).
+    for good in [
+        r"C:\Users\sample\.cargo",
+        r"C:\Users\sample\AppData\Local\npm-cache",
+        r"C:\Users\sample\AppData\Local\pip",
+        r"C:\cargo-build\target",
+    ] {
+        assert!(
+            private::validate_extra_writable_path(Path::new(good), &roots, &denied).is_ok(),
+            "{good} should be allowed as an extra writable cache folder"
+        );
+    }
+
+    // Drive roots, profile/AppData roots, private folders, and parents of private folders are REFUSED (C1).
+    for bad in [
+        r"C:\",
+        r"C:\Users",
+        r"C:\Users\sample",
+        r"C:\Users\sample\AppData",
+        r"C:\Users\sample\AppData\Local",
+        r"C:\Users\sample\AppData\Roaming",
+        r"C:\Users\sample\.ssh",
+        r"C:\Users\sample\.ssh\keys",
+        r"C:\Users\sample\AppData\Roaming\claude-switch",
+        r"C:\custom",
+        r"C:\custom\claude",
+    ] {
+        assert!(
+            private::validate_extra_writable_path(Path::new(bad), &roots, &denied).is_err(),
+            "{bad} must be refused as an extra writable folder"
+        );
+    }
+
+    // Extra writable folder flows into Sandbox and LauncherRequest and FilesystemPolicy.readwrite_paths.
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("proj");
+    let cache = root.path().join("cargo-cache");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&cache).unwrap();
+    let sb = Sandbox::for_folder_with_extra(&project, false, std::slice::from_ref(&cache));
+    let mut cmd = Command::new("cmd.exe");
+    cmd.args(["/d", "/c", "echo ok"]).current_dir(&project);
+    let wrapped = command(&sb, cmd).unwrap();
+    let req_str = wrapped
+        .get_envs()
+        .find_map(|(k, v)| (k == REQUEST).then(|| v.unwrap().to_string_lossy().into_owned()))
+        .unwrap();
+    let parsed: LauncherRequest = serde_json::from_str(&req_str).unwrap();
+    let cache_norm = private::normalize_plain_path(&std::fs::canonicalize(&cache).unwrap()).unwrap();
+    assert!(
+        parsed.extra_writable.iter().any(|p| p.eq_ignore_ascii_case(&cache_norm)),
+        "extra_writable missing {cache_norm}: {:?}",
+        parsed.extra_writable
+    );
+}
+
 fn cancellation(cwd: &Path) {
     let mut cmd = crate::tools::bash::shell(
         r#"$p=Start-Process powershell.exe -NoNewWindow -ArgumentList '-NoProfile -Command Start-Sleep 90' -PassThru; Set-Content -Encoding ascii child.pid $p.Id; $p.WaitForExit()"#,

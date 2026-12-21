@@ -60,11 +60,11 @@ impl SandboxPlatform {
 
 /// Uncertain diagnostic category inferred from a sandboxed command's nonzero output.
 /// Text printed by a command never proves sandbox provenance or recommends widening permissions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SandboxHint {
     ProtectedMetadata,
     NetworkOff,
-    FilesystemAccess,
+    FilesystemAccess { folder: Option<String> },
 }
 
 /// Structured sandbox refusal or careful diagnostic hint shared across foreground,
@@ -118,14 +118,46 @@ impl SandboxRefusal {
                         "Note: this command ran in the Windows sandbox with network access off. The output mentions \
                          a network error, which may come from the sandbox or from the command itself."
                     }
+                    (SandboxPlatform::Windows, SandboxHint::FilesystemAccess { folder: Some(folder) }) => {
+                        return format!(
+                            "Note: this command ran in the Windows sandbox, where only the working folder, its \
+                             container temporary folder, and any extra folders allowed in Settings are writable. \
+                             The output mentions an access error for \"{folder}\", which may come from the sandbox \
+                             or from the command itself.{}",
+                            if unattended {
+                                " This session is unattended and cannot approve running outside the sandbox."
+                            } else if repeated {
+                                " Do not retry this command in a loop."
+                            } else {
+                                " If this is a trusted build cache folder, the user can allow it under Settings › \
+                                 Native agent › Folders that commands may also write to in auto mode."
+                            }
+                        );
+                    }
                     (SandboxPlatform::Windows, _) => {
-                        "Note: this command ran in the Windows sandbox, where only the working folder and its \
-                         container temporary folder are writable and selected private locations are blocked. The \
-                         output mentions an access error, which may come from the sandbox or from the command itself."
+                        "Note: this command ran in the Windows sandbox, where only the working folder, its \
+                         container temporary folder, and any extra folders allowed in Settings are writable, and \
+                         listed private locations are blocked. The output mentions an access error, which may come \
+                         from the sandbox or from the command itself."
                     }
                     (SandboxPlatform::Linux, SandboxHint::NetworkOff) if !network => {
                         "Note: this command ran in the Linux sandbox with IP network access off. The output mentions \
                          a network error, which may come from the sandbox or from the command itself."
+                    }
+                    (SandboxPlatform::Linux, SandboxHint::FilesystemAccess { folder: Some(folder) }) => {
+                        return format!(
+                            "Note: this command ran in the Linux sandbox, where only the working folder, temporary \
+                             folders, and any extra folders allowed in Settings are writable. The output mentions a \
+                             permission error for \"{folder}\", which may come from the sandbox or from the command \
+                             itself.{}",
+                            if unattended {
+                                " This session is unattended and cannot approve running outside the sandbox."
+                            } else if repeated {
+                                " Do not retry this command in a loop."
+                            } else {
+                                ""
+                            }
+                        );
                     }
                     (SandboxPlatform::Linux, _) => {
                         "Note: this command ran in the Linux sandbox, where only the working folder and temporary \
@@ -135,6 +167,21 @@ impl SandboxRefusal {
                     (SandboxPlatform::MacOs, SandboxHint::NetworkOff) if !network => {
                         "Note: this command ran in the macOS sandbox with IP network access off. The output mentions \
                          a network error, which may come from the sandbox or from the command itself."
+                    }
+                    (SandboxPlatform::MacOs, SandboxHint::FilesystemAccess { folder: Some(folder) }) => {
+                        return format!(
+                            "Note: this command ran in the macOS sandbox, where only the working folder, temporary \
+                             folders, and any extra folders allowed in Settings are writable. The output mentions a \
+                             permission error for \"{folder}\", which may come from the sandbox or from the command \
+                             itself.{}",
+                            if unattended {
+                                " This session is unattended and cannot approve running outside the sandbox."
+                            } else if repeated {
+                                " Do not retry this command in a loop."
+                            } else {
+                                ""
+                            }
+                        );
                     }
                     (SandboxPlatform::MacOs, _) => {
                         "Note: this command ran in the macOS sandbox, where only the working folder and temporary \
@@ -171,7 +218,14 @@ pub struct PreparedCommand {
 impl Sandbox {
     /// The tab's folder and the temporary folders writable.
     pub fn for_folder(cwd: &Path, network: bool) -> Sandbox {
+        Self::for_folder_with_extra(cwd, network, &[])
+    }
+
+    /// The tab's folder, any validated user-chosen extra writable folders, and (on Unix/macOS)
+    /// the temporary folders writable. `writable[0]` is always the tab's project folder.
+    pub fn for_folder_with_extra(cwd: &Path, network: bool, extra_writable: &[PathBuf]) -> Sandbox {
         let mut writable = vec![cwd.to_path_buf()];
+        writable.extend(extra_writable.iter().cloned());
         // Windows PSEC provides a single per-container AC\Temp directory automatically.
         // Never grant write access to the user's host temp folder.
         if !cfg!(windows) {
@@ -190,6 +244,39 @@ impl Sandbox {
             }
         }
         Sandbox { writable: seen, network }
+    }
+}
+
+/// Validates a user-chosen folder for "Folders that commands may also write to in auto mode" (C1).
+/// Never allows a drive/filesystem root, a private folder, or a parent of a private folder.
+pub fn validate_extra_writable_folder(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_absolute() || !path.is_dir() {
+        return Err("Choose an existing folder.".into());
+    }
+    #[cfg(windows)]
+    {
+        windows::validate_extra_writable(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let real = std::fs::canonicalize(path).map_err(|_| "Cannot resolve that folder.".to_owned())?;
+        if real.parent().is_none() {
+            return Err("A drive or filesystem root cannot be added.".into());
+        }
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).and_then(|h| std::fs::canonicalize(h).ok()) {
+            if home.starts_with(&real) {
+                return Err("Your home folder or a parent of it cannot be added because it contains private files."
+                    .into());
+            }
+            for rel in [".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".claude", ".codex", ".config/claude-switch"]
+            {
+                let priv_path = home.join(rel);
+                if real.starts_with(&priv_path) || priv_path.starts_with(&real) {
+                    return Err("A private folder or a parent of one cannot be added.".into());
+                }
+            }
+        }
+        Ok(real)
     }
 }
 

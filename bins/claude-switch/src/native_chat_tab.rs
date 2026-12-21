@@ -298,8 +298,54 @@ impl AppState {
                 claude_switch_agent::sandbox::Availability::Ready
             );
         rules.auto_network = native.network;
+        rules.auto_writable = self
+            .config
+            .native_agent
+            .auto_writable
+            .iter()
+            .filter_map(|p| claude_switch_agent::sandbox::validate_extra_writable_folder(Path::new(p)).ok())
+            .collect();
         rules.private = self.native_private_folders().iter().map(|p| p.to_string_lossy().into_owned()).collect();
         rules
+    }
+
+    /// Adds a user-chosen extra writable folder for auto mode after validation (C1).
+    pub(crate) fn add_auto_writable_folder(&mut self, folder: &Path) -> bool {
+        let valid = match claude_switch_agent::sandbox::validate_extra_writable_folder(folder) {
+            Ok(p) => p,
+            Err(why) => {
+                self.note("Folder cannot be added", why);
+                return false;
+            }
+        };
+        let text = valid.to_string_lossy().into_owned();
+        let key = claude_switch_core::sessions::folder_key(&valid);
+        if self
+            .config
+            .native_agent
+            .auto_writable
+            .iter()
+            .any(|existing| claude_switch_core::sessions::folder_key(Path::new(existing)) == key)
+        {
+            return false;
+        }
+        if self.config.native_agent.auto_writable.len() >= 64 {
+            self.note("Folder cannot be added", "At most 64 extra writable folders can be saved.".into());
+            return false;
+        }
+        self.config.native_agent.auto_writable.push(text);
+        self.save_config();
+        self.sync_native_rules();
+        true
+    }
+
+    /// Removes a saved extra writable folder by index (C1).
+    pub(crate) fn remove_auto_writable_folder(&mut self, index: usize) {
+        if index < self.config.native_agent.auto_writable.len() {
+            self.config.native_agent.auto_writable.remove(index);
+            self.save_config();
+            self.sync_native_rules();
+        }
     }
 
     /// Gives every open native tab its rules again, after Settings or a tab's switch changed.

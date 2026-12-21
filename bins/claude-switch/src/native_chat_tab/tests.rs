@@ -3009,3 +3009,38 @@ fn disabling_auto_mode_resets_network_permission_and_demo_fork_shares_rules() {
     st.toggle_native_edits(forked_id);
     assert!(forked_session.rules().read().unwrap().folder_edits);
 }
+
+#[test]
+fn extra_writable_folders_default_empty_validate_and_sync_to_live_tabs() {
+    let _sb = claude_switch_agent::sandbox::testing::SandboxOverride::availability(
+        claude_switch_agent::sandbox::Availability::Ready,
+    );
+    let model = FakeModel::start(Vec::new());
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    assert!(st.config.native_agent.auto_writable.is_empty(), "extra writable folders must start empty");
+
+    let dir = folder("extra-writable-tab");
+    let cache = folder("extra-writable-cache");
+    let id = st.open_native_agent_tab(&dir, None, None).unwrap();
+
+    // Reject drive root and user profile.
+    #[cfg(windows)]
+    {
+        assert!(!st.add_auto_writable_folder(Path::new(r"C:\")));
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            assert!(!st.add_auto_writable_folder(Path::new(&profile)));
+        }
+    }
+    assert!(st.config.native_agent.auto_writable.is_empty());
+
+    // Accept a normal cache folder and propagate to live tab rules.
+    assert!(st.add_auto_writable_folder(&cache));
+    assert_eq!(st.config.native_agent.auto_writable.len(), 1);
+    assert_eq!(st.native_lives[&id].rules.read().unwrap().auto_writable.len(), 1);
+
+    // Removing removes it from live rules too.
+    st.remove_auto_writable_folder(0);
+    assert!(st.config.native_agent.auto_writable.is_empty());
+    assert!(st.native_lives[&id].rules.read().unwrap().auto_writable.is_empty());
+}

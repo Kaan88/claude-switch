@@ -41,6 +41,10 @@ pub(crate) fn refresh_native_endpoint_rows(st: &mut AppState, before: &[claude_s
     native_page::refresh_after_save(st, before);
 }
 
+pub(crate) fn refresh_native_page(st: &mut AppState) {
+    native_page::refresh_open(st);
+}
+
 pub(crate) const TERMINAL: &str = "Terminal";
 pub(crate) const OPENCODE: &str = "OpenCode";
 pub(super) const HANDOVERS: &str = "Handovers";

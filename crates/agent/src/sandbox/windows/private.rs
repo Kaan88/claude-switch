@@ -326,7 +326,7 @@ pub(super) fn merge_tightened_denied(
 
 /// Refuses any project folder that is inside a private folder, contains a private folder,
 /// or equals/contains a user profile or AppData root.
-fn check_project_conflicts(cwd: &str, roots: &KnownRoots, denied: &[String]) -> Result<()> {
+pub(super) fn check_project_conflicts(cwd: &str, roots: &KnownRoots, denied: &[String]) -> Result<()> {
     for root in roots.homes.iter().chain(&roots.roaming_appdata).chain(&roots.local_appdata) {
         for variant in resolve_with_real_target_strict(root)? {
             if path_contains(cwd, &variant) {
@@ -346,6 +346,44 @@ fn check_project_conflicts(cwd: &str, roots: &KnownRoots, denied: &[String]) -> 
         }
     }
     Ok(())
+}
+
+/// Validates a user-chosen extra writable folder (C1): must be below a fixed local drive root,
+/// never a drive root, never a user profile or AppData root or parent of one, and never a
+/// private folder or parent of one.
+pub(super) fn validate_extra_writable_path(extra: &Path, roots: &KnownRoots, denied: &[String]) -> Result<String> {
+    let norm = normalize_plain_path(extra)?;
+    if !is_valid_deny_target(&norm) {
+        return Err(format!(
+            "\"{}\" cannot be added: choose a folder below a local fixed drive, never a drive root.",
+            extra.display()
+        ));
+    }
+    for root in roots.homes.iter().chain(&roots.roaming_appdata).chain(&roots.local_appdata) {
+        for variant in resolve_with_real_target_strict(root)? {
+            if path_contains(&norm, &variant) {
+                return Err(format!(
+                    "\"{}\" cannot be added because it is or contains your user profile or AppData folder.",
+                    extra.display()
+                ));
+            }
+        }
+    }
+    for private in denied {
+        if path_contains(private, &norm) {
+            return Err(format!(
+                "\"{}\" cannot be added because it is inside a private folder.",
+                extra.display()
+            ));
+        }
+        if path_contains(&norm, private) {
+            return Err(format!(
+                "\"{}\" cannot be added because it is a parent of a private folder.",
+                extra.display()
+            ));
+        }
+    }
+    Ok(norm)
 }
 
 /// Returns the lexical normalized path plus, when an existing target or ancestor resolves

@@ -298,6 +298,9 @@ pub struct NativeAgent {
     pub goal_reviewer: Option<(String, String)>,
     pub endpoints: Vec<Endpoint>,
     pub rules: Vec<Rule>,
+    /// Extra folders (such as external build caches) that auto mode may also write to.
+    /// Empty by default; each entry is validated before saving and before launch.
+    pub auto_writable: Vec<String>,
     pub mcp: Vec<McpServer>,
     /// OpenCode's servers were read into `mcp` once; they are not read again.
     pub mcp_imported: bool,
@@ -564,9 +567,24 @@ impl NativeAgent {
         }
         let search_default =
             v["searchDefault"].as_str().map(str::to_owned).filter(|d| search.iter().any(|p| &p.name == d));
+        let mut auto_writable: Vec<String> = Vec::new();
+        for f in v["autoWritable"].as_array().into_iter().flatten().take(64) {
+            let Some(raw) = f.as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= MAX_PATTERN) else {
+                continue;
+            };
+            if !std::path::Path::new(raw).is_absolute() {
+                continue;
+            }
+            let key = crate::sessions::folder_key(std::path::Path::new(raw));
+            if !auto_writable.iter().any(|existing| crate::sessions::folder_key(std::path::Path::new(existing)) == key)
+            {
+                auto_writable.push(raw.to_owned());
+            }
+        }
         NativeAgent {
             endpoints,
             rules,
+            auto_writable,
             mcp,
             mcp_imported: v["mcpImported"] == true,
             mcp_allowed,
@@ -681,7 +699,7 @@ impl NativeAgent {
             .map(|p| json!({"name": p.name, "kind": p.kind.name(), "baseUrl": p.base_url, "keyEnv": p.key_env}))
             .collect();
         json!({
-            "endpoints": endpoints, "rules": rules, "mcp": mcp,
+            "endpoints": endpoints, "rules": rules, "autoWritable": self.auto_writable, "mcp": mcp,
             "mcpImported": self.mcp_imported, "mcpAllowed": allowed, "chatgptHostId": self.chatgpt_host_id,
             "search": search, "searchDefault": self.search_default, "goalReviewer": self.goal_reviewer,
         })

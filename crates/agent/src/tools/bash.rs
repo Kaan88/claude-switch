@@ -299,10 +299,88 @@ pub(crate) fn classify_sandbox_exit(
     }
 
     if access_denied {
-        return Some(SandboxRefusal::PossibleHint { category: SandboxHint::FilesystemAccess });
+        let folder = extract_denied_folder(text);
+        return Some(SandboxRefusal::PossibleHint { category: SandboxHint::FilesystemAccess { folder } });
     }
 
     None
+}
+
+/// Extracts the parent folder of an absolute path mentioned in access-denied output so a
+/// refusal hint can name the build-cache or output folder that failed (C1).
+pub(crate) fn extract_denied_folder(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let lower = line.to_ascii_lowercase();
+        let relevant = [
+            "access is denied",
+            "access to the path",
+            "unauthorizedaccessexception",
+            "permission denied",
+            "read-only file system",
+            "operation not permitted",
+            "eperm",
+            "eacces",
+            "0x80070005",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle));
+        if !relevant {
+            continue;
+        }
+        if let Some(path) = find_path_in_line(line) {
+            return Some(folder_from_mentioned_path(&path));
+        }
+    }
+    None
+}
+
+fn find_path_in_line(line: &str) -> Option<String> {
+    // Check quoted strings first so paths with spaces are captured whole.
+    for quote in ['\'', '"'] {
+        let mut rest = line;
+        while let Some(start) = rest.find(quote) {
+            let after = &rest[start + 1..];
+            let Some(end) = after.find(quote) else { break };
+            let candidate = after[..end].trim();
+            if looks_like_abs_path(candidate) {
+                return Some(candidate.to_owned());
+            }
+            rest = &after[end + 1..];
+        }
+    }
+    for token in line.split_whitespace() {
+        let cleaned = token.trim_matches(|c: char| matches!(c, '\'' | '"' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '.'));
+        if looks_like_abs_path(cleaned) {
+            return Some(cleaned.to_owned());
+        }
+    }
+    None
+}
+
+fn looks_like_abs_path(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 4 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/') {
+        return true;
+    }
+    bytes.len() >= 2 && bytes[0] == b'/' && bytes[1] != b'/'
+}
+
+fn folder_from_mentioned_path(raw: &str) -> String {
+    let trimmed = raw.trim_end_matches(['\\', '/']);
+    let path = std::path::Path::new(trimmed);
+    // If the final segment looks like a filename with an extension (or an existing file), name its parent folder.
+    let is_file_like = path.is_file()
+        || path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| !n.starts_with('.') && n.contains('.'));
+    if is_file_like
+        && let Some(parent) = path.parent()
+        && parent.as_os_str().len() > 3
+    {
+        return parent.display().to_string();
+    }
+    trimmed.to_owned()
 }
 
 struct EndOnDrop(Option<Arc<super::shells::Background>>);
@@ -1286,9 +1364,15 @@ mod failure_note_tests {
         let git_err = "fatal: Unable to create '/work/.git/index.lock': Permission denied";
         for platform in [SandboxPlatform::Linux, SandboxPlatform::MacOs] {
             let refusal = classify_sandbox_exit(platform, false, 128, git_err, None).unwrap();
-            assert_eq!(refusal, SandboxRefusal::PossibleHint { category: SandboxHint::FilesystemAccess });
+            assert_eq!(
+                refusal,
+                SandboxRefusal::PossibleHint {
+                    category: SandboxHint::FilesystemAccess { folder: Some("/work/.git".into()) }
+                }
+            );
             let text = refusal.render(platform, false, false, false);
-            assert!(!text.contains(".git"), "{platform:?} must not claim Windows metadata rules: {text}");
+            assert!(!text.contains("project metadata"), "{platform:?} must not claim Windows metadata rules: {text}");
+            assert!(!text.contains(".claude"), "{platform:?} must not claim Windows metadata rules: {text}");
             assert!(!text.contains("private"), "{platform:?} must not claim Windows private-folder rules: {text}");
             assert!(!text.contains("outside_sandbox"), "printed text must never recommend widening: {text}");
         }
@@ -1366,6 +1450,22 @@ mod failure_note_tests {
         let joined = args.join(" ");
         assert!(!joined.contains("Packages\\sandbox."), "ordinary shell must not include MXC temp setup: {joined}");
         assert!(!joined.contains("$env:TMPDIR"), "ordinary shell must not touch TMPDIR: {joined}");
+    }
+
+    #[test]
+    fn denied_build_cache_path_names_folder_in_refusal_hint() {
+        let out = "UnauthorizedAccessException: Access to the path 'D:\\cargo-build\\registry\\cache.lock' is denied.";
+        let refusal = classify_sandbox_exit(SandboxPlatform::Windows, false, 1, out, None).unwrap();
+        assert_eq!(
+            refusal,
+            SandboxRefusal::PossibleHint {
+                category: SandboxHint::FilesystemAccess { folder: Some(r"D:\cargo-build\registry".into()) }
+            }
+        );
+        let text = refusal.render(SandboxPlatform::Windows, false, false, false);
+        assert!(text.contains(r"D:\cargo-build\registry"), "refusal hint must name the denied folder: {text}");
+        assert!(text.contains("Folders that commands may also write to in auto mode"), "{text}");
+        assert!(!text.contains("outside_sandbox"), "printed text must never recommend outside_sandbox: {text}");
     }
 
     #[test]

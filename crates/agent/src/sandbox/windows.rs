@@ -44,6 +44,8 @@ struct LauncherRequest {
     network: bool,
     argv: Vec<String>,
     parent_denied: Vec<String>,
+    #[serde(default)]
+    extra_writable: Vec<String>,
 }
 
 pub(super) const fn approved() -> bool {
@@ -235,6 +237,35 @@ pub(super) fn check_folder(cwd: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Validates a user-chosen extra writable folder (C1) against drive-root, protected-name,
+/// and private-folder rules without launching any container.
+pub(super) fn validate_extra_writable(path: &Path) -> Result<PathBuf> {
+    let resolved = local_dir(path)?;
+    if is_protected_dir(&resolved) {
+        // Allow user-level build caches like `%USERPROFILE%\.cargo` when not inside a private folder;
+        // still refuse VCS/agent metadata such as `.git`, `.claude`, `.vscode`.
+        let is_user_cargo_cache = resolved
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case(".cargo"))
+            && resolved.parent().is_some_and(|p| !is_protected_dir(p));
+        if !is_user_cargo_cache {
+            return Err(format!("\"{}\" cannot be added because it is a protected folder.", resolved.display()));
+        }
+    }
+    let env_snapshot: Vec<(String, String)> =
+        std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();
+    let roots = private::KnownRoots::discover(&env_snapshot)?;
+    let denied = private::denied_paths_for(&resolved, &roots, &[])
+        .or_else(|_| {
+            // If `resolved` itself triggered check_project_conflicts, validate_extra_writable_path
+            // produces the exact user-facing error naming the folder.
+            let dummy = Path::new(r"C:\__cs_validate_placeholder__");
+            private::denied_paths_for(dummy, &roots, &[])
+        })?;
+    let _ = private::validate_extra_writable_path(&resolved, &roots, &denied)?;
+    Ok(resolved)
+}
+
 /// True when `path` is the per-container package temp directory provisioned by Windows PSEC.
 pub(crate) fn is_container_package_temp(path: &str) -> bool {
     let lower = path.trim_end_matches('\\').to_ascii_lowercase();
@@ -379,7 +410,9 @@ fn allocate_status_path() -> Option<PathBuf> {
 
 fn prepare_command_inner(sandbox: &Sandbox, cmd: Command, status_path: Option<&Path>) -> Result<Command> {
     recovery::check_health_for_launch()?;
-    let [folder] = sandbox.writable.as_slice() else { return Err("MXC needs one project folder.".into()) };
+    let [folder, extras @ ..] = sandbox.writable.as_slice() else {
+        return Err("MXC needs a project folder.".into());
+    };
     let cwd = local_dir(cmd.get_current_dir().ok_or("The sandbox has no working folder.")?)?;
     if cwd != local_dir(folder)? || is_protected_dir(&cwd) {
         return Err("The working folder is protected or differs from the tab's folder.".into());
@@ -388,6 +421,14 @@ fn prepare_command_inner(sandbox: &Sandbox, cmd: Command, status_path: Option<&P
         std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();
     let roots = private::KnownRoots::discover(&env_snapshot)?;
     let parent_denied = private::denied_paths_for(&cwd, &roots, &[])?;
+    let mut extra_writable = Vec::new();
+    for extra in extras {
+        let extra_dir = local_dir(extra)?;
+        let norm = private::validate_extra_writable_path(&extra_dir, &roots, &parent_denied)?;
+        if !extra_writable.iter().any(|e: &String| e.eq_ignore_ascii_case(&norm)) {
+            extra_writable.push(norm);
+        }
+    }
     // Recheck protected project files right before launch; an incomplete scan must ask, not run.
     if let protected::ProtectedCollection::Incomplete(reason) = protected::collect_protected_paths_cached(&cwd) {
         return Err(format!("Cannot verify all protected project files ({reason}); approval is required."));
@@ -402,6 +443,7 @@ fn prepare_command_inner(sandbox: &Sandbox, cmd: Command, status_path: Option<&P
         network: sandbox.network,
         argv,
         parent_denied,
+        extra_writable,
     })
     .map_err(|_| "Cannot encode the MXC request.")?;
     if request.encode_utf16().count() > 32_000 {
@@ -477,7 +519,14 @@ fn run() -> Result<i32> {
         return Err("The sandbox's working folder changed.".into());
     }
     recovery::check_health_for_launch()?;
-    let request = policy_with_parent_snapshot(&cwd, req.network, &req.argv, environment()?, &req.parent_denied)?;
+    let request = policy_with_parent_snapshot(
+        &cwd,
+        req.network,
+        &req.argv,
+        environment()?,
+        &req.parent_denied,
+        &req.extra_writable,
+    )?;
     let mut options = v1::SpawnExtendedOptions::default();
     options.stdio = v1::SpawnStdio::Inherit;
     // MXC assigns the suspended child to a kill-on-close job before resuming.
@@ -625,11 +674,20 @@ fn policy_with_parent_snapshot(
     argv: &[String],
     env: Vec<(String, String)>,
     parent_denied: &[String],
+    extra_writable: &[String],
 ) -> Result<ContainerRequest> {
     let roots = private::KnownRoots::discover(&env)?;
     let launcher_denied = private::denied_paths_for(cwd, &roots, &[])?;
     let merged = private::merge_tightened_denied(cwd, &roots, parent_denied, &launcher_denied)?;
-    build_container_request(cwd, network, argv, env, merged)
+    let mut validated_extras = Vec::new();
+    for raw in extra_writable {
+        let dir = local_dir(Path::new(raw))?;
+        let norm = private::validate_extra_writable_path(&dir, &roots, &merged)?;
+        if !validated_extras.iter().any(|e: &String| e.eq_ignore_ascii_case(&norm)) {
+            validated_extras.push(norm);
+        }
+    }
+    build_container_request(cwd, network, argv, env, merged, validated_extras)
 }
 
 fn policy_with_roots(
@@ -641,7 +699,7 @@ fn policy_with_roots(
     extra_denied: &[PathBuf],
 ) -> Result<ContainerRequest> {
     let denied = private::denied_paths_for(cwd, roots, extra_denied)?;
-    build_container_request(cwd, network, argv, env, denied)
+    build_container_request(cwd, network, argv, env, denied, Vec::new())
 }
 
 fn build_container_request(
@@ -650,6 +708,7 @@ fn build_container_request(
     argv: &[String],
     env: Vec<(String, String)>,
     denied: Vec<String>,
+    extra_writable: Vec<String>,
 ) -> Result<ContainerRequest> {
     if argv.first().is_none_or(String::is_empty) {
         return Err("Missing MXC command.".into());
@@ -671,6 +730,12 @@ fn build_container_request(
         }
     }
     let folder = unicode(cwd.as_os_str())?.to_owned();
+    let mut readwrite_paths = vec![folder.clone()];
+    for extra in extra_writable {
+        if !readwrite_paths.iter().any(|existing| existing.eq_ignore_ascii_case(&extra)) {
+            readwrite_paths.push(extra);
+        }
+    }
     let action = if network { NetworkAction::Allow } else { NetworkAction::Deny };
     let mut config = ProcessContainerConfig::default();
     config.capabilities = vec!["registryRead".into()];
@@ -678,11 +743,11 @@ fn build_container_request(
     ui.isolation = ProcessContainerUiIsolation::Desktop;
     config.ui = Some(ui);
     Ok(ContainerRequest {
-        working_directory: Some(folder.clone()),
+        working_directory: Some(folder),
         environment: Some(env),
         inherit_default_environment: Some(false),
         filesystem: Some(FilesystemPolicy {
-            readwrite_paths: vec![folder],
+            readwrite_paths,
             readonly_paths: read,
             denied_paths: denied,
             ..Default::default()
