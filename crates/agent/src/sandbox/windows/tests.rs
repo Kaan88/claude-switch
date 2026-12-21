@@ -802,8 +802,8 @@ fn recovery_cleans_only_verified_dead_owned_containers_and_handles_unknown_claim
     assert!(capped.health_error().is_none(), "4 real failures below threshold must not lock out");
     let capped_full = recovery::recover_in_with_limit(&capped_ledger, &ops, 16);
     assert_eq!(capped_full.unresolved(), 10);
-    let msg = capped_full.health_error().expect("10 real invalid records must switch auto mode off");
-    assert!(msg.contains("switched off") && msg.contains("10 unresolved"), "{msg}");
+    let msg = capped_full.health_error().expect("10 real invalid records must produce a recovery warning");
+    assert!(!msg.contains("switched off") && msg.contains("10 unresolved"), "{msg}");
 
     // Bounded multi-step recovery cleans many dead records across steps without locking out,
     // and leaves remaining deferred records without error if more than max_passes*max_per_pass exist.

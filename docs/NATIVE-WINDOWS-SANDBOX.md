@@ -119,10 +119,12 @@ bounded to at most 16 records per pass, and restartable via atomic `.claiming.<p
    `DeleteAppContainerProfile` leaves the package folder behind, Switch keeps the record rather
    than deleting the folder itself. Leftover records from ended sandboxes log at most a warning
    line and never switch auto mode off by themselves.
-   **Power-loss residue note:** Windows flushes the user `Classes` registry hive lazily, so after
-   an abrupt power cut a mapping key or package directory from an interrupted container may persist
-   across reboot until Switch's startup recovery deletes the verified-dead container; unverified
-   or non-Switch mappings are never touched.
+   **Power-loss residue note:** After an abrupt power cut, an old AppContainer mapping or package
+   directory from an interrupted container can stay behind without a surviving ledger record, and
+   the exact cause of that persistence has not been conclusively established. Switch's startup
+   recovery only deletes verified-dead containers that have a matching ledger record, so an old
+   mapping without a surviving ledger record can stay indefinitely; unverified or non-Switch
+   mappings are never touched.
 
 ## Verification history and VM test suite
 

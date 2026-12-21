@@ -135,15 +135,15 @@ impl RecoverySummary {
     pub(crate) fn health_error(&self) -> Option<String> {
         if self.ledger_unreadable {
             return Some(
-                "Windows auto mode was switched off because Switch could not inspect its sandbox recovery ledger."
+                "Switch could not inspect its Windows sandbox recovery ledger; continuing without changing auto mode."
                     .into(),
             );
         }
         let unresolved = self.unresolved();
         if unresolved >= MAX_UNRESOLVED_RECORDS {
             return Some(format!(
-                "Windows auto mode was switched off because {unresolved} unresolved sandbox container record(s) \
-                 remain; inspect %LOCALAPPDATA%\\claude-switch\\mxc-active before re-enabling."
+                "{unresolved} unresolved Windows sandbox container record(s) remain in \
+                 %LOCALAPPDATA%\\claude-switch\\mxc-active; continuing without changing auto mode."
             ));
         }
         None
@@ -309,8 +309,8 @@ pub(crate) fn ensure_startup_recovery() -> std::result::Result<RecoverySummary, 
     STARTUP_RECOVERY
         .get_or_init(|| {
             let summary = recover_abandoned();
-            if let Some(notice) = summary.health_error() {
-                tracing::warn!(%notice, "windows sandbox recovery leftover notice");
+            if let Some(warning) = summary.health_error() {
+                tracing::warn!(%warning, "windows sandbox recovery warning (auto mode unchanged)");
             }
             Ok(summary)
         })
