@@ -4707,6 +4707,7 @@ fn renamed_folder_with_same_identity_asks_again_for_project_mcp_on_both_open_pat
 
     // Path 1: opening a new tab directly in `proj_b` must NOT start `proj_db` and must ask again.
     let new_tab = st.open_native_agent_tab(&proj_b, None, None).unwrap();
+    opened(&mut st, new_tab);
     let new_session = st.native_lives[&new_tab].meter.session().expect("new tab session");
     assert!(new_session.mcp().is_empty(), "direct open after rename must not auto-start project MCP");
     st.drain_opencode_chats(Instant::now());
