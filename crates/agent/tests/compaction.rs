@@ -1777,25 +1777,10 @@ fn b7_automatic_partwise_compaction_retries_only_failed_part_and_never_restarts_
     let dir = Dir::new("b7-partwise-transient");
     let part1_marker = "B7_TURKISH_PART_ONE_ÖĞRENCİ_ÇALIŞMA";
     let part2_marker = "B7_TURKISH_PART_TWO_ŞEHİR_ÇÖZÜM";
-    let mut seed = Vec::new();
-    let pad = "öğrenci çalışmaları ".repeat(90);
-    for i in 0..10 {
-        let marker = if i == 0 {
-            part1_marker
-        } else if i == 9 {
-            part2_marker
-        } else {
-            "mid"
-        };
-        seed.push(format!(
-            "{{\"type\":\"user\",\"uuid\":\"u{i}\",\"message\":{{\"role\":\"user\",\"content\":\"{marker} {pad}\"}}}}"
-        ));
-        seed.push(format!(
-            "{{\"type\":\"assistant\",\"uuid\":\"a{i}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"ok {i}\"}}]}}}}"
-        ));
-    }
+    let body_a = format!("{part1_marker}\n{}", "öğrenci çalışmaları-0123456789\n".repeat(1_800));
+    let body_b = format!("{part2_marker}\n{}", "şehir çözümleri-9876543210\n".repeat(1_800));
+    let prompt = format!("{body_a}\n{body_b}");
     let file = dir.0.join("b7.jsonl");
-    std::fs::write(&file, seed.join("\n") + "\n").unwrap();
 
     let model = FakeModel::start(vec![
         // 1. Step 1 reports high token usage above threshold -> triggers automatic compaction (`allow_retry = true`).
@@ -1828,7 +1813,7 @@ fn b7_automatic_partwise_compaction_retries_only_failed_part_and_never_restarts_
         }),
     )
     .unwrap();
-    s.send("go");
+    s.send(prompt.clone());
     let events = idle(&s, &rx);
     assert!(matches!(events.last(), Some(Event::Idle(End::Done))), "{events:?}");
     let reqs = model.model_requests();
@@ -1842,7 +1827,6 @@ fn b7_automatic_partwise_compaction_retries_only_failed_part_and_never_restarts_
     //    MUST NOT restart from scratch and re-send Part 1.
     let dir2 = Dir::new("b7-partwise-fail");
     let file2 = dir2.0.join("b7-fail.jsonl");
-    std::fs::write(&file2, seed.join("\n") + "\n").unwrap();
     let model2 = FakeModel::start(vec![
         step(1, 20_000),
         fake::error(true, 400, "invalid_request_error", "prompt is too long: input exceeds limit"),
@@ -1867,7 +1851,7 @@ fn b7_automatic_partwise_compaction_retries_only_failed_part_and_never_restarts_
         }),
     )
     .unwrap();
-    s2.send("go");
+    s2.send(prompt);
     let events2 = idle(&s2, &rx2);
     assert!(matches!(events2.last(), Some(Event::Idle(End::Failed { .. }))), "{events2:?}");
     let reqs2 = model2.model_requests();
