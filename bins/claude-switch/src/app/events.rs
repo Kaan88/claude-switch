@@ -426,6 +426,9 @@ impl AppState {
                 if time("autosave_tick", || self.autosave_tick(now)) {
                     cx.request_redraw_all();
                 }
+                if time("take_native_open_jobs", || self.take_native_open_jobs(now)) {
+                    cx.request_redraw_all();
+                }
                 if self.marks_flush_at.is_some_and(|at| at <= now) {
                     time("save_marks", || self.save_marks_soon());
                     if self.info.is_some() {

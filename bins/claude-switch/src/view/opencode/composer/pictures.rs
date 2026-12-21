@@ -140,6 +140,10 @@ impl Chip {
         matches!(self.state, State::Unavailable)
     }
 
+    pub(super) fn is_failed(&self) -> bool {
+        matches!(self.state, State::Failed)
+    }
+
     pub(super) fn restored(pic: &Picture) -> Self {
         let bytes = pic.bytes().map_or(0, <[u8]>::len);
         Self {
@@ -312,6 +316,40 @@ impl Composer {
 
     pub(in crate::view::opencode) fn unsaved_pictures(&self) -> bool {
         self.pictures.iter().any(|p| p.picture().is_none() && !matches!(p.state, State::Unavailable | State::Failed))
+    }
+
+    /// Marks any still-loading picture tasks as failed with `reason` so opening cannot hang if a
+    /// clipboard/image worker never settles (B3b). Returns `true` when any pending picture failed.
+    pub(in crate::view::opencode) fn fail_pending_pictures(&mut self, reason: &str) -> bool {
+        let mut changed = false;
+        for chip in &mut self.pictures {
+            if chip.picture().is_none() && !matches!(chip.state, State::Unavailable | State::Failed) {
+                chip.state = State::Failed;
+                chip.bytes = 0;
+                chip.charge = None;
+                changed = true;
+            }
+        }
+        if changed {
+            self.limit_notice = Some(reason.into());
+            self.cards.invalidate();
+        }
+        changed
+    }
+
+    #[cfg(test)]
+    pub(in crate::view::opencode) fn inject_pending_picture(
+        &mut self,
+        bytes: usize,
+    ) -> std::sync::mpsc::Sender<Result<Picture, &'static str>> {
+        let (tx, rx) = std::sync::mpsc::channel::<Result<Picture, &'static str>>();
+        let task = Task::start(Lane::Preview, self.wake.clone(), move || {
+            let pic = rx.recv().map_err(|_| FAILED)??;
+            Ok((pic, Thumbnail { rgba: vec![255, 0, 0, 255], w: 1, h: 1 }))
+        })
+        .expect("start test picture task");
+        self.append_chip(Chip { returned: None, bytes, charge: None, state: State::Preparing(task) });
+        tx
     }
 
     pub(in crate::view::opencode) fn picture_issue(&self) -> Option<&'static str> {
