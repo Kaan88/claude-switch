@@ -228,8 +228,16 @@ impl Goal {
         self.due = false;
     }
 
-    pub fn ended(&mut self, success: bool) {
+    pub fn ended(&mut self, success: bool, version: u64) {
         if !self.active {
+            return;
+        }
+        // A Waiting::Signal goal can wake and start reviewing `version` after `state.running`
+        // clears but before `Event::Idle(End::Done)` is drained. Do not drop that in-flight
+        // review: `reviewed_version == Some(version)` would otherwise suppress re-checking and
+        // leave the goal stuck active forever.
+        if success && self.reviewed_version == Some(version) {
+            self.waiting = None;
             return;
         }
         self.review = None;
@@ -561,7 +569,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         session.drain();
-        goal.ended(true);
+        goal.ended(true, session.version());
 
         // Snapshot while the background shell is still running -> enters Waiting::Work.
         let running: BTreeSet<String> =
@@ -594,6 +602,68 @@ mod tests {
         }
         assert_eq!(goal.note, "Met");
         assert_eq!(model.model_requests().len(), 3, "exactly 2 round calls + 1 review call");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn late_idle_event_for_already_reviewed_version_keeps_in_flight_review() {
+        use claude_switch_agent::fake::{self, FakeModel, Tokens};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(&["Waiting.\n\nGOAL STATUS: WAITING - external"], &[], Tokens::default()),
+            fake::anthropic_turn(&["Finished.\n\nGOAL STATUS: MET"], &[], Tokens::default()),
+            fake::anthropic_turn(&[r#"{"verdict":"met","reason":"done","changed":true}"#], &[], Tokens::default()),
+        ]);
+        let dir = std::env::temp_dir().join(format!("cs-goal-late-idle-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = Config {
+            endpoint_name: "Fake".into(),
+            base_url: model.url.clone(),
+            model: "fake".into(),
+            api_key: "test".into(),
+            cwd: dir.clone(),
+            ..Config::default()
+        };
+        let session = Session::start(config.clone()).unwrap();
+        let wake: Wake = Arc::new(|| {});
+        let mut goal = Goal::start("Ship it", 3, config);
+        let bg = BackgroundWork::default();
+
+        // Round 1 enters Waiting::Signal.
+        assert!(goal.advance(&session, wake.clone(), &bg));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while session.is_running() || model.model_requests().is_empty() {
+            assert!(Instant::now() < deadline, "waiting for round 1");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        session.drain();
+        goal.ended(true, session.version());
+        assert!(!goal.advance(&session, wake.clone(), &bg));
+        assert!(matches!(goal.waiting, Some(Waiting::Signal { .. })));
+
+        // Round 2 finishes; simulate advance() running BEFORE Event::Idle(End::Done) is drained.
+        session.send("Worker finished.");
+        while session.is_running() || model.model_requests().len() < 2 {
+            assert!(Instant::now() < deadline, "waiting for round 2");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        goal.advance(&session, wake.clone(), &bg);
+        assert!(goal.review.is_some(), "advance() wakes from Waiting::Signal and starts review");
+
+        // Now the late Event::Idle(End::Done) for the same version arrives: must NOT drop review!
+        session.drain();
+        goal.ended(true, session.version());
+        assert!(goal.review.is_some(), "late Idle for same version must keep in-flight review");
+
+        while goal.active {
+            assert!(Instant::now() < deadline, "waiting for review verdict");
+            goal.advance(&session, wake.clone(), &bg);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(goal.note, "Met");
+        assert_eq!(model.model_requests().len(), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

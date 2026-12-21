@@ -406,6 +406,11 @@ fn native_mode_button_opens_mains_tab_mode_menu() {
 
 #[test]
 fn permissions_slash_args_match_mains_independent_mode_menu_and_preserve_auto() {
+    // Enable sandbox availability in this test so live `rules.auto` reflects the tab's Auto
+    // switch even on Windows where `WINDOWS_AUTO_MODE_APPROVED` remains false.
+    let _sb = claude_switch_agent::sandbox::testing::SandboxOverride::availability(
+        claude_switch_agent::sandbox::Availability::Ready,
+    );
     let mut st = crate::state::AppState::new(crate::source::Source::Demo, Some(true), Default::default());
     let dir = crate::testing::Scratch::created("cs-b1-permissions");
     let t = crate::tabs::NewTab { label: "Native".into(), color: [0; 3], session: None, account: None };
@@ -442,21 +447,17 @@ fn permissions_slash_args_match_mains_independent_mode_menu_and_preserve_auto() 
         assert!(st.native_all_tools_in(&dir), "/permissions edits must keep existing AllTools grant");
     }
 
-    // Starting from AllTools on and Auto off, requesting Auto must NOT strip AllTools before
-    // preflight completes (or if Auto is unavailable).
+    // Starting from AllTools on and Auto off, requesting Auto starts preflight and must NOT strip
+    // AllTools before preflight completes.
     st.toggle_native_auto(id);
     assert!(!st.tabs.get(id).unwrap().native.as_ref().unwrap().auto);
     assert!(st.native_all_tools_in(&dir));
+    let gen_before = st.native_page.auto_check_generation;
     st.set_native_mode(id, NativeMode::Auto);
     assert!(st.native_all_tools_in(&dir), "/permissions auto must not drop AllTools before preflight succeeds");
+    assert!(st.native_page.auto_check.is_some(), "/permissions auto must start async Auto preflight");
 
     // A pending Auto check is invalidated when the user chooses Ask.
-    let gen_before = st.native_page.auto_check_generation;
-    let fake_job = mdshared_app::job::Job::start(st.wake_fn(), |_, _| Ok(())).unwrap();
-    st.native_page.auto_check = Some((
-        crate::dialogs::AutoCheckRequest { tab_id: Some(id), folder: Some(dir.to_path_buf()), generation: gen_before },
-        fake_job,
-    ));
     st.set_native_mode(id, NativeMode::Ask);
     assert!(st.native_page.auto_check.is_none(), "/permissions ask must cancel pending Auto check");
     assert_ne!(

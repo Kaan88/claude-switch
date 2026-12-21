@@ -2078,7 +2078,7 @@ impl Inner {
                     if end == End::TurnLimit && goal.active {
                         goal.at_limit(&self.session)
                     } else {
-                        goal.ended(end == End::Done);
+                        goal.ended(end == End::Done, self.session.version());
                     }
                 }
                 self.status.run = RunState::Idle;
