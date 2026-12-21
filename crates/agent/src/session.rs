@@ -1926,6 +1926,11 @@ impl Session {
     pub(crate) fn used_keys(&self) -> crate::redact::Redactor {
         self.inner.redactor()
     }
+
+    #[cfg(test)]
+    pub(crate) fn tools_context_for_test(&self) -> Arc<Context> {
+        self.inner.tools.context().clone()
+    }
     /// Called by the opening worker before publishing a saved-key tab.
     pub fn prepare_credentials(&self) -> Result<Config, String> {
         self.inner.prepare()

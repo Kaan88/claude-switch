@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::bash::{self, tree};
-use super::capture::{Capture, CommandPreview, SavedCapture};
+use super::capture::{Capture, CommandPreview, LivePreview, SavedCapture};
 use super::{Context, Handler, Output, string};
 
 /// How much of the output of listed work is kept: the newest part.
@@ -134,6 +134,7 @@ pub(crate) struct Background {
     waiting: Mutex<Option<(String, Value)>>,
     out: Mutex<Buffer>,
     capture: Option<Mutex<Capture>>,
+    live_preview: Option<Mutex<LivePreview>>,
     saved_capture: Mutex<Option<SavedCapture>>,
     saved_preview: Mutex<Option<CommandPreview>>,
     restored_log: Option<SavedCapture>,
@@ -369,6 +370,7 @@ impl Background {
             waiting: Mutex::new(None),
             out: Mutex::default(),
             saved_capture: Mutex::new(capture.as_ref().and_then(Capture::saved)),
+            live_preview: capture.as_ref().map(|c| Mutex::new(c.live_preview())),
             capture: capture.map(Mutex::new),
             saved_preview: Mutex::default(),
             restored_log: None,
@@ -504,6 +506,9 @@ impl Background {
                 let mut out = self.out.lock().unwrap();
                 if let Some(hide) = hide { out.mask.release(&hide.lock().unwrap(), bytes, eof) } else { bytes.to_vec() }
             };
+            if let Some(live) = &self.live_preview {
+                live.lock().unwrap().push(&ready, eof);
+            }
             let mut capture = capture.lock().unwrap();
             capture.push(&ready);
             *self.saved_capture.lock().unwrap() = capture.saved();
@@ -537,6 +542,13 @@ impl Background {
                     *self.saved_capture.lock().unwrap() = saved.clone();
                     (end.is_some() || checkpoint).then_some(saved).flatten()
                 } else {
+                    if (end.is_some() || checkpoint)
+                        && let Some(live) = &self.live_preview
+                    {
+                        let preview = live.lock().unwrap().preview(from, &self.keys(), end.is_none());
+                        let mut saved = self.saved_preview.lock().unwrap();
+                        *saved = Some(CommandPreview::retain(preview, saved.as_ref()));
+                    }
                     (end.is_some() || checkpoint).then(|| self.saved_capture.lock().unwrap().clone()).flatten()
                 }
             })
@@ -805,8 +817,28 @@ pub(crate) fn spawn(
     description: Option<&str>,
     mut cmd: Command,
     sandboxed: bool,
+    cancel: Option<&CancellationToken>,
 ) -> Result<Arc<Background>, String> {
+    let stopped = |spawn_epoch: u64| -> Option<&'static str> {
+        if cx.shells.is_closing() || *cx.shells.sealed.lock().unwrap() {
+            return Some("The session is closed.");
+        }
+        if cancel.is_some_and(CancellationToken::is_cancelled)
+            || cx.shells.stop_epoch.load(Ordering::Acquire) != spawn_epoch
+        {
+            return Some("The command was stopped.");
+        }
+        None
+    };
+    let spawn_epoch = cx.shells.stop_epoch.load(Ordering::Acquire);
+    if let Some(reason) = stopped(spawn_epoch) {
+        return Err(reason.into());
+    }
     let capture = Capture::new(cx);
+    if let Some(reason) = stopped(spawn_epoch) {
+        capture.discard();
+        return Err(reason.into());
+    }
     let (mut reader, writer) = std::io::pipe().map_err(|e| format!("Cannot start the shell: {e}"))?;
     let writer2 = writer.try_clone().map_err(|e| format!("Cannot start the shell: {e}"))?;
     cmd.stdout(writer).stderr(writer2);
@@ -814,7 +846,7 @@ pub(crate) fn spawn(
     let (tree, _) = tree::Tree::spawn(cmd, sandboxed).map_err(|e| format!("Cannot start the shell: {e}"))?;
     let title = description.map(str::trim).filter(|d| !d.is_empty()).unwrap_or(command).to_owned();
     let mut bg = Background::new(title, call, cx.session_id().to_owned(), Work::Command(tree), Some(capture));
-    bg.spawn_epoch = cx.shells.stop_epoch.load(Ordering::Acquire);
+    bg.spawn_epoch = spawn_epoch;
     let shell = Arc::new(bg);
     *shell.hide.lock().unwrap() = cx.shells.keeps_out();
     let collect = {
@@ -1288,6 +1320,9 @@ impl Shells {
             if let Some(capture) = &b.capture {
                 capture.lock().unwrap().hand_over(&cx.command_output);
             }
+            if let Some(live) = &b.live_preview {
+                live.lock().unwrap().hand_over(&cx.command_output);
+            }
             if let Some(preview) = b.saved_preview.lock().unwrap().as_mut() {
                 preview.hide(&cx.command_output);
             }
@@ -1317,6 +1352,9 @@ impl Shells {
         for b in &running {
             if let Some(capture) = &b.capture {
                 capture.lock().unwrap().hand_over(&cx.command_output);
+            }
+            if let Some(live) = &b.live_preview {
+                live.lock().unwrap().hand_over(&cx.command_output);
             }
             // Its kept preview was masked with the source's keys. What the destination is told
             // of it, and saves from now on, hides its own keys too.
@@ -1488,7 +1526,7 @@ impl Shells {
         if from_child && explicit_launch.as_ref().is_some_and(|l| self.undone_launches.lock().unwrap().contains(l)) {
             return Err("The command was stopped.".into());
         }
-        let shell = spawn(cx, effective_call, command, description, cmd, sandboxed)?;
+        let shell = spawn(cx, effective_call, command, description, cmd, sandboxed, cancel)?;
         if from_child {
             shell.from_child.store(true, Ordering::Release);
         }
@@ -2495,5 +2533,178 @@ mod tests {
         drop(quota_guard);
         finish_thread.join().unwrap();
         assert!(finishing.ending().is_some(), "{slow_id} should settle once file work unblocks");
+    }
+
+    #[test]
+    fn closing_while_capture_quota_is_busy_preserves_masked_output_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap_root = dir.path().join("cap");
+        std::fs::create_dir_all(&cap_root).unwrap();
+        let history_path = dir.path().join("session.jsonl");
+        let secret_val = "sk-ant-secret-quota-test-99999";
+
+        let mut cfg = crate::Config::new(
+            crate::Format::Anthropic,
+            "http://127.0.0.1:1",
+            crate::Secret::new(secret_val),
+            "sonnet",
+        );
+        cfg.cwd = dir.path().to_path_buf();
+        cfg.system_prompt = "Test".into();
+        cfg.claude_home = None;
+        cfg.wake = true;
+
+        let session = crate::Session::open_file("s1", cfg.clone(), &history_path, Arc::new(|| {})).unwrap();
+        let cx = session.tools_context_for_test();
+        let (capture, _log_path) = Capture::fixture(&cx, &cap_root);
+        let cmd = Arc::new(Background::new(
+            "quota blocked cmd".into(),
+            "call_quota",
+            String::new(),
+            Work::Gone { call: false, wait: None },
+            Some(capture),
+        ));
+        *cmd.hide.lock().unwrap() = cx.shells.keeps_out();
+        let id = cx.shells.add(&cmd, None).expect("register cmd");
+
+        // Push output containing a secret plus a tail shorter than the masking overlap (so the tail
+        // stays held in `out.mask` until `finish()` flushes EOF), while `saved_preview` is still
+        // empty. Then hold the capture quota lock before `finish()` runs so `finish()` blocks on
+        // the quota lock while holding `cmd.capture`.
+        cmd.collect(format!("OUTPUT_VISIBLE_MARKER {secret_val} TAIL_AFTER_SECRET\n").as_bytes());
+        let quota_guard = crate::tools::capture_budget::lock(&cap_root).unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let cmd_w = cmd.clone();
+        let weak_shells = Arc::downgrade(&cx.shells);
+        let worker = std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            cmd_w.finish(Ending::Exit(0), &weak_shells);
+        });
+        started_rx.recv().unwrap();
+        // Wait until `finish()` has entered `capture.lock()` and blocked on `quota_guard`.
+        let wait_locked = Instant::now() + Duration::from_secs(2);
+        while cmd.capture.as_ref().unwrap().try_lock().is_ok() {
+            assert!(Instant::now() < wait_locked, "worker did not block on capture quota lock");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Close the session while the capture quota lock is still held.
+        session.close();
+        wait_closing(Duration::from_secs(5));
+        drop(session);
+
+        // Release the quota lock so the background worker thread can exit cleanly.
+        drop(quota_guard);
+        worker.join().unwrap();
+
+        // Reopen the history file and read the command's output via BashOutput.
+        let reopened = crate::Session::open_file("s1", cfg, &history_path, Arc::new(|| {})).unwrap();
+        let reopened_cx = reopened.tools_context_for_test();
+        let mut input = serde_json::Map::new();
+        input.insert("bash_id".into(), serde_json::Value::String(id));
+        let text = BashOutput::read(&reopened_cx, &input, "read1", &mut Scan::default())
+            .expect("BashOutput on reopened session");
+        assert!(
+            text.contains("OUTPUT_VISIBLE_MARKER") && text.contains("TAIL_AFTER_SECRET"),
+            "reopened command output must preserve text even when close happened while capture quota was busy: {text}"
+        );
+        assert!(!text.contains(secret_val), "reopened command output must keep secrets masked: {text}");
+        reopened.close();
+        wait_closing(Duration::from_secs(5));
+    }
+
+    #[test]
+    fn stop_while_waiting_for_capture_lock_prevents_starting_command_foreground_and_background() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap_root = Capture::prepare_test_root(&dir.path().join("cap"));
+
+        let make_cmd = |marker: &std::path::Path| {
+            if cfg!(windows) {
+                format!("Set-Content -Path '{}' -Value 'ran'", marker.to_string_lossy().replace('\'', "''"))
+            } else {
+                format!("touch '{}'", marker.to_string_lossy().replace('\'', "'\\''"))
+            }
+        };
+
+        // 1. Background command blocked on capture quota lock when Stop arrives.
+        {
+            let marker = dir.path().join("bg_ran");
+            let mut cx = Context::new(dir.path().to_path_buf()).with_wake(true);
+            cx.capture_root = Some(cap_root.clone());
+            let cx = Arc::new(cx);
+            let cancel = CancellationToken::new();
+
+            let quota_guard = crate::tools::capture_budget::lock(&cap_root).unwrap();
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let cx_bg = cx.clone();
+            let cancel_bg = cancel.clone();
+            let cmd_text = make_cmd(&marker);
+            let handle = std::thread::spawn(move || {
+                let mut input = serde_json::Map::new();
+                input.insert("command".into(), serde_json::Value::String(cmd_text));
+                input.insert("run_in_background".into(), serde_json::Value::Bool(true));
+                let _ = entered_tx.send(());
+                crate::runtime::get().block_on(crate::tools::bash::run_in_step(
+                    &cx_bg,
+                    "bg_stop",
+                    &input,
+                    &[],
+                    None,
+                    Some(&cancel_bg),
+                ))
+            });
+            entered_rx.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(80));
+            assert!(!handle.is_finished(), "background spawn must block on the capture quota lock");
+            // Press Stop while spawn is waiting for the capture quota lock.
+            cancel.cancel();
+            cx.shells.pause_running();
+            drop(quota_guard);
+
+            let res = handle.join().unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(res.is_err(), "background command must fail when stopped before spawn: {res:?}");
+            assert!(!marker.exists(), "background command marker must NEVER appear after Stop");
+        }
+
+        // 2. Foreground command blocked on capture quota lock when Stop arrives.
+        {
+            let marker = dir.path().join("fg_ran");
+            let mut cx = Context::new(dir.path().to_path_buf()).with_wake(true);
+            cx.capture_root = Some(cap_root.clone());
+            let cx = Arc::new(cx);
+            let cancel = CancellationToken::new();
+
+            let quota_guard = crate::tools::capture_budget::lock(&cap_root).unwrap();
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let cx_fg = cx.clone();
+            let cancel_fg = cancel.clone();
+            let cmd_text = make_cmd(&marker);
+            let handle = std::thread::spawn(move || {
+                let mut input = serde_json::Map::new();
+                input.insert("command".into(), serde_json::Value::String(cmd_text));
+                let _ = entered_tx.send(());
+                crate::runtime::get().block_on(crate::tools::bash::run_in_step(
+                    &cx_fg,
+                    "fg_stop",
+                    &input,
+                    &[],
+                    None,
+                    Some(&cancel_fg),
+                ))
+            });
+            entered_rx.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(80));
+            assert!(!handle.is_finished(), "foreground spawn must block on the capture quota lock");
+            // Press Stop while spawn is waiting for the capture quota lock.
+            cancel.cancel();
+            cx.shells.pause_running();
+            drop(quota_guard);
+
+            let res = handle.join().unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(res.is_err(), "foreground command must fail when stopped before spawn: {res:?}");
+            assert!(!marker.exists(), "foreground command marker must NEVER appear after Stop");
+        }
     }
 }

@@ -111,7 +111,7 @@ pub(crate) async fn run_in_step(
     }
     let timeout =
         Duration::from_millis(number(input, "timeout").unwrap_or(DEFAULT_TIMEOUT_MS).clamp(1_000, MAX_TIMEOUT_MS));
-    let shell = super::shells::spawn(cx, request_id, &command, about, prepared, sandboxed)?;
+    let shell = super::shells::spawn(cx, request_id, &command, about, prepared, sandboxed, cancel)?;
     // Ends the command when this future is dropped (the turn was stopped).
     let mut end_on_drop = EndOnDrop(Some(shell.clone()));
     let in_time = tokio::time::timeout(timeout, shell.wait()).await.is_ok();

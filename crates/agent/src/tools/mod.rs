@@ -89,6 +89,8 @@ pub struct Context {
     read_images: bool,
     #[cfg(feature = "fake")]
     pdf_test_worker: Option<&'static str>,
+    #[cfg(test)]
+    pub(crate) capture_root: Option<PathBuf>,
 }
 
 /// A file as it was when read: its size and modification time.
@@ -136,6 +138,8 @@ impl Context {
             read_images: false,
             #[cfg(feature = "fake")]
             pdf_test_worker: None,
+            #[cfg(test)]
+            capture_root: None,
         }
     }
 
