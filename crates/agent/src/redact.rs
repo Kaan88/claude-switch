@@ -163,6 +163,8 @@ const WORDS: &[&str] = &[
     "mimeType",
     "native-agent",
     "native-budget",
+    "native_cost_nanos",
+    "native_cost_tracked",
     "notificationType",
     "num_turns",
     "operation",
