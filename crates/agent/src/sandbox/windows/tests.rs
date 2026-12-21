@@ -55,12 +55,15 @@ fn synthetic_roots() -> private::KnownRoots {
 
 #[test]
 fn native_policy_is_explicit() {
-    let cwd = Path::new(r"C:\work space");
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().join("work space");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let cwd_norm = private::normalize_plain_path(&std::fs::canonicalize(&cwd).unwrap()).unwrap();
     let args = ["powershell.exe".into(), "-Command".into(), "echo 'a b'".into()];
     let roots = synthetic_roots();
     for network in [false, true] {
         let r = policy_with_roots(
-            cwd,
+            &cwd,
             network,
             &args,
             vec![("TEMP".into(), r"C:\Users\sample\AppData\Local\Temp".into())],
@@ -73,9 +76,13 @@ fn native_policy_is_explicit() {
         assert_eq!(r.command, r#"powershell.exe -Command "echo 'a b'""#);
         let fs = r.filesystem.unwrap();
         // Only the project folder gets an explicit write grant; temporary files use the container's AC\Temp.
-        assert_eq!(fs.readwrite_paths, [r"C:\work space"]);
+        assert_eq!(fs.readwrite_paths, [cwd.to_str().unwrap()]);
         for name in [".git", ".claude", ".mcp.json", ".codex", ".agents", ".vscode", ".cargo", ".husky", ".envrc"] {
-            assert!(fs.readonly_paths.contains(&format!(r"C:\work space\{name}")), "missing {name}");
+            assert!(
+                fs.readonly_paths.iter().any(|p| p.eq_ignore_ascii_case(&format!(r"{cwd_norm}\{name}"))),
+                "missing {name} in {:?}",
+                fs.readonly_paths
+            );
         }
         assert!(!fs.denied_paths.is_empty());
         let n = r.network.unwrap();
@@ -89,7 +96,7 @@ fn native_policy_is_explicit() {
     assert!(is_protected_dir(Path::new(r"C:\work\.Claude\agents")));
     assert!(is_protected_dir(Path::new(r"C:\work\.VSCode")));
     assert!(is_protected_dir(Path::new(r"C:\work\.Cargo")));
-    assert!(policy_with_roots(cwd, false, &[], vec![], &roots, &[]).is_err());
+    assert!(policy_with_roots(&cwd, false, &[], vec![], &roots, &[]).is_err());
 }
 
 #[test]
@@ -116,12 +123,14 @@ fn nested_repos_worktree_gitdirs_and_auto_run_configs_are_protected() {
     std::fs::write(sub.join(".mcp.json"), "{}").unwrap();
     std::fs::write(sub.join(".envrc"), "echo hi").unwrap();
 
-    // Target directory should be skipped during nested walk.
+    // Even a protected config inside `target` is now discovered (no silent subtree omission, F12).
     std::fs::create_dir_all(project.join("target\\debug\\.vscode")).unwrap();
 
-    let ro = protected::collect_protected_paths(&project);
+    let protected::ProtectedCollection::Complete(ro) = protected::collect_protected_paths_cached(&project) else {
+        panic!("expected complete protected scan");
+    };
     let has = |p: PathBuf| {
-        let norm = private::normalize_plain_path(&p).unwrap();
+        let norm = private::normalize_plain_path(&std::fs::canonicalize(&p).unwrap_or(p)).unwrap();
         ro.iter().any(|entry| entry.eq_ignore_ascii_case(&norm))
     };
 
@@ -139,7 +148,97 @@ fn nested_repos_worktree_gitdirs_and_auto_run_configs_are_protected() {
     // External worktree gitdir is outside project (already read-only under drive root).
     let ext_targets = protected::resolve_git_pointer_targets(&project.join(".git"));
     assert_eq!(ext_targets.len(), 2);
-    assert!(!has(project.join("target\\debug\\.vscode")));
+    assert!(has(project.join("target\\debug\\.vscode")));
+}
+
+#[test]
+fn incomplete_protected_scan_fails_closed_and_cache_revalidates_changes() {
+    protected::clear_cache();
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("repo");
+    std::fs::create_dir_all(project.join("a\\b\\c")).unwrap();
+    std::fs::write(project.join("a\\b\\file1.txt"), "1").unwrap();
+    std::fs::write(project.join("a\\b\\file2.txt"), "2").unwrap();
+
+    // Hitting depth or entry limits returns Incomplete (F12) instead of silently succeeding.
+    let too_shallow = protected::collect_protected_paths_with_bounds(
+        &project,
+        protected::WalkBounds { max_depth: 2, max_entries: 1000, max_nested_paths: 64 },
+    );
+    assert!(matches!(too_shallow, protected::ProtectedCollection::Incomplete(_)), "{too_shallow:?}");
+
+    let too_few_entries = protected::collect_protected_paths_with_bounds(
+        &project,
+        protected::WalkBounds { max_depth: 16, max_entries: 2, max_nested_paths: 64 },
+    );
+    assert!(matches!(too_few_entries, protected::ProtectedCollection::Incomplete(_)), "{too_few_entries:?}");
+
+    // Cache hit on unchanged tree, immediate invalidation when a nested protected dir is created.
+    let (h0, m0) = protected::cache_stats();
+    let first = protected::collect_protected_paths_cached(&project);
+    let second = protected::collect_protected_paths_cached(&project);
+    assert_eq!(first, second);
+    let (h1, m1) = protected::cache_stats();
+    assert!(m1 > m0 && h1 > h0, "expected miss then hit: before=({h0},{m0}) after=({h1},{m1})");
+
+    // Adding a new nested `.vscode` modifies `a`'s directory mtime -> cache invalidates and picks it up.
+    std::thread::sleep(Duration::from_millis(50));
+    std::fs::create_dir_all(project.join("a\\.vscode")).unwrap();
+    let protected::ProtectedCollection::Complete(after) = protected::collect_protected_paths_cached(&project) else {
+        panic!("expected complete scan after mutation");
+    };
+    let expected = private::normalize_plain_path(&std::fs::canonicalize(project.join("a\\.vscode")).unwrap()).unwrap();
+    assert!(after.iter().any(|p| p.eq_ignore_ascii_case(&expected)), "cache missed new .vscode: {after:?}");
+}
+
+#[test]
+fn switch_worktree_under_dot_claude_worktrees_is_allowed_while_rest_stays_readonly() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("my-repo");
+    let wt = repo.join(r".claude\worktrees\feature-1");
+    let sibling_wt = repo.join(r".claude\worktrees\other-wt");
+    let main_git_wt = repo.join(r".git\worktrees\feature-1");
+    std::fs::create_dir_all(&wt).unwrap();
+    std::fs::create_dir_all(&sibling_wt).unwrap();
+    std::fs::create_dir_all(&main_git_wt).unwrap();
+    std::fs::write(main_git_wt.join("commondir"), "../..").unwrap();
+    std::fs::write(wt.join(".git"), format!("gitdir: {}\n", main_git_wt.display())).unwrap();
+    std::fs::write(repo.join(r".claude\settings.json"), "{}").unwrap();
+
+    // Exact worktree rule (F13):
+    assert!(!is_protected_dir(&wt), "worktree root must be allowed");
+    assert!(!is_protected_dir(&wt.join("crates\\agent")), "subfolder in worktree must be allowed");
+    // Everything else under .claude or protected inside the worktree stays refused:
+    assert!(is_protected_dir(&repo.join(".claude")));
+    assert!(is_protected_dir(&repo.join(r".claude\worktrees")));
+    assert!(is_protected_dir(&repo.join(r".claude\settings.json")));
+    assert!(is_protected_dir(&repo.join(r".claude\worktrees\.git")));
+    assert!(is_protected_dir(&wt.join(".git")));
+    assert!(is_protected_dir(&wt.join(".claude")));
+    assert!(is_protected_dir(&wt.join(r".claude\worktrees\nested")));
+
+    // Policy for the worktree grants write ONLY to the worktree folder; .claude, main repo,
+    // sibling worktree, and real .git folder stay outside readwrite_paths (read-only).
+    let wt_canon = local_dir(&wt).unwrap();
+    let wt_norm = private::normalize_plain_path(&wt_canon).unwrap();
+    let req = policy_with_roots(
+        &wt_canon,
+        false,
+        &["cmd.exe".into(), "/d".into(), "/c".into(), "echo ok".into()],
+        vec![("TEMP".into(), r"C:\Users\sample\AppData\Local\Temp".into())],
+        &synthetic_roots(),
+        &[],
+    )
+    .unwrap();
+    let fs = req.filesystem.unwrap();
+    assert_eq!(fs.readwrite_paths, [wt_norm.clone()]);
+    assert!(fs.readonly_paths.iter().any(|p| p.eq_ignore_ascii_case(&format!(r"{wt_norm}\.git"))));
+    assert!(fs.readonly_paths.iter().any(|p| p.eq_ignore_ascii_case(&format!(r"{wt_norm}\.claude"))));
+    // Main checkout, .claude, sibling worktree, and real gitdir are NOT inside readwrite_paths.
+    for ro_path in [repo.clone(), repo.join(".claude"), sibling_wt, main_git_wt] {
+        let norm = private::normalize_plain_path(&std::fs::canonicalize(&ro_path).unwrap()).unwrap();
+        assert!(!private::path_contains(&wt_norm, &norm), "{norm} must not be writable");
+    }
 }
 
 #[test]

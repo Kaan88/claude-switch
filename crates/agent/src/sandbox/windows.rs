@@ -314,6 +314,10 @@ fn prepare_command_inner(sandbox: &Sandbox, cmd: Command, status_path: Option<&P
         std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();
     let roots = private::KnownRoots::discover(&env_snapshot)?;
     let parent_denied = private::denied_paths_for(&cwd, &roots, &[])?;
+    // Recheck protected project files right before launch; an incomplete scan must ask, not run.
+    if let protected::ProtectedCollection::Incomplete(reason) = protected::collect_protected_paths_cached(&cwd) {
+        return Err(format!("Cannot verify all protected project files ({reason}); approval is required."));
+    }
     let mut argv: Vec<String> = std::iter::once(cmd.get_program())
         .chain(cmd.get_args())
         .map(|s| unicode(s).map(str::to_owned))
@@ -577,7 +581,12 @@ fn build_container_request(
     let mut read: Vec<_> = (0..26).filter(|i| mask & (1 << i) != 0).filter_map(|i| drive_root(b'A' + i)).collect();
     // Protect project files and directories that programs outside the sandbox execute
     // (Git hooks/config, agent configs, IDE tasks, Cargo config, nested repos and worktrees).
-    read.extend(protected::collect_protected_paths(cwd));
+    match protected::collect_protected_paths_cached(cwd) {
+        protected::ProtectedCollection::Complete(protected) => read.extend(protected),
+        protected::ProtectedCollection::Incomplete(reason) => {
+            return Err(format!("Cannot verify all protected project files ({reason}); approval is required."));
+        }
+    }
     let folder = unicode(cwd.as_os_str())?.to_owned();
     let action = if network { NetworkAction::Allow } else { NetworkAction::Deny };
     let mut config = ProcessContainerConfig::default();

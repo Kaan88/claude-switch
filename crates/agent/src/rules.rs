@@ -299,6 +299,13 @@ impl Rules {
                     && !bash::outside(input)
                     && crate::sandbox::available().is_ok()
                 {
+                    #[cfg(windows)]
+                    if matches!(
+                        crate::sandbox::windows::protected::collect_protected_paths_cached(cwd),
+                        crate::sandbox::windows::protected::ProtectedCollection::Incomplete(_)
+                    ) {
+                        return false;
+                    }
                     return true;
                 }
                 let Some(commands) = checked.commands else { return false };

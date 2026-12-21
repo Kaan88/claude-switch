@@ -7,10 +7,15 @@
 //! `codex-rs/mxc-sandbox` (Apache-2.0), extended for Switch and IDE/build
 //! auto-run configurations and nested repositories.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Read as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 use super::private::{normalize_plain_path, path_contains};
 
@@ -36,111 +41,317 @@ pub(crate) const PROTECTED_NAMES: &[&str] = &[
     ".envrc",
 ];
 
-const SKIP_WALK_DIRS: &[&str] =
-    &["target", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", "out", ".next"];
-
-const MAX_WALK_DEPTH: usize = 8;
-const MAX_WALK_ENTRIES: usize = 20_000;
-const MAX_NESTED_PATHS: usize = 256;
+const MAX_WALK_DEPTH: usize = 32;
+const MAX_WALK_ENTRIES: usize = 50_000;
+const MAX_NESTED_PATHS: usize = 512;
 const MAX_GIT_POINTER_BYTES: u64 = 4096;
+const CACHE_TTL: Duration = Duration::from_secs(30);
+const MAX_CACHE_ENTRIES: usize = 32;
 
-/// True when `path` itself is inside or named after any protected project config/VCS entry.
-pub(super) fn is_protected_path(path: &Path) -> bool {
-    path.components().any(|part| is_protected_name(part.as_os_str()))
+/// Outcome of scanning a project tree for protected metadata files and folders.
+/// An incomplete scan must never be treated as full protection: auto mode must
+/// ask the user instead of running automatically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProtectedCollection {
+    Complete(Vec<String>),
+    Incomplete(String),
 }
 
-pub(crate) fn is_protected_name(name: &std::ffi::OsStr) -> bool {
+#[derive(Debug, Clone, Copy)]
+pub(super) struct WalkBounds {
+    pub max_depth: usize,
+    pub max_entries: usize,
+    pub max_nested_paths: usize,
+}
+
+impl Default for WalkBounds {
+    fn default() -> Self {
+        Self { max_depth: MAX_WALK_DEPTH, max_entries: MAX_WALK_ENTRIES, max_nested_paths: MAX_NESTED_PATHS }
+    }
+}
+
+struct CachedScan {
+    paths: Vec<String>,
+    stamps: Vec<(PathBuf, Option<SystemTime>)>,
+    collected_at: Instant,
+}
+
+static PROTECTED_CACHE: Mutex<Option<HashMap<PathBuf, CachedScan>>> = Mutex::new(None);
+#[cfg(test)]
+static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(super) fn cache_stats() -> (u64, u64) {
+    (CACHE_HITS.load(Ordering::Relaxed), CACHE_MISSES.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+pub(super) fn clear_cache() {
+    if let Ok(mut guard) = PROTECTED_CACHE.lock() {
+        *guard = None;
+    }
+}
+
+/// True when `path` cannot be used as the writable project root because it is inside or
+/// named after a protected project metadata folder.
+///
+/// Exact Switch worktree rule (F13): `<repo>\.claude\worktrees\<name>` (and non-protected
+/// subdirectories below it) is allowed as a writable project root so only that worktree
+/// folder gets `readwrite_paths`, while the rest of `<repo>\.claude`, the main checkout,
+/// sibling worktrees, and the real `.git` folder all remain outside `readwrite_paths`
+/// (read-only). Nested `.claude`, `.claude` itself, `.claude\worktrees` itself, and any
+/// protected subfolder inside the worktree remain refused.
+pub(super) fn is_protected_path(path: &Path) -> bool {
+    let normals: Vec<&OsStr> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    let mut i = 0usize;
+    let mut used_worktree_rule = false;
+    while i < normals.len() {
+        let part = normals[i];
+        if is_protected_name(part) {
+            if !used_worktree_rule
+                && i >= 1
+                && part.eq_ignore_ascii_case(".claude")
+                && normals.get(i + 1).is_some_and(|next| next.eq_ignore_ascii_case("worktrees"))
+                && normals.get(i + 2).is_some_and(|name| is_valid_worktree_name(name))
+            {
+                used_worktree_rule = true;
+                i += 3;
+                continue;
+            }
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_valid_worktree_name(name: &OsStr) -> bool {
+    let Some(text) = name.to_str() else { return false };
+    !text.is_empty() && !text.starts_with('.') && !text.contains("..") && !is_protected_name(name)
+}
+
+pub(crate) fn is_protected_name(name: &OsStr) -> bool {
     PROTECTED_NAMES.iter().any(|entry| name.eq_ignore_ascii_case(entry))
 }
 
-/// Collects all read-only paths under `cwd` (always including top-level
-/// `PROTECTED_NAMES` even before they exist, plus any nested protected files,
-/// nested `.git` directories/files, and any resolved worktree `gitdir`/`commondir`
-/// that lies inside `cwd`).
-pub(super) fn collect_protected_paths(cwd: &Path) -> Vec<String> {
-    let Ok(cwd_norm) = normalize_plain_path(cwd) else {
-        return Vec::new();
+/// Collects protected read-only paths under `cwd` using a directory-mtime validated cache
+/// so large repositories stay fast across approval checks and launch-time rechecks.
+pub(crate) fn collect_protected_paths_cached(cwd: &Path) -> ProtectedCollection {
+    let Ok(canon) = fs::canonicalize(cwd) else {
+        return ProtectedCollection::Incomplete("Cannot resolve the project folder.".into());
     };
+    {
+        let guard = PROTECTED_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = guard.as_ref()
+            && let Some(cached) = map.get(&canon)
+            && cached.collected_at.elapsed() < CACHE_TTL
+            && stamps_unchanged(&cached.stamps)
+        {
+            #[cfg(test)]
+            CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+            return ProtectedCollection::Complete(cached.paths.clone());
+        }
+    }
+    #[cfg(test)]
+    CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+    match collect_with_bounds(&canon, WalkBounds::default()) {
+        Ok((paths, stamps)) => {
+            let mut guard = PROTECTED_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            let map = guard.get_or_insert_with(HashMap::new);
+            if map.len() >= MAX_CACHE_ENTRIES && !map.contains_key(&canon) {
+                map.clear();
+            }
+            map.insert(canon, CachedScan { paths: paths.clone(), stamps, collected_at: Instant::now() });
+            ProtectedCollection::Complete(paths)
+        }
+        Err(reason) => {
+            let mut guard = PROTECTED_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(map) = guard.as_mut() {
+                map.remove(&canon);
+            }
+            ProtectedCollection::Incomplete(reason)
+        }
+    }
+}
+
+/// Uncached collection with explicit bounds (used by tests to verify incomplete-scan handling).
+#[cfg(test)]
+pub(super) fn collect_protected_paths_with_bounds(cwd: &Path, bounds: WalkBounds) -> ProtectedCollection {
+    let Ok(canon) = fs::canonicalize(cwd) else {
+        return ProtectedCollection::Incomplete("Cannot resolve the project folder.".into());
+    };
+    match collect_with_bounds(&canon, bounds) {
+        Ok((paths, _)) => ProtectedCollection::Complete(paths),
+        Err(reason) => ProtectedCollection::Incomplete(reason),
+    }
+}
+
+fn stamps_unchanged(stamps: &[(PathBuf, Option<SystemTime>)]) -> bool {
+    stamps.iter().all(|(path, expected)| {
+        fs::symlink_metadata(path).ok().map(|m| m.modified().ok()) == Some(*expected)
+    })
+}
+
+fn collect_with_bounds(
+    cwd: &Path,
+    bounds: WalkBounds,
+) -> std::result::Result<(Vec<String>, Vec<(PathBuf, Option<SystemTime>)>), String> {
+    let cwd_norm = normalize_plain_path(cwd)?;
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    let mut push = |path: &Path| {
-        if let Ok(norm) = normalize_plain_path(path) {
-            let key = norm.to_ascii_lowercase();
-            if seen.insert(key) {
-                out.push(norm);
-            }
+    let mut stamps = Vec::new();
+    let mut push = |path: &Path| -> std::result::Result<(), String> {
+        let norm = normalize_plain_path(path)?;
+        let key = norm.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(norm);
         }
+        Ok(())
     };
 
     // Always protect top-level entries even if absent, so a sandboxed command cannot create them.
     for name in PROTECTED_NAMES {
         let entry = cwd.join(name);
-        push(&entry);
+        push(&entry)?;
         if name.eq_ignore_ascii_case(".git") {
-            protect_git_targets(&entry, &cwd_norm, &mut push);
+            protect_git_targets(&entry, &cwd_norm, &mut stamps, &mut push)?;
         }
     }
 
-    // Walk nested subdirectories to find nested repos, worktrees and tool configs.
     let mut visited = 0usize;
     let mut nested_added = 0usize;
-    walk_nested(cwd, &cwd_norm, 0, &mut visited, &mut nested_added, &mut push);
-    out
+    let mut visited_dirs = HashSet::new();
+    visited_dirs.insert(cwd.to_path_buf());
+    walk_nested(
+        cwd,
+        &cwd_norm,
+        0,
+        bounds,
+        &mut visited,
+        &mut nested_added,
+        &mut visited_dirs,
+        &mut stamps,
+        &mut push,
+    )?;
+    Ok((out, stamps))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_nested(
     dir: &Path,
     cwd_norm: &str,
     depth: usize,
+    bounds: WalkBounds,
     visited: &mut usize,
     nested_added: &mut usize,
-    push: &mut impl FnMut(&Path),
-) {
-    if depth >= MAX_WALK_DEPTH || *visited >= MAX_WALK_ENTRIES || *nested_added >= MAX_NESTED_PATHS {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if *visited >= MAX_WALK_ENTRIES || *nested_added >= MAX_NESTED_PATHS {
-            break;
+    visited_dirs: &mut HashSet<PathBuf>,
+    stamps: &mut Vec<(PathBuf, Option<SystemTime>)>,
+    push: &mut impl FnMut(&Path) -> std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
+    let dir_meta =
+        fs::symlink_metadata(dir).map_err(|_| format!("Cannot inspect project directory '{}'.", dir.display()))?;
+    stamps.push((dir.to_path_buf(), dir_meta.modified().ok()));
+    let entries =
+        fs::read_dir(dir).map_err(|_| format!("Cannot read project directory '{}'.", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|_| format!("Cannot list entries in '{}'.", dir.display()))?;
+        if *visited >= bounds.max_entries {
+            return Err(format!(
+                "Project folder exceeds the scan limit ({} entries); cannot confirm all protected files.",
+                bounds.max_entries
+            ));
         }
         *visited += 1;
-        let Ok(kind) = entry.file_type() else { continue };
-        if kind.is_symlink() {
-            continue;
-        }
+        let kind = entry
+            .file_type()
+            .map_err(|_| format!("Cannot determine file type for '{}'.", entry.path().display()))?;
         let name = entry.file_name();
         let path = entry.path();
         if is_protected_name(&name) {
             if depth > 0 {
-                push(&path);
+                if *nested_added >= bounds.max_nested_paths {
+                    return Err(format!(
+                        "Project folder exceeds the protected-path limit ({} nested entries).",
+                        bounds.max_nested_paths
+                    ));
+                }
+                push(&path)?;
                 *nested_added += 1;
                 if name.eq_ignore_ascii_case(".git") {
-                    protect_git_targets(&path, cwd_norm, push);
+                    protect_git_targets(&path, cwd_norm, stamps, push)?;
                 }
             }
             // Do not descend into a directory already marked read-only as a whole.
             continue;
         }
-        if kind.is_dir() && !SKIP_WALK_DIRS.iter().any(|skip| name.eq_ignore_ascii_case(skip)) {
-            walk_nested(&path, cwd_norm, depth + 1, visited, nested_added, push);
+        if kind.is_symlink() {
+            // A symlink/junction directory pointing outside cwd is already read-only under the
+            // drive-root grant; one pointing inside cwd must be scanned if reachable.
+            if let Ok(target) = fs::canonicalize(&path)
+                && target.is_dir()
+                && let Ok(target_norm) = normalize_plain_path(&target)
+                && path_contains(cwd_norm, &target_norm)
+                && visited_dirs.insert(target.clone())
+            {
+                if depth + 1 >= bounds.max_depth {
+                    return Err(format!(
+                        "Project folder exceeds maximum scan depth ({}); cannot confirm all protected files.",
+                        bounds.max_depth
+                    ));
+                }
+                walk_nested(&target, cwd_norm, depth + 1, bounds, visited, nested_added, visited_dirs, stamps, push)?;
+            }
+            continue;
+        }
+        if kind.is_dir() {
+            if depth + 1 >= bounds.max_depth {
+                return Err(format!(
+                    "Project folder exceeds maximum scan depth ({}); cannot confirm all protected files.",
+                    bounds.max_depth
+                ));
+            }
+            if let Ok(canon) = fs::canonicalize(&path) {
+                visited_dirs.insert(canon);
+            }
+            walk_nested(&path, cwd_norm, depth + 1, bounds, visited, nested_added, visited_dirs, stamps, push)?;
         }
     }
+    Ok(())
 }
 
 /// Resolves a `.git` pointer file (`gitdir: <path>`) and its `commondir` (if any).
 /// Targets outside `cwd` are already read-only under the drive-root grant; targets
 /// that resolve inside `cwd` are explicitly added to `readonly_paths`.
-fn protect_git_targets(git_entry: &Path, cwd_norm: &str, push: &mut impl FnMut(&Path)) {
-    for target in resolve_git_pointer_targets(git_entry) {
-        if let Ok(norm) = normalize_plain_path(&target)
-            && path_contains(cwd_norm, &norm)
-        {
-            push(Path::new(&norm));
+fn protect_git_targets(
+    git_entry: &Path,
+    cwd_norm: &str,
+    stamps: &mut Vec<(PathBuf, Option<SystemTime>)>,
+    push: &mut impl FnMut(&Path) -> std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
+    let Ok(meta) = fs::symlink_metadata(git_entry) else {
+        return Ok(());
+    };
+    if !meta.is_file() {
+        return Ok(());
+    }
+    stamps.push((git_entry.to_path_buf(), meta.modified().ok()));
+    let text = read_bounded_text(git_entry)
+        .ok_or_else(|| format!("Cannot read .git pointer file '{}'.", git_entry.display()))?;
+    for target in parse_git_pointer_targets(git_entry, &text) {
+        let norm = normalize_plain_path(&target)?;
+        if path_contains(cwd_norm, &norm) {
+            push(Path::new(&norm))?;
         }
     }
+    Ok(())
 }
 
 /// Parses a worktree or submodule `.git` file and returns the resolved `gitdir`
@@ -156,6 +367,10 @@ pub(crate) fn resolve_git_pointer_targets(git_entry: &Path) -> Vec<PathBuf> {
     let Some(text) = read_bounded_text(git_entry) else {
         return Vec::new();
     };
+    parse_git_pointer_targets(git_entry, &text)
+}
+
+fn parse_git_pointer_targets(git_entry: &Path, text: &str) -> Vec<PathBuf> {
     let Some(first_line) = text.lines().next().map(str::trim) else {
         return Vec::new();
     };
