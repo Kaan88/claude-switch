@@ -1427,6 +1427,74 @@ impl Shells {
         };
         list.iter().filter(of).cloned().collect()
     }
+
+    /// Every unfinished item owned by this session, to end on a real close.
+    pub(crate) fn running_for_close(&self) -> Vec<Arc<Background>> {
+        self.list.lock().unwrap().iter().filter(|b| b.ending().is_none()).cloned().collect()
+    }
+}
+
+static CLOSING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// Ends unfinished work collected by a real session close. When `background` is true, process-tree
+/// termination runs on a blocking worker so the window thread never waits on OS process reaping;
+/// cancellation tokens for MCP calls fire immediately either way.
+pub(crate) fn close_items(items: Vec<Arc<Background>>, background: bool) {
+    if items.is_empty() {
+        return;
+    }
+    let mut blocking = Vec::new();
+    for item in items {
+        if matches!(item.work, Work::Command(_)) {
+            blocking.push(item);
+        } else {
+            item.kill();
+        }
+    }
+    if blocking.is_empty() {
+        return;
+    }
+    if !background {
+        for item in blocking {
+            item.kill();
+        }
+        return;
+    }
+    *CLOSING.0.lock().unwrap() += 1;
+    crate::runtime::get().spawn_blocking(move || {
+        struct Done;
+        impl Drop for Done {
+            fn drop(&mut self) {
+                let mut count = CLOSING.0.lock().unwrap();
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    CLOSING.1.notify_all();
+                }
+            }
+        }
+        let _done = Done;
+        for item in blocking {
+            item.kill();
+        }
+    });
+}
+
+/// Waits up to `limit` for background shell terminations started by [`crate::Session::close`]
+/// to finish before process exit.
+pub fn wait_closing(limit: Duration) {
+    let deadline = Instant::now() + limit;
+    let mut count = CLOSING.0.lock().unwrap();
+    while *count > 0 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let (guard, timeout) = CLOSING.1.wait_timeout(count, left).unwrap_or_else(|e| e.into_inner());
+        count = guard;
+        if timeout.timed_out() {
+            break;
+        }
+    }
 }
 
 impl Drop for Shells {

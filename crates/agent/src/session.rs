@@ -2322,15 +2322,16 @@ impl Session {
     }
 
     /// Explicitly closes this session so a background worker still holding an `Arc<Session>`
-    /// cannot wake or run it after its tab is closed.
+    /// cannot wake it or keep its background commands, calls, or subagents alive after its tab
+    /// is closed. Process-tree termination runs off the caller thread so nothing blocks the window.
     pub fn close(&self) {
         if !self.owner {
             return;
         }
-        self.close_owned();
+        self.close_owned(true);
     }
 
-    fn close_owned(&self) {
+    fn close_owned(&self, background_kill: bool) {
         let mut state = self.inner.state.lock().unwrap();
         let was_closed = state.closed;
         state.closed = true;
@@ -2341,18 +2342,24 @@ impl Session {
         if let Some(s) = &self.inner.subagents {
             s.stop_all();
         }
-        if !was_closed
-            && !state.running
+        if was_closed {
+            // Successful replacements (switch_model / handover_to) already moved live work
+            // and sealed/closed this session; repeated close()/Drop is a no-op.
+            return;
+        }
+        let shells = &self.inner.tools.context().shells;
+        let mut sealed = shells.sealed.lock().unwrap();
+        if !state.running
             && let Some(file) = &self.inner.file
         {
             // An idle turn may still be waking the window. It has finished writing, so a
             // reopen can claim ownership now even if that task still holds the last Inner.
-            let shells = &self.inner.tools.context().shells;
-            let mut sealed = shells.sealed.lock().unwrap();
             if !*sealed && self.inner.config.wake && file.writer_status().is_ok() {
-                // A command whose process ended may still be draining its output. Its final
-                // record is written before the ledger is sealed and the writer let go.
-                sealed = shells.drain_ended(sealed, DRAIN);
+                if !background_kill {
+                    // A command whose process ended may still be draining its output. Its final
+                    // record is written before the ledger is sealed and the writer let go.
+                    sealed = shells.drain_ended(sealed, DRAIN);
+                }
                 if !*sealed {
                     shells.checkpoint_commands();
                     if state.asking.is_empty() && file.current() == Current::Same {
@@ -2362,7 +2369,13 @@ impl Session {
             }
             *sealed = true;
             file.close_writer();
+        } else {
+            *sealed = true;
         }
+        let to_stop = shells.running_for_close();
+        drop(sealed);
+        drop(state);
+        crate::tools::shells::close_items(to_stop, background_kill);
     }
 }
 
@@ -2371,7 +2384,7 @@ impl Drop for Session {
         if !self.owner {
             return;
         }
-        self.close_owned();
+        self.close_owned(false);
     }
 }
 
