@@ -1393,6 +1393,98 @@ fn background_completion_wakes_once_after_model_switch_and_mcp_restart() {
 }
 
 #[test]
+fn model_switch_and_mcp_restart_wait_for_in_flight_handover() {
+    use crate::opencode_chat::types::SendState;
+    for mode in ["switch-succeeded", "switch-failed", "mcp-waits"] {
+        let (release, gate) = std::sync::mpsc::channel();
+        let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+        let summary_reply = if mode == "switch-failed" {
+            fake::error(true, 401, "authentication_error", "Summary failed")
+        } else {
+            say(r#"{"goal":"Keep this handover summary"}"#)
+        };
+        let a_replies = vec![
+            say("Initial work."),
+            say("Title"),
+            fake::Reply::Gate(gate, Box::new(summary_reply)),
+            say("Continued on A."),
+            say("Title 2"),
+        ];
+        let mut f = fixture_with(&format!("handover-switch-{mode}"), a_replies, script("B"), &|_, _| {});
+        let id = f.id;
+        let pick = |f: &mut Fixture, provider: String| {
+            f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+                provider,
+                id: "sonnet".into(),
+                variant: None,
+            });
+        };
+        let b = f.b_name.clone();
+        f.say(id, "Work to hand over");
+        f.turn_ends(id);
+        wait(&mut f, "title settled", |f| f.st.native_session(id).is_some_and(|s| s.title().is_some()));
+        let old_session_id = f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session.clone();
+
+        f.st.start_native_handover(id);
+        wait(&mut f, "handover summary in flight", |f| f.a.model_requests().len() >= 3);
+        assert!(f.st.native_writing(id));
+
+        if mode == "mcp-waits" {
+            std::fs::write(f.dir.join(".mcp.json"), r#"{"mcpServers":{"fixture":{"command":"stand-in"}}}"#).unwrap();
+            let server = claude_switch_core::config::project_mcp(&f.dir).pop().unwrap();
+            let mark = server.fingerprint();
+            f.st.native_meter(id).unwrap().allow_mcp.lock().unwrap().push((server.name, mark));
+        } else {
+            pick(&mut f, b.clone());
+        }
+        for _ in 0..5 {
+            f.st.drain_opencode_chats(Instant::now());
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            f.st.native_writing(id),
+            "{mode}: model switch or MCP restart must not replace Live and drop the in-flight handover"
+        );
+        assert_eq!(f.st.tabs.get(id).unwrap().native.as_ref().unwrap().endpoint, f.a_name);
+
+        release.send(()).unwrap();
+        wait(&mut f, "handover finished", |f| !f.st.native_writing(id));
+        match mode {
+            "switch-succeeded" => {
+                wait(&mut f, "switched to B after handover", |f| {
+                    f.st.native_lives[&id].endpoint.as_ref().is_some_and(|e| e.base_url == f.b.url)
+                });
+                let new_session_id = f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session.clone();
+                assert_ne!(new_session_id, old_session_id, "handover must open a new session");
+                let status = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+                assert!(
+                    status
+                        .outgoing
+                        .iter()
+                        .any(|o| o.state == SendState::Held && o.text.full.contains("Keep this handover summary")),
+                    "handover summary must be kept held, never silently dropped: {:?}",
+                    status.outgoing
+                );
+                assert!(f.b.model_requests().is_empty(), "held handover must wait for user review on B");
+            }
+            "switch-failed" => {
+                wait(&mut f, "failed handover releases switch to B", |f| {
+                    f.st.native_lives[&id].endpoint.as_ref().is_some_and(|e| e.base_url == f.b.url)
+                });
+                assert_eq!(f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session, old_session_id);
+            }
+            "mcp-waits" => {
+                wait(&mut f, "new session opened with MCP applied", |f| {
+                    f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session != old_session_id
+                        && f.st.native_session(id).is_some_and(|s| s.mcp().iter().any(|m| m.name == "fixture"))
+                });
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
 fn same_name_replacement_holds_checkpointed_prompts_and_generated_handovers() {
     use super::super::tests::{dispatch_send, stage_send};
     use crate::opencode_chat::types::{SendState, Unsent};

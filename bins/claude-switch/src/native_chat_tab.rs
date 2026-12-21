@@ -380,8 +380,10 @@ impl AppState {
                 destinations.clone_from(current);
             }
             drop(destinations);
-            // A worker's job would end with the session.
+            // A worker's job would end with the session; an in-flight handover or compaction
+            // summary must finish before replacing Live so its result is never dropped.
             if choice.is_none()
+                || live.writing()
                 || live.meter.jobs.load(Ordering::Relaxed)
                 || !(live.meter.idle.load(Ordering::Relaxed) || live.meter.opened_for_switch.load(Ordering::Relaxed))
                 || !live.meter.session_at_rest()
@@ -635,6 +637,7 @@ impl AppState {
             // A worker's job would end with the session.
             if !names.is_empty()
                 && !live.meter.is_suspended()
+                && !live.writing()
                 && live.meter.idle.load(Ordering::Relaxed)
                 && !live.meter.jobs.load(Ordering::Relaxed)
                 && live.meter.session_at_rest()
@@ -942,7 +945,7 @@ impl AppState {
         draft: Option<DraftText>,
         unsent: Vec<crate::opencode_chat::types::Unsent>,
         handover: bool,
-        summary: Option<(&Written, Arc<AtomicBool>)>,
+        summary: Option<(&Written, Arc<AtomicBool>, bool)>,
         previous: Option<&claude_switch_agent::Session>,
     ) -> Result<NativeParts, String> {
         self.native_pane_with_session(folder, native, draft, unsent, handover, summary, previous, None)
@@ -958,7 +961,7 @@ impl AppState {
         draft: Option<DraftText>,
         mut unsent: Vec<crate::opencode_chat::types::Unsent>,
         handover: bool,
-        summary: Option<(&Written, Arc<AtomicBool>)>,
+        summary: Option<(&Written, Arc<AtomicBool>, bool)>,
         previous: Option<&claude_switch_agent::Session>,
         preview: Option<claude_switch_agent::Session>,
     ) -> Result<NativeParts, String> {
@@ -1133,12 +1136,12 @@ impl AppState {
         pane.set_native();
         pane.enable_files(private_folders);
         let mut pane: Box<dyn ChatPane> = Box::new(pane);
-        let handover_changed = summary.as_ref().map(|(_, flag)| flag.clone());
-        if let Some((summary, invalidated)) = summary {
+        let handover_changed = summary.as_ref().map(|(_, flag, _)| flag.clone());
+        if let Some((summary, invalidated, arm)) = summary {
             // A handover goes on by itself only where it was written for: the new session must
             // be the same destination, or it stays in the outgoing list for review.
             let session = meter.session().ok_or("The new session was closed.")?;
-            if session.can_arm_summary(summary) {
+            if arm && session.can_arm_summary(summary) {
                 let record = crate::opencode_chat::types::Unsent::handover(summary.text.clone());
                 let live = Arc::downgrade(&meter);
                 let opened = endpoint.clone();
@@ -1518,10 +1521,14 @@ impl AppState {
             }
             self.check_native_points(now);
         }
-        !compacted.is_empty()
-            | self.take_written_native_handovers()
-            | self.take_native_forks()
-            | self.take_native_worktrees()
+        let handovers = self.take_written_native_handovers();
+        if handovers {
+            let now = Instant::now();
+            self.drain_opencode_chat_updates(now);
+            self.check_native_points(now);
+            self.opencode_chat_wake()();
+        }
+        !compacted.is_empty() | handovers | self.take_native_forks() | self.take_native_worktrees()
     }
 
     fn take_written_native_handovers(&mut self) -> bool {
@@ -1597,6 +1604,19 @@ impl AppState {
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let (old, folder) = (tab.native.clone().ok_or("Not a native tab.")?, tab.folder.clone().ok_or("No folder.")?);
         let native = NativeTab { scheduled: None, session: crate::opencode_chat::new_session_id(), ..old };
+        let switching_endpoint = self
+            .native_lives
+            .get(&id)
+            .is_some_and(|l| l.meter.switch.lock().unwrap().as_ref().is_some_and(|m| m.provider != native.endpoint));
+        let queued_mcp = self.native_lives.get(&id).and_then(|old| {
+            (!old.meter.is_suspended())
+                .then(|| std::mem::take(&mut *old.meter.allow_mcp.lock().unwrap()))
+                .filter(|names| !names.is_empty())
+        });
+        if let Some(names) = queued_mcp {
+            self.apply_mcp_approvals(&folder, &names);
+        }
+        let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         // The messages held in the old pane go along, less those its session recorded since.
         let mut unsent = tab.opencode_chat.as_ref().map(|pane| pane.attach().unsent).unwrap_or_default();
         if let Some(source) = self.native_session(id) {
@@ -1608,21 +1628,29 @@ impl AppState {
         }
         // The handover is sent by itself, once the pane is ready; the draft stays out of its way.
         let invalidated = self.native_lives[&id].handover_changed.clone().unwrap_or_default();
-        let (pane, live) =
-            match self.native_pane(&folder, &native, None, unsent, false, Some((&summary, invalidated)), None) {
-                Ok(parts) => parts,
-                Err(why) => {
-                    if let Some(pane) = self.tabs.get_mut(id).and_then(|tab| tab.opencode_chat.as_mut()) {
-                        pane.hold_handover(Some(summary.text), &format!("Handover held. {why}"));
-                        self.autosave_soon(Instant::now());
-                        return Ok(());
-                    }
-                    return Err(why);
+        let (pane, live) = match self.native_pane(
+            &folder,
+            &native,
+            None,
+            unsent,
+            false,
+            Some((&summary, invalidated, !switching_endpoint)),
+            None,
+        ) {
+            Ok(parts) => parts,
+            Err(why) => {
+                if let Some(pane) = self.tabs.get_mut(id).and_then(|tab| tab.opencode_chat.as_mut()) {
+                    pane.hold_handover(Some(summary.text), &format!("Handover held. {why}"));
+                    self.autosave_soon(Instant::now());
+                    return Ok(());
                 }
-            };
+                return Err(why);
+            }
+        };
         // Sent by itself only in a session that is the destination it was written for; else it
         // waits in the outgoing list for review.
-        let sends = live.meter.session().is_some_and(|session| session.can_arm_summary(&summary));
+        let sends =
+            !switching_endpoint && live.meter.session().is_some_and(|session| session.can_arm_summary(&summary));
         // Running work and its servers move into the new session now. What could not move holds
         // the handover as well: a written summary is never dropped without a word.
         let next = live.meter.session().ok_or("The new tab was closed.")?;
