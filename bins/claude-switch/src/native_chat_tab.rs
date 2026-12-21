@@ -753,7 +753,8 @@ impl AppState {
         live: Live,
         kind: crate::native_chat::ReplaceKind,
     ) -> Result<(), String> {
-        let recheck_wake = !matches!(kind, crate::native_chat::ReplaceKind::Handover);
+        let is_handover = matches!(kind, crate::native_chat::ReplaceKind::Handover);
+        let recheck_wake = !is_handover;
         let keep_session_grants = matches!(
             kind,
             crate::native_chat::ReplaceKind::ModelSwitch { .. } | crate::native_chat::ReplaceKind::McpRestart
@@ -788,6 +789,7 @@ impl AppState {
                 live.session_only_rules = session_only_rules;
             }
         }
+        let next_session = live.meter.session();
         let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;
         if let Some(side) = tab.opencode_chat.as_mut().and_then(|old| old.take_side_question()) {
             pane.restore_side_question(side);
@@ -797,9 +799,12 @@ impl AppState {
             tab.native_folder_id = claude_switch_core::config::permission_folder_key(&folder);
             tab.folder = Some(folder);
         }
+        tab.native_history_file = next_session.as_ref().and_then(|s| s.history_path());
+        if is_handover {
+            tab.native_had_history = next_session.as_ref().is_some_and(|s| s.version() > 0);
+        }
         tab.opencode_chat = Some(pane);
         tab.native = Some(native);
-        let next_session = live.meter.session();
         self.native_lives.insert(id, live);
         if recheck_wake && let Some(session) = next_session {
             session.recheck_wake();

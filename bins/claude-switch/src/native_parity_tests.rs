@@ -527,14 +527,13 @@ fn native_handover_archives_reversibly_only_on_delivery_and_never_deletes() {
     use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel};
 
     let (scratch, roots, mut st) = real_app("cs-native-ho-arch");
+    st.autosave_start(Instant::now());
     let project = scratch.join("proj");
     std::fs::create_dir_all(&project).unwrap();
     let src_id = "ses_ho_source_1";
-    let fake = claude_switch_agent::fake::FakeModel::start(vec![claude_switch_agent::fake::anthropic_turn(
-        &["Continuing."],
-        &[],
-        claude_switch_agent::fake::Tokens::default(),
-    )]);
+    let fake = claude_switch_agent::fake::FakeModel::start_dynamic(|_| {
+        claude_switch_agent::fake::anthropic_turn(&["Continuing."], &[], claude_switch_agent::fake::Tokens::default())
+    });
     let bin = Arc::new(FolderBin::new(scratch.join("bin"), scratch.to_path_buf()));
     st.recycle = bin.clone();
     st.config.native_agent.endpoints.push(Endpoint {

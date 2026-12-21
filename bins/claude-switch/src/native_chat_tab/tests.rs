@@ -1960,6 +1960,7 @@ fn native_row_moves_working_folder_without_losing_history() {
     let new = folder("new-working-folder");
     std::fs::write(new.join("AGENTS.md"), "New folder instructions").unwrap();
     st.continue_in_folder(Instant::now(), &session, &new);
+    st.drain_native_open_jobs();
     let tab = st.tabs.list.iter().find(|t| t.native.as_ref().is_some_and(|n| n.session == session)).unwrap();
     let id = tab.id;
     assert_eq!(tab.folder.as_ref(), Some(&new));
@@ -1999,6 +2000,7 @@ fn native_sessions_are_listed_searched_and_opened_from_the_list() {
     // Opened from the palette/list, it is a native tab on that session again.
     st.palette = None;
     st.command(Instant::now(), palette_entry, None);
+    st.drain_native_open_jobs();
     let tab = st.tabs.list.iter().find(|t| t.native.as_ref().is_some_and(|n| n.session == session)).expect("reopened");
     assert_eq!(tab.native.as_ref().unwrap().model, "sonnet");
 }
@@ -2040,6 +2042,7 @@ fn the_sessions_picker_opens_a_saved_session_or_a_new_one_in_a_tab_of_its_own() 
         Instant::now(),
         vec![crate::opencode_chat_tab::HostAction::OpenSession(Some(target.clone()))],
     );
+    st.drain_native_open_jobs();
     let opened = st.tabs.list.iter().find(|t| t.native.as_ref().is_some_and(|n| n.session == other)).expect("opened");
     assert_eq!(opened.folder.as_deref(), Some(folder.as_path()));
     // Again: the tab that has it shows, no second one.

@@ -468,8 +468,9 @@ struct Inner {
     pictures: BTreeMap<String, Vec<claude_switch_core::transcript::Picture>>,
     /// The questions of each call shown as a form, by call id.
     forms: std::collections::HashMap<AskKey, Vec<Question>>,
-    /// Explicit `(pattern, match_kind)` computed for each pending bash permission card (Step 4).
-    ask_command_kinds: std::collections::HashMap<AskKey, Vec<(String, NativeCommandMatch)>>,
+    /// Explicit `(pattern, match_kind)` computed for each pending bash permission card, keyed by
+    /// `(session, call_id)` so `ask_revision` bumps in `refresh_bash_asks` never lose it (Step 4).
+    ask_command_kinds: std::collections::HashMap<(String, String), Vec<(String, NativeCommandMatch)>>,
     ask_revision: u64,
     /// The custom commands of `~/.claude/commands` and the folder's `.claude/commands`, read when
     /// the tab opens and after each turn.
@@ -976,7 +977,7 @@ impl Inner {
             _ if ask.action == "bash" => {
                 let pairs: Vec<(String, NativeCommandMatch)> = self
                     .ask_command_kinds
-                    .get(&ask.key)
+                    .get(&(ask.key.session.clone(), ask.key.id.clone()))
                     .cloned()
                     .unwrap_or_else(|| ask.save.into_iter().map(|p| (p, NativeCommandMatch::Exact)).collect());
                 let mut kept = Vec::new();
@@ -1055,7 +1056,7 @@ impl Inner {
         };
         let mut save: Vec<String> = save_with_kind.iter().map(|(p, _)| p.clone()).collect();
         if name == claude_switch_agent::tools::bash::NAME && !save_with_kind.is_empty() {
-            self.ask_command_kinds.insert(key.clone(), save_with_kind);
+            self.ask_command_kinds.insert((key.session.clone(), key.id.clone()), save_with_kind);
         }
         let native_scope = if !masked && subagent.is_none() && name.starts_with(claude_switch_agent::mcp::PREFIX) {
             claude_switch_agent::rules::mcp_call(&name, self.session.mcp().iter().map(|s| s.name.as_str())).map(
@@ -1188,7 +1189,7 @@ impl Inner {
             Ask::Permission(p) => p.key.id != id || p.key.session != session,
             Ask::Form(f) => f.key.id != id || f.key.session != session,
         });
-        self.ask_command_kinds.retain(|k, _| k.id != id || k.session != session);
+        self.ask_command_kinds.retain(|(s, i), _| i != id || s != session);
         if session == self.session.id() && !self.session.is_asking() {
             self.start_turn();
         }
