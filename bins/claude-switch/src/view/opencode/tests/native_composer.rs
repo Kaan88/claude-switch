@@ -21,7 +21,8 @@ use crate::view::chat::Control;
 fn native_status() -> Status {
     let mut status = ready_status();
     status.client_commands = Some(crate::native_chat::CLIENT_COMMANDS);
-    status.model = Some(ModelRef { provider: "gw".into(), id: "claude-sonnet-5-5".into(), variant: Some("medium".into()) });
+    status.model =
+        Some(ModelRef { provider: "gw".into(), id: "claude-sonnet-5-5".into(), variant: Some("medium".into()) });
     status.models = vec![ModelInfo {
         provider: "gw".into(),
         id: "claude-sonnet-5-5".into(),
@@ -90,7 +91,10 @@ fn native_composer_shows_configured_slots_in_order_without_terminal_reserve() {
     // Verify no space is reserved for a hidden terminal control: Attach sits immediately left of Details.
     let attach = pane.composer.hit_rect(ToolbarHit::Attach).unwrap();
     let details = pane.composer.hit_rect(ToolbarHit::Details).unwrap();
-    assert!((details.x - attach.right()).abs() <= 6.0, "Attach ({attach:?}) should sit directly beside Details ({details:?})");
+    assert!(
+        (details.x - attach.right()).abs() <= 6.0,
+        "Attach ({attach:?}) should sit directly beside Details ({details:?})"
+    );
 
     // Reorder slots and configure an own command + /compact choice.
     let prefs = NativeComposerPrefs {
@@ -127,11 +131,17 @@ fn native_composer_narrow_widths_fold_into_overflow_without_overlap() {
             let hits = pane.composer.toolbar_hits();
             for (i, (a, ha)) in hits.iter().enumerate() {
                 assert!(
-                    a.x >= frame.x && a.right() <= frame.right() + 0.5 && a.y >= frame.y && a.bottom() <= frame.bottom() + 0.5,
+                    a.x >= frame.x
+                        && a.right() <= frame.right() + 0.5
+                        && a.y >= frame.y
+                        && a.bottom() <= frame.bottom() + 0.5,
                     "width {width} dark={dark}: {ha:?} ({a:?}) outside box_frame ({frame:?})"
                 );
                 for (b, hb) in hits.iter().skip(i + 1) {
-                    let apart = a.right() <= b.x + 0.5 || b.right() <= a.x + 0.5 || a.bottom() <= b.y + 0.5 || b.bottom() <= a.y + 0.5;
+                    let apart = a.right() <= b.x + 0.5
+                        || b.right() <= a.x + 0.5
+                        || a.bottom() <= b.y + 0.5
+                        || b.bottom() <= a.y + 0.5;
                     assert!(apart, "width {width} dark={dark}: {ha:?} ({a:?}) overlaps {hb:?} ({b:?})");
                 }
             }
@@ -162,7 +172,9 @@ fn native_composer_effort_mode_context_details_handover_and_clear_actions() {
     let _ = pane.pointer_press(high_rect.cx(), high_rect.cy(), Button::Left, 1, Mods::default(), Instant::now());
     let cmds = port.take_commands();
     assert!(
-        cmds.iter().any(|c| matches!(c, Command::Model(m) if m.id == "claude-sonnet-5-5" && m.variant.as_deref() == Some("high"))),
+        cmds.iter().any(
+            |c| matches!(c, Command::Model(m) if m.id == "claude-sonnet-5-5" && m.variant.as_deref() == Some("high"))
+        ),
         "expected effort change command, got {cmds:?}"
     );
 
@@ -263,12 +275,7 @@ fn native_clear_asks_before_stopping_work_and_starts_fresh_session() {
         }],
         ..Default::default()
     });
-    let t = crate::tabs::NewTab {
-        label: "Native".into(),
-        color: [0; 3],
-        session: None,
-        account: None,
-    };
+    let t = crate::tabs::NewTab { label: "Native".into(), color: [0; 3], session: None, account: None };
     let id = st.tabs.open(t, crate::term::Term::empty((10, 10)));
     let tab = st.tabs.get_mut(id).unwrap();
     tab.folder = Some(dir.to_path_buf());
@@ -279,8 +286,12 @@ fn native_clear_asks_before_stopping_work_and_starts_fresh_session() {
 
     // Asking to clear while running opens a confirmation dialog that warns about the running turn.
     st.ask_native_clear(id, false);
-    let Some(crate::dialogs::Dialog::Confirm { title, text, then: crate::dialogs::Pending::NativeClear { tab: tid, session }, .. }) =
-        &st.dialog
+    let Some(crate::dialogs::Dialog::Confirm {
+        title,
+        text,
+        then: crate::dialogs::Pending::NativeClear { tab: tid, session },
+        ..
+    }) = &st.dialog
     else {
         panic!("expected NativeClear confirm dialog");
     };
@@ -314,14 +325,23 @@ fn native_clear_asks_before_stopping_work_and_starts_fresh_session() {
     assert!(!st.native_all_tools_in(&dir));
     let rules = st.native_rules(&dir, st.tabs.get(id).unwrap().native.as_ref().unwrap());
     assert!(!rules.all_tools);
-    assert!(!rules.allows(&dir, claude_switch_agent::command_safety::Shell::Bash, "WebFetch", &serde_json::Value::Null));
+    assert!(!rules.allows(
+        &dir,
+        claude_switch_agent::command_safety::Shell::Bash,
+        "WebFetch",
+        &serde_json::Value::Null
+    ));
 
     // Handover opens the existing Compact dialog.
     st.open_native_handover_dialog(id);
     assert!(matches!(st.dialog, Some(crate::dialogs::Dialog::Compact(_))));
 }
 
-fn prompt_item(offset: u64, text: &str, synthetic: bool) -> (claude_switch_core::transcript::ItemId, claude_switch_core::transcript::Item) {
+fn prompt_item(
+    offset: u64,
+    text: &str,
+    synthetic: bool,
+) -> (claude_switch_core::transcript::ItemId, claude_switch_core::transcript::Item) {
     (
         claude_switch_core::transcript::ItemId { offset, block: 0 },
         claude_switch_core::transcript::Item {
@@ -533,10 +553,18 @@ fn native_slash_commands_with_args_choices_validation_and_attachments() {
 
     // 10. Custom commands and skills still dispatch, and local commands work with pictures attached.
     let _ = send_line(&mut pane, "/review HEAD~1");
-    assert!(port.take_commands().iter().any(|c| matches!(c, Command::Slash { name, text, .. } if name == "review" && text == "HEAD~1")));
+    assert!(
+        port.take_commands()
+            .iter()
+            .any(|c| matches!(c, Command::Slash { name, text, .. } if name == "review" && text == "HEAD~1"))
+    );
 
     let _ = send_line(&mut pane, "/my-skill run");
-    assert!(port.take_commands().iter().any(|c| matches!(c, Command::Slash { name, text, .. } if name == "my-skill" && text == "run")));
+    assert!(
+        port.take_commands()
+            .iter()
+            .any(|c| matches!(c, Command::Slash { name, text, .. } if name == "my-skill" && text == "run"))
+    );
 
     // Finding 48: local command with a picture attached works and preserves the picture;
     // custom command/skill with a picture attached dispatches Command::NativeSlash with the picture.
@@ -545,13 +573,13 @@ fn native_slash_commands_with_args_choices_validation_and_attachments() {
         "image/png",
         crate::view::chat::clipboard::Picture::sample_png(64).to_png().unwrap(),
     );
-    pane.composer.put_back(&crate::opencode_chat::types::PromptText {
-        pictures: vec![pic].into(),
-        ..Default::default()
-    });
+    pane.composer
+        .put_back(&crate::opencode_chat::types::PromptText { pictures: vec![pic].into(), ..Default::default() });
     pane.text("/effort high", now);
     pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
-    assert!(port.take_commands().iter().any(|c| matches!(c, Command::Model(m) if m.variant.as_deref() == Some("high"))));
+    assert!(
+        port.take_commands().iter().any(|c| matches!(c, Command::Model(m) if m.variant.as_deref() == Some("high")))
+    );
     assert_eq!(pane.composer.prompt().pictures.len(), 1, "local slash command keeps attached picture");
 
     pane.text("/my-skill inspect", now);
@@ -682,7 +710,10 @@ fn native_composer_send_stays_in_place_and_stop_has_its_own_slot() {
     pane.drain();
     draw_at(&mut pane, 1100, 640, true);
     let stop_empty = pane.composer.hit_rect(ToolbarHit::Stop).expect("Stop while running with empty draft");
-    assert!(stop_empty.right() <= send_rect.x && stop_empty.w < send_rect.w, "Stop ({stop_empty:?}) sits left of Send ({send_rect:?})");
+    assert!(
+        stop_empty.right() <= send_rect.x && stop_empty.w < send_rect.w,
+        "Stop ({stop_empty:?}) sits left of Send ({send_rect:?})"
+    );
     assert!(pane.composer.hit_rect(ToolbarHit::Send).is_none(), "Send is unarmed when draft is empty");
 
     // Running with a draft: Send is at the exact same rect and Stop stays at the exact same slot.
@@ -770,8 +801,7 @@ fn native_welcome_shows_starter_actions_and_fills_without_sending() {
     assert_eq!(pane.welcome_hits.len(), 4);
 
     // Pinned commands come first in their pin order.
-    let mut prefs = NativeComposerPrefs::default();
-    prefs.pins = vec!["goal".into(), "effort".into()];
+    let prefs = NativeComposerPrefs { pins: vec!["goal".into(), "effort".into()], ..Default::default() };
     pane.composer.native_prefs = prefs;
     draw_at(&mut pane, 1100, 640, true);
     let labels: Vec<&str> = pane.welcome_starts.iter().map(|(l, _)| l.as_str()).collect();
@@ -857,10 +887,10 @@ fn native_pasted_text_cards_survive_sending_and_reopen() {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    use claude_switch_agent::fake::{self, FakeModel, Tokens};
-    use claude_switch_agent::{Config, Format, Secret, Session};
     use crate::native_chat::{Meter, NativePort};
     use crate::opencode_chat::types::{Port, PromptText};
+    use claude_switch_agent::fake::{self, FakeModel, Tokens};
+    use claude_switch_agent::{Config, Format, Secret, Session};
 
     let server = FakeModel::start(vec![fake::anthropic_turn(&["Got your pasted log."], &[], Tokens::default())]);
     let scratch = crate::testing::Scratch::created("cs-native-paste-persist");
@@ -913,12 +943,11 @@ fn native_pasted_text_cards_survive_sending_and_reopen() {
                             items.remove(&id);
                         }
                     }
-                    Update::Status(st) => {
+                    Update::Status(st)
                         if st.run == RunState::Idle
-                            && items.values().any(|i| matches!(i.kind, ItemKind::Assistant { .. }))
-                        {
-                            idle = true;
-                        }
+                            && items.values().any(|i| matches!(i.kind, ItemKind::Assistant { .. })) =>
+                    {
+                        idle = true;
                     }
                     _ => {}
                 }
@@ -968,14 +997,14 @@ fn native_pasted_text_cards_survive_sending_and_reopen() {
 
 #[test]
 fn native_next_prompt_suggestion_follows_setting_and_tab_accepts_without_sending() {
-    use std::sync::mpsc;
     use std::sync::atomic::Ordering;
+    use std::sync::mpsc;
     use std::time::Duration;
 
-    use claude_switch_agent::fake::{self, FakeModel, Tokens};
-    use claude_switch_agent::{Config, Format, Secret, Session};
     use crate::native_chat::{Meter, NativePort};
     use crate::opencode_chat::types::{Port, PromptText};
+    use claude_switch_agent::fake::{self, FakeModel, Tokens};
+    use claude_switch_agent::{Config, Format, Secret, Session};
 
     // 1. Composer UI: hidden when setting is off, shown and accepted via Tab (or click) when on.
     let mut status = native_status();
@@ -990,8 +1019,7 @@ fn native_next_prompt_suggestion_follows_setting_and_tab_accepts_without_sending
     assert_eq!(pane.composer.text(), "");
 
     // Turn setting on: chip appears and Tab accepts it into the editor without sending.
-    let mut prefs = NativeComposerPrefs::default();
-    prefs.prompt_suggestions = true;
+    let prefs = NativeComposerPrefs { prompt_suggestions: true, ..Default::default() };
     pane.composer.native_prefs = prefs;
     draw_at(&mut pane, 1100, 640, true);
     assert!(pane.composer.hit_rect(ToolbarHit::NextPrompt).is_some(), "suggestion chip shown when enabled");
@@ -1065,4 +1093,92 @@ fn native_next_prompt_suggestion_follows_setting_and_tab_accepts_without_sending
         }
     }
     assert!(cleared, "turning prompt_suggestions off clears status.next_prompt");
+}
+
+#[test]
+fn native_composer_offscreen_screenshots() {
+    let dir = std::env::var_os("CS_NATIVE_COMPOSER_SHOTS").map(PathBuf::from);
+    if let Some(ref d) = dir {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let now = Instant::now();
+    let render = |pane: &mut OpenCodePane, w: u32, h: u32, dark: bool| {
+        let mut gfx = Gfx::new();
+        let mut bmp = Bitmap::new(w, h);
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let pal = if dark { dark_pal() } else { light_pal() };
+        pane.draw(&mut p, &pal, Rect::new(0.0, 0.0, w as f32, h as f32), now, false, true);
+        bmp
+    };
+
+    // 1. Active conversation (normal dark + narrow dark): paste card, running Stop+Send, file chip.
+    let mut active_status = native_status();
+    active_status.session = Some("sess-shot".into());
+    active_status.run = RunState::Running;
+    let (mut active, port) = make_native_pane(active_status);
+    active.composer.native_prefs.mode = NativeMode::Edits;
+    let pasted = "error[E0308]: mismatched types\n  --> src/lib.rs:42:9\n   |\n42 |     foo(bar)\n   |         ^^^\n";
+    let prompt_full = format!("Fix this compiler error:\n{pasted}");
+    let paste_start = "Fix this compiler error:\n".len();
+    let paste_range = paste_start..(paste_start + pasted.len());
+    port.push(Update::Items {
+        message_ids: Arc::new(BTreeMap::from([(1, "m1".into()), (2, "m2".into())])),
+        reset: true,
+        upsert: vec![
+            (
+                ItemId { offset: 1, block: 0 },
+                Item {
+                    timestamp: None,
+                    kind: ItemKind::Prompt {
+                        text: prompt_full,
+                        uuid: Some("m1".into()),
+                        pastes: vec![paste_range],
+                        pictures: Vec::new(),
+                        synthetic: false,
+                        queued: false,
+                    },
+                },
+            ),
+            (
+                ItemId { offset: 2, block: 0 },
+                Item {
+                    timestamp: None,
+                    kind: ItemKind::Assistant {
+                        markdown: "Looking at `src/lib.rs:42` and updating the call site.".into(),
+                        thought: false,
+                    },
+                },
+            ),
+        ],
+        remove: Vec::new(),
+    });
+    active.drain();
+    active.text("Also check the unit tests", now);
+    let bmp_normal_dark = render(&mut active, 1100, 640, true);
+    assert!(active.composer.hit_rect(ToolbarHit::Send).is_some());
+    assert!(active.composer.hit_rect(ToolbarHit::Stop).is_some());
+
+    let bmp_narrow_dark = render(&mut active, 480, 640, true);
+    assert!(active.composer.hit_rect(ToolbarHit::Overflow).is_some());
+
+    // 2. Welcome page (normal light + narrow light): starter pills + next-prompt suggestion chip.
+    let mut welcome_status = native_status();
+    welcome_status.session = None;
+    welcome_status.next_prompt = Some("Summarize the recent commits in this branch".into());
+    let (mut welcome, _) = make_native_pane(welcome_status);
+    welcome.composer.native_prefs.prompt_suggestions = true;
+    welcome.composer.native_prefs.mode = NativeMode::Ask;
+    let bmp_normal_light = render(&mut welcome, 1100, 640, false);
+    assert!(!welcome.welcome_hits.is_empty());
+    assert!(welcome.composer.hit_rect(ToolbarHit::NextPrompt).is_some());
+
+    let bmp_narrow_light = render(&mut welcome, 480, 640, false);
+    assert!(welcome.composer.hit_rect(ToolbarHit::Overflow).is_some());
+
+    if let Some(d) = dir {
+        bmp_normal_dark.write_png(&d.join("native-composer-normal-dark.png")).unwrap();
+        bmp_normal_light.write_png(&d.join("native-composer-normal-light.png")).unwrap();
+        bmp_narrow_dark.write_png(&d.join("native-composer-narrow-dark.png")).unwrap();
+        bmp_narrow_light.write_png(&d.join("native-composer-narrow-light.png")).unwrap();
+    }
 }

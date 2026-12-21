@@ -50,9 +50,9 @@ use crate::view::working::Footer;
 
 use self::asks::AskEvent;
 pub(crate) use self::asks::Asks;
-pub use self::composer::{NativeComposerPrefs, NativeMode};
 pub(crate) use self::composer::ReviewDraft;
 use self::composer::{Composer, ComposerAction};
+pub use self::composer::{NativeComposerPrefs, NativeMode};
 use self::panel::{PanelEvent, SidePanel};
 use self::revert::{RevertAction, RevertCard};
 
@@ -1330,7 +1330,8 @@ impl OpenCodePane {
         }
 
         // 5b. Right-hand session side panel (or collapsed toggle chip when closed).
-        let hide_toggle_chip = self.native && self.model.agent.is_none() && composer_layout.toolbar.h > 0.0 && panel_room;
+        let hide_toggle_chip =
+            self.native && self.model.agent.is_none() && composer_layout.toolbar.h > 0.0 && panel_room;
         self.panel.draw_rail(
             p,
             pal,
@@ -2593,14 +2594,11 @@ impl OpenCodePane {
             .filter(|name| has_command(name))
             .take(3)
             .collect();
-        let mut starts: Vec<(String, WelcomeStart)> = crate::view::chat::welcome::select_command_starts(
-            &self.composer.native_prefs.pins,
-            &defaults,
-            has_command,
-        )
-        .into_iter()
-        .map(|name| (format!("/{name}"), WelcomeStart::Command(name)))
-        .collect();
+        let mut starts: Vec<(String, WelcomeStart)> =
+            crate::view::chat::welcome::select_command_starts(&self.composer.native_prefs.pins, &defaults, has_command)
+                .into_iter()
+                .map(|name| (format!("/{name}"), WelcomeStart::Command(name)))
+                .collect();
         starts.push(("Paste a picture".into(), WelcomeStart::Paste));
         let indexed: Vec<(String, usize)> =
             starts.iter().enumerate().map(|(i, (label, _))| (label.clone(), i)).collect();

@@ -127,10 +127,11 @@ impl Welcome {
         }
         // The starred commands, in their order; without any, a few of the local list.
         let listed = |name: &str| chat.commands.catalog.iter().position(|cmd| cmd.name == name);
-        let mut starts: Vec<(String, Start)> = select_command_starts(pins, &DEFAULT_STARTS, |name| listed(name).is_some())
-            .into_iter()
-            .filter_map(|name| Some((format!("/{name}"), Start::Command(listed(&name)?))))
-            .collect();
+        let mut starts: Vec<(String, Start)> =
+            select_command_starts(pins, &DEFAULT_STARTS, |name| listed(name).is_some())
+                .into_iter()
+                .filter_map(|name| Some((format!("/{name}"), Start::Command(listed(&name)?))))
+                .collect();
         starts.push(("Paste a picture".into(), Start::Paste));
         Self { name, facts, starts }
     }

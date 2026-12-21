@@ -237,9 +237,9 @@ pub(super) fn resolve_line_for(draft: &str, status: &Status, native: bool) -> Sl
         let entries = catalog_for(status, true, &[]);
         let suggestion = closest_command(raw_name, &entries);
         let msg = match suggestion {
-            Some(best) => format!(
-                "Unknown command \"/{raw_name}\". Did you mean /{best}? Type / to see available commands."
-            ),
+            Some(best) => {
+                format!("Unknown command \"/{raw_name}\". Did you mean /{best}? Type / to see available commands.")
+            }
             None => format!(
                 "Unknown command \"/{raw_name}\". Type / to see available commands, or start with a space to send it as text."
             ),
@@ -655,8 +655,16 @@ impl SlashMenu {
         }
     }
 
-    pub fn wheel(&mut self, x: f32, y: f32, dy: f32, draft: &str, status: &Status, native: bool, pins: &[String]) -> SlashOutcome {
-        if !self.contains(x, y) {
+    pub fn wheel(
+        &mut self,
+        pos: (f32, f32),
+        dy: f32,
+        draft: &str,
+        status: &Status,
+        native: bool,
+        pins: &[String],
+    ) -> SlashOutcome {
+        if !self.contains(pos.0, pos.1) {
             return SlashOutcome::Unused;
         }
         let entries = catalog_for(status, native, pins);
@@ -777,11 +785,9 @@ impl SlashMenu {
 
 fn native_arg_choices(action: ClientAction, status: &Status, auto_available: bool) -> Vec<(String, String)> {
     match action {
-        ClientAction::Effort => super::composer::current_model_variants(status)
-            .iter()
-            .take(5)
-            .map(|v| (v.clone(), v.clone()))
-            .collect(),
+        ClientAction::Effort => {
+            super::composer::current_model_variants(status).iter().take(5).map(|v| (v.clone(), v.clone())).collect()
+        }
         ClientAction::Model => status
             .models
             .iter()
@@ -797,7 +803,8 @@ fn native_arg_choices(action: ClientAction, status: &Status, auto_available: boo
             })
             .collect(),
         ClientAction::Permissions => {
-            let mut list = vec![("ask".into(), "ask".into()), ("edits".into(), "edits".into()), ("all".into(), "all".into())];
+            let mut list =
+                vec![("ask".into(), "ask".into()), ("edits".into(), "edits".into()), ("all".into(), "all".into())];
             if auto_available {
                 list.push(("auto".into(), "auto".into()));
             }
@@ -817,9 +824,9 @@ fn is_destructive_builtin(action: ClientAction) -> bool {
 fn complete_entry(entry: &SlashEntry, draft: &str) -> String {
     match entry.kind {
         EntryKind::Server => commands::fill(&entry.name, draft),
-        EntryKind::Client(ClientAction::Model | ClientAction::Effort | ClientAction::Permissions | ClientAction::Goal) => {
-            commands::fill(&entry.name, draft)
-        }
+        EntryKind::Client(
+            ClientAction::Model | ClientAction::Effort | ClientAction::Permissions | ClientAction::Goal,
+        ) => commands::fill(&entry.name, draft),
         EntryKind::Client(_) => format!("/{}", entry.name),
     }
 }

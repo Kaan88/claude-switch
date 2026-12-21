@@ -13,7 +13,9 @@ use crate::view::chat::composer::{
     COMPACT_LABEL, EFFORT_CHIP_MAX, HANDOVER_LABEL, compact_model, draw_effort_pill, own_chip_fit, tokens,
 };
 
-use super::{CHIP_H, Composer, PILL_FONT, PickerChoice, PickerKind, SEND, STOP_SLOT, ToolbarHit, chip_width, pill_width};
+use super::{
+    CHIP_H, Composer, PILL_FONT, PickerChoice, PickerKind, SEND, STOP_SLOT, ToolbarHit, chip_width, pill_width,
+};
 
 const NATIVE_MODEL_MAX_W: f32 = 140.0;
 
@@ -109,11 +111,7 @@ pub(super) fn native_model_label(status: &Status, separate_effort: bool) -> Stri
         .find(|m| m.provider == cur.provider && m.id == cur.id)
         .map(|m| if m.name.is_empty() { m.id.as_str() } else { m.name.as_str() })
         .unwrap_or(cur.id.as_str());
-    let base = if raw.starts_with("claude-") || raw.starts_with("Demo ") {
-        compact_model(raw)
-    } else {
-        raw.to_owned()
-    };
+    let base = if raw.starts_with("claude-") || raw.starts_with("Demo ") { compact_model(raw) } else { raw.to_owned() };
     if separate_effort {
         format!("{base} ▾")
     } else {
@@ -128,11 +126,7 @@ pub(in crate::view::opencode) fn current_model_variants(status: &Status) -> &[St
     let Some(cur) = &status.model else {
         return &[];
     };
-    status
-        .models
-        .iter()
-        .find(|m| m.provider == cur.provider && m.id == cur.id)
-        .map_or(&[], |m| m.variants.as_slice())
+    status.models.iter().find(|m| m.provider == cur.provider && m.id == cur.id).map_or(&[], |m| m.variants.as_slice())
 }
 
 pub(super) fn native_effort_label(status: &Status) -> (String, String) {
@@ -161,9 +155,8 @@ pub(super) fn build_effort_cascade(status: &Status, anchor: Rect) -> Cascade<Pic
     };
     let variants = current_model_variants(status);
     if variants.is_empty() {
-        let nodes = vec![MarkedNode::new(
-            Item::new(PickerChoice::Empty, "No effort levels for this model").enabled(false),
-        )];
+        let nodes =
+            vec![MarkedNode::new(Item::new(PickerChoice::Empty, "No effort levels for this model").enabled(false))];
         return Cascade::new_marked(nodes, anchor).min_width(210.0).keys_cancel_wait(true);
     }
     let cur_variant = cur.variant.as_deref().filter(|v| !v.is_empty());
@@ -172,7 +165,9 @@ pub(super) fn build_effort_cascade(status: &Status, anchor: Rect) -> Cascade<Pic
     nodes.push(MarkedNode::new(Item::new(PickerChoice::Model(default_ref), "Default").radio(cur_variant.is_none())));
     for v in variants {
         let v_ref = ModelRef { provider: cur.provider.clone(), id: cur.id.clone(), variant: Some(v.clone()) };
-        nodes.push(MarkedNode::new(Item::new(PickerChoice::Model(v_ref), v.clone()).radio(cur_variant == Some(v.as_str()))));
+        nodes.push(MarkedNode::new(
+            Item::new(PickerChoice::Model(v_ref), v.clone()).radio(cur_variant == Some(v.as_str())),
+        ));
     }
     Cascade::new_marked(nodes, anchor).min_width(160.0).keys_cancel_wait(true)
 }
@@ -180,7 +175,10 @@ pub(super) fn build_effort_cascade(status: &Status, anchor: Rect) -> Cascade<Pic
 pub(super) fn build_mode_cascade(prefs: &NativeComposerPrefs, anchor: Rect) -> Cascade<PickerChoice> {
     use crate::text_hint::TextHint as _;
     let mut nodes = vec![
-        MarkedNode::new(Item::new(PickerChoice::Mode(NativeMode::Ask), NativeMode::Ask.menu_label()).radio(prefs.mode == NativeMode::Ask)),
+        MarkedNode::new(
+            Item::new(PickerChoice::Mode(NativeMode::Ask), NativeMode::Ask.menu_label())
+                .radio(prefs.mode == NativeMode::Ask),
+        ),
         MarkedNode::new(
             Item::new(PickerChoice::Mode(NativeMode::Edits), NativeMode::Edits.menu_label())
                 .radio(prefs.mode == NativeMode::Edits),
@@ -231,8 +229,12 @@ pub(super) fn build_overflow_cascade(
             OverflowItem::Handover => MarkedNode::new(Item::new(PickerChoice::Overflow(item.clone()), HANDOVER_LABEL)),
             OverflowItem::Compact => MarkedNode::new(Item::new(PickerChoice::Overflow(item.clone()), COMPACT_LABEL)),
             OverflowItem::Clear => MarkedNode::new(Item::new(PickerChoice::Overflow(item.clone()), "Clear")),
-            OverflowItem::Commands => MarkedNode::new(Item::new(PickerChoice::Overflow(item.clone()), "Commands (/ …)")),
-            OverflowItem::Own(_, line) => MarkedNode::new(Item::new(PickerChoice::Overflow(item.clone()), line.clone())),
+            OverflowItem::Commands => {
+                MarkedNode::new(Item::new(PickerChoice::Overflow(item.clone()), "Commands (/ …)"))
+            }
+            OverflowItem::Own(_, line) => {
+                MarkedNode::new(Item::new(PickerChoice::Overflow(item.clone()), line.clone()))
+            }
         };
         nodes.push(node);
     }
@@ -289,7 +291,8 @@ impl Composer {
                 }
                 Control::Effort => {
                     let (label, level) = native_effort_label(status);
-                    let width = (p.measure(Face::Semibold, PILL_FONT, &label) + 36.0).ceil().clamp(68.0, EFFORT_CHIP_MAX);
+                    let width =
+                        (p.measure(Face::Semibold, PILL_FONT, &label) + 36.0).ceil().clamp(68.0, EFFORT_CHIP_MAX);
                     PlannedChip {
                         label,
                         width,
@@ -421,11 +424,7 @@ impl Composer {
 
         let all_builtin_w: f32 = {
             let builtins: Vec<f32> = chips.iter().filter(|c| !c.is_own).map(|c| c.width).collect();
-            if builtins.is_empty() {
-                0.0
-            } else {
-                builtins.iter().sum::<f32>() + 4.0 * (builtins.len() - 1) as f32
-            }
+            if builtins.is_empty() { 0.0 } else { builtins.iter().sum::<f32>() + 4.0 * (builtins.len() - 1) as f32 }
         };
         let all_w: f32 = if chips.is_empty() {
             0.0
@@ -434,7 +433,8 @@ impl Composer {
         };
 
         let more_w = pill_width(p, "···");
-        let need_overflow = x + all_builtin_w > left_limit + 0.5 || (self.layout.stacked && x + all_w > left_limit + 0.5);
+        let need_overflow =
+            x + all_builtin_w > left_limit + 0.5 || (self.layout.stacked && x + all_w > left_limit + 0.5);
         let draw_limit = if need_overflow { (left_limit - more_w - 4.0).max(x) } else { left_limit };
 
         self.overflow_items.clear();
@@ -531,8 +531,10 @@ impl Composer {
         let rsend = Rect::new(r.right() - SEND - 1.0, row_y, SEND, SEND);
         let pill_y = row_y + (SEND - CHIP_H) / 2.0;
 
-        let running = matches!(status.run, crate::opencode_chat::types::RunState::Running | crate::opencode_chat::types::RunState::Stopping)
-            || status.panels.children.iter().any(|c| c.state.active());
+        let running = matches!(
+            status.run,
+            crate::opencode_chat::types::RunState::Running | crate::opencode_chat::types::RunState::Stopping
+        ) || status.panels.children.iter().any(|c| c.state.active());
         let stopping = status.run == crate::opencode_chat::types::RunState::Stopping;
         let has_text = !self.pictures.is_empty() || self.saved_draft().has_content();
         let link_ready = matches!(status.link, crate::opencode_chat::types::LinkState::Ready { .. });

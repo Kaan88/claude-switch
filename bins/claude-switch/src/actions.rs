@@ -1981,11 +1981,8 @@ impl AppState {
             }
         }
         if let Some(tab) = self.tabs.shown().filter(|tab| tab.native.is_some()) {
-            let label = if self.native_goal(tab.id).is_some_and(|g| !g.is_empty()) {
-                "Edit goal…"
-            } else {
-                "Set goal…"
-            };
+            let label =
+                if self.native_goal(tab.id).is_some_and(|g| !g.is_empty()) { "Edit goal…" } else { "Set goal…" };
             entries.push(Entry::new(SET_GOAL, label).group(0));
         }
         for (k, a) in self.config.accounts.iter().enumerate() {

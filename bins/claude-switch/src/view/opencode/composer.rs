@@ -7,9 +7,9 @@ mod files;
 mod native_bar;
 mod pictures;
 mod recall;
-pub use native_bar::{NativeComposerPrefs, NativeMode};
-pub(super) use native_bar::current_model_variants;
 use native_bar::OverflowItem;
+pub(super) use native_bar::current_model_variants;
+pub use native_bar::{NativeComposerPrefs, NativeMode};
 pub(crate) use pictures::ReviewDraft;
 use recall::{HistoryPopup, PromptRecall};
 
@@ -69,11 +69,11 @@ const MENU_PASTE_PLAIN: u32 = 4;
 const MENU_GOAL: u32 = 5;
 
 fn editor_context_menu(native: bool, has_goal: bool) -> ContextMenu {
-    let mut sections = vec![
-        ContextSection::new().item(Item::new(MENU_PASTE_PLAIN, "Paste as plain text").hint("Ctrl+Shift+V")),
-    ];
+    let mut sections =
+        vec![ContextSection::new().item(Item::new(MENU_PASTE_PLAIN, "Paste as plain text").hint("Ctrl+Shift+V"))];
     if native {
-        sections.push(ContextSection::new().item(Item::new(MENU_GOAL, if has_goal { "Edit goal…" } else { "Set goal…" })));
+        sections
+            .push(ContextSection::new().item(Item::new(MENU_GOAL, if has_goal { "Edit goal…" } else { "Set goal…" })));
     }
     ContextMenu::new(Vec::new(), sections)
         .report_edit(MenuAction::Copy, MENU_COPY, None)
@@ -1545,8 +1545,15 @@ impl Composer {
             return ComposerAction::Taken;
         }
         if self.slash.is_open() {
-            let so =
-                self.slash.pointer_release(x, y, button, self.editor.text(), status, self.native, &self.native_prefs.pins);
+            let so = self.slash.pointer_release(
+                x,
+                y,
+                button,
+                self.editor.text(),
+                status,
+                self.native,
+                &self.native_prefs.pins,
+            );
             if !matches!(so, SlashOutcome::Unused) {
                 return self.apply_slash_outcome(so, status);
             }
@@ -1656,7 +1663,7 @@ impl Composer {
             return ComposerAction::Redraw;
         }
         if self.slash.is_open() && self.slash.contains(x, y) {
-            let so = self.slash.wheel(x, y, dy, self.editor.text(), status, self.native, &self.native_prefs.pins);
+            let so = self.slash.wheel((x, y), dy, self.editor.text(), status, self.native, &self.native_prefs.pins);
             return self.apply_slash_outcome(so, status);
         }
         if let Some(picker) = &mut self.picker {
@@ -1763,11 +1770,9 @@ impl Composer {
                     KeyName::Enter if mods.shift && !mods.ctrl && !mods.alt => {
                         if self.native {
                             let (caret, anchor) = self.editor.caret();
-                            if let Some(action) = crate::view::chat::editor::list_continuation(
-                                self.editor.text(),
-                                caret,
-                                caret == anchor,
-                            ) {
+                            if let Some(action) =
+                                crate::view::chat::editor::list_continuation(self.editor.text(), caret, caret == anchor)
+                            {
                                 return match action {
                                     crate::view::chat::editor::ListContinuation::End(range) => {
                                         let start = range.start;
@@ -2118,7 +2123,12 @@ impl Composer {
     /// Clears the draft only when the box holds a single `/<token>` (no arguments or extra text),
     /// ensuring built-in actions opened from the `/ …` button never discard an existing draft.
     fn clear_if_slash_token(&mut self, token: &str) {
-        if self.editor.text().trim().eq_ignore_ascii_case(token) {
+        let matches = if self.native {
+            self.editor.text().trim().eq_ignore_ascii_case(token)
+        } else {
+            self.editor.text().eq_ignore_ascii_case(token)
+        };
+        if matches {
             if self.native {
                 self.clear_command_text_keep_attachments();
             } else {
@@ -2163,12 +2173,7 @@ impl Composer {
         self.dispatch_slash_inner(dispatch, status, true)
     }
 
-    fn dispatch_slash_inner(
-        &mut self,
-        dispatch: SlashDispatch,
-        status: &Status,
-        from_editor: bool,
-    ) -> ComposerAction {
+    fn dispatch_slash_inner(&mut self, dispatch: SlashDispatch, status: &Status, from_editor: bool) -> ComposerAction {
         match dispatch {
             SlashDispatch::Compact => {
                 let text = self.editor.text();
@@ -2210,19 +2215,21 @@ impl Composer {
                 self.open_picker(PickerKind::Mode, status);
                 ComposerAction::Redraw
             }
-            SlashDispatch::Permissions(Some(arg)) => match resolve_permissions_arg(&arg, self.native_prefs.auto_available) {
-                Ok(mode) => {
-                    if from_editor {
-                        self.clear_if_slash_command("permissions");
+            SlashDispatch::Permissions(Some(arg)) => {
+                match resolve_permissions_arg(&arg, self.native_prefs.auto_available) {
+                    Ok(mode) => {
+                        if from_editor {
+                            self.clear_if_slash_command("permissions");
+                        }
+                        ComposerAction::PickMode(mode)
                     }
-                    ComposerAction::PickMode(mode)
+                    Err(msg) => {
+                        self.slash.close();
+                        self.set_notice(msg);
+                        ComposerAction::Redraw
+                    }
                 }
-                Err(msg) => {
-                    self.slash.close();
-                    self.set_notice(msg);
-                    ComposerAction::Redraw
-                }
-            },
+            }
             SlashDispatch::Effort(None) => {
                 if from_editor {
                     self.clear_if_slash_token("/effort");

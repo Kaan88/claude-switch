@@ -971,11 +971,12 @@ fn terminal_picker_keeps_filtered_selection_when_pointer_leaves_for_tab_strip() 
 fn a_chat_that_answers_some_commands_offers_and_runs_only_those() {
     let status = Status { client_commands: Some(crate::native_chat::CLIENT_COMMANDS), ..Status::default() };
     let names: Vec<_> = super::slash::catalog(&status).into_iter().map(|e| e.name).collect();
-    assert_eq!(names, ["model", "redo", "sessions", "undo"]);
+    assert_eq!(names, crate::native_chat::CLIENT_COMMANDS);
     assert_eq!(super::slash::resolve_line("/sessions", &status), Some(super::slash::SlashDispatch::OpenSessions));
     assert_eq!(super::slash::resolve_line("/model", &status), Some(super::slash::SlashDispatch::Model(None)));
-    // The others go to the model as text.
-    assert_eq!(super::slash::resolve_line("/compact", &status), None);
+    assert_eq!(super::slash::resolve_line("/compact", &status), Some(super::slash::SlashDispatch::Compact));
+    // OpenCode-only commands are not offered or resolved for a native tab.
+    assert_eq!(super::slash::resolve_line("/agent", &status), None);
     assert_eq!(super::slash::resolve_line("/terminal", &status), None);
     assert_eq!(super::slash::catalog(&Status::default()).len(), 7, "OpenCode answers all of them");
 }

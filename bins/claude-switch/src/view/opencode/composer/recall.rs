@@ -254,13 +254,7 @@ impl Composer {
         }
     }
 
-    pub(super) fn history_key(
-        &mut self,
-        model: &Model,
-        name: &KeyName,
-        mods: Mods,
-        text: Option<&str>,
-    ) -> bool {
+    pub(super) fn history_key(&mut self, model: &Model, name: &KeyName, mods: Mods, text: Option<&str>) -> bool {
         if !self.native {
             return false;
         }

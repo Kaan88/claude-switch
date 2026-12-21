@@ -46,8 +46,7 @@ pub(crate) fn pastes(message: &Message, text: &str) -> Vec<std::ops::Range<usize
     let mut prev_end = 0;
     for pair in list {
         let Some(arr) = pair.as_array() else { continue };
-        let (Some(start), Some(end)) = (arr.first().and_then(Value::as_u64), arr.get(1).and_then(Value::as_u64))
-        else {
+        let (Some(start), Some(end)) = (arr.first().and_then(Value::as_u64), arr.get(1).and_then(Value::as_u64)) else {
             continue;
         };
         let (start, end) = (start as usize, end as usize);

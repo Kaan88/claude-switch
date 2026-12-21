@@ -1829,7 +1829,12 @@ impl Session {
 
     /// Submit with a caller's id. Returns false if the prompt was already recorded.
     pub fn send_with_id(&self, id: String, prompt: impl Into<Prompt>) -> bool {
-        self.sent(Submission { own: self.inner.caller == Caller::Parent, id, prompt: prompt.into(), pastes: Vec::new() })
+        self.sent(Submission {
+            own: self.inner.caller == Caller::Parent,
+            id,
+            prompt: prompt.into(),
+            pastes: Vec::new(),
+        })
     }
 
     /// A handover's first message with a caller's id. Returns false if it was already recorded.
@@ -1879,7 +1884,10 @@ impl Session {
         pastes: Vec<std::ops::Range<usize>>,
         confirmed: Option<&UndoBoundary>,
     ) -> Result<bool, ActionError> {
-        self.submit(Submission { own: self.inner.caller == Caller::Parent, id, prompt: prompt.into(), pastes }, confirmed)
+        self.submit(
+            Submission { own: self.inner.caller == Caller::Parent, id, prompt: prompt.into(), pastes },
+            confirmed,
+        )
     }
 
     /// A handover's first message with the pane's checkpoint id, as `try_send_with_id`: the user's

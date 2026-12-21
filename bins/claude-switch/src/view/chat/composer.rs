@@ -1066,9 +1066,11 @@ pub(in crate::view) fn draw_effort_pill(
 /// Draws an attached file/folder path chip and returns its remove-button rectangle.
 pub(in crate::view) fn draw_file_chip(p: &mut Painter, pal: &Palette, chip: Rect, path: &std::path::Path) -> Rect {
     p.rbox(chip, 6.0, pal.bar);
-    let name = path.file_name().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or_else(|| {
-        path.to_str().filter(|s| !s.is_empty()).unwrap_or("File")
-    });
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path.to_str().filter(|s| !s.is_empty()).unwrap_or("File"));
     p.text(Face::Ui, 11.5, chip.x + 7.0, chip.cy(), name, pal.text, (chip.w - 26.0).max(0.0));
     Rect::new(chip.right() - 19.0, chip.y, 19.0, chip.h)
 }
