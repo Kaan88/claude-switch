@@ -2330,6 +2330,7 @@ impl AppState {
         let template_for_worker = template.clone();
         let session_wake: claude_switch_agent::Wake = wake.clone();
         let job_wake = self.wake_fn();
+        let worker_session_id = session_id.clone();
         let worker = Job::start(job_wake, move |_, _| {
             let resolved = match resolve_native_session_off_thread(input) {
                 Ok(r) => r,
@@ -2359,7 +2360,7 @@ impl AppState {
             };
             let mut nat = template_for_worker.unwrap_or(NativeTab {
                 scheduled: None,
-                session: session_id.clone(),
+                session: worker_session_id.clone(),
                 endpoint: resolved.endpoint.clone(),
                 model: resolved.model.clone(),
                 edits: false,

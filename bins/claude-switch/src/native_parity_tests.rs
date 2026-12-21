@@ -3647,7 +3647,7 @@ fn step4_exact_command_match_kind_stored_and_honored_without_guessing() {
     let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
     std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
     let fid = config::permission_folder_key(&proj);
-    let mut cfg = config::Config::default();
+    let mut cfg = config::load(&roots);
     cfg.native_agent = NativeAgent {
         rules: vec![
             NativeRule {
