@@ -338,9 +338,10 @@ impl Running {
                 }
                 Ok(Err(why)) if why.contains(PART_FAILED) || why.contains(TOO_LARGE) => bail!("{why}"),
                 // B7: once Evidence::own has started making requests, never restart the whole
-                // compaction operation from scratch (individual request retries already ran under
-                // the shared request budget).
-                Ok(Err(_)) if parts_started.load(Ordering::Acquire) => break,
+                // compaction operation from scratch for any failure (returned error, empty
+                // summary, or failed worker join); individual request retries already ran under
+                // the shared request budget.
+                _ if parts_started.load(Ordering::Acquire) => break,
                 _ => {}
             }
         }
