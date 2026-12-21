@@ -411,7 +411,8 @@ impl AppState {
                             skill_tail,
                         )
                     }
-                });
+                })
+                .map(|c| c.for_prompt(&request.handover.prompt));
             request = request.with_coverage(coverage);
         }
         let id = request.id.clone();
@@ -433,6 +434,8 @@ impl AppState {
         if !is_native_source && let Some((from_name, stamp)) = open.delete_original {
             if let Some(stamp) = stamp
                 && let Some(job) = self.compact.launched.get_mut(&id)
+                && job.coverage.is_some()
+                && !job.goal.prompt.is_empty()
             {
                 job.delete = Some((from_name, stamp));
             } else {
@@ -565,6 +568,7 @@ impl AppState {
                     file: request.pin_file,
                     saved: request.saved,
                     goal: request.handover,
+                    coverage: request.coverage,
                     delete: None,
                     earlier,
                     earlier_coverage,
@@ -611,18 +615,29 @@ impl AppState {
     }
 }
 
+/// A deferred Claude-to-Claude new-tab original deletion waiting for the original's tab to close,
+/// carrying its full handover proof so the final delete guard re-verifies original coverage,
+/// successor existence, and exact delivered handover prompt (B2).
+pub(crate) struct LeftDelete {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) stamp: crate::auto_handover::Stamp,
+    pub(crate) proof: crate::delete::HandoverDeleteProof,
+}
+
 /// Operations belonging to this launch, never replayed as a new prompt after a restart.
 pub(crate) struct LaunchFollow {
     pub(crate) tab: u64,
     pub(crate) parent: String,
-    file: PathBuf,
+    pub(crate) file: PathBuf,
     /// The kept handover note, settled once the new transcript appears or re-marked on failure.
     pub(crate) saved: Option<PathBuf>,
-    goal: claude_switch_core::goal::Handover,
+    pub(crate) goal: claude_switch_core::goal::Handover,
+    pub(crate) coverage: Option<claude_switch_core::handed_over::Coverage>,
     pub(crate) delete: Option<(String, crate::auto_handover::Stamp)>,
     /// The session `parent` was handed over to before this launch, put back if it never starts.
-    earlier: Option<String>,
-    earlier_coverage: Option<claude_switch_core::handed_over::Coverage>,
+    pub(crate) earlier: Option<String>,
+    pub(crate) earlier_coverage: Option<claude_switch_core::handed_over::Coverage>,
 }
 
 impl AppState {
@@ -633,11 +648,19 @@ impl AppState {
             return;
         }
         for s in &self.sessions {
-            if self.marks.awaits_handover_pin(&s.id, &s.file)
-                && let Err(e) = self.marks.finish_handover_pin(&roots, &s.id, &s.file)
-            {
-                self.error("Could not save the handover pin", e.to_string());
-                return; // A later scan retries with fresh marks.
+            if self.marks.awaits_handover_pin(&s.id, &s.file) {
+                let native_involved = s.is_native()
+                    || self.marks.parent(&s.id).is_some_and(claude_switch_core::native_lock::valid_native_id);
+                if native_involved {
+                    // Item 7: clear legacy native-involved pending pin reservation without moving the pin.
+                    if let Err(e) = self.marks.clear_handover_pin(&roots, &s.id) {
+                        self.error("Could not clear legacy handover pin", e.to_string());
+                        return;
+                    }
+                } else if let Err(e) = self.marks.finish_handover_pin(&roots, &s.id, &s.file) {
+                    self.error("Could not save the handover pin", e.to_string());
+                    return; // A later scan retries with fresh marks.
+                }
             }
         }
         // A tab that ended after Claude Code wrote the new transcript stays for the scan that
@@ -684,36 +707,75 @@ impl AppState {
                     self.carry_goal(&job.parent, &id, job.tab, Some(&job.goal));
                 }
             }
-            if !native_source && let Some((name, stamp)) = job.delete {
-                self.compact.left_deletes.push((job.parent.clone(), name, stamp));
+            if !native_source
+                && let Some((name, stamp)) = job.delete
+                && let Some(coverage) = job.coverage
+            {
+                let expected_prompt_digest = coverage
+                    .prompt_digest
+                    .clone()
+                    .unwrap_or_else(|| claude_switch_core::handed_over::prompt_digest(&job.goal.prompt));
+                self.compact.left_deletes.push(LeftDelete {
+                    id: job.parent.clone(),
+                    name,
+                    stamp,
+                    proof: crate::delete::HandoverDeleteProof {
+                        coverage,
+                        successor_id: id,
+                        successor_file: job.file,
+                        expected_prompt_digest,
+                    },
+                });
             }
         }
         self.delete_left_originals();
     }
 
-    /// The originals of new-tab handovers whose tabs have moved off them (closed or switched):
-    /// to the Recycle Bin if they hold nothing past what the summary covered, else kept, said
-    /// once. While a tab still runs one it waits, silently. True when something was said.
+    /// The originals of Claude-to-Claude new-tab handovers whose tabs have moved off them (closed
+    /// or switched): to the Recycle Bin only when original coverage, successor existence, and exact
+    /// handover prompt delivery all verify under the final delete guard (B2). While the original's
+    /// tab still runs, or while a living successor tab is still finishing its first answer, it waits.
     pub(crate) fn delete_left_originals(&mut self) -> bool {
         if self.compact.left_deletes.is_empty() {
             return false;
         }
         let mut said = false;
-        for (id, name, stamp) in std::mem::take(&mut self.compact.left_deletes) {
-            if !self.by_id.contains_key(&id) {
+        for item in std::mem::take(&mut self.compact.left_deletes) {
+            if !self.by_id.contains_key(&item.id) {
                 continue;
             }
-            if matches!(self.delete_block(&id), Some("Running" | "Open in a tab")) {
-                self.compact.left_deletes.push((id, name, stamp));
+            if matches!(self.delete_block(&item.id), Some("Running" | "Open in a tab")) {
+                self.compact.left_deletes.push(item);
                 continue;
             }
-            if self.original_unchanged(&id, stamp) {
-                let canonical = self.by_id.get(&id).and_then(|&i| std::fs::canonicalize(&self.sessions[i].file).ok());
-                let guard = crate::delete::DeleteGuard { canonical, coverage: Some(stamp), ..Default::default() };
+            let successor_answering = self
+                .tabs
+                .by_session(&item.proof.successor_id, |t| {
+                    t.term.running() || t.stream.as_ref().is_some_and(|st| st.waiting.is_some())
+                })
+                .is_some()
+                && item.proof.successor_file.is_file()
+                && !claude_switch_core::handed_over::prompt_delivered(
+                    &item.proof.successor_file,
+                    &item.proof.expected_prompt_digest,
+                );
+            if successor_answering {
+                self.compact.left_deletes.push(item);
+                continue;
+            }
+            if self.original_unchanged(&item.id, item.stamp) {
+                let canonical =
+                    self.by_id.get(&item.id).and_then(|&i| std::fs::canonicalize(&self.sessions[i].file).ok());
+                let guard = crate::delete::DeleteGuard {
+                    canonical,
+                    coverage: Some(item.stamp),
+                    handover_proof: Some(item.proof),
+                    ..Default::default()
+                };
                 self.start_delete_guarded(
                     std::time::Instant::now(),
-                    &id,
-                    name,
+                    &item.id,
+                    item.name,
                     true,
                     Some("The handover session started."),
                     guard,
@@ -721,7 +783,7 @@ impl AppState {
             } else {
                 self.report_delete(
                     std::time::Instant::now(),
-                    &name,
+                    &item.name,
                     crate::delete::Deleted::Kept("the original has turns the handover does not cover.".into()),
                     Some("The handover session started."),
                 );

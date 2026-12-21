@@ -361,21 +361,94 @@ pub fn is_uncertain_rule(pattern: &str) -> bool {
     is_uncertain_rule_with_kind(pattern, CommandMatch::Prefix)
 }
 
-/// Like [`is_uncertain_rule`], taking the stored [`CommandMatch`]:
-/// - Unparseable shell quoting (`shlex::split == None`) is ALWAYS uncertain (never whitespace-split).
-/// - Unconstrained runners (`runs_anything`) are ALWAYS uncertain even if marked `Exact`.
-/// - Explicitly approved `Exact` commands (including 1-word unknown tools like `my-tool`) are safe
-///   because they only match verbatim with zero extra arguments.
-/// - Legacy/Prefix bare 1-word unknown commands are uncertain and switched off for review.
-pub fn is_uncertain_rule_with_kind(pattern: &str, kind: CommandMatch) -> bool {
-    let Some(words) = split_strict(pattern) else { return true };
-    if words.is_empty() || runs_anything(pattern) {
+/// Flags on runners that execute code, open interactive/login shells, or read stdin when no
+/// non-flag target follows them (so flag-only invocations containing them stay rejected even as
+/// `CommandMatch::Exact`, whereas safe flag-only invocations like `python -VV`,
+/// `bash --norc --version`, or `node --v8-options` can be saved as exact rules — review-4 item 9).
+const EXEC_OR_INTERACTIVE_FLAGS: &[&str] = &[
+    "-",
+    "--",
+    "-c",
+    "-e",
+    "--eval",
+    "-p",
+    "--print",
+    "-m",
+    "-s",
+    "-i",
+    "-l",
+    "--login",
+    "--interactive",
+    "-f",
+    "-r",
+    "-x",
+    "-command",
+    "--command",
+    "-encodedcommand",
+    "-enc",
+    "-file",
+    "/c",
+    "/k",
+    "-noexit",
+    "-stdin",
+    "--stdin",
+    "-ic",
+    "-ci",
+    "-lc",
+    "-cl",
+    "-sc",
+    "-cs",
+    "-ec",
+    "-ce",
+];
+
+fn flag_only_runner_is_unsafe(args: &[String]) -> bool {
+    if args.is_empty() {
         return true;
     }
-    if kind == CommandMatch::Exact {
-        return false;
+    args.iter().any(|w| {
+        let low = w.to_ascii_lowercase();
+        EXEC_OR_INTERACTIVE_FLAGS.contains(&low.as_str())
+    })
+}
+
+/// Like [`is_uncertain_rule`], taking the stored [`CommandMatch`]:
+/// - Unparseable shell quoting (`shlex::split == None`) is ALWAYS uncertain (never whitespace-split).
+/// - For `CommandMatch::Exact`, the rule only ever matches verbatim (`words.len() == rule.len()`),
+///   so bare runners (`python`), bare runner subcommands (`uv run`), and flag-only execution/stdin
+///   runner invocations (`bash -c`, `powershell -NoProfile -Command`, `python -i`) are rejected,
+///   while safe flag-only commands (`python -VV`, `bash --norc --version`, `node --v8-options`)
+///   and exact unknown commands (`my-tool`) are permitted.
+/// - For `CommandMatch::Prefix`, unconstrained runners (`runs_anything`) and bare 1-word unknown
+///   commands are uncertain and switched off for review.
+pub fn is_uncertain_rule_with_kind(pattern: &str, kind: CommandMatch) -> bool {
+    let Some(words) = split_strict(pattern) else { return true };
+    if words.is_empty() {
+        return true;
     }
     let prog = program_name(&words[0]);
+    if kind == CommandMatch::Exact {
+        if RUNNERS.contains(&prog.as_str()) {
+            let args = &words[1..];
+            if args.iter().all(|w| w.starts_with('-') || w.starts_with('/')) {
+                return flag_only_runner_is_unsafe(args);
+            }
+            return false;
+        }
+        if let Some(sub) = words.get(1)
+            && RUNNER_SUBCOMMANDS.iter().any(|(p, s)| *p == prog && *s == sub.to_ascii_lowercase())
+        {
+            let args = &words[2..];
+            if args.iter().all(|w| w.starts_with('-') || w.starts_with('/')) {
+                return flag_only_runner_is_unsafe(args);
+            }
+            return false;
+        }
+        return false;
+    }
+    if runs_anything(pattern) {
+        return true;
+    }
     words.len() == 1 && !SAFE_ONE_WORD.contains(&prog.as_str()) && !is_powershell_cmdlet(&words[0])
 }
 
@@ -1364,5 +1437,55 @@ mod tests {
         assert!(ok("src/x.rs"));
         assert!(!ok(".mcp.json") && !ok(".claude/commands/x.md") && !ok(".Claude/agents/a.md"));
         assert!(!ok(".agents/skills/x/SKILL.md") && ok(".agentsx/y.md"));
+    }
+
+    #[test]
+    fn r4_item9_exact_flag_only_commands_like_python_vv_saved_and_matched_exact() {
+        let cwd = dir("r4-item9-exact-flags");
+        for cmd in ["python -VV", "python --version", "bash --norc --version", "node --v8-options", "uv run --help"] {
+            assert_eq!(
+                Rules::would_save_with_kind(&cwd, Shell::Bash, "Bash", &bash_call(cmd)),
+                vec![(cmd.to_owned(), CommandMatch::Exact)],
+                "{cmd} must be saveable as an exact rule"
+            );
+            assert!(
+                !is_uncertain_rule_with_kind(cmd, CommandMatch::Exact),
+                "{cmd} with CommandMatch::Exact must not be uncertain"
+            );
+        }
+        let (loaded, uncertain) = Rules::new_checked_with_kind(
+            &[
+                ("python -VV".into(), CommandMatch::Exact),
+                ("bash --norc --version".into(), CommandMatch::Exact),
+                ("python".into(), CommandMatch::Exact),
+                ("bash -c".into(), CommandMatch::Exact),
+                ("powershell -NoProfile -Command".into(), CommandMatch::Exact),
+                ("python -i".into(), CommandMatch::Exact),
+                ("uv run".into(), CommandMatch::Exact),
+            ],
+            &[],
+            false,
+        );
+        assert_eq!(
+            uncertain,
+            vec![
+                "python".to_owned(),
+                "bash -c".to_owned(),
+                "powershell -NoProfile -Command".to_owned(),
+                "python -i".to_owned(),
+                "uv run".to_owned(),
+            ],
+            "bare runners and exec/interactive flag-only runners must remain rejected"
+        );
+        assert!(loaded.allows(&cwd, Shell::Bash, "Bash", &bash_call("python -VV")));
+        assert!(loaded.allows(&cwd, Shell::Bash, "Bash", &bash_call("bash --norc --version")));
+        assert!(
+            !loaded.allows(&cwd, Shell::Bash, "Bash", &bash_call("python -VV evil.py")),
+            "exact flag-only runner rule must NEVER allow trailing script arguments"
+        );
+        assert!(
+            !loaded.allows(&cwd, Shell::Bash, "Bash", &bash_call("python -VV -c 'import os'")),
+            "exact flag-only runner rule must NEVER allow extra flags"
+        );
     }
 }

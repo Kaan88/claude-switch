@@ -1242,9 +1242,32 @@ fn an_adopted_account_copy_deletes_the_original_only_as_it_was_checked() {
 /// runs it, silently, and goes once none does.
 #[test]
 fn a_new_tab_handovers_original_waits_until_no_tab_runs_it() {
+    let make_proof = |r: &Real| {
+        let succ_file = r.transcript.with_file_name(format!("{NEW}.jsonl"));
+        let prompt = "## Goal\n\nContinue.";
+        put(
+            &succ_file,
+            &format!(
+                "{}\n{}\n",
+                serde_json::json!({"type": "user", "sessionId": NEW, "message": {"role": "user", "content": prompt}}),
+                serde_json::json!({"type": "assistant", "sessionId": NEW, "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "Continuing."}]}}),
+            ),
+        );
+        let len = std::fs::metadata(&r.transcript).unwrap().len();
+        let coverage = claude_switch_core::handed_over::Coverage::capture(&r.transcript, len, NEW, false)
+            .unwrap()
+            .for_prompt(prompt);
+        crate::delete::HandoverDeleteProof {
+            coverage,
+            successor_id: NEW.into(),
+            successor_file: succ_file,
+            expected_prompt_digest: claude_switch_core::handed_over::prompt_digest(prompt),
+        }
+    };
     let mut r = real("left-delete");
     let stamp = crate::auto_handover::stamp(&r.transcript).unwrap();
-    r.st.compact.left_deletes.push((ID.into(), "Old".into(), stamp));
+    let proof = make_proof(&r);
+    r.st.compact.left_deletes.push(crate::compact_open::LeftDelete { id: ID.into(), name: "Old".into(), stamp, proof });
     r.st.running_ids.insert(ID.into());
     assert!(!r.st.delete_left_originals());
     r.kept();
@@ -1255,7 +1278,13 @@ fn a_new_tab_handovers_original_waits_until_no_tab_runs_it() {
     assert!(r.st.compact.left_deletes.is_empty());
     // One with a turn past what the summary covered is kept.
     let mut r = real("left-delete-changed");
-    r.st.compact.left_deletes.push((ID.into(), "Old".into(), crate::auto_handover::Stamp::covered_to(1)));
+    let proof2 = make_proof(&r);
+    r.st.compact.left_deletes.push(crate::compact_open::LeftDelete {
+        id: ID.into(),
+        name: "Old".into(),
+        stamp: crate::auto_handover::Stamp::covered_to(1),
+        proof: proof2,
+    });
     assert!(r.st.delete_left_originals());
     r.kept();
 }

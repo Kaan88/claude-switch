@@ -57,7 +57,7 @@ pub use autosave::{Autosave, REREAD, TAKE_OVER};
 pub use drawing::draw_toasts;
 
 /// Saved state of a native OpenCode chat tab.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct OpenCodeChatRow {
     requests: crate::attention::RequestMarks,
     session: Option<String>,
@@ -613,6 +613,53 @@ impl Entry {
         offered: u8,
     ) -> Self {
         Self { native: Some(native), native_requests: requests, offered, ..Self::opencode(cwd, active) }
+    }
+
+    /// Updates a saved native row's draft and unsent messages to match the live composer state
+    /// captured before handling an opening outcome (B3). Clears `opencode_chat` when both are
+    /// empty so an intentionally emptied draft stays empty.
+    pub(crate) fn set_native_work(
+        &mut self,
+        draft: Option<DraftText>,
+        unsent: Vec<crate::opencode_chat::types::Unsent>,
+    ) {
+        let draft = draft.filter(DraftText::has_content);
+        if draft.is_none() && unsent.is_empty() {
+            self.opencode_chat = None;
+            return;
+        }
+        let mut chat = self.opencode_chat.take().unwrap_or_default();
+        chat.draft = draft;
+        chat.unsent = unsent;
+        self.opencode_chat = Some(chat);
+    }
+
+    /// Builds a recovery entry for a non-restore open/move that accumulated text or attachments
+    /// while "Opening" was displayed before failing or being cancelled (B3).
+    pub(crate) fn native_draft_recovery(
+        cwd: PathBuf,
+        session: String,
+        file: Option<PathBuf>,
+        template: Option<crate::native_chat_tab::NativeTab>,
+        draft: Option<DraftText>,
+        unsent: Vec<crate::opencode_chat::types::Unsent>,
+    ) -> Self {
+        let native = template.unwrap_or(crate::native_chat_tab::NativeTab {
+            scheduled: None,
+            session,
+            endpoint: String::new(),
+            model: String::new(),
+            edits: false,
+            effort: None,
+            auto: false,
+            network: false,
+        });
+        let mut entry = Self::native(cwd.clone(), false, native, Default::default(), 0);
+        entry.native_has_history = Some(file.is_some());
+        entry.native_history_file = file;
+        entry.native_folder_id = claude_switch_core::config::permission_folder_key(&cwd);
+        entry.set_native_work(draft, unsent);
+        entry
     }
 
     fn opencode_chat(cwd: PathBuf, active: bool, chat: OpenCodeChatRow, offered: u8) -> Self {

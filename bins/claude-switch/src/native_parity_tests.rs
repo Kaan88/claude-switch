@@ -1855,6 +1855,7 @@ fn b17_recorded_endpoint_reopens_exact_service_and_ambiguous_or_repointed_histor
     // Picking the 2nd candidate (SecondProvider) opens on SecondProvider explicitly.
     st.menu = None;
     st.choose_native_endpoint(crate::native_chat_tab::NATIVE_ENDPOINT_BASE + 1);
+    st.drain_native_open_jobs();
     let chosen_tab = st.native_tab_of(id_legacy).expect("explicitly chosen endpoint opens tab");
     assert_eq!(chosen_tab.native.as_ref().unwrap().endpoint, "SecondProvider");
     let chosen_id = chosen_tab.id;
@@ -2800,8 +2801,10 @@ fn cause_c_blocker10_blocker12_restore_old_saved_tab_after_move_and_url_path_cas
         st.menu.as_ref().is_some_and(|(k, _)| *k == crate::state::MenuKind::NativeEndpoint),
         "repointed path-case endpoint on closed move must open NativeEndpoint picker"
     );
-    // Picking the endpoint completes the closed move!
+    // Picking the endpoint completes the closed move through the same worker opener (review-4 item 4)!
     st.choose_native_endpoint(crate::native_chat_tab::NATIVE_ENDPOINT_BASE);
+    assert_eq!(st.native_open_jobs.len(), 1, "picker must resume closed move via the unified worker opener");
+    st.drain_native_open_jobs();
     let moved_tab =
         st.native_tab_of(id).unwrap_or_else(|| panic!("picking endpoint completes closed move; info={:?}", st.info));
     assert_eq!(moved_tab.folder.as_deref(), Some(dir_a.as_path()));
@@ -2996,9 +2999,10 @@ fn step2_blocker1_competing_restored_tabs_wait_in_queue_and_cancel_keeps_draft()
         st.restore.kept_native_drafts()
     );
 
-    // Accept the second picker: second tab opens with its draft intact.
+    // Accept the second picker: second tab opens with its draft intact via the worker opener.
     st.menu = None;
     st.choose_native_endpoint(crate::native_chat_tab::NATIVE_ENDPOINT_BASE);
+    st.drain_native_open_jobs();
     assert!(st.pending_native_endpoints.is_empty());
     let opened = st.native_tab_of(&second_id).expect("second restored tab opened after choosing endpoint");
     assert_eq!(
@@ -3700,4 +3704,648 @@ fn step4_exact_command_match_kind_stored_and_honored_without_guessing() {
     // 3. Unparseable quoting is NEVER whitespace-split; it is rejected as uncertain!
     assert!(is_uncertain_rule_with_kind("cargo 'unterminated", NativeCommandMatch::Prefix));
     assert!(is_uncertain_rule_with_kind("cargo 'unterminated", NativeCommandMatch::Exact));
+}
+
+/// Review-4 B1: A session reopened by the worker shares its own `LiveRules` with `Live` (never a
+/// second detached copy), applies current Settings on publish, revoking "Allow all tools" makes
+/// the next tool call ask, and re-granting releases the waiting permission question automatically!
+#[test]
+fn r4_b1_worker_reopened_session_shares_rules_revokes_grant_and_releases_waiting_ask() {
+    use claude_switch_agent::fake::{self, Call, FakeModel, Tokens};
+
+    let (scratch, roots, mut st) = real_app("cs-r4-b1-shared-rules");
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let fake = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &["Writing a file."],
+            &[Call("call_w1", "Write", serde_json::json!({"file_path": "b1-check.txt", "content": "ok"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Wrote b1-check.txt."], &[], Tokens::default()),
+    ]);
+    let ep = config::Endpoint {
+        name: "B1GW".into(),
+        base_url: format!("{}/v1", fake.url),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "test-model".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    st.config.native_agent.endpoints.push(ep.clone());
+
+    let id = "ses_r4_b1_reopen";
+    write_production_native_transcript_for(&roots, &project, id, &[("Setup", "Ready")], "test-model", Some(&ep));
+    rescan(&mut st);
+
+    // 1. Grant "Allow all tools" for this folder in Settings BEFORE reopening.
+    let folder_id = config::permission_folder_key(&project).expect("folder identity");
+    st.config.native_agent.rules.push(config::NativeRule {
+        folder: Some(project.to_string_lossy().into_owned()),
+        folder_id: Some(folder_id),
+        kind: config::NativeRuleKind::AllTools,
+        pattern: "*".into(),
+        match_kind: config::NativeCommandMatch::Prefix,
+        fingerprint: None,
+        disabled: false,
+    });
+
+    // 2. Reopen through the real worker path (`open_native_session_sync` -> `start_native_open_job`).
+    let tab_id = st.open_native_session_sync(&project, id.into(), Some("test-model".into())).unwrap();
+    let session = st.native_session(tab_id).expect("live session");
+    assert!(
+        Arc::ptr_eq(&st.native_live_rules(tab_id).unwrap(), session.rules()),
+        "Live and Session MUST share the exact same Arc<LiveRules>"
+    );
+    assert!(session.rules().read().unwrap().all_tools, "grant from Settings must be active on reopen");
+
+    // 3. Revoke "Allow all tools" while the reopened tab is open.
+    st.toggle_native_all_tools(tab_id);
+    assert!(
+        !session.rules().read().unwrap().all_tools,
+        "revoking Allow all tools must immediately update the reopened session's own LiveRules"
+    );
+
+    // 4. Send a prompt whose model reply invokes `Write`: because the grant was revoked, it MUST ask!
+    let _ = session.send(claude_switch_agent::Prompt::from("Create b1-check.txt"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !session.is_asking() && Instant::now() < deadline {
+        st.drain_opencode_chats(Instant::now());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(session.is_asking(), "next tool call MUST ask for permission after revoking Allow all tools");
+    assert!(!project.join("b1-check.txt").exists(), "file must not be written before permission is granted");
+
+    // 5. Re-granting "Allow all tools" MUST release the waiting permission question automatically!
+    st.toggle_native_all_tools(tab_id);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while (!project.join("b1-check.txt").exists() || session.is_running() || session.is_asking())
+        && Instant::now() < deadline
+    {
+        st.drain_opencode_chats(Instant::now());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        project.join("b1-check.txt").is_file(),
+        "new grant must release the waiting question and allow the tool call to complete"
+    );
+    assert!(!session.is_asking() && !session.is_running());
+    st.close_tab_now(tab_id);
+}
+
+/// Review-4 B2: End-to-end Claude-to-Claude handover into a new tab with "Delete original"
+/// keeps the original transcript if the successor is deleted before the original's tab closes,
+/// and recycles the original when the successor stays intact and delivered.
+#[test]
+fn r4_b2_claude_new_tab_handover_keeps_original_when_successor_deleted_before_close() {
+    let (scratch, roots, mut st) = real_app("cs-r4-b2-claude-handover");
+    let bin = Arc::new(FolderBin::new(scratch.join("bin"), scratch.to_path_buf()));
+    st.source = Source::Real(roots.clone());
+    st.recycle = bin.clone();
+
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let claude_proj = roots.primary_cli_dir().join("projects").join("proj-b2");
+    std::fs::create_dir_all(&claude_proj).unwrap();
+
+    let orig_id = "11111111-1111-4111-8111-111111111111";
+    let succ_id = "22222222-2222-4222-8222-222222222222";
+    let orig_file = claude_proj.join(format!("{orig_id}.jsonl"));
+    let succ_file = claude_proj.join(format!("{succ_id}.jsonl"));
+    let prompt = "## Goal\n\nContinue B2 verification cleanly.";
+    let write_claude = |path: &Path, sid: &str, user_text: &str, reply: &str| {
+        let content = format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "type": "user",
+                "sessionId": sid,
+                "cwd": project.to_string_lossy(),
+                "timestamp": "2026-12-21T09:00:00Z",
+                "message": {"role": "user", "content": user_text}
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "sessionId": sid,
+                "cwd": project.to_string_lossy(),
+                "timestamp": "2026-12-21T09:00:05Z",
+                "message": {
+                    "role": "assistant",
+                    "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": reply}]
+                }
+            }),
+        );
+        std::fs::write(path, content).unwrap();
+    };
+    let rescan_with_running = |st: &mut AppState, running: &[&str]| {
+        let mut scan = st.source.scan(&st.config, &mut ScanCache::default());
+        for (idx, &sid) in running.iter().enumerate() {
+            scan.running.push(claude_switch_core::Running {
+                session_id: sid.into(),
+                pid: 900_000 + idx as u32,
+                app: claude_switch_core::App::Cli,
+                account: "main".into(),
+                cwd: project.clone(),
+                version: None,
+            });
+        }
+        st.apply_scan(scan);
+    };
+    write_claude(&orig_file, orig_id, "Original question", "Original answer");
+    rescan_with_running(&mut st, &[orig_id]);
+    assert!(st.by_id.contains_key(orig_id), "original Claude session must be scanned");
+
+    let orig_stamp = crate::auto_handover::stamp(&orig_file).unwrap();
+    let orig_len = std::fs::metadata(&orig_file).unwrap().len();
+    let coverage = claude_switch_core::handed_over::Coverage::capture(&orig_file, orig_len, succ_id, false)
+        .unwrap()
+        .for_prompt(prompt);
+
+    // Original tab is currently open/running when the new-tab handover launches, and marks
+    // record the handedOverTo link just as `open_handover` does.
+    assert!(st.marks.set_handed_over_to(orig_id, succ_id));
+    st.marks.save(&roots).unwrap();
+    st.compact.launched.insert(
+        succ_id.into(),
+        crate::compact_open::LaunchFollow {
+            tab: 99,
+            parent: orig_id.into(),
+            file: succ_file.clone(),
+            saved: None,
+            goal: claude_switch_core::goal::Handover::new(prompt, prompt.to_owned()),
+            coverage: Some(coverage),
+            delete: Some(("Original".into(), orig_stamp)),
+            earlier: None,
+            earlier_coverage: None,
+        },
+    );
+
+    // Successor arrives and answers -> apply_scan -> finish_launched_handovers records LeftDelete
+    // with proof, waiting because the original is still running.
+    write_claude(&succ_file, succ_id, prompt, "Continuing from handover.");
+    rescan_with_running(&mut st, &[orig_id]);
+    assert!(st.by_id.contains_key(succ_id), "successor Claude session must be scanned");
+    assert_eq!(st.compact.left_deletes.len(), 1, "original must wait in left_deletes while open");
+    assert!(orig_file.is_file(), "original stays while its tab is open");
+
+    // Delete the successor BEFORE the original's tab closes!
+    std::fs::remove_file(&succ_file).unwrap();
+    rescan_with_running(&mut st, &[orig_id]);
+
+    // Now the original's tab closes and deferred deletion runs: MUST REFUSE to delete original!
+    rescan_with_running(&mut st, &[]);
+    st.delete_left_originals();
+    drain_deletes(&mut st);
+    assert!(
+        orig_file.is_file(),
+        "original MUST stay on disk when successor was deleted before original tab closed (B2)"
+    );
+    assert!(bin.moved().is_empty(), "original MUST NOT be recycled when successor is gone");
+
+    // Sanity check: when a successor stays intact and answered, closing the original tab recycles it.
+    let orig2_id = "33333333-3333-4333-8333-333333333333";
+    let succ2_id = "44444444-4444-4444-8444-444444444444";
+    let orig2_file = claude_proj.join(format!("{orig2_id}.jsonl"));
+    let succ2_file = claude_proj.join(format!("{succ2_id}.jsonl"));
+    write_claude(&orig2_file, orig2_id, "Second original", "Second answer");
+    rescan_with_running(&mut st, &[orig2_id]);
+    let orig2_stamp = crate::auto_handover::stamp(&orig2_file).unwrap();
+    let orig2_len = std::fs::metadata(&orig2_file).unwrap().len();
+    let cov2 = claude_switch_core::handed_over::Coverage::capture(&orig2_file, orig2_len, succ2_id, false)
+        .unwrap()
+        .for_prompt(prompt);
+    assert!(st.marks.set_handed_over_to(orig2_id, succ2_id));
+    st.marks.save(&roots).unwrap();
+    st.compact.launched.insert(
+        succ2_id.into(),
+        crate::compact_open::LaunchFollow {
+            tab: 100,
+            parent: orig2_id.into(),
+            file: succ2_file.clone(),
+            saved: None,
+            goal: claude_switch_core::goal::Handover::new(prompt, prompt.to_owned()),
+            coverage: Some(cov2),
+            delete: Some(("Original 2".into(), orig2_stamp)),
+            earlier: None,
+            earlier_coverage: None,
+        },
+    );
+    write_claude(&succ2_file, succ2_id, prompt, "Continuing second handover.");
+    rescan_with_running(&mut st, &[orig2_id]);
+    assert_eq!(st.compact.left_deletes.len(), 1);
+    rescan_with_running(&mut st, &[]);
+    st.delete_left_originals();
+    drain_deletes(&mut st);
+    assert!(!orig2_file.exists(), "intact delivered successor allows original to be recycled once closed");
+    assert_eq!(bin.moved().len(), 1);
+}
+
+/// Review-4 B3 & Item 6: Everything typed or attached while "Opening" is shown survives every
+/// outcome (ready, endpoint question, refusal, cancel), an intentionally emptied draft stays
+/// empty, and the endpoint question names both the session title and folder.
+#[test]
+fn r4_b3_and_item6_opening_draft_survives_all_outcomes_clear_stays_empty_and_picker_names_title_folder() {
+    use mdshared_ui::host::KeyPress;
+    use mdshared_ui::keys::{KeyName, Mods};
+
+    let (scratch, roots, mut st) = real_app("cs-r4-b3-opening-draft");
+    let project = scratch.join("alpha-workspace");
+    std::fs::create_dir_all(&project).unwrap();
+    let ep1 = config::Endpoint {
+        name: "AlphaGW".into(),
+        base_url: "http://127.0.0.1:19801".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "shared-model".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    let ep2 = config::Endpoint {
+        name: "BetaGW".into(),
+        base_url: "http://127.0.0.1:19802".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "shared-model".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    st.config.native_agent.endpoints.push(ep1.clone());
+    st.config.native_agent.endpoints.push(ep2.clone());
+
+    // 1. Ambiguous legacy session with a custom title: type & attach a large paste while "Opening",
+    //    hit AskEndpoint -> verify Item 6 header names title AND folder -> pick endpoint -> text
+    //    and paste survive into the opened tab!
+    let id_ask = "ses_r4_b3_ask";
+    let file_ask = write_production_native_transcript(&roots, &project, id_ask, &[("Init", "Ok")], "shared-model");
+    st.marks.rename(id_ask, &file_ask, "Release Checklist");
+    st.marks.save(&roots).unwrap();
+    rescan(&mut st);
+
+    let placeholder_id = st
+        .start_native_open_job(
+            id_ask.into(),
+            &project,
+            Some(file_ask.clone()),
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            Some("shared-model".into()),
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Default::default(),
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+    // User types + attaches a long paste while the tab is still in "Opening" state.
+    {
+        let pane = st.tabs.get_mut(placeholder_id).unwrap().opencode_chat.as_mut().unwrap();
+        let now = Instant::now();
+        pane.text(now, "Typed while opening ");
+        let long_paste = "line\n".repeat(12);
+        pane.paste(now, &long_paste, None);
+    }
+    st.drain_native_open_jobs();
+    let Some((MenuKind::NativeEndpoint, menu)) = &st.menu else {
+        panic!("expected NativeEndpoint picker");
+    };
+    let header = menu.items.first().map(|i| i.label.as_str()).unwrap_or_default();
+    assert!(
+        header.contains("Release Checklist") && header.contains("alpha-workspace"),
+        "Item 6: endpoint picker header must name both session title and folder, got: {header:?}"
+    );
+    st.menu = None;
+    st.choose_native_endpoint(crate::native_chat_tab::NATIVE_ENDPOINT_BASE);
+    st.drain_native_open_jobs();
+    let opened = st.native_tab_of(id_ask).expect("opened after endpoint choice");
+    let final_draft =
+        opened.opencode_chat.as_ref().and_then(|p| p.draft()).expect("draft survived AskEndpoint -> Ready");
+    assert!(
+        final_draft.prompt.full.contains("Typed while opening") && final_draft.prompt.full.contains("line\nline"),
+        "typed text and pasted block must survive AskEndpoint -> Ready, got: {:?}",
+        final_draft.prompt.full
+    );
+    let opened_id = opened.id;
+    st.close_tab_now(opened_id);
+
+    // 2. Type while "Opening" -> AskEndpoint -> Cancel -> typed text survives in kept_native_drafts!
+    let placeholder_cancel = st
+        .start_native_open_job(
+            id_ask.into(),
+            &project,
+            Some(file_ask.clone()),
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            Some("shared-model".into()),
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Default::default(),
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+    st.tabs.get_mut(placeholder_cancel).unwrap().opencode_chat.as_mut().unwrap().text(Instant::now(), "Keep on cancel");
+    st.drain_native_open_jobs();
+    assert!(matches!(st.menu, Some((MenuKind::NativeEndpoint, _))));
+    st.menu = None;
+    st.cancel_native_endpoint_picker();
+    assert!(
+        st.restore.kept_native_drafts().iter().any(|(sid, d)| sid == id_ask && d.as_deref() == Some("Keep on cancel")),
+        "draft typed while Opening must survive picker cancellation: {:?}",
+        st.restore.kept_native_drafts()
+    );
+
+    // 3. Type while "Opening" -> Refused (corrupt file) -> typed text survives in kept_native_drafts!
+    let id_corrupt = "ses_r4_b3_corrupt";
+    let file_corrupt = config::native_history(&roots, &project, id_corrupt);
+    std::fs::create_dir_all(file_corrupt.parent().unwrap()).unwrap();
+    std::fs::write(&file_corrupt, "{broken json line\n").unwrap();
+    let placeholder_refuse = st
+        .start_native_open_job(
+            id_corrupt.into(),
+            &project,
+            Some(file_corrupt),
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            Some("shared-model".into()),
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Default::default(),
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+    st.tabs
+        .get_mut(placeholder_refuse)
+        .unwrap()
+        .opencode_chat
+        .as_mut()
+        .unwrap()
+        .text(Instant::now(), "Keep on refusal");
+    st.drain_native_open_jobs();
+    assert!(st.native_tab_of(id_corrupt).is_none(), "corrupt file must be refused");
+    assert!(
+        st.restore
+            .kept_native_drafts()
+            .iter()
+            .any(|(sid, d)| sid == id_corrupt && d.as_deref() == Some("Keep on refusal")),
+        "draft typed while Opening must survive refusal: {:?}",
+        st.restore.kept_native_drafts()
+    );
+
+    // 4. Draft the user EMPTIED while "Opening" stays empty on Ready (does NOT revert to saved draft)!
+    let id_clear = "ses_r4_b3_clear";
+    let file_clear = write_production_native_transcript_for(
+        &roots,
+        &project,
+        id_clear,
+        &[("Hello", "World")],
+        "shared-model",
+        Some(&ep1),
+    );
+    rescan(&mut st);
+    let placeholder_clear = st
+        .start_native_open_job(
+            id_clear.into(),
+            &project,
+            Some(file_clear),
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            Some("shared-model".into()),
+            None,
+            None,
+            None,
+            Some(crate::opencode_chat::types::DraftText::from("Old saved draft")),
+            Vec::new(),
+            Default::default(),
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+    {
+        let pane = st.tabs.get_mut(placeholder_clear).unwrap().opencode_chat.as_mut().unwrap();
+        let now = Instant::now();
+        pane.focus(now, true);
+        // Select all (Ctrl+A) and Backspace to empty the draft while "Opening".
+        pane.key(
+            now,
+            &KeyPress {
+                name: Some(KeyName::Char('a')),
+                text: None,
+                mods: Mods { ctrl: true, ..Mods::default() },
+                repeat: false,
+            },
+        );
+        pane.key(now, &KeyPress { name: Some(KeyName::Backspace), text: None, mods: Mods::default(), repeat: false });
+        assert!(pane.draft().is_none(), "placeholder draft should be empty after Ctrl+A + Backspace");
+    }
+    st.drain_native_open_jobs();
+    let cleared_tab = st.native_tab_of(id_clear).expect("cleared tab opened");
+    assert!(
+        cleared_tab.opencode_chat.as_ref().and_then(|p| p.draft()).is_none(),
+        "a draft the user emptied while Opening MUST stay empty after Ready"
+    );
+    let cleared_id = cleared_tab.id;
+    st.close_tab_now(cleared_id);
+}
+
+/// Review-4 Item 5: An unrelated accepted prompt does NOT settle a pending handover or copy its
+/// goal; only the handover's own submission ID settles it, and the acceptance survives an in-place
+/// tab replacement (`ModelSwitch`).
+#[test]
+fn r4_item5_unrelated_prompt_does_not_settle_handover_and_acceptance_survives_replace() {
+    let (scratch, roots, mut st) = real_app("cs-r4-item5-handover-sub-id");
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let ep = config::Endpoint {
+        name: "Item5GW".into(),
+        base_url: "http://127.0.0.1:19805".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![
+            config::NativeModel { id: "model-a".into(), ..Default::default() },
+            config::NativeModel { id: "model-b".into(), ..Default::default() },
+        ],
+        ..Default::default()
+    };
+    st.config.native_agent.endpoints.push(ep.clone());
+
+    let src_id = "ses_r4_item5_src";
+    write_production_native_transcript_for(&roots, &project, src_id, &[("Start", "Done")], "model-a", Some(&ep));
+    rescan(&mut st);
+    let src_tab = st.open_native_session_sync(&project, src_id.into(), Some("model-a".into())).unwrap();
+    st.set_native_goal(src_tab, "Ship review 4 cleanly");
+    let src_session = st.sessions[st.by_id[src_id]].clone();
+    let saved_doc = crate::compact_open::keep(&roots, src_id, "## Goal\n\nShip review 4.", None).unwrap();
+
+    let dst_tab = st
+        .continue_in_native_target(
+            &src_session,
+            "## Goal\n\nShip review 4.",
+            Some(("Item5GW".into(), "model-a".into())),
+            Some("Item5 Dest"),
+            Some(saved_doc.clone()),
+        )
+        .unwrap();
+    let dst_id = st.tabs.get(dst_tab).unwrap().native.as_ref().unwrap().session.clone();
+    // Let the destination tab's Preparing worker attach its live Session before switching models
+    // (without running autosave_drain, so the armed handover does not auto-dispatch yet).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while st.native_session(dst_tab).is_none() && Instant::now() < deadline {
+        st.drain_opencode_chats(Instant::now());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(st.native_session(dst_tab).is_some(), "destination session should be ready");
+    let sub_id = st
+        .compact
+        .pending_native_handovers
+        .get(&dst_id)
+        .and_then(|p| p.submission_id.clone())
+        .expect("pending handover must capture its own submission id");
+
+    // 1. An unrelated accepted prompt ID must NOT settle the handover or touch the goal!
+    st.native_meter(dst_tab).unwrap().accepted_sends.lock().unwrap().push("msg_unrelated_prompt".into());
+    st.check_native_points(Instant::now());
+    assert!(st.compact.pending_native_handovers.contains_key(&dst_id), "unrelated prompt must not settle handover");
+    assert!(st.marks.goal(&dst_id).is_none(), "unrelated prompt must not copy goal");
+    assert!(st.native_goal_active(src_tab), "unrelated prompt must not pause source goal");
+
+    // 2. Handover's OWN submission ID accepted right before an in-place ModelSwitch replacement:
+    //    the acceptance event MUST survive `replace_native_tab` / `Meter::transfer_to` and settle!
+    st.native_meter(dst_tab).unwrap().accepted_sends.lock().unwrap().push(sub_id);
+    st.switch_native_model(
+        dst_tab,
+        crate::opencode_chat::types::ModelRef { provider: "Item5GW".into(), id: "model-b".into(), variant: None },
+    )
+    .unwrap();
+    st.check_native_points(Instant::now());
+    assert!(!st.compact.pending_native_handovers.contains_key(&dst_id), "handover settled after surviving replace");
+    assert_eq!(st.marks.goal(&dst_id), Some("Ship review 4 cleanly"), "goal copied after surviving replace");
+    assert!(!st.native_goal_active(src_tab), "source goal paused once handover's own submission settled");
+    assert!(claude_switch_core::compact::unopened(&roots).unwrap().is_empty(), "saved handover settled");
+
+    st.close_tab_now(dst_tab);
+    st.close_tab_now(src_tab);
+}
+
+/// Review-4 Item 7: An older legacy `pendingPinFile` reservation on a native handover successor
+/// is cleared cleanly without moving the pin away from the original.
+#[test]
+fn r4_item7_legacy_native_pending_pin_cleared_without_moving_pin() {
+    let (scratch, roots, mut st) = real_app("cs-r4-item7-legacy-pin");
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let ep = config::Endpoint {
+        name: "PinGW".into(),
+        base_url: "http://127.0.0.1:19807".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "test-model".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    st.config.native_agent.endpoints.push(ep.clone());
+
+    let orig_id = "ses_r4_item7_orig";
+    let succ_id = "ses_r4_item7_succ";
+    let orig_file =
+        write_production_native_transcript_for(&roots, &project, orig_id, &[("Old", "Reply")], "test-model", Some(&ep));
+    let succ_file = write_production_native_transcript_for(
+        &roots,
+        &project,
+        succ_id,
+        &[("Handover", "Answer")],
+        "test-model",
+        Some(&ep),
+    );
+    st.marks.pin(orig_id, &orig_file, true);
+    assert!(st.marks.set_parent(succ_id, orig_id));
+    assert!(st.marks.set_handed_over_to(orig_id, succ_id));
+    // Simulate a legacy pendingPinFile written by an earlier build.
+    assert!(st.marks.await_handover_pin(succ_id, &succ_file));
+    st.marks.save(&roots).unwrap();
+
+    rescan(&mut st);
+    st.finish_launched_handovers();
+
+    assert!(!st.marks.has_pending_handover_pin(succ_id), "legacy pendingPinFile reservation must be cleared");
+    assert!(st.marks.pinned(orig_id), "original must stay pinned");
+    assert!(!st.marks.pinned(succ_id), "pin must NOT be moved onto the native handover successor");
+}
+
+/// Review-4 Item 8: Session-only grants (`session_all_tools`, `session_only_rules`) are written
+/// into the replacement session's `LiveRules` inside `replace_native_tab` BEFORE the replaced
+/// session can run (without waiting for a later `sync_native_rules` pass).
+#[test]
+fn r4_item8_session_only_grants_active_before_replaced_session_runs() {
+    use claude_switch_agent::command_safety::Shell;
+
+    let (scratch, roots, mut st) = real_app("cs-r4-item8-session-grants");
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let ep = config::Endpoint {
+        name: "GrantGW".into(),
+        base_url: "http://127.0.0.1:19808".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![
+            config::NativeModel { id: "model-1".into(), ..Default::default() },
+            config::NativeModel { id: "model-2".into(), ..Default::default() },
+        ],
+        ..Default::default()
+    };
+    st.config.native_agent.endpoints.push(ep.clone());
+    let id = "ses_r4_item8";
+    write_production_native_transcript_for(&roots, &project, id, &[("Hi", "Hello")], "model-1", Some(&ep));
+    rescan(&mut st);
+
+    let tab_id = st.open_native_session_sync(&project, id.into(), Some("model-1".into())).unwrap();
+    // Remove folder temporarily so toggle_native_all_tools and Always record session-only grants,
+    // then recreate so switch_native_model can replace the tab cleanly in place.
+    std::fs::remove_dir_all(&project).unwrap();
+    st.toggle_native_all_tools(tab_id);
+    st.native_meter(tab_id).unwrap().always.lock().unwrap().push((
+        config::NativeRuleKind::Command,
+        vec![("cargo check".into(), config::NativeCommandMatch::Prefix)],
+        None,
+    ));
+    st.check_native_points(Instant::now());
+    assert!(st.config.native_agent.rules.is_empty(), "grants must be session-only");
+    std::fs::create_dir_all(&project).unwrap();
+
+    // Replace the tab via ModelSwitch and check the replacement session's OWN LiveRules
+    // IMMEDIATELY (before any separate sync_native_rules call!).
+    st.switch_native_model(
+        tab_id,
+        crate::opencode_chat::types::ModelRef { provider: "GrantGW".into(), id: "model-2".into(), variant: None },
+    )
+    .unwrap();
+    let replaced_session = st.native_session(tab_id).expect("replaced session");
+    let rules = replaced_session.rules().read().unwrap();
+    assert!(rules.all_tools, "session_all_tools must already be active on replacement session before it can run");
+    assert!(
+        rules.allows(&project, Shell::Bash, "Bash", &serde_json::json!({"command": "cargo check --workspace"})),
+        "session_only_rules must already be active on replacement session before it can run"
+    );
+    drop(rules);
+    st.close_tab_now(tab_id);
 }
