@@ -701,7 +701,7 @@ impl History {
             output.sync_all()
         })();
         drop(output);
-        let result = result.and_then(|()| publish_new_file(&temporary, target, std::fs::hard_link));
+        let result = result.and_then(|()| publish_new_file(&temporary, target, |a, b| std::fs::hard_link(a, b)));
         let _ = std::fs::remove_file(temporary);
         result
     }
@@ -763,10 +763,6 @@ impl History {
     }
 
     /// The exact file path owned by this `History`.
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
     /// True when this `History` holds a real OS exclusive writer lock (not read-only, closed,
     /// or the unsupported-filesystem fallback).
     pub fn has_exclusive_lock(&self) -> bool {

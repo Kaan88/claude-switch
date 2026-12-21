@@ -1215,8 +1215,10 @@ mod tests {
             );
             let rule = Rule {
                 folder: Some(upper.to_str().unwrap().into()),
+                folder_id: permission_folder_key(&upper),
                 kind: RuleKind::AllTools,
                 pattern: "*".into(),
+                match_kind: CommandMatch::Prefix,
                 fingerprint: None,
                 disabled: false,
             };
