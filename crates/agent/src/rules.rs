@@ -706,7 +706,7 @@ impl Rules {
             && ((cfg!(windows) && self.auto) || !Rules { auto: false, ..self.clone() }.allows(cwd, shell, name, input))
     }
 
-    fn matches_outside_command(&self, shell: Shell, checked: &command_safety::Check) -> bool {
+    fn matches_outside_command(&self, shell: Shell, checked: &command_safety::Checked) -> bool {
         if checked.dangerous {
             return false;
         }
@@ -982,8 +982,9 @@ impl Rules {
                 if let Some(prot) = path_policy::match_protected_relative(&rel) {
                     return Some(format!("Writes to a protected file ({prot})."));
                 }
+                let rel_slash = rel.to_string_lossy().replace('\\', "/");
                 if path_policy::matches_git_pointer_target(&root, &path_policy::resolve_path(&root, &rel))
-                    || is_protected_write_rel(&root, &rel, self.auto)
+                    || is_protected_write_rel(&root, &rel_slash, self.auto)
                 {
                     return Some("Writes to a protected file (.git).".into());
                 }
