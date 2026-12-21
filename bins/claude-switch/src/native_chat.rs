@@ -180,44 +180,44 @@ impl Meter {
     pub(crate) fn transfer_to(&self, next: &Self, kind: ReplaceKind) {
         use std::sync::atomic::Ordering;
         let Self {
-            limit,                  // carried on McpRestart/FolderMove; dropped on ModelSwitch/Handover/Clear
-            goal,                   // carried on ModelSwitch/McpRestart/FolderMove (with switched reviewer); dropped on Handover/Clear
-            title_waits,            // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
-            prompt_suggestions: _,  // set from current chat preference on next
-            suggest_waits,          // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
-            writer,                 // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
-            endpoint_changed: _,    // dropped: recomputed for the new Live's bound endpoint
-            history_changed: _,     // dropped: verified fresh by prepare_history_read
-            tokens,                 // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
-            full: _,                // dropped: re-evaluated on the new model's context window
-            lowered_window: _,      // recorded against the original endpoint/model before replacement; recomputed on next
-            window_version: _,      // starts fresh for destination endpoint/model
-            window_override: _,     // recomputed from destination settings
-            idle: _,                // dropped: recomputed on the new pane's first drain
-            opened_for_switch: _,   // dropped: startup deferral flag for the replaced Preparing port
-            jobs: _,                // carried inside Session::reopen_file for ModelSwitch; waited for on FolderMove/Handover
-            writing: _,             // waited for on switches/handovers; dropped on Clear
-            handover_waiting: _,    // waited for on switches/handovers; dropped on Clear
-            accepted_sends,         // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
-            always,                 // carried defensively (keep_native_always drains beforehand; dropped on FolderMove)
-            rules_changed: _,       // dropped: recomputed for the replacement tab's folder & rules
-            switch,                 // carried on non-Clear replacements and synced onto next.session()
-            selection_invalid,      // carried on non-Clear replacements and synced onto next.session()
-            opened: _,              // dropped: next holds the destination endpoint
-            destinations,           // carried when pending_switch is Some so Settings replacements invalidate it
-            switch_key,             // carried on non-Clear replacements with switch
-            switch_sends,           // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
-            allow_mcp,              // carried on same-folder replacements; dropped on FolderMove
-            mcp_waiting: _,         // rebuilt for the destination folder on next
-            compact,                // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
-            session: _,             // dropped: old session is closed by reopen_file/handover_to/Clear
-            opening_keys: _,        // dropped: already protected on old session and merged into file redactor
-            pending_mcp: _,         // rebuilt from current settings for destination folder on next
-            pending_search: _,      // rebuilt from current settings on next
-            idle_since,             // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
-            compacted: _,           // waited for on switches/handovers; dropped on Clear
-            compaction_outcome: _,  // waited for on switches/handovers; dropped on Clear
-            notices: _,             // carried on ModelSwitch/McpRestart via inherit_notices in native_pane_full_mode
+            limit,                 // carried on McpRestart/FolderMove; dropped on ModelSwitch/Handover/Clear
+            goal, // carried on ModelSwitch/McpRestart/FolderMove (with switched reviewer); dropped on Handover/Clear
+            title_waits, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
+            prompt_suggestions: _, // set from current chat preference on next
+            suggest_waits, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
+            writer, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
+            endpoint_changed: _, // dropped: recomputed for the new Live's bound endpoint
+            history_changed: _, // dropped: verified fresh by prepare_history_read
+            tokens, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
+            full: _, // dropped: re-evaluated on the new model's context window
+            lowered_window: _, // recorded against the original endpoint/model before replacement; recomputed on next
+            window_version: _, // starts fresh for destination endpoint/model
+            window_override: _, // recomputed from destination settings
+            idle: _, // dropped: recomputed on the new pane's first drain
+            opened_for_switch: _, // dropped: startup deferral flag for the replaced Preparing port
+            jobs: _, // carried inside Session::reopen_file for ModelSwitch; waited for on FolderMove/Handover
+            writing: _, // waited for on switches/handovers; dropped on Clear
+            handover_waiting: _, // waited for on switches/handovers; dropped on Clear
+            accepted_sends, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
+            always, // carried defensively (keep_native_always drains beforehand; dropped on FolderMove)
+            rules_changed: _, // dropped: recomputed for the replacement tab's folder & rules
+            switch, // carried on non-Clear replacements and synced onto next.session()
+            selection_invalid, // carried on non-Clear replacements and synced onto next.session()
+            opened: _, // dropped: next holds the destination endpoint
+            destinations, // carried when pending_switch is Some so Settings replacements invalidate it
+            switch_key, // carried on non-Clear replacements with switch
+            switch_sends, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
+            allow_mcp, // carried on same-folder replacements; dropped on FolderMove
+            mcp_waiting: _, // rebuilt for the destination folder on next
+            compact, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
+            session: _, // dropped: old session is closed by reopen_file/handover_to/Clear
+            opening_keys: _, // dropped: already protected on old session and merged into file redactor
+            pending_mcp: _, // rebuilt from current settings for destination folder on next
+            pending_search: _, // rebuilt from current settings on next
+            idle_since, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
+            compacted: _, // waited for on switches/handovers; dropped on Clear
+            compaction_outcome: _, // waited for on switches/handovers; dropped on Clear
+            notices: _, // carried on ModelSwitch/McpRestart via inherit_notices in native_pane_full_mode
         } = self;
 
         // Carry pending selection and invalid-selection gate under the unified switch -> session lock order.

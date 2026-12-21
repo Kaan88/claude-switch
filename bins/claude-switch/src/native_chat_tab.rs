@@ -993,8 +993,8 @@ impl AppState {
                 compaction_point: _, // waited for: only Some while compaction is writing
                 retry: _,            // dropped: compaction backoff belongs to the old model/endpoint
                 cold_at: _,          // dropped: recomputed from carried tokens and idle_since
-                session_all_tools,   // carried on same-folder ModelSwitch/McpRestart; dropped on FolderMove/Handover/Clear
-                session_only_rules,  // carried on same-folder ModelSwitch/McpRestart; dropped on FolderMove/Handover/Clear
+                session_all_tools, // carried on same-folder ModelSwitch/McpRestart; dropped on FolderMove/Handover/Clear
+                session_only_rules, // carried on same-folder ModelSwitch/McpRestart; dropped on FolderMove/Handover/Clear
             } = old_live;
             debug_assert!(is_clear || (handover.is_none() && compaction.is_none() && !handover_waiting));
             let old_session = is_clear.then(|| old_meter.session()).flatten();

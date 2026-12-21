@@ -74,9 +74,9 @@ impl PromptRecall {
     }
 
     pub(super) fn has_unsaved_pictures(&self) -> bool {
-        self.browsing
-            .as_ref()
-            .is_some_and(|b| b.saved.pictures.iter().any(|p| p.picture().is_none() && !p.is_unavailable() && !p.is_failed()))
+        self.browsing.as_ref().is_some_and(|b| {
+            b.saved.pictures.iter().any(|p| p.picture().is_none() && !p.is_unavailable() && !p.is_failed())
+        })
     }
 
     pub(super) fn fail_pending_pictures(&mut self) -> bool {
