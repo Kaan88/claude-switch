@@ -1592,6 +1592,29 @@ pub(crate) struct PendingNativeEndpoint {
     pub(crate) native_requests: crate::attention::RequestMarks,
     pub(crate) restore_active: bool,
     pub(crate) toast_on_open: Option<String>,
+    /// Visible composer error notice (e.g. failed/timed-out picture) carried across endpoint choice (B3b).
+    pub(crate) opening_notice: Option<String>,
+}
+
+impl PendingNativeEndpoint {
+    /// Returns a durable recovery row for `rows_to_save` even for non-restore pickers that have
+    /// no `restore_entry` yet (B3a).
+    pub(crate) fn save_entry(&self) -> Option<crate::resume_tabs::Entry> {
+        if let Some(entry) = self.restore_entry.as_deref() {
+            return Some(entry.clone());
+        }
+        if self.draft.as_ref().is_some_and(DraftText::has_content) || !self.unsent.is_empty() {
+            return Some(crate::resume_tabs::Entry::native_draft_recovery(
+                self.folder.clone(),
+                self.session.clone(),
+                self.file.clone(),
+                self.template.clone(),
+                self.draft.clone(),
+                self.unsent.clone(),
+            ));
+        }
+        None
+    }
 }
 
 /// Owned inputs for the single off-thread native session resolver (`resolve_native_session_off_thread`).
@@ -1665,10 +1688,15 @@ enum NativeOpenWorkerResult {
     Refused(String),
 }
 
+/// Maximum time a finished native open waits for pending placeholder picture work to settle (B3b).
+const OPENING_PICTURE_WAIT: Duration = Duration::from_secs(10);
+const OPENING_PICTURE_TIMEOUT: &str = "A picture took too long to prepare. Remove or repaste it.";
+
 /// An in-flight background worker opening an existing native session off the window thread (L11).
 pub(crate) struct NativeOpenJob {
     pub(crate) tab_id: u64,
     pub(crate) session: String,
+    pub(crate) explicit_file: Option<PathBuf>,
     pub(crate) allow_unwritten: bool,
     pub(crate) require_writer: bool,
     pub(crate) move_to: Option<(PathBuf, PathBuf)>,
@@ -1679,7 +1707,60 @@ pub(crate) struct NativeOpenJob {
     pub(crate) native_requests: crate::attention::RequestMarks,
     pub(crate) restore_active: bool,
     pub(crate) toast_on_open: Option<String>,
+    pub(crate) opening_notice: Option<String>,
+    /// Held worker result while placeholder picture preparation settles, with the start of wait (B3b).
+    finished: Option<(NativeOpenWorkerResult, Instant)>,
     job: Job<NativeOpenWorkerResult>,
+}
+
+/// Merges incoming draft, unsent messages, and restore metadata from a second open request into
+/// an already-running [`NativeOpenJob`] so nothing is dropped while opening (review-5 point 3).
+#[allow(clippy::too_many_arguments)]
+fn merge_open_job_work(
+    existing: &mut NativeOpenJob,
+    explicit_file: Option<PathBuf>,
+    template: Option<NativeTab>,
+    restore_entry: Option<Box<crate::resume_tabs::Entry>>,
+    draft: Option<DraftText>,
+    unsent: Vec<crate::opencode_chat::types::Unsent>,
+    native_requests: crate::attention::RequestMarks,
+    restore_active: bool,
+    toast_on_open: Option<String>,
+) {
+    if existing.explicit_file.is_none() {
+        existing.explicit_file = explicit_file;
+    }
+    if existing.template.is_none() {
+        existing.template = template;
+    }
+    if existing.toast_on_open.is_none() {
+        existing.toast_on_open = toast_on_open;
+    }
+    existing.restore_active |= restore_active;
+    for (key, seen) in native_requests {
+        existing.native_requests.entry(key).and_modify(|old| *old |= seen).or_insert(seen);
+    }
+    for msg in unsent {
+        if !existing.unsent.iter().any(|u| u.id == msg.id) {
+            existing.unsent.push(msg);
+        }
+    }
+    if let Some(incoming_draft) = draft.filter(DraftText::has_content) {
+        if existing.draft.as_ref().is_none_or(|d| !d.has_content()) {
+            existing.draft = Some(incoming_draft);
+        } else if existing.draft.as_ref().is_none_or(|d| d.prompt != incoming_draft.prompt)
+            && !existing.unsent.iter().any(|u| u.is_draft() && u.text == incoming_draft.prompt)
+        {
+            existing.unsent.push(crate::opencode_chat::types::Unsent::draft(incoming_draft.prompt));
+        }
+    }
+    if let Some(mut incoming_entry) = restore_entry {
+        if let Some(kept) = existing.restore_entry.as_deref_mut() {
+            crate::resume_tabs::merge_native_work(kept, &mut incoming_entry);
+        } else {
+            existing.restore_entry = Some(incoming_entry);
+        }
+    }
 }
 
 /// Shared disk-level resolution of exact native file and effective folder (used by the opener
@@ -2192,7 +2273,8 @@ impl AppState {
             t.endpoint = endpoint.clone();
             t.model = model.clone();
         }
-        if let Err(why) = self.start_native_open_job(
+        let opening_notice = pending.opening_notice;
+        match self.start_native_open_job(
             pending.session.clone(),
             &target_folder,
             pending.file.clone(),
@@ -2213,18 +2295,30 @@ impl AppState {
             pending.toast_on_open,
             false,
         ) {
-            self.keep_failed_native_open(
-                pending.restore_entry,
-                &target_folder,
-                pending.file,
-                pending.session,
-                template,
-                pending.draft,
-                pending.unsent,
-                &why,
-                is_move,
-                false,
-            );
+            Ok(tab_id) => {
+                if let Some(notice) = opening_notice {
+                    if let Some(job) = self.native_open_jobs.iter_mut().find(|j| j.tab_id == tab_id) {
+                        job.opening_notice = Some(notice.clone());
+                    }
+                    if let Some(pane) = self.tabs.get_mut(tab_id).and_then(|t| t.opencode_chat.as_mut()) {
+                        pane.set_composer_notice(&notice);
+                    }
+                }
+            }
+            Err(why) => {
+                self.keep_failed_native_open(
+                    pending.restore_entry,
+                    &target_folder,
+                    pending.file,
+                    pending.session,
+                    template,
+                    pending.draft,
+                    pending.unsent,
+                    &why,
+                    is_move,
+                    false,
+                );
+            }
         }
         self.show_next_native_endpoint_picker();
     }
@@ -2268,9 +2362,25 @@ impl AppState {
             self.show_tab(id);
             return Ok(id);
         }
-        // Already opening in an in-flight worker? Focus that tab.
-        if let Some(existing) = self.native_open_jobs.iter().find(|j| j.session == session_id) {
-            let id = existing.tab_id;
+        // Already opening in an in-flight worker? Merge incoming draft, unsent, and restore metadata
+        // into the placeholder and existing job before focusing it (review-5 point 3).
+        if let Some(pos) = self.native_open_jobs.iter().position(|j| j.session == session_id) {
+            let id = self.native_open_jobs[pos].tab_id;
+            if let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut()) {
+                pane.adopt_native_work(draft.clone(), unsent.clone());
+            }
+            let existing = &mut self.native_open_jobs[pos];
+            merge_open_job_work(
+                existing,
+                explicit_file,
+                template,
+                restore_entry,
+                draft,
+                unsent,
+                native_requests,
+                restore_active,
+                toast_on_open,
+            );
             self.show_tab(id);
             return Ok(id);
         }
@@ -2368,6 +2478,7 @@ impl AppState {
                         native_requests,
                         restore_active,
                         toast_on_open,
+                        opening_notice: None,
                     });
                     Err(reason)
                 }
@@ -2412,6 +2523,7 @@ impl AppState {
         self.report_switch(before);
         self.see_shown();
 
+        let explicit_file_for_job = explicit_file.clone();
         let input = NativeResolveInput {
             roots: Some(roots.clone()),
             endpoints: self.config.native_agent.endpoints.clone(),
@@ -2602,6 +2714,7 @@ impl AppState {
         self.native_open_jobs.push(NativeOpenJob {
             tab_id,
             session: session_id,
+            explicit_file: explicit_file_for_job,
             allow_unwritten,
             require_writer,
             move_to,
@@ -2612,68 +2725,136 @@ impl AppState {
             native_requests,
             restore_active,
             toast_on_open,
+            opening_notice: None,
+            finished: None,
             job: worker,
         });
         Ok(tab_id)
     }
 
+    /// Earliest deadline by which a finished native open holding for pending picture preparation
+    /// must time out so opening can never hang (B3b).
+    pub(crate) fn native_open_deadline(&self) -> Option<Instant> {
+        self.native_open_jobs.iter().filter_map(|j| j.finished.as_ref().map(|(_, at)| *at + OPENING_PICTURE_WAIT)).min()
+    }
+
+    /// Returns a durable recovery row for an in-flight native open job (including non-restore opens
+    /// that already have typed text or attachments in their placeholder composer) (B3a).
+    pub(crate) fn native_open_job_save_entry(&self, job: &NativeOpenJob) -> Option<crate::resume_tabs::Entry> {
+        let (draft, unsent, _) =
+            self.capture_opening_work(job.tab_id, job.draft.clone(), job.unsent.clone(), job.opening_notice.clone());
+        if let Some(mut entry) = job.restore_entry.as_deref().cloned() {
+            entry.set_native_work(draft, unsent);
+            return Some(entry);
+        }
+        if draft.is_some() || !unsent.is_empty() {
+            let folder = self
+                .tabs
+                .get(job.tab_id)
+                .and_then(|t| t.folder.clone())
+                .or_else(|| job.move_to.as_ref().map(|(_, dst)| dst.clone()))
+                .unwrap_or_default();
+            if !folder.is_absolute() {
+                return None;
+            }
+            let file = job
+                .explicit_file
+                .clone()
+                .or_else(|| self.by_id.get(&job.session).map(|&i| self.sessions[i].file.clone()));
+            return Some(crate::resume_tabs::Entry::native_draft_recovery(
+                folder,
+                job.session.clone(),
+                file,
+                job.template.clone(),
+                draft,
+                unsent,
+            ));
+        }
+        None
+    }
+
     /// Collects completed off-thread native session opens on the window thread (L11).
+    /// When the placeholder composer still has in-flight picture work (`unsaved_pictures()`),
+    /// holds the finished worker result until that work settles or `OPENING_PICTURE_WAIT` elapses
+    /// so images pasted during opening are never silently dropped for any outcome (B3b).
     pub(crate) fn take_native_open_jobs(&mut self, now: Instant) -> bool {
         if self.native_open_jobs.is_empty() {
             return false;
         }
         let mut changed = false;
         let mut remaining = Vec::with_capacity(self.native_open_jobs.len());
-        for job in std::mem::take(&mut self.native_open_jobs) {
-            if !job.job.running() {
-                changed = true;
-                let result = job.job.take().unwrap_or_else(|| {
-                    NativeOpenWorkerResult::Refused("The session opener stopped unexpectedly.".into())
-                });
-                self.finish_native_open_job(
-                    now,
-                    job.tab_id,
-                    job.session,
-                    job.allow_unwritten,
-                    job.require_writer,
-                    job.move_to,
-                    job.template,
-                    job.restore_entry,
-                    job.draft,
-                    job.unsent,
-                    job.native_requests,
-                    job.restore_active,
-                    job.toast_on_open,
-                    result,
-                );
-            } else if self.tabs.get(job.tab_id).is_none() {
-                // User closed the placeholder tab while it was opening: cancel worker.
-                job.job.cancel();
-                changed = true;
-            } else {
-                remaining.push(job);
+        for mut job in std::mem::take(&mut self.native_open_jobs) {
+            if job.finished.is_none() {
+                if !job.job.running() {
+                    let result = job.job.take().unwrap_or_else(|| {
+                        NativeOpenWorkerResult::Refused("The session opener stopped unexpectedly.".into())
+                    });
+                    job.finished = Some((result, now));
+                } else if self.tabs.get(job.tab_id).is_none() {
+                    // User closed the placeholder tab while it was opening: cancel worker.
+                    job.job.cancel();
+                    changed = true;
+                    continue;
+                } else {
+                    remaining.push(job);
+                    continue;
+                }
             }
+            if let Some((_, finished_at)) = &job.finished
+                && let Some(pane) = self.tabs.get_mut(job.tab_id).and_then(|t| t.opencode_chat.as_mut())
+            {
+                let _ = pane.drain(now);
+                if pane.unsaved_pictures() {
+                    if now.saturating_duration_since(*finished_at) < OPENING_PICTURE_WAIT {
+                        remaining.push(job);
+                        continue;
+                    }
+                    pane.fail_pending_pictures(OPENING_PICTURE_TIMEOUT);
+                }
+            }
+            changed = true;
+            let (result, _) = job.finished.take().unwrap();
+            self.finish_native_open_job(
+                now,
+                job.tab_id,
+                job.session,
+                job.explicit_file,
+                job.allow_unwritten,
+                job.require_writer,
+                job.move_to,
+                job.template,
+                job.restore_entry,
+                job.draft,
+                job.unsent,
+                job.native_requests,
+                job.restore_active,
+                job.toast_on_open,
+                job.opening_notice,
+                result,
+            );
         }
         self.native_open_jobs = remaining;
         changed
     }
 
-    /// Captures the live composer draft (text + attachments) and unsent messages from an opening
-    /// placeholder tab BEFORE any outcome (`Ready`, `AskEndpoint`, `Refused`) is handled (B3).
-    /// When the placeholder is still alive, an empty composer intentionally stays empty (`None`)
-    /// rather than restoring an older saved draft.
+    /// Captures the live composer draft (text + attachments), unsent messages, and any visible
+    /// composer error notice from an opening placeholder tab BEFORE any outcome (`Ready`,
+    /// `AskEndpoint`, `Refused`) is handled (B3, B3b). When the placeholder is still alive, an
+    /// empty composer intentionally stays empty (`None`) rather than restoring an older saved draft.
     fn capture_opening_work(
         &self,
         tab_id: u64,
         fallback_draft: Option<DraftText>,
         fallback_unsent: Vec<crate::opencode_chat::types::Unsent>,
-    ) -> (Option<DraftText>, Vec<crate::opencode_chat::types::Unsent>) {
+        fallback_notice: Option<String>,
+    ) -> (Option<DraftText>, Vec<crate::opencode_chat::types::Unsent>, Option<String>) {
         if let Some(pane) = self.tabs.get(tab_id).and_then(|t| t.opencode_chat.as_ref()) {
             let live_draft = pane.draft().filter(DraftText::has_content);
             let live_unsent = pane.attach().unsent;
-            (live_draft, live_unsent)
+            let live_notice = pane.composer_notice().or(fallback_notice);
+            (live_draft, live_unsent, live_notice)
         } else {
-            (fallback_draft.filter(DraftText::has_content), fallback_unsent)
+            (fallback_draft.filter(DraftText::has_content), fallback_unsent, fallback_notice)
         }
     }
 
@@ -2683,6 +2864,7 @@ impl AppState {
         now: Instant,
         tab_id: u64,
         session_id: String,
+        explicit_file: Option<PathBuf>,
         allow_unwritten: bool,
         require_writer: bool,
         move_to: Option<(PathBuf, PathBuf)>,
@@ -2693,12 +2875,13 @@ impl AppState {
         native_requests: crate::attention::RequestMarks,
         restore_active: bool,
         toast_on_open: Option<String>,
+        opening_notice: Option<String>,
         result: NativeOpenWorkerResult,
     ) {
         let tab_alive = self.tabs.get(tab_id).is_some();
         // B3: take the live placeholder composer's current state (including newly typed text,
-        // attachments, or an intentional clear) ONCE before handling ANY outcome.
-        let (draft, unsent) = self.capture_opening_work(tab_id, draft, unsent);
+        // attachments, picture error notice, or an intentional clear) ONCE before handling ANY outcome.
+        let (draft, unsent, opening_notice) = self.capture_opening_work(tab_id, draft, unsent, opening_notice);
         if let Some(entry) = restore_entry.as_mut() {
             entry.set_native_work(draft.clone(), unsent.clone());
         }
@@ -2752,10 +2935,24 @@ impl AppState {
                     {
                         session.close();
                         self.close_tab_now(tab_id);
-                        if self.marks_read_only {
-                            self.error(
-                                "The session was not moved",
-                                "Session marks are read-only right now; cannot persist the folder change.".into(),
+                        let why = if self.marks_read_only {
+                            "Session marks are read-only right now; cannot persist the folder change."
+                        } else {
+                            "Could not save the folder change."
+                        };
+                        let has_work = restore_entry.is_some() || draft.is_some() || !unsent.is_empty();
+                        if has_work || self.marks_read_only {
+                            self.keep_failed_native_open(
+                                restore_entry,
+                                old_folder,
+                                (!file_for_marks.as_os_str().is_empty()).then_some(file_for_marks),
+                                session_id,
+                                Some(native),
+                                draft,
+                                unsent,
+                                why,
+                                true,
+                                false,
                             );
                         }
                         return;
@@ -2798,6 +2995,9 @@ impl AppState {
                 pane.set_picture_wake(wake.clone());
                 pane.set_native();
                 pane.enable_files(private_folders);
+                if let Some(notice) = opening_notice {
+                    pane.set_composer_notice(&notice);
+                }
                 let label = self
                     .by_id
                     .get(&native.session)
@@ -2867,6 +3067,7 @@ impl AppState {
                     native_requests,
                     restore_active,
                     toast_on_open,
+                    opening_notice,
                 });
             }
             NativeOpenWorkerResult::Refused(why) => {
@@ -2877,7 +3078,8 @@ impl AppState {
                     .or_else(|| move_to.as_ref().map(|(_, dst)| dst.clone()))
                     .or_else(|| self.by_id.get(&session_id).map(|&i| self.sessions[i].cwd.clone()))
                     .unwrap_or_default();
-                let file = self.by_id.get(&session_id).map(|&i| self.sessions[i].file.clone());
+                let file =
+                    explicit_file.or_else(|| self.by_id.get(&session_id).map(|&i| self.sessions[i].file.clone()));
                 if tab_alive {
                     self.close_tab_now(tab_id);
                 }
@@ -2903,6 +3105,14 @@ impl AppState {
         let deadline = Instant::now() + Duration::from_secs(15);
         while !self.native_open_jobs.is_empty() && Instant::now() < deadline {
             self.take_native_open_jobs(Instant::now());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_native_open_workers_done(&self) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while self.native_open_jobs.iter().any(|j| j.job.running()) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -2975,15 +3185,17 @@ impl AppState {
         draft: Option<DraftText>,
         unsent: Vec<crate::opencode_chat::types::Unsent>,
     ) -> Result<Option<u64>, String> {
-        let allow_unwritten = item.native_has_history == Some(false);
+        let unresolved = native.endpoint.is_empty() || native.model.is_empty();
+        let allow_unwritten = !unresolved && item.native_has_history == Some(false);
         let explicit_file = item.native_history_file.clone();
         let saved_cwd = item.cwd.clone();
         let saved_folder_id = item.native_folder_id.clone();
-        let explicit_endpoint = Some(native.endpoint.clone());
-        let model_hint = Some(native.model.clone());
+        let explicit_endpoint = (!native.endpoint.is_empty()).then(|| native.endpoint.clone());
+        let model_hint = (!native.model.is_empty()).then(|| native.model.clone());
         let requests = item.native_requests.clone();
         let active = item.active;
         let session = native.session.clone();
+        let template = (!unresolved).then_some(native);
         match self.start_native_open_job(
             session,
             &saved_cwd,
@@ -2991,12 +3203,12 @@ impl AppState {
             false,
             allow_unwritten,
             false,
-            Some(saved_cwd.clone()),
+            (!unresolved).then(|| saved_cwd.clone()),
             saved_folder_id,
             explicit_endpoint,
             model_hint,
             None,
-            Some(native),
+            template,
             Some(Box::new(item)),
             draft,
             unsent,
