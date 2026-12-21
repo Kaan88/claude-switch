@@ -463,6 +463,8 @@ impl OpenCodePane {
         self.asks.native = true;
         self.panel.enable_diff_comments();
         self.ui.set_memory_rewind(false);
+        self.ui.allow_shift_copy = true;
+        self.model.compact_task_notifications = true;
     }
 
     pub(crate) fn set_picture_wake(&mut self, wake: crate::opencode_chat_tab::Wake) {
@@ -4195,8 +4197,9 @@ impl ChatPane for OpenCodePane {
     fn background_running(&self) -> bool {
         self.live_session()
             && (self.status.panels.shells.iter().any(|shell| shell.state.active())
-                || self.status.panels.children.iter().any(|child| child.state.active())
-                || self.status.panels.workers.iter().any(crate::opencode_chat::panels::WorkerRun::live))
+                || (self.native
+                    && (self.status.panels.children.iter().any(|child| child.state.active())
+                        || self.status.panels.workers.iter().any(crate::opencode_chat::panels::WorkerRun::live))))
     }
 
     fn awaiting_checkpoint(&self) -> bool {

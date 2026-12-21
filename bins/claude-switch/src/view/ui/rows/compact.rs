@@ -9,27 +9,26 @@ enum Class {
     Agent,
     Message,
 }
-fn class(item: &Item) -> Class {
+fn class(item: &Item, show_task_notifications: bool) -> Class {
     match &item.kind {
         ItemKind::Tool { name, .. } if name == "Agent" => Class::Agent,
         ItemKind::Tool { .. }
         | ItemKind::Notice { kind: NoticeKind::Thought, .. }
         | ItemKind::Assistant { thought: true, .. } => Class::Activity,
-        ItemKind::Notice {
-            kind: NoticeKind::ApiError | NoticeKind::Interrupted | NoticeKind::TaskNotification,
-            ..
-        } => Class::Message,
+        ItemKind::Notice { kind: NoticeKind::ApiError | NoticeKind::Interrupted, .. } => Class::Message,
+        ItemKind::Notice { kind: NoticeKind::TaskNotification, .. } if show_task_notifications => Class::Message,
         ItemKind::Notice { .. } => Class::Notice,
         _ => Class::Message,
     }
 }
 /// Recover the group from the current history, whose offsets may have changed.
 pub(in crate::view::ui) fn group_start(m: &Model, id: ItemId) -> Option<ItemId> {
-    let group = class(m.items.get(&id)?);
+    let show_tasks = m.compact_task_notifications;
+    let group = class(m.items.get(&id)?, show_tasks);
     if !matches!(group, Class::Activity | Class::Notice) {
         return None;
     }
-    m.items.range(..=id).rev().take_while(|(_, item)| class(item) == group).last().map(|(&key, _)| key)
+    m.items.range(..=id).rev().take_while(|(_, item)| class(item, show_tasks) == group).last().map(|(&key, _)| key)
 }
 
 impl Rows<'_> {
@@ -40,10 +39,11 @@ impl Rows<'_> {
         expanded: &BTreeSet<ItemId>,
         tools: &BTreeSet<ItemId>,
     ) {
+        let show_tasks = m.compact_task_notifications;
         let mut items = m.items.iter().peekable();
         while let Some((&id, item)) = items.next() {
             let line = Line { step: None, open: tools.contains(&id), background: false };
-            let group = class(item);
+            let group = class(item, show_tasks);
             match group {
                 Class::Message => {
                     let commentary =
@@ -86,7 +86,7 @@ impl Rows<'_> {
                 }
                 Class::Activity | Class::Notice => {
                     let mut run = vec![(id, item)];
-                    while let Some((&next, value)) = items.next_if(|(_, v)| class(v) == group) {
+                    while let Some((&next, value)) = items.next_if(|(_, v)| class(v, show_tasks) == group) {
                         run.push((next, value));
                     }
                     let mut row = self.row(Id::Group(id), Style::Group);

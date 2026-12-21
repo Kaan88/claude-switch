@@ -362,15 +362,23 @@ impl Composer {
         {
             return None;
         }
-        let next = status.next_prompt.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+        let next = status
+            .next_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with('/') && !s.starts_with('!'))?;
         if self.dismissed_next_prompt.as_deref() == Some(next) {
             return None;
         }
         Some(next)
     }
 
-    /// Accepts a next-prompt suggestion into the editor without sending it.
+    /// Accepts a next-prompt suggestion into the editor without sending it. Command-like
+    /// suggestions are escaped with a leading space so an accepted suggestion can never execute as
+    /// a local slash command.
     fn accept_next_prompt(&mut self, text: &str) -> ComposerAction {
+        let trimmed = text.trim();
+        let safe = if trimmed.starts_with('/') { format!(" {trimmed}") } else { trimmed.to_owned() };
         self.dismissed_next_prompt = Some(text.to_owned());
         self.recall.end();
         self.history.close();
@@ -378,7 +386,7 @@ impl Composer {
         self.files.close();
         self.limit_notice = None;
         self.cards = Cards::default();
-        self.editor.set_text(text);
+        self.editor.set_text(&safe);
         self.inserted()
     }
 

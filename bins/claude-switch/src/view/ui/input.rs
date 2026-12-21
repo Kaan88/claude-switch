@@ -619,7 +619,7 @@ impl Ui {
                 };
                 self.scroll_to(Surface::Conversation, to);
             }
-            KeyName::Char('c' | 'C') if mods.ctrl && !mods.alt => {
+            KeyName::Char('c' | 'C') if mods.ctrl && !mods.alt && (!mods.shift || self.allow_shift_copy) => {
                 let Some(text) = self.selected_text() else { return false };
                 platform::set_clipboard_text(&text);
             }

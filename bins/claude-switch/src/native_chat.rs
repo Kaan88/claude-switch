@@ -614,6 +614,13 @@ impl Inner {
         }
     }
 
+    fn record_extra_cost(&mut self, nanos: u64) {
+        if self.session.record_cost_nanos(nanos).is_err() {
+            self.status.panels.context.estimated = Some(false);
+            self.notice("Could not save extra session cost to history; reopened totals may be incomplete.");
+        }
+    }
+
     fn notice(&mut self, text: &str) {
         self.status.notice = Some(self.session.mask_text(text));
         self.status_changed = true;
@@ -1375,6 +1382,10 @@ impl Inner {
     fn stop(&mut self) {
         self.meter.switch_sends.lock().unwrap().clear();
         self.meter.title_waits.store(false, std::sync::atomic::Ordering::Release);
+        self.meter.suggest_waits.store(false, std::sync::atomic::Ordering::Release);
+        if self.status.next_prompt.take().is_some() {
+            self.status_changed = true;
+        }
         self.meter.limit.lock().unwrap().clear();
         if let Some(goal) = self.meter.goal.lock().unwrap().as_mut() {
             goal.pause("Paused");
@@ -1475,22 +1486,29 @@ impl Inner {
                     });
                     context.step_model = self.status.model.clone();
                 }
-                // An estimate from the catalogue's prices; once one call is priced, the sum is.
+                // An estimate from the catalogue's prices; unpriced calls or failed persistence
+                // mark the displayed total incomplete (`Some(false)`).
                 let model = self.status.model.as_ref().map(|m| m.id.as_str()).unwrap_or_default();
+                let mut extra_cost = None;
                 match claude_switch_agent::probe::estimate_cost(self.session.catalogue(), model, &u) {
                     Some(usd) => {
                         let nanos = (usd * 1e9).round() as u64;
                         context.total_cost_nanos = context.total_cost_nanos.saturating_add(nanos);
                         context.root_cost_nanos = context.total_cost_nanos;
-                        context.estimated = Some(true);
+                        if context.estimated.is_none() {
+                            context.estimated = Some(true);
+                        }
                         // Ordinary assistant turns already write their cost with the assistant
-                        // record; non-assistant usage (summaries, rejected calls) records its own.
+                        // record; non-assistant usage (summaries, suggestions, rejected calls)
+                        // records its own.
                         if matches!(e, Event::OtherUsage(_)) {
-                            self.session.record_cost_nanos(nanos);
+                            extra_cost = Some(nanos);
                         }
                     }
-                    None if context.estimated != Some(true) => context.estimated = Some(false),
-                    None => {}
+                    None => context.estimated = Some(false),
+                }
+                if let Some(nanos) = extra_cost {
+                    self.record_extra_cost(nanos);
                 }
                 self.status_changed = true;
             }
@@ -1827,7 +1845,7 @@ impl Inner {
             ctx.writer.add(writer);
             ctx.total_cost_nanos = ctx.total_cost_nanos.saturating_add(writer.cost_nanos);
             ctx.root_cost_nanos = ctx.root_cost_nanos.saturating_add(writer.cost_nanos);
-            self.session.record_cost_nanos(writer.cost_nanos);
+            self.record_extra_cost(writer.cost_nanos);
             self.status_changed = true;
         }
         // Another action may have refreshed a reader after taking over the file.
@@ -1852,8 +1870,10 @@ impl Inner {
             let context = &mut self.status.panels.context;
             context.total_cost_nanos = context.total_cost_nanos.saturating_add(extra);
             context.root_cost_nanos = context.root_cost_nanos.saturating_add(extra);
-            context.estimated = Some(true);
-            self.session.record_cost_nanos(extra);
+            if context.estimated.is_none() {
+                context.estimated = Some(true);
+            }
+            self.record_extra_cost(extra);
             self.status_changed = true;
         }
         let window_override = self.meter.window_override.lock().unwrap().take();

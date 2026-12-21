@@ -461,6 +461,9 @@ pub struct Model {
     markdown: Option<io::Result<Document>>,
     /// True when items are pushed in memory instead of read from a Claude transcript file.
     pub(super) compact: Option<std::sync::Arc<Vec<crate::opencode_chat::panels::Child>>>,
+    /// Only native tabs promote delivered `TaskNotification` notices into top-level compact rows;
+    /// OpenCode and Claude Code keep them grouped in `Class::Notice`.
+    pub(super) compact_task_notifications: bool,
     in_memory: bool,
     pub(super) streaming: BTreeSet<ItemId>,
     // Keep invisible parts out of grouping and newest-answer selection. A
@@ -612,6 +615,7 @@ impl Model {
             markdown_ticket: 0,
             markdown: None,
             compact: None,
+            compact_task_notifications: false,
             in_memory: false,
             streaming: Default::default(),
             hidden_replies: Default::default(),
@@ -1018,6 +1022,7 @@ impl Model {
             markdown_ticket: 0,
             markdown: None,
             compact: None,
+            compact_task_notifications: false,
             in_memory: true,
             streaming: Default::default(),
             hidden_replies: Default::default(),

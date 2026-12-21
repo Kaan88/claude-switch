@@ -300,17 +300,22 @@ fn last_exchange(conversation: &Conversation) -> Option<(String, String)> {
         .then(|| (user_text.chars().take(2000).collect(), answer_text.chars().take(2000).collect()))
 }
 
-/// One short follow-up prompt line: no quotes, bullets or "NONE", at most 120 characters.
+/// One short follow-up prompt line: no quotes, bullets, commands (`/` or `!`) or "NONE", at most 120 characters.
 pub(crate) fn clean_suggestion(answer: &str) -> Option<String> {
     let line = answer.lines().map(str::trim).find(|l| !l.is_empty())?;
     let line = line
         .trim_start_matches(['-', '*', '•', '>', ' '])
         .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '“' | '”') || c.is_whitespace());
-    if line.is_empty() || line.eq_ignore_ascii_case("none") || line.eq_ignore_ascii_case("none.") {
+    if line.is_empty()
+        || line.eq_ignore_ascii_case("none")
+        || line.eq_ignore_ascii_case("none.")
+        || line.starts_with('/')
+        || line.starts_with('!')
+    {
         return None;
     }
     let out: String = line.chars().take(120).collect();
-    Some(out.trim().to_owned()).filter(|s| !s.is_empty())
+    Some(out.trim().to_owned()).filter(|s| !s.is_empty() && !s.starts_with('/') && !s.starts_with('!'))
 }
 
 pub struct Session {
@@ -390,6 +395,8 @@ struct State {
     running: bool,
     cancel: Option<CancellationToken>,
     idle_summary: CancellationToken,
+    suggestion_cancel: CancellationToken,
+    stop_generation: u64,
     queue: VecDeque<Submission>,
     /// Calls waiting for the user's answer; the turn goes on when every one is answered.
     asking: Vec<String>,
@@ -1725,14 +1732,16 @@ impl Session {
         self.inner.file.as_ref().map_or((0, None), |f| f.recorded_cost(self.catalogue()))
     }
 
-    /// Appends extra estimated cost (writer, goal reviewer, subagent, side question) to the
-    /// session's journal so it survives model changes and reopens.
-    pub fn record_cost_nanos(&self, nanos: u64) {
+    /// Appends extra estimated cost (writer, goal reviewer, subagent, side question, suggestions)
+    /// to the session's journal so it survives model changes and reopens. Returns an error if
+    /// persistence fails so the UI can mark the total incomplete instead of discarding it silently.
+    pub fn record_cost_nanos(&self, nanos: u64) -> Result<(), String> {
         if nanos > 0
             && let Some(f) = &self.inner.file
         {
-            let _ = f.record_cost(nanos);
+            f.record_cost(nanos).map_err(|e| e.to_string())?;
         }
+        Ok(())
     }
 
     /// Asks the model, once, for a short title from the first prompt, with no tools, and saves
@@ -1794,12 +1803,18 @@ impl Session {
     }
 
     /// Asks the model, once per idle conversation version, for a short next-prompt suggestion with
-    /// no tools (`Event::NextPrompt` when it comes). Respects Stop, call budget and spare capacity.
+    /// no tools (`Event::NextPrompt` when it comes). Respects Stop, call budget and spare capacity,
+    /// cancels in-flight requests on Stop, and accounts for token/cost usage.
     pub fn suggest_next_prompt(&self) {
         let version = self.inner.store.version();
         let Some((user, answer)) = last_exchange(&self.inner.store.snapshot()) else { return };
         let state = self.inner.state.lock().unwrap();
-        if state.closed || state.running || !state.asking.is_empty() || self.inner.admission(&state).is_err() {
+        if state.closed
+            || state.quiet
+            || state.running
+            || !state.asking.is_empty()
+            || self.inner.admission(&state).is_err()
+        {
             return;
         }
         if !self.inner.calls.spare() {
@@ -1815,6 +1830,8 @@ impl Session {
         if self.inner.calls.calling(Caller::Title).is_err() {
             return;
         }
+        let cancel = state.suggestion_cancel.clone();
+        let stop_gen = state.stop_generation;
         drop(state);
         let inner = self.inner.clone();
         let weak = Arc::downgrade(&inner);
@@ -1828,15 +1845,29 @@ impl Session {
                 redactor.text(&answer),
             ));
             drop(inner);
-            let Ok((reply, _)) = client.provider.complete(&client.model, NEXT_PROMPT, &[ask], &[]).await else {
+            let asks = [ask];
+            let completed = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                res = client.provider.complete(&client.model, NEXT_PROMPT, &asks, &[]) => res,
+            };
+            let Ok((reply, usage)) = completed else {
                 return;
             };
             let Some(inner) = weak.upgrade() else { return };
+            inner.events.push([Event::OtherUsage(Usage::from_provider(&usage, 1))]);
             let Some(suggestion) = clean_suggestion(&inner.redactor().text(&reply.as_concat_text())) else {
                 return;
             };
             let state = inner.state.lock().unwrap();
-            if !state.closed && !state.running && state.asking.is_empty() && inner.store.version() == version {
+            if !cancel.is_cancelled()
+                && state.stop_generation == stop_gen
+                && !state.quiet
+                && !state.closed
+                && !state.running
+                && state.asking.is_empty()
+                && inner.store.version() == version
+            {
                 drop(state);
                 inner.events.push([Event::NextPrompt(suggestion)]);
             }
@@ -2155,6 +2186,8 @@ impl Session {
             s.stop_all();
         }
         let mut state = self.inner.state.lock().unwrap();
+        std::mem::take(&mut state.suggestion_cancel).cancel();
+        state.stop_generation = state.stop_generation.wrapping_add(1);
         if let Some(cancel) = &state.cancel {
             cancel.cancel();
         }

@@ -3756,6 +3756,13 @@ fn native_goal_slash_command_clears_only_after_host_acceptance_and_keeps_attachm
     {
         let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
         pane.attach_pictures(std::slice::from_ref(&note));
+    }
+    wait(&mut st, "attachment classified off UI thread", |st| {
+        st.drain_opencode_chats(Instant::now());
+        !st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().unsaved_pictures()
+    });
+    {
+        let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
         pane.text(now, "/goal ship it");
     }
     let enter = KeyPress { name: Some(KeyName::Enter), mods: Mods::default(), text: None, repeat: false };
@@ -3780,5 +3787,41 @@ fn native_goal_slash_command_clears_only_after_host_acceptance_and_keeps_attachm
         !after_accept.prompt.full.contains("/goal") && after_accept.prompt.full.contains("spec.txt"),
         "accepted /goal must consume only its own text and preserve attachments: {:?}",
         after_accept.prompt.full
+    );
+}
+
+#[test]
+fn extra_cost_write_failure_surfaces_error_instead_of_silently_discarding() {
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Hi."], &[], Tokens::default())]);
+    let (mut st, id, file) = tab_with_endpoint("cost-write-err", endpoint(&model.url));
+    let folder = st.tabs.get(id).unwrap().folder.clone().unwrap();
+    let saved = st.tabs.get(id).unwrap().native.clone().unwrap();
+    // Close the first tab, hold the file's writer lock from a second History, and reopen the tab
+    // read-only so extra-cost writes fail deterministically on both Windows and Linux.
+    st.close_tab_now(id);
+    let (_holder, _) = claude_switch_agent::history::History::open(
+        &file,
+        &saved.session,
+        &folder,
+        &saved.model,
+        Default::default(),
+    )
+    .unwrap();
+    let id2 = st.open_native_agent_tab(&folder, Some(saved), None).unwrap();
+    wait(&mut st, "read-only tab ready", |st| st.native_lives[&id2].meter.idle.load(Ordering::Relaxed));
+    let session = st.native_session(id2).unwrap();
+    assert!(
+        session.record_cost_nanos(500_000).is_err(),
+        "extra cost persistence failure must return Err instead of being silently discarded"
+    );
+    // And NativePort must mark accounting incomplete (`estimated == Some(false)`) with a notice.
+    st.native_lives[&id2].meter.writer.lock().unwrap().cost_nanos = 500_000;
+    st.drain_opencode_chats(Instant::now());
+    let status = st.tabs.get(id2).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+    assert_eq!(status.panels.context.estimated, Some(false));
+    assert!(
+        status.notice.as_deref().is_some_and(|n| n.contains("extra session cost")),
+        "write failure should surface a notice: {:?}",
+        status.notice
     );
 }

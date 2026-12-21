@@ -650,6 +650,12 @@ fn native_attach_distinguishes_pictures_from_files_folders_and_spaces() {
 
     // Removing a file chip drops only that path.
     crate::opencode_chat_tab::ChatPane::attach_pictures(&mut pane, &[zip.clone(), spaced.clone()]);
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while pane.composer.unsaved_pictures() {
+        pane.composer.collect_pictures();
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
     draw_at(&mut pane, 1100, 640, true);
     let rm0 = pane.composer.hit_rect(ToolbarHit::RemoveFile(0)).unwrap();
     let _ = click(&mut pane, rm0);
@@ -1298,6 +1304,12 @@ fn reversible_draft_preserves_cards_files_and_preparing_pictures_across_recall_c
     let big_paste = (0..12).map(|i| format!("pasted line {i}")).collect::<Vec<_>>().join("\n");
     let _ = pane.paste(&big_paste, None, now);
     pane.composer.attach_files(std::slice::from_ref(&file_a));
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while ChatPane::unsaved_pictures(&pane) {
+        pane.composer.collect_pictures();
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
     let sample = ClipPicture::sample_png(64);
     let (tx, task) = Task::controlled();
     pane.composer.add_controlled_picture_for_test(sample.bytes(), task);
@@ -1347,6 +1359,12 @@ fn reversible_draft_preserves_cards_files_and_preparing_pictures_across_recall_c
     let _ = pane.key(Some(&KeyName::Up), Mods::default(), None, false, now);
     assert_eq!(pane.composer.text(), "older prompt");
     pane.composer.attach_files(std::slice::from_ref(&file_b));
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while ChatPane::unsaved_pictures(&pane) {
+        pane.composer.collect_pictures();
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
     let _ = pane.key(Some(&KeyName::Down), Mods::default(), None, false, now);
     let committed = ChatPane::draft(&pane).expect("committed draft after attaching file during recall");
     assert!(committed.prompt.full.contains("older prompt") && committed.prompt.full.contains("extra.txt"));
@@ -1522,8 +1540,18 @@ fn slash_commands_shortcuts_and_attachments_share_one_ownership_and_send_gate() 
         }
     };
 
+    let attach_and_wait = |pane: &mut OpenCodePane, path: &std::path::PathBuf| {
+        pane.composer.attach_files(std::slice::from_ref(path));
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while ChatPane::unsaved_pictures(pane) {
+            pane.composer.collect_pictures();
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    };
+
     // 1. `/compact` with attached file + picture consumes ONLY `/compact` and keeps BOTH.
-    pane.composer.attach_files(std::slice::from_ref(&sample_file));
+    attach_and_wait(&mut pane, &sample_file);
     attach_ready_pic(&mut pane);
     pane.text("/compact", now);
     let _ = pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
@@ -1550,7 +1578,7 @@ fn slash_commands_shortcuts_and_attachments_share_one_ownership_and_send_gate() 
     // 3. Exact-token custom command `/review` submitted via the OPEN slash menu with an attached
     //    file expands the file path into `text` and `raw`.
     pane.composer.clear_draft();
-    pane.composer.attach_files(std::slice::from_ref(&sample_file));
+    attach_and_wait(&mut pane, &sample_file);
     pane.text("/review", now);
     assert!(pane.composer.popup_open(), "slash menu must be open for exact /review");
     let _ = pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
@@ -1563,7 +1591,7 @@ fn slash_commands_shortcuts_and_attachments_share_one_ownership_and_send_gate() 
     // 4. Configured shortcut (`RunOwn`) keeps unrelated editor draft and attachments untouched.
     pane.composer.clear_draft();
     pane.text("unrelated draft", now);
-    pane.composer.attach_files(std::slice::from_ref(&sample_file));
+    attach_and_wait(&mut pane, &sample_file);
     pane.composer.native_prefs.own_commands = vec!["ping".into()];
     draw_at(&mut pane, 1100, 640, true);
     let own_rect = pane.composer.hit_rect(ToolbarHit::Own(0)).expect("configured shortcut button");
@@ -1655,6 +1683,12 @@ fn native_clear_warns_on_attachments_pending_pictures_unfinished_answers_and_rec
 
     // Editor-originated `/clear` on a fresh session with attached file + preparing picture + unfinished ask answer.
     pane.composer.attach_files(std::slice::from_ref(&attached));
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while pane.composer.unsaved_pictures() {
+        pane.composer.collect_pictures();
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
     let sample = ClipPicture::sample_png(48);
     let (_tx, task) = Task::controlled();
     pane.composer.add_controlled_picture_for_test(sample.bytes(), task);
@@ -1733,4 +1767,243 @@ fn native_clear_warns_on_attachments_pending_pictures_unfinished_answers_and_rec
     assert_ne!(st.tabs.get(id).unwrap().native.as_ref().unwrap().session, "sess-fresh");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn opencode_preserves_background_running_slash_catalog_and_ctrl_shift_c() {
+    use crate::opencode_chat::panels::{Child, ChildState, WorkerRun};
+    use crate::opencode_chat::types::CommandInfo;
+    use crate::opencode_chat_tab::ChatPane;
+    use crate::view::opencode::slash;
+
+    // 1. K9: OpenCode background_running ignores children and workers; native counts them.
+    let mut st_bg = ready_status();
+    st_bg.session = Some("sess-bg".into());
+    st_bg.panels.children = Arc::new(vec![Child {
+        model: None,
+        id: "c1".into(),
+        parent: "sess-bg".into(),
+        name: "general".into(),
+        title: "helper".into(),
+        state: ChildState::Running,
+        started: 0,
+        ended: None,
+    }]);
+    st_bg.panels.workers = vec![WorkerRun {
+        job: "w1".into(),
+        call: "call-1".into(),
+        input: Default::default(),
+        started: Some(0),
+        state: Some(Arc::new(claude_switch_core::bridge::Job {
+            id: "w1".into(),
+            label: Some("job".into()),
+            worker: Some("w".into()),
+            model: None,
+            effort: None,
+            effort_default: false,
+            directory: PathBuf::new(),
+            dir: PathBuf::new(),
+            state: claude_switch_core::bridge::State::Running,
+            owner_gone: false,
+            started_ms: 0,
+            running_ms: Some(0),
+            finished_ms: None,
+            last_event_ms: None,
+            last_tool: None,
+            in_flight: None,
+            waiting: None,
+            owner: Some(1),
+            child_pid: None,
+            saved_ms: 0,
+            log: PathBuf::new(),
+        })),
+    }];
+    let port_oc = FakePort::new();
+    port_oc.push_status(st_bg.clone());
+    let mut oc_pane = OpenCodePane::new(Box::new(port_oc), PathBuf::from("/repo"), String::new());
+    oc_pane.drain();
+    assert!(
+        !ChatPane::background_running(&oc_pane),
+        "OpenCode background_running must preserve its shell-only predicate"
+    );
+
+    let (nat_pane, _) = make_native_pane(st_bg);
+    assert!(
+        ChatPane::background_running(&nat_pane),
+        "native background_running must still count active children and workers"
+    );
+
+    // 2. C11: OpenCode slash catalog must not hide server commands named like native built-ins.
+    let mut oc_status = ready_status();
+    oc_status.client_commands = None;
+    for name in ["goal", "context", "tasks", "clear", "new", "effort", "permissions"] {
+        oc_status.commands.push(CommandInfo { name: name.into(), description: format!("Server {name}") });
+    }
+    let catalog = slash::catalog_for(&oc_status, false, &[]);
+    for name in ["goal", "context", "tasks", "clear", "new", "effort", "permissions"] {
+        assert!(
+            catalog.iter().any(|e| e.name == name),
+            "OpenCode server command `/{name}` must not be hidden by native built-ins"
+        );
+    }
+
+    // 3. C12: Shared Ui preserves OpenCode/Claude Ctrl+Shift+C (not intercepted when allow_shift_copy == false).
+    assert!(!oc_pane.ui.allow_shift_copy, "OpenCode Ui must keep allow_shift_copy disabled");
+    assert!(nat_pane.ui.allow_shift_copy, "Native Ui must enable allow_shift_copy");
+}
+
+#[test]
+fn native_file_detection_runs_off_ui_thread_and_retains_corrupt_picture_failure() {
+    let dir = std::env::temp_dir().join(format!("cs-c10-worker-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let txt = dir.join("readme.md");
+    std::fs::write(&txt, "# hello").unwrap();
+    let bad_png = dir.join("broken.png");
+    // Valid PNG magic header so sniffer recognizes PNG, followed by invalid PNG payload.
+    std::fs::write(&bad_png, b"\x89PNG\r\n\x1a\nnot a valid png body").unwrap();
+
+    let (mut pane, _) = make_native_pane(native_status());
+    pane.composer.attach_files(&[txt.clone(), bad_png.clone()]);
+    assert!(
+        pane.composer.unsaved_pictures(),
+        "attach_files must classify off the UI thread via an async chip"
+    );
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while !pane.composer.prompt().full.contains("readme.md") || pane.composer.limit_notice().is_none() {
+        pane.composer.collect_pictures();
+        assert!(Instant::now() < deadline, "async file classification should finish");
+        std::thread::yield_now();
+    }
+    assert!(
+        pane.composer.prompt().full.contains("readme.md"),
+        "non-image file becomes an attached file path"
+    );
+    assert!(
+        pane.composer.picture_issue().is_some() && pane.composer.limit_notice().is_some(),
+        "corrupt image failure must stay visible in composer state and notice"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn next_prompt_suggestion_never_executes_as_command_counts_cost_and_cancels_on_stop() {
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use crate::native_chat::{Meter, NativePort};
+    use crate::opencode_chat::types::{Port, PromptText};
+    use claude_switch_agent::fake::{self, FakeModel, Tokens};
+    use claude_switch_agent::{Config, Format, Secret, Session};
+
+    // 1. C13: Command-like suggestions are never displayed and never execute as slash commands.
+    let mut st = native_status();
+    st.next_prompt = Some("/clear".into());
+    let (mut pane, _) = make_native_pane(st);
+    pane.composer.native_prefs.prompt_suggestions = true;
+    let now = Instant::now();
+    let _ = pane.key(Some(&KeyName::Tab), Mods::default(), None, false, now);
+    assert!(pane.composer.text().is_empty(), "command-like `/clear` suggestion must never be offered or accepted");
+
+    // 2. C14 (cost accounting): Suggestion call's token usage is counted into total_cost_nanos.
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&["Done."], &[], Tokens { input: 20_000, output: 1_000, ..Default::default() }),
+        fake::anthropic_turn(
+            &["Run the integration tests next"],
+            &[],
+            Tokens { input: 10_000, output: 500, ..Default::default() },
+        ),
+    ]);
+    let (tx, rx) = mpsc::channel::<()>();
+    let wake: crate::opencode_chat_tab::Wake = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    let mut cfg = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "claude-sonnet-4-5");
+    cfg.system_prompt = "Test.".into();
+    let session = Session::open("c14-cost", cfg, Default::default(), wake.clone()).unwrap();
+    let meter = Arc::new(Meter::default());
+    meter.prompt_suggestions.store(true, Ordering::Relaxed);
+    let port = NativePort::new(
+        session,
+        ModelRef { provider: "Claude".into(), id: "claude-sonnet-4-5".into(), variant: None },
+        Some(200_000),
+        meter,
+        wake,
+    );
+    let _ = port.drain();
+    assert!(port.send(Command::Send { operation: 1, id: "m1".into(), text: PromptText::from("check build") }));
+    let mut cost_after_turn = 0u64;
+    let mut final_cost = 0u64;
+    let mut got_suggestion = None;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        for u in port.drain() {
+            if let Update::Status(s) = u {
+                if cost_after_turn == 0 && s.panels.context.total_cost_nanos > 0 {
+                    cost_after_turn = s.panels.context.total_cost_nanos;
+                }
+                final_cost = s.panels.context.total_cost_nanos;
+                if s.next_prompt.is_some() {
+                    got_suggestion = s.next_prompt.clone();
+                }
+            }
+        }
+        if got_suggestion.is_some() && final_cost > cost_after_turn {
+            break;
+        }
+        let _ = rx.recv_timeout(Duration::from_millis(50));
+    }
+    assert_eq!(got_suggestion.as_deref(), Some("Run the integration tests next"));
+    assert!(
+        final_cost > cost_after_turn,
+        "suggestion call usage must increase total_cost_nanos (turn={cost_after_turn}, final={final_cost})"
+    );
+
+    // 3. C14 (cancelled by Stop): Stop while suggestion is in flight prevents Event::NextPrompt.
+    let (release, gate) = mpsc::channel();
+    let model2 = FakeModel::start(vec![
+        fake::anthropic_turn(&["All set."], &[], Tokens { input: 100, output: 20, ..Default::default() }),
+        fake::Reply::Gate(
+            gate,
+            Box::new(fake::anthropic_turn(&["Should never appear"], &[], Tokens::default())),
+        ),
+    ]);
+    let (tx2, rx2) = mpsc::channel::<()>();
+    let wake2: crate::opencode_chat_tab::Wake = Arc::new(move || {
+        let _ = tx2.send(());
+    });
+    let mut cfg2 = Config::new(Format::Anthropic, &model2.url, Secret::new("k"), "claude-sonnet-4-5");
+    cfg2.system_prompt = "Test.".into();
+    let session2 = Session::open("c14-stop", cfg2, Default::default(), wake2.clone()).unwrap();
+    let meter2 = Arc::new(Meter::default());
+    meter2.prompt_suggestions.store(true, Ordering::Relaxed);
+    let port2 = NativePort::new(
+        session2,
+        ModelRef { provider: "Claude".into(), id: "claude-sonnet-4-5".into(), variant: None },
+        Some(200_000),
+        meter2,
+        wake2,
+    );
+    let _ = port2.drain();
+    assert!(port2.send(Command::Send { operation: 1, id: "m1".into(), text: PromptText::from("hello") }));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while model2.model_requests().len() < 2 {
+        let _ = port2.drain();
+        assert!(Instant::now() < deadline, "waiting for suggestion request to reach server");
+        let _ = rx2.recv_timeout(Duration::from_millis(20));
+    }
+    assert!(port2.send(Command::Stop));
+    let _ = port2.drain();
+    let _ = release.send(());
+    std::thread::sleep(Duration::from_millis(120));
+    let mut saw_suggestion = None;
+    for u in port2.drain() {
+        if let Update::Status(s) = u
+            && s.next_prompt.is_some()
+        {
+            saw_suggestion = s.next_prompt;
+        }
+    }
+    assert!(saw_suggestion.is_none(), "Stop must cancel in-flight suggestion: {saw_suggestion:?}");
 }

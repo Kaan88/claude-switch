@@ -136,7 +136,7 @@ pub(super) fn catalog_for(status: &Status, native: bool, pins: &[String]) -> Vec
     for cmd in &status.commands {
         let clashes = BUILTIN_CLIENT_COMMANDS
             .iter()
-            .any(|(b, _, _)| b.eq_ignore_ascii_case(&cmd.name) && (!native || answers(status, b)));
+            .any(|(b, _, _)| b.eq_ignore_ascii_case(&cmd.name) && answers(status, b));
         if clashes {
             continue;
         }

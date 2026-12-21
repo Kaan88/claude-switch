@@ -81,8 +81,14 @@ pub(super) struct Chip {
     state: State,
 }
 
+enum Classified {
+    Picture(Picture, Thumbnail),
+    File(PathBuf),
+}
+
 enum State {
     Clipboard(LoadingPicture),
+    Classifying(PathBuf, Task<Classified>),
     Preparing(Task<(Picture, Thumbnail)>),
     Restored(Picture),
     Restoring(Picture, Task<Thumbnail>),
@@ -129,6 +135,30 @@ fn load_file(path: &Path, size: usize) -> Result<(Picture, Thumbnail), &'static 
     let pic = Picture::inline(mime, data);
     let thumb = preview(&pic)?;
     Ok((pic, thumb))
+}
+
+fn classify_native_file(path: &Path) -> Result<Classified, &'static str> {
+    let Ok(meta) = path.metadata() else {
+        return Ok(Classified::File(path.to_path_buf()));
+    };
+    if !meta.is_file() {
+        return Ok(Classified::File(path.to_path_buf()));
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Ok(Classified::File(path.to_path_buf()));
+    };
+    let mut header = [0u8; 32];
+    let Ok(n) = file.read(&mut header) else {
+        return Ok(Classified::File(path.to_path_buf()));
+    };
+    if !matches!(image::sniff(&header[..n]), Format::Png | Format::Jpeg | Format::Gif | Format::WebP) {
+        return Ok(Classified::File(path.to_path_buf()));
+    }
+    if meta.len() > clipboard::MAX_PICTURE_BYTES as u64 {
+        return Err(clipboard::PICTURE_SIZE);
+    }
+    let (pic, thumb) = load_file(path, meta.len() as usize)?;
+    Ok(Classified::Picture(pic, thumb))
 }
 
 impl Chip {
@@ -186,52 +216,63 @@ impl Chip {
         }
     }
 
+    pub(super) fn classifying_path(&self) -> Option<&Path> {
+        match &self.state {
+            State::Classifying(path, _) => Some(path.as_path()),
+            _ => None,
+        }
+    }
+
     pub(super) fn poll(&mut self, wake: Option<Wake>) -> Result<bool, &'static str> {
+        self.poll_with_file(wake, None).map(|(changed, _)| changed)
+    }
+
+    fn poll_with_file(
+        &mut self,
+        wake: Option<Wake>,
+        room: Option<usize>,
+    ) -> Result<(bool, Option<PathBuf>), &'static str> {
         let (pic, thumb) = match &self.state {
             State::Restoring(pic, task) => {
-                let Some(result) = task.take() else { return Ok(false) };
+                let Some(result) = task.take() else { return Ok((false, None)) };
                 self.state = State::Ready(pic.clone(), result.ok());
-                return Ok(true);
+                return Ok((true, None));
             }
             State::Clipboard(loading) => {
-                let Some(result) = loading.task.take() else { return Ok(false) };
+                let Some(result) = loading.task.take() else { return Ok((false, None)) };
                 let picture = result?;
                 self.state = State::Preparing(Task::start(Lane::Preview, wake, move || {
                     let data = picture.to_png().ok_or(FAILED)?;
                     Ok((Picture::inline("image/png", data), picture.thumbnail.ok_or(FAILED)?))
                 })?);
-                return Ok(true);
+                return Ok((true, None));
+            }
+            State::Classifying(_, task) => {
+                let Some(result) = task.take() else { return Ok((false, None)) };
+                match result? {
+                    Classified::File(path) => return Ok((true, Some(path))),
+                    Classified::Picture(pic, thumb) => (pic, thumb),
+                }
             }
             State::Preparing(task) => {
-                let Some(result) = task.take() else { return Ok(false) };
+                let Some(result) = task.take() else { return Ok((false, None)) };
                 result?
             }
-            _ => return Ok(false),
+            _ => return Ok((false, None)),
         };
-        self.bytes = pic.bytes().unwrap().len();
+        let bytes = pic.bytes().unwrap().len();
+        if let Some(room) = room
+            && bytes > room
+        {
+            return Err(clipboard::DRAFT_SIZE);
+        }
+        self.bytes = bytes;
         if self.charge.is_none() {
             self.charge = Some(budget::DRAFT_PICTURES.reserve(self.bytes).ok_or(budget::APP_SIZE)?);
         }
         self.state = State::Ready(pic, Some(thumb));
-        Ok(true)
+        Ok((true, None))
     }
-}
-
-fn is_picture_file(path: &Path) -> bool {
-    let Ok(meta) = path.metadata() else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut header = [0u8; 32];
-    let Ok(n) = file.read(&mut header) else {
-        return false;
-    };
-    matches!(image::sniff(&header[..n]), Format::Png | Format::Jpeg | Format::Gif | Format::WebP)
 }
 
 impl Composer {
@@ -265,17 +306,26 @@ impl Composer {
 
     pub(in crate::view::opencode) fn attach_files(&mut self, files: &[PathBuf]) {
         for path in files {
-            if self.native && !is_picture_file(path) {
+            if self.native {
+                // Keep all filesystem metadata/open/header sniffing off the UI thread.
                 if crate::view::attach::paths(std::slice::from_ref(path)).is_empty() {
                     self.set_notice("A file path could not be attached.");
                     continue;
                 }
-                if !self.attached_files.contains(path) {
-                    self.end_recall();
-                    self.attached_files.push(path.clone());
-                    self.cards.invalidate();
-                    self.last_page();
-                    self.limit_notice = None;
+                if self.attached_files.contains(path)
+                    || self.pictures.iter().any(|p| p.classifying_path() == Some(path.as_path()))
+                {
+                    continue;
+                }
+                let cloned = path.clone();
+                match Task::start(Lane::Preview, self.wake.clone(), move || classify_native_file(&cloned)) {
+                    Ok(task) => self.append_chip(Chip {
+                        returned: None,
+                        bytes: 0,
+                        charge: None,
+                        state: State::Classifying(path.clone(), task),
+                    }),
+                    Err(error) => self.set_notice(error),
                 }
                 continue;
             }
@@ -301,9 +351,7 @@ impl Composer {
                 Ok(chip) => self.append_chip(chip),
                 Err(error) => {
                     self.set_notice(error);
-                    if !self.native {
-                        break;
-                    }
+                    break;
                 }
             }
         }
@@ -348,15 +396,40 @@ impl Composer {
 
     pub(in crate::view::opencode) fn collect_pictures(&mut self) -> bool {
         let mut changed = self.recall.collect_saved_pictures(self.wake.clone());
-        for chip in &mut self.pictures {
-            match chip.poll(self.wake.clone()) {
-                Ok(ready) => changed |= ready,
+        let mut i = 0;
+        while i < self.pictures.len() {
+            let room = if matches!(self.pictures[i].state, State::Classifying(..)) {
+                let used: usize = self
+                    .pictures
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| j != i)
+                    .map(|(_, p)| p.bytes)
+                    .sum();
+                Some(clipboard::MAX_DRAFT_BYTES.saturating_sub(used))
+            } else {
+                None
+            };
+            let poll_res = self.pictures[i].poll_with_file(self.wake.clone(), room);
+            match poll_res {
+                Ok((ready, Some(file_path))) => {
+                    self.pictures.remove(i);
+                    if !self.attached_files.contains(&file_path) {
+                        self.attached_files.push(file_path);
+                    }
+                    changed |= ready;
+                }
+                Ok((ready, None)) => {
+                    changed |= ready;
+                    i += 1;
+                }
                 Err(error) => {
-                    chip.state = State::Failed;
-                    chip.bytes = 0;
-                    chip.charge = None;
+                    self.pictures[i].state = State::Failed;
+                    self.pictures[i].bytes = 0;
+                    self.pictures[i].charge = None;
                     self.limit_notice = Some(error.into());
                     changed = true;
+                    i += 1;
                 }
             }
         }

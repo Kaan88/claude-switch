@@ -140,6 +140,9 @@ pub struct Ui {
     chat: bool,
     /// Opt-in for in-memory chats (OpenCode native chat) to offer the Rewind/Undo action on prompts.
     memory_rewind: bool,
+    /// Opt-in for native tabs so Ctrl+Shift+C copies transcript selection without changing
+    /// OpenCode or Claude Code tab shortcuts.
+    pub(crate) allow_shift_copy: bool,
     cache: Option<(u64, u64, f32, f32, Palette)>,
     generation: Option<u64>,
     offset: f32,
