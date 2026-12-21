@@ -102,6 +102,9 @@ pub struct Meter {
     pub(crate) accepted_sends: Mutex<Vec<String>>,
     /// Rules saved by "Always" in this tab: `(kind, patterns, optional_mcp_fingerprint)` (B20).
     pub always: Mutex<Vec<PendingRule>>,
+    /// Session-only rules granted by "Allow for this session" on non-Bash cards (kept across
+    /// Settings syncs in `Live::session_only_rules`, never persisted to Settings).
+    pub session_only: Mutex<Vec<PendingRule>>,
     /// Separate "always run outside the sandbox" command prefixes saved from refusal cards (C2).
     pub always_outside: Mutex<Vec<String>>,
     /// Revisit the next batch even if a switch changed between approval and event delivery.
@@ -177,6 +180,7 @@ impl Meter {
             handover_waiting: _,   // waited for: replacements wait while live.writing() is true
             accepted_sends,        // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover
             always,                // carried defensively (keep_native_always drains beforehand)
+            session_only,          // carried on same-folder ModelSwitch/McpRestart; dropped on FolderMove/Handover
             always_outside,        // carried defensively (keep_native_always drains beforehand)
             rules_changed: _,      // dropped: recomputed for the replacement tab's folder & rules
             switch,                // carried and synced onto next.session()
@@ -230,6 +234,11 @@ impl Meter {
             always.lock().unwrap().clear();
             always_outside.lock().unwrap().clear();
             allow_mcp.lock().unwrap().clear();
+        }
+        if matches!(kind, ReplaceKind::ModelSwitch { .. } | ReplaceKind::McpRestart) {
+            next.session_only.lock().unwrap().append(&mut *session_only.lock().unwrap());
+        } else {
+            session_only.lock().unwrap().clear();
         }
 
         let allowed_sends = next.submission_endpoint(true);
@@ -1028,6 +1037,17 @@ impl Inner {
                 rules.shell = true;
                 (NativeRuleKind::Shell, vec![("*".into(), NativeCommandMatch::Prefix)], None)
             }
+            Some(NativeScope::WebFetch { domain }) => {
+                let Some(norm) = claude_switch_agent::rules::normalize_web_domain(&domain) else { return };
+                if !rules.add_web_domain(&norm) {
+                    return;
+                }
+                (NativeRuleKind::WebDomain, vec![(norm, NativeCommandMatch::Prefix)], None)
+            }
+            Some(NativeScope::WebSearch) => {
+                rules.web_search = true;
+                (NativeRuleKind::WebSearch, vec![("*".into(), NativeCommandMatch::Prefix)], None)
+            }
             _ if ask.action == "bash" => {
                 let pairs: Vec<(String, NativeCommandMatch)> = self
                     .ask_command_kinds
@@ -1059,6 +1079,30 @@ impl Inner {
         };
         drop(rules);
         self.meter.always.lock().unwrap().push((kind, patterns, fingerprint));
+        self.meter.rules_changed.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Session-only grant for non-Bash permission cards (WebFetch domain, WebSearch): applies to
+    /// the live session rules immediately and records into `meter.session_only` so Settings syncs
+    /// keep it for the rest of this session without persisting it to disk.
+    fn for_session_non_bash(&self, ask: PermissionAsk) {
+        let mut rules = self.session.rules().write().unwrap();
+        let grant = match ask.native_scope {
+            Some(NativeScope::WebFetch { domain }) => {
+                let Some(norm) = claude_switch_agent::rules::normalize_web_domain(&domain) else { return };
+                if !rules.add_web_domain(&norm) {
+                    return;
+                }
+                (NativeRuleKind::WebDomain, vec![(norm, NativeCommandMatch::Prefix)], None)
+            }
+            Some(NativeScope::WebSearch) => {
+                rules.web_search = true;
+                (NativeRuleKind::WebSearch, vec![("*".into(), NativeCommandMatch::Prefix)], None)
+            }
+            _ => return,
+        };
+        drop(rules);
+        self.meter.session_only.lock().unwrap().push(grant);
         self.meter.rules_changed.store(true, std::sync::atomic::Ordering::Release);
     }
 
@@ -1138,18 +1182,28 @@ impl Inner {
             && !claude_switch_agent::tools::bash::outside(&input)
         {
             Some(NativeScope::Shell)
+        } else if !masked && subagent.is_none() && name == "WebFetch" {
+            input["url"].as_str().and_then(claude_switch_agent::rules::web_fetch_domain).map(|domain| {
+                save = vec![domain.clone()];
+                NativeScope::WebFetch { domain }
+            })
+        } else if !masked && subagent.is_none() && name == "WebSearch" {
+            save = vec!["*".into()];
+            Some(NativeScope::WebSearch)
         } else {
             None
         };
-        let resources = ["command", "file_path", "path"]
+        let resources = ["command", "file_path", "path", "url", "query"]
             .iter()
             .find_map(|k| input[*k].as_str())
             .map(|s| vec![s.to_owned()])
             .unwrap_or_default();
-        let for_session = !masked
+        let bash_for_session = !masked
             && name == claude_switch_agent::tools::bash::NAME
             && !resources.is_empty()
             && self.session.rules().read().unwrap().auto;
+        let for_session =
+            bash_for_session || matches!(native_scope, Some(NativeScope::WebFetch { .. } | NativeScope::WebSearch));
         if self.status.asks.is_empty() {
             self.rules_version = self.session.rules().version();
         }
@@ -1176,7 +1230,7 @@ impl Inner {
             None
         };
         let message = compose_permission_message(policy, reason.as_deref()).or_else(|| {
-            for_session.then(|| {
+            bash_for_session.then(|| {
                 if claude_switch_agent::tools::bash::outside(&input) {
                     "Auto mode needs your approval to run this command outside the sandbox.".into()
                 } else {
@@ -1371,8 +1425,10 @@ impl Inner {
                     return;
                 };
                 // "No, and tell the agent what to do instead": the reason is the call's result.
+                let bash_for_session = decision == Decision::ForSession && card.action == "bash";
+                let non_bash_for_session = decision == Decision::ForSession && card.action != "bash";
                 let answer = match message.filter(|m| !m.trim().is_empty()) {
-                    _ if decision == Decision::ForSession => Answer::ForSession,
+                    _ if bash_for_session => Answer::ForSession,
                     _ if decision != Decision::Reject => Answer::Once,
                     Some(reason) => Answer::RejectWith(reason),
                     None => Answer::Reject,
@@ -1386,6 +1442,8 @@ impl Inner {
                     self.session.answer_card(&key.id, policy, answer, || {
                         if matches!(decision, Decision::Always | Decision::AlwaysWide) {
                             self.always(card.clone(), decision == Decision::AlwaysWide, is_outside);
+                        } else if non_bash_for_session {
+                            self.for_session_non_bash(card.clone());
                         }
                     })
                 } else {

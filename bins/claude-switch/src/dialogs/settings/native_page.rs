@@ -1036,6 +1036,8 @@ fn rule_rows(st: &AppState, auto_offered: bool) -> Vec<Row> {
                 NativeRuleKind::Shell => "All shell commands".into(),
                 NativeRuleKind::AllTools => "All tools".into(),
                 NativeRuleKind::Path => format!("Edits of {}", r.pattern),
+                NativeRuleKind::WebDomain => format!("Fetch from {}", r.pattern),
+                NativeRuleKind::WebSearch => "Web search".into(),
             };
             let what = if r.disabled { format!("{base_what} (disabled)") } else { base_what };
             let place = match &r.folder {

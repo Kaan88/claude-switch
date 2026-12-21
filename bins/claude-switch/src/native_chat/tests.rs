@@ -2870,3 +2870,73 @@ fn failed_handover_client_build_holds_the_original_submission_without_taking_it(
     assert!(!inner.session.has_submission(&record.id));
     assert!(inner.session.conversation().messages().is_empty());
 }
+
+#[test]
+fn web_fetch_card_offers_session_and_domain_always_and_ip_literal_offers_neither() {
+    let dir = tempfile_dir("webfetch-scope");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("wf1", "WebFetch", json!({"url": "https://Docs.Invalid:443/tokio"}))],
+            None,
+        ),
+        fake::anthropic_turn(
+            &[],
+            &[Call("wf2", "WebFetch", json!({"url": "https://docs.invalid/other"}))],
+            None,
+        ),
+        fake::anthropic_turn(
+            &[],
+            &[Call("wf3", "WebFetch", json!({"url": "http://127.0.0.1:9/local"}))],
+            None,
+        ),
+        fake::anthropic_turn(
+            &[],
+            &[Call("wf4", "WebFetch", json!({"url": "https://Example.Invalid/a"}))],
+            None,
+        ),
+        fake::anthropic_turn(&["Done."], &[], None),
+    ]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "m1", "Fetch docs");
+    pane.until("wf1 asks", |p| !p.status.asks.is_empty());
+    let Ask::Permission(ask1) = pane.status.asks[0].clone() else { panic!() };
+    assert_eq!(ask1.native_scope, Some(NativeScope::WebFetch { domain: "docs.invalid".into() }));
+    assert!(ask1.for_session);
+    assert_eq!(ask1.resources, vec!["https://Docs.Invalid:443/tokio"]);
+    assert_eq!(ask1.save, vec!["docs.invalid"]);
+
+    // Click "Allow for this session": allows docs.invalid in this session without persisting to `always`.
+    assert!(pane.port.send(Command::Permission { key: ask1.key, decision: Decision::ForSession, message: None }));
+    // wf2 (same domain docs.invalid) must run without asking, so the next ask is wf3 (IP literal).
+    pane.until("wf3 asks", |p| {
+        p.status.asks.iter().any(|a| matches!(a, Ask::Permission(card) if card.key.id == "wf3"))
+    });
+    let Ask::Permission(ask3) = pane.status.asks[0].clone() else { panic!() };
+    assert_eq!(ask3.native_scope, None, "IP literal must not offer domain scope");
+    assert!(!ask3.for_session, "IP literal must not offer session domain scope");
+    assert!(ask3.save.is_empty());
+    {
+        let inner = pane.port.inner.lock().unwrap();
+        assert!(inner.meter.always.lock().unwrap().is_empty(), "ForSession must not persist to Settings");
+        assert_eq!(
+            *inner.meter.session_only.lock().unwrap(),
+            vec![(NativeRuleKind::WebDomain, vec![("docs.invalid".into(), NativeCommandMatch::Prefix)], None)]
+        );
+    }
+    assert!(pane.port.send(Command::Permission { key: ask3.key, decision: Decision::Reject, message: None }));
+
+    // wf4: click "Always allow example.invalid" -> persists as NativeRuleKind::WebDomain.
+    pane.until("wf4 asks", |p| {
+        p.status.asks.iter().any(|a| matches!(a, Ask::Permission(card) if card.key.id == "wf4"))
+    });
+    let Ask::Permission(ask4) = pane.status.asks[0].clone() else { panic!() };
+    assert_eq!(ask4.native_scope, Some(NativeScope::WebFetch { domain: "example.invalid".into() }));
+    assert!(pane.port.send(Command::Permission { key: ask4.key, decision: Decision::Always, message: None }));
+    pane.until("idle", |p| p.status.run == RunState::Idle);
+    let inner = pane.port.inner.lock().unwrap();
+    assert_eq!(
+        *inner.meter.always.lock().unwrap(),
+        vec![(NativeRuleKind::WebDomain, vec![("example.invalid".into(), NativeCommandMatch::Prefix)], None)]
+    );
+}

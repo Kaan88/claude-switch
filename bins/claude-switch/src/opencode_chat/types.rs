@@ -530,6 +530,8 @@ pub struct AskKey {
 pub enum NativeScope {
     Shell,
     Mcp { server: String, tool: String },
+    WebFetch { domain: String },
+    WebSearch,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PermissionAsk {

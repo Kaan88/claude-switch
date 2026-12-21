@@ -419,6 +419,10 @@ impl AppState {
                 }
                 NativeRuleKind::Shell => rules.shell |= r.pattern == "*",
                 NativeRuleKind::AllTools => rules.all_tools |= r.pattern == "*",
+                NativeRuleKind::WebDomain => {
+                    rules.add_web_domain(&r.pattern);
+                }
+                NativeRuleKind::WebSearch => rules.web_search |= r.pattern == "*",
                 _ => {}
             }
         }
@@ -532,6 +536,10 @@ impl AppState {
                         rules.mcp_servers.push((r.pattern.clone(), fp.clone()));
                     }
                 }
+                NativeRuleKind::WebDomain => {
+                    rules.add_web_domain(&r.pattern);
+                }
+                NativeRuleKind::WebSearch => rules.web_search |= r.pattern == "*",
             }
         }
     }
@@ -602,20 +610,55 @@ impl AppState {
     fn keep_native_always(&mut self) {
         let mut added = false;
         let mut session_only_notice = false;
-        let mut pending: Vec<(u64, PathBuf, Vec<crate::native_chat::PendingRule>, Vec<String>)> = Vec::new();
+        let mut pending: Vec<(
+            u64,
+            PathBuf,
+            Vec<crate::native_chat::PendingRule>,
+            Vec<crate::native_chat::PendingRule>,
+            Vec<String>,
+        )> = Vec::new();
         for (id, live) in &self.native_lives {
             let saved = std::mem::take(&mut *live.meter.always.lock().unwrap());
+            let session_only = std::mem::take(&mut *live.meter.session_only.lock().unwrap());
             let saved_outside = std::mem::take(&mut *live.meter.always_outside.lock().unwrap());
-            if saved.is_empty() && saved_outside.is_empty() {
+            if saved.is_empty() && session_only.is_empty() && saved_outside.is_empty() {
                 continue;
             }
             let Some(folder) = self.tabs.get(*id).and_then(|t| t.folder.clone()) else {
                 continue;
             };
-            pending.push((*id, folder, saved, saved_outside));
+            pending.push((*id, folder, saved, session_only, saved_outside));
         }
-        for (tab_id, folder, saved, saved_outside) in pending {
+        for (tab_id, folder, saved, session_only, saved_outside) in pending {
             let Some(folder_str) = folder.to_str() else { continue };
+            if !session_only.is_empty()
+                && let Some(live) = self.native_lives.get_mut(&tab_id)
+            {
+                for (kind, patterns, fingerprint) in session_only {
+                    for (pattern, match_kind) in patterns {
+                        let pattern = if kind == NativeRuleKind::WebDomain {
+                            let Some(norm) = claude_switch_agent::rules::normalize_web_domain(&pattern) else {
+                                continue;
+                            };
+                            norm
+                        } else {
+                            pattern
+                        };
+                        let session_rule = NativeRule {
+                            folder: Some(folder_str.to_owned()),
+                            folder_id: None,
+                            kind,
+                            pattern,
+                            match_kind,
+                            fingerprint: fingerprint.clone(),
+                            disabled: false,
+                        };
+                        if !live.session_only_rules.contains(&session_rule) {
+                            live.session_only_rules.push(session_rule);
+                        }
+                    }
+                }
+            }
             let folder_id = claude_switch_core::config::permission_folder_key(&folder);
             for (kind, patterns, fingerprint) in saved {
                 for (pattern, match_kind) in patterns {
@@ -624,6 +667,14 @@ impl AppState {
                     {
                         continue;
                     }
+                    let pattern = if kind == NativeRuleKind::WebDomain {
+                        let Some(norm) = claude_switch_agent::rules::normalize_web_domain(&pattern) else {
+                            continue;
+                        };
+                        norm
+                    } else {
+                        pattern
+                    };
                     if matches!(kind, NativeRuleKind::McpServer | NativeRuleKind::McpTool)
                         && fingerprint.as_deref().is_none_or(str::is_empty)
                     {

@@ -49,3 +49,58 @@ fn a_page_comes_back_as_markdown_and_other_kinds_as_they_are_or_not_at_all() {
     assert!(fetch("file:///etc/passwd").unwrap_err().contains("Only http and https"));
     assert!(fetch("not a url").is_err());
 }
+
+fn serve_raw(responses: Vec<String>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for raw in responses {
+            let Ok((mut s, _)) = listener.accept() else { return };
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut line = String::new();
+            while r.read_line(&mut line).is_ok_and(|n| n > 2) {
+                line.clear();
+            }
+            let _ = s.write_all(raw.as_bytes());
+        }
+    });
+    url
+}
+
+#[test]
+fn same_host_redirects_follow_but_cross_host_redirects_stop_and_ask_again() {
+    // Same host redirect follows.
+    let same = serve_raw(vec![
+        "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nfinal-doc"
+            .into(),
+    ]);
+    let page = fetch(&format!("{same}/start")).unwrap();
+    assert!(page.contains("final-doc") && page.contains("/final") && page.contains("from "), "{page}");
+
+    // Cross-host redirect stops without contacting the other host.
+    let target_hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let other_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let other_port = other_listener.local_addr().unwrap().port();
+    let hit_flag = target_hit.clone();
+    std::thread::spawn(move || {
+        other_listener.set_nonblocking(false).unwrap();
+        if let Ok((mut s, _)) = other_listener.accept() {
+            hit_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecret",
+            );
+        }
+    });
+    // Redirect from 127.0.0.1 to `localhost` (a different host!).
+    let redirector = serve_raw(vec![format!(
+        "HTTP/1.1 302 Found\r\nLocation: http://localhost:{other_port}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )]);
+    let reply = fetch(&format!("{redirector}/go")).unwrap();
+    assert!(!reply.contains("secret"), "must never fetch the cross-host target: {reply}");
+    assert!(
+        reply.contains(&format!("http://localhost:{other_port}/secret")) && reply.contains("another host"),
+        "must report the redirect target and ask again: {reply}"
+    );
+    assert!(!target_hit.load(std::sync::atomic::Ordering::SeqCst), "must not contact the redirected host");
+}

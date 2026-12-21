@@ -136,6 +136,10 @@ pub struct Rules {
     pub mcp_servers: Vec<(String, String)>,
     /// `("server_name/tool_name", server_fingerprint)` grants (B20).
     pub mcp_tools: Vec<(String, String)>,
+    /// Exact normalized host names allowed for `WebFetch`.
+    pub web_domains: Vec<String>,
+    /// `WebSearch` runs without asking.
+    pub web_search: bool,
 }
 
 /// Programs that run whatever their arguments say: "Always" keeps their whole command, never a
@@ -239,6 +243,67 @@ const LEAVE_SANDBOX: &[&str] = &[
 /// Whether a path rule's glob can be read; [`Rules::new`] leaves out one that cannot.
 pub fn valid_path(glob: &str) -> bool {
     globset::Glob::new(&glob.replace('\\', "/")).is_ok()
+}
+
+/// Extracts the exact normalized DNS host name from an `http` or `https` URL for WebFetch domain
+/// rules. Returns `None` for non-http(s) schemes, IP literals (IPv4, IPv6, hex/octal/decimal
+/// IPv4, IPv4-mapped IPv6), or malformed hosts. Handles userinfo (`user@host`), ports, case, and
+/// IDNA normalization through `url::Url`.
+pub fn web_fetch_domain(raw_url: &str) -> Option<String> {
+    let url = url::Url::parse(raw_url.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let url::Host::Domain(domain) = url.host()? else {
+        return None;
+    };
+    validate_domain_host(domain)
+}
+
+/// Normalizes and validates a saved WebFetch domain rule pattern. Rejects IP literals, wildcards,
+/// ports, userinfo, paths, schemes, and malformed host names.
+pub fn normalize_web_domain(pattern: &str) -> Option<String> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '@' | ':' | '*' | '[' | ']')
+        })
+    {
+        return None;
+    }
+    let url = url::Url::parse(&format!("https://{trimmed}/")).ok()?;
+    if !url.username().is_empty() || url.password().is_some() || url.port().is_some() {
+        return None;
+    }
+    let url::Host::Domain(domain) = url.host()? else {
+        return None;
+    };
+    validate_domain_host(domain)
+}
+
+fn validate_domain_host(host: &str) -> Option<String> {
+    if host.ends_with("..") {
+        return None;
+    }
+    let stripped = host.strip_suffix('.').unwrap_or(host);
+    if stripped.is_empty() || stripped.len() > 253 {
+        return None;
+    }
+    let lower = stripped.to_ascii_lowercase();
+    let mut last_label = "";
+    for label in lower.split('.') {
+        if label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-') {
+            return None;
+        }
+        if !label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+            return None;
+        }
+        last_label = label;
+    }
+    if last_label.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(lower)
 }
 
 /// Additional Windows/host shells and script hosts that must never get a saved
@@ -751,6 +816,26 @@ impl Rules {
         }
     }
 
+    /// Adds an exact normalized host name allowed for `WebFetch`. Returns `false` for IP literals
+    /// or malformed patterns.
+    pub fn add_web_domain(&mut self, domain: &str) -> bool {
+        let Some(norm) = normalize_web_domain(domain) else {
+            return false;
+        };
+        if !self.web_domains.contains(&norm) {
+            self.web_domains.push(norm);
+        }
+        true
+    }
+
+    /// Whether `raw_url` targets an exact host present in `self.web_domains`.
+    pub fn allows_web_fetch(&self, raw_url: &str) -> bool {
+        let Some(host) = web_fetch_domain(raw_url) else {
+            return false;
+        };
+        self.web_domains.iter().any(|d| d == &host)
+    }
+
     /// Pin the sandbox decision across a Settings change. Windows also pins
     /// commands that match a saved rule while auto mode is on.
     pub fn allows_only_sandboxed(&self, cwd: &Path, shell: Shell, name: &str, input: &Value) -> bool {
@@ -1156,11 +1241,13 @@ impl Rules {
                 self.paths.iter().any(|(_, m)| m.is_match(&rel))
             }
             "Read" | "Grep" | "Glob" => reason.is_none(),
-            _ if self.all_tools
-                && (name.starts_with(crate::mcp::PREFIX) || matches!(name, "WebFetch" | "WebSearch")) =>
-            {
-                true
+            "WebFetch" => {
+                self.all_tools
+                    || self.tools.iter().any(|t| t == "WebFetch")
+                    || input["url"].as_str().is_some_and(|u| self.allows_web_fetch(u))
             }
+            "WebSearch" => self.all_tools || self.web_search || self.tools.iter().any(|t| t == "WebSearch"),
+            _ if self.all_tools && name.starts_with(crate::mcp::PREFIX) => true,
             _ => self
                 .tools
                 .iter()
@@ -2174,5 +2261,69 @@ mod tests {
             "Bash",
             &json!({"command": "cargo test", "outside_sandbox": true})
         ));
+    }
+
+    #[test]
+    fn web_fetch_domain_rule_matches_exact_host_only() {
+        let cwd = dir("web-domain-exact");
+        let mut rules = Rules::default();
+        assert!(rules.add_web_domain("Docs.RS"));
+        assert!(!rules.add_web_domain("*.docs.rs"));
+        assert!(!rules.add_web_domain("127.0.0.1"));
+        assert!(!rules.add_web_domain("[::1]"));
+        assert!(!rules.add_web_domain("0x7f000001"));
+        assert!(!rules.add_web_domain("2130706433"));
+        assert!(!rules.add_web_domain("docs.rs:443"));
+        assert!(!rules.add_web_domain("user@docs.rs"));
+        assert!(!rules.add_web_domain("docs.rs/path"));
+
+        let allows_url = |url: &str| rules.allows(&cwd, Shell::Bash, "WebFetch", &json!({"url": url}));
+        assert!(allows_url("https://docs.rs/tokio/latest/tokio/"));
+        assert!(allows_url("http://DOCS.RS:8080/foo?q=1#top"));
+        assert!(allows_url("https://user:pass@Docs.RS:8443/private"));
+        assert!(allows_url("https://docs.rs./tokio"));
+
+        // Suffix tricks, subdomains, userinfo spoofing, IP literals, and non-http schemes must fail.
+        for blocked in [
+            "https://sub.docs.rs/",
+            "https://notdocs.rs/",
+            "https://docs.rs.evil.com/",
+            "https://evil-docs.rs/",
+            "https://docs.rs@evil.com/",
+            "https://docs.rs:443@evil.com/",
+            "http://127.0.0.1/",
+            "http://0x7f000001/",
+            "http://2130706433/",
+            "http://0177.0.0.1/",
+            "http://127.1/",
+            "http://[::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "file:///docs.rs",
+            "ftp://docs.rs/",
+            "https://docs.rs../",
+            "not a url",
+        ] {
+            assert!(!allows_url(blocked), "domain rule for docs.rs must not allow {blocked}");
+        }
+
+        // IP literals produce no domain for "Always allow <domain>".
+        for ip_url in [
+            "http://127.0.0.1:8080/a",
+            "http://0x7f000001/a",
+            "http://2130706433/a",
+            "http://0177.0.0.1/a",
+            "http://127.1/a",
+            "http://[::1]:8080/a",
+            "http://[::ffff:127.0.0.1]/a",
+        ] {
+            assert_eq!(web_fetch_domain(ip_url), None, "IP literal must not yield a domain: {ip_url}");
+        }
+        assert_eq!(web_fetch_domain("https://docs.rs@evil.com/x").as_deref(), Some("evil.com"));
+        assert_eq!(web_fetch_domain("https://user:pw@Docs.RS:8443/x").as_deref(), Some("docs.rs"));
+
+        // WebSearch rule.
+        assert!(!rules.allows(&cwd, Shell::Bash, "WebSearch", &json!({"query": "rust"})));
+        rules.web_search = true;
+        assert!(rules.allows(&cwd, Shell::Bash, "WebSearch", &json!({"query": "rust"})));
     }
 }
