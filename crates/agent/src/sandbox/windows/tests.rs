@@ -1903,3 +1903,68 @@ fn cancellation(cwd: &Path) {
         assert!(!record_path.exists(), "cancelled command record must settle cleanly: {}", record_path.display());
     }
 }
+
+/// Item 11: verify_installation classifies slow-start timeout, restricted PowerShell, and
+/// real sandbox policy failure distinctly, offering retry only for transient/environment blocks.
+#[test]
+fn verify_installation_distinguishes_slow_start_restricted_powershell_and_policy_failure() {
+    assert!(classify_install_check_outcome(v1::WaitResult::Exited(0), b"", b"").is_ok());
+
+    let slow = classify_install_check_outcome(v1::WaitResult::TimedOut, b"", b"").unwrap_err();
+    assert!(slow.contains("slow start"), "slow start message: {slow}");
+    assert!(crate::sandbox::is_retryable_availability_error(&slow));
+
+    let restricted = classify_install_check_outcome(
+        v1::WaitResult::Exited(1),
+        b"",
+        b"PSSecurityException: Execution of scripts is disabled on this system.",
+    )
+    .unwrap_err();
+    assert!(restricted.contains("Windows PowerShell is restricted"), "restricted ps message: {restricted}");
+    assert!(crate::sandbox::is_retryable_availability_error(&restricted));
+
+    let blocked_by_gpo = classify_install_check_outcome(v1::WaitResult::Exited(1260), b"", b"").unwrap_err();
+    assert!(blocked_by_gpo.contains("Windows PowerShell is restricted"), "gpo message: {blocked_by_gpo}");
+    assert!(crate::sandbox::is_retryable_availability_error(&blocked_by_gpo));
+
+    let policy_fail = classify_install_check_outcome(v1::WaitResult::Exited(5), b"", b"access violation").unwrap_err();
+    assert!(policy_fail.contains("policy check failed"), "policy failure message: {policy_fail}");
+    assert!(!crate::sandbox::is_retryable_availability_error(&policy_fail));
+}
+
+/// Item 11: inherited GIT_CONFIG_COUNT is validated; valid entries are preserved and malformed,
+/// out-of-range, or incomplete inherited counts are sanitized cleanly before injecting safe.directory.
+#[test]
+fn inject_sandbox_git_safe_directories_validates_inherited_git_config_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("proj");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    // 1. Valid inherited GIT_CONFIG_COUNT=1 is preserved and appended to.
+    let mut valid_env = vec![
+        ("GIT_CONFIG_COUNT".into(), "1".into()),
+        ("GIT_CONFIG_KEY_0".into(), "core.autocrlf".into()),
+        ("GIT_CONFIG_VALUE_0".into(), "false".into()),
+        ("GIT_CONFIG_KEY_1".into(), "stale.key".into()),
+    ];
+    inject_sandbox_git_safe_directories(&cwd, &mut valid_env);
+    let count_val = valid_env.iter().find(|(k, _)| k == "GIT_CONFIG_COUNT").unwrap().1.as_str();
+    assert_eq!(count_val, "2");
+    assert!(valid_env.iter().any(|(k, v)| k == "GIT_CONFIG_KEY_0" && v == "core.autocrlf"));
+    assert!(valid_env.iter().any(|(k, v)| k == "GIT_CONFIG_KEY_1" && v == "safe.directory"));
+    assert!(!valid_env.iter().any(|(_, v)| v == "stale.key"), "stale trailing key must be stripped");
+
+    // 2. Malformed / negative / huge / incomplete inherited GIT_CONFIG_COUNT values are sanitized.
+    for bad in ["not-a-number", "-1", "999999", "2"] {
+        let mut env = vec![
+            ("GIT_CONFIG_COUNT".into(), bad.into()),
+            ("GIT_CONFIG_KEY_0".into(), "user.name".into()),
+            // Note: GIT_CONFIG_VALUE_0 intentionally missing for "2" and malformed counts.
+        ];
+        inject_sandbox_git_safe_directories(&cwd, &mut env);
+        let count_val = env.iter().find(|(k, _)| k == "GIT_CONFIG_COUNT").unwrap().1.as_str();
+        assert_eq!(count_val, "1", "bad GIT_CONFIG_COUNT={bad} must reset cleanly to 1");
+        assert!(env.iter().any(|(k, v)| k == "GIT_CONFIG_KEY_0" && v == "safe.directory"));
+        assert!(!env.iter().any(|(_, v)| v == "user.name"), "broken inherited key must be dropped for {bad}");
+    }
+}

@@ -34,7 +34,7 @@ fn auto_menu_explains_permissions_before_opt_in() {
                     "project, container temp, and allowed cache folders",
                     "Other local files stay readable, except listed credentials, browsers, SSH and Switch",
                     ".git, .claude, .mcp.json, .vscode, .cargo",
-                    "Pre-existing hard links in the project pointing outside are not blocked",
+                    "Folders with files hard-linked outside writable folders cannot use auto mode",
                     "send what they read and accept connections",
                 ] {
                     assert!(text.contains(warning), "{text}");

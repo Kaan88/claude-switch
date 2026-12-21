@@ -304,7 +304,31 @@ pub enum Availability {
     Unavailable(String),
 }
 
-static AVAILABLE: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+static AVAILABLE: std::sync::RwLock<Option<Result<(), String>>> = std::sync::RwLock::new(None);
+
+/// True when an availability error represents a transient or environment block (slow startup
+/// timeout, restricted Windows PowerShell, or unloaded user profile) that the user may retry
+/// without restarting Switch. Permanent unsupported-OS or real sandbox policy failures return
+/// `false` and stay final.
+pub fn is_retryable_availability_error(reason: &str) -> bool {
+    reason.contains("click Retry")
+        || reason.contains("slow start")
+        || reason.contains("Windows PowerShell is restricted")
+        || reason.contains("Sign in to Windows to load your user profile")
+}
+
+/// Clears a cached retryable availability failure so the next check re-runs on a worker.
+/// Never clears a ready state or a permanent policy/unsupported failure.
+pub fn clear_retryable_availability() -> bool {
+    let mut guard = AVAILABLE.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(Err(why)) = guard.as_ref()
+        && is_retryable_availability_error(why)
+    {
+        *guard = None;
+        return true;
+    }
+    false
+}
 
 #[cfg(any(test, feature = "fake"))]
 pub mod testing {
@@ -373,7 +397,8 @@ pub mod testing {
     }
 }
 
-/// Whether commands can be sandboxed on this system; the reason when they cannot. Checked once.
+/// Whether commands can be sandboxed on this system; the reason when they cannot. Checked once
+/// (unless a retryable startup error is explicitly cleared via [`clear_retryable_availability`]).
 pub fn available() -> Result<(), String> {
     #[cfg(any(test, feature = "fake"))]
     if let Some(ov) = testing::current() {
@@ -383,7 +408,12 @@ pub fn available() -> Result<(), String> {
             Availability::Unchecked => Err("Sandbox availability has not been checked in this test.".into()),
         };
     }
-    AVAILABLE.get_or_init(imp::available).clone()
+    if let Some(cached) = AVAILABLE.read().unwrap_or_else(|e| e.into_inner()).clone() {
+        return cached;
+    }
+    let result = imp::available();
+    let mut guard = AVAILABLE.write().unwrap_or_else(|e| e.into_inner());
+    guard.get_or_insert(result).clone()
 }
 
 /// Non-blocking availability state for UI surfaces (tab menu and Settings).
@@ -399,7 +429,7 @@ pub fn cached_availability() -> Availability {
         if !windows::approved() {
             return Availability::Unavailable(windows::UNAPPROVED_REASON.into());
         }
-        match AVAILABLE.get() {
+        match AVAILABLE.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
             Some(Ok(())) => Availability::Ready,
             Some(Err(why)) => Availability::Unavailable(why.clone()),
             None => Availability::Unchecked,

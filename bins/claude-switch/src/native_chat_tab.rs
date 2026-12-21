@@ -729,8 +729,12 @@ impl AppState {
         if let claude_switch_agent::sandbox::Availability::Unavailable(why) =
             claude_switch_agent::sandbox::cached_availability()
         {
-            self.note("Auto mode is not available", why);
-            return;
+            if claude_switch_agent::sandbox::is_retryable_availability_error(&why) {
+                let _ = claude_switch_agent::sandbox::clear_retryable_availability();
+            } else {
+                self.note("Auto mode is not available", why);
+                return;
+            }
         }
         self.start_native_auto_check(Some(id));
     }
@@ -1956,7 +1960,7 @@ fn auto_menu(
                 .enabled(false),
             Item::new(100_042, "Project metadata (.git, .claude, .mcp.json, .vscode, .cargo) stays read-only.")
                 .enabled(false),
-            Item::new(100_044, "Pre-existing hard links in the project pointing outside are not blocked.")
+            Item::new(100_044, "Folders with files hard-linked outside writable folders cannot use auto mode.")
                 .enabled(false),
         ]);
     } else {

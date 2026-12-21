@@ -244,13 +244,43 @@ fn verify_installation_with_fixture(include_denied_fixture: bool) -> Result<()> 
     };
     let output = child.wait_with_output().map_err(|_| "Windows sandbox launch check wait failed".to_owned())?;
     guard.finish();
-    validate_install_observations(
-        matches!(output.outcome, v1::WaitResult::Exited(0)),
-        &project,
-        &outside,
-        &protected,
-        &host_temp,
-    )
+    classify_install_check_outcome(output.outcome, &output.stdout, &output.stderr)?;
+    validate_install_observations(true, &project, &outside, &protected, &host_temp)
+}
+
+/// Distinguishes a slow startup timeout, restricted Windows PowerShell (AppLocker, WDAC,
+/// or ExecutionPolicy), and a real sandbox policy failure in [`verify_installation`] so the
+/// UI explains the cause accurately and offers Retry only when appropriate (Item 11).
+fn classify_install_check_outcome(outcome: v1::WaitResult, stdout: &[u8], stderr: &[u8]) -> Result<()> {
+    match outcome {
+        v1::WaitResult::Exited(0) => Ok(()),
+        v1::WaitResult::TimedOut => {
+            Err("Windows sandbox launch check timed out (slow start on this PC); click Retry to check again.".into())
+        }
+        v1::WaitResult::Exited(code) => {
+            let combined = format!("{}\n{}", String::from_utf8_lossy(stdout), String::from_utf8_lossy(stderr));
+            let lower = combined.to_ascii_lowercase();
+            let restricted_ps = code == 1260 // ERROR_ACCESS_DISABLED_BY_POLICY
+                || code == -2147023636 // 0x800704EC
+                || lower.contains("executionpolicy")
+                || lower.contains("execution of scripts is disabled")
+                || lower.contains("constrainedlanguage")
+                || lower.contains("applocker")
+                || lower.contains("application control")
+                || lower.contains("pssecurityexception")
+                || lower.contains("authorizationmanager")
+                || lower.contains("blocked by group policy")
+                || lower.contains("cannot be loaded because running scripts is disabled");
+            if restricted_ps {
+                return Err(
+                    "Windows sandbox launch check could not run because Windows PowerShell is restricted by system \
+                     policy (for example AppLocker, WDAC, or ExecutionPolicy); allow Windows PowerShell and click Retry."
+                        .into(),
+                );
+            }
+            Err(format!("Windows sandbox policy check failed: launch check exited with status {code}."))
+        }
+    }
 }
 
 /// Validates every required observation from [`verify_installation`]. Missing, empty, or
@@ -921,12 +951,50 @@ fn inject_sandbox_git_safe_directories(cwd: &Path, env: &mut Vec<(String, String
     if dirs.is_empty() {
         return;
     }
-    let existing_count = env
+    const MAX_INHERITED_GIT_CONFIG_COUNT: usize = 256;
+
+    // Validate any inherited GIT_CONFIG_COUNT (last entry wins on Windows). If it is malformed,
+    // out of range, or missing any 0..N key/value pair, strip broken inherited GIT_CONFIG_*
+    // entries rather than letting poisoned state break Git or shadow our safe.directory entries.
+    let parsed_count = env
         .iter()
+        .rev()
         .find(|(k, _)| k.eq_ignore_ascii_case("GIT_CONFIG_COUNT"))
-        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
-        .unwrap_or(0);
-    let mut count = existing_count;
+        .and_then(|(_, v)| v.trim().parse::<usize>().ok());
+    let valid_existing = match parsed_count {
+        Some(n) if n <= MAX_INHERITED_GIT_CONFIG_COUNT => {
+            let all_present = (0..n).all(|i| {
+                let key_name = format!("GIT_CONFIG_KEY_{i}");
+                let val_name = format!("GIT_CONFIG_VALUE_{i}");
+                env.iter().any(|(k, _)| k.eq_ignore_ascii_case(&key_name))
+                    && env.iter().any(|(k, _)| k.eq_ignore_ascii_case(&val_name))
+            });
+            all_present.then_some(n)
+        }
+        _ => None,
+    };
+    let mut count = if let Some(n) = valid_existing {
+        // Remove any stray entries at or beyond `n` so our appended indices cannot collide.
+        env.retain(|(k, _)| {
+            let upper = k.to_ascii_uppercase();
+            if let Some(rest) =
+                upper.strip_prefix("GIT_CONFIG_KEY_").or_else(|| upper.strip_prefix("GIT_CONFIG_VALUE_"))
+            {
+                rest.parse::<usize>().is_ok_and(|idx| idx < n)
+            } else {
+                true
+            }
+        });
+        n
+    } else {
+        env.retain(|(k, _)| {
+            let upper = k.to_ascii_uppercase();
+            upper != "GIT_CONFIG_COUNT"
+                && !upper.starts_with("GIT_CONFIG_KEY_")
+                && !upper.starts_with("GIT_CONFIG_VALUE_")
+        });
+        0
+    };
     for dir in dirs {
         env.push((format!("GIT_CONFIG_KEY_{count}"), "safe.directory".into()));
         env.push((format!("GIT_CONFIG_VALUE_{count}"), dir));

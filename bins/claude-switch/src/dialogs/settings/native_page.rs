@@ -949,13 +949,17 @@ fn auto_mode_rows_for(
     }
     match availability {
         Availability::Unavailable(reason) => {
-            rows.push(Row::header(reason));
+            if claude_switch_agent::sandbox::is_retryable_availability_error(&reason) {
+                rows.push(Row::action(AUTO_TAB, reason, "Retry"));
+            } else {
+                rows.push(Row::header(reason));
+            }
         }
         Availability::Unchecked => match active_native {
             Some((auto, _)) => {
                 let help = if cfg!(windows) {
                     "Off by default and off after restore. Switching it on runs a one-time sandbox check. \
-                     Pre-existing hard links in the project pointing outside are not blocked."
+                     Folders containing files hard-linked outside writable folders cannot use auto mode."
                 } else {
                     "Off by default and off after restore. Switching it on runs a one-time sandbox check."
                 };
@@ -969,7 +973,7 @@ fn auto_mode_rows_for(
             Some((auto, network)) => {
                 let help = if cfg!(windows) {
                     "Runs commands in a sandbox without asking. Off by default and off after restore. \
-                     Pre-existing hard links in the project pointing outside are not blocked."
+                     Folders containing files hard-linked outside writable folders cannot use auto mode."
                 } else {
                     "Runs commands in a sandbox without asking. Off by default and off after restore."
                 };
@@ -1081,7 +1085,9 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
             }
         }
         (AUTO_TAB, None) => {
-            st.start_native_auto_check(None);
+            let _ = claude_switch_agent::sandbox::clear_retryable_availability();
+            let active_tab = active_native_tab(st).map(|(id, _, _)| id);
+            st.start_native_auto_check(active_tab);
         }
         (AUTO_NETWORK_TAB, Some(Value::Bool(_))) => {
             if let Some((id, _, _)) = active_native_tab(st) {
@@ -2148,12 +2154,19 @@ mod tests {
         for reason in [
             "Auto mode is not available on Windows yet",
             "Windows is too old for auto mode (ProcessContainer unavailable)",
-            "Sign in to Windows to load your user profile",
-            "Windows sandbox file check failed",
+            "Windows sandbox policy check failed: outside file was modified",
         ] {
             let rows = auto_mode_rows_for(Availability::Unavailable(reason.into()), false, Some((false, false)));
-            assert!(rows.iter().all(|r| r.id().is_none()));
+            assert!(rows.iter().all(|r| r.id().is_none()), "permanent reason must not offer retry: {reason}");
             assert!(rows.len() == 2);
+        }
+        for retryable in [
+            "Windows sandbox launch check timed out (slow start on this PC); click Retry to check again.",
+            "Windows sandbox launch check could not run because Windows PowerShell is restricted by system policy; click Retry.",
+            "Sign in to Windows to load your user profile",
+        ] {
+            let rows = auto_mode_rows_for(Availability::Unavailable(retryable.into()), false, Some((false, false)));
+            assert!(rows.iter().any(|r| r.id() == Some(AUTO_TAB)), "retryable reason must offer Retry: {retryable}");
         }
         let checking = auto_mode_rows_for(Availability::Unchecked, true, Some((false, false)));
         assert!(checking.iter().all(|r| r.id().is_none()));
