@@ -874,6 +874,69 @@ fn replacing_a_pending_pick_holds_new_prompts_until_an_explicit_choice() {
 }
 
 #[test]
+fn replacing_a_pending_pick_holds_a_goal_until_an_explicit_choice() {
+    let (release, gate) = std::sync::mpsc::channel();
+    let mut replies = script("A");
+    replies[0] = fake::Reply::Gate(gate, Box::new(fake::anthropic_turn(&["Done."], &[], Tokens::default())));
+    let mut f = fixture_with("pending-goal-replacement", replies, script("B"), &|_, _| {});
+    let id = f.id;
+    let pick = |f: &mut Fixture, provider: String| {
+        f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+            provider,
+            id: "sonnet".into(),
+            variant: None,
+        });
+    };
+    f.say(id, "Keep A busy");
+    wait(&mut f, "A in flight", |f| f.asked() == 1);
+    let b = f.b_name.clone();
+    let meter = f.st.native_meter(id).unwrap();
+    pick(&mut f, b.clone());
+    assert!(meter.switch.lock().unwrap().is_some());
+    let goal = "Goal meant for B";
+    f.st.set_native_goal(id, goal);
+    assert!(f.st.native_goal_active(id));
+
+    let replacement = FakeModel::start(vec![
+        fake::anthropic_turn(&["Worked on the goal."], &[], Tokens::default()),
+        fake::anthropic_turn(&[r#"{"verdict":"met","reason":"Done.","changed":true}"#], &[], Tokens::default()),
+        fake::anthropic_turn(&["Title"], &[], Tokens::default()),
+    ]);
+    let origin = claude_switch_agent::providers::origin(&replacement.url).unwrap();
+    f.keys.save_at("Keys fixture B", Some(&origin), KB2).unwrap();
+    f.st.config.native_agent.endpoints[1].base_url = replacement.url.clone();
+    f.st.save_config();
+    f.st.check_native_points(Instant::now());
+    assert!(meter.switch.lock().unwrap().is_none());
+    assert!(meter.submission_endpoint(true).is_none());
+
+    release.send(()).unwrap();
+    f.turn_ends(id);
+    assert!(
+        f.a.model_requests().iter().all(|r| !r.json().to_string().contains(goal)),
+        "A must not receive the goal while the selection is invalid"
+    );
+    assert_eq!(f.a.model_requests().len(), 1, "no goal prompt or review may go to A while selection is invalid");
+    assert!(f.b.model_requests().is_empty() && replacement.model_requests().is_empty());
+    assert!(f.st.native_goal_active(id));
+
+    pick(&mut f, b);
+    wait(&mut f, "goal runs and finishes on the newly picked destination", |f| {
+        f.st.tabs
+            .get(id)
+            .and_then(|t| t.opencode_chat.as_ref())
+            .and_then(|p| p.attention_status())
+            .and_then(|s| s.native_goal.as_ref())
+            .is_some_and(|g| g.title == "Goal · Met")
+    });
+    assert!(f.st.native_lives[&id].endpoint.as_ref().is_some_and(|e| e.base_url == replacement.url));
+    assert!(f.a.model_requests().iter().all(|r| !r.json().to_string().contains(goal)));
+    assert!(f.b.model_requests().is_empty());
+    assert!(replacement.model_requests().iter().any(|r| r.json().to_string().contains(goal)));
+    assert!(keys(&replacement).iter().all(|k| k == KB2));
+}
+
+#[test]
 fn same_name_replacement_holds_checkpointed_prompts_and_generated_handovers() {
     use super::super::tests::{dispatch_send, stage_send};
     use crate::opencode_chat::types::{SendState, Unsent};

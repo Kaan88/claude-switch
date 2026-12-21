@@ -1653,9 +1653,9 @@ impl Inner {
             && self.status.asks.is_empty()
             && !self.status.panels.children.iter().any(|c| c.state.active());
         let switching = self.meter.switch.lock().unwrap().is_some();
-        self.advance_limit(idle && !switching);
+        self.advance_limit(idle && !switching && !invalid);
         self.advance_goal(
-            !switching && idle && self.status.run == RunState::Idle && self.status.native_limit.is_none(),
+            !switching && !invalid && idle && self.status.run == RunState::Idle && self.status.native_limit.is_none(),
         );
         if !switching
             && !self.goal_may_call()
