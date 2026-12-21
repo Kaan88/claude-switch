@@ -179,7 +179,11 @@ fn the_list_search_ranks_within_groups_takes_filters_and_puts_meaning_last() {
     // prompt, the middle one in a long prompt only as scattered letters.
     let folder = st.sessions[0].cwd.clone();
     let mut same: Vec<usize> = (0..st.sessions.len())
-        .filter(|&i| st.sessions[i].cwd == folder && st.list_session_visible(&st.sessions[i], false))
+        .filter(|&i| {
+            st.sessions[i].cwd == folder
+                && st.list_session_visible(&st.sessions[i], false)
+                && !st.marks.pinned(&st.sessions[i].id)
+        })
         .collect();
     same.sort_by_key(|&i| std::cmp::Reverse(st.sessions[i].last_active_ms));
     let (newest, middle, oldest) = (same[0], same[1], same[2]);

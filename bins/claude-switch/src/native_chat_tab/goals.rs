@@ -57,7 +57,7 @@ impl AppState {
             Some(session.reviewer())
         };
         let active_goal = reviewer
-            .filter(|_| session.writer_status().is_ok() && session.request_goal(false))
+            .filter(|_| !session.is_stopped() && session.writer_status().is_ok() && session.request_goal(false))
             .map(|r| Goal::carried(&text, self.config.chat.goal_nudges, r));
         let (goal, ring) = match active_goal {
             Some(g) => (g, true),

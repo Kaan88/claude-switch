@@ -3332,3 +3332,26 @@ fn auto_mode_folder_preflight_runs_on_worker_and_discards_stale_folder_result() 
     finish_auto_check(&mut st);
     assert!(st.tabs.get(id).unwrap().native.as_ref().unwrap().auto);
 }
+
+#[test]
+fn locate_exact_native_file_accepts_only_ses_and_uuid_ids() {
+    let scratch = crate::testing::Scratch::created("cs-native-id-check");
+    let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+
+    assert!(super::locate_exact_native_file(&roots, "ses_valid_123").is_ok());
+    assert!(super::locate_exact_native_file(&roots, "11111111-0000-0000-0000-000000000000").is_ok());
+
+    for bad in [
+        "opencode_123",
+        "plain-id",
+        "ses_",
+        "{11111111-0000-0000-0000-000000000000}",
+        "11111111000000000000000000000000",
+        "../escape",
+    ] {
+        assert!(
+            super::locate_exact_native_file(&roots, bad).is_err(),
+            "locate_exact_native_file must reject non-native id {bad:?}"
+        );
+    }
+}

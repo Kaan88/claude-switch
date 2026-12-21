@@ -1493,6 +1493,7 @@ impl AppState {
             crate::compact_dialog::PendingNativeHandover {
                 source_id: session.id.clone(),
                 saved_doc: saved,
+                same_tab_active_goal: None,
                 submission_id,
             },
         );
@@ -1936,10 +1937,26 @@ pub(crate) fn resolve_native_file_and_folder(
     Ok((file, folder))
 }
 
+/// Native session ids accepted by `native_of` and transcript lookup: `ses_<alnum/_/-...>` or a
+/// canonical hyphenated UUID (older/test native snapshots), and nothing else.
+pub(crate) fn valid_native_session_id(id: &str) -> bool {
+    claude_switch_core::native_lock::valid_native_id(id) || is_hyphenated_uuid(id)
+}
+
+fn is_hyphenated_uuid(id: &str) -> bool {
+    let b = id.as_bytes();
+    b.len() == 36
+        && b[8] == b'-'
+        && b[13] == b'-'
+        && b[18] == b'-'
+        && b[23] == b'-'
+        && b.iter().enumerate().all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+}
+
 /// Locates the unique existing `<id>.jsonl` file under `roots`'s native directory.
 /// Fails closed if native folders cannot be read or if more than one bucket holds `<id>.jsonl` (B5, Blocker 7).
 fn locate_exact_native_file(roots: &claude_switch_core::Roots, id: &str) -> Result<Option<PathBuf>, String> {
-    if !crate::opencode_chat_tab::valid_id(id) {
+    if !valid_native_session_id(id) {
         return Err("Invalid native session id.".into());
     }
     let root = roots.config_file().with_file_name("native");
@@ -4840,6 +4857,8 @@ impl AppState {
             .map(|s| self.title_of(s).to_owned())
             .or_else(|| tab.rename.clone())
             .unwrap_or_else(|| tab.label.clone());
+        let same_tab_active_goal =
+            self.native_goal_active(id).then(|| self.native_goal(id)).flatten().filter(|g| !g.is_empty());
         let native = NativeTab { scheduled: None, session: crate::opencode_chat::new_session_id(), ..old };
         let switching_endpoint = self
             .native_lives
@@ -4905,6 +4924,7 @@ impl AppState {
             return Err(why);
         }
         let dest_id = native.session.clone();
+        let submission_id = pane.handover_id();
         self.replace_native_tab(id, native, pane, live, crate::native_chat::ReplaceKind::Handover)?;
         if !self.marks_read_only {
             let _ = self.marks.set_handover_from(&dest_id, &old_title);
@@ -4912,6 +4932,15 @@ impl AppState {
             let _ = self.marks.set_handed_over_to(&old_session_id, &dest_id);
             self.save_marks();
         }
+        self.compact.pending_native_handovers.insert(
+            dest_id,
+            crate::compact_dialog::PendingNativeHandover {
+                source_id: old_session_id,
+                saved_doc: None,
+                same_tab_active_goal,
+                submission_id,
+            },
+        );
         let now = Instant::now();
         self.toast(
             if sends {
@@ -4958,7 +4987,13 @@ impl AppState {
             if let (crate::source::Source::Real(roots), Some(saved)) = (&self.source, pending.saved_doc.as_deref()) {
                 claude_switch_core::compact::mark_opened(roots, saved);
             }
-            self.copy_active_goal_on_handover(&pending.source_id, &dest_id, Some(tab_id), None);
+            self.copy_active_goal_on_handover(
+                &pending.source_id,
+                &dest_id,
+                Some(tab_id),
+                None,
+                pending.same_tab_active_goal.as_deref(),
+            );
         }
         // Drop entries for destination tabs that were closed before accepting a prompt.
         let open_ids: std::collections::HashSet<&str> =

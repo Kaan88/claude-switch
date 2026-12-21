@@ -202,6 +202,69 @@ fn restoring_private_and_owner_native_rows_keeps_both_drafts_and_each_held_messa
 }
 
 #[test]
+fn merge_native_work_does_not_apply_other_folder_id_to_unverified_grants() {
+    let cwd = std::path::PathBuf::from(crate::testing::native("C:/project"));
+    let mut kept = Entry::native(
+        cwd.clone(),
+        false,
+        crate::native_chat_tab::NativeTab {
+            scheduled: None,
+            session: "ses_merge_grants_1".into(),
+            endpoint: "Test".into(),
+            model: "sonnet".into(),
+            edits: true,
+            effort: None,
+            auto: false,
+            network: false,
+        },
+        Default::default(),
+        0,
+    );
+    kept.native_folder_id = None;
+    let mut other = Entry::native(
+        cwd,
+        false,
+        crate::native_chat_tab::NativeTab {
+            scheduled: None,
+            session: "ses_merge_grants_1".into(),
+            endpoint: "Test".into(),
+            model: "sonnet".into(),
+            edits: false,
+            effort: None,
+            auto: false,
+            network: false,
+        },
+        Default::default(),
+        0,
+    );
+    other.native_folder_id = Some("vol:12345".into());
+
+    super::super::merge_native_work(&mut kept, &mut other);
+    assert!(
+        kept.native_folder_id.is_none(),
+        "merging must not lend other snapshot's folder identity to kept snapshot's unverified permissions"
+    );
+
+    // Also verify native_of accepts ses_ and UUID ids and rejects other OpenCode-style ids.
+    for good in ["ses_valid_123", A] {
+        let json = serde_json::json!([{
+            "kind": "native", "folder": crate::testing::native("C:/project"), "active": false,
+            "session": good, "endpoint": "Test", "model": "sonnet",
+        }])
+        .to_string();
+        assert_eq!(decode(&json).len(), 1, "native_of must accept {good:?}");
+    }
+    for bad in ["opencode_123", "plain-id", "ses_", "{11111111-0000-0000-0000-000000000000}"] {
+        let json = serde_json::json!([{
+            "kind": "native", "folder": crate::testing::native("C:/project"), "active": false,
+            "session": bad, "endpoint": "Test", "model": "sonnet",
+        }])
+        .to_string();
+        assert!(decode(&json).is_empty(), "native_of must reject non-native id {bad:?}");
+    }
+}
+
+#[test]
 fn two_window_conflict_cannot_delete_an_adopted_draft_that_is_not_in_the_private_file() {
     let Fixture { _scratch: _keep, mut app, file } = fixture("cs-adopt-conflict");
     let orphan = file.with_file_name("terminal-tabs-window-2-1.json");

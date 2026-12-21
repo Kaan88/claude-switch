@@ -2303,17 +2303,37 @@ fn requested_handover_survives_child_ending_before_parent_and_beats_goal() {
     );
 
     // Now answer the parent's permission ask: parent finishes, and the handover must start once
-    // BEFORE any automatic goal review/continuation.
+    // BEFORE any automatic goal review/continuation. Once the new session accepts the handover
+    // prompt, the carried goal goes on in the new session.
     f.st.native_session(id).unwrap().answer("both_bash", Answer::Reject);
     wait(&mut f, "handover completed into new session", |f| {
         f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session != old_session_id && !f.st.native_writing(id)
     });
+    let new_session_id = f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session.clone();
     f.turn_ends(id);
+    wait(&mut f, "carried goal reviewed in new session", |f| {
+        f.a.model_requests().iter().any(|r| r.json()["system"].to_string().contains("Review progress only"))
+    });
     let reqs = f.a.model_requests();
+    let handover_turn_idx = reqs
+        .iter()
+        .position(|r| {
+            let j = r.json();
+            j["tools"].as_array().is_some_and(|t| !t.is_empty())
+                && j["messages"].to_string().contains("Handover won before goal")
+        })
+        .expect("new session must send the handover turn");
     assert!(
-        !reqs.iter().any(|r| r.json()["system"].to_string().contains("Review progress only")),
+        !reqs[..=handover_turn_idx].iter().any(|r| r.json()["system"].to_string().contains("Review progress only")),
         "requested handover must go before automatic goal review/continuation"
     );
+    let first_review_idx = reqs
+        .iter()
+        .position(|r| r.json()["system"].to_string().contains("Review progress only"))
+        .expect("carried goal must continue with review in the new session");
+    assert!(first_review_idx > handover_turn_idx, "goal review must run only after the handover turn");
+    assert_eq!(f.st.marks.goal(&old_session_id), Some("Keep going until finished"));
+    assert_eq!(f.st.marks.goal(&new_session_id), Some("Keep going until finished"));
     let summary_calls = reqs
         .iter()
         .filter(|r| {
@@ -3430,4 +3450,140 @@ fn switch_sends_wait_across_staged_undo_and_resume_after_redo() {
         outgoing.iter().any(|o| o.text.full == "Prompt meant only for A" && o.state == SendState::Held),
         "prompt meant for A must remain Held after switching to B and Redo, got {outgoing:?}"
     );
+}
+
+#[test]
+fn same_tab_handover_carries_active_goal_reviews_and_continues_next_round() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut f = fixture_with("same-tab-goal-carry", Vec::new(), script("B"), &|_, _| {});
+    let reviews = Arc::new(AtomicUsize::new(0));
+    let reviews_for_handler = reviews.clone();
+    f.a.set_handler(move |rec| {
+        let j = rec.json();
+        let sys = j["system"].to_string();
+        let msgs = j["messages"].to_string();
+        let say = |t: &str| fake::anthropic_turn(&[t], &[], Tokens::default());
+        if sys.contains("short title") || sys.contains("You name chat sessions.") {
+            say("Handover goal title")
+        } else if sys.contains("Review progress only") {
+            let n = reviews_for_handler.fetch_add(1, Ordering::AcqRel);
+            if n == 0 {
+                say(r#"{"verdict":"not_met","reason":"Need round 2","changed":true}"#)
+            } else {
+                say(r#"{"verdict":"met","reason":"All steps complete","changed":true}"#)
+            }
+        } else if sys.contains("Summarize only")
+            || msgs.contains("Write a checkpoint for the model that will continue this task.")
+            || msgs.contains("Return only a JSON object of eight Markdown strings:")
+        {
+            say(r#"{"goal":"Continue active goal in replacement session"}"#)
+        } else if msgs.contains("Continue toward the user's goal") {
+            say("Finished round 2 of the carried goal.")
+        } else if msgs.contains("Continue active goal in replacement session") {
+            say("Answered handover turn in replacement session.")
+        } else {
+            say("Finished initial turn before handover.")
+        }
+    });
+
+    let id = f.id;
+    let old_session_id = f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session.clone();
+    f.say(id, "Start initial work");
+    f.turn_ends(id);
+    wait(&mut f, "initial title written before handover basis", |f| {
+        f.st.native_session(id).is_some_and(|s| s.title().is_some())
+    });
+
+    // Activate goal on idle tab and trigger manual same-tab handover before goal sends anything on the old session.
+    f.st.set_native_goal(id, "Finish all steps");
+    assert!(f.st.native_goal_active(id));
+    f.st.start_native_handover(id);
+
+    wait(&mut f, "handover replaced tab with new session", |f| {
+        f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session != old_session_id && !f.st.native_writing(id)
+    });
+    let new_session_id = f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session.clone();
+
+    // Wait for the new session to answer the handover, run goal review, send round 2, and reach Met.
+    wait(&mut f, "carried goal reviewed, continued round 2, and reached Met", |f| {
+        f.st.native_goal_note(id).as_deref() == Some("Met")
+            && !f.st.native_goal_active(id)
+            && f.st.native_session(id).is_some_and(|s| !s.is_running())
+    });
+
+    let reqs = f.a.model_requests();
+    let handover_turn_idx = reqs
+        .iter()
+        .position(|r| {
+            let j = r.json();
+            j["tools"].as_array().is_some_and(|t| !t.is_empty())
+                && j["messages"].to_string().contains("Continue active goal in replacement session")
+        })
+        .expect("new session must send the handover prompt");
+    let first_review_idx = reqs
+        .iter()
+        .position(|r| r.json()["system"].to_string().contains("Review progress only"))
+        .expect("goal review must run in the new session");
+    let next_round_idx = reqs
+        .iter()
+        .position(|r| r.json()["messages"].to_string().contains("Continue toward the user's goal"))
+        .expect("goal review must trigger the next continuation round in the new session");
+
+    assert!(first_review_idx > handover_turn_idx, "goal review must run only after handover in the new session");
+    assert!(next_round_idx > first_review_idx, "continuation round must follow the first goal review");
+    assert_eq!(f.st.marks.goal(&old_session_id), Some("Finish all steps"), "original session keeps its saved goal");
+    assert_eq!(f.st.marks.goal(&new_session_id), Some("Finish all steps"), "new session records the carried goal");
+}
+
+#[test]
+fn same_tab_handover_goal_respects_stop_cancel_and_existing_dest_goal() {
+    let mut f = fixture_with("same-tab-goal-guards", script("A"), script("B"), &|_, _| {});
+    let id = f.id;
+    let session = f.st.native_session(id).unwrap();
+    let dest_id = f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session.clone();
+
+    // 1. Unrelated prompt (or cancelled handover whose submission id is never accepted) does not install the goal.
+    f.st.compact.pending_native_handovers.insert(
+        dest_id.clone(),
+        crate::compact_dialog::PendingNativeHandover {
+            source_id: "ses_old_source_1".into(),
+            saved_doc: None,
+            same_tab_active_goal: Some("Carried goal".into()),
+            submission_id: Some("msg_handover_exact".into()),
+        },
+    );
+    f.st.native_meter(id).unwrap().accepted_sends.lock().unwrap().push("msg_unrelated".into());
+    f.st.check_native_points(Instant::now());
+    assert!(f.st.compact.pending_native_handovers.contains_key(&dest_id));
+    assert!(f.st.marks.goal(&dest_id).is_none());
+    assert!(!f.st.native_goal_active(id));
+
+    // 2. Destination already has a goal: accepting the handover submission leaves the destination's goal untouched.
+    f.st.set_native_goal(id, "Existing destination goal");
+    f.st.native_meter(id).unwrap().accepted_sends.lock().unwrap().push("msg_handover_exact".into());
+    f.st.check_native_points(Instant::now());
+    assert!(!f.st.compact.pending_native_handovers.contains_key(&dest_id));
+    assert_eq!(f.st.marks.goal(&dest_id), Some("Existing destination goal"));
+
+    // 3. Stop pressed before settlement: goal is installed paused without clearing Stop.
+    f.st.set_native_goal(id, "");
+    f.st.marks.clear_goal(&dest_id);
+    session.stop();
+    assert!(session.is_stopped());
+    f.st.compact.pending_native_handovers.insert(
+        dest_id.clone(),
+        crate::compact_dialog::PendingNativeHandover {
+            source_id: "ses_old_source_2".into(),
+            saved_doc: None,
+            same_tab_active_goal: Some("Paused after Stop".into()),
+            submission_id: Some("msg_handover_stop".into()),
+        },
+    );
+    f.st.native_meter(id).unwrap().accepted_sends.lock().unwrap().push("msg_handover_stop".into());
+    f.st.check_native_points(Instant::now());
+    assert!(session.is_stopped(), "settling a handover goal must never clear Stop");
+    assert!(!f.st.native_goal_active(id), "carried goal must stay paused after Stop");
+    assert_eq!(f.st.marks.goal(&dest_id), Some("Paused after Stop"));
 }

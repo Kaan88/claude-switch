@@ -183,6 +183,10 @@ impl Session {
         true
     }
 
+    pub fn is_stopped(&self) -> bool {
+        self.inner.calls.stopped.load(Ordering::Acquire)
+    }
+
     pub fn automatic(&self) -> Result<(), &'static str> {
         let state = self.inner.state.lock().unwrap();
         self.inner.admission(&state)
