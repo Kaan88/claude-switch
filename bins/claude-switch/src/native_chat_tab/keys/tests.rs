@@ -1238,6 +1238,7 @@ fn usage_limit_while_invalid_requires_model_choice_and_respects_schedule() {
     }
     f.st.check_native_points(Instant::now());
     assert!(!meter.limit.lock().unwrap().ready, "scheduled authorization must wait while selection is invalid");
+    assert_eq!(f.st.native_cold_deadline(), None, "expired limit deadline must not spin while suspended");
     assert_eq!(f.a.model_requests().len(), 1);
     // Cancel works while invalid without hanging.
     f.st.choose_native_limit(id, limit::CANCEL, Instant::now());

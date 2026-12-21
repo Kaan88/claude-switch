@@ -131,10 +131,11 @@ impl Meter {
     }
 
     pub(crate) fn is_selection_invalid(&self) -> bool {
-        self.session().map_or_else(
-            || self.selection_invalid.load(std::sync::atomic::Ordering::Acquire),
-            |session| session.is_selection_invalid(),
-        )
+        let slot = self.session.lock().unwrap();
+        match slot.upgrade() {
+            Some(session) => session.is_selection_invalid(),
+            None => self.selection_invalid.load(std::sync::atomic::Ordering::Acquire),
+        }
     }
 
     pub(crate) fn is_suspended(&self) -> bool {
@@ -144,12 +145,30 @@ impl Meter {
     }
 
     pub(crate) fn invalidate_selection(&self) {
-        self.selection_invalid.store(true, std::sync::atomic::Ordering::Release);
         self.switch_key.lock().unwrap().take();
         self.switch_sends.lock().unwrap().clear();
-        if let Some(session) = self.session() {
+        let session = {
+            let slot = self.session.lock().unwrap();
+            self.selection_invalid.store(true, std::sync::atomic::Ordering::Release);
+            slot.upgrade()
+        };
+        if let Some(session) = session {
             session.selection_invalid(true);
             session.switching(false);
+        }
+    }
+
+    pub(crate) fn pick_before_ready(&self, model: ModelRef) {
+        let session = {
+            let mut switch = self.switch.lock().unwrap();
+            let slot = self.session.lock().unwrap();
+            *switch = Some(model);
+            self.selection_invalid.store(false, std::sync::atomic::Ordering::Release);
+            slot.upgrade()
+        };
+        if let Some(session) = session {
+            session.switching(true);
+            session.selection_invalid(false);
         }
     }
 
@@ -422,13 +441,15 @@ impl NativePort {
             for key in pending.drain(..) {
                 session.protect_key(&key);
             }
+            let switch = meter.switch.lock().unwrap();
+            let mut slot = meter.session.lock().unwrap();
             if meter.selection_invalid.load(std::sync::atomic::Ordering::Acquire) {
                 session.selection_invalid(true);
             }
-            if meter.switch.lock().unwrap().is_some() {
+            if switch.is_some() {
                 session.switching(true);
             }
-            *meter.session.lock().unwrap() = Arc::downgrade(&session);
+            *slot = Arc::downgrade(&session);
         }
         let mut status = Status {
             link: LinkState::Ready { version: "native".into() },

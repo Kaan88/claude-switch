@@ -1807,7 +1807,12 @@ impl AppState {
     pub(crate) fn native_cold_deadline(&self) -> Option<Instant> {
         self.native_lives
             .values()
-            .filter_map(|l| l.cold_at.into_iter().chain(l.meter.limit.lock().unwrap().deadline).min())
+            .filter_map(|l| {
+                let limit_deadline = (!l.meter.is_suspended() && !l.writing() && l.meter.idle.load(Ordering::Relaxed))
+                    .then(|| l.meter.limit.lock().unwrap().deadline)
+                    .flatten();
+                l.cold_at.into_iter().chain(limit_deadline).min()
+            })
             .chain(self.native_window_edit_deadline())
             .min()
     }

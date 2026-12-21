@@ -559,6 +559,7 @@ impl Events {
 /// machine but uses this same account. A new prompt gets a new account.
 pub(crate) struct Budget {
     events: Events,
+    state: Arc<Mutex<State>>,
     denied: AtomicBool,
     pub(crate) background_deferred: AtomicBool,
     pub(crate) weak: std::sync::atomic::AtomicU32,
@@ -571,8 +572,18 @@ impl std::fmt::Debug for Budget {
 }
 
 impl Budget {
-    fn new(events: Events) -> Self {
-        Self { events, denied: Default::default(), background_deferred: Default::default(), weak: Default::default() }
+    fn new(events: Events, state: Arc<Mutex<State>>) -> Self {
+        Self {
+            events,
+            state,
+            denied: Default::default(),
+            background_deferred: Default::default(),
+            weak: Default::default(),
+        }
+    }
+
+    pub(crate) fn suspended(&self) -> bool {
+        self.state.lock().unwrap().suspended()
     }
 
     pub(crate) fn check(&self) -> anyhow::Result<()> {
@@ -584,6 +595,9 @@ impl Budget {
     }
 
     pub(crate) fn background_call(&self) -> Result<(), String> {
+        if self.suspended() {
+            return Err("Paused.".into());
+        }
         if !self.events.calls.spare() {
             self.background_deferred.store(true, Ordering::Release);
             return Err("No spare calls for a background summary.".into());
@@ -1070,7 +1084,7 @@ impl Session {
             used,
             store,
             tools,
-            turn: Mutex::new(Turn { budget: Arc::new(Budget::new(events.clone())), verified: None }),
+            turn: Mutex::new(Turn { budget: Arc::new(Budget::new(events.clone(), state.clone())), verified: None }),
             events,
             state,
             file,
@@ -2408,7 +2422,8 @@ impl Inner {
                     self.calls.reset();
                 }
                 // Per-turn compaction state survives permission pauses but not a new submission.
-                *self.turn.lock().unwrap() = Turn { budget: Arc::new(Budget::new(self.events.clone())), verified };
+                *self.turn.lock().unwrap() =
+                    Turn { budget: Arc::new(Budget::new(self.events.clone(), self.state.clone())), verified };
                 self.events.uncounted.store(0, Ordering::Relaxed);
                 if let Some(routing) = &self.config.chatgpt_turn {
                     routing.clear();

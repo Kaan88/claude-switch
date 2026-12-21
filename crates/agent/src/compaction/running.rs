@@ -228,6 +228,7 @@ impl Running {
     // writing and locking all happen off the inference thread.
     fn prepare_parts(&self, used: u64, conversation: &Conversation) {
         if used < 32_000
+            || self.budget.suspended()
             || self.budget.background_deferred.load(Ordering::Acquire)
             || self.progress.writing.load(Ordering::Acquire)
             || !self.policy.prepares_parts()
@@ -253,7 +254,7 @@ impl Running {
         let source =
             Snapshot::new(&config, conversation.clone(), Some(capture), self.redactor()).track(self.current.clone());
         let task = tokio::task::spawn_blocking(move || {
-            let stopped = || cancel.is_cancelled() || progress.closed.load(Ordering::Acquire);
+            let stopped = || cancel.is_cancelled() || progress.closed.load(Ordering::Acquire) || budget.suspended();
             // Dispatch appends a native-budget record beside this background read.
             // A snapshot that straddles the append is rejected. Read it once more.
             let snapshot = || (!stopped()).then(|| claude_switch_core::sessions::read_transcript(&file)).flatten();

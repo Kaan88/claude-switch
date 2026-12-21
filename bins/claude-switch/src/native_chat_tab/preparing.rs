@@ -64,8 +64,7 @@ impl Port for Preparing {
         match (&*state, command) {
             (State::Ready(port), command) => port.send(command),
             (_, Command::Model(model)) => {
-                self.meter.selection_invalid.store(false, Ordering::Release);
-                *self.meter.switch.lock().unwrap() = Some(model);
+                self.meter.pick_before_ready(model);
                 true
             }
             (State::Failed, Command::RetryHistory) => match Self::job(self.wake.clone(), self.open.clone()) {
