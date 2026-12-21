@@ -363,6 +363,17 @@ impl AppState {
         rules.auto = native.auto && claude_switch_agent::sandbox::available().is_ok();
         rules.auto_network = native.network;
         rules.private = private_folders.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        rules.readable = private_folders
+            .iter()
+            .flat_map(|d| [Some(d.clone()), std::fs::canonicalize(d).ok()])
+            .flatten()
+            .flat_map(|d| {
+                [
+                    d.join(claude_switch_agent::instructions::OWN_FILE),
+                    d.join(claude_switch_agent::instructions::OWN_SKILLS),
+                ]
+            })
+            .collect();
         (rules, uncertain)
     }
 
@@ -3615,7 +3626,8 @@ impl AppState {
                             })
                         }),
                 ),
-            Item::new(100_040, "Commands can run unasked outside any sandbox.").enabled(false),
+            Item::new(100_040, "Commands run with your rights and without a sandbox.").enabled(false),
+            Item::new(100_041, "The check of the command text is a help, not a wall.").enabled(false),
         ]);
         items.extend(auto_menu(
             claude_switch_agent::sandbox::available(),
