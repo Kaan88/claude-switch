@@ -341,15 +341,13 @@ impl Mcp {
             let mut servers = self.servers.lock().unwrap();
             for (spec, result) in results {
                 let Some(s) = servers.iter_mut().find(|s| s.spec == spec) else {
-                    if let Ok((client, _, _)) = result {
-                        client._process.end();
-                    }
+                    // Dropping the unused Connection reaps its ReapedTree asynchronously.
+                    drop(result);
                     continue;
                 };
                 if s.client.is_some() {
-                    if let Ok((client, _, _)) = result {
-                        client._process.end();
-                    }
+                    // Another connection already won; dropping reaps this ReapedTree asynchronously.
+                    drop(result);
                     continue;
                 }
                 match result {
@@ -406,9 +404,8 @@ impl Mcp {
         let result = {
             let mut servers = self.servers.lock().unwrap();
             let Some(s) = servers.iter_mut().find(|s| s.generation == generation && s.spec == *spec) else {
-                if let Ok(connection) = result {
-                    connection._process.end();
-                }
+                // Dropping the replaced Connection reaps its ReapedTree asynchronously.
+                drop(result);
                 return Err(format!("The MCP server {} was changed while reconnecting.", spec.name));
             };
             match result {
