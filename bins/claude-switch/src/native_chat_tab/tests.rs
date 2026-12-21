@@ -4606,13 +4606,15 @@ fn b4_reopen_via_worker_reconciles_learned_window_mcp_search_suggestions_ui_memo
     assert!(!st.native_ui_memory.contains_key(session_id), "reopened session must consume saved native_ui_memory (B4)");
 
     // Also verify equal-total cost breakdown preservation (LATER item).
-    let mut carried = crate::opencode_chat::panels::ContextUsage::default();
-    carried.total_cost_nanos = 500;
-    carried.root_cost_nanos = 300;
-    carried.descendant_cost_nanos = 200;
-    carried.descendant_count = 2;
+    let carried = crate::opencode_chat::panels::ContextUsage {
+        total_cost_nanos: 500,
+        root_cost_nanos: 300,
+        descendant_cost_nanos: 200,
+        descendant_count: 2,
+        ..Default::default()
+    };
     let meter2 = Arc::new(crate::native_chat::Meter::default());
-    let mut port2 = crate::native_chat::NativePort::new(
+    let port2 = crate::native_chat::NativePort::new(
         session.handle(),
         crate::opencode_chat::types::ModelRef {
             provider: "B4GW".into(),
@@ -4625,7 +4627,7 @@ fn b4_reopen_via_worker_reconciles_learned_window_mcp_search_suggestions_ui_memo
     )
     .with_context_cost(carried);
     let mut got_ctx = None;
-    for ev in Port::drain(&mut port2) {
+    for ev in Port::drain(&port2) {
         if let Update::Status(s) = ev {
             got_ctx = Some(s.panels.context);
         }
