@@ -357,12 +357,12 @@ impl Context {
         if !rule_authorized {
             return Ok(String::new());
         }
-        let (allowed_folders, auto, allow_temp) = self
+        let (allowed_folders, allow_temp) = self
             .bash_rules
             .as_ref()
             .map(|r| {
                 let g = r.read().unwrap();
-                (g.allowed_folders.clone(), g.auto, g.all_tools || g.auto)
+                (g.allowed_folders.clone(), g.all_tools || g.auto)
             })
             .unwrap_or_default();
         let env = crate::path_policy::EnvView::process();
@@ -382,10 +382,8 @@ impl Context {
                  not written. Ask again with a path inside the folder."
             ));
         };
-        let rel_slash = rel.to_string_lossy().replace('\\', "/");
         if crate::path_policy::match_protected_relative(&rel).is_some()
             || crate::path_policy::matches_git_pointer_target(&root, &crate::path_policy::resolve_path(&root, &rel))
-            || crate::rules::is_protected_write_rel(&root, &rel_slash, auto)
         {
             return Err(format!(
                 "{raw_path} now leads to a protected file (a link changed after it was allowed), so it was not written."

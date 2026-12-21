@@ -982,10 +982,7 @@ impl Rules {
                 if let Some(prot) = path_policy::match_protected_relative(&rel) {
                     return Some(format!("Writes to a protected file ({prot})."));
                 }
-                let rel_slash = rel.to_string_lossy().replace('\\', "/");
-                if path_policy::matches_git_pointer_target(&root, &path_policy::resolve_path(&root, &rel))
-                    || is_protected_write_rel(&root, &rel_slash, self.auto)
-                {
+                if path_policy::matches_git_pointer_target(&root, &path_policy::resolve_path(&root, &rel)) {
                     return Some("Writes to a protected file (.git).".into());
                 }
                 None
@@ -1380,34 +1377,6 @@ fn split_strict(text: &str) -> Option<Vec<String>> {
 
 fn join(words: &[String]) -> String {
     shlex::try_join(words.iter().map(String::as_str)).unwrap_or_else(|_| words.join(" "))
-}
-
-pub(crate) fn is_protected_write_rel(cwd: &Path, rel: &str, auto_mode: bool) -> bool {
-    let lower = rel.to_ascii_lowercase();
-    let top = lower.split('/').next().unwrap_or_default();
-    if lower == ".mcp.json" || matches!(top, ".claude" | ".agents") {
-        return true;
-    }
-    #[cfg(windows)]
-    if auto_mode {
-        if lower
-            .split('/')
-            .any(|part| crate::sandbox::windows::protected::is_protected_name(std::ffi::OsStr::new(part)))
-        {
-            return true;
-        }
-        if let Ok(cwd_canon) = cwd.canonicalize() {
-            let target = cwd_canon.join(rel.replace('/', "\\"));
-            for git_target in crate::sandbox::windows::protected::resolve_git_pointer_targets(&cwd_canon.join(".git")) {
-                if target.starts_with(&git_target) {
-                    return true;
-                }
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    let _ = (cwd, auto_mode);
-    false
 }
 
 /// `path` relative to `cwd`, with `/` between names, when it is inside it: resolved the way the
