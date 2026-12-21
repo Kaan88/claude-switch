@@ -1131,7 +1131,7 @@ fn native_at_completion_edit_menu_retires_the_file_row() {
     render_at(&mut pane, true, 800., 1.);
     let files = pane.composer.file_popup_bounds();
     assert!(files.h > 0.);
-    pane.composer.menu_key();
+    pane.composer.menu_key(&pane.status);
     render_at(&mut pane, true, 800., 1.);
     assert_eq!(pane.composer.file_popup_bounds().h, 0.);
     assert!(pane.composer.popup_open(), "the edit menu is open");

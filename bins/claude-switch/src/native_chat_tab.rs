@@ -2,6 +2,7 @@
 //! experimental), opening one in a folder on an endpoint of Settings › Native agent, and the
 //! row it is saved as. The chat is the OpenCode chat pane over [`crate::native_chat::NativePort`].
 
+pub(crate) mod composer;
 pub(crate) mod fork;
 mod keys;
 pub(crate) mod work;
@@ -293,6 +294,7 @@ impl AppState {
     pub(crate) fn native_rules(&self, folder: &Path, native: &NativeTab) -> claude_switch_agent::rules::Rules {
         let (commands, paths) = self.config.native_agent.rules_for(folder);
         let mut rules = claude_switch_agent::rules::Rules::new(&commands, &paths, native.edits);
+        rules.all_tools = self.native_all_tools_in(folder);
         rules.auto = native.auto && claude_switch_agent::sandbox::available().is_ok();
         rules.auto_network = native.network;
         rules.private = self.native_private_folders().iter().map(|p| p.to_string_lossy().into_owned()).collect();

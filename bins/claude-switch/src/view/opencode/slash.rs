@@ -60,6 +60,7 @@ pub(super) enum SlashOutcome {
     Redraw,
     Fill(String),
     Dispatch(SlashDispatch),
+    TogglePin(String),
 }
 
 const BUILTIN_CLIENT_COMMANDS: &[(&str, &str, ClientAction)] = &[
@@ -80,7 +81,12 @@ fn answers(status: &Status, name: &str) -> bool {
 /// Builds the merged OpenCode command catalog (built-in client actions + server commands from
 /// `GET /api/command`), matching how OpenCode TUI and Desktop merge client actions with server
 /// commands.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn catalog(status: &Status) -> Vec<SlashEntry> {
+    catalog_for(status, false, &[])
+}
+
+pub(super) fn catalog_for(status: &Status, native: bool, pins: &[String]) -> Vec<SlashEntry> {
     let mut out = Vec::with_capacity(BUILTIN_CLIENT_COMMANDS.len() + status.commands.len());
     for &(name, description, action) in BUILTIN_CLIENT_COMMANDS {
         if !answers(status, name) {
@@ -93,12 +99,23 @@ pub(super) fn catalog(status: &Status) -> Vec<SlashEntry> {
         });
     }
     for cmd in &status.commands {
-        if BUILTIN_CLIENT_COMMANDS.iter().any(|(b, _, _)| b.eq_ignore_ascii_case(&cmd.name)) {
+        let clashes = BUILTIN_CLIENT_COMMANDS
+            .iter()
+            .any(|(b, _, _)| b.eq_ignore_ascii_case(&cmd.name) && (!native || answers(status, b)));
+        if clashes {
             continue;
         }
         out.push(SlashEntry { name: cmd.name.clone(), description: cmd.description.clone(), kind: EntryKind::Server });
     }
-    out.sort_by_key(|a| a.name.to_ascii_lowercase());
+    if native {
+        out.sort_by(|a, b| {
+            let ap = !pins.iter().any(|p| p.eq_ignore_ascii_case(&a.name));
+            let bp = !pins.iter().any(|p| p.eq_ignore_ascii_case(&b.name));
+            (ap, a.name.to_ascii_lowercase()).cmp(&(bp, b.name.to_ascii_lowercase()))
+        });
+    } else {
+        out.sort_by_key(|a| a.name.to_ascii_lowercase());
+    }
     out
 }
 
@@ -167,9 +184,12 @@ pub(super) struct SlashMenu {
     selected: usize,
     moved: bool,
     hover: Option<usize>,
+    hover_star: Option<usize>,
     pressed: Option<usize>,
+    pressed_star: Option<usize>,
     bounds: Rect,
     row_hits: Vec<(Rect, usize)>,
+    star_hits: Vec<(Rect, usize)>,
 }
 
 impl SlashMenu {
@@ -186,13 +206,17 @@ impl SlashMenu {
         self.selected = 0;
         self.moved = false;
         self.hover = None;
+        self.hover_star = None;
         self.pressed = None;
+        self.pressed_star = None;
         self.bounds = Rect::default();
         self.row_hits.clear();
+        self.star_hits.clear();
     }
 
     pub fn cancel(&mut self) -> bool {
-        self.pressed.take().is_some()
+        let had = self.pressed.take().is_some();
+        self.pressed_star.take().is_some() || had
     }
 
     pub fn toggle(&mut self) {
@@ -228,11 +252,19 @@ impl SlashMenu {
         if !self.contains(x, y) {
             return None;
         }
-        if self.hit_row(x, y).is_some() { Some(Cursor::Hand) } else { Some(Cursor::Default) }
+        if self.hit_star(x, y).is_some() || self.hit_row(x, y).is_some() {
+            Some(Cursor::Hand)
+        } else {
+            Some(Cursor::Default)
+        }
     }
 
     fn hit_row(&self, x: f32, y: f32) -> Option<usize> {
         self.row_hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, i)| *i)
+    }
+
+    fn hit_star(&self, x: f32, y: f32) -> Option<usize> {
+        self.star_hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, i)| *i)
     }
 
     fn step(&mut self, len: usize, down: bool) {
@@ -249,6 +281,7 @@ impl SlashMenu {
         self.moved = true;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
         p: &mut Painter,
@@ -257,13 +290,16 @@ impl SlashMenu {
         window: Rect,
         draft: &str,
         status: &Status,
+        native: bool,
+        pins: &[String],
     ) {
         self.row_hits.clear();
+        self.star_hits.clear();
         self.bounds = Rect::default();
         if !self.open || anchor_box.w < 80.0 {
             return;
         }
-        let entries = catalog(status);
+        let entries = catalog_for(status, native, pins);
         let matches = matching_indices(&entries, if self.toolbar { "" } else { draft });
         let avail_h = (anchor_box.y - window.y - POPUP_GAP - 8.0).max(0.0);
         let max_rows = ((avail_h - PICKER_HEADER - 4.0) / PICKER_ROW).floor().max(0.0) as usize;
@@ -281,7 +317,7 @@ impl SlashMenu {
         p.rbox(r.inset(1.0), 7.0, pal.popup);
         let clip = p.clip(r);
         let heading = if matches!(status.link, LinkState::Connecting | LinkState::Starting) {
-            "Commands · loading from OpenCode…"
+            if native { "Commands · opening the native agent…" } else { "Commands · loading from OpenCode…" }
         } else {
             "Commands · ↑↓ choose · Tab/Enter completes · Enter on exact name runs"
         };
@@ -316,7 +352,8 @@ impl SlashMenu {
             }
 
             let tag = match entry.kind {
-                EntryKind::Server => Some("Server"),
+                EntryKind::Server if !native => Some("Server"),
+                EntryKind::Server => None,
                 EntryKind::Client(ClientAction::Redo) if status.revert.is_none() => Some("Nothing to redo"),
                 EntryKind::Client(_) => None,
             };
@@ -330,15 +367,32 @@ impl SlashMenu {
                 }
             }
 
+            let x = if native {
+                let star = Rect::new(row.x, row.y, 27.0, row.h);
+                let pinned = pins.iter().any(|pin| pin.eq_ignore_ascii_case(&entry.name));
+                crate::view::chat::paint::button(
+                    p,
+                    pal,
+                    star,
+                    if pinned { "★" } else { "☆" },
+                    self.hover_star == Some(n),
+                    pinned,
+                );
+                self.star_hits.push((star, n));
+                star.right() + 5.0
+            } else {
+                row.x + 8.0
+            };
+
             let name = format!("/{}", entry.name);
-            let x = row.x + 8.0;
             let name_w = p.measure(Face::Semibold, 12.0, &name).min(((right - x) * 0.55).max(0.0));
             p.text(Face::Semibold, 12.0, x, row.cy(), &name, pal.text, name_w + 1.0);
             let desc_x = x + name_w + 11.0;
             if !entry.description.is_empty() && right > desc_x + 12.0 {
                 p.text(Face::Ui, 11.5, desc_x, row.cy(), &entry.description, pal.muted, (right - desc_x).max(0.0));
             }
-            self.row_hits.push((row, n));
+            let hit_rect = if native { Rect::new(x - 5.0, row.y, (row.right() - (x - 5.0)).max(0.0), row.h) } else { row };
+            self.row_hits.push((hit_rect, n));
         }
         p.restore(clip);
     }
@@ -348,8 +402,10 @@ impl SlashMenu {
             return SlashOutcome::Unused;
         }
         let prev = self.hover;
-        self.hover = self.hit_row(x, y);
-        if self.hover != prev {
+        let prev_star = self.hover_star;
+        self.hover_star = self.hit_star(x, y);
+        self.hover = if self.hover_star.is_some() { None } else { self.hit_row(x, y) };
+        if self.hover != prev || self.hover_star != prev_star {
             SlashOutcome::Redraw
         } else if self.contains(x, y) {
             SlashOutcome::Taken
@@ -367,6 +423,12 @@ impl SlashMenu {
             return SlashOutcome::Redraw;
         }
         if button == Button::Left {
+            if let Some(star) = self.hit_star(x, y) {
+                self.pressed_star = Some(star);
+                self.pressed = None;
+                return SlashOutcome::Redraw;
+            }
+            self.pressed_star = None;
             self.pressed = self.hit_row(x, y);
             if let Some(row) = self.pressed {
                 self.selected = row;
@@ -377,9 +439,29 @@ impl SlashMenu {
         SlashOutcome::Taken
     }
 
-    pub fn pointer_release(&mut self, x: f32, y: f32, button: Button, draft: &str, status: &Status) -> SlashOutcome {
+    #[allow(clippy::too_many_arguments)]
+    pub fn pointer_release(
+        &mut self,
+        x: f32,
+        y: f32,
+        button: Button,
+        draft: &str,
+        status: &Status,
+        native: bool,
+        pins: &[String],
+    ) -> SlashOutcome {
         if !self.open {
             return SlashOutcome::Unused;
+        }
+        if let Some(star) = self.pressed_star.take() {
+            if button == Button::Left && self.hit_star(x, y) == Some(star) {
+                let entries = catalog_for(status, native, pins);
+                let matches = matching_indices(&entries, if self.toolbar { "" } else { draft });
+                if let Some(&idx) = matches.get(star) {
+                    return SlashOutcome::TogglePin(entries[idx].name.clone());
+                }
+            }
+            return SlashOutcome::Redraw;
         }
         let Some(pressed) = self.pressed.take() else {
             return if self.contains(x, y) { SlashOutcome::Taken } else { SlashOutcome::Unused };
@@ -387,7 +469,7 @@ impl SlashMenu {
         if button != Button::Left || self.hit_row(x, y) != Some(pressed) {
             return SlashOutcome::Redraw;
         }
-        let entries = catalog(status);
+        let entries = catalog_for(status, native, pins);
         let matches = matching_indices(&entries, if self.toolbar { "" } else { draft });
         let Some(&idx) = matches.get(pressed) else {
             return SlashOutcome::Redraw;
@@ -419,24 +501,34 @@ impl SlashMenu {
         }
     }
 
-    pub fn wheel(&mut self, x: f32, y: f32, dy: f32, draft: &str, status: &Status) -> SlashOutcome {
+    pub fn wheel(&mut self, x: f32, y: f32, dy: f32, draft: &str, status: &Status, native: bool, pins: &[String]) -> SlashOutcome {
         if !self.contains(x, y) {
             return SlashOutcome::Unused;
         }
-        let entries = catalog(status);
+        let entries = catalog_for(status, native, pins);
         let len = matching_indices(&entries, if self.toolbar { "" } else { draft }).len();
         self.step(len, dy < 0.0);
         SlashOutcome::Redraw
     }
 
-    pub fn key(&mut self, name: &KeyName, mods: Mods, repeat: bool, draft: &str, status: &Status) -> SlashOutcome {
+    #[allow(clippy::too_many_arguments)]
+    pub fn key(
+        &mut self,
+        name: &KeyName,
+        mods: Mods,
+        repeat: bool,
+        draft: &str,
+        status: &Status,
+        native: bool,
+        pins: &[String],
+    ) -> SlashOutcome {
         if !self.open {
             return SlashOutcome::Unused;
         }
         if mods.ctrl || mods.alt {
             return SlashOutcome::Unused;
         }
-        let entries = catalog(status);
+        let entries = catalog_for(status, native, pins);
         let matches = matching_indices(&entries, if self.toolbar { "" } else { draft });
         match name {
             KeyName::Escape => {
@@ -516,6 +608,11 @@ impl SlashMenu {
     #[cfg(test)]
     pub fn test_row_rect(&self, index: usize) -> Option<Rect> {
         self.row_hits.iter().find_map(|(r, i)| (*i == index).then_some(*r))
+    }
+
+    #[cfg(test)]
+    pub fn test_star_rect(&self, index: usize) -> Option<Rect> {
+        self.star_hits.iter().find_map(|(r, i)| (*i == index).then_some(*r))
     }
 }
 

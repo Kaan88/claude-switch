@@ -281,6 +281,24 @@ impl SidePanel {
         (area.w * 0.24).clamp(252.0, 300.0).min((area.w - 340.0).max(0.0))
     }
 
+    pub fn has_room(area: Rect) -> bool {
+        area.w >= 600.0
+    }
+
+    pub fn is_open_rail(&self) -> bool {
+        self.rail_rect.w > 0.0
+    }
+
+    pub fn toggle(&mut self) {
+        let open = !self.is_open_rail();
+        self.choice = Some(open);
+    }
+
+    pub fn open_context(&mut self) {
+        self.choice = Some(true);
+        self.folded.remove(&Section::Context);
+    }
+
     pub fn overlay_open(&self) -> bool {
         self.diff_overlay.is_open() || self.magic_popup.open
     }
@@ -579,6 +597,7 @@ impl SidePanel {
         side_area: Rect,
         composer_frame: Rect,
         corner_busy: bool,
+        hide_toggle_chip: bool,
         panels: &PanelSnapshot,
         diff_colours: look::Diff,
         mouse: (f32, f32),
@@ -592,8 +611,9 @@ impl SidePanel {
         if side_area.w <= 0.0 {
             self.details.hide();
             self.cards.hide();
-            // Draw compact Context / Details toggle pill (styled like Claude Chat's context chip).
-            if main_area.w >= 600.0 && main_area.h >= 60.0 {
+            // Draw compact Context / Details toggle pill (styled like Claude Chat's context chip)
+            // when the composer toolbar does not already show a Details button.
+            if !hide_toggle_chip && main_area.w >= 600.0 && main_area.h >= 60.0 {
                 let (n, _) = self.agent_count;
                 let label = if n > 0 { format!("Agents · {n}") } else { context_chip_label(&panels.context) };
                 let w = (p.measure(Face::Semibold, 11.5, &label) + 28.0).ceil().clamp(72.0, 180.0);

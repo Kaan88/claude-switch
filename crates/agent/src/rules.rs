@@ -89,6 +89,8 @@ pub struct Rules {
     /// (`mcp__server`); the headless binary's `--allowedTools`. Never commands, Write or Edit,
     /// which have rules of their own.
     pub tools: Vec<String>,
+    /// Allow all non-dangerous tools in this folder without asking.
+    pub all_tools: bool,
 }
 
 /// Programs that run whatever their arguments say: "Always" keeps their whole command, never a
@@ -287,7 +289,8 @@ impl Rules {
                     return true;
                 }
                 let Some(commands) = checked.commands else { return false };
-                commands.iter().all(|words| self.commands.iter().any(|prefix| starts_with(shell, words, prefix)))
+                (self.all_tools && !leaves && !names_private && !bash::outside(input))
+                    || commands.iter().all(|words| self.commands.iter().any(|prefix| starts_with(shell, words, prefix)))
             }
             "Write" | "Edit" => {
                 let Some(rel) = input["file_path"].as_str().and_then(|p| inside(cwd, p)) else { return false };
@@ -301,7 +304,12 @@ impl Rules {
                 if lower == ".mcp.json" || matches!(top, ".claude" | ".agents") {
                     return false;
                 }
-                self.folder_edits || self.auto || self.paths.iter().any(|(_, m)| m.is_match(&rel))
+                self.all_tools || self.folder_edits || self.auto || self.paths.iter().any(|(_, m)| m.is_match(&rel))
+            }
+            _ if self.all_tools
+                && (name.starts_with(crate::mcp::PREFIX) || matches!(name, "WebFetch" | "WebSearch")) =>
+            {
+                true
             }
             _ => self
                 .tools

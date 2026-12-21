@@ -905,6 +905,7 @@ fn rule_rows(st: &AppState) -> Vec<Row> {
     for (i, r) in rules.iter().enumerate().take(SHOWN_RULES) {
         let what = match r.kind {
             NativeRuleKind::Command => format!("Commands starting with {}", r.pattern),
+            NativeRuleKind::AllTools => "All tools".into(),
             NativeRuleKind::Path => format!("Edits of {}", r.pattern),
         };
         let place = match &r.folder {

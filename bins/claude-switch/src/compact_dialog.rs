@@ -345,6 +345,10 @@ impl AppState {
     }
 
     pub fn ask_tab_compact(&mut self, tab: u64, account: Option<&str>) {
+        if self.tabs.get(tab).is_some_and(|t| t.native.is_some()) {
+            self.open_native_handover_dialog(tab);
+            return;
+        }
         let Some(id) = self.recheck_tab_identity(tab) else {
             self.warn("Session not verified", "Choose the exact session from the Sessions list.".into());
             return;
@@ -371,6 +375,10 @@ impl AppState {
 
     pub fn ask_compact_for(&mut self, session: Session, account: Option<&str>, history: bool) {
         self.ask_compact_with(session, account, None, history);
+    }
+
+    pub(crate) fn ask_compact_for_native_tab(&mut self, session: Session, tab: u64) {
+        self.ask_compact_with(session, None, Some(tab), false);
     }
 
     fn ask_compact_with(&mut self, session: Session, account: Option<&str>, source_tab: Option<u64>, history: bool) {

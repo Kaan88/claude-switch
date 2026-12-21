@@ -76,6 +76,12 @@ pub enum HostAction {
         prompt: String,
         draft: DraftText,
     },
+    PickMode(crate::view::opencode::NativeMode),
+    Handover,
+    Clear {
+        from_editor: bool,
+    },
+    TogglePinCommand(String),
 }
 
 /// Result of routing a user input event or timer tick into a [`ChatPane`].
@@ -127,6 +133,7 @@ pub trait ChatPane {
         None
     }
 
+    fn sync_composer_prefs(&mut self, _prefs: crate::view::opencode::NativeComposerPrefs) {}
     fn restore_side_question(&mut self, _side: crate::view::opencode::btw::SideQuestion) {}
     fn take_ui_state(&mut self) -> Option<crate::view::opencode::PaneUiState> {
         None
@@ -1064,7 +1071,11 @@ impl AppState {
                 reading: Reading::from_key(&self.win_file.chat_reading),
                 high_contrast: self.high_contrast,
             };
+            let prefs = self.tabs.shown().filter(|t| t.native.is_some()).map(|t| self.native_composer_prefs(t));
             let Some(pane) = self.tabs.shown_mut().and_then(|t| t.opencode_chat.as_mut()) else { return (None, None) };
+            if let Some(prefs) = prefs {
+                pane.sync_composer_prefs(prefs);
+            }
             let moving = pane.draw(p, pal, area, ctx);
             (pane.deadline(), (motion && moving).then_some(area))
         });
@@ -1429,6 +1440,10 @@ impl AppState {
                     ));
                 }
                 HostAction::Fork { prompt, draft } => self.start_native_fork(tab_id, &prompt, draft),
+                HostAction::PickMode(mode) => self.set_native_mode(tab_id, mode),
+                HostAction::Handover => self.ask_tab_compact(tab_id, None),
+                HostAction::Clear { from_editor } => self.ask_native_clear(tab_id, from_editor),
+                HostAction::TogglePinCommand(name) => self.toggle_native_pin(tab_id, name),
                 HostAction::Copy(text) => {
                     if !copy(&text) {
                         self.toast("Could not copy: the clipboard did not take the text".into(), now);

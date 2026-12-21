@@ -172,6 +172,11 @@ pub enum Pending {
         line: String,
         from_editor: bool,
     },
+    /// Clear a native tab and start a fresh conversation in it.
+    NativeClear {
+        tab: u64,
+        session: String,
+    },
     /// Close the window, with terminal tabs that run.
     Quit,
     /// Start a JSON-mode tab's Claude Code in a folder Claude Code does not trust yet
@@ -1017,6 +1022,9 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
             }
             (OK, Pending::ChatSlash { tab, session, line, from_editor }) => {
                 st.chat_confirm_slash(now, tab, session, &line, from_editor);
+            }
+            (OK, Pending::NativeClear { tab, session }) => {
+                st.confirm_native_clear(tab, &session);
             }
             (OK, Pending::ManageShell { tab, generation, tool }) => st.confirm_shell_manager(tab, generation, tool),
             (OK, Pending::FolderGone(then)) => st.choose_folder_for(now, *then),

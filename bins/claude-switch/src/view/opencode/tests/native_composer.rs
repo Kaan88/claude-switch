@@ -1,0 +1,313 @@
+//! Tests for native agent composer parity (bar slots/order, Mode, Effort, Context, Handover,
+//! Clear, Details, pinned slash commands, narrow-width folding, and subsequent composer items).
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use mdshared_text::Bitmap;
+use mdshared_ui::gfx::{Gfx, Painter, Rect};
+use mdshared_ui::host::Button;
+use mdshared_ui::keys::{KeyName, Mods};
+
+use super::super::composer::{NativeComposerPrefs, NativeMode, PickerKind, ToolbarHit};
+use super::super::{OpenCodePane, PaneEvent};
+use super::{FakePort, dark_pal, light_pal, ready_status};
+use crate::opencode_chat::types::{Command, LinkState, ModelInfo, ModelRef, RunState, Status};
+use crate::view::chat::Control;
+
+fn native_status() -> Status {
+    let mut status = ready_status();
+    status.client_commands = Some(crate::native_chat::CLIENT_COMMANDS);
+    status.model = Some(ModelRef { provider: "gw".into(), id: "claude-sonnet-5-5".into(), variant: Some("medium".into()) });
+    status.models = vec![ModelInfo {
+        provider: "gw".into(),
+        id: "claude-sonnet-5-5".into(),
+        name: "claude-sonnet-5-5".into(),
+        variants: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+        images: Some(true),
+    }];
+    status.panels.context.tokens = Some(12_340);
+    status.panels.context.limit = Some(200_000);
+    status
+}
+
+fn make_native_pane(status: Status) -> (OpenCodePane, FakePort) {
+    let port = FakePort::new();
+    port.push_status(status);
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/work/proj"), String::new());
+    pane.set_native();
+    (pane, port)
+}
+
+fn draw_at(pane: &mut OpenCodePane, w: u32, h: u32, dark: bool) {
+    let mut gfx = Gfx::new();
+    let mut bmp = Bitmap::new(w, h);
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+    let pal = if dark { dark_pal() } else { light_pal() };
+    pane.draw(&mut p, &pal, Rect::new(0.0, 0.0, w as f32, h as f32), Instant::now(), false, true);
+}
+
+fn click(pane: &mut OpenCodePane, r: Rect) -> Option<PaneEvent> {
+    let now = Instant::now();
+    let p_ev = pane.pointer_press(r.cx(), r.cy(), Button::Left, 1, Mods::default(), now);
+    let r_ev = pane.pointer_release(r.cx(), r.cy(), Button::Left, Mods::default(), now);
+    r_ev.or(p_ev)
+}
+
+#[test]
+fn native_composer_shows_configured_slots_in_order_without_terminal_reserve() {
+    let (mut pane, _port) = make_native_pane(native_status());
+    draw_at(&mut pane, 1100, 640, true);
+
+    // Every default chip is present on one line, with Details and Attach, and no Terminal chip.
+    for hit in [
+        ToolbarHit::Model,
+        ToolbarHit::Effort,
+        ToolbarHit::Context,
+        ToolbarHit::Mode,
+        ToolbarHit::Handover,
+        ToolbarHit::Clear,
+        ToolbarHit::Commands,
+        ToolbarHit::Attach,
+        ToolbarHit::Details,
+    ] {
+        assert!(pane.composer.hit_rect(hit).is_some(), "missing toolbar hit {hit:?}");
+    }
+    assert!(pane.composer.hit_rect(ToolbarHit::Terminal).is_none(), "native tab never draws Terminal");
+    assert!(!pane.composer.layout.stacked, "all default chips fit on one row at 1100 px");
+    // No duplicate floating Details toggle chip when the toolbar shows Details.
+    assert!(pane.panel.toggle_chip_rect().is_none(), "no duplicate floating Details chip");
+
+    // Verify no space is reserved for a hidden terminal control: Attach sits immediately left of Details.
+    let attach = pane.composer.hit_rect(ToolbarHit::Attach).unwrap();
+    let details = pane.composer.hit_rect(ToolbarHit::Details).unwrap();
+    assert!((details.x - attach.right()).abs() <= 6.0, "Attach ({attach:?}) should sit directly beside Details ({details:?})");
+
+    // Reorder slots and configure an own command + /compact choice.
+    let prefs = NativeComposerPrefs {
+        chips: vec![Control::Clear, Control::Mode, Control::Compact, Control::Model],
+        own_commands: vec!["/review".into(), String::new(), String::new()],
+        pins: Vec::new(),
+        mode: NativeMode::Edits,
+        auto_available: false,
+        prompt_suggestions: false,
+    };
+    pane.composer.native_prefs = prefs;
+    draw_at(&mut pane, 1100, 640, false);
+
+    let clear = pane.composer.hit_rect(ToolbarHit::Clear).unwrap();
+    let mode = pane.composer.hit_rect(ToolbarHit::Mode).unwrap();
+    let compact = pane.composer.hit_rect(ToolbarHit::Compact).unwrap();
+    let model = pane.composer.hit_rect(ToolbarHit::Model).unwrap();
+    let own = pane.composer.hit_rect(ToolbarHit::Own(0)).unwrap();
+    assert!(clear.x < mode.x && mode.x < compact.x && compact.x < model.x && model.x < own.x);
+    assert!(pane.composer.hit_rect(ToolbarHit::Effort).is_none(), "hidden chip omitted");
+    assert!(pane.composer.hit_rect(ToolbarHit::Handover).is_none(), "compact_handover=false shows /compact");
+}
+
+#[test]
+fn native_composer_narrow_widths_fold_into_overflow_without_overlap() {
+    let (mut pane, _port) = make_native_pane(native_status());
+    pane.composer.native_prefs.mode = NativeMode::Edits;
+    pane.composer.native_prefs.own_commands = vec!["/review".into()];
+
+    for dark in [false, true] {
+        for width in [400u32, 480, 620, 760, 960, 1100] {
+            draw_at(&mut pane, width, 640, dark);
+            let frame = pane.composer.layout.box_frame;
+            let hits = pane.composer.toolbar_hits();
+            for (i, (a, ha)) in hits.iter().enumerate() {
+                assert!(
+                    a.x >= frame.x && a.right() <= frame.right() + 0.5 && a.y >= frame.y && a.bottom() <= frame.bottom() + 0.5,
+                    "width {width} dark={dark}: {ha:?} ({a:?}) outside box_frame ({frame:?})"
+                );
+                for (b, hb) in hits.iter().skip(i + 1) {
+                    let apart = a.right() <= b.x + 0.5 || b.right() <= a.x + 0.5 || a.bottom() <= b.y + 0.5 || b.bottom() <= a.y + 0.5;
+                    assert!(apart, "width {width} dark={dark}: {ha:?} ({a:?}) overlaps {hb:?} ({b:?})");
+                }
+            }
+        }
+    }
+
+    // At 400 px the remaining chips fold cleanly into the overflow menu.
+    draw_at(&mut pane, 400, 640, true);
+    assert!(pane.composer.layout.stacked);
+    let overflow = pane.composer.hit_rect(ToolbarHit::Overflow).expect("overflow button at 400 px");
+    let _ = pane.pointer_press(overflow.cx(), overflow.cy(), Button::Left, 1, Mods::default(), Instant::now());
+    assert_eq!(pane.composer.picker_kind(), Some(PickerKind::Overflow));
+}
+
+#[test]
+fn native_composer_effort_mode_context_details_handover_and_clear_actions() {
+    let (mut pane, port) = make_native_pane(native_status());
+    pane.composer.native_prefs.auto_available = false;
+    draw_at(&mut pane, 1100, 640, true);
+
+    // Effort picker changes variant via Command::Model.
+    let effort_r = pane.composer.hit_rect(ToolbarHit::Effort).unwrap();
+    let _ = pane.pointer_press(effort_r.cx(), effort_r.cy(), Button::Left, 1, Mods::default(), Instant::now());
+    assert_eq!(pane.composer.picker_kind(), Some(PickerKind::Effort));
+    draw_at(&mut pane, 1100, 640, true);
+    let (high_rect, high_label) = pane.composer.picker_row(3);
+    assert_eq!(high_label, "high");
+    let _ = pane.pointer_press(high_rect.cx(), high_rect.cy(), Button::Left, 1, Mods::default(), Instant::now());
+    let cmds = port.take_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(c, Command::Model(m) if m.id == "claude-sonnet-5-5" && m.variant.as_deref() == Some("high"))),
+        "expected effort change command, got {cmds:?}"
+    );
+
+    // Mode picker without auto_available offers 3 rows (Ask, Edits, AllTools).
+    draw_at(&mut pane, 1100, 640, true);
+    let mode_r = pane.composer.hit_rect(ToolbarHit::Mode).unwrap();
+    let _ = pane.pointer_press(mode_r.cx(), mode_r.cy(), Button::Left, 1, Mods::default(), Instant::now());
+    assert_eq!(pane.composer.picker_kind(), Some(PickerKind::Mode));
+    assert_eq!(pane.composer.picker_visible_count(), 3);
+    draw_at(&mut pane, 1100, 640, true);
+    let (all_rect, _) = pane.composer.picker_row(2);
+    let ev = pane.pointer_press(all_rect.cx(), all_rect.cy(), Button::Left, 1, Mods::default(), Instant::now());
+    assert_eq!(ev, Some(PaneEvent::PickMode(NativeMode::AllTools)));
+
+    // With auto_available=true, Mode picker offers 4 rows including Auto mode.
+    pane.composer.native_prefs.auto_available = true;
+    draw_at(&mut pane, 1100, 640, true);
+    let mode_r = pane.composer.hit_rect(ToolbarHit::Mode).unwrap();
+    let _ = pane.pointer_press(mode_r.cx(), mode_r.cy(), Button::Left, 1, Mods::default(), Instant::now());
+    assert_eq!(pane.composer.picker_visible_count(), 4);
+    let _ = pane.key(Some(&KeyName::Escape), Mods::default(), None, false, Instant::now());
+
+    // Handover and Clear emit their events.
+    draw_at(&mut pane, 1100, 640, true);
+    let handover_r = pane.composer.hit_rect(ToolbarHit::Handover).unwrap();
+    assert_eq!(click(&mut pane, handover_r), Some(PaneEvent::Handover));
+    let clear_r = pane.composer.hit_rect(ToolbarHit::Clear).unwrap();
+    assert_eq!(click(&mut pane, clear_r), Some(PaneEvent::Clear { from_editor: false }));
+
+    // Details toggles side panel; Context opens it.
+    let details_r = pane.composer.hit_rect(ToolbarHit::Details).unwrap();
+    let was_open = pane.panel_is_open();
+    let _ = click(&mut pane, details_r);
+    draw_at(&mut pane, 1100, 640, true);
+    assert_ne!(pane.panel_is_open(), was_open);
+    if pane.panel_is_open() {
+        let details_r = pane.composer.hit_rect(ToolbarHit::Details).unwrap();
+        let _ = click(&mut pane, details_r);
+        draw_at(&mut pane, 1100, 640, true);
+        assert!(!pane.panel_is_open());
+    }
+    let context_r = pane.composer.hit_rect(ToolbarHit::Context).unwrap();
+    let _ = click(&mut pane, context_r);
+    draw_at(&mut pane, 1100, 640, true);
+    assert!(pane.panel_is_open());
+}
+
+#[test]
+fn native_slash_pins_sort_first_and_star_toggles_pin() {
+    let mut status = native_status();
+    status.commands = vec![
+        crate::opencode_chat::types::CommandInfo { name: "zebra".into(), description: "Last".into() },
+        crate::opencode_chat::types::CommandInfo { name: "alpha".into(), description: "First".into() },
+    ];
+    let (mut pane, _port) = make_native_pane(status);
+    pane.composer.native_prefs.pins = vec!["zebra".into()];
+    draw_at(&mut pane, 1100, 640, true);
+
+    let cmds_r = pane.composer.hit_rect(ToolbarHit::Commands).unwrap();
+    let _ = pane.pointer_press(cmds_r.cx(), cmds_r.cy(), Button::Left, 1, Mods::default(), Instant::now());
+    assert!(pane.composer.slash_open());
+    draw_at(&mut pane, 1100, 640, true);
+
+    // Pinned "zebra" is row 0; clicking its star toggles pin for "zebra".
+    let star0 = pane.composer.slash_star_rect(0).expect("star button on native slash row 0");
+    let ev = click(&mut pane, star0);
+    assert_eq!(ev, Some(PaneEvent::TogglePinCommand("zebra".into())));
+}
+
+#[test]
+fn native_clear_asks_before_stopping_work_and_starts_fresh_session() {
+    let mut st = crate::state::AppState::new(crate::source::Source::Demo, Some(true), Default::default());
+    let dir = crate::testing::Scratch::created("cs-native-clear");
+    let mut status = native_status();
+    status.session = Some("sess-old".into());
+    status.run = RunState::Running;
+    status.link = LinkState::Ready { version: "native".into() };
+    let (pane, _port) = make_native_pane(status);
+    let native = crate::native_chat_tab::NativeTab {
+        scheduled: None,
+        session: "sess-old".into(),
+        endpoint: "Demo".into(),
+        model: "claude-sonnet-5-5".into(),
+        edits: false,
+        effort: Some("medium".into()),
+        auto: false,
+        network: false,
+    };
+    st.config.native_agent.endpoints.push(claude_switch_core::config::Endpoint {
+        name: "Demo".into(),
+        format: claude_switch_core::config::NativeFormat::Anthropic,
+        base_url: "http://127.0.0.1:1".into(),
+        models: vec![claude_switch_core::config::NativeModel {
+            id: "claude-sonnet-5-5".into(),
+            context_window: Some(200_000),
+            manual_window: false,
+            efforts: vec!["low".into(), "medium".into(), "high".into()],
+        }],
+        ..Default::default()
+    });
+    let t = crate::tabs::NewTab {
+        label: "Native".into(),
+        color: [0; 3],
+        session: None,
+        account: None,
+    };
+    let id = st.tabs.open(t, crate::term::Term::empty((10, 10)));
+    let tab = st.tabs.get_mut(id).unwrap();
+    tab.folder = Some(dir.to_path_buf());
+    tab.opencode = Some(dir.to_path_buf());
+    tab.native = Some(native);
+    tab.opencode_chat = Some(Box::new(pane));
+    st.tabs.active = Some(id);
+
+    // Asking to clear while running opens a confirmation dialog that warns about the running turn.
+    st.ask_native_clear(id, false);
+    let Some(crate::dialogs::Dialog::Confirm { title, text, then: crate::dialogs::Pending::NativeClear { tab: tid, session }, .. }) =
+        &st.dialog
+    else {
+        panic!("expected NativeClear confirm dialog");
+    };
+    assert_eq!(*tid, id);
+    assert_eq!(session, "sess-old");
+    assert!(title.contains("Stop work"), "title should warn about running work: {title}");
+    assert!(text.contains("running turn"), "text should mention running turn: {text}");
+
+    // Confirming starts a fresh session ID in the same tab, preserving endpoint/model/effort.
+    let session = session.clone();
+    st.dialog = None;
+    st.confirm_native_clear(id, &session);
+    let after = st.tabs.get(id).unwrap().native.as_ref().unwrap();
+    assert_ne!(after.session, "sess-old");
+    assert_eq!(after.endpoint, "Demo");
+    assert_eq!(after.model, "claude-sonnet-5-5");
+    assert_eq!(after.effort.as_deref(), Some("medium"));
+
+    // Mode switching updates native_mode and folder AllTools rules.
+    assert_eq!(st.native_mode(st.tabs.get(id).unwrap()), NativeMode::Ask);
+    st.set_native_mode(id, NativeMode::Edits);
+    assert_eq!(st.native_mode(st.tabs.get(id).unwrap()), NativeMode::Edits);
+    st.set_native_mode(id, NativeMode::AllTools);
+    assert_eq!(st.native_mode(st.tabs.get(id).unwrap()), NativeMode::AllTools);
+    assert!(st.native_all_tools_in(&dir));
+    let rules = st.native_rules(&dir, st.tabs.get(id).unwrap().native.as_ref().unwrap());
+    assert!(rules.all_tools);
+    assert!(rules.allows(&dir, claude_switch_agent::command_safety::Shell::Bash, "WebFetch", &serde_json::Value::Null));
+    st.set_native_mode(id, NativeMode::Ask);
+    assert_eq!(st.native_mode(st.tabs.get(id).unwrap()), NativeMode::Ask);
+    assert!(!st.native_all_tools_in(&dir));
+    let rules = st.native_rules(&dir, st.tabs.get(id).unwrap().native.as_ref().unwrap());
+    assert!(!rules.all_tools);
+    assert!(!rules.allows(&dir, claude_switch_agent::command_safety::Shell::Bash, "WebFetch", &serde_json::Value::Null));
+
+    // Handover opens the existing Compact dialog.
+    st.open_native_handover_dialog(id);
+    assert!(matches!(st.dialog, Some(crate::dialogs::Dialog::Compact(_))));
+}

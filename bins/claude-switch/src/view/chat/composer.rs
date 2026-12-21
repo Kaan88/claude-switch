@@ -99,8 +99,8 @@ pub(crate) fn chips_of(prefs: &claude_switch_core::config::ChatPrefs) -> Vec<Con
 }
 
 /// The Compact chip's label: what it runs.
-pub(super) const HANDOVER_LABEL: &str = "Handover";
-pub(super) const COMPACT_LABEL: &str = "/compact";
+pub(in crate::view) const HANDOVER_LABEL: &str = "Handover";
+pub(in crate::view) const COMPACT_LABEL: &str = "/compact";
 
 const MODE_W: f32 = 125.0;
 /// An own command's widest chip.
@@ -759,14 +759,7 @@ impl Draw<'_> {
         // Own commands after the others, each only when it fits whole before the right group.
         let end = r.right() - right;
         for (n, line) in self.own.iter().enumerate().filter(|(_, line)| !line.is_empty()) {
-            let fits = |p: &mut Painter, text: &str| {
-                let w = (p.measure(Face::Semibold, PILL_FONT, text) + 16.0).ceil();
-                (w <= OWN_MAX).then_some(w)
-            };
-            let name = line.split(' ').next().unwrap_or(line);
-            let Some((label, w)) =
-                fits(p, line).map(|w| (line.as_str(), w)).or_else(|| fits(p, name).map(|w| (name, w)))
-            else {
+            let Some((label, w)) = own_chip_fit(p, line) else {
                 continue;
             };
             if x + w > end {
@@ -875,17 +868,7 @@ impl Draw<'_> {
     /// its terminal draws the word.
     fn effort_pill(&mut self, p: &mut Painter, r: Rect, label: &str, level: &str, ultracode: bool) {
         let target = Target::Chat(Control::Effort);
-        let ground = if self.hover == Some(target) { self.pal.hover } else { self.pal.field };
-        p.rbox(r, 5.0, ground);
-        let ultra = ultracode.then(|| look::ultra(self.pal, ground));
-        let active = commands::EFFORT.iter().position(|&name| name == level).map(|n| n + 1).unwrap_or(0);
-        for n in 0..5 {
-            let dot = Rect::new(r.x + 5.0 + n as f32 * 5.0, r.cy() - 2.0, 4.0, 4.0);
-            p.rbox(dot, 2.0, if n < active { ultra.unwrap_or(self.pal.accent) } else { self.pal.line });
-        }
-        debug_assert!(p.measure(Face::Semibold, PILL_FONT, label) <= r.w - 33.0);
-        let ink = ultra.unwrap_or(self.pal.text);
-        p.text_center(Face::Semibold, PILL_FONT, Rect::new(r.x + 29.0, r.y, r.w - 31.0, r.h), label, ink);
+        draw_effort_pill(p, self.pal, r, label, level, self.hover == Some(target), false, ultracode);
         self.hits.push((r, target));
     }
 
@@ -996,7 +979,7 @@ fn short(s: &str, max: usize) -> String {
     if s.chars().count() <= max { s.into() } else { s.chars().take(max - 1).chain(['…']).collect() }
 }
 
-fn tokens(n: u64) -> String {
+pub(in crate::view) fn tokens(n: u64) -> String {
     for (unit, suffix) in [
         (1_000_000_000_000_000_000, "E"),
         (1_000_000_000_000_000, "P"),
@@ -1017,7 +1000,7 @@ fn tokens(n: u64) -> String {
     n.to_string()
 }
 
-fn compact_model(model: &str) -> String {
+pub(in crate::view) fn compact_model(model: &str) -> String {
     let model = model.strip_prefix("Demo ").unwrap_or(model);
     if let Some(model) = model.strip_prefix("claude-") {
         for family in ["sonnet", "opus", "haiku", "fable"] {
@@ -1043,6 +1026,51 @@ fn compact_model(model: &str) -> String {
     short(model, 12)
 }
 
+/// Draws the effort chip with five level dots and its label; shared by Claude and native tabs.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::view) fn draw_effort_pill(
+    p: &mut Painter,
+    pal: &Palette,
+    r: Rect,
+    label: &str,
+    level: &str,
+    hot: bool,
+    picked: bool,
+    ultracode: bool,
+) {
+    let ground = if hot {
+        pal.hover
+    } else if picked {
+        pal.on
+    } else {
+        pal.field
+    };
+    p.rbox(r, 5.0, ground);
+    let ultra = ultracode.then(|| look::ultra(pal, ground));
+    let active = commands::EFFORT.iter().position(|&name| name == level).map(|n| n + 1).unwrap_or(0);
+    for n in 0..5 {
+        let dot = Rect::new(r.x + 5.0 + n as f32 * 5.0, r.cy() - 2.0, 4.0, 4.0);
+        p.rbox(dot, 2.0, if n < active { ultra.unwrap_or(pal.accent) } else { pal.line });
+    }
+    let ink = if picked { pal.accent } else { ultra.unwrap_or(pal.text) };
+    let text_rect = Rect::new(r.x + 29.0, r.y, (r.w - 31.0).max(0.0), r.h);
+    if p.measure(Face::Semibold, PILL_FONT, label) <= text_rect.w - 2.0 {
+        p.text_center(Face::Semibold, PILL_FONT, text_rect, label, ink);
+    } else {
+        p.text(Face::Semibold, PILL_FONT, text_rect.x + 2.0, text_rect.cy(), label, ink, text_rect.w);
+    }
+}
+
+/// Measures an own-command chip label and width (trying the full line, then the command name).
+pub(in crate::view) fn own_chip_fit<'a>(p: &mut Painter, line: &'a str) -> Option<(&'a str, f32)> {
+    let fits = |p: &mut Painter, text: &str| {
+        let w = (p.measure(Face::Semibold, PILL_FONT, text) + 16.0).ceil();
+        (w <= OWN_MAX).then_some(w)
+    };
+    let name = line.split(' ').next().unwrap_or(line);
+    fits(p, line).map(|w| (line, w)).or_else(|| fits(p, name).map(|w| (name, w)))
+}
+
 const MODEL_W: f32 = 104.0;
 /// The room kept left of Send for the small Stop button.
 const STOP_SLOT: f32 = 26.0;
@@ -1053,8 +1081,8 @@ const TOOLBAR_RIGHT: f32 = 59.0 + 4.0 + 82.0 + 4.0 + STOP_SLOT + 4.0 + SEND + 1.
 const DETAILS_W: f32 = 62.0;
 /// The widest short Effort chip ("Effort medium ▾") and Context chip ("Context 999.9k"):
 /// the layout keeps room for them, and a test measures them against these.
-pub(super) const EFFORT_CHIP_MAX: f32 = 99.0;
-pub(super) const CONTEXT_CHIP_MAX: f32 = 92.0;
+pub(in crate::view) const EFFORT_CHIP_MAX: f32 = 99.0;
+pub(in crate::view) const CONTEXT_CHIP_MAX: f32 = 92.0;
 
 /// The toolbar width the left chips need to share one line with the right group. Narrower, the
 /// layout puts the groups on two lines rather than let a chip shrink below its label.

@@ -4,7 +4,10 @@
 
 mod cards;
 mod files;
+mod native_bar;
 mod pictures;
+pub use native_bar::{NativeComposerPrefs, NativeMode};
+use native_bar::OverflowItem;
 pub(crate) use pictures::ReviewDraft;
 
 use crate::text_hint::TextHint;
@@ -78,7 +81,15 @@ pub(super) enum ToolbarHit {
     MorePastes,
     RemovePicture(usize),
     Attach,
+    Details,
     Model,
+    Effort,
+    Context,
+    Mode,
+    Handover,
+    Clear,
+    Own(usize),
+    Overflow,
     Agent,
     Commands,
     Compact,
@@ -92,6 +103,9 @@ pub(super) enum PickerKind {
     Attach,
     Sessions,
     Model,
+    Effort,
+    Mode,
+    Overflow,
     Agent,
 }
 
@@ -101,6 +115,8 @@ enum PickerChoice {
     Picture,
     Session(Option<String>),
     Model(ModelRef),
+    Mode(NativeMode),
+    Overflow(OverflowItem),
     Agent(String),
     Empty,
 }
@@ -127,7 +143,14 @@ pub(super) enum ComposerAction {
     Send(PromptText),
     OpenPaste(std::sync::Arc<pasted::Paste>),
     RunSlash { name: String, text: String, raw: String },
+    RunOwn(String),
+    TogglePin(String),
     Compact(Option<String>),
+    Handover,
+    Clear,
+    OpenContext,
+    ToggleDetails,
+    PickMode(NativeMode),
     Undo,
     Redo,
     Stop,
@@ -190,10 +213,11 @@ pub(super) struct Composer {
     pub(super) wake: Option<crate::view::Wake>,
     pub layout: BoxLayout,
     hits: Vec<(Rect, ToolbarHit)>,
-    /// A native agent tab (`native_chat`): no agents, compaction or OpenCode terminal, so their
-    /// chips are not drawn and cannot be pressed. Pictures it takes (M2 P8); its slash commands
-    /// are the ones its status names (M3 S2).
+    /// A native agent tab (`native_chat`): uses configured composer slots, native mode picker,
+    /// Clear, Handover, Context, Details and slash commands.
     pub(super) native: bool,
+    pub(super) native_prefs: NativeComposerPrefs,
+    overflow_items: Vec<OverflowItem>,
     hover: Option<ToolbarHit>,
     /// A Send press carries the draft the user saw at that moment.
     pressed: Option<(ToolbarHit, Option<PromptText>)>,
@@ -244,6 +268,8 @@ impl Composer {
             layout: BoxLayout::default(),
             hits: Vec::new(),
             native: false,
+            native_prefs: NativeComposerPrefs::default(),
+            overflow_items: Vec::new(),
             hover: None,
             pressed: None,
             notice_bar: None,
@@ -499,18 +525,23 @@ impl Composer {
         column: (f32, f32),
         status: &Status,
         available_h: f32,
+        panel_room: bool,
     ) -> BoxLayout {
         let (x, measure) = Self::column_box(area, column);
         let inner_w = (measure - 2.0 * BOX_PAD).max(0.0);
-        let (model_label, agent_label) = (model_chip_label(status), agent_chip_label(status));
-        let model_w = chip_width(p, &model_label, MODEL_MAX_W);
-        let agent_w = chip_width(p, &agent_label, AGENT_MAX_W);
-        let cmds_w = pill_width(p, "/ …");
-        let compact_w = pill_width(p, "/compact");
-        let term_w = pill_width(p, "Open in terminal");
-        let left_w = model_w + 4.0 + agent_w + 4.0 + cmds_w + 4.0 + compact_w + 1.0;
-        let right_w = pill_width(p, "Attach…") + 4.0 + term_w + 4.0 + STOP_SLOT + 4.0 + SEND + 1.0;
-        let stacked = inner_w < left_w + right_w + 8.0;
+        let stacked = if self.native {
+            self.measure_native_stacked(p, inner_w, status, panel_room)
+        } else {
+            let (model_label, agent_label) = (model_chip_label(status), agent_chip_label(status));
+            let model_w = chip_width(p, &model_label, MODEL_MAX_W);
+            let agent_w = chip_width(p, &agent_label, AGENT_MAX_W);
+            let cmds_w = pill_width(p, "/ …");
+            let compact_w = pill_width(p, "/compact");
+            let term_w = pill_width(p, "Open in terminal");
+            let left_w = model_w + 4.0 + agent_w + 4.0 + cmds_w + 4.0 + compact_w + 1.0;
+            let right_w = pill_width(p, "Attach…") + 4.0 + term_w + 4.0 + STOP_SLOT + 4.0 + SEND + 1.0;
+            inner_w < left_w + right_w + 8.0
+        };
         let toolbar_h = if stacked { 64.0 } else { 34.0 };
 
         let bar = state_infobar(status, self.native);
@@ -578,6 +609,8 @@ impl Composer {
         focused: bool,
         anim: &mut Animator,
         blink: Option<Duration>,
+        panel_room: bool,
+        panel_open: bool,
     ) {
         self.scale = p.scale;
         let bg_mouse = if self.popup_open() { (-1.0, -1.0) } else { mouse };
@@ -643,7 +676,11 @@ impl Composer {
         }
 
         if layout.toolbar.h > 0.0 {
-            self.draw_toolbar(p, pal, status);
+            if self.native {
+                self.draw_native_toolbar(p, pal, status, panel_room, panel_open);
+            } else {
+                self.draw_toolbar(p, pal, status);
+            }
         }
         p.restore(box_clip);
     }
@@ -654,7 +691,16 @@ impl Composer {
             self.files.draw(p, pal, self.layout.box_frame, window);
         }
         if self.slash.is_open() {
-            self.slash.draw(p, pal, self.layout.box_frame, window, self.editor.text(), status);
+            self.slash.draw(
+                p,
+                pal,
+                self.layout.box_frame,
+                window,
+                self.editor.text(),
+                status,
+                self.native,
+                &self.native_prefs.pins,
+            );
         }
         if let Some(picker) = &mut self.picker {
             picker.cascade.draw_in(p, pal, window);
@@ -919,6 +965,9 @@ impl Composer {
             PickerKind::Attach => ToolbarHit::Attach,
             PickerKind::Sessions => ToolbarHit::Commands,
             PickerKind::Model => ToolbarHit::Model,
+            PickerKind::Effort => ToolbarHit::Effort,
+            PickerKind::Mode => ToolbarHit::Mode,
+            PickerKind::Overflow => ToolbarHit::Overflow,
             PickerKind::Agent => ToolbarHit::Agent,
         };
         let anchor = self
@@ -946,6 +995,11 @@ impl Composer {
             .keys_cancel_wait(true),
             PickerKind::Sessions => build_sessions_cascade(anchor, status, None, None),
             PickerKind::Model => build_model_cascade(status, anchor),
+            PickerKind::Effort => native_bar::build_effort_cascade(status, anchor),
+            PickerKind::Mode => native_bar::build_mode_cascade(&self.native_prefs, anchor),
+            PickerKind::Overflow => {
+                native_bar::build_overflow_cascade(&self.overflow_items, status, &self.native_prefs, anchor)
+            }
             PickerKind::Agent => build_agent_cascade(status, anchor),
         };
         cascade.set_high_contrast(self.high_contrast);
@@ -1130,7 +1184,7 @@ impl Composer {
             }
         }
         if self.picker.is_some() {
-            return self.picker_press(x, y, button, mods, now);
+            return self.picker_press(x, y, button, mods, now, status);
         }
         if self.slash.is_open() {
             if self.slash.contains(x, y) {
@@ -1178,24 +1232,51 @@ impl Composer {
                 return ComposerAction::Redraw;
             }
             if let Some(hit) = self.hit_toolbar(x, y) {
-                if matches!(hit, ToolbarHit::Model | ToolbarHit::Agent) {
-                    let kind = if hit == ToolbarHit::Model { PickerKind::Model } else { PickerKind::Agent };
-                    self.open_picker(kind, status);
-                    return ComposerAction::Redraw;
+                match hit {
+                    ToolbarHit::Model => {
+                        self.open_picker(PickerKind::Model, status);
+                        return ComposerAction::Redraw;
+                    }
+                    ToolbarHit::Effort => {
+                        self.open_picker(PickerKind::Effort, status);
+                        return ComposerAction::Redraw;
+                    }
+                    ToolbarHit::Mode => {
+                        self.open_picker(PickerKind::Mode, status);
+                        return ComposerAction::Redraw;
+                    }
+                    ToolbarHit::Overflow => {
+                        self.open_picker(PickerKind::Overflow, status);
+                        return ComposerAction::Redraw;
+                    }
+                    ToolbarHit::Agent => {
+                        self.open_picker(PickerKind::Agent, status);
+                        return ComposerAction::Redraw;
+                    }
+                    ToolbarHit::Commands => {
+                        self.editor.close_menu();
+                        self.slash.toggle();
+                        return ComposerAction::Redraw;
+                    }
+                    _ => {
+                        self.pressed = Some((hit, (hit == ToolbarHit::Send).then(|| self.prompt())));
+                        return ComposerAction::Redraw;
+                    }
                 }
-                if hit == ToolbarHit::Commands {
-                    self.editor.close_menu();
-                    self.slash.toggle();
-                    return ComposerAction::Redraw;
-                }
-                self.pressed = Some((hit, (hit == ToolbarHit::Send).then(|| self.prompt())));
-                return ComposerAction::Redraw;
             }
         }
         if self.layout.box_frame.contains(x, y) { ComposerAction::Taken } else { ComposerAction::Unused }
     }
 
-    fn picker_press(&mut self, x: f32, y: f32, button: Button, mods: Mods, now: Instant) -> ComposerAction {
+    fn picker_press(
+        &mut self,
+        x: f32,
+        y: f32,
+        button: Button,
+        mods: Mods,
+        now: Instant,
+        status: &Status,
+    ) -> ComposerAction {
         let Some(picker) = &mut self.picker else { return ComposerAction::Unused };
         let scale = self.scale;
         if let Some(root) = picker.cascade.menu_mut(0)
@@ -1249,7 +1330,7 @@ impl Composer {
             return ComposerAction::Redraw;
         }
         let outcome = picker.cascade.click(x, y);
-        self.apply_cascade_outcome(outcome)
+        self.apply_cascade_outcome(outcome, status)
     }
 
     pub fn pointer_release(
@@ -1295,7 +1376,8 @@ impl Composer {
             return ComposerAction::Taken;
         }
         if self.slash.is_open() {
-            let so = self.slash.pointer_release(x, y, button, self.editor.text(), status);
+            let so =
+                self.slash.pointer_release(x, y, button, self.editor.text(), status, self.native, &self.native_prefs.pins);
             if !matches!(so, SlashOutcome::Unused) {
                 return self.apply_slash_outcome(so, status);
             }
@@ -1348,8 +1430,24 @@ impl Composer {
                         }
                     }
                     ToolbarHit::Compact => ComposerAction::Compact(None),
+                    ToolbarHit::Handover => ComposerAction::Handover,
+                    ToolbarHit::Clear => ComposerAction::Clear,
+                    ToolbarHit::Context => ComposerAction::OpenContext,
+                    ToolbarHit::Details => ComposerAction::ToggleDetails,
+                    ToolbarHit::Own(i) => self
+                        .native_prefs
+                        .own_commands
+                        .get(i)
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                        .map_or(ComposerAction::Redraw, ComposerAction::RunOwn),
                     ToolbarHit::Terminal => ComposerAction::OpenTerminal,
-                    ToolbarHit::Model | ToolbarHit::Agent | ToolbarHit::Commands => ComposerAction::Redraw,
+                    ToolbarHit::Model
+                    | ToolbarHit::Effort
+                    | ToolbarHit::Mode
+                    | ToolbarHit::Overflow
+                    | ToolbarHit::Agent
+                    | ToolbarHit::Commands => ComposerAction::Redraw,
                 };
             }
             return ComposerAction::Redraw;
@@ -1365,7 +1463,7 @@ impl Composer {
             return ComposerAction::Redraw;
         }
         if self.slash.is_open() && self.slash.contains(x, y) {
-            let so = self.slash.wheel(x, y, dy, self.editor.text(), status);
+            let so = self.slash.wheel(x, y, dy, self.editor.text(), status, self.native, &self.native_prefs.pins);
             return self.apply_slash_outcome(so, status);
         }
         if let Some(picker) = &mut self.picker {
@@ -1398,7 +1496,7 @@ impl Composer {
             return ComposerAction::Taken;
         }
         if self.picker.is_some() {
-            return self.picker_key(name, mods, text, repeat);
+            return self.picker_key(name, mods, text, repeat, status);
         }
         let Some(name) = name else {
             return match text.filter(|t| !t.is_empty()) {
@@ -1435,7 +1533,15 @@ impl Composer {
                     }
                 }
                 if self.slash.is_open() {
-                    let so = self.slash.key(name, mods, repeat, self.editor.text(), status);
+                    let so = self.slash.key(
+                        name,
+                        mods,
+                        repeat,
+                        self.editor.text(),
+                        status,
+                        self.native,
+                        &self.native_prefs.pins,
+                    );
                     if !matches!(so, SlashOutcome::Unused) {
                         return self.apply_slash_outcome(so, status);
                     }
@@ -1486,13 +1592,13 @@ impl Composer {
         self.map_editor_outcome(o)
     }
 
-    pub fn menu_key(&mut self) -> ComposerAction {
+    pub fn menu_key(&mut self, status: &Status) -> ComposerAction {
         if self.hidden {
             return ComposerAction::Taken;
         }
         let shift = Mods { shift: true, ..Mods::default() };
         if self.picker.is_some() {
-            return self.picker_key(Some(&KeyName::F(10)), shift, None, false);
+            return self.picker_key(Some(&KeyName::F(10)), shift, None, false, status);
         }
         let area = self.editor_area_or_default();
         let o =
@@ -1500,7 +1606,14 @@ impl Composer {
         self.map_editor_outcome(o)
     }
 
-    fn picker_key(&mut self, name: Option<&KeyName>, mods: Mods, text: Option<&str>, repeat: bool) -> ComposerAction {
+    fn picker_key(
+        &mut self,
+        name: Option<&KeyName>,
+        mods: Mods,
+        text: Option<&str>,
+        repeat: bool,
+        status: &Status,
+    ) -> ComposerAction {
         if repeat && name == Some(&KeyName::Enter) {
             return ComposerAction::Taken;
         }
@@ -1529,10 +1642,10 @@ impl Composer {
             }
         }
         let outcome = picker.cascade.key_typed(name, mods, text, repeat);
-        self.apply_cascade_outcome(outcome)
+        self.apply_cascade_outcome(outcome, status)
     }
 
-    fn apply_cascade_outcome(&mut self, outcome: CascadeOutcome<PickerChoice>) -> ComposerAction {
+    fn apply_cascade_outcome(&mut self, outcome: CascadeOutcome<PickerChoice>, status: &Status) -> ComposerAction {
         match outcome {
             CascadeOutcome::Chosen(PickerChoice::Session(Some(id))) => {
                 self.session_request = self.session_request.wrapping_add(1);
@@ -1546,6 +1659,30 @@ impl Composer {
                 match choice {
                     PickerChoice::Session(_) => ComposerAction::NewSession,
                     PickerChoice::Model(model) => ComposerAction::PickModel(model),
+                    PickerChoice::Mode(mode) => ComposerAction::PickMode(mode),
+                    PickerChoice::Overflow(item) => match item {
+                        OverflowItem::Model => {
+                            self.open_picker(PickerKind::Model, status);
+                            ComposerAction::Redraw
+                        }
+                        OverflowItem::Effort => {
+                            self.open_picker(PickerKind::Effort, status);
+                            ComposerAction::Redraw
+                        }
+                        OverflowItem::Context => ComposerAction::OpenContext,
+                        OverflowItem::Mode => {
+                            self.open_picker(PickerKind::Mode, status);
+                            ComposerAction::Redraw
+                        }
+                        OverflowItem::Handover => ComposerAction::Handover,
+                        OverflowItem::Compact => ComposerAction::Compact(None),
+                        OverflowItem::Clear => ComposerAction::Clear,
+                        OverflowItem::Commands => {
+                            self.slash.toggle();
+                            ComposerAction::Redraw
+                        }
+                        OverflowItem::Own(_, line) => ComposerAction::RunOwn(line),
+                    },
                     PickerChoice::Agent(agent) => ComposerAction::PickAgent(agent),
                     PickerChoice::Files => ComposerAction::ChoosePictures,
                     PickerChoice::Picture => self.paste_picture(true),
@@ -1718,6 +1855,7 @@ impl Composer {
                 ComposerAction::Redraw
             }
             SlashOutcome::Dispatch(dispatch) => self.apply_slash_dispatch(dispatch, status),
+            SlashOutcome::TogglePin(name) => ComposerAction::TogglePin(name),
         }
     }
 
@@ -1728,6 +1866,26 @@ impl Composer {
             self.clear_draft();
         } else {
             self.slash.close();
+        }
+    }
+
+    pub(super) fn dispatch_external_slash(&mut self, dispatch: SlashDispatch, status: &Status) -> ComposerAction {
+        self.slash.close();
+        match dispatch {
+            SlashDispatch::Compact => ComposerAction::Compact(None),
+            SlashDispatch::Undo => ComposerAction::Undo,
+            SlashDispatch::Redo => ComposerAction::Redo,
+            SlashDispatch::OpenModelPicker => {
+                self.open_picker(PickerKind::Model, status);
+                ComposerAction::Redraw
+            }
+            SlashDispatch::OpenAgentPicker => {
+                self.open_picker(PickerKind::Agent, status);
+                ComposerAction::Redraw
+            }
+            SlashDispatch::OpenSessions => self.browse_sessions(status),
+            SlashDispatch::OpenTerminal => ComposerAction::OpenTerminal,
+            SlashDispatch::ServerCommand { name, text, raw } => ComposerAction::RunSlash { name, text, raw },
         }
     }
 
@@ -1872,6 +2030,16 @@ impl Composer {
     #[cfg(test)]
     pub(super) fn slash_row_rect(&self, index: usize) -> Option<Rect> {
         self.slash.test_row_rect(index)
+    }
+
+    #[cfg(test)]
+    pub(super) fn slash_star_rect(&self, index: usize) -> Option<Rect> {
+        self.slash.test_star_rect(index)
+    }
+
+    #[cfg(test)]
+    pub(super) fn toolbar_hits(&self) -> &[(Rect, ToolbarHit)] {
+        &self.hits
     }
 
     #[cfg(test)]

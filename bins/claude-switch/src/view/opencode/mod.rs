@@ -50,6 +50,7 @@ use crate::view::working::Footer;
 
 use self::asks::AskEvent;
 pub(crate) use self::asks::Asks;
+pub use self::composer::{NativeComposerPrefs, NativeMode};
 pub(crate) use self::composer::ReviewDraft;
 use self::composer::{Composer, ComposerAction};
 use self::panel::{PanelEvent, SidePanel};
@@ -107,6 +108,12 @@ pub enum PaneEvent {
         prompt: String,
         draft: DraftText,
     },
+    PickMode(NativeMode),
+    Handover,
+    Clear {
+        from_editor: bool,
+    },
+    TogglePinCommand(String),
     Redraw,
 }
 
@@ -1053,10 +1060,11 @@ impl OpenCodePane {
         } else {
             remaining
         };
+        let panel_room = SidePanel::has_room(area);
         let composer_layout = if self.model.agent.is_some() {
             composer::BoxLayout::default()
         } else {
-            self.composer.measure(p, main_area, column, &self.status, composer_room)
+            self.composer.measure(p, main_area, column, &self.status, composer_room, panel_room)
         };
         // The pane starts below the title, tabs and banners. Keep the whole card in the space
         // above the composer so its scroll viewport and input bounds are actually on screen.
@@ -1213,6 +1221,8 @@ impl OpenCodePane {
                 composer_focused,
                 &mut self.anim,
                 self.blink,
+                panel_room,
+                side_w > 0.0,
             );
         } // A terminal opens a new chat with the picker. Wait for both
         // a live link and the toolbar anchor, and never interrupt a draft begun meanwhile.
@@ -1258,6 +1268,7 @@ impl OpenCodePane {
         }
 
         // 5b. Right-hand session side panel (or collapsed toggle chip when closed).
+        let hide_toggle_chip = self.native && self.model.agent.is_none() && composer_layout.toolbar.h > 0.0 && panel_room;
         self.panel.draw_rail(
             p,
             pal,
@@ -1266,6 +1277,7 @@ impl OpenCodePane {
             side_area,
             composer_box,
             self.ui.motion.sending() || outgoing_rect.h > 0.0 || asks_rect.h > 0.0 || revert_rect.h > 0.0,
+            hide_toggle_chip,
             &self.status.panels,
             diff,
             bg_mouse,
@@ -2048,6 +2060,34 @@ impl OpenCodePane {
                 let record = action_record(raw);
                 self.stage_send(StagedOpKind::Slash { record, name, text });
                 Some(PaneEvent::Redraw)
+            }
+            ComposerAction::RunOwn(line) => {
+                if let Some(dispatch) = slash::resolve_line(&line, &self.status) {
+                    let next = self.composer.dispatch_external_slash(dispatch, &self.status);
+                    return self.handle_composer_action(next, now);
+                }
+                if matches!(self.status.link, LinkState::Ready { .. }) {
+                    let prompt = PromptText { full: line, ..Default::default() };
+                    if !self.confirm_send(prompt.clone(), None, now) {
+                        self.stage_prompt(prompt, false);
+                    }
+                }
+                Some(PaneEvent::Redraw)
+            }
+            ComposerAction::TogglePin(name) => Some(PaneEvent::TogglePinCommand(name)),
+            ComposerAction::Handover => Some(PaneEvent::Handover),
+            ComposerAction::Clear => Some(PaneEvent::Clear { from_editor: false }),
+            ComposerAction::OpenContext => {
+                self.panel.open_context();
+                Some(PaneEvent::Redraw)
+            }
+            ComposerAction::ToggleDetails => {
+                self.panel.toggle();
+                Some(PaneEvent::Redraw)
+            }
+            ComposerAction::PickMode(mode) => {
+                self.composer.native_prefs.mode = mode;
+                Some(PaneEvent::PickMode(mode))
             }
             ComposerAction::Compact(raw) => {
                 if self.status.revert.is_some() {
@@ -3245,7 +3285,7 @@ impl OpenCodePane {
         if self.model.agent.is_some() {
             return None;
         }
-        let act = self.composer.menu_key();
+        let act = self.composer.menu_key(&self.status);
         self.handle_composer_action(act, now)
     }
 
@@ -3490,6 +3530,10 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
             PaneEvent::WorkerJob(job, dir) => out.actions.push(HostAction::ShowWorkerJob(job, dir)),
             PaneEvent::DiffComment(location) => out.actions.push(HostAction::DiffComment(location)),
             PaneEvent::Fork { prompt, draft } => out.actions.push(HostAction::Fork { prompt, draft }),
+            PaneEvent::PickMode(mode) => out.actions.push(HostAction::PickMode(mode)),
+            PaneEvent::Handover => out.actions.push(HostAction::Handover),
+            PaneEvent::Clear { from_editor } => out.actions.push(HostAction::Clear { from_editor }),
+            PaneEvent::TogglePinCommand(name) => out.actions.push(HostAction::TogglePinCommand(name)),
             PaneEvent::Redraw => {}
         }
     }
@@ -3515,6 +3559,10 @@ impl ChatPane for OpenCodePane {
     #[cfg(test)]
     fn take_side_question(&mut self) -> Option<btw::SideQuestion> {
         Some(std::mem::take(&mut self.side_question))
+    }
+
+    fn sync_composer_prefs(&mut self, prefs: NativeComposerPrefs) {
+        self.composer.native_prefs = prefs;
     }
 
     fn restore_side_question(&mut self, mut side: btw::SideQuestion) {

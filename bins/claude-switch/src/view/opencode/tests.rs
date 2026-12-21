@@ -1,4 +1,5 @@
 mod mouse;
+mod native_composer;
 mod send_now;
 
 use std::collections::VecDeque;

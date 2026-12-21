@@ -82,6 +82,12 @@ impl NativeWork {
         format!("Closing ends {items}. You can reopen the conversation later.")
     }
 
+    /// Truthful confirmation text when clearing one native tab.
+    pub(crate) fn clear_warning(&self) -> String {
+        let items = join_plain(&self.items(PhraseMode::SingleTab));
+        format!("Clearing ends {items} and starts a fresh conversation with empty context.")
+    }
+
     /// Truthful confirmation text when closing other tabs that include active native tabs.
     pub(crate) fn close_others_warning(&self, active_tabs: usize) -> String {
         let mode = if active_tabs > 1 { PhraseMode::MultiTab } else { PhraseMode::SingleTab };

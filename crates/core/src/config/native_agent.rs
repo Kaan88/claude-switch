@@ -209,6 +209,8 @@ pub fn chatgpt_secret(endpoint: &str) -> String {
 pub enum RuleKind {
     /// A Bash command that starts with these words.
     Command,
+    /// Allow all tools inside the folder without asking.
+    AllTools,
     /// A Write or Edit of a path that matches this glob, relative to the folder.
     Path,
 }
@@ -502,6 +504,7 @@ impl NativeAgent {
         for r in v["rules"].as_array().into_iter().flatten().take(MAX_RULES) {
             let kind = match r["kind"].as_str() {
                 Some("command") => RuleKind::Command,
+                Some("allTools") => RuleKind::AllTools,
                 Some("path") => RuleKind::Path,
                 _ => continue,
             };
@@ -511,7 +514,7 @@ impl NativeAgent {
                 continue;
             };
             let folder = r["folder"].as_str().filter(|f| std::path::Path::new(f).is_absolute()).map(str::to_owned);
-            if r["folder"].is_string() && folder.is_none() {
+            if folder.is_none() && (r["folder"].is_string() || !matches!(kind, RuleKind::Command | RuleKind::Path)) {
                 continue;
             }
             let rule = Rule { folder, kind, pattern: pattern.to_owned() };
@@ -628,6 +631,7 @@ impl NativeAgent {
             match r.kind {
                 RuleKind::Command => commands.push(r.pattern.clone()),
                 RuleKind::Path => paths.push(r.pattern.clone()),
+                RuleKind::AllTools => {}
             }
         }
         (commands, paths)
@@ -656,6 +660,7 @@ impl NativeAgent {
             .map(|r| {
                 let kind = match r.kind {
                     RuleKind::Command => "command",
+                    RuleKind::AllTools => "allTools",
                     RuleKind::Path => "path",
                 };
                 json!({"folder": r.folder, "kind": kind, "pattern": r.pattern})
