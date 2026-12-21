@@ -413,3 +413,180 @@ fn bug21_native_close_warning_and_strings_never_mention_opencode() {
     let mixed_warn = mixed.close_warning();
     assert!(mixed_warn.contains("unsent drafts"));
 }
+
+#[test]
+fn bug8_open_in_button_only_opens_menu_when_native_endpoints_exist() {
+    use crate::compact_dialog::{CHATGPT, CODEX, DESKTOP, NATIVE, OPEN_IN};
+    use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel};
+
+    assert_ne!(OPEN_IN, NATIVE, "OPEN_IN and NATIVE dialog ids must never collide");
+
+    let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+    st.apply_scan(crate::demo::scan(&st.config));
+    st.config.native_agent.endpoints.push(Endpoint {
+        name: "Gateway".into(),
+        base_url: "http://127.0.0.1:9".into(),
+        format: NativeFormat::Anthropic,
+        models: vec![
+            NativeModel { id: "claude-sonnet-4-6".into(), ..Default::default() },
+            NativeModel { id: "gpt-5.4".into(), ..Default::default() },
+        ],
+        ..Default::default()
+    });
+    let native = st.sessions.iter().find(|s| s.is_native()).expect("demo native session").clone();
+    st.ask_compact_session(native, false);
+    let Some(crate::dialogs::Dialog::Compact(mut dialog)) = st.dialog.take() else {
+        panic!("expected Compact dialog");
+    };
+    dialog.offers = crate::codex_open::Offers { codex: true, chatgpt: true };
+    dialog.enter_preview_for_test("## Goal\n\nContinue from native.".into());
+
+    // Render review so `open_in_at` is populated.
+    let (mut gfx, mut bmp) = (Gfx::new(), Bitmap::new(1400, 900));
+    let mut hits = Vec::new();
+    let mut draw = crate::dialogs::Draw::for_test(&mut hits, *st.pal());
+    dialog.draw(&mut draw, &mut Painter::new(&mut bmp, &mut gfx, 1.0), 1400.0, 900.0);
+    assert!(hits.iter().any(|(_, t)| *t == Target::Dialog(OPEN_IN)), "Open in… button drawn");
+
+    // Clicking "Open in… ▾" MUST only open the menu — never launch a native tab!
+    let tabs_before = st.tabs.list.len();
+    let stays_open = dialog.click(&mut st, Instant::now(), OPEN_IN, 0.0);
+    assert!(stays_open, "clicking Open in… must keep the dialog open");
+    assert_eq!(st.tabs.list.len(), tabs_before, "Bug 8: clicking Open in… must not start any session");
+    let Some((MenuKind::HandoverMore, menu)) = st.menu.take() else {
+        panic!("clicking Open in… must open MenuKind::HandoverMore");
+    };
+    let items: Vec<(&str, u32)> = menu.items.iter().map(|i| (i.label.as_str(), i.id)).collect();
+    assert_eq!(
+        items,
+        vec![
+            ("In Claude Desktop", DESKTOP),
+            ("In Codex CLI", CODEX),
+            ("In ChatGPT app", CHATGPT),
+            ("In native agent…", NATIVE),
+        ]
+    );
+}
+
+#[test]
+fn handover_from_open_native_tab_supports_desktop_and_picking_another_native_model() {
+    use crate::compact_dialog::{DESKTOP, DESKTOP_KEEPS, NATIVE};
+    use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel};
+
+    let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+    st.apply_scan(crate::demo::scan(&st.config));
+    st.config.native_agent.endpoints.push(Endpoint {
+        name: "Gateway".into(),
+        base_url: "http://127.0.0.1:9".into(),
+        format: NativeFormat::Anthropic,
+        models: vec![
+            NativeModel { id: "claude-sonnet-4-6".into(), ..Default::default() },
+            NativeModel { id: "gpt-5.4".into(), ..Default::default() },
+        ],
+        ..Default::default()
+    });
+    let native = st.sessions.iter().find(|s| s.is_native()).expect("demo native session").clone();
+    st.open_native_session(&native.cwd, native.id.clone(), native.model.clone()).unwrap();
+    let tab_id = st.native_tab_of(&native.id).expect("native tab opened").id;
+
+    // 1. Hand over from the open native tab menu -> opens dialog for this native session, not in-place.
+    st.ask_tab_compact(tab_id, None);
+    assert_eq!(st.compact_source(), Some((native.id.as_str(), Some(tab_id))));
+    let Some(crate::dialogs::Dialog::Compact(mut dialog)) = st.dialog.take() else {
+        panic!("expected Compact dialog");
+    };
+    assert!(!dialog.is_compact_in_place(), "native session must not offer Claude in-place /compact");
+    dialog.enter_preview_for_test("## Goal\n\nSwitch to gpt-5.4.".into());
+
+    // 2. Clicking NATIVE with 2 models opens the native model picker (stays open); picking option 1 opens gpt-5.4 beside the source tab!
+    let now = Instant::now();
+    assert!(dialog.click(&mut st, now, NATIVE, 0.0), "multiple native models opens picker");
+    assert!(!dialog.click(&mut st, now, 100 + 1, 0.0), "picking model #2 opens tab and closes dialog");
+    assert_eq!(st.tabs.list.len(), 2, "new native tab opened");
+    let new_tab = &st.tabs.list[1];
+    assert_eq!(new_tab.native.as_ref().unwrap().model, "gpt-5.4");
+    assert_eq!(st.tabs.list[0].id, tab_id, "new native tab placed right beside source native tab");
+
+    // 3. Hand over to Claude Desktop copies handover and keeps original.
+    st.ask_tab_compact(tab_id, None);
+    let Some(crate::dialogs::Dialog::Compact(mut desktop_dialog)) = st.dialog.take() else {
+        panic!("expected Compact dialog");
+    };
+    desktop_dialog.enter_preview_for_test("## Goal\n\nContinue in Desktop.".into());
+    desktop_dialog.delete_original = true;
+    assert!(!desktop_dialog.click(&mut st, now, DESKTOP, 0.0), "Desktop handover closes dialog");
+    assert!(st.toasts.find(|t| t == DESKTOP_KEEPS).is_some(), "Desktop handover notifies original was kept");
+}
+
+#[test]
+fn native_handover_delete_original_waits_for_confirmation_and_respects_lock() {
+    use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel};
+
+    let (scratch, roots, mut st) = real_app("cs-native-ho-del");
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let src_id = "ses_ho_source_1";
+    let src_file = write_native_transcript(&roots, &project, src_id, "Build feature X", "Half done.", "test-model");
+    let src_bytes = std::fs::metadata(&src_file).unwrap().len();
+    let bin = Arc::new(FolderBin::new(scratch.join("bin"), scratch.to_path_buf()));
+    st.recycle = bin.clone();
+    st.config.native_agent.endpoints.push(Endpoint {
+        name: "TestGW".into(),
+        base_url: "http://127.0.0.1:9".into(),
+        format: NativeFormat::Anthropic,
+        models: vec![NativeModel { id: "test-model".into(), context_window: Some(128_000), ..Default::default() }],
+        ..Default::default()
+    });
+    rescan(&mut st);
+
+    // Compact storage accepts native ses_... session IDs.
+    let saved = claude_switch_core::compact::save_unopened(&roots, src_id, "## Goal\n\nFinish feature X.").unwrap();
+    assert!(saved.exists());
+    assert_eq!(claude_switch_core::compact::list(&roots, src_id).unwrap().len(), 1);
+
+    let src_session = st.sessions[st.by_id[src_id]].clone();
+    let stamp = crate::auto_handover::Stamp::covered_to(src_bytes);
+    let new_tab_id = st
+        .continue_in_native_target(
+            &src_session,
+            "## Goal\n\nFinish feature X.",
+            Some(("TestGW".into(), "test-model".into())),
+            Some("Feature X (2)"),
+            Some(saved.clone()),
+            Some((src_session.title.clone(), stamp)),
+        )
+        .unwrap();
+    let new_id = st.tabs.get(new_tab_id).unwrap().native.as_ref().unwrap().session.clone();
+
+    // Provenance marks recorded for native -> native handover.
+    assert_eq!(st.marks.parent(&new_id), Some(src_id));
+    assert_eq!(st.marks.handed_over_to(src_id), Some(new_id.as_str()));
+
+    // Before the new native transcript exists on disk, original MUST NOT be deleted.
+    st.finish_launched_handovers();
+    assert!(src_file.exists(), "original must stay until new session is confirmed on disk");
+
+    // Write the new native transcript on disk and rescan, while holding the original's .lock.
+    let lock = claude_switch_agent::history::LockedWriter::acquire(&src_file).unwrap();
+    let _new_file = write_native_transcript(&roots, &project, &new_id, "## Goal\n\nFinish feature X.", "Continuing.", "test-model");
+    rescan(&mut st);
+    st.finish_launched_handovers();
+    assert!(src_file.exists(), "locked original must not be deleted while .lock is held");
+
+    // Release the lock and rescan -> `apply_scan` finishes the confirmed handover and queues deletion!
+    drop(lock);
+    let lock_file = src_file.with_extension("lock");
+    rescan(&mut st);
+    let _ = st.delete_left_originals();
+    assert!(!st.delete_jobs.is_empty() || !src_file.exists(), "unlocked confirmed handover deletes original");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !st.delete_jobs.is_empty() {
+        st.take_delete_jobs(Instant::now());
+        assert!(Instant::now() < deadline, "delete job did not finish");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!src_file.exists(), "original recycled after new session confirmed and lock freed");
+    assert!(lock_file.exists(), ".lock sidecar must never be unlinked");
+    assert!(!bin.moved().is_empty(), "original went to Recycle Bin");
+    st.close_tab_now(new_tab_id);
+}

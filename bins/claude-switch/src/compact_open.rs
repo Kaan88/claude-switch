@@ -322,7 +322,7 @@ pub(crate) struct HandoverOpen {
 impl AppState {
     fn snapshot_handover_chain(&self, parent: &str) -> claude_switch_core::rollover::Chain {
         self.tabs
-            .by_session(parent, |_| true)
+            .by_any_session(parent, |_| true)
             .map(|t| t.auto.chain.carry(parent))
             .unwrap_or_else(|| claude_switch_core::rollover::Chain::following(parent))
     }
@@ -516,7 +516,7 @@ impl AppState {
         }
         let result = self.open_tab(&request.launch, Some(&request.id), Some(&request.account));
         if let Ok(tab) = result {
-            let source = self.tabs.by_session(&request.parent, |t| t.id != tab).map(|t| t.id);
+            let source = self.tabs.by_any_session(&request.parent, |t| t.id != tab).map(|t| t.id);
             let carried_point = source.and_then(|s| self.tabs.get(s)).and_then(|t| t.auto.point);
             let carried_continue_in = source.and_then(|s| self.tabs.get(s)).and_then(|t| t.auto.continue_in);
             let carried_chain = carried_chain
@@ -608,6 +608,69 @@ pub(crate) struct LaunchFollow {
 }
 
 impl AppState {
+    /// Records provenance and tracks a handover opened in a new native agent tab so pin moves,
+    /// `handedOverTo` links, and "Delete the original session afterwards" wait until the new
+    /// native transcript is confirmed on disk.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn track_native_handover(
+        &mut self,
+        tab: u64,
+        new_id: String,
+        pin_file: PathBuf,
+        parent: &Session,
+        from: &str,
+        new_name: Option<&str>,
+        text: &str,
+        saved: Option<PathBuf>,
+        delete: Option<(String, crate::auto_handover::Stamp)>,
+    ) {
+        let Source::Real(roots) = &self.source else { return };
+        let roots = roots.clone();
+        if self.marks_read_only {
+            return;
+        }
+        if self.refresh_marks().is_err() {
+            return;
+        }
+        let old = self.marks.clone();
+        let earlier = self.marks.handed_over_to(&parent.id).map(str::to_owned);
+        let earlier_coverage = self.marks.handed_over_coverage(&parent.id);
+        let ok = self.marks.set_handover_from(&new_id, from)
+            && self.marks.set_parent(&new_id, &parent.id)
+            && self.marks.set_handed_over_to(&parent.id, &new_id)
+            && self.marks.await_handover_pin(&new_id, &pin_file);
+        if !ok {
+            self.marks = old;
+            return;
+        }
+        if let Some(name) = new_name.filter(|n| !n.trim().is_empty()) {
+            self.marks.rename(&new_id, &pin_file, name);
+        }
+        if let Some((_, stamp)) = &delete
+            && let Some(cov) =
+                claude_switch_core::handed_over::Coverage::capture(&parent.file, stamp.covered_bytes(), &new_id, false)
+        {
+            let _ = self.marks.set_handed_over_coverage(&parent.id, &cov.for_prompt(text));
+        }
+        if self.marks.save(&roots).is_err() {
+            self.marks = old;
+            return;
+        }
+        self.compact.launched.insert(
+            new_id,
+            LaunchFollow {
+                tab,
+                parent: parent.id.clone(),
+                file: pin_file,
+                saved,
+                goal: claude_switch_core::goal::Handover::new(text, text.to_owned()),
+                delete,
+                earlier,
+                earlier_coverage,
+            },
+        );
+    }
+
     pub(crate) fn finish_launched_handovers(&mut self) {
         let Source::Real(roots) = &self.source else { return };
         let roots = roots.clone();
@@ -622,16 +685,18 @@ impl AppState {
                 return; // A later scan retries with fresh marks.
             }
         }
-        // A tab that ended after Claude Code wrote the new transcript stays for the scan that
-        // lists it (below): its deletion of the original is then done or reported, not dropped.
+        // A tab that ended after Claude Code (or the native agent) wrote the new transcript stays
+        // for the scan that lists it (below): its deletion of the original is then done or
+        // reported, not dropped.
         let ended: Vec<_> = self
             .compact
             .launched
             .iter()
             .filter(|(id, job)| {
                 !self.tabs.get(job.tab).is_some_and(|tab| {
-                    tab.session.as_deref() == Some(id.as_str())
-                        && (tab.term.running() || tab.stream.as_ref().is_some_and(|st| st.waiting.is_some()))
+                    (tab.session.as_deref() == Some(id.as_str())
+                        && (tab.term.running() || tab.stream.as_ref().is_some_and(|st| st.waiting.is_some())))
+                        || tab.native.as_ref().is_some_and(|n| n.session == id.as_str())
                 }) && !job.file.exists()
                     && !self.by_id.contains_key(*id)
             })
@@ -735,7 +800,7 @@ impl AppState {
         if !self.marks.awaits_handover_pin(id, &job.file) || self.marks.parent(id) != Some(job.parent.as_str()) {
             return;
         }
-        let report_tab = self.tabs.by_session(&job.parent, |_| true).map(|t| t.id).unwrap_or(job.tab);
+        let report_tab = self.tabs.by_any_session(&job.parent, |_| true).map(|t| t.id).unwrap_or(job.tab);
         if let Some(tab) = self.tabs.get_mut(report_tab) {
             let mut card = crate::handover_progress::Card::new(
                 &job.parent,

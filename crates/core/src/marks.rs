@@ -8,6 +8,14 @@ use std::path::Path;
 
 const RETAIN_MS: u64 = 90 * 86_400_000;
 
+fn valid_link_id(id: &str) -> bool {
+    crate::launch::validate_session_id(id).is_ok() || crate::native_lock::valid_native_id(id)
+}
+
+fn normalise_link_id(id: &str) -> String {
+    if crate::launch::validate_session_id(id).is_ok() { id.to_ascii_lowercase() } else { id.to_owned() }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HandoverRename<'a> {
     Terminal(RenameConfirmation<'a>),
@@ -327,22 +335,23 @@ impl Marks {
     pub fn parent(&self, id: &str) -> Option<&str> {
         self.data["sessions"][id]["parentSessionId"]
             .as_str()
-            .filter(|p| crate::launch::validate_session_id(p).is_ok() && !p.eq_ignore_ascii_case(id))
+            .filter(|p| valid_link_id(p) && !p.eq_ignore_ascii_case(id))
     }
 
-    /// Every recorded `(session_id, parent_session_id)` pair, validated and lowercased. Entries
-    /// whose keys collide case-insensitively with conflicting parents are dropped as ambiguous.
+    /// Every recorded `(session_id, parent_session_id)` pair, validated and normalised (UUIDs
+    /// lowercased, native ids kept exact). Entries whose keys collide with conflicting parents
+    /// are dropped as ambiguous.
     pub fn parent_links(&self) -> std::collections::BTreeMap<String, String> {
         let mut map: std::collections::BTreeMap<String, Option<String>> = std::collections::BTreeMap::new();
         for (id, entry) in self.data["sessions"].as_object().into_iter().flatten() {
-            if crate::launch::validate_session_id(id).is_err() {
+            if !valid_link_id(id) {
                 continue;
             }
             let parent = entry["parentSessionId"]
                 .as_str()
-                .filter(|p| crate::launch::validate_session_id(p).is_ok() && !p.eq_ignore_ascii_case(id))
-                .map(str::to_ascii_lowercase);
-            map.entry(id.to_ascii_lowercase())
+                .filter(|p| valid_link_id(p) && !p.eq_ignore_ascii_case(id))
+                .map(normalise_link_id);
+            map.entry(normalise_link_id(id))
                 .and_modify(|existing| {
                     if *existing != parent {
                         *existing = None;
@@ -354,11 +363,11 @@ impl Marks {
     }
 
     pub fn set_parent(&mut self, id: &str, parent: &str) -> bool {
-        crate::launch::validate_session_id(id).is_ok()
-            && crate::launch::validate_session_id(parent).is_ok()
+        valid_link_id(id)
+            && valid_link_id(parent)
             && !id.eq_ignore_ascii_case(parent)
             && self.parent(id).is_none()
-            && self.set("sessions", id, "parentSessionId", json!(parent.to_ascii_lowercase()))
+            && self.set("sessions", id, "parentSessionId", json!(normalise_link_id(parent)))
     }
 
     pub fn clear_parent(&mut self, id: &str) {
@@ -466,14 +475,14 @@ impl Marks {
     pub fn handed_over_to(&self, id: &str) -> Option<&str> {
         self.data["sessions"][id]["handedOverTo"]
             .as_str()
-            .filter(|to| crate::launch::validate_session_id(to).is_ok() && !to.eq_ignore_ascii_case(id))
+            .filter(|to| valid_link_id(to) && !to.eq_ignore_ascii_case(id))
     }
 
     pub fn set_handed_over_to(&mut self, id: &str, to: &str) -> bool {
-        crate::launch::validate_session_id(id).is_ok()
-            && crate::launch::validate_session_id(to).is_ok()
+        valid_link_id(id)
+            && valid_link_id(to)
             && !id.eq_ignore_ascii_case(to)
-            && self.set("sessions", id, "handedOverTo", json!(to.to_ascii_lowercase()))
+            && self.set("sessions", id, "handedOverTo", json!(normalise_link_id(to)))
     }
 
     pub fn clear_handed_over_to(&mut self, id: &str) {
@@ -485,13 +494,15 @@ impl Marks {
     pub fn handed_over_coverage(&self, id: &str) -> Option<crate::handed_over::Coverage> {
         let obj = self.data["sessions"][id]["handedOverCoverage"].as_object()?;
         let successor = obj.get("successor")?.as_str()?;
-        crate::launch::validate_session_id(successor).ok()?;
+        if !valid_link_id(successor) {
+            return None;
+        }
         let file = obj.get("file")?.as_str().filter(|s| !s.is_empty())?;
         let covered_bytes = obj.get("coveredBytes")?.as_u64()?;
         let digest = obj.get("digest")?.as_str().filter(|d| d.len() == 64)?;
         let skill_tail = obj.get("skillTail").and_then(Value::as_bool).unwrap_or(false);
         Some(crate::handed_over::Coverage {
-            successor: successor.to_ascii_lowercase(),
+            successor: normalise_link_id(successor),
             file: std::path::PathBuf::from(file),
             covered_bytes,
             digest: digest.to_ascii_lowercase(),
@@ -501,14 +512,14 @@ impl Marks {
     }
 
     pub fn set_handed_over_coverage(&mut self, id: &str, coverage: &crate::handed_over::Coverage) -> bool {
-        crate::launch::validate_session_id(id).is_ok()
-            && crate::launch::validate_session_id(&coverage.successor).is_ok()
+        valid_link_id(id)
+            && valid_link_id(&coverage.successor)
             && self.set(
                 "sessions",
                 id,
                 "handedOverCoverage",
                 json!({
-                    "successor": coverage.successor.to_ascii_lowercase(),
+                    "successor": normalise_link_id(&coverage.successor),
                     "file": coverage.file.to_string_lossy(),
                     "coveredBytes": coverage.covered_bytes,
                     "digest": coverage.digest.to_ascii_lowercase(),
@@ -532,7 +543,7 @@ impl Marks {
     }
 
     pub fn set_handover_launch_name(&mut self, id: &str, name: &str, now_ms: u64) -> bool {
-        crate::launch::validate_session_id(id).is_ok()
+        valid_link_id(id)
             && self.data["sessions"][id].get("handoverLaunchName").is_none()
             && self.set("sessions", id, "handoverLaunchName", json!({"name": name, "at": now_ms}))
     }

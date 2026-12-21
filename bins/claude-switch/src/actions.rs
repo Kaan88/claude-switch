@@ -1643,7 +1643,7 @@ impl AppState {
 
     /// Returns the new tab's id when started in a tab. Refusals and pending handoffs return `Err`
     /// so the caller waits to remember the folder preference.
-    fn start_with_result(
+    pub(crate) fn start_with_result(
         &mut self,
         now: Instant,
         l: &Launch,

@@ -719,6 +719,15 @@ impl Tabs {
         self.list.iter().find(|t| t.session.as_deref() == Some(session) && eligible(t))
     }
 
+    /// Like [`by_session`](Self::by_session), also matching open native agent tabs by their session id.
+    pub fn by_any_session(&self, session: &str, eligible: impl Fn(&Tab) -> bool) -> Option<&Tab> {
+        self.list.iter().find(|t| {
+            (t.session.as_deref() == Some(session)
+                || t.native.as_ref().is_some_and(|n| n.session == session))
+                && eligible(t)
+        })
+    }
+
     /// Moves tab `id` to just right of `anchor`; false if either is missing.
     pub fn place_after(&mut self, id: u64, anchor: u64) -> bool {
         let (Some(from), Some(_)) = (self.index(id), self.index(anchor)) else { return false };

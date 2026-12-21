@@ -313,6 +313,10 @@ impl Stamp {
     pub(crate) fn allows_skill_tail(self) -> bool {
         self.0 == std::time::UNIX_EPOCH + SKILL_MARK
     }
+
+    pub(crate) fn covered_bytes(self) -> u64 {
+        self.1
+    }
 }
 
 /// Tells [`Stamp::skill_tail`] from [`Stamp::covered_to`]; no real file has this time (a whole

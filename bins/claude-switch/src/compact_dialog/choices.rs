@@ -100,6 +100,7 @@ impl Compact {
             Some(Choice::Model) => self.models.len(),
             Some(Choice::Account) => self.accounts.len(),
             Some(Choice::Agent) => 1 + self.agents.len(),
+            Some(Choice::NativeTarget) => self.native_targets.len(),
             None => self.history.len(),
         }
     }
@@ -118,6 +119,7 @@ impl Compact {
             Choice::Model => self.model,
             Choice::Account => self.account,
             Choice::Agent => self.agent,
+            Choice::NativeTarget => 0,
         }
         .min(self.count().saturating_sub(PAGE));
     }
@@ -146,7 +148,7 @@ impl Compact {
         .ok();
     }
 
-    pub(super) fn choose(&mut self, st: &mut AppState, i: usize) {
+    pub(super) fn choose(&mut self, st: &mut AppState, i: usize) -> bool {
         match self.choice.take() {
             Some(Choice::Model) if i < self.models.len() => {
                 self.model = i;
@@ -155,7 +157,7 @@ impl Compact {
                 self.claude_chosen = model == super::CLAUDE_ENTRY;
                 if self.claude_chosen {
                     // Claude for this handover; the saved OpenCode model stays for the next.
-                    return;
+                    return true;
                 }
                 // A model chosen or changed is tested before automatic handovers rely on it.
                 if st.config.helpers.handover && st.config.compact.model != model {
@@ -182,8 +184,20 @@ impl Compact {
                 }
             }
             Some(Choice::Agent) if i <= self.agents.len() => self.agent = i,
+            Some(Choice::NativeTarget) if i < self.native_targets.len() => {
+                let target = self.native_targets[i].clone();
+                match self.open_in_native(st, Some(target)) {
+                    Ok(()) => {
+                        self.acted = true;
+                        self.opened(st);
+                        return false;
+                    }
+                    Err(e) => self.error(e),
+                }
+            }
             _ => {}
         }
+        true
     }
 
     pub(super) fn agent_key(&mut self, key: &KeyName) -> Option<u32> {

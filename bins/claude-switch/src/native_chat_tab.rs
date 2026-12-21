@@ -767,20 +767,113 @@ impl AppState {
 
     /// "In native agent" in the handover preview (roadmap M5 L2): a new native tab in the session's
     /// folder that sends the handover as its first message once ready, beside the source's tab.
-    pub(crate) fn continue_in_native(
+    /// Optionally targets a specific `(endpoint, model)`, sets a custom name, and tracks disk
+    /// confirmation for provenance and safe "Delete the original session afterwards".
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn continue_in_native_target(
         &mut self,
         session: &claude_switch_core::Session,
         text: &str,
+        target: Option<(String, String)>,
+        new_name: Option<&str>,
+        saved: Option<PathBuf>,
+        delete: Option<(String, crate::auto_handover::Stamp)>,
     ) -> Result<u64, String> {
-        let id = self.open_native_agent_tab(&session.cwd, None, Some(text.into()))?;
+        let preset = target.map(|(endpoint, model)| NativeTab {
+            scheduled: None,
+            session: crate::opencode_chat::new_session_id(),
+            endpoint,
+            model,
+            edits: false,
+            effort: None,
+            auto: false,
+            network: false,
+        });
+        let id = self.open_native_agent_tab(&session.cwd, preset, Some(text.into()))?;
         if let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut()) {
             pane.arm_handover();
         }
-        if let Some(source) = self.tabs.by_session(&session.id, |t| t.id != id).map(|t| t.id) {
+        if let Some(source) = self.tabs.by_any_session(&session.id, |t| t.id != id).map(|t| t.id) {
             self.tabs.place_after(id, source);
+        }
+        if let Some(new_id) = self.tabs.get(id).and_then(|t| t.native.as_ref()).map(|n| n.session.clone())
+            && let crate::source::Source::Real(roots) = &self.source
+        {
+            let pin_file = claude_switch_core::config::native_history(roots, &session.cwd, &new_id);
+            let from = self.title_of(session).to_owned();
+            self.track_native_handover(id, new_id, pin_file, session, &from, new_name, text, saved, delete);
         }
         self.autosave_soon(std::time::Instant::now());
         Ok(id)
+    }
+
+    /// Flushes a live native tab's history and returns its [`Session`] for the handover dialog.
+    pub(crate) fn prepare_native_tab_handover(&self, tab: u64) -> Option<claude_switch_core::Session> {
+        let t = self.tabs.get(tab)?;
+        let native = t.native.as_ref()?;
+        if let Some(live) = self.native_lives.get(&tab)
+            && let Some(session) = live.meter.session()
+        {
+            let _ = session.prepare_history_read();
+        }
+        if let Some(&i) = self.by_id.get(&native.session) {
+            return Some(self.sessions[i].clone());
+        }
+        let folder = t.folder.clone().unwrap_or_default();
+        if let Some(file) = self.native_transcript(&native.session)
+            && let Some(mut s) = claude_switch_core::sessions::read_transcript(&file)
+        {
+            s.kind = claude_switch_core::SessionKind::Native;
+            if s.model.is_none() && !native.model.is_empty() {
+                s.model = Some(native.model.clone());
+            }
+            if s.endpoint.is_none() && !native.endpoint.is_empty() {
+                s.endpoint = Some(native.endpoint.clone());
+            }
+            if s.cwd.as_os_str().is_empty() {
+                s.cwd = folder;
+            }
+            return Some(s);
+        }
+        self.source.is_demo().then(|| claude_switch_core::Session {
+            id: native.session.clone(),
+            kind: claude_switch_core::SessionKind::Native,
+            file: PathBuf::new(),
+            cwd: folder,
+            title: t.rename.clone().unwrap_or_else(|| native.model.clone()),
+            last_prompt: String::new(),
+            grouping: Default::default(),
+            turn_ended: true,
+            transcript_ms: crate::list::now_ms(),
+            branch: None,
+            last_active_ms: crate::list::now_ms(),
+            last_app: claude_switch_core::App::Cli,
+            desktop_id: None,
+            desktop_account: None,
+            archived: false,
+            worker: false,
+            bytes: 0,
+            owner_uuid: None,
+            model: (!native.model.is_empty()).then(|| native.model.clone()),
+            endpoint: (!native.endpoint.is_empty()).then(|| native.endpoint.clone()),
+        })
+    }
+
+    /// Verifies that `tab` still runs session `id` before starting a handover (supporting both
+    /// Claude tabs via `recheck_tab_identity` and open native agent tabs).
+    pub(crate) fn verify_handover_source_tab(&mut self, tab: u64, id: &str) -> bool {
+        if let Some(native) = self.tabs.get(tab).and_then(|t| t.native.as_ref()) {
+            if native.session != id {
+                return false;
+            }
+            if let Some(live) = self.native_lives.get(&tab)
+                && let Some(session) = live.meter.session()
+            {
+                let _ = session.prepare_history_read();
+            }
+            return true;
+        }
+        self.recheck_tab_identity(tab).as_deref() == Some(id)
     }
 
     /// A saved native session, in its tab: reopened on the endpoint that has `model` (else the

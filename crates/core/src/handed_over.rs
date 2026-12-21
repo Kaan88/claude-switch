@@ -129,7 +129,9 @@ fn sha256_prefix(file: &mut File, len: u64) -> Option<String> {
 impl Coverage {
     /// Captures the covered boundary of `file` up to `covered_bytes` for handover to `successor`.
     pub fn capture(file: &Path, covered_bytes: u64, successor: &str, skill_tail: bool) -> Option<Self> {
-        crate::launch::validate_session_id(successor).ok()?;
+        if crate::launch::validate_session_id(successor).is_err() && !crate::native_lock::valid_native_id(successor) {
+            return None;
+        }
         if covered_bytes > MAX_TRANSCRIPT {
             return None;
         }
