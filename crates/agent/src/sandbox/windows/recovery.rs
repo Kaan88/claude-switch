@@ -26,6 +26,7 @@ use std::os::windows::io::AsRawHandle as _;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{
@@ -210,6 +211,7 @@ pub(super) fn abort_untracked_child(pid: u32) {
 }
 
 static STARTUP_RECOVERY: OnceLock<std::result::Result<RecoverySummary, String>> = OnceLock::new();
+static RETAINED_SETTLEMENTS: AtomicUsize = AtomicUsize::new(0);
 
 /// Runs crash/power-loss recovery ONCE per Switch process when auto mode starts.
 /// Returns `Err` (switching auto mode off with a clear message) if too many
@@ -227,8 +229,8 @@ pub(crate) fn ensure_startup_recovery() -> std::result::Result<RecoverySummary, 
 }
 
 /// Cheap health check for the command launch path: never runs `DeleteAppContainerProfile`,
-/// only verifies that startup recovery did not disable auto mode and the ledger has not
-/// accumulated too many unresolved files.
+/// only verifies that startup recovery did not disable auto mode, retained settlements have
+/// not reached the lockout threshold, and incomplete `.tmp` tracking files have not piled up.
 pub(crate) fn check_health_for_launch() -> std::result::Result<(), String> {
     if let Some(Err(err)) = STARTUP_RECOVERY.get() {
         return Err(err.clone());
@@ -236,10 +238,20 @@ pub(crate) fn check_health_for_launch() -> std::result::Result<(), String> {
     let Some(dir) = ledger_dir() else {
         return Err("Cannot locate LOCALAPPDATA for container tracking.".into());
     };
+    check_health_for_launch_in(&dir, RETAINED_SETTLEMENTS.load(Ordering::Acquire))
+}
+
+pub(super) fn check_health_for_launch_in(dir: &Path, retained_settlements: usize) -> std::result::Result<(), String> {
+    if retained_settlements >= MAX_UNRESOLVED_RECORDS {
+        return Err(format!(
+            "Windows auto mode was switched off because {retained_settlements} ended sandbox container(s) \
+             could not be confirmed cleaned up; inspect %LOCALAPPDATA%\\claude-switch\\mxc-active before re-enabling."
+        ));
+    }
     if !dir.exists() {
         return Ok(());
     }
-    let entries = fs::read_dir(&dir)
+    let entries = fs::read_dir(dir)
         .map_err(|_| "Windows auto mode was switched off because Switch could not read its recovery ledger.")?;
     let mut tmp_count = 0usize;
     for entry in entries {
@@ -278,9 +290,13 @@ pub(super) fn allocate_record_path() -> Option<PathBuf> {
 /// confirmed ended (`EndResult::Ended`). Removes the record ONLY if launcher, child,
 /// and container SID processes are confirmed `Dead` AND both the AppContainer mapping
 /// and package directory are confirmed `Absent`; otherwise leaves the record on disk
-/// for startup recovery.
+/// for startup recovery and records the retained settlement in launch health accounting.
 pub(crate) fn settle_record_after_job_end(record_path: &Path) -> SettleOutcome {
-    settle_record_with_retries(record_path, &SystemOps, 16, std::time::Duration::from_millis(25))
+    let outcome = settle_record_with_retries(record_path, &SystemOps, 16, std::time::Duration::from_millis(25));
+    if outcome == SettleOutcome::Retained {
+        RETAINED_SETTLEMENTS.fetch_add(1, Ordering::AcqRel);
+    }
+    outcome
 }
 
 pub(super) fn settle_record_with_retries(
@@ -329,35 +345,97 @@ pub(crate) fn recover_abandoned() -> RecoverySummary {
     let Some(ledger) = ledger_dir() else {
         return RecoverySummary { ledger_unreadable: true, ..Default::default() };
     };
-    recover_bounded(&ledger, &SystemOps, MAX_RECORDS_PER_PASS, MAX_PASSES_PER_START)
+    let summary = recover_bounded(&ledger, &SystemOps, MAX_RECORDS_PER_PASS, MAX_PASSES_PER_START);
+    if !summary.locked_out && !summary.ledger_unreadable && summary.unresolved() == 0 {
+        RETAINED_SETTLEMENTS.store(0, Ordering::Release);
+    }
+    summary
 }
 
-/// Runs up to `max_passes` bounded passes of at most `max_records_per_pass` records each,
-/// stopping as soon as nothing remains waiting or a pass makes no cleaning progress.
+/// Runs recovery over ONE fixed sorted worklist captured under the per-user exclusive lock,
+/// visiting each distinct record at most once in batches of `max_records_per_pass` up to
+/// `max_passes` batches (total cap `max_records_per_pass * max_passes`). A batch with no
+/// cleaned records never stops later batches from being inspected (B3, B4).
 pub(super) fn recover_bounded(
     ledger_dir: &Path,
     ops: &dyn RecoveryOps,
     max_records_per_pass: usize,
     max_passes: usize,
 ) -> RecoverySummary {
-    let mut total = RecoverySummary::default();
-    for _ in 0..max_passes.max(1) {
-        let pass = recover_in_with_limit(ledger_dir, ops, max_records_per_pass);
-        total.inspected += pass.inspected;
-        total.cleaned += pass.cleaned;
-        total.active_skipped += pass.active_skipped;
-        total.unknown_skipped += pass.unknown_skipped;
-        total.rejected_invalid += pass.rejected_invalid;
-        total.failed += pass.failed;
-        total.stale_tmp += pass.stale_tmp;
-        total.deferred_cap = pass.deferred_cap;
-        total.locked_out |= pass.locked_out;
-        total.ledger_unreadable |= pass.ledger_unreadable;
-        if pass.deferred_cap == 0 || pass.cleaned == 0 || pass.locked_out || pass.ledger_unreadable {
-            break;
+    let total_budget = max_records_per_pass.max(1).saturating_mul(max_passes.max(1));
+    let mut summary = RecoverySummary::default();
+    if !ledger_dir.exists() {
+        return summary;
+    }
+    let _lock = match UserRecoveryLock::try_acquire(ledger_dir) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            summary.locked_out = true;
+            return summary;
+        }
+        Err(_) => {
+            summary.ledger_unreadable = true;
+            return summary;
+        }
+    };
+    let entries = match fs::read_dir(ledger_dir) {
+        Ok(entries) => entries,
+        Err(_) => {
+            summary.ledger_unreadable = true;
+            return summary;
+        }
+    };
+    // Because we hold the exclusive per-user lock, any leftover `.claiming` file belongs to an
+    // earlier crashed recovery pass; restore it to `.json` so recovery is cleanly restartable.
+    let mut tmp_paths = Vec::new();
+    let mut record_paths = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            summary.failed += 1;
+            continue;
+        };
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        if name == LOCK_FILE_NAME {
+            continue;
+        }
+        if name.ends_with(".tmp") {
+            tmp_paths.push(path);
+            continue;
+        }
+        if let Some(base) = strip_claim_suffix(name) {
+            let restored = ledger_dir.join(base);
+            if fs::rename(&path, &restored).is_ok() {
+                record_paths.push(restored);
+            } else {
+                summary.failed += 1;
+            }
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            record_paths.push(path);
         }
     }
-    total
+    tmp_paths.sort();
+    record_paths.sort();
+
+    // Safely reconcile leftover `.tmp` tracking files once per run (B4).
+    for tmp_path in tmp_paths {
+        reconcile_tmp_file(&tmp_path, ops, &mut summary);
+    }
+
+    if record_paths.len() > total_budget {
+        summary.deferred_cap = record_paths.len() - total_budget;
+        record_paths.truncate(total_budget);
+    }
+
+    let pid = std::process::id();
+    for batch in record_paths.chunks(max_records_per_pass.max(1)) {
+        for path in batch {
+            process_record_file(ledger_dir, path, pid, ops, &mut summary);
+        }
+    }
+    summary
 }
 
 pub(super) fn ledger_dir() -> Option<PathBuf> {
@@ -484,6 +562,7 @@ impl Drop for UserRecoveryLock {
 pub(super) trait RecoveryOps {
     fn derive_sid(&self, moniker: &str) -> Option<String>;
     fn process_state(&self, pid: u32, start_ft: u64) -> ProcessState;
+    fn pid_exists(&self, pid: u32) -> ProcessState;
     fn any_process_with_sid(&self, sid: &str) -> ProcessState;
     fn delete_appcontainer_profile(&self, moniker: &str) -> std::result::Result<(), i32>;
     fn mapping_state(&self, sid: &str) -> MappingState;
@@ -522,6 +601,30 @@ impl RecoveryOps for SystemOps {
                 // PID was reused by another process; our original process is confirmed dead.
                 return ProcessState::Dead;
             }
+            if !got_exit {
+                return ProcessState::Unknown;
+            }
+            if exit_code == STILL_ACTIVE as u32 { ProcessState::Alive } else { ProcessState::Dead }
+        }
+    }
+
+    fn pid_exists(&self, pid: u32) -> ProcessState {
+        if pid == 0 {
+            return ProcessState::Unknown;
+        }
+        // SAFETY: queries only whether `pid` exists and has exited.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return if GetLastError() == ERROR_INVALID_PARAMETER {
+                    ProcessState::Dead
+                } else {
+                    ProcessState::Unknown
+                };
+            }
+            let mut exit_code = 0u32;
+            let got_exit = GetExitCodeProcess(handle, &mut exit_code) != 0;
+            CloseHandle(handle);
             if !got_exit {
                 return ProcessState::Unknown;
             }
@@ -602,134 +705,137 @@ impl RecoveryOps for SystemOps {
     }
 }
 
+#[cfg(test)]
 pub(super) fn recover_in_with_limit(ledger_dir: &Path, ops: &dyn RecoveryOps, max_records: usize) -> RecoverySummary {
-    let mut summary = RecoverySummary::default();
-    if !ledger_dir.exists() {
-        return summary;
-    }
-    let _lock = match UserRecoveryLock::try_acquire(ledger_dir) {
-        Ok(Some(lock)) => lock,
-        Ok(None) => {
-            summary.locked_out = true;
-            return summary;
-        }
-        Err(_) => {
-            summary.ledger_unreadable = true;
-            return summary;
-        }
-    };
-    let entries = match fs::read_dir(ledger_dir) {
-        Ok(entries) => entries,
-        Err(_) => {
-            summary.ledger_unreadable = true;
-            return summary;
-        }
-    };
-    // Because we hold the exclusive per-user lock, any leftover `.claiming` file belongs to an
-    // earlier crashed recovery pass; restore it to `.json` so recovery is cleanly restartable.
-    let mut record_paths = Vec::new();
-    for entry in entries {
-        let Ok(entry) = entry else {
-            summary.failed += 1;
-            continue;
-        };
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-        if name == LOCK_FILE_NAME {
-            continue;
-        }
-        if name.ends_with(".tmp") {
-            summary.stale_tmp += 1;
-            continue;
-        }
-        if let Some(base) = strip_claim_suffix(name) {
-            let restored = ledger_dir.join(base);
-            if fs::rename(&path, &restored).is_ok() {
-                record_paths.push(restored);
-            } else {
-                summary.failed += 1;
-            }
-            continue;
-        }
-        if path.extension().and_then(|e| e.to_str()) == Some("json") {
-            record_paths.push(path);
-        }
-    }
-    record_paths.sort();
+    recover_bounded(ledger_dir, ops, max_records, 1)
+}
 
-    if record_paths.len() > max_records {
-        summary.deferred_cap = record_paths.len() - max_records;
-        record_paths.truncate(max_records);
-    }
+fn parse_leading_pid(name: &str) -> Option<u32> {
+    let prefix = name.split('-').next()?;
+    let pid: u32 = prefix.parse().ok()?;
+    (pid != 0).then_some(pid)
+}
 
-    let pid = std::process::id();
-    for path in record_paths {
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-        let claimed = ledger_dir.join(format!("{name}.claiming.{pid}"));
-        if fs::rename(&path, &claimed).is_err() {
-            continue;
-        }
-        summary.inspected += 1;
-        let restore = |claimed: &Path, orig: &Path| {
-            let _ = fs::rename(claimed, orig);
-        };
-        let Ok(bytes) = fs::read(&claimed) else {
-            restore(&claimed, &path);
-            summary.failed += 1;
-            continue;
-        };
-        let Ok(record) = serde_json::from_slice::<ContainerRecord>(&bytes) else {
-            restore(&claimed, &path);
-            summary.rejected_invalid += 1;
-            continue;
-        };
-        if !validate_record_shape(&record)
-            || ops.derive_sid(&record.moniker).is_none_or(|derived| !derived.eq_ignore_ascii_case(&record.sid))
-        {
-            restore(&claimed, &path);
-            summary.rejected_invalid += 1;
-            continue;
-        }
+fn reconcile_tmp_file(tmp_path: &Path, ops: &dyn RecoveryOps, summary: &mut RecoverySummary) {
+    let Some(name) = tmp_path.file_name().and_then(|n| n.to_str()) else {
+        summary.stale_tmp += 1;
+        return;
+    };
+    let Ok(bytes) = fs::read(tmp_path) else {
+        summary.stale_tmp += 1;
+        return;
+    };
+    // Case A: `.tmp` holds a complete valid ContainerRecord (crashed right before rename).
+    if let Ok(record) = serde_json::from_slice::<ContainerRecord>(&bytes)
+        && validate_record_shape(&record)
+        && ops.derive_sid(&record.moniker).is_some_and(|derived| derived.eq_ignore_ascii_case(&record.sid))
+    {
         let states = [
             ops.process_state(record.launcher_pid, record.launcher_start_ft),
             ops.process_state(record.child_pid, record.child_start_ft),
             ops.any_process_with_sid(&record.sid),
         ];
         if states.contains(&ProcessState::Alive) {
-            restore(&claimed, &path);
             summary.active_skipped += 1;
-            continue;
+            return;
         }
         if states.contains(&ProcessState::Unknown) {
-            // Unknown liveness: leave the container and record completely untouched.
-            restore(&claimed, &path);
             summary.unknown_skipped += 1;
-            continue;
+            return;
         }
-        // All three checks confirmed Dead: invoke ONLY Windows' supported DeleteAppContainerProfile.
-        // Never delete %LOCALAPPDATA%\Packages\<moniker> ourselves; if DeleteAppContainerProfile
-        // leaves either the registry mapping or the package folder behind, keep the record and
-        // report it as unresolved.
-        if ops.delete_appcontainer_profile(&record.moniker).is_err() {
-            restore(&claimed, &path);
-            summary.failed += 1;
-            continue;
-        }
-        if ops.mapping_state(&record.sid) != MappingState::Absent
+        if ops.delete_appcontainer_profile(&record.moniker).is_err()
+            || ops.mapping_state(&record.sid) != MappingState::Absent
             || ops.package_state(&record.moniker) != MappingState::Absent
         {
-            restore(&claimed, &path);
             summary.failed += 1;
-            continue;
+            return;
         }
-        if fs::remove_file(&claimed).is_ok() {
+        if fs::remove_file(tmp_path).is_ok() {
             summary.cleaned += 1;
         } else {
-            restore(&claimed, &path);
             summary.failed += 1;
         }
+        return;
     }
-    summary
+    // Case B: truncated/incomplete `.tmp` write; remove ONLY if the owning launcher PID is confirmed Dead.
+    if let Some(writer_pid) = parse_leading_pid(name)
+        && ops.pid_exists(writer_pid) == ProcessState::Dead
+    {
+        if fs::remove_file(tmp_path).is_ok() {
+            summary.cleaned += 1;
+        } else {
+            summary.stale_tmp += 1;
+        }
+        return;
+    }
+    summary.stale_tmp += 1;
+}
+
+fn process_record_file(ledger_dir: &Path, path: &Path, pid: u32, ops: &dyn RecoveryOps, summary: &mut RecoverySummary) {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return };
+    let claimed = ledger_dir.join(format!("{name}.claiming.{pid}"));
+    if fs::rename(path, &claimed).is_err() {
+        return;
+    }
+    summary.inspected += 1;
+    let restore = |claimed: &Path, orig: &Path| {
+        let _ = fs::rename(claimed, orig);
+    };
+    let Ok(bytes) = fs::read(&claimed) else {
+        restore(&claimed, path);
+        summary.failed += 1;
+        return;
+    };
+    let Ok(record) = serde_json::from_slice::<ContainerRecord>(&bytes) else {
+        restore(&claimed, path);
+        summary.rejected_invalid += 1;
+        return;
+    };
+    if !validate_record_shape(&record)
+        || ops.derive_sid(&record.moniker).is_none_or(|derived| !derived.eq_ignore_ascii_case(&record.sid))
+    {
+        restore(&claimed, path);
+        summary.rejected_invalid += 1;
+        return;
+    }
+    let states = [
+        ops.process_state(record.launcher_pid, record.launcher_start_ft),
+        ops.process_state(record.child_pid, record.child_start_ft),
+        ops.any_process_with_sid(&record.sid),
+    ];
+    if states.contains(&ProcessState::Alive) {
+        restore(&claimed, path);
+        summary.active_skipped += 1;
+        return;
+    }
+    if states.contains(&ProcessState::Unknown) {
+        // Unknown liveness: leave the container and record completely untouched.
+        restore(&claimed, path);
+        summary.unknown_skipped += 1;
+        return;
+    }
+    // All three checks confirmed Dead: invoke ONLY Windows' supported DeleteAppContainerProfile.
+    // Never delete %LOCALAPPDATA%\Packages\<moniker> ourselves; if DeleteAppContainerProfile
+    // leaves either the registry mapping or the package folder behind, keep the record and
+    // report it as unresolved.
+    if ops.delete_appcontainer_profile(&record.moniker).is_err() {
+        restore(&claimed, path);
+        summary.failed += 1;
+        return;
+    }
+    if ops.mapping_state(&record.sid) != MappingState::Absent
+        || ops.package_state(&record.moniker) != MappingState::Absent
+    {
+        restore(&claimed, path);
+        summary.failed += 1;
+        return;
+    }
+    if fs::remove_file(&claimed).is_ok() {
+        summary.cleaned += 1;
+    } else {
+        restore(&claimed, path);
+        summary.failed += 1;
+    }
 }
 
 fn strip_claim_suffix(name: &str) -> Option<&str> {

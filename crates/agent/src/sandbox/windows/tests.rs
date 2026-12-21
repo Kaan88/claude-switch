@@ -573,6 +573,12 @@ fn recovery_cleans_only_verified_dead_owned_containers_and_handles_unknown_claim
         fn process_state(&self, pid: u32, start_ft: u64) -> recovery::ProcessState {
             self.proc_states.get(&(pid, start_ft)).copied().unwrap_or(recovery::ProcessState::Dead)
         }
+        fn pid_exists(&self, pid: u32) -> recovery::ProcessState {
+            self.proc_states
+                .iter()
+                .find_map(|(&(p, _), &st)| (p == pid).then_some(st))
+                .unwrap_or(recovery::ProcessState::Dead)
+        }
         fn any_process_with_sid(&self, sid: &str) -> recovery::ProcessState {
             self.sid_states.get(sid).copied().unwrap_or(recovery::ProcessState::Dead)
         }
@@ -935,6 +941,124 @@ fn recovery_cleans_only_verified_dead_owned_containers_and_handles_unknown_claim
         recovery::SettleOutcome::Retained
     );
     assert!(alive_rec.exists(), "record must stay when container process is still Alive");
+
+    // B3: 2 stuck records sorting FIRST + 20 recoverable records across 6 batches of 4 must
+    // visit each distinct record ONCE (unresolved == 2, never double-counted to 12 -> no lockout).
+    let b3_dir = root.path().join("b3-mixed-ledger");
+    std::fs::create_dir_all(&b3_dir).unwrap();
+    std::fs::write(b3_dir.join("00-stuck-1.json"), b"not-json").unwrap();
+    std::fs::write(b3_dir.join("00-stuck-2.json"), b"not-json").unwrap();
+    let mut b3_sids = HashMap::new();
+    let mut b3_maps = HashMap::new();
+    let mut b3_pkgs = HashMap::new();
+    for i in 0..20u32 {
+        let moniker = format!("sandbox.{{44444444-2222-3333-4444-{i:012x}}}");
+        let sid = format!("S-1-15-2-{}", 4000 + i);
+        let rec = recovery::ContainerRecord {
+            moniker: moniker.clone(),
+            sid: sid.clone(),
+            launcher_pid: 4000 + i,
+            launcher_start_ft: 4000 + u64::from(i),
+            child_pid: 5000 + i,
+            child_start_ft: 5000 + u64::from(i),
+        };
+        std::fs::write(b3_dir.join(format!("10-good-{i:02}.json")), serde_json::to_vec(&rec).unwrap()).unwrap();
+        b3_sids.insert(moniker.clone(), sid.clone());
+        b3_maps.insert(sid, recovery::MappingState::Present);
+        b3_pkgs.insert(moniker, recovery::MappingState::Present);
+    }
+    let b3_ops = FakeOps {
+        sids: b3_sids,
+        proc_states: HashMap::new(),
+        sid_states: HashMap::new(),
+        fail_delete: HashSet::new(),
+        keep_pkg_after_delete: HashSet::new(),
+        mappings: RefCell::new(b3_maps),
+        packages: RefCell::new(b3_pkgs),
+        deleted: RefCell::new(Vec::new()),
+    };
+    let b3 = recovery::recover_bounded(&b3_dir, &b3_ops, 4, 8);
+    assert_eq!(b3.inspected, 22);
+    assert_eq!(b3.cleaned, 20);
+    assert_eq!(b3.rejected_invalid, 2);
+    assert_eq!(b3.unresolved(), 2);
+    assert!(b3.health_error().is_none(), "2 distinct stuck records must not trigger lockout: {b3:?}");
+
+    // B4: a full initial batch of stuck records (cleaned=0) must NOT starve later batches;
+    // leftover `.tmp` files are reconciled safely; retained settlements count in launch health.
+    let b4_dir = root.path().join("b4-starve-ledger");
+    std::fs::create_dir_all(&b4_dir).unwrap();
+    for i in 0..5u32 {
+        std::fs::write(b4_dir.join(format!("00-bad-{i}.json")), b"corrupt").unwrap();
+    }
+    let mut b4_sids = HashMap::new();
+    let mut b4_maps = HashMap::new();
+    let mut b4_pkgs = HashMap::new();
+    for i in 0..6u32 {
+        let moniker = format!("sandbox.{{55555555-2222-3333-4444-{i:012x}}}");
+        let sid = format!("S-1-15-2-{}", 5000 + i);
+        let rec = recovery::ContainerRecord {
+            moniker: moniker.clone(),
+            sid: sid.clone(),
+            launcher_pid: 6000 + i,
+            launcher_start_ft: 6000 + u64::from(i),
+            child_pid: 7000 + i,
+            child_start_ft: 7000 + u64::from(i),
+        };
+        std::fs::write(b4_dir.join(format!("10-ok-{i:02}.json")), serde_json::to_vec(&rec).unwrap()).unwrap();
+        b4_sids.insert(moniker.clone(), sid.clone());
+        b4_maps.insert(sid, recovery::MappingState::Present);
+        b4_pkgs.insert(moniker, recovery::MappingState::Present);
+    }
+    // Complete `.tmp` with dead container -> cleaned; truncated `.tmp` with dead PID -> cleaned;
+    // truncated `.tmp` with live PID -> retained as stale_tmp.
+    let tmp_dead_moniker = "sandbox.{55555555-2222-3333-4444-999999999991}";
+    let tmp_dead_sid = "S-1-15-2-5991";
+    b4_sids.insert(tmp_dead_moniker.into(), tmp_dead_sid.into());
+    b4_maps.insert(tmp_dead_sid.into(), recovery::MappingState::Present);
+    b4_pkgs.insert(tmp_dead_moniker.into(), recovery::MappingState::Present);
+    let tmp_complete = b4_dir.join("6991-complete.json.tmp");
+    std::fs::write(
+        &tmp_complete,
+        serde_json::to_vec(&recovery::ContainerRecord {
+            moniker: tmp_dead_moniker.into(),
+            sid: tmp_dead_sid.into(),
+            launcher_pid: 6991,
+            launcher_start_ft: 6991,
+            child_pid: 7991,
+            child_start_ft: 7991,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let tmp_trunc_dead = b4_dir.join("6992-trunc.json.tmp");
+    std::fs::write(&tmp_trunc_dead, b"{\"moniker\":").unwrap();
+    let tmp_trunc_live = b4_dir.join("6993-live.json.tmp");
+    std::fs::write(&tmp_trunc_live, b"{\"moniker\":").unwrap();
+
+    let b4_ops = FakeOps {
+        sids: b4_sids,
+        proc_states: HashMap::from([((6993, 0), recovery::ProcessState::Alive)]),
+        sid_states: HashMap::new(),
+        fail_delete: HashSet::new(),
+        keep_pkg_after_delete: HashSet::new(),
+        mappings: RefCell::new(b4_maps),
+        packages: RefCell::new(b4_pkgs),
+        deleted: RefCell::new(Vec::new()),
+    };
+    let b4 = recovery::recover_bounded(&b4_dir, &b4_ops, 4, 4);
+    assert_eq!(b4.cleaned, 8, "6 later .json + 1 complete dead .tmp + 1 truncated dead-PID .tmp: {b4:?}");
+    assert_eq!(b4.rejected_invalid, 5);
+    assert_eq!(b4.stale_tmp, 1);
+    assert_eq!(b4.deferred_cap, 0);
+    assert!(!tmp_complete.exists() && !tmp_trunc_dead.exists());
+    assert!(tmp_trunc_live.exists(), "live writer's .tmp must stay untouched");
+
+    // Retained settlement accounting in launch health check (B4).
+    assert!(recovery::check_health_for_launch_in(&b4_dir, recovery::MAX_UNRESOLVED_RECORDS - 1).is_ok());
+    let settle_err = recovery::check_health_for_launch_in(&b4_dir, recovery::MAX_UNRESOLVED_RECORDS)
+        .expect_err("reaching MAX_UNRESOLVED_RECORDS retained settlements must switch auto mode off");
+    assert!(settle_err.contains("switched off"), "{settle_err}");
 
     // Per-user exclusive lock prevents overlapping recovery passes (F18).
     let lock = recovery::UserRecoveryLock::try_acquire(&capped_ledger).unwrap().expect("acquire first lock");
