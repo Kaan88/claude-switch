@@ -3114,8 +3114,9 @@ fn allowing_a_build_cache_on_the_card_keeps_the_command_in_the_sandbox() {
     pane.until("idle after the answer", |p| p.status.run == RunState::Idle && p.status.asks.is_empty());
     let inner = pane.port.inner.lock().unwrap();
     let allowed = claude_switch_agent::sandbox::validate_extra_writable_folder(&cache).unwrap();
-    assert_eq!(*inner.meter.allow_folders.lock().unwrap(), [allowed.clone()]);
-    assert_eq!(inner.session.rules().read().unwrap().auto_writable, [allowed]);
+    let allowed = [allowed];
+    assert_eq!(*inner.meter.allow_folders.lock().unwrap(), allowed);
+    assert_eq!(inner.session.rules().read().unwrap().auto_writable, allowed);
     assert!(inner.meter.always_outside.lock().unwrap().is_empty() && inner.meter.always.lock().unwrap().is_empty());
     assert!(!dir.join("built.txt").exists(), "it did not run outside the sandbox");
     drop(inner);
