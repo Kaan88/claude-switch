@@ -2202,6 +2202,13 @@ fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<Resolv
     let model =
         if input.verify_recorded_endpoint { rec_model.or(input.model_hint) } else { input.model_hint.or(rec_model) };
     let endpoints = &input.endpoints;
+    // A model the endpoint lists, or its first without one. The service can stop listing the model
+    // of a written conversation: that one stays, on the endpoint the history proves (`written`).
+    let chosen_model = |e: &Endpoint, written: bool| match model.as_deref().filter(|m| !m.is_empty()) {
+        Some(m) if written || e.models.iter().any(|x| x.id == m) => Some(m.to_owned()),
+        Some(_) => None,
+        None => e.models.first().map(|x| x.id.clone()),
+    };
 
     if endpoints.is_empty() {
         if input.roots.is_none() {
@@ -2272,11 +2279,7 @@ fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<Resolv
             } else {
                 rec_id.as_deref() == Some(e.identity_fingerprint().as_str())
             };
-            let chosen_model = match model.as_deref() {
-                Some(m) if !m.is_empty() => Some(m.to_owned()),
-                _ => e.models.first().map(|x| x.id.clone()),
-            };
-            if id_matches && let Some(m) = chosen_model {
+            if id_matches && let Some(m) = chosen_model(e, input.verify_recorded_endpoint) {
                 return Ok(ResolvedNativeOpen {
                     file: exact_file,
                     stamp,
@@ -2320,11 +2323,7 @@ fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<Resolv
     // Unwritten new draft (or empty 0-turn metadata-only file / demo): explicit endpoint allowed.
     if let Some(explicit) = input.explicit_endpoint {
         if let Some(e) = endpoints.iter().find(|e| e.name == explicit) {
-            let chosen_model = match model.as_deref() {
-                Some(m) if !m.is_empty() => Some(m.to_owned()),
-                _ => e.models.first().map(|x| x.id.clone()),
-            };
-            if let Some(m) = chosen_model {
+            if let Some(m) = chosen_model(e, false) {
                 return Ok(ResolvedNativeOpen {
                     file: exact_file,
                     stamp,

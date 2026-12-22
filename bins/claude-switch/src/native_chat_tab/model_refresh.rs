@@ -862,6 +862,51 @@ mod tests {
     }
 
     #[test]
+    fn only_the_recorded_endpoint_opens_a_model_it_does_not_list() {
+        let fake = FakeModel::start(vec![fake::anthropic_turn(&["Written."], &[], Tokens::default())]);
+        let name = unique_name("listed-only");
+        let listed = |id: &str| vec![NativeModel { id: id.into(), ..NativeModel::default() }];
+        let (mut st, roots, _scratch) = real_app("listed-only", vec![gateway(&name, &fake.url, listed("written-on"))]);
+        let tab = open_tab(&mut st, &roots.home);
+        let session = st.tabs.get(tab).unwrap().native.as_ref().unwrap().session.clone();
+        submit_pane_input(&mut st, tab, Instant::now(), "Hello");
+        let live = st.native_session(tab).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while fake.model_requests().is_empty() || live.is_running() {
+            st.drain_opencode_chats(Instant::now());
+            assert!(Instant::now() < deadline, "the turn did not finish");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        drop(live);
+        drop(st);
+        let other = Endpoint { name: "Other".into(), ..gateway(&name, "http://127.0.0.1:9", listed("other-model")) };
+        let resolve = |session: &str, picked: Option<&str>, unwritten: bool| {
+            super::super::resolve_native_session_off_thread(super::super::NativeResolveInput {
+                roots: Some(roots.clone()),
+                session: session.to_owned(),
+                explicit_file: None,
+                requested_folder: roots.home.clone(),
+                override_folder: false,
+                marks_fallback: Default::default(),
+                explicit_endpoint: picked.map(str::to_owned),
+                model_hint: Some("written-on".into()),
+                saved_grant_folder: None,
+                saved_grant_folder_id: None,
+                endpoints: vec![gateway(&name, &fake.url, listed("replacement")), other.clone()],
+                ambiguous_hint: false,
+                allow_unwritten: unwritten,
+                verify_recorded_endpoint: picked.is_none(),
+                demo_meta: None,
+            })
+        };
+        let opened = resolve(&session, None, false).ok().expect("the recorded endpoint keeps its model");
+        assert_eq!((opened.endpoint.as_str(), opened.model.as_str()), (name.as_str(), "written-on"));
+        assert!(resolve(&session, Some("Other"), false).is_err(), "an endpoint picked by hand never had it");
+        let unwritten = "11111111-2222-4333-8444-555555555555";
+        assert!(resolve(unwritten, Some("Other"), true).is_err(), "nor has one of an unwritten session");
+    }
+
+    #[test]
     fn env_key_origin_change_skips_auto_refresh_across_restart_until_manual_read_or_test() {
         let env_var = existing_env_var();
         let server_a = FakeModel::start(Vec::new());
