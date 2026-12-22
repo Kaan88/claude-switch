@@ -8,3 +8,7 @@ conversion. Replace this patch when oi-kit offers the same behavior upstream.
 `formats/anthropic.rs`: with no thinking effort set, an adaptive Claude model keeps thinking
 adaptive and no `output_config.effort` is sent (upstream sends `thinking: disabled`, or effort
 `high` for always-on models). Switch's "Default" effort is the model's own default.
+
+`alive.rs`: the streaming parsers of `formats/` (Anthropic, Google, OpenAI, Responses; Ollama uses
+OpenAI's) tell of every line of an answer, also of thinking and tool arguments, which they give
+nothing for. Switch shows how long a service has been silent by it.

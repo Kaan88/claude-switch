@@ -454,7 +454,7 @@ impl AppState {
                 }
                 NativeRuleKind::WebSearch => rules.web_search |= r.pattern == "*",
                 NativeRuleKind::WriteFolder => {
-                    rules.add_allowed_folder(Path::new(&r.pattern));
+                    rules.add_saved_folder(Path::new(&r.pattern));
                 }
                 _ => {}
             }
@@ -563,7 +563,7 @@ impl AppState {
                 }
                 NativeRuleKind::WebSearch => rules.web_search |= r.pattern == "*",
                 NativeRuleKind::WriteFolder => {
-                    rules.add_allowed_folder(Path::new(&r.pattern));
+                    rules.add_saved_folder(Path::new(&r.pattern));
                 }
             }
         }
@@ -680,7 +680,7 @@ impl AppState {
                                 norm
                             }
                             NativeRuleKind::WriteFolder => {
-                                let Some(valid) = claude_switch_agent::path_policy::validate_write_folder(
+                                let Some(valid) = claude_switch_agent::path_policy::validate_saved_folder(
                                     Path::new(&pattern),
                                     &private_folders,
                                     &env,
@@ -722,7 +722,7 @@ impl AppState {
                             norm
                         }
                         NativeRuleKind::WriteFolder => {
-                            let Some(valid) = claude_switch_agent::path_policy::validate_write_folder(
+                            let Some(valid) = claude_switch_agent::path_policy::validate_saved_folder(
                                 Path::new(&pattern),
                                 &private_folders,
                                 &env,
