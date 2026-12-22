@@ -352,6 +352,43 @@ fn stopping_the_parent_stops_its_children() {
 }
 
 #[test]
+fn a_subagent_waits_for_a_busy_gateway_and_finishes() {
+    claude_switch_agent::retry::first_wait_ms(5);
+    let refused = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = refused.clone();
+    let model = FakeModel::start_dynamic(move |r| {
+        let body = r.json();
+        if body["system"].to_string().contains("You are a subagent") {
+            if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 8 {
+                return Reply::status_with(
+                    429,
+                    &[("x-should-retry", "true"), ("retry-after", "0")],
+                    json!({"type": "error", "error": {"type": "rate_limit_error",
+                        "message": "this key has as many runs as it may have; try again shortly"}}),
+                );
+            }
+            return fake::anthropic_turn(&["child answer"], &[], Tokens::default());
+        }
+        if body["messages"].to_string().contains("tool_result") {
+            return fake::anthropic_turn(&["Done."], &[], Tokens::default());
+        }
+        let task = Call("t1", "Task", json!({"description": "Look", "prompt": "Find it"}));
+        fake::anthropic_turn(&[], &[task], Tokens::default())
+    });
+    let (s, wake) = open(&model, "busy");
+    s.send("go");
+    let events = until(&s, &wake, "idle", idle);
+    let children = s.children();
+    assert_eq!((children.len(), children[0].state, children[0].busy), (1, ChildState::Done, None));
+    assert!(
+        events.iter().any(|e| matches!(e, Event::ToolResult { output, is_error: false, .. }
+            if output.contains("child answer"))),
+        "{events:?}"
+    );
+    assert_eq!(refused.load(std::sync::atomic::Ordering::SeqCst), 9);
+}
+
+#[test]
 fn an_agent_file_gives_its_instructions_tools_model_and_effort() {
     let model = FakeModel::start(vec![
         fake::anthropic_turn(

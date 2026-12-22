@@ -134,6 +134,8 @@ struct Retry {
     point: CompactionPoint,
     at: Instant,
     pause: Duration,
+    /// The service refused it for good: not again while the conversation is at this version.
+    refused: Option<u64>,
 }
 
 impl Live {
@@ -201,10 +203,11 @@ impl Live {
         self.writing_summary() || self.handover_waiting
     }
 
-    fn compaction_failed(&mut self, point: CompactionPoint, now: Instant) {
+    fn compaction_failed(&mut self, point: CompactionPoint, now: Instant, refused: bool) {
         let pause =
             self.retry.as_ref().map_or(Duration::from_secs(15), |r| (r.pause * 2).min(Duration::from_secs(300)));
-        self.retry = Some(Retry { point, at: now + pause, pause });
+        let refused = self.meter.session().filter(|_| refused).map(|s| s.version());
+        self.retry = Some(Retry { point, at: now + pause, pause, refused });
     }
 }
 
@@ -4606,44 +4609,56 @@ impl AppState {
         let variable = self.bound_endpoint(live)?.key_env.clone();
         // Automatic summaries cancel on both Stop and Session::close; manual requested handovers
         // survive Stop (`stop_blocks_automatic_summaries_and_a_requested_handover_goes_on`) and
-        // cancel on close.
-        let signal = if automatic { owner.idle_summary_cancel() } else { owner.close_cancel() };
+        // cancel on close. A message ends every compaction in place: it could not land after it.
+        let signal = match (automatic, in_place) {
+            (true, _) => owner.idle_summary_cancel(),
+            (false, true) => owner.asked_summary_cancel(),
+            (false, false) => owner.close_cancel(),
+        };
         let guard = signal.clone();
         // Policy checks this immediately before each request, including retries.
         let writer = writer.while_current(move || !guard.is_cancelled());
         let job = Job::start(self.wake_fn(), move |cancel, _| {
             use claude_switch_agent::compaction::{SUMMARY_FAILED, WRITER_CHANGED};
             let stopped = || cancel.cancelled() || signal.is_cancelled();
-            for _ in 0..2 {
-                if stopped() {
-                    return Err("Stopped.".into());
+            let write = || {
+                for _ in 0..2 {
+                    if stopped() {
+                        return Err("Stopped.".into());
+                    }
+                    let session = claude_switch_core::sessions::read_transcript(&file)
+                        .ok_or("The conversation's file could not be read.")?;
+                    let data =
+                        claude_switch_core::compact::Handover::read_for_compaction(session, "native".into(), stopped)
+                            .map_err(|e| format!("The conversation's file could not be read: {e}"))?;
+                    let snapshot = owner.summary_snapshot()?;
+                    let mut own = snapshot.owner().clone();
+                    own.summary_cancel = Some(signal.clone());
+                    let mut attempt = writer.clone();
+                    // A changed environment key can see only the outside transcript.
+                    if let Some(var) = variable.clone() {
+                        let key = claude_switch_agent::Secret::new(
+                            std::env::var(&var).map_err(|_| format!("{var} is not set."))?,
+                        );
+                        owner.protect_key(&key);
+                        own.api_key = key.clone();
+                        attempt = attempt.while_current(move || std::env::var(&var).is_ok_and(|v| v == key.expose()));
+                    }
+                    let session = owner.clone();
+                    let data =
+                        data.native(in_place).with_parts(false, move |s| session.redactor().text(s).into_owned());
+                    match attempt.write(data, snapshot, Ok(&own), &stopped) {
+                        Err(why) if why == WRITER_CHANGED => continue,
+                        result => return result,
+                    }
                 }
-                let session = claude_switch_core::sessions::read_transcript(&file)
-                    .ok_or("The conversation's file could not be read.")?;
-                let data =
-                    claude_switch_core::compact::Handover::read_for_compaction(session, "native".into(), stopped)
-                        .map_err(|e| format!("The conversation's file could not be read: {e}"))?;
-                let snapshot = owner.summary_snapshot()?;
-                let mut own = snapshot.owner().clone();
-                own.summary_cancel = Some(signal.clone());
-                let mut attempt = writer.clone();
-                // A changed environment key can see only the outside transcript.
-                if let Some(var) = variable.clone() {
-                    let key = claude_switch_agent::Secret::new(
-                        std::env::var(&var).map_err(|_| format!("{var} is not set."))?,
-                    );
-                    owner.protect_key(&key);
-                    own.api_key = key.clone();
-                    attempt = attempt.while_current(move || std::env::var(&var).is_ok_and(|v| v == key.expose()));
-                }
-                let session = owner.clone();
-                let data = data.native(in_place).with_parts(false, move |s| session.redactor().text(s).into_owned());
-                match attempt.write(data, snapshot, Ok(&own), &stopped) {
-                    Err(why) if why == WRITER_CHANGED => continue,
-                    result => return result,
-                }
+                Err(SUMMARY_FAILED.into())
+            };
+            match write() {
+                // Whatever the reading and the writers made of it.
+                Err(_) if stopped() => Err("Stopped.".into()),
+                result => result,
             }
-            Err(SUMMARY_FAILED.into())
         })
         .map_err(|e| e.to_string())?;
         Ok(Some((job, basis)))
@@ -4821,7 +4836,7 @@ impl AppState {
                 if let Some(point) = point
                     && let Some(live) = self.native_lives.get_mut(&id)
                 {
-                    live.compaction_failed(point, now);
+                    live.compaction_failed(point, now, false);
                     live.cold_at = live.retry.as_ref().map(|r| r.at);
                 }
                 self.error("The conversation was not compacted", why);
@@ -4885,7 +4900,9 @@ impl AppState {
                             live.offered = false;
                             live.retry = None;
                         }
-                        (Some(CompactionOutcome::Failed), Some(point)) => live.compaction_failed(point, now),
+                        (Some(CompactionOutcome::Failed { refused }), Some(point)) => {
+                            live.compaction_failed(point, now, refused);
+                        }
                         _ => {}
                     }
                 }
@@ -5263,13 +5280,11 @@ impl AppState {
                     } else {
                         CompactionPoint::Early
                     };
-                    if let Some(retry) = &live.retry
-                        && point <= retry.point
-                        && now < retry.at
-                    {
-                        waiting.push((*id, retry.at));
-                    } else {
-                        compact.push((*id, Some(point)));
+                    let version = || live.meter.session().map(|s| s.version());
+                    match live.retry.as_ref().filter(|retry| point <= retry.point) {
+                        Some(retry) if retry.refused.is_some() && retry.refused == version() => {}
+                        Some(retry) if now < retry.at => waiting.push((*id, retry.at)),
+                        _ => compact.push((*id, Some(point))),
                     }
                 }
                 AutoHandover::Ask => offer.push(*id),

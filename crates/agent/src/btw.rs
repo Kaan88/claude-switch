@@ -97,7 +97,11 @@ async fn answer(settings: &Settings, history: &Conversation, question: &str) -> 
     let context_note = fit_context(&mut messages, budget)?;
     messages.push(ask);
     let (fixed, _) = fix_conversation(Conversation::new_unvalidated(messages));
-    let messages = merge_consecutive_messages_for_request(fixed.messages().clone());
+    let mut messages = merge_consecutive_messages_for_request(fixed.messages().clone());
+    // Asked while the turn's tools run, it holds results the gateway's run still waits for.
+    if config.provider.is_none() && config.signed.is_none() {
+        messages = crate::provider::detached(&messages, crate::provider::Asker::Aside).into_owned();
+    }
     let (reply, usage) = client
         .provider
         .complete(model, &redactor.text(&config.system_prompt), &messages, &[])
@@ -412,13 +416,13 @@ mod tests {
             "AQID",
             "tool_use",
             "tool_result",
-            "test-call",
             "tool-output-start",
             "recent-answer",
         ] {
             assert!(messages.contains(kept), "{kept}");
         }
-        for omitted in ["hidden-by-compaction", "old-turn-", "old-untorn-answer", "tool-output-tail"] {
+        // The last round's call goes under another name ([`crate::provider::detached`]).
+        for omitted in ["hidden-by-compaction", "old-turn-", "old-untorn-answer", "tool-output-tail", "test-call"] {
             assert!(!messages.contains(omitted), "{omitted}");
         }
     }
