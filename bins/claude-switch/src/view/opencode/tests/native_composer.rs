@@ -125,7 +125,10 @@ fn native_composer_shows_configured_slots_in_order_without_terminal_reserve() {
 #[test]
 fn native_composer_narrow_widths_fold_into_overflow_without_overlap() {
     let (mut pane, _port) = make_native_pane(native_status());
-    pane.composer.native_prefs.mode = NativeMode::Edits;
+    // The widest label of the Mode button.
+    pane.composer.native_prefs.mode = NativeMode::Sandbox;
+    pane.composer.native_prefs.all_tools = true;
+    assert_eq!(pane.composer.mode_button_text(), "Sandbox · all allowed ▾");
     pane.composer.native_prefs.own_commands = vec!["/review".into()];
 
     for dark in [false, true] {
@@ -823,6 +826,9 @@ fn the_mode_button_says_when_a_rule_allows_everything() {
     assert_eq!(label(&st), "Ask ▾");
     st.toggle_native_all_tools(id);
     assert_eq!(label(&st), "Ask · all allowed ▾");
+    // The web tools and MCP tools of such a rule do not ask in Sandbox mode either.
+    st.put_native_mode(id, NativeMode::Sandbox);
+    assert_eq!(label(&st), "Sandbox · all allowed ▾");
     st.set_native_mode(id, NativeMode::Open);
     assert_eq!(label(&st), "Open ▾");
 }

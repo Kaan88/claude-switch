@@ -539,7 +539,8 @@ fn search_rows(st: &AppState) -> Vec<Row> {
             .placeholder("http://searxng:8888")
             .help("Needed for SearXNG; optional for others."),
         Row::action(ADD_SEARCH, "The search provider above", "Add"),
-        Row::header("WebSearch asks before each search; native tabs use it from their next request"),
+        Row::header("WebSearch asks unless the tab's mode or a rule allows it"),
+        Row::header("Native tabs use it from their next request"),
     ]);
     rows
 }

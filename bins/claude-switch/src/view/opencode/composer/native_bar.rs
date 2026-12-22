@@ -22,11 +22,12 @@ use super::{
 const NATIVE_MODEL_MAX_W: f32 = 140.0;
 
 /// The Mode button: the first word of the mode's row in the menu it opens. A rule that allows all
-/// tools leaves nothing for the two asking modes to ask about.
+/// tools leaves the asking modes nothing to ask about, and in Sandbox mode the web and MCP tools.
 fn mode_label(prefs: &NativeComposerPrefs) -> &'static str {
     match prefs.mode {
         NativeMode::Ask if prefs.all_tools => "Ask · all allowed ▾",
         NativeMode::Edits if prefs.all_tools => "Edits · all allowed ▾",
+        NativeMode::Sandbox if prefs.all_tools => "Sandbox · all allowed ▾",
         NativeMode::Ask => "Ask ▾",
         NativeMode::Edits => "Edits ▾",
         NativeMode::Open => "Open ▾",
