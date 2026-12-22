@@ -2094,11 +2094,13 @@ fn closing_tab_during_slow_handover_summary_ends_background_shell_and_records_it
 
     let (release_summary, summary_gate) = std::sync::mpsc::channel();
     let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    // It runs until `let_go` is there, so that only the close can end it before.
     let shell_cmd = if cfg!(windows) {
         "Write-Output ('BEFORE_CLOSE_' + 'OUTPUT'); Set-Content -Path 'started' -Value '1'; \
-         Start-Sleep -Milliseconds 1500; Set-Content -Path 'escaped_marker' -Value '1'"
+         while (-not (Test-Path 'let_go')) { Start-Sleep -Milliseconds 15 }; Set-Content -Path 'escaped_marker' -Value '1'"
     } else {
-        "printf 'BEFORE_CLOSE_%s\\n' OUTPUT; touch started; sleep 1.5; touch escaped_marker"
+        "printf 'BEFORE_CLOSE_%s\\n' OUTPUT; touch started; while [ ! -f let_go ]; do sleep 0.015; done; \
+         touch escaped_marker"
     };
     let start_bash = fake::anthropic_turn(
         &[],
@@ -2150,6 +2152,11 @@ fn closing_tab_during_slow_handover_summary_ends_background_shell_and_records_it
     wait(&mut f, "slow handover summary in flight", |f| f.a.model_requests().len() >= 4);
 
     // Close the tab while the slow handover summary worker still holds Arc<Session> (and we hold held_session).
+    assert!(
+        held_session.shells().iter().any(|sh| sh.id == "bash_1" && sh.ended.is_none()),
+        "the background shell must still run when the tab closes: {:?}",
+        held_session.shells()
+    );
     f.st.close_tab_now(id);
 
     // The background shell must be ended promptly even though Drop has NOT run on held_session.
@@ -2160,12 +2167,13 @@ fn closing_tab_during_slow_handover_summary_ends_background_shell_and_records_it
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    let shells = held_session.shells();
+    // A process that still lives writes its marker now.
+    std::fs::write(dir.join("let_go"), "1").unwrap();
     assert!(
-        held_session.shells().iter().any(|sh| sh.id == "bash_1" && sh.ended.is_some()),
-        "closing a tab during a slow handover summary must end its running background shell: {:?}",
-        held_session.shells()
+        shells.iter().any(|sh| sh.id == "bash_1" && sh.ended.is_some()),
+        "closing a tab during a slow handover summary must end its running background shell: {shells:?}"
     );
-    // Give the original 1.5s sleep enough time to prove the process tree actually died.
     std::thread::sleep(Duration::from_millis(1800));
     assert!(
         !dir.join("escaped_marker").exists(),
