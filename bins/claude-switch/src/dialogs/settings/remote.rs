@@ -24,8 +24,7 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
         Row::text(HOSTNAME, "Hostname", settings.hostname.clone()),
         Row::text(TEAM, "Team domain", settings.team_domain.clone()),
         Row::text(AUD, "App AUD", settings.audience.clone()),
-        Row::text(EMAILS, "Your email", settings.emails.clone())
-            .help("Only this sign-in address can read. Separate several with commas."),
+        Row::text(EMAILS, "Your email", settings.emails.clone()).help("Nobody else can read. Separate with commas."),
     ]
 }
 

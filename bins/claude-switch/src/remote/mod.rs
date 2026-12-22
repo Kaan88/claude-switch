@@ -58,8 +58,7 @@ impl Endpoint {
         {
             return Err("Enter the Access application's AUD tag.");
         }
-        let readers = addresses(&settings.emails)
-            .ok_or("Enter the email address you sign in with. Nobody else can read your chats.")?;
+        let readers = addresses(&settings.emails).ok_or("Enter the email address you sign in with.")?;
         Ok(Self { port, host, issuer: format!("https://{team}"), audience: audience.into(), readers })
     }
 }
@@ -186,7 +185,7 @@ impl Service {
             let port = endpoint.port;
             Server::start(endpoint).map_err(|e| match e.kind() {
                 io::ErrorKind::AddrInUse => {
-                    format!("Port {port} is in use, perhaps by another Switch window. Trying again.")
+                    format!("Port {port} is in use. Trying again.")
                 }
                 _ => format!("Could not start Remote. {e}"),
             })
