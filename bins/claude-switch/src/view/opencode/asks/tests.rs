@@ -2686,8 +2686,18 @@ fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
     cached.covers.cache = Some(folder.into());
     let choices = layout::permission_choice_rows(&cached, 440.0, 1.0);
     let row = &choices.rows[1];
-    assert!(choices.scope_complete && row.hit == Hit::AlwaysWide && row.desc.contains("D:"), "{row:?}");
-    assert!(row.label.contains("stay in the sandbox") && row.desc.contains("Other projects"), "{row:?}");
+    assert!(
+        choices.scope_complete && row.hit == Hit::AlwaysWide && row.desc.contains("D:"),
+        "{} {}",
+        row.label,
+        row.desc
+    );
+    assert!(
+        row.label.contains("stay in the sandbox") && row.desc.contains("Other projects"),
+        "{} {}",
+        row.label,
+        row.desc
+    );
 
     // A long prefix keeps "starting with" and is shown whole under both choices.
     let prefix = "some-very-long-tool-name-here subcommand".to_owned();
