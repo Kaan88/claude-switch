@@ -753,7 +753,7 @@ impl Port for NativePort {
         let inner = self.inner.lock().unwrap();
         let notices = inner.meter.notices.lock().unwrap();
         Some(crate::remote::Parent::new(
-            Arc::clone(&inner.session),
+            &inner.session,
             &inner.live,
             notices.instructions.iter().flatten().chain(&notices.mcp).map(|notice| (notice.at, notice.text.as_str())),
         ))

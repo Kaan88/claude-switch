@@ -280,3 +280,32 @@ fn slow_and_restarted_readers_resync_replayable_readers_catch_up() {
     assert_eq!(number, 31);
     assert!(event.contains("event: update"));
 }
+
+#[test]
+fn closing_the_other_tabs_takes_their_chats_off_the_phone() {
+    use crate::{source::Source, tabs::NewTab, term::Term};
+
+    let mut app = AppState::new(Source::Demo, Some(false), Default::default());
+    let mut open = |session: &str| {
+        let tab = NewTab { label: "native".into(), color: [0; 3], session: None, account: None };
+        let id = app.tabs.open(tab, Term::empty((8, 4)));
+        app.tabs.get_mut(id).unwrap().native = Some(crate::native_chat_tab::NativeTab {
+            scheduled: None,
+            session: session.into(),
+            endpoint: "Gateway".into(),
+            model: "model".into(),
+            mode: crate::native_chat_tab::NativeMode::Ask,
+            effort: None,
+            network: false,
+        });
+        id
+    };
+    let (keep, other) = (open("ses_keep"), open("ses_other"));
+    let input = Arc::new(ArrayQueue::new(1));
+    app.remote.server = Some(Server { input: Arc::clone(&input), shutdown: None, thread: None });
+    let sent = || input.pop().map(|tabs| tabs.iter().map(|tab| tab.id).collect::<Vec<_>>());
+    app.publish_remote();
+    assert_eq!(sent(), Some(vec![keep, other]));
+    app.close_other_tabs(keep);
+    assert_eq!(sent(), Some(vec![keep]));
+}

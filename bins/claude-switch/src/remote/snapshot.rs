@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use claude_switch_agent::{Session, shown::ShownKind};
 use serde::Serialize;
@@ -15,16 +15,18 @@ const MAX_TEXT: usize = 32 * 1024;
 type ItemKey = (usize, usize);
 
 /// A small copy of the native port's live state, independent of which conversation the pane draws.
+/// The tab alone keeps the session: a closed tab's chat ends with the tab, not when the server's
+/// thread lets go of its last copy.
 #[derive(Clone)]
 pub(crate) struct Parent {
-    session: Arc<Session>,
+    session: Weak<Session>,
     live: Vec<(String, String, bool)>,
     notices: Vec<(Option<u64>, String)>,
 }
 
 impl Parent {
     pub(crate) fn new<'a>(
-        session: Arc<Session>,
+        session: &Arc<Session>,
         live: &[(String, String, bool)],
         notices: impl DoubleEndedIterator<Item = (Option<u64>, &'a str)>,
     ) -> Self {
@@ -43,13 +45,13 @@ impl Parent {
             .into_iter()
             .rev()
             .collect();
-        Self { session, live, notices }
+        Self { session: Arc::downgrade(session), live, notices }
     }
 }
 
 impl PartialEq for Parent {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.session, &other.session) && self.live == other.live && self.notices == other.notices
+        Weak::ptr_eq(&self.session, &other.session) && self.live == other.live && self.notices == other.notices
     }
 }
 
@@ -91,9 +93,18 @@ impl Tab {
     }
 
     fn mask(&self, text: &str, limit: usize) -> String {
-        self.parent.as_ref().map_or_else(String::new, |parent| {
-            if text.len() >= limit - 3 { parent.session.mask_stream_text(text) } else { parent.session.mask_text(text) }
+        self.session().map_or_else(String::new, |session| {
+            if text.len() >= limit - 3 { session.mask_stream_text(text) } else { session.mask_text(text) }
         })
+    }
+
+    fn session(&self) -> Option<Arc<Session>> {
+        self.parent.as_ref()?.session.upgrade()
+    }
+
+    /// Its session is gone, and the window has not said yet that the tab is.
+    fn closed(&self) -> bool {
+        self.parent.is_some() && self.session().is_none()
     }
 
     /// An opening tab, before it has a session.
@@ -113,20 +124,20 @@ impl Tab {
     }
 
     pub(super) fn version(&self) -> Option<Revision> {
-        self.parent.as_ref().map(|parent| Revision {
-            history: parent.session.version(),
-            mask: parent.session.mask_revision(),
-            undo: parent.session.staged_message_id(),
+        self.session().map(|session| Revision {
+            history: session.version(),
+            mask: session.mask_revision(),
+            undo: session.staged_message_id(),
         })
     }
 
     fn mask_revision(&self) -> usize {
-        self.parent.as_ref().map_or(0, |parent| parent.session.mask_revision())
+        self.session().map_or(0, |session| session.mask_revision())
     }
 
     pub(super) fn same_session(&self, other: &Self) -> bool {
         match (&self.parent, &other.parent) {
-            (Some(a), Some(b)) => Arc::ptr_eq(&a.session, &b.session),
+            (Some(a), Some(b)) => Weak::ptr_eq(&a.session, &b.session),
             (None, None) => true,
             _ => false,
         }
@@ -144,9 +155,8 @@ impl Tab {
     }
 
     fn clean_title(&self) -> String {
-        self.parent
-            .as_ref()
-            .and_then(|parent| parent.session.title())
+        self.session()
+            .and_then(|session| session.title())
             .map(|title| prefix(&title, 1024).to_owned())
             .unwrap_or_else(|| {
                 let title = self.mask(&self.title, 1024);
@@ -155,6 +165,11 @@ impl Tab {
     }
 
     pub(super) fn page(&self, before: Option<ItemKey>, generation: &str) -> Vec<u8> {
+        // Kept for the whole read, so the tab's end cannot leave half a page.
+        let session = self.session();
+        if self.parent.is_some() && session.is_none() {
+            return Vec::new();
+        }
         // If new keys were registered during the read, rebuild or let the next request try again.
         for _ in 0..2 {
             let revision = self.mask_revision();
@@ -213,7 +228,7 @@ fn encode_page(items: &[Item], before: Option<ItemKey>, generation: &str, mask: 
 
 impl Parent {
     fn items(&self) -> Vec<Item> {
-        let session = &self.session;
+        let Some(session) = self.session.upgrade() else { return Vec::new() };
         let staged = session.staged_message_id();
         let shown = session.shown_text();
         let hidden = staged.as_ref().and_then(|undo| {
@@ -300,7 +315,7 @@ struct Summary {
 }
 
 pub(super) fn list(tabs: &[Tab]) -> Vec<u8> {
-    let mut tabs: Vec<_> = tabs.iter().collect();
+    let mut tabs: Vec<_> = tabs.iter().filter(|tab| !tab.closed()).collect();
     tabs.sort_by_key(|tab| match tab.state {
         "Waiting" => 0,
         "Running" => 1,
@@ -458,6 +473,26 @@ mod tests {
     }
 
     #[test]
+    fn the_phone_does_not_keep_a_closed_tabs_session() {
+        use claude_switch_agent::{Config, Format, Secret};
+
+        let scratch = crate::testing::Scratch::created("remote-closed");
+        let mut config = Config::new(Format::Anthropic, "http://127.0.0.1:1", Secret::new("key-of-a-test"), "model");
+        config.claude_home = None;
+        config.cwd = scratch.to_path_buf();
+        let session = Arc::new(Session::open("remote-closed", config, Default::default(), Arc::new(|| {})).unwrap());
+        let live = [("m".into(), "still here".into(), false)];
+        let parent = Some(Parent::new(&session, &live, std::iter::empty()));
+        let tab = Tab { parent, ..Tab::sample(7) };
+        assert_eq!(Arc::strong_count(&session), 1);
+        assert!(String::from_utf8(tab.page(None, "test")).unwrap().contains("still here"));
+        assert!(String::from_utf8(list(std::slice::from_ref(&tab))).unwrap().contains("\"7\""));
+        drop(session);
+        assert!(tab.page(None, "test").is_empty());
+        assert_eq!(list(&[tab]), b"[]");
+    }
+
+    #[test]
     fn partial_keys_are_withheld_from_parent_snapshots_and_full_keys_are_masked() {
         use claude_switch_agent::{Config, Format, Secret};
 
@@ -471,7 +506,7 @@ mod tests {
 
         let mut tab = Tab { title: "fixture-secret-12345".into(), ..Tab::sample(1) };
         tab.parent = Some(Parent::new(
-            Arc::clone(&session),
+            &session,
             &[("m".into(), "hello fixture-sec".into(), false)],
             std::iter::empty(),
         ));
@@ -479,7 +514,7 @@ mod tests {
         assert!(partial.contains("hello "));
         assert!(!partial.contains("fixture"));
         tab.parent = Some(Parent::new(
-            session,
+            &session,
             &[("m".into(), "hello fixture-secret-12345 world".into(), false)],
             std::iter::empty(),
         ));
