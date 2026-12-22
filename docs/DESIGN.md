@@ -124,38 +124,13 @@ program ends, and so is any record whose process may still be alive or cannot be
   That launch does not use the account's CLI, so its CLI sign-in is not required (only the desktop
   app's own sign-in in that window, which Switch cannot see).
 - **Desktop toast notifications and second instances** (read from desktop app 19.9903.1.0,
-  `AppxManifest.xml` and `app.asar`, 2026-12-14): Switch's own notices only watch Switch's
-  terminal/JSON tabs and `notice_clicked` (`bins/claude-switch/src/attention.rs`) never starts
-  Claude Desktop; a toast from a Desktop session is posted by Claude Desktop itself via Electron's
-  `Notification` (`index.chunk-CuEwp1H5.js`). Every instance of the packaged app unconditionally
-  calls `app.setAppUserModelId("Claude_pzs8sxrjxfjjc!Claude")` regardless of `--user-data-dir`,
-  `AppxManifest.xml` registers only `Claude` (and `ClaudeDirect` for unvirtualized default-profile
-  handoff) with no COM toast activator, and Electron's Windows toast XML carries no
-  `--user-data-dir` or profile identifier. For the **first account**, Switch launches
-  `claude-desktop.exe` (`Claude_pzs8sxrjxfjjc!Claude`) with no `--user-data-dir` (or via
-  `claude --desktop --resume <id>` → `claude://resume?session=<id>` → `Claude_pzs8sxrjxfjjc!Claude`
-  with no `--user-data-dir`), which uses the same default `userData`
-  (`%LOCALAPPDATA%\Claude-Data\Claude_pzs8sxrjxfjjc`, excluded from MSIX write virtualization in
-  `AppxManifest.xml`, or `%APPDATA%\Claude`) and the same Chromium single-instance lock as a Windows
-  toast activation, so clicking a toast reaches the running instance and exits. For a **further
-  account**, Switch must pass `--user-data-dir=<desktop_dir>` so its profile stays separate from the
-  first account's; `index.pre.js` keeps that folder (`chosen: true`) and acquires
-  `app.requestSingleInstanceLock()` on `<desktop_dir>`, not on the default profile. When Windows
-  activates a toast from that further-account instance (for example after the banner times out into
-  Notification Center, where `nZa` removes it from `activeNotifications` on `close` with
-  `reason: "timedOut"`), Windows starts `Claude_pzs8sxrjxfjjc!Claude` with no `--user-data-dir`.
-  That new process locks the default profile instead of `<desktop_dir>`, succeeds because the first
-  account is not running there, and opens a second Claude Desktop window. That second window can
-  show the **same session** when the default profile is signed in to the same Claude.ai login (its
-  cloud/remote sessions and last-viewed session match) or lists the session from the shared
-  `%USERPROFILE%\.claude\projects` transcript folder while the first process's in-process click
-  handler also brings the original window to it. **What Switch can and cannot do:** Switch is not on
-  the toast-activation path, cannot override the MSIX package's AppUserModelID (Claude Desktop
-  resets it to `${packageFamilyName}!Claude` on startup and MSIX only permits manifest-declared
-  AUMIDs; `CLAUDE_USER_DATA_DIR` is also ignored in signed builds), and cannot give a further
-  account the default `userData` without breaking per-account separation. Fixing this requires
-  Claude Desktop itself (for example routing toast activations by profile or supporting multi-account
-  profiles within one `userData` / single-instance lock).
+  2026-12-14, not run): a toast of a Claude Desktop session is posted by Claude Desktop itself.
+  Clicking it from Notification Center can open a second Desktop window when the session belongs to a
+  **further account**: Windows starts the package without `--user-data-dir`, so the new process takes
+  the default profile. The first account is not affected. Switch cannot fix this: it is not on the
+  toast's path, cannot change the package's AppUserModelID, and must keep the accounts' profiles
+  apart. It needs a change in Claude Desktop. The whole investigation:
+  [DESIGN-HISTORY.md](DESIGN-HISTORY.md#claude-desktops-notifications-and-second-windows).
 - The same session open in two places at once loses messages. Never start a session that is running.
 - Continuing a copy under another account starts with a cold prompt cache. The first request
   re-reads the whole conversation at full price.
@@ -1942,10 +1917,7 @@ Dismiss): Claude Code reads the variable only when it starts, so only a new proc
 watched. It is the composer's last notice, shown only at rest with nothing queued, staged or
 running, so a send's status and its Cancel, Send now and Stop never wait behind it; with the
 setting Off it is taken back, and said again once the setting is on. JSON tabs get it the same way
-(a stream tab started before the setting is as unwatched). The toolkit tab of 2026-12-01 (session `eb8eeca8`) was one: resumed at 22:58, before the
-evening's first automatic handover at 23:06, and never restarted, it was compacted by Claude Code at
-its own point (367,490 of a 400,000-token window) while the other tabs were handed over at 40%. A
-tab started with compaction off
+(a stream tab started before the setting is as unwatched). A tab started with compaction off
 stays watched for as long as it runs, whatever the setting is later: switching to Off then makes
 it ask first, since nothing else keeps its context in bounds. Sign-in tabs never get it.
 
@@ -1960,21 +1932,20 @@ The whole context window is 1M for `[1m]` models and, per the model docs, Fable,
 passed 200K), 200K otherwise, and 1M once the context is past 200K or when a compaction window
 above 200K is configured for the model (Claude Code can compact there only with a long context,
 and a transcript can omit `[1m]`); the compaction window's size is not the scale
-(`auto_handover::model_window`). Until 0.1.11 the percentage counted
-from that compaction window, so the owner's 40 % with a 400K `autoCompactWindow` for Opus 5.5 came
-at 160K, said nowhere; it now comes at 400K, and a window started with a percentage saved by an
-older version is told so once (`compact.auto.scaleTold`; the number itself is kept); a percentage
-chosen in Settings since is on the new scale and marks itself told. The page shows
+(`auto_handover::model_window`). The percentage counts from the
+whole window because a point counted from the compaction window came far earlier than the number
+said. A window started with a percentage saved by 0.1.11 or older, which counted that way, is told
+so once (`compact.auto.scaleTold`; the number itself is kept); a percentage chosen in Settings since
+is on the new scale and marks itself told
+([history](DESIGN-HISTORY.md#the-scales-of-automatic-handover)). The page shows
 where the point lands for a 1M and a 200K model ("Opus 5.5 400K · Sonnet 4.6
 80K"), and the start log and the notices name it the same way ("40% of Opus 5.5's 1M = 400K").
 
 **Hand over at** (`compact.auto.by` with `compact.auto.tokens` or `compact.auto.percent`; owner,
 2026-12-07) is a token count by default, 250K, capped at 95 % of a smaller model's window; a
 percentage of the model's whole context (25 to 95 %; lower would hand over a 200K model at a fresh session's size) or Claude Code's own point can be chosen
-instead. An older file's valid percentage is kept; one out of range (an older build dropped the
-owner's 25 % and fell back to Claude Code's point, 380K of a 400K compaction window) is the
-default. Nothing starts before the point: the soft point of 0.1.12 (**Earlier, when quiet,
-from**) is gone, as it started handovers from 200K while subagents still ran. A handover that
+instead. An older file's valid percentage is kept; one out of range is the default. Nothing starts before the point: there is no earlier soft point, as one
+started handovers while subagents still ran. A handover that
 started for a session and was dropped or stopped is not started or offered again until the
 context has grown (`TabAuto::regrow`), so the same session does not hand over three times in
 eight minutes. The start log names the setting that decided ("set 250K of Opus 5.5's 1M").
@@ -2840,8 +2811,7 @@ input. A goal on a terminal whose Claude Code process exited pauses.
   only fault is a non-blocking error must not keep a goal from ever being met). This holds for the
   reminder's turn, the handover's first turn and a reminder's turn read past a delivery alike.
   Claude Code 2.1.332 records `/model` and `/effort` typed at rest as a prompt of their own, so
-  the newest prompt is then the command and not the reminder (typed in the two seconds a status
-  waits for the screen, this used to cost the status). The reminder's turn is still the one
+  the newest prompt is then the command and not the reminder. The reminder's turn is still the one
   read, up to its own end, when that end is on record before the first such command, no prompt
   of any kind sits inside the turn, no delivery came after the reminder, and nothing follows the
   end but such commands, their output and the records above. A command that started a turn of
@@ -2850,7 +2820,7 @@ input. A goal on a terminal whose Claude Code process exited pauses.
   output sit inside the turn, which goes on to its own end. The turn read is then still the
   reminder's, up to that end, when every prompt inside it is such a command with its output
   right after its record, no delivery came after the reminder, and nothing follows the end but
-  commands typed at rest and the records above (until 2026-12-01 this cost one reminder). A
+  commands typed at rest and the records above. A
   command inside the turn with no output on record, or a message typed into it, still means no
   status. A Stop hook's stop is found the same way when only such commands follow it.
   And a status is taken only once the CLI's screen has rested, with no turn, card, output or
@@ -2887,7 +2857,7 @@ input. A goal on a terminal whose Claude Code process exited pauses.
   being carried. Switch then reads the reminder's turn up to its own end and nothing later, only
   when all of these hold: that end, before the delivery, is on record (not guessed or
   remembered), and the delivery meant is the first one after the reminder, however many came
-  before the read (until 2026-12-01 a second one cost one reminder); the reminder is the newest
+  before the read; the reminder is the newest
   one recorded for the goal's current text; Switch
   entered a reminder at or before it since the goal was set, edited or resumed; no other prompt
   sits inside that turn; and nothing follows its end before the delivery (a Stop hook continuing
@@ -2915,9 +2885,9 @@ input. A goal on a terminal whose Claude Code process exited pauses.
   turn gives no status; its end sets where the user's messages count from, and the first
   reminder goes.
 
-  Four rounds of reading GOAL
-  MET, GOAL BLOCKED and GOAL WAITING out of free prose each opened new holes (restatements,
-  lists, negations, conditionals), so the protocol itself is now strict and the reader small:
+  The protocol is strict and the reader small, because reading the goal's state out of free prose
+  kept failing on restatements, lists, negations and conditionals
+  ([history](DESIGN-HISTORY.md#how-a-goals-status-was-read)):
 
   - Only the last non-empty line is read, and only if it is outside a code block (fenced, or
     indented by four spaces or a tab) and not a block quote. A fence closes only on a line of
@@ -3639,9 +3609,9 @@ A publisher that fails to upload its own reservation removes its own `starter` b
 If a **local** publish was forcibly terminated after its reservation was uploaded, confirm it has stopped and rename its pending
 asset to `claude-code-ok.recover-<numeric asset ID>.txt` before running the withdrawals workflow.
 
-Rejected: a tag per version (a list needs the API, rate-limited without credentials), a
-file committed to a branch (the check would need write access to the code), a fixed release of
-its own (then not beside `hub.txt`). For the owner's Forgejo a workflow there mirrors the update files
+A release asset needs no credentials and no write access to the code, and stands beside `hub.txt`;
+the options rejected for it are in
+[DESIGN-HISTORY.md](DESIGN-HISTORY.md#where-the-list-of-checked-claude-code-versions-is-published). For the owner's Forgejo a workflow there mirrors the update files
 (`tools/forgejo-mirror/`); this repository does not push there.
 
 ### At the start (`switch_update.rs`, `cc_update.rs`)
