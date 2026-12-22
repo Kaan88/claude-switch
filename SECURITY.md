@@ -1,8 +1,15 @@
 # Security
 
 Claude Switch reads Claude Code's local session files and starts the Claude Code CLI and the Claude desktop
-app as the account you choose. It keeps separate sign-ins apart. A fault that mixes accounts up, passes one
-account's login to another, or sends anything off the computer is a security fault.
+app as the account you choose. It keeps separate sign-ins apart. Its native agent tabs run commands and
+change files on the computer, and keep API keys and a ChatGPT sign-in in the system's credential store.
+
+These are security faults: accounts mixed up, one account's login passed to another, a key or sign-in
+sent anywhere but its own service or written to a log or a session file, a native tab doing without asking what its
+permission mode says it asks for, and anything sent off the computer that the README's
+[Privacy](README.md#privacy) section does not name.
+
+By design, a native tab in Open mode, the default, runs commands without asking and without a sandbox.
 
 ## Reporting
 
