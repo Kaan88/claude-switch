@@ -282,12 +282,15 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             }
             // The effort goes as a declared request parameter: oi-kit sends its own only for models
             // its catalogue knows to reason, and the gateway's ids (`sonnet[1m]`) are often not there.
-            // The gateway runs Claude with thinking off when a request names no effort, so always
-            // send the resolved level.
-            let effort = effort.unwrap_or(crate::config::Effort::High).wire();
+            // On Default no effort is named, so the provider applies its own. The gateway runs
+            // Claude with thinking off when a request names neither, so thinking is asked for.
+            let (field, value) = match effort {
+                Some(effort) => ("output_config", json!({ "effort": effort.wire() })),
+                None => ("thinking", json!({ "type": "adaptive" })),
+            };
             let mut info = ModelInfo::new(&config.model);
             info.context_limit = config.context_window.map(|w| w as usize);
-            info.request_params = Some(HashMap::from([("output_config".to_string(), json!({ "effort": effort }))]));
+            info.request_params = Some(HashMap::from([(field.to_string(), value)]));
             model = model.with_max_tokens(Some(if session.is_some() { answer_limit(config) } else { MIN_MAX_TOKENS }));
             Arc::new(Identified::new(
                 Arc::new(

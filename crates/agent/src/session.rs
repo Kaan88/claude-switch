@@ -2458,7 +2458,7 @@ impl Session {
     }
 
     pub fn default_effort(&self) -> Option<crate::Effort> {
-        self.inner.config.resolved_default_effort()
+        self.inner.config.default_effort()
     }
 
     /// Refreshes slash commands through the same checks as other automatic loads.

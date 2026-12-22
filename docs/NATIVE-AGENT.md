@@ -324,6 +324,10 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
 
 ## In the tab
 
+- Effort **Default** is the provider's own default for that model: no effort is sent, and Claude Code's
+  `effortLevel` has no say. Where the endpoint's model list names a `default_effort` (read with **Read
+  models**), the picker shows it, as in **Default (high)**. A Claude model on an OpenAI format is the one
+  exception: it is sent the advertised level, as the gateway otherwise runs it with thinking off.
 - `/model` and the model picker move the tab to another model or effort once its turn is over.
   A model picked while the tab opens is applied when the session is ready, including after
   **Try again**. The choice takes effect before a new tab sends its handover. A message already

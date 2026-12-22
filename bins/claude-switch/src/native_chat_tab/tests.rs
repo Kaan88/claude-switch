@@ -192,6 +192,7 @@ fn endpoint(url: &str) -> Endpoint {
             context_window: Some(200_000),
             manual_window: true,
             efforts: Vec::new(),
+            default_effort: None,
         }],
         cold_minutes: None,
         provider: None,
@@ -704,6 +705,7 @@ fn a_repaired_tool_result_allows_switching_compacting_and_handover_even_after_re
             context_window: Some(200_000),
             manual_window: false,
             efforts: Vec::new(),
+            default_effort: None,
         });
         st.switch_native_model(id, ModelRef { provider, id: "haiku".into(), variant: None }).unwrap();
         assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().model, "haiku");
@@ -1328,6 +1330,7 @@ fn held_open_with(fake: FakeModel, fail_first: bool, handover: bool, restore: Op
         context_window: None,
         manual_window: false,
         efforts: Vec::new(),
+        default_effort: None,
     });
     st.config.native_agent.endpoints = vec![endpoint.clone()];
     let native = NativeTab {
@@ -1661,7 +1664,13 @@ fn restored_held_messages_survive_model_pick_while_reopened_tab_connects() {
     let mut st = AppState::new(Source::Real(roots.clone()), None, Default::default());
     st.win_file.restore_tabs = crate::winfile::RestoreTabs::Always;
     let mut ep = endpoint(&fake.url);
-    ep.models.push(NativeModel { id: "opus".into(), context_window: None, manual_window: false, efforts: Vec::new() });
+    ep.models.push(NativeModel {
+        id: "opus".into(),
+        context_window: None,
+        manual_window: false,
+        efforts: Vec::new(),
+        default_effort: None,
+    });
     st.config.native_agent.endpoints = vec![ep.clone()];
     st.save_config();
 
@@ -1762,6 +1771,7 @@ fn a_model_picked_while_a_handover_tab_opens_takes_its_first_message_with_its_ow
             context_window: None,
             manual_window: false,
             efforts: Vec::new(),
+            default_effort: None,
         }],
         cold_minutes: None,
     };
@@ -1946,11 +1956,17 @@ fn the_picker_moves_the_tab_to_another_model_and_effort_once_idle() {
         context_window: None,
         manual_window: false,
         efforts: vec!["high".into(), "max".into()],
+        default_effort: Some("high".into()),
     });
     let session = st.tabs.get(id).unwrap().native.clone().unwrap().session;
     // The picker lists every endpoint's models with their effort levels.
     let models = st.native_models();
     assert!(models.iter().any(|(_, _, m)| m.id == "opus" && m.variants == ["high", "max"]), "{models:?}");
+    // "Default" shows what the endpoint advertises, and nothing where it advertises nothing.
+    let shown = |id: &str| models.iter().find(|(_, _, m)| m.id == id).unwrap().2.default_variant.clone();
+    assert_eq!((shown("opus").as_deref(), shown("sonnet")), (Some("high"), None));
+    let config = agent_config_at(&st.config.native_agent.endpoints[0], String::new(), "opus", None);
+    assert_eq!((config.effort, config.default_effort()), (None, Some(claude_switch_agent::Effort::High)));
     // What the port does on a pick: the window moves the tab once its turn is over.
     let pick = ModelRef { provider: "Claude".into(), id: "opus".into(), variant: Some("max".into()) };
     *st.native_lives[&id].meter.switch.lock().unwrap() = Some(pick.clone());
@@ -1991,6 +2007,7 @@ fn a_side_question_survives_a_native_tab_model_switch() {
         context_window: Some(200_000),
         manual_window: false,
         efforts: Vec::new(),
+        default_effort: None,
     });
     let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
     let now = Instant::now();
@@ -2570,6 +2587,7 @@ fn native_goal_switch_precedes_the_next_round() {
         context_window: None,
         manual_window: false,
         efforts: vec![],
+        default_effort: None,
     });
     st.set_goal(Instant::now(), id, "work");
     *st.native_lives[&id].meter.switch.lock().unwrap() =
