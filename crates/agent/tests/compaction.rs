@@ -1789,9 +1789,9 @@ fn b7_automatic_partwise_compaction_retries_only_failed_part_and_never_restarts_
         fake::error(true, 400, "invalid_request_error", "prompt is too long: input exceeds limit"),
         // 3. Part 1 succeeds (PAID!).
         summary_reply("b7-paid-part-1"),
-        // 4. Part 2 hits a non-context error (400 so HTTP middleware doesn't multiply retries)
-        //    -> evidence.rs must retry ONLY Part 2 once, NOT Part 1!
-        fake::error(true, 400, "api_error", "temporary writer failure"),
+        // 4. Part 2 hits a non-context error (invalid_request_error so HTTP middleware does not
+        //    multiply retries) -> evidence.rs must retry ONLY Part 2 once, NOT Part 1!
+        fake::error(true, 400, "invalid_request_error", "temporary writer failure"),
         // 5. Part 2 retry succeeds.
         summary_reply("b7-paid-part-2"),
         // 6. Post-compaction turn finishes cleanly.
@@ -1832,8 +1832,8 @@ fn b7_automatic_partwise_compaction_retries_only_failed_part_and_never_restarts_
         step(1, 20_000),
         fake::error(true, 400, "invalid_request_error", "prompt is too long: input exceeds limit"),
         summary_reply("b7-paid-part-1"),
-        fake::error(true, 400, "api_error", "temporary writer failure"),
-        fake::error(true, 400, "api_error", "temporary writer failure"),
+        fake::error(true, 400, "invalid_request_error", "temporary writer failure"),
+        fake::error(true, 400, "invalid_request_error", "temporary writer failure"),
     ]);
     let (tx2, rx2) = mpsc::channel();
     let mut c2 = Config::new(Format::Anthropic, &model2.url, Secret::new("k"), "sonnet");
