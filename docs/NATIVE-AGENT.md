@@ -125,7 +125,7 @@ Left out of oi-kit's list: live voice, which is not a chat, and models run insid
 ## Tools
 
 Read, Write, Edit, Bash, Grep, Glob, WebFetch, TodoWrite, AskUserQuestion, BashOutput and
-KillShell, then WebSearch when a search provider is set, Task for subagents, Skill when there are
+KillShell, then WebSearch when a search provider is set, WebResearch when one is Brave with a key, Task for subagents, Skill when there are
 skills, and the tools of the tab's MCP servers.
 
 - **Permission mode**, one per tab, in the tab's `⋯` menu. A change holds at once, for the running
@@ -133,12 +133,12 @@ skills, and the tools of the tab's MCP servers.
   that have not started ask again if it no longer does. Worktree tabs and forks start in their
   tab's mode.
   - **Open** (the default): everything runs without asking, in any folder and without a sandbox.
-    That includes deletes, force pushes, `.git` and other protected files, WebFetch, WebSearch and
+    That includes deletes, force pushes, `.git` and other protected files, WebFetch, WebSearch, WebResearch and
     MCP tools. Only the file tools still ask: Read, Grep, Write and Edit for `.env` files (not
     `.env.example`), and these with Glob for credential and private folders. In every mode, no file tool touches
     Switch's own settings folder, which holds its keys; only its AGENTS.md and skills are open to
     reading and to edits you approve. Commands are not checked for any of this.
-  - **Ask**: Write, Edit, Bash, WebFetch, WebSearch and every MCP tool ask before they run, unless
+  - **Ask**: Write, Edit, Bash, WebFetch, WebSearch, WebResearch and every MCP tool ask before they run, unless
     a saved rule covers the call.
   - **Edits**: as Ask, but Write and Edit run without asking inside the tab's folder.
   - **Sandbox**: auto mode, below, with network access as its option.
@@ -741,7 +741,9 @@ conversation search, search by meaning, Quick Switcher, and command palette rega
   only text get an image omission marker in replayed history.
 - Goal reviews use the selected reviewer model on the tab’s endpoint.
 - WebFetch fetches the address the model asks for, after you allow it.
-- WebSearch sends the query to your search provider, after you allow it.
+- WebSearch sends the query to your search provider, and to the one that stands in for it when it fails
+  or finds nothing. WebResearch sends it to Brave, and to SearXNG when Brave does not answer. In Ask,
+  Edits and Sandbox they ask first, unless a saved rule allows them; in Open they do not.
 - The handover writer in Settings receives assistant text, focus and tool categories. Only the
   session’s own model can also receive user text, arguments and results when it writes summaries.
 - Nothing else. Switch has no telemetry.
