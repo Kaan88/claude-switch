@@ -800,7 +800,10 @@ tabs that way could attach both to the same session or the wrong one. Codex keep
 
 **Find in a terminal.** Ctrl+Shift+F while the terminal has the keyboard (Windows Terminal's key;
 Ctrl+F stays the program's), "Find in terminal" in the palette or "Find…" in the tab's menu opens a
-bar at the top right of the terminal shown; in Chat it opens the terminal drawer and sits over it.
+bar at the top right of the terminal shown, the drawer's in Chat while the drawer has the keyboard.
+Elsewhere in Chat all three (and Command+F on a Mac) open the same bar over the conversation instead
+(`view/ui/find.rs`): it searches the loaded rows as they are shown, marks the matches and scrolls the
+current one into view, and Escape gives the keyboard back to where it was.
 Each terminal keeps its own bar (`Term::find`, `termfind.rs`). The search reads every line the screen
 keeps, from the oldest scrollback line to the bottom row (`Screen::first_line`..`end_line`,
 `line_at`), joins rows a wrap continued into one line, and matches characters case-insensitively
@@ -1288,7 +1291,10 @@ Shift+click can cross messages; dragging past the top or bottom scrolls. A doubl
 word, a triple click the message; a drag after either goes on by whole words or whole rows, from
 the first one in either direction (the message box's drag after a double click goes by words too). Ctrl+C copies the selection, the rows' parts joined by a blank
 line (in Chat, where keys go to the message box, when the box has no selection of its own); Ctrl+A selects the whole loaded conversation. The right-click menu has Copy and Select all,
-and over a message Copy message (its Markdown source). Selection Copy stays plain text. Each
+and over a message Copy message (its Markdown source). Selection Copy stays plain text. **Quote
+reply** (`view/quote.rs`) adds the selected text, as Copy gives it, to the end of the message box as
+a Markdown quote with the caret on a line below it, as one undo step; it is greyed where the box
+cannot take it (a card in its place, a locked draft, a shell line). Each
 top-level code block of an answer has a **Copy** button for its code alone.
 In Chat a small, muted time sits under each prompt and answer with a valid transcript timestamp. It uses
 the local clock: hour and minute today, with the date on other days. Where there are buttons, the
@@ -5619,7 +5625,9 @@ the screen shows a permission prompt (a "Do you want to …" or "Would you like 
 the "Esc to cancel" footer), the card shows
 the call as the transcript records it (command, file and diff lines, MCP server and tool), the
 prompt's own rows above the question (warnings and countdowns included), the question and the
-screen's choices, exactly as written. Clicks are answered only if the prompt names that call: the
+screen's choices, exactly as written. A command or file text longer than eight lines scrolls in a box
+of its own with **Show all**, and a subagent's request has a "Subagent: <name>" badge under the head.
+Clicks are answered only if the prompt names that call: the
 whole command as whole rows of the prompt (whitespace and wrapping aside), the file's full path or
 its path from the session folder, the MCP server and tool, or the fetched address or host, each as
 a whole word, never a part of a longer word or path. A choice moves the highlight with arrow keys and Enter follows once the screen shows the
@@ -6085,6 +6093,11 @@ before. Clicking a sent or draft card opens its shared `Arc<str>` in the viewer 
 full message (all keeping original line endings on Windows), and Find searches inside cards directly
 without copying them. Up in the box brings a message with cards back as text; the text a rewind puts
 back is Claude Code's own (not seen with cards yet).
+
+**Motion** (`view/ui/motion.rs`). A new message, an appended part of the answer and a new card fade
+in and rise a few pixels, following the newest output glides, and wheel notches glide on the window's
+frame clock; the working mark pulses. All of it stops with reduced motion, in a window without the
+focus or minimized, and in a hidden tab, and a settled chat keeps no timer for it.
 
 **Local data.** File chips use the existing path quoting. Ctrl+V prefers clipboard text and pastes
 the picture when the clipboard holds only a picture. Use **Attach… → Paste picture** (or the new
