@@ -8,6 +8,10 @@ const earlier = document.querySelector("#earlier");
 const historyItems = document.querySelector("#history");
 const latestItems = document.querySelector("#latest");
 const back = document.querySelector("#back");
+const signIn = document.querySelector("#signin");
+
+const RETRY = 2500;
+const INTERRUPTED = "Connection interrupted. Retrying…";
 
 let active = null;
 let source;
@@ -17,7 +21,9 @@ let maskRevision;
 let olderPending = false;
 let dirty = false;
 let reading = false;
+let signedOut = false;
 let retry;
+let reconnect;
 const positions = new Map();
 const markup = new Set(["p", "h3", "blockquote", "pre", "ol", "ul", "li", "em", "strong", "s", "code"]);
 
@@ -115,22 +121,37 @@ function renderTabs(rows) {
 }
 
 async function read(path) {
-  const response = await fetch(path, { cache: "no-store", credentials: "same-origin" });
-  if (response.status === 403) {
-    tabs.replaceChildren();
-    historyItems.replaceChildren();
-    latestItems.replaceChildren();
-    earlier.hidden = true;
-    title.textContent = "Claude Switch";
-    throw new Error("Access expired. Reload this page to sign in again.");
+  // With this header Cloudflare answers 401 when the sign-in has ended. Without it, it sends the
+  // request on to its login page, which looks like a broken connection from here.
+  const headers = { "X-Requested-With": "XMLHttpRequest" };
+  const options = { cache: "no-store", credentials: "same-origin", redirect: "manual", headers };
+  const response = await fetch(path, options).catch(() => { throw new Error(INTERRUPTED); });
+  if (response.status === 401 || response.status === 403 || response.type === "opaqueredirect") {
+    signOut();
+    throw new Error("Your sign-in has ended.");
   }
-  if (!response.ok) throw new Error("Connection interrupted. Retrying…");
+  if (!response.ok) throw new Error(INTERRUPTED);
   return response.json();
 }
 
+/** Leaves nothing to read on the screen. Only a new load of the page signs in again. */
+function signOut() {
+  signedOut = true;
+  source?.close();
+  clearTimeout(retry);
+  clearTimeout(reconnect);
+  positions.clear();
+  tabs.replaceChildren();
+  historyItems.replaceChildren();
+  latestItems.replaceChildren();
+  earlier.hidden = true;
+  back.hidden = true;
+  title.textContent = "Claude Switch";
+  signIn.hidden = false;
+}
 function refresh() {
   dirty = true;
-  if (!reading && !document.hidden) void sync();
+  if (!reading && !document.hidden && !signedOut) void sync();
 }
 
 async function sync() {
@@ -174,7 +195,7 @@ async function sync() {
   } catch (error) {
     statusLine.textContent = error.message;
     clearTimeout(retry);
-    retry = setTimeout(refresh, 2500);
+    if (!signedOut) retry = setTimeout(refresh, RETRY);
   } finally {
     reading = false;
   }
@@ -213,20 +234,30 @@ earlier.addEventListener("click", async () => {
 });
 
 function connect() {
+  clearTimeout(reconnect);
   source?.close();
-  if (document.hidden) return;
+  if (document.hidden || signedOut) return;
   refresh();
-  source = new EventSource("/events");
-  source.addEventListener("snapshot", refresh);
-  source.addEventListener("update", refresh);
-  source.onopen = refresh;
-  source.onerror = () => {
+  const stream = new EventSource("/events");
+  source = stream;
+  stream.addEventListener("snapshot", refresh);
+  stream.addEventListener("update", refresh);
+  stream.onopen = refresh;
+  stream.onerror = () => {
+    if (source !== stream) return;
     statusLine.textContent = "Reconnecting…";
+    // The browser gives up after any answer that is not a stream, such as the tunnel's while
+    // Switch restarts. Reads would work again then, but nothing would say when to read.
+    if (stream.readyState === EventSource.CLOSED) {
+      clearTimeout(reconnect);
+      reconnect = setTimeout(connect, RETRY);
+    }
     refresh();
   };
 }
 
 back.addEventListener("click", () => show(null));
+signIn.addEventListener("click", () => location.reload());
 document.addEventListener("visibilitychange", connect);
 window.addEventListener("online", connect);
 window.addEventListener("pageshow", connect);

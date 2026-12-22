@@ -12,6 +12,7 @@ header { display: grid; grid-template-columns: auto 1fr; gap: .3rem .75rem; alig
 h1 { margin: 0; font-size: 1.35rem; overflow-wrap: anywhere; }
 #status { grid-column: 1 / -1; color: var(--muted); font-size: .9rem; margin: 0; }
 #status:empty { display: none; }
+#signin { grid-column: 1 / -1; justify-self: start; }
 button {
   color: inherit;
   font: inherit;

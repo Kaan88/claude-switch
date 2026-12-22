@@ -359,3 +359,16 @@ fn off_in_one_window_is_off_in_all_and_a_freed_port_is_taken() {
     assert!(third.config.remote.enabled);
     assert_eq!(third.config.remote.emails, "second@example.test");
 }
+
+/// They need Node. GitHub's machines have it; elsewhere a missing Node is said and is no failure.
+#[test]
+fn the_phone_page_passes_its_own_tests() {
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/src/remote/web/app.test.mjs");
+    match std::process::Command::new("node").args(["--test", file]).output() {
+        Ok(run) => assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stdout)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound && std::env::var_os("CI").is_none() => {
+            eprintln!("Node is not installed: the phone page was NOT tested.");
+        }
+        Err(error) => panic!("node: {error}"),
+    }
+}
