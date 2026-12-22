@@ -92,6 +92,7 @@ pub enum PaneEvent {
     Checkpoint,
     ChoosePictures,
     NativeAction(u32),
+    NativeModelPickerOpened,
     ReviewWork,
     NewSession,
     OpenTerminal,
@@ -547,7 +548,13 @@ impl OpenCodePane {
                     if let Some(list) = &st.sessions {
                         self.composer.session_results(&st, list);
                     }
+                    let models_changed = self.status.models != st.models
+                        || self.status.native_model_unlisted != st.native_model_unlisted
+                        || self.status.native_models_note != st.native_models_note;
                     self.status = *st;
+                    if models_changed {
+                        self.composer.refresh_model_picker(&self.status);
+                    }
                     self.side_question.apply_usage(&mut self.status.panels.context);
                     self.workers.want(&self.status.panels.workers, Instant::now());
                     self.workers.fill(&mut self.status.panels.workers);
@@ -2141,6 +2148,7 @@ impl OpenCodePane {
                 Some(PaneEvent::Redraw)
             }
             ComposerAction::OpenTerminal => Some(PaneEvent::OpenTerminal),
+            ComposerAction::OpenedModelPicker => Some(PaneEvent::NativeModelPickerOpened),
             ComposerAction::PickModel(model) => {
                 if !self.port.send(Command::Model(model)) {
                     self.composer.set_notice("Could not change model right now — try again.");
@@ -3521,6 +3529,7 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
             PaneEvent::ChoosePictures => out.actions.push(HostAction::ChoosePictures),
             PaneEvent::NewSession => out.actions.push(HostAction::OpenSession(None)),
             PaneEvent::NativeAction(id) => out.actions.push(HostAction::NativeAction(id)),
+            PaneEvent::NativeModelPickerOpened => out.actions.push(HostAction::NativeModelPickerOpened),
             PaneEvent::ReviewWork => out.actions.push(HostAction::ReviewWork),
             PaneEvent::OpenTerminal => out.actions.push(HostAction::OpenTerminal),
             PaneEvent::Copy(text) => out.actions.push(HostAction::Copy(text)),
@@ -3550,6 +3559,15 @@ impl ChatPane for OpenCodePane {
     #[cfg(test)]
     fn pick_native_model(&mut self, model: crate::opencode_chat::types::ModelRef) {
         self.handle_composer_action(ComposerAction::PickModel(model), Instant::now());
+    }
+    #[cfg(test)]
+    fn model_picker_rows(&self) -> Option<Vec<(String, bool)>> {
+        self.composer.model_picker_rows()
+    }
+    fn sync_native_models(&mut self, models: Vec<crate::native_chat::ModelLookupEntry>, note: Option<String>) -> bool {
+        self.port.update_native_models(models.clone(), note.clone());
+        let changed = crate::native_chat::apply_models_to_status(&mut self.status, &models, note);
+        self.composer.refresh_model_picker(&self.status) || changed
     }
     fn native_compaction(
         &mut self,

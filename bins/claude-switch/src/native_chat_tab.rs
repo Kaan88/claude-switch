@@ -812,7 +812,7 @@ impl AppState {
             return Err("The demo keeps one model.".into());
         }
         let endpoint = self.endpoint(&m.provider)?;
-        if !endpoint.models.iter().any(|x| x.id == m.id) {
+        if !mcp_only && !endpoint.models.iter().any(|x| x.id == m.id) {
             return Err(format!("{} has no model {} now.", endpoint.name, m.id));
         }
         let session = self.native_session(id).ok_or("The tab is still getting ready.")?;
@@ -3197,6 +3197,7 @@ impl AppState {
                     variant: native.effort.clone(),
                 };
                 let models = self.native_models();
+                let models_note = None;
                 let sessions = self.native_lister(&resolved.folder);
                 let history_file = session.history_path().or(resolved.file.clone());
                 let had_history =
@@ -3206,7 +3207,7 @@ impl AppState {
                 let live = Live::from_session(&session, meter.clone(), Some(endpoint.clone()), saved_key, None);
                 let port = crate::native_chat::NativePort::new(session, model, window, meter.clone(), wake.clone())
                     .with_unsent(unsent)
-                    .with_models(models)
+                    .with_models_and_note(models, models_note)
                     .with_sessions(sessions)
                     .with_mcp_waiting(waiting_mcp);
                 let attach = Attach {
@@ -3968,10 +3969,12 @@ impl AppState {
             .filter(DraftText::has_content)
             .or_else(|| crate::opencode_chat::types::Unsent::take_draft(&mut unsent));
         let models = self.native_models();
+        let models_note = None;
         let sessions = self.native_lister(folder);
         let waiting: Vec<_> = waiting.into_iter().map(|s| (s.name.clone(), s.shown(), s.fingerprint())).collect();
         let model = opening_model.clone();
         let opening_models: Vec<_> = models.iter().map(|(_, _, m)| m.clone()).collect();
+        let opening_note = models_note.clone();
         let opened = native.clone();
         let port_meter = meter.clone();
         let port_wake = wake.clone();
@@ -4020,7 +4023,7 @@ impl AppState {
                 port_wake.clone(),
             )
             .with_unsent(unsent.clone())
-            .with_models(models.clone())
+            .with_models_and_note(models.clone(), models_note.clone())
             .with_sessions(sessions.clone())
             .with_mcp_waiting(waiting.clone()))
         };
@@ -4031,6 +4034,7 @@ impl AppState {
                 meter.clone(),
                 opening_model,
                 opening_models,
+                opening_note,
                 opening_unsent,
                 move || again(None, None),
             )
@@ -5105,8 +5109,12 @@ impl AppState {
             // The wait of the endpoint the tab is on now: moved to another, it waits that one's.
             let cold = endpoint.map(Endpoint::cold_wait).unwrap_or_default();
             let window = endpoint
-                .or(live.endpoint.as_ref())
-                .and_then(|e| e.models.iter().find(|m| m.id == native.model).and_then(|m| m.context_window));
+                .and_then(|e| e.models.iter().find(|m| m.id == native.model).and_then(|m| m.context_window))
+                .or_else(|| {
+                    live.endpoint
+                        .as_ref()
+                        .and_then(|e| e.models.iter().find(|m| m.id == native.model).and_then(|m| m.context_window))
+                });
             let tokens = live.meter.tokens.load(Ordering::Relaxed);
             let full = live.meter.full.load(Ordering::Relaxed);
             let point = threshold(tab.auto.effective_point(prefs.auto_point), window);
@@ -5189,12 +5197,41 @@ impl AppState {
             .min()
     }
 
+    /// Pushes the live config's model list and refresh note into one open native tab.
+    pub(crate) fn sync_native_tab_models(&mut self, tab_id: u64) -> bool {
+        if !self.tabs.get(tab_id).is_some_and(|t| t.is_native()) {
+            return false;
+        }
+        let models = self.native_models();
+        let note = None;
+        self.tabs
+            .get_mut(tab_id)
+            .and_then(|t| t.opencode_chat.as_mut())
+            .is_some_and(|pane| pane.sync_native_models(models, note))
+    }
+
+    /// Pushes the live config's model list and refresh note into every open native tab.
+    pub(crate) fn sync_open_native_models(&mut self) -> bool {
+        let models = self.native_models();
+        let note = None;
+        let mut changed = false;
+        for tab in &mut self.tabs.list {
+            if tab.is_native()
+                && let Some(pane) = tab.opencode_chat.as_mut()
+            {
+                changed |= pane.sync_native_models(models.clone(), note.clone());
+            }
+        }
+        changed
+    }
+
     /// Settings' endpoints are not as they were (`before`): the native tabs' points are judged
-    /// again now. A tab whose wait grew shorter than its idle time is compacted at once, not at the
-    /// wake its old deadline asked for, and one whose wait grew longer gets a later deadline for
-    /// the window's next timer.
+    /// again now, and open native tabs get the updated model list. A tab whose wait grew shorter
+    /// than its idle time is compacted at once, not at the wake its old deadline asked for, and
+    /// one whose wait grew longer gets a later deadline for the window's next timer.
     pub(crate) fn native_endpoints_changed(&mut self, before: &[Endpoint]) {
         if self.config.native_agent.endpoints != before {
+            self.sync_open_native_models();
             self.check_native_points(Instant::now());
         }
     }

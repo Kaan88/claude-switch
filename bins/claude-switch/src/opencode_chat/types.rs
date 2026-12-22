@@ -695,6 +695,10 @@ pub struct Status {
     pub(crate) native_switch_waiting: bool,
     /// A requested handover is waiting for running subagents to finish.
     pub(crate) native_handover_waiting: bool,
+    /// The tab's current model is no longer listed on its endpoint.
+    pub(crate) native_model_unlisted: bool,
+    /// Small note shown in the model picker when a background refresh failed.
+    pub(crate) native_models_note: Option<String>,
     /// Unfinished answer and reasoning parts in the visible transcript.
     pub streaming: Vec<ItemId>,
     pub link: LinkState,
@@ -941,6 +945,9 @@ pub trait Port: Send {
     fn native_endpoint(&self, _pending: bool) -> Option<claude_switch_core::config::Endpoint> {
         None
     }
+
+    /// Updates a native port's live model list and picker note from the current config.
+    fn update_native_models(&self, _models: Vec<crate::native_chat::ModelLookupEntry>, _note: Option<String>) {}
 
     /// Queues `command` for the chat. Returns `false` if it could not be accepted (queue full or
     /// hub gone).

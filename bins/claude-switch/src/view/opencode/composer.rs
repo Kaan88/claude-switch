@@ -139,6 +139,7 @@ pub(super) enum ComposerAction {
     ListSessions(u64),
     NewSession,
     CheckSession(u64, String),
+    OpenedModelPicker,
     PickModel(ModelRef),
     PickAgent(String),
     Copy(String),
@@ -914,6 +915,33 @@ impl Composer {
         picker.cascade = cascade;
     }
 
+    /// Rebuilds an open model picker from `status`, keeping any search query the user typed.
+    pub fn refresh_model_picker(&mut self, status: &Status) -> bool {
+        let Some(picker) = &mut self.picker else { return false };
+        if picker.kind != PickerKind::Model {
+            return false;
+        }
+        let anchor = self
+            .hits
+            .iter()
+            .rev()
+            .find_map(|(r, h)| (*h == ToolbarHit::Model).then_some(*r))
+            .unwrap_or_else(|| Rect::new(self.layout.toolbar.x, self.layout.toolbar.y, 120.0, CHIP_H));
+        let mut cascade = build_model_cascade(status, anchor);
+        cascade.set_high_contrast(self.high_contrast);
+        if let Some(old) = picker.cascade.menu_mut(0).and_then(|m| m.filter_field_mut())
+            && let Some(new) = cascade.menu_mut(0).and_then(|m| m.filter_field_mut())
+        {
+            std::mem::swap(old, new);
+        } else {
+            picker.filter_input.cancel();
+            picker.clear_held = false;
+            picker.has_preedit = false;
+        }
+        picker.cascade = cascade;
+        true
+    }
+
     pub fn open_picker(&mut self, kind: PickerKind, status: &Status) -> bool {
         let hit = match kind {
             PickerKind::Attach => ToolbarHit::Attach,
@@ -1181,7 +1209,11 @@ impl Composer {
                 if matches!(hit, ToolbarHit::Model | ToolbarHit::Agent) {
                     let kind = if hit == ToolbarHit::Model { PickerKind::Model } else { PickerKind::Agent };
                     self.open_picker(kind, status);
-                    return ComposerAction::Redraw;
+                    return if kind == PickerKind::Model && self.native {
+                        ComposerAction::OpenedModelPicker
+                    } else {
+                        ComposerAction::Redraw
+                    };
                 }
                 if hit == ToolbarHit::Commands {
                     self.editor.close_menu();
@@ -1757,7 +1789,7 @@ impl Composer {
             SlashDispatch::OpenModelPicker => {
                 self.clear_if_slash_token("/model");
                 self.open_picker(PickerKind::Model, status);
-                ComposerAction::Redraw
+                if self.native { ComposerAction::OpenedModelPicker } else { ComposerAction::Redraw }
             }
             SlashDispatch::OpenAgentPicker => {
                 self.clear_if_slash_token("/agent");
@@ -1847,6 +1879,13 @@ impl Composer {
     pub(super) fn picker_row(&self, index: usize) -> (Rect, &str) {
         let menu = self.picker.as_ref().unwrap().cascade.menu(0).unwrap();
         (menu.row_rect(index), &menu.items[index].label)
+    }
+
+    #[cfg(test)]
+    pub(super) fn model_picker_rows(&self) -> Option<Vec<(String, bool)>> {
+        let picker = self.picker.as_ref().filter(|p| p.kind == PickerKind::Model)?;
+        let menu = picker.cascade.menu(0)?;
+        Some(menu.items.iter().map(|i| (i.label.clone(), i.enabled)).collect())
     }
 
     #[cfg(test)]
@@ -2248,7 +2287,10 @@ fn build_model_cascade(status: &Status, anchor: Rect) -> Cascade<PickerChoice> {
         } else {
             "No models available"
         };
-        let nodes = vec![MarkedNode::new(Item::new(PickerChoice::Empty, msg).enabled(false))];
+        let mut nodes = vec![MarkedNode::new(Item::new(PickerChoice::Empty, msg).enabled(false))];
+        if let Some(note) = &status.native_models_note {
+            nodes.push(MarkedNode::new(Item::new(PickerChoice::Empty, note.clone()).enabled(false).sep()));
+        }
         return Cascade::new_marked(nodes, anchor).min_width(220.0).keys_cancel_wait(true);
     }
 
@@ -2271,7 +2313,14 @@ fn build_model_cascade(status: &Status, anchor: Rect) -> Cascade<PickerChoice> {
         for info in status.models.iter().filter(|m| m.provider == *provider) {
             let is_cur = status.model.as_ref().is_some_and(|m| m.provider == info.provider && m.id == info.id);
             let label = if info.name.is_empty() { info.id.clone() } else { info.name.clone() };
-            if info.variants.is_empty() {
+            if is_cur && status.native_model_unlisted {
+                let cur = status.model.as_ref().unwrap().clone();
+                let unlisted_label = match cur.variant.as_deref().filter(|v| !v.is_empty()) {
+                    Some(v) => format!("{label} ({v}, not listed)"),
+                    None => format!("{label} (not listed)"),
+                };
+                nodes.push(MarkedNode::new(Item::new(PickerChoice::Model(cur), unlisted_label).radio(true)));
+            } else if info.variants.is_empty() {
                 let choice = ModelRef { provider: info.provider.clone(), id: info.id.clone(), variant: None };
                 nodes.push(MarkedNode::new(Item::new(PickerChoice::Model(choice), label).radio(is_cur)));
             } else {
@@ -2298,6 +2347,9 @@ fn build_model_cascade(status: &Status, anchor: Rect) -> Cascade<PickerChoice> {
                 nodes.push(MarkedNode::submenu(item, children));
             }
         }
+    }
+    if let Some(note) = &status.native_models_note {
+        nodes.push(MarkedNode::new(Item::new(PickerChoice::Empty, note.clone()).enabled(false).sep()));
     }
 
     let mut cascade = Cascade::new_marked(nodes, anchor).min_width(240.0).keys_cancel_wait(true);
