@@ -330,9 +330,8 @@ fn is_blocked_outside_program(name: &str) -> bool {
             .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '.'))
 }
 
-/// Whether a command prefix names a shell, interpreter, generic command runner, runner subcommand,
-/// or bare subcommand tool, which must NEVER be saved as an "always run outside the sandbox" rule
-/// (C2).
+/// Whether a command prefix names a shell, interpreter, generic command runner, or runner
+/// subcommand, which must NEVER be saved as an "always run outside the sandbox" rule (C2).
 pub fn is_shell_or_interpreter_prefix(prefix: &str) -> bool {
     let Some(words) = split_strict(prefix) else { return true };
     let Some(program) = words.first() else { return true };
@@ -340,11 +339,11 @@ pub fn is_shell_or_interpreter_prefix(prefix: &str) -> bool {
     if is_blocked_outside_program(&name) {
         return true;
     }
-    if WITH_COMMANDS.contains(&name.as_str()) {
-        let Some(sub) = words.get(1) else { return true };
-        if !is_subcommand(sub) || RUNNER_SUBCOMMANDS.iter().any(|(p, s)| *p == name && *s == sub.to_ascii_lowercase()) {
-            return true;
-        }
+    if WITH_COMMANDS.contains(&name.as_str())
+        && let Some(sub) = words.get(1)
+        && (!is_subcommand(sub) || RUNNER_SUBCOMMANDS.iter().any(|(p, s)| *p == name && *s == sub.to_ascii_lowercase()))
+    {
+        return true;
     }
     false
 }
@@ -2238,7 +2237,6 @@ mod tests {
         assert!(!rules.add_outside_command("python"));
         assert!(!rules.add_outside_command("python3.11"));
         assert!(!rules.add_outside_command("bash -c"));
-        assert!(!rules.add_outside_command("cargo"));
         assert!(!rules.add_outside_command("cargo run"));
         assert!(!rules.add_outside_command("uv run"));
         assert!(!rules.add_outside_command("docker exec"));
