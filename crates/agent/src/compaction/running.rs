@@ -337,6 +337,11 @@ impl Running {
                     return applied([Effect::from(note)]);
                 }
                 Ok(Err(why)) if why.contains(PART_FAILED) || why.contains(TOO_LARGE) => bail!("{why}"),
+                // A replaced API key or writer must restart cleanly on the new writer so earlier
+                // parts written under the old key are discarded.
+                Ok(Err(why)) if why == WRITER_CHANGED => {
+                    parts_started.store(false, Ordering::Release);
+                }
                 // B7: once Evidence::own has started making requests, never restart the whole
                 // compaction operation from scratch for any failure (returned error, empty
                 // summary, or failed worker join); individual request retries already ran under
