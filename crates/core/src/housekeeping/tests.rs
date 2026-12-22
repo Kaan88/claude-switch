@@ -896,7 +896,7 @@ mod removal {
             let mut changed = changed_files(&before, &snapshot_files(&self.base));
             changed.retain(|p| !p.starts_with(&self.bin.dir) && p.extension().is_none_or(|e| e != "lock"));
             if result.is_ok() {
-                assert!(changed.iter().all(|p| p.starts_with(item.path())), "{changed:?}");
+                assert!(changed.iter().all(|p| within(p, item.path())), "{changed:?} is not {:?}", item.path());
                 assert!(std::fs::symlink_metadata(item.path()).is_err(), "it went");
                 assert_eq!(self.bin.moved().last().map(PathBuf::as_path), Some(item.path()));
             } else {
@@ -1001,7 +1001,8 @@ mod removal {
         place.stays(&item, "1 changed or new file");
         run(&done, &["update-index", "--skip-worktree", ".gitignore"]);
         place.stays(&item, "told not to look at changes in");
-        run(&done, &["update-index", "--no-skip-worktree", "--assume-unchanged", ".gitignore"]);
+        run(&done, &["update-index", "--no-skip-worktree", ".gitignore"]);
+        run(&done, &["update-index", "--assume-unchanged", ".gitignore"]);
         place.stays(&item, "told not to look at changes in");
         run(&done, &["update-index", "--no-assume-unchanged", ".gitignore"]);
         run(&done, &["checkout", "-q", "--", ".gitignore"]);

@@ -4749,10 +4749,14 @@ spoke against it handled per kind (`core::housekeeping::remove`). `ReportItem::r
 move or the sentence that says why the row is only reported.
 
 - **Build folders** go when the tag is still there, no session or tab works in the project they
-  belong to, every entry at the top is one cargo makes, and Git tracks nothing in them.
+  belong to, every entry at the top is one cargo makes, Git tracks nothing in them, and no link in
+  them leads out.
 - **Git worktrees** go when Git still lists them, they are not locked, nobody works in them, their
   commits are in the main branch and on a remote, and `git status` (untracked files and submodules
-  included) reports nothing. The question says that files Git ignores go with the folder. Branch and
+  included) reports nothing. What `git status` leaves out is looked for too: files marked
+  assume-unchanged or skip-worktree, another checkout in an ignored folder, and links that lead out of
+  the folder. The place must still be that worktree, at the listed commit; another repository there, or a
+  folder without its `.git`, stays. The question says that files Git ignores go with the folder. Branch and
   commits stay in the repository, and so does the registration: the next scan lists it as a missing checkout
   with the prune command. A missing checkout itself is only reported.
 - **Folders that once were worktrees** go when they hold nothing but the `.git` file.
@@ -4767,8 +4771,8 @@ a time. For each it reads the running sessions again and takes the open tabs, se
 included, from the window as they are at that moment, and repeats every check above; a list of running sessions that
 cannot be read stops the move. On Windows it also renames the folder and back, which fails while any program has
 a file in it open or works in it. Then the folder goes to the Recycle Bin with the same call and size checks as a
-deleted session. What stays says why on its row. Closing the page lets the current item finish and
-leaves the rest.
+deleted session. What stays says why on its row. Closing the page does not stop the moves; closing
+the app lets the current item finish and leaves the rest.
 
 What is left: the Recycle Bin and Trash take paths and not handles, so something that starts in
 the moment between the last check and the move is not seen. The folder can then be restored from
@@ -4807,7 +4811,11 @@ Three things differ between a session and its own fork without either holding a 
 they are not compared (2026-12-22; before that no real fork could match): the context Claude Code writes for
 itself (`records::own_context`), the session's name (`custom-title`), and a queued or last prompt that
 only repeats a prompt the same transcript holds. A queued prompt that was never sent is compared. Links
-to these records are followed to the nearest compared one. Each transcript's whole-file SHA-256 digest
+to these records are followed to the nearest compared one. Seven top-level fields that only say which run
+wrote a record are not compared either (`RUN_FIELDS`: `requestSessionId`, `promptId`, `slug`, `forkedFrom`,
+`turnAttributionKey`, `entrypoint`, `sessionKind`): in the owner's sessions they are what differs between the same
+message, under the same UUID, in a session and its fork. The same names inside a message count, every other field
+counts, and the check of an account copy still compares all seven. Each transcript's whole-file SHA-256 digest
 is recorded during the scan.
 
 Three kinds are listed, each under its own heading:
