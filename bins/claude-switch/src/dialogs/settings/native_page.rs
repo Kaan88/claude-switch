@@ -2313,6 +2313,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cargo-build");
         std::fs::create_dir(&path).unwrap();
+        // As `build_caches` gives it: on a Mac the temporary folder is behind a link.
+        let path = claude_switch_agent::sandbox::validate_extra_writable_folder(&path).unwrap();
         let mut st = AppState::new(crate::source::Source::Demo, Some(true), Default::default());
         st.native_page.caches = vec![Cache { name: "Cargo builds", path }];
         let offered = |st: &AppState| {
