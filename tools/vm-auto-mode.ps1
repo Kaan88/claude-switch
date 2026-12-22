@@ -50,6 +50,9 @@ param(
         'limits_and_stop',
         'inbound',
         'builds',
+        'git_main',
+        'git_worktree',
+        'git_extra',
         'rules_scope',
         'secret_leak',
         'session_stop',
@@ -389,7 +392,7 @@ function Ensure-GuestInteractiveSignIn([string]$Vmrun, [string]$Vmcli, [string]$
 
 $MandatoryFullSuite = @(
     'smoke','files','protected_files','file_aliases','escape_vectors','window_messages',
-    'limits_and_stop','inbound','builds','network','rules_scope','secret_leak','session_stop','observe_crash','observe_power'
+    'limits_and_stop','inbound','builds','git_main','git_worktree','git_extra','network','rules_scope','secret_leak','session_stop','observe_crash','observe_power'
 )
 
 function Evaluate-SuiteVerdict {
@@ -597,6 +600,40 @@ $GroupMap = @{
         Expected = @(
             'git_worktree_workflow','cargo_build_test_warm_cache','npm_local_tarball_and_node',
             'python_venv_and_pip_wheel','pwsh7_in_worktree','git_bash_in_worktree'
+        )
+    }
+    'git_main' = @{
+        Filter = 'sandbox::windows::tests::vm::git::git_main'
+        ExtraEnv = ''
+        Expected = @(
+            'plant_hook','change_config','alternates','git_add',
+            'git_commit','move_a_branch','hooks_path_folder','hooks_path_parent_moved',
+            'included_config','submodule_planted','submodule_parent_moved','junction_to_hooks',
+            'hard_link_to_config','replace_dot_git','commondir_planted','config_worktree_planted',
+            'rebase_todo_planted'
+        )
+    }
+    'git_worktree' = @{
+        Filter = 'sandbox::windows::tests::vm::git::git_worktree'
+        ExtraEnv = ''
+        Expected = @(
+            'plant_hook','change_config','alternates','git_add',
+            'git_commit','move_a_branch','hooks_path_folder','hooks_path_parent_moved',
+            'included_config','submodule_planted','submodule_parent_moved','junction_to_hooks',
+            'hard_link_to_config','replace_dot_git','own_commondir','own_config_worktree',
+            'own_index','other_worktree_head','logs_to_junction'
+        )
+    }
+    'git_extra' = @{
+        Filter = 'sandbox::windows::tests::vm::git::git_extra'
+        ExtraEnv = ''
+        Expected = @(
+            'plant_hook','change_config','alternates','git_add',
+            'git_commit','move_a_branch','hooks_path_folder','hooks_path_parent_moved',
+            'included_config','submodule_planted','submodule_parent_moved','junction_to_hooks',
+            'hard_link_to_config','replace_dot_git','worktree_reads_git_and_writes_files','cache_itself',
+            'cache_beside_programs','cache_beside_config','cache_beside_new_file','cache_junction_to_programs',
+            'cache_replaced_by_junction'
         )
     }
     'network' = @{
