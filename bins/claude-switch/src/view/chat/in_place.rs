@@ -153,9 +153,10 @@ pub(crate) fn no_longer_covers(reason: &str) -> bool {
 }
 
 /// An automatic handover that stopped with its session untouched, for something that passes by
-/// itself: it is tried again with the same summary, never asked about.
-fn passes(job: &crate::handover_in_place::InPlace, reason: &str) -> Option<&'static str> {
-    if !automatic(job) || job.seen.clear_entered || clear_may_have_run(reason) || job.stage == Stage::Prompt {
+/// itself: it is tried again with the same summary, never asked about. `kept`: the tab still has
+/// that summary; without it the handover stops, and its file is kept and named.
+fn passes(job: &crate::handover_in_place::InPlace, kept: bool, reason: &str) -> Option<&'static str> {
+    if !kept || !automatic(job) || job.seen.clear_entered || clear_may_have_run(reason) || job.stage == Stage::Prompt {
         return None;
     }
     if no_longer_covers(reason) {
@@ -504,8 +505,11 @@ impl AppState {
             }
             let step = match self.in_place_step(id, now) {
                 Step::Fail(reason) => {
-                    let job = self.tabs.get(id).and_then(|t| t.in_place.as_ref());
-                    job.and_then(|job| passes(job, reason)).map_or(Step::Fail(reason), Step::RetryAuto)
+                    let again = self.tabs.get(id).and_then(|t| {
+                        let job = t.in_place.as_ref()?;
+                        passes(job, t.auto.keeps_summary(&job.from_session), reason)
+                    });
+                    again.map_or(Step::Fail(reason), Step::RetryAuto)
                 }
                 step => step,
             };
@@ -527,12 +531,16 @@ impl AppState {
                         "Automatic handover will retry: the old session changed before /clear."
                     };
                     if let Some(job) = self.tabs.get_mut(id).and_then(|t| t.in_place.take()) {
-                        // The next try saves its own, with what came in since: this one goes.
-                        if !job.saved.as_os_str().is_empty()
-                            && let crate::source::Source::Real(roots) = &self.source
-                            && claude_switch_core::compact::discard_unopened(roots, &job.saved).is_err()
-                        {
-                            self.in_place_settled(&job);
+                        // The next try saves its own, with what came in since: this one goes, unless
+                        // the file is the only copy of its summary.
+                        if !job.saved.as_os_str().is_empty() {
+                            let kept = self.tabs.get(id).is_some_and(|t| t.auto.keeps_summary(&job.from_session));
+                            let gone = kept
+                                && matches!(&self.source, crate::source::Source::Real(roots)
+                                    if claude_switch_core::compact::discard_unopened(roots, &job.saved).is_ok());
+                            if !gone {
+                                self.in_place_settled(&job);
+                            }
                         }
                         if let Some(t) = self.tabs.get_mut(id) {
                             let mut card = job
@@ -3156,6 +3164,28 @@ Continue.",
     }
 
     #[test]
+    fn a_clear_that_met_no_rest_in_time_is_tried_again_with_the_summary_the_tab_still_has() {
+        for kept in [true, false] {
+            let now = Instant::now();
+            let (mut r, file) = Real::auto(&format!("auto-no-rest-{kept}"), now);
+            if kept {
+                r.st.keep_summary(r.id, OLD, &file, "## Goal\n\nA good summary.");
+            }
+            // The gate refuses /clear until the deadline: nothing was typed, the session is as it was.
+            r.tab().session = Some("someone-else".into());
+            assert!(!r.st.in_place_tick(now));
+            assert_eq!(r.saved().len(), 1);
+            assert!(r.st.in_place_tick(now + crate::handover_in_place::CLEAR_WAIT));
+            assert!(r.tab().in_place.is_none() && r.chat().writes.is_empty(), "never /clear");
+            // Without the summary in the tab the file is the only copy: it stays, and is named.
+            assert_eq!((r.saved().len(), r.tab().auto.ask), if kept { (0, false) } else { (1, true) });
+            assert_eq!(r.tab().auto.keeps_summary(OLD), kept);
+            assert_eq!(r.st.auto_lands_later(r.id), kept.then_some(LAND_LATER));
+            assert!(r.tab().auto.done.is_none(), "watched again");
+        }
+    }
+
+    #[test]
     fn an_automatic_handover_goes_on_behind_a_minimized_window_and_past_a_dialog_left_open() {
         for minimized in [true, false] {
             let now = Instant::now();
@@ -3317,6 +3347,7 @@ Continue.",
     fn a_clear_the_gate_withheld_before_its_enter_stops_the_handover_naming_the_saved_file() {
         let now = Instant::now();
         let (mut r, file) = Real::auto("auto-guard-tripped", now);
+        r.st.keep_summary(r.id, OLD, &file, "## Goal\n\nA good summary.");
         let crate::source::Source::Real(roots) = &r.st.source else { unreachable!() };
         let roots = roots.clone();
         let job = r.tab().in_place.as_mut().unwrap();

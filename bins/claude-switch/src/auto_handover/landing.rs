@@ -59,6 +59,8 @@ pub(super) struct Landing {
     until: Option<Instant>,
     /// Nothing is tried before this.
     again: Option<Instant>,
+    /// Too much came in for the finished one: it goes only at the hard limit.
+    outgrown: bool,
     /// Why the last try did not continue: for the tab's mark, until it lands.
     pub why: Option<&'static str>,
     logged: Option<(String, Instant)>,
@@ -80,9 +82,11 @@ impl Landing {
         self.until.is_none_or(|at| now >= at)
     }
 
-    /// Whether a try may start now; otherwise the tab is looked at again later.
-    fn due(&self, now: Instant) -> bool {
-        self.again.is_none_or(|at| now >= at) && (self.finished.is_some() || self.may_pay(now))
+    /// Whether a try may start now (`hard`: at the hard limit); otherwise the tab is looked at
+    /// again later.
+    fn due(&self, now: Instant, hard: bool) -> bool {
+        let lands = self.finished.is_some() && (hard || !self.outgrown);
+        self.again.is_none_or(|at| now >= at) && (lands || self.may_pay(now))
     }
 
     pub fn brief(
@@ -110,6 +114,7 @@ impl Landing {
     pub fn paid(&mut self, now: Instant) {
         self.paid += 1;
         self.until = Some(now + paid_pause(self.paid));
+        self.outgrown = false;
     }
 
     /// A try was cancelled: what it asked for counts all the same.
@@ -305,6 +310,11 @@ pub(super) struct Ahead {
 }
 
 impl TabAuto {
+    /// Whether the finished summary of `session` is there for the next try.
+    pub(crate) fn keeps_summary(&self, session: &str) -> bool {
+        self.landing.is_of(session) && self.landing.finished.is_some()
+    }
+
     /// Why the handover of `session` that is due has not continued yet, for the tab's mark.
     pub(super) fn landing_status(&self, session: Option<&str>) -> Option<(&'static str, &'static str)> {
         session.is_some_and(|s| self.landing.is_of(s)).then_some(())?;
@@ -332,13 +342,15 @@ impl TabAuto {
 impl AppState {
     /// Whether a try for `session` may start; if not, it is looked at again at the next poll.
     pub(super) fn landing_due(&mut self, tab: u64, session: &str, now: Instant) -> bool {
+        let of = |d: &Decided| d.hard && d.session.eq_ignore_ascii_case(session);
+        let hard = self.tabs.get(tab).and_then(|t| t.auto.decided.as_ref()).is_some_and(of);
         let writing = self.compact.auto.ahead.as_ref().is_some_and(|a| a.session.eq_ignore_ascii_case(session));
         let Some(t) = self.tabs.get_mut(tab) else { return false };
         let landing = t.auto.landing.of(session);
         if writing {
             landing.why = Some(WRITING);
         }
-        let due = !writing && landing.due(now);
+        let due = !writing && landing.due(now, hard);
         if !due {
             t.auto.stamp = None;
         }
@@ -356,7 +368,7 @@ impl AppState {
         let roots = roots.clone();
         let Some(t) = self.tabs.get_mut(tab).filter(|_| !busy) else { return };
         let landing = t.auto.landing.of(session);
-        if landing.finished.is_some() || !landing.due(now) {
+        if landing.finished.is_some() || !landing.due(now, false) {
             return;
         }
         let Some(account) = t.account.clone() else { return };
@@ -479,7 +491,10 @@ impl AppState {
                 landing.finished = finished;
                 self.auto_land_again(tab, session, WENT_ON, LAND_AGAIN);
             }
-            Ok(End::Later(why)) => self.auto_land_again(tab, session, why, LOOK_AGAIN),
+            Ok(End::Later(why)) => {
+                landing.outgrown = true;
+                self.auto_land_again(tab, session, why, LOOK_AGAIN);
+            }
             Err(why) => {
                 landing.failed += 1;
                 let first = landing.failed == 1;
@@ -522,7 +537,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("cs-landing-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        let mut session = crate::demo::scan(&claude_switch_core::Config::default()).sessions.remove(0);
+        let mut session = crate::demo::scan(&crate::demo::config()).sessions.remove(0);
         (session.id, session.file) = ("9c43a701-c0d3-4305-bee8-237fb748723e".into(), root.join("s.jsonl"));
         let brief = Brief {
             session,
@@ -609,7 +624,8 @@ mod tests {
         for wake in 0..160u64 {
             let now = start + Duration::from_secs(wake * 180);
             report(&brief, &"finding ".repeat(9_000));
-            if !landing.due(now) {
+            if !landing.due(now, false) {
+                assert!(landing.finished.is_none() || landing.due(now, true), "at the hard limit it goes");
                 continue;
             }
             (brief.finished, brief.may_pay) = (landing.finished.clone(), landing.may_pay(now));
@@ -620,7 +636,10 @@ mod tests {
             }
             match end.unwrap() {
                 End::Ready(done) => landing.finished = done.finished,
-                End::Later(why) => assert_eq!(why, OUTGROWN),
+                End::Later(why) => {
+                    assert_eq!(why, OUTGROWN);
+                    landing.outgrown = true;
+                }
                 End::Moved(_) => panic!("nothing was being written"),
             }
         }

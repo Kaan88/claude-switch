@@ -2129,12 +2129,14 @@ dialog or menu left open: nobody has to be there for it. A finished summary whos
 on to another session, whose program ended, whose identity did not settle or where another handover
 is continuing is saved and named, and that tab asks next time. So is one whose in-place start fails
 (the tab's identity recheck, marks that cannot be written). Automatic in-place handovers stay in memory until the slash gate is ready, so those
-retries leave no saved revisions. If the transcript changes during the save itself, Switch keeps
-the revision for recovery but does not send `/clear`. If the gate refuses `/clear` after the
+retries leave no saved revisions. If the transcript changes during the save itself, Switch does
+not send `/clear` and tries again. If the gate refuses `/clear` after the
 save (new output since its check, say), the automatic handover waits for the gate's own retry
 up to the step's deadline, as a manual one does, but checks before every try that the session's
 transcript is still as the saved summary saw it; if not (the model answered a task result, say),
-it is tried again without `/clear`, and the outdated file goes. Every in-place handover hands its own
+it is tried again without `/clear`, and the outdated file goes. So is one that met no rest, or no
+verified session, until the deadline (two minutes later). Both only while the tab still has the
+finished summary: otherwise the file is the only copy, and the handover stops and names it. Every in-place handover hands its own
 `/clear` to the gate with a guard for that one write (a `/clear` the user types has none). The
 gate checks it in the tick of each write that could run the command, typing the line and its
 Enter after the echo: the same job must still be waiting for its `/clear`, and an automatic

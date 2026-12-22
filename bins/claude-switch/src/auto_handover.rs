@@ -246,6 +246,9 @@ struct Making {
 
 type Fallback = std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>;
 
+/// Writes the summary of a handover's data, until cancelled ([`AppState::summary_writer`]).
+type SummaryWriter = Box<dyn FnOnce(compact::Handover, &dyn Fn() -> bool) -> Result<String, String> + Send>;
+
 /// The automatic handover's writers in order: the chosen OpenCode model, then Claude. A failure
 /// of the first is said in the result's error if Claude fails too, and never hidden: Claude's
 /// summary opens through the same review and safety steps as any other.
@@ -2816,6 +2819,7 @@ impl AppState {
         let brief = t.auto.landing.of(&session.id).brief(session.clone(), from.clone(), goal, note.clone(), hard);
         // An idle offer the user took is written now, whatever failed before.
         let brief = landing::Brief { may_pay: brief.may_pay || percent.is_none(), ..brief };
+        let ready = brief.finished.is_some();
         let paid = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let paying = paid.clone();
         let job = Job::start(self.wake_fn(), move |cancel, _| {
@@ -2847,7 +2851,10 @@ impl AppState {
                     asked: percent.is_none(),
                     fell_back,
                 });
-                self.toast(toast, Instant::now());
+                // With the summary there already it is a matter of seconds, and may be tried often.
+                if !ready {
+                    self.toast(toast, Instant::now());
+                }
             }
             Err(_) => {
                 if let Some(t) = self.tabs.get_mut(tab) {
@@ -2860,11 +2867,7 @@ impl AppState {
 
     /// What writes a summary for a tab of `account`, on a worker: the chosen writer first, then Claude
     /// (`helpers::handover_order`), without the local context, which each try adds anew.
-    fn summary_writer(
-        &self,
-        roots: &Roots,
-        account: &str,
-    ) -> (impl FnOnce(compact::Handover, &dyn Fn() -> bool) -> Result<String, String> + Send + use<>, Fallback) {
+    fn summary_writer(&self, roots: &Roots, account: &str) -> (SummaryWriter, Fallback) {
         let order = self.config.helpers.handover_order(&self.config.compact);
         let opencode_model = order.iter().find_map(|w| match w {
             claude_switch_core::helpers::Writer::OpenCode(model) => Some(model.clone()),
@@ -2894,7 +2897,7 @@ impl AppState {
                 *noted.lock().unwrap_or_else(|e| e.into_inner()) = Some((model, why))
             })
         };
-        (write, fell_back)
+        (Box::new(write), fell_back)
     }
 
     /// OpenCode failed and Claude was asked: said, and recorded so the next one goes to Claude at
@@ -3206,16 +3209,21 @@ impl AppState {
         self.tabs.get(tab)?.auto.landing.why
     }
 
+    /// `body` as the finished summary of `file` as it is now, for the next try. For tests.
+    #[cfg(test)]
+    pub(crate) fn keep_summary(&mut self, tab: u64, session: &str, file: &std::path::Path, body: &str) {
+        let finished = compact::Finished::new(session, file, stamp(file).unwrap().1, body.into(), None).unwrap();
+        self.tabs.get_mut(tab).unwrap().auto.landing.of(session).finished = Some(finished);
+    }
+
     /// A try with `body` as the finished summary of `file` as it is now (`None`: the one kept
     /// from before), run to its end. For tests.
     #[cfg(test)]
     pub(crate) fn try_landing(&mut self, tab: u64, session: &Session, body: Option<&str>) {
         let sampled = stamp(&session.file).unwrap();
-        let t = self.tabs.get_mut(tab).unwrap();
-        t.auto.done = Some(session.id.clone());
+        self.tabs.get_mut(tab).unwrap().auto.done = Some(session.id.clone());
         if let Some(body) = body {
-            let finished = compact::Finished::new(&session.id, &session.file, sampled.1, body.into(), None).unwrap();
-            t.auto.landing.of(&session.id).finished = Some(finished);
+            self.keep_summary(tab, &session.id, &session.file, body);
         }
         self.start_auto_handover(tab, session.clone(), "main".into(), Some(40), sampled, true);
         while self.compact.auto.making.as_ref().is_some_and(|m| m.job.running()) {
