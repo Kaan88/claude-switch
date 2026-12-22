@@ -99,10 +99,12 @@ fn what_was_cut_of_the_instructions_is_said_on_stderr_only() {
     let place = Place::new("instruction-notices");
     std::fs::write(place.work.join("AGENTS.md"), "x".repeat(70 * 1024)).unwrap();
     let plain = Place::new("instruction-plain");
+    // With a known window: a job that has none is also warned that such instructions fill it.
+    let window = &["--context-window", "200000"];
     let model = FakeModel::start(vec![says("Done.")]);
-    let end = run(&place, &model, &[], "Proceed.");
+    let end = run(&place, &model, window, "Proceed.");
     let model = FakeModel::start(vec![says("Done.")]);
-    let quiet = run(&plain, &model, &[], "Proceed.");
+    let quiet = run(&plain, &model, window, "Proceed.");
     assert_eq!((end.code, quiet.code), (Some(0), Some(0)), "{}\n{}", end.stderr, quiet.stderr);
     let said: Vec<&str> = end.stderr.lines().filter(|l| l.contains("AGENTS.md")).collect();
     let cut = "claude-switch-headless: AGENTS.md is 70 KiB: only its start is sent, the limit is 64 KiB.";

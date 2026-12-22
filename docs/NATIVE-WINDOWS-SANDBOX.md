@@ -1,7 +1,7 @@
 # Windows auto mode
 
-Windows auto mode is **unavailable in this release**. The tab menu and Settings › Native agent
-both say so. `WINDOWS_AUTO_MODE_APPROVED` stays `false` in `crates/agent/src/sandbox/windows.rs`.
+Windows auto mode is **unavailable in this release**. The tab menu, where it is the **Sandbox**
+mode, and Settings › Native agent both say so. A tab saved in Sandbox mode opens in Ask mode. `WINDOWS_AUTO_MODE_APPROVED` stays `false` in `crates/agent/src/sandbox/windows.rs`.
 Ordinary Switch returns before probing MXC or launching a test command, including at startup,
 when opening or restoring tabs, when opening the tab menu, and in Settings. It creates no MXC
 process, folder or registration. Even a direct launcher request returns 125. Normal prompts and

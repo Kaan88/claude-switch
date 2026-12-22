@@ -159,6 +159,8 @@ pub fn running_point(point: HardPoint, window: Option<u64>) -> Option<u64> {
 
 #[derive(Default)]
 pub(crate) struct Progress {
+    /// The user was told that the window is not known and too small as assumed.
+    window_told: AtomicBool,
     writing: AtomicBool,
     scanned: AtomicU64,
     closed: AtomicBool,
@@ -357,6 +359,25 @@ impl Running {
     }
 }
 
+/// Why work on a model whose window is not known cannot go on for long: the window assumed for it
+/// is compacted at `limit` tokens, and the instructions and tools (`fixed`) alone take more than
+/// the three quarters a summary must leave free. Such a turn ends after two summaries.
+fn unknown_window(config: &Config, fixed: u64) -> Option<String> {
+    let limit = running_point(HardPoint::Tokens(u64::MAX), None)?;
+    if config.context_window.is_some() || fixed <= limit - limit.div_ceil(4) {
+        return None;
+    }
+    let set = match &config.endpoint_name {
+        Some(name) => format!("Type it in Settings › Native agent, under {name}, in the field {}", config.model),
+        None => "Give it with --context-window".to_owned(),
+    };
+    Some(format!(
+        "The context window of {} is not known, so {} tokens are assumed and work is summarised at {limit}. The instructions and tools alone take about {fixed}, which is too much for that. {set}, or choose a model whose window is known.",
+        config.model,
+        crate::config::effective_window(None),
+    ))
+}
+
 pub(super) fn fixed_tokens(system: &str, definitions: &[rmcp::model::Tool]) -> u64 {
     let tools = serde_json::to_vec(definitions).unwrap_or_default();
     (super::text_weight(system) + tools.len()).div_ceil(3) as u64 + 12 * definitions.len() as u64
@@ -401,6 +422,16 @@ impl Inference<Loaded, Effect> for Running {
         let projected = super::projected(c, point, &self.redactor());
         let request = projected.as_ref().unwrap_or(c);
         let fixed = fixed_tokens(&self.config.system_prompt, &input.tools);
+        // Said before the first request. A subagent is refused, since its caller can choose another
+        // model; a tab goes on, since a short conversation still fits.
+        if let Some(why) = unknown_window(&self.config, fixed) {
+            if self.config.child {
+                bail!("{why}");
+            }
+            if !self.progress.window_told.swap(true, Ordering::Relaxed) {
+                self.budget.warn(why);
+            }
+        }
         let estimate = || fixed + request.messages().iter().map(message_tokens).sum::<u64>();
         // Steered notices and fresh environment notes can follow tool results.
         // Include their size without letting them hide the compaction boundary.
@@ -528,6 +559,20 @@ impl Inference<Loaded, Effect> for Running {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_unknown_window_too_small_for_the_fixed_part_is_refused() {
+        let mut config = Config::new(crate::Format::Anthropic, "http://fixture", Default::default(), "opus-high");
+        assert_eq!(unknown_window(&config, 24_000), None);
+        let why = unknown_window(&config, 30_300).unwrap();
+        for part in ["opus-high", "64000", "32000", "30300", "--context-window"] {
+            assert!(why.contains(part), "{part}: {why}");
+        }
+        config.endpoint_name = Some("Gateway".into());
+        assert!(unknown_window(&config, 30_300).unwrap().contains("Settings › Native agent, under Gateway"));
+        config.context_window = Some(64_000);
+        assert_eq!(unknown_window(&config, 30_300), None, "a window the user set is the user's");
+    }
 
     #[test]
     fn zero_usage_counts_instructions_schemas_and_dense_rows() {

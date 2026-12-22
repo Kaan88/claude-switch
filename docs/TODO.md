@@ -1,674 +1,268 @@
 # Where this stands and what is next
 
-Updated 2026-12-14. Read `DESIGN.md` first.
+Updated 2026-12-22. Read `DESIGN.md` first. Line numbers under "Open" are those of 562bfffc (main on 2026-12-22).
 
 ## State
 
-- **Last release:** 0.1.26 (tag `v0.1.26`, 2026-12-17): OpenCode subagents, the compact timeline, attention for OpenCode tabs, smooth wheel scrolling and reading anchors (#99 to #102). Its release review was a broad review of v0.1.25..main by `gpt-6.3-astra` (high) and Gemini Neon, read-only; their likely findings were fixed in #102 and re-checked by both. 0.1.25 (tag `v0.1.25`, 2026-12-17): the OpenCode chat by default, its sessions and the
-  Chat ⇄ Terminal switch, #85 to #98. Its release review was a broad review of v0.1.24..main by `gpt-6.3-astra`
-  (high) and Gemini Neon, both read-only; Astra's two blockers were fixed in #96 and #97, each reviewed again.
-  Published on the owner's word without trying the build first (owner, 2026-12-17). 0.1.24 (tag `v0.1.24`,
-  2026-12-15; its review fixes #77 to #81 were not reviewed again). 0.1.23
-  (2026-12-14; #49 and #57 merged after it). 0.1.22 (2026-12-13). 0.1.20 brought Linux (AppImage) and macOS builds and Import
-  sessions; 0.1.21 Claude Code 2.1.340's screens, goals that end on MET, your own Claude Code version; 0.1.22 Codex
-  app-server logs on the Workers tab. `CHANGELOG.md` has the rest. CI runs on Windows, Ubuntu and macOS.
-- **Work from here:** the items under "Open", newest first. The owner picks the order; when none is named, take them
-  top down. Items under "Owner's live checks", "Parked by the owner" and "Belongs elsewhere" are not work to start.
-- **Compatibility check (2026-12-14):** 2.1.346 passed whole in a local run (`tools/cli-compat.ps1`, PowerShell 7,
-  account idiot) and was published on v0.1.23 by hand (`tools/publish-claude-code-ok.ps1`); #40 and #42 are closed.
-  **The CI token `CLAUDE_CODE_OAUTH_TOKEN` has expired** (owner), so the daily `cli-compat` run cannot check new
-  versions until the owner makes a new one with `claude setup-token`; until then, check locally and publish by hand.
-- **DeepSeek for the check was tried and dropped (2026-12-14, PR #58 closed, issue #59):** Claude Code runs on
-  DeepSeek's Anthropic-compatible API and all nine JSON-mode scenarios passed, but 34 of 37 terminal scripts differ
-  (model and billing footer, picker, first-party settings), so it cannot stand in for the real screens. The secret
-  `DEEPSEEK_API_KEY` stays in the repository, unused.
-- **In a cloud session (Linux container, no Windows desktop):** `cargo build`, `cargo test --workspace`, clippy and
-  fmt run there (the Linux port is in `main`); the Windows and macOS halves are checked by CI's other jobs, so push a
-  branch, open a PR and let CI pass before merging. Not available there: the running app on the owner's PC, the
-  owner's sessions, accounts and `%APPDATA%\claude-switch`, the workers MCP server, and Claude Code's real screens
-  except through CI's `cli-compat` workflow and its recordings (artifacts `cli-compat-<version>`, readable with
-  `gh run download`). Screens are checked with the offscreen screenshot tests (`--demo`, the `shots` tests), never by
-  driving a desktop. Items that need the owner's machine (the housekeeping page's real folders, session records of
-  ended processes) are built against fixtures and listed as not seen in the running app.
-- **How the owner wants it done:** one Open item per branch; merge it once CI is green on all three systems, close
-  the item (move it to "Completed follow-ups" with what was checked and what was not) and go on to the next without
-  asking. Commit messages short and plain: a one-line summary and a paragraph on why. A release only after the owner
-  says yes, and before it the Fable review and the open-PR check of the standing rule below. A bug found on the way
-  that is not the item at hand goes into the TODO, not into the branch.
-- **Toolkit:** gaps found here are rows CS21-CS25 in markdown-shared-rs PR #316 (merged
-  2026-12-08); the app-pin table PR #314 is merged.
-- **Standing rule (owner, 2026-12-06):** before every release tag, a Fable review of everything since the
-  previous tag. The owner calls it a must. Also before every release tag: deal with every open pull
-  request (merge, fix or close with a reason; owner, 2026-12-06).
-- The toolkit (`markdown-shared-rs`) is a git dependency pinned to a revision of its `main`; raise the
-  revision in `bins/claude-switch/Cargo.toml` to take a newer toolkit. A new pin must also be audited
-  and added to `$reviewedGit` in `tools/write-third-party-notices.ps1` (licence still MIT, no new
-  embedded files in the crates Switch ships), or the release run stops at "Unaudited git source". The
-  script needs PowerShell 7 (`pwsh`). Then send the toolkit a PR for its app-pin table.
+- **Last release:** 0.1.29 (tag `v0.1.29`, 2026-12-18). `CHANGELOG.md` has every release, and what main holds since then under
+  "Unreleased": above all the native agent tabs (milestones M1 to M5) and the first three permission stages (#187, #188).
+- **Next release:** 0.1.30 is not tagged. "No new release until all work is done", and "all work means all" (owner,
+  2026-12-22): everything under "Open" comes first, except what waits for the owner's own trial or decision.
+- **Three kinds of tab:** Claude tabs (the terminal or JSON mode), native tabs (`crates/agent`, `native_chat*`) and OpenCode
+  tabs. OpenCode tabs keep working but are not improved; they go once native tabs have proved themselves (see "Open"). Native
+  and OpenCode tabs share one pane, `view/opencode`, so a fault in it counts for native tabs too.
+- **Compatibility checks:** the daily `cli-compat` run works again (the owner renewed its token on 2026-12-18). The newest
+  Claude Code version that passed is 2.1.355. OpenCode's run has failed since 2026-12-20 on 2.6.6 (issue #181). By hand:
+  `tools/cli-compat.ps1` and `tools/publish-claude-code-ok.ps1`, both PowerShell 7. A scheduled Claude Code run needs the
+  secret `CLAUDE_CODE_OAUTH_TOKEN`, or `ANTHROPIC_API_KEY` as the fallback.
+- **CI** runs on Windows, Ubuntu and macOS.
 
-- Build: `cargo build -p claude-switch`.
-- Hidden flags for trying things: `--demo`, `--theme light|dark`, `--shell <program>`, `--type <text>`,
-  `--sessions-tab`.
-- A new Claude Code version is checked with `tools/cli-compat.ps1` (by hand) or the `cli-compat`
-  workflow (needs the `CLAUDE_CODE_OAUTH_TOKEN` secret, or `ANTHROPIC_API_KEY` as the fallback).
+### How to work from here
+
+- **What to take:** an item under "Open". The owner picks the order. "Parked by the owner" and "Belongs elsewhere" are not work
+  to start. Look at the open pull requests and branches first: several items are being built.
+- **One change, one branch, one worktree.** Another model reviews it, and the same builder fixes what the review finds. Merge
+  once the review agrees and a full Windows run passed on that exact commit. Linux and macOS are looked at on GitHub and
+  followed up on main; they do not hold a merge.
+- **Close what you finish** in the same commit: move the item to "Completed follow-ups" with what was checked and what was not.
+  A finding is fixed in the same loop or dropped (`AGENTS.md`). Only a real bug that cannot be fixed there comes here, with how
+  to see it.
+- **Releases** only on the owner's word. Before every tag (owner, 2026-12-06): a Fable review of everything since the last tag,
+  and every open pull request merged, fixed or closed with a reason.
+- **Commit messages** short and plain: one line on what, a paragraph on why.
+- **Toolkit** (`markdown-shared-rs`): a git dependency pinned to a revision of its `main` in `bins/claude-switch/Cargo.toml`. A
+  new pin must be audited and added to `$reviewedGit` in `tools/write-third-party-notices.ps1` (PowerShell 7; licence still
+  MIT, no new embedded files in the crates Switch ships), or the release run stops at "Unaudited git source". Then send the
+  toolkit a pull request for its app-pin table. Gaps go to its `docs/ROADMAP.md`, not here.
+- **Without the owner's PC** (a cloud session): building, the workspace's tests, clippy and fmt run on Linux, and CI covers the
+  rest. The running app, the owner's sessions and accounts, and Claude Code's real screens are not there; use the offscreen
+  screenshot tests (`--demo`, the `shots` tests) and the recordings of `cli-compat`.
+- **Build:** `cargo build -p claude-switch`. Hidden flags for trying things: `--demo`, `--theme light|dark`,
+  `--shell <program>`, `--type <text>`, `--sessions-tab`.
 
 ## Open
 
+### Bugs
+
 - **An automatic handover never lands in a chat that keeps being woken** (owner, 2026-12-20: "handover failed on this chat
-  overnight. context is at 774k"). Claude tab, session `9c43a701`, point 400K. `handover-starts.log` has automatic starts at
-  04:44 (370K) and 04:54 (396K), then none until 11:56, though the agent ended nearly every turn with `ROLLOVER: READY`. Worker
-  reports started a new turn every few minutes. At 12:02 a summary was finished and saved (180 KB), but the chat did not
-  continue from it. Probable cause, not proven (the log gives no reason): a turn that starts while the summary is written makes
-  it count as out of date, and after two tries Switch stops trying. To do:
-  - Log why a start was dropped, and say it in the tab: today nothing shows that the handover gave up.
-  - Keep trying after a drop, with growing pauses, for as long as the chat is past its point.
-  - Let it land: hold back reports of background jobs while the summary is written and deliver them to the continued session,
-    or add what came in since to the finished summary instead of throwing it away.
+  overnight. context is at 774k"). To see it: a Claude tab past its handover point whose background jobs report every few
+  minutes. Read in the code (2026-12-22): a turn that starts while the summary is written makes the summary count as out of date.
+  Where jobs can still report, it is dropped without a word and a new one is paid for after 30 s, with pauses growing to
+  16 min, without end (`auto_handover.rs:2965` `auto_retry_changed`, `:1902` `job_retry_delay`). Without such jobs Switch gives
+  up after the third and asks with the dialog (`:2919` `auto_failed`). To do:
+  - Log why a summary was dropped, and say it in the tab.
+  - Let it land: hold back reports of background jobs while the summary is written and deliver them to the continued session, or
+    add what came in since to the finished summary instead of throwing it away.
   - At the hard limit, hand over with the last finished summary plus the newest turns rather than letting the chat grow.
-  - The summary repeats every rollover note of the last turns (126 KB of 180 KB here): keep only the newest note.
+  - The summary repeats every rollover note of the last turns (126 KB of 180 KB in the owner's case): keep only the newest
+    (`crates/core/src/rollover.rs:155` `compose`).
 
-- **Claude tabs' handovers: recent messages word for word, summaries in the background** (owner, 2026-12-20: "yes"). Right after
-  the native tabs release, together with the entry above. The shared parts come with #174: keep the newest part of the chat, tool
-  results included, as it was (growing with the model's window), and write the summary ahead of time, so that a handover is quick
-  and a retry does not start over.
+- **Clean up duplicates finds almost nothing, and the row it finds cannot be ticked** (owner, 2026-12-22). Cause of the first
+  (2026-12-22): `crates/core/src/duplicates.rs:56` ignores only `sessionId` and `timestamp` when it compares two records, but
+  real copies also differ in `requestSessionId`, `promptId`, `slug`, `forkedFrom` and `turnAttributionKey`. Of seven pairs on
+  the owner's PC where one conversation holds the other, none match today and all seven match without those five fields (working
+  folder and record links were left out of that count). `fork_digest` (`:452`) uses the same comparison, so "Copy and continue"
+  probably keeps an original for the same reason. The row: `bins/claude-switch/src/duplicates.rs:879` `toggle_key` highlights a
+  row that has a reason not to be deleted (`:266` `row_block`) but does not tick it. Say the reason at the row.
 
-- **Spending limits well: six changes** (owner, 2026-12-20: "put all after release"). Not before the native tabs release. From a
-  study of the owner's own jobs; full plans with risks and tests are in `SWITCH-IDEAS.md` and `METHOD.md`, kept on the owner's PC
-  in `Desktop\temp_claude\usage-guide-2026-12-20`. In this order:
-  1. **What a job, a session and a branch really used.** A worker's final counter covers its whole session, so a reused session
-     shows many times the job's own use. Show this job, session and branch apart, with fresh input, cached input, output, model
-     and effort, and say when the data are incomplete. `bridge.rs` (`Job::parse`, `scan_all`), `bridge/log/codex.rs`
-     (`Pending::observe`), `worker_calls.rs::fill`, `workers_tab.rs` (`detail_facts`, `draw_details`). Count each response once
-     and only turns this job started. 3 to 5 days.
-  2. **One current note per handover.** Part of the first two entries above: one complete note plus what changed since, no new
-     full note at every wake. `auto_handover.rs`, `rollover.rs` (`marker`, `note`, `compose`), `compact/focus.rs`. 2 to 4 days.
-  3. **Reviews and fixes as one list.** Per change: the findings, their evidence, what the reviewer said to each fix, the reviewed
-     commit; two ready briefs (full review, check of the fixes), and "Resolve disagreement" after two failed passes. A clean
-     reply alone never allows a merge. Needs 1. 2 to 4 days.
-  4. **Suggest a plan and effort before a job starts,** from the usage readings Switch already has; never switch by itself.
-     `workers.rs` (`bills`, `job_effort`), `workers_page.rs`, `usage.rs`, `usage_warnings.rs`. 2 to 3 days.
-  5. **Workers' routine reports in one digest** (about every five minutes); failures, questions and blockers at once. Needs the
-     worker bridge: hiding rows in the app does not stop a turn. No report may get lost, a handover included. 4 to 7 days.
-  6. **"Continue" or "Fresh with a brief"** before a large session goes on, from the last request's size, not the lifetime count.
-     A hint only, and a small fix usually belongs in the same session. Needs 1. 2 to 3 days.
+- **Model picker of native tabs: the wheel scrolls the wrong way and the scrollbar cannot be dragged** (owner, 2026-12-22).
+  `view/opencode/composer.rs:1407` passes the wheel's step unturned where other menus turn it. The accounts dropdown has the same
+  fault (`app/events.rs:267`). The scrollbar is the toolkit's: its menu draws one and takes no press on it, so fix that there.
 
-- **A save that ends can undo another window's endpoint change** (found 2026-12-20 in the review of #166; older than it).
-  `crates/core/src/config.rs`, `carry_edits`, from `config_applied` in `bins/claude-switch/src/state/recovery.rs`: a save that did
-  not touch `nativeAgent` brings another window's endpoint change into its result; an endpoint edited here meanwhile is carried by
-  putting this window's whole `nativeAgent` on top, which brings back a removed endpoint or undoes that change, and the follow-up
-  save writes it. The carried group needs the field-by-field merge `save_changes` already does.
+- **Settings › Theme: the page's scrollbar is drawn under the palette cards** (owner, 2026-12-22). The cards
+  (`dialogs/settings/appearance.rs:109`, `dialogs/settings/tiles.rs:88`) take the row's full width and are painted over the form
+  (`dialogs/settings/pages.rs:106`). Keep the scrollbar on top or leave room for it.
 
-- **Native tabs: everything that is left, for the next release** (owner, 2026-12-20: "do all items related to native tabs
-  now"). The list by branch is in `docs/NATIVE-AGENT-ROADMAP.md`, M6. First of them: a long turn that fills the model's
-  window fails, and nothing goes on by itself (`native_chat_tab.rs` `check_native_points` compacts only an idle tab).
+- **One damaged or missing saved picture keeps every tab from being offered at start.** To see it: remove a file from the saved
+  tabs' picture folder and start Switch. `resume_tabs_pictures.rs:142` `restore` fails and `resume_tabs_disk.rs:62` `load`
+  gives up the whole saved list. Leave out that picture, say so, and keep the tabs.
+
+- **Opening a subagent leaves a parent's Undo card armed** (native tabs). To see it: press Undo at a prompt, then open a subagent
+  in the Agents panel. The card stays up, and its keys still undo the parent's messages and files. `view/opencode/mod.rs:2790`
+  gives the panel its press before line 2802 would close the card.
+
+- **Claude's question card, three faults:**
+  - JSON mode: text typed for a question that Claude withdraws is still in the field of the next one
+    (`view/chat/question/stream_card.rs:427` `changed` resets the form, not the field).
+  - Enter held down on the keyboard-focused "Open terminal" button: focus moves to the terminal and a repeat can answer the
+    highlighted choice there (`view/chat/question.rs:3463`). Read in the code, not tried.
+  - Claude Code 2.1.340 and later: an answer of your own on one page of a form stalls when only the screen shows the question
+    (`view/chat/question/screens.rs:1158`, `question.rs:1708`; the recorded screen `ask340_form_page2.ansi` shows it).
+
+- **A drag stays held when the tab is switched from the keyboard** (Ctrl+Tab while the mouse is down): the divider between
+  terminal and transcript, and a text selection in a card. The release is dropped because another tab is in front
+  (`app.rs:935`, `termapp.rs:331` `report_switch`). Let go as `pointer_lost` (`app.rs:981`) does.
+
+- **OpenCode 2.6.6 fails the compatibility check** (issue #181, since 2026-12-20). Find out whether anything breaks for a user.
+  OpenCode tabs are only kept working until they are removed.
+
+- **"Open a copy, then delete the original…" does not check that the copy is complete.** Read in the code: `delete.rs`,
+  `copy_written`, looks only for the copy's id and the original's last message, so an original whose copy lacks earlier messages,
+  or its subagent and tool output files, goes to the Recycle Bin. Fixed on `fix/accounts-just-work` (30e8c383), not merged.
+- **A long subagent title leaves only Reject on its permission card** (native and OpenCode tabs). To see it: a subagent with a
+  title wider than the card, or a narrow window, asks for permission. `view/opencode/asks/draw.rs`, `draw_subagent_badge`: the
+  badge counts as read only when the whole title fits on one line. Wrap the title, or count the shortened badge as seen.
+
+### Asked for by the owner
 
 - **Opening a session in another account should just work, without the question about copying the chat** (owner,
   2026-12-20: "the new prompt about copying the chat still pops up instead of automatically being handled"). Choosing the
-  account is already the yes. Two questions exist; find out which one the owner sees, and end both:
-  - Switch's own "Open as …? Copy and continue" (`actions/account.rs`, `actions.rs` `ask_waiting_resume`), asked on purpose so
-    far. Where the user picked the account, start the `--fork-session` copy at once and say so in a small note with Undo.
+  account is already the yes. Two questions exist; end both:
+  - Switch's own "Open as …? Copy and continue" (`actions/account.rs:83` `offer_noticed_copy`, `:113` `offer_account_copy`,
+    `:130` `account_copy_card`; `actions.rs:1616` `ask_waiting_resume`). Where the user picked the account, start the
+    `--fork-session` copy at once and say so in a small note with Undo.
   - Claude Code's "This session belongs to another account. Send a message to see your options." (since 2.1.339), in a tab that
     resumed the original instead of a copy (waiting tabs, restored tabs, the folder's default account, a login changed from a
     shell). Start such a tab as a copy from the beginning.
-  Keep: the copy takes name and pin, and the original goes to the Recycle Bin only once the copy is verified
-  (`account_copy.rs`; the branch `fix/transcript-record-types` repairs that check). Still ask where the account was not the
-  user's choice, since the chat's text then goes to another account without their saying so. The copy starts with a cold cache.
 
-- **Claude Code 2.1.332 to 2.1.353 against Switch** (read 2026-12-20: changelog, docs, strings in the installed program, our
-  code; nothing was seen in the running app, though 2.1.353 passed the compatibility check). Most urgent first:
-  1. Done (2026-12-20, see "Completed follow-ups"): transcript record types Switch did not know counted as "the
-     conversation changed".
-  2. **"Blocked by auto mode: Run anyway?" has no card in Chat** (since 2.1.347; since 2.1.353 only when auto mode gives a
-     reason). `question/screens.rs:80` and `screen_permission_prompt` in `attention.rs` know only "Do you want to…" and
-     "Would you like to…", so the "needs you" mark may be missing too. Record a block with a reason first. Offer once,
-     this session, always. Medium.
-  3. **Code Mode** ran in the owner's three newest sessions though it is documented as off by default: a `REPL` tool, the
-     real calls as rows marked `isVirtual`, and `Poll`. Check Chat for doubled cards, false "may be waiting" and missing
-     edits; show the real calls with the code folded away; add a compat script. Medium.
-     **Resume too:** a Code Mode session resumes only with `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`, else Claude Code refuses
-     (docs). Switch does not know the variable, so resume, account copies and same-session handovers of such a session fail.
-     Read the `repl-mode` record and set the variable for that launch, or say why it cannot be resumed. Never a default: our
-     own study (`research/plan-usage/study-2026-12-14.md`) found about 70% less on bulk MCP work and up to 36% more on small file
-     tasks. The owner's three sessions were started outside Switch, in `C:\Users\kaank` and `Desktop\temp_claude`.
-  4. "Claude Code's own point" assumes 95% of 1M (`auto_handover.rs:48`, `:1262`, text in `dialogs/settings.rs:193`); the default
-     window is becoming 400K (since 2.1.334, compacting near 367K). `alias_key` maps `sonnet` to 4.6 and `haiku` to 4.5; both
-     are 5.5 now. Small; the owner's own settings are not affected.
-  5. Further accounts no longer read `~/.claude` instructions by themselves (2.1.347). Switch links `CLAUDE.md`, so it works;
-     add `rules` to `share.rs:15` and warn when the link is broken. Small.
-  6. `/changelog` (2.1.345) is missing from Chat's command list (`commands.rs:72`, `builtins.txt:77`). Small.
-  7. Worth using, best first:
-     - `claude agents --json --all`: working, blocked or done, and what a session waits for; backs up the screen reading. Medium.
-     - The `Interrupt` hook (2.1.335): whether a person, another session or the system stopped the turn; for goals and tab
-       marks. Small.
-     - Hooks get the model and the context window size (2.1.345): better handover points. Small.
-     - Resume failed or stopped workflows with `p` in `/workflows` (2.1.345): offer it on the workflow card. Small to medium.
-     - `showNotificationPreviews` (2.1.348): sync and show it; no double notifications with Switch's own. Small.
-     - `earlier_results` in `claude -p` JSON output (2.1.353): check whether the workers' reader loses answers without it. Small.
-  Nothing of ours can be dropped: accounts, goals, usage, side questions, worktrees and handovers have no full replacement.
+  Keep: the copy takes name and pin, and the original goes to the Recycle Bin only once the copy is verified (`account_copy.rs`).
+  Still ask where the account was not the user's choice, since the chat's text then goes to another account without their saying
+  so. The copy starts with a cold cache.
+
+- **Automatic handover when the tab's account is out of usage** (owner, 2026-12-18). To see it: let a tab reach its handover
+  point on an account at its weekly limit. The summary is written only by the tab's own account (`auto_handover.rs:2780`,
+  `crates/core/src/helpers.rs:214` `writer_accounts`), so it fails with "You've hit your weekly limit", the card says "Handover stopped" and the
+  dialog comes up. Instead: when the account is known to be out of usage (the limit reader or the failure's text), skip that
+  try and open the dialog with "Hand over to <another account>" preselected; that account, or the writer chosen in Settings,
+  writes the summary. The dialog's account and consent rules stay.
 
 - **Signing in to another account from a plain shell replaces the main account's login** (owner, 2026-12-20: "changing
-  sign in of claude from windows shell breaks main account login"). Seen on the owner's PC: after `/login` in a shell the
-  main account and a second one held the same login. Cause: the first account is `~/.claude` and `~/.claude.json`
-  (`accounts.rs` `claude_json`, `primary_cli_dir`), which is also what `claude` uses in any shell without
-  `CLAUDE_CONFIG_DIR`; the other accounts have folders of their own and are not affected. To decide with the owner:
-  - (a) give the main account a folder of its own like the others, so shells and Switch never share a login. The clean
-    fix; it needs a careful move (login, `.claude.json`, trust, MCP servers, running tabs, the macOS Keychain item,
-    sessions and settings that are shared with `~/.claude`).
-  - (b) notice that the main login changed outside Switch, say so, and offer "Sign in again as …" or "Keep the new one".
-    Small. Today only the note about two accounts on one login can show it, and only when the new login is already
-    another account in Switch.
+  sign in of claude from windows shell breaks main account login"). The first account is `~/.claude` and `~/.claude.json`
+  (`crates/core/src/accounts.rs:29` `claude_json`, `crates/core/src/lib.rs:120` `primary_cli_dir`), which `claude` also uses in any shell without
+  `CLAUDE_CONFIG_DIR`. The other accounts have folders of their own. **The owner decides:**
+  - (a) give the main account a folder of its own, so shells and Switch never share a login. The clean fix; it needs a careful
+    move (login, `.claude.json`, trust, MCP servers, running tabs, the macOS Keychain item, shared sessions and settings).
+  - (b) notice that the main login changed outside Switch, say so, and offer "Sign in again as …" or "Keep the new one". Small.
 
-- **Reminder: Fable research on OpenCode and our optimizations** (owner, 2026-12-20): what else to borrow from OpenCode
-  and where Switch can be made lighter and faster. Before the stable work on native tabs, not now: first comes an
-  almost feature-complete test build. Start from `docs/OPENCODE-BORROW.md`, which holds all of the first research.
-- **Native tabs: the memory round, for the stable version** (owner, 2026-12-20: "leave optimizations for stable"). The
-  seven places, the code to borrow and how to measure against OpenCode 2.6 are in `docs/OPENCODE-BORROW.md`. After the
-  Fable research.
+- **Claude tabs' handovers: recent messages word for word, summaries in the background** (owner, 2026-12-20: "yes"). Together
+  with the first bug above. Native tabs have it since #174, and the shared parts are in `crates/core/src/compact`: keep the
+  newest part of the chat, tool results included, as it was (growing with the model's window), and write the summary ahead of
+  time, so that a handover is quick and a retry does not start over.
 
-- **Reminder: go over Settings as a whole with the owner** (owner, 2026-12-20): "it probably needs
-  reorganization and redesign." Not to be started alone, and after the first usable version of native
-  tabs. Bring an inventory of every page and setting, and a proposal with pictures. To look at: what
-  applies to Claude tabs, OpenCode tabs or native tabs is hard to tell (Handovers' "continue in" was
-  taken by native tabs by mistake), and Settings › Native agent grows long (endpoints and all
-  providers, search, rules, MCP servers, instructions, skills, waits).
+- **Housekeeping is one long list with no way to act on it** (owner, 2026-12-22). `housekeeping.rs:511` `click` offers copy, open
+  folder, fold a group and look again. It needs actions per row and for a selection, and grouping or filters. Nothing is
+  deleted for good: use the Recycle Bin and ask first.
 
-- **Native agent tab, first milestone** (owner, 2026-12-19; `docs/NATIVE-AGENT-PLAN.md`, roadmap in
-  `docs/NATIVE-AGENT-ROADMAP.md`). One branch per step N0 to N9, merged when CI is green on all three systems; N9 (the
-  memory comparison) needs the owner's PC. Done: N0 (oi-kit pinned, licences, size +6.5 MB on Windows), N1 (model
-  client and loop; the owner still records the two fixtures with `examples/record.rs`), N2 (history), N3 (Read, Grep,
-  Glob), N4 (Write, Edit, Bash, asking first), N5 (system prompt), N6 (settings and keys), N7 (the native tab), N8
-  (handover in place), N9 (the sampler; the numbers are the owner's). The memory comparison is the owner's to run on
-  his PC (steps in the plan, section 7).
-- **Native agent M2, a tab to leave working** (owner said go on without the memory numbers, 2026-12-19, E0;
-  roadmap M2). Each item on its own branch, stacked on the first milestone's, merged in order. Done: P6 (TodoWrite and
-  the Tasks panel), P3 (a reason with No is the call's result), P4 (steering after a step's results, Take back), P5
-  (questions as a form), P10 (waiting marks kept over a restart; a closed tab's questions ask again), P2 (Codex's
-  command checks, tree-sitter), P1 (Always and saved rules per folder, the tab's switch for edits, Settings list;
-  E3 as the owner chose), P8 (pictures), P7 (model picker and effort), P9 (tokens and the estimated cost, E9), and
-  the `--native-agent` flag is off (the tab is in the menu, marked experimental). M2 is built; it merges after the
-  first milestone, in order.
-- **Native agent M3, sessions and undo** (owner chose M3 next, 2026-12-19, E12; roadmap M3). Each item on its own
-  branch, stacked on M2's. Done: S1 (native sessions in the Sessions list and Ctrl+K, titles), S2's `/sessions`
-  picker and slash menu, S6 (earlier pages), S5 (background shells), S3 (undo and redo; E1: copies of edited files), S4 (the
-  turn's diff), S2's custom commands (E4: Claude Code's folders). M3 is built; it merges after M2, in order.
-- **Native agent M4, subagents, MCP, workers, browser** (roadmap M4). Done: A1 (subagents, Task, `/subagents N`,
-  the Agents panel; E10 as the owner chose). Added A6 (Chrome and Firefox through OpenCode Browse as an MCP
-  server, after A3; the owner chose this over a stopgap, 2026-12-19). Added A7 to A9 (ChatGPT sign-in, owner 2026-12-19:
-  check OpenAI's docs first, then the Responses format and the sign-in). A2 (agent files from Claude Code's folders). A3 (MCP client, E5 as the owner chose: Settings' own list,
-  copied once from OpenCode's local servers when the first native tab opens; a project's `.mcp.json` server shows as
-  "not allowed yet" until `/mcp allow NAME`, kept per folder while its entry stays the same; MCP tools always ask).
-  Left out of A3: HTTP servers (stdio only), and stopping a stuck server from the panel. A4 (Settings › Native agent lists the MCP servers with a switch and
-  Remove, adds one from a command line, copies OpenCode's again, and lists the allowed project servers with
-  Remove; a change reaches a tab with its next session). A6 (Chrome and Firefox through OpenCode Browse, MIT, used as
-  it is: Settings › Native agent has a switch once `browse` is on the path or in `~/.local/bin`; Switch never installs
-  it. The entry runs `browse mcp --tools plain`, so each browser action is its own tool; reading tools (snapshot,
-  screenshot, tabs, status, wait_for, console, network) run unasked, the rest ask. OpenCode's newer `mcp.servers`
-  shape is read too, and an imported Browse gets `--tools plain` unless it chose. A server's own instructions go at
-  the end of its first tool's description). Not checked here, needs his PC: Browse with Chrome and Firefox on
-  Windows, screenshots reaching the model, and `handoff` within the 10-minute call limit; Browse's relay belongs in
-  the N9 memory numbers. A5 (workers: a `run` call of an MCP server whose answer says "started job_…" shows as a job
-  card in the Agents panel, gone with an undone turn; the bridge's state folders include the native MCP list's
-  `WORKERS_STATE_DIR`; the update check reads the native list's bridge like OpenCode's). Left out of A5: state folders
-  set by a project's `.mcp.json` server allowed with `/mcp allow`. A7 (checked: OpenAI's docs open plan usage to
-  open-source apps that run locally, no waitlist; details in docs/NATIVE-CHATGPT-SIGNIN.md). A8 (an endpoint's format can be "OpenAI Responses":
-  `/v1/responses`, `store` off, streamed, the effort as `reasoning`). A9 (Settings › Native agent has "Sign in with ChatGPT":
-  it adds a ChatGPT endpoint in the Responses format, opens OpenAI's sign-in in the browser, registers Switch on the
-  first sign-in, and keeps the tokens in the credential store in pieces, since Windows keeps at most 2560 bytes in one
-  credential; the access token is refreshed two minutes before it ends, one refresh at a time; Sign out ends it at
-  OpenAI too; "Open" shows ChatGPT's usage page). The owner's live example on 2026-12-20 confirmed the loopback
-  callback, the model list, two turns, refresh and revocation. The ID token's
-  signature is not checked (only its nonce; the token came straight from OpenAI over TLS). M4 is built.
-- **Native agent M5, long sessions, in and out, retirement** (roadmap M5). Done: L1 (compaction, as E2 chose:
-  `/compact` and "Compact this conversation" in the tab's menu, and the automatic point of Settings › Handovers, always
-  a compaction in the same session and a quiet one; the summary is written by the handover writer in Settings, with the tab's own model only
-  when no other can, and the session goes on from it in the same file; at the Settings point it lands at once, and on a
-  tab whose cache lasts between turns an automatic one may land from half the point once the tab has been idle for the
-  wait of its endpoint in Settings › Native agent, each endpoint's own: 55, 28 or 30 minutes by format). L9 (WebSearch, as E8 chose: a list of
-  search providers in Settings › Native agent, SearXNG, Brave Search, Tavily or Exa, one used at a time, keys in the
-  credential store; SearXNG answers only once its `settings.yml` lists `json` under `search.formats`; it asks before
-  each search). L7 (docs: `docs/NATIVE-AGENT.md` and the README; OpenCode stays the default and is not
-  removed until the owner says native tabs work as well or better, E7; the wiki is a separate repository and was not
-  updated). L4 (no feature, E6: `crates/agent/examples/convert_opencode` converts the owner's OpenCode
-  history once, through OpenCode's server, dry run by default and `--write` to write; tested on sample rows only, not
-  yet on a real server). Still to do: L8 (his PC). Also done:
-  L5 (WebFetch: one page as text, HTML as Markdown, cut at 100000 characters; it asks first like a command). L6 (skills from Claude Code's
-  folders, `~/.claude/skills/<name>/SKILL.md` and the project's, as E4 chose: the Skill tool lists them and loads one
-  without asking; a project's hides a user's of the same name). L2 (the handover preview's "Open in…" offers "In native agent" once an
-  endpoint has a model: a new native tab in the session's folder sends the handover as its first message; the
-  original session is kept). L3 (each native endpoint's models are writers in the handover dialog, after a consent of their
-  own per endpoint; the remembered OpenCode model that automatic handovers use is left as it was. A native endpoint's
-  model can also be the search-by-meaning model, in Settings › Sessions, under the same ask before anything is
-  sent).
-- **Automatic handover when the tab's account is out of usage** (owner, 2026-12-18). The stale warning's in-place
-  handover has the summary written only by the account the tab runs as (and the one it opens as, if different:
-  `helpers::writer_accounts`). When that account has hit its weekly or session limit, the Haiku summary fails
-  ("Claude did not write the summary on <account>: ... You've hit your weekly limit"), the card says "Handover
-  stopped" and Switch falls back to the dialog. Continuing in place could not work anyway, since the tab itself runs
-  on that account. Instead: when the tab's account is known to be out of usage (the limit reader or the failure's
-  text), skip the in-place try and open the handover dialog with "Hand over to <another account>" preselected, and
-  let that account (or OpenCode, when chosen) write the summary. No failed run, no error card. The dialog's existing
-  account and consent rules stay as they are.
-- **Flaky `blocked` compat recording on 2.1.351** (2026-12-17). Run 50101399223 passed 5/5 only on its second
-  recording; the first read both idle states (`refused`, `closed`) as `unknown` (no input, no send, no mode) while
-  the list and marks read fine. The artifact keeps only the second recording, so the cause is unknown: if it recurs,
-  keep the failed try's recordings and see what the idle screen showed. Seen twice (2026-12-18): run 50078219754
-  (`--only blocked` too) read both idle states the same way on its first try and fine on its second. Both times it was
-  the run's first Claude Code start on a fresh runner; in full runs, where `blocked` is fifth, `refused` read fine.
-  `mode` came back `-` as well, and `mode` reads only the four rows under the cursor, so the cursor was most likely not
-  on the input row (or something stood between it and the footer) for the whole session, not a screen read half
-  drawn: `refused` is snapped after 1.5 s of quiet, and the dialogs in between read fine. A failed try's recordings
-  are now kept beside the final ones (`<script>.try1` in the artifact): on the next occurrence look at its
-  `refused.txt` and `log.txt` (the cursor of each snap).
-- **Windows test that once failed in a full run** (2026-12-17): `run::tests::an_unseen_run_reports_what_a_failing_program_said_and_nothing_for_a_good_one`
-  did not report success for `cmd.exe /d /c echo fine`; the message was not kept, so the cause was never confirmed.
-  The test no longer depends on the 30 s handoff limit and now prints the error: the next failure's message tells
-  whether it was the exit code, a lost exit (after two minutes) or a ConPTY spawn failure.
+- **Brave as a second search service in native tabs** (owner, 2026-12-22). `crates/agent/src/tools/search.rs` has Brave's web
+  search as one of the providers, one used at a time. SearXNG stays first. To add: Brave takes over when SearXNG fails or finds
+  nothing, and a separate tool searches and reads in one step through Brave's LLM context API, for when the model would otherwise
+  fetch several pages. Limit its output (a call returns about 41 KB). On 429 say so and go back to SearXNG. The key is masked in
+  Settings and never logged.
 
-## Logged review findings (not blocking)
+- **Worker jobs through the gateway instead of the workers bridge** (owner, 2026-12-22, "if all well"). First one Sol job as a
+  native subagent, checking: edits in a worktree without repeated questions, a long job, Stop, closing Switch, and whether a
+  read-only review can be enforced. Then all Sol, Astra and Neon jobs (Neon: owner, 2026-12-22). The bridge is switched off for
+  native tabs only when nothing needs it; Claude Code and OpenCode have their own entries, which stay.
 
-Fable review of feature/gate-opencode-workers-bridge at d71ed161, 2026-12-18: the update gate matches OpenCode's
-config per file rather than as OpenCode's merged config, and a hand-edited non-absolute bridge path holds the update
-(with a reason) rather than being resolved; both left as they are.
+- **Spending limits well: six changes** (owner, 2026-12-20). From a study of the owner's own jobs; the full plans with risks and
+  tests are on the owner's PC in `Desktop\temp_claude\usage-guide-2026-12-20` (`SWITCH-IDEAS.md`, `METHOD.md`). In this order:
+  1. **What a job, a session and a branch really used.** A worker's final counter covers its whole session, so a reused session
+     shows many times the job's own use. Show this job, session and branch apart, with fresh input, cached input, output, model
+     and effort, and say when the data are incomplete. Count each response once and only turns this job started.
+     `crates/core/src/bridge.rs:211` `Job::parse`, `:323` `scan_all`; `bridge/log/codex.rs:17` `observe`; `worker_calls.rs:87`
+     `fill`; `workers_tab.rs:866` `detail_facts`, `:977` `draw_details`.
+  2. **One current note per handover.** Part of the first bug and of the Claude tabs' handovers above.
+  3. **Reviews and fixes as one list.** Per change: the findings, their evidence, what the reviewer said to each fix, the reviewed
+     commit; two ready briefs (full review, check of the fixes), and "Resolve disagreement" after two failed passes. A clean
+     reply alone never allows a merge. Needs 1.
+  4. **Suggest a plan and effort before a job starts,** from the usage readings Switch already has; never switch by itself.
+     `crates/core/src/workers.rs:126` `bills`, `:199` `job_effort`; `workers_page.rs`, `usage.rs`, `usage_warnings.rs`.
+  5. **Workers' routine reports in one digest** (about every five minutes); failures, questions and blockers at once. Needs the
+     worker bridge: hiding rows in the app does not stop a turn. No report may get lost, a handover included.
+  6. **"Continue" or "Fresh with a brief"** before a large session goes on, from the last request's size, not the lifetime count.
+     A hint only, and a small fix usually belongs in the same session. Needs 1.
 
-Fable review of feature/stop-opencode-server-on-exit at fc68151b, 2026-12-18 (stopping the server Switch started; paths
-relative to `bins/claude-switch/src/`):
+- **Go over Settings as a whole with the owner** (owner, 2026-12-20): "it probably needs reorganization and redesign." Not to be
+  started alone. Bring an inventory of every page and setting, and a proposal with pictures. To look at: what applies to Claude
+  tabs, OpenCode tabs or native tabs is hard to tell, and Settings › Native agent grows long (endpoints and all providers,
+  search, rules, MCP servers, instructions, skills, waits).
 
-- **Unlikely (low)** — `opencode_chat/link/exit.rs` `stop_started`. Between the identity and work checks and
-  `opencode service stop` there is a gap: the CLI stops whatever `service.json` names when it runs.
-- **Unlikely (low)** — `opencode_chat/link/service.rs` `start_opencode_service`. When the "before" read fails for
-  another reason than "not found", a server another app starts at the same moment can be noted as ours. Note nothing
-  unless the before read failed with "not found".
-- **Unlikely (low)** — `resume_tabs_side.rs` `others_running`. A Switch running on another data folder is not seen.
-- **Likely (low)** — `opencode_chat/link/exit.rs` `STARTED`. Kept in memory only: after an update restart the server
-  is orphaned (the new process never stops it), as it is when a second window started it and closes last.
-- **Unlikely (low)** — `opencode_chat/link/exit.rs`. A start still running at the quit is not noted.
-- **Unlikely (low)** — `opencode_chat/hub.rs:571`. It joins the start thread, which can sit up to 60 s in
-  `opencode service start`; check whether that join is on the quit path.
-- **Unlikely (low)** — `opencode_chat/link/exit.rs` `stop_started`. Only running jobs are asked for, and a 404 or 405
-  job list counts as no jobs.
-- **Unknown (low)** — `opencode_chat/link/exit.rs` `stop_started`. Live check: does a session waiting on a permission
-  prompt or a question show as not idle in `/api/session/active`? If not, the server is stopped under it.
-- **Likely (low)** — `main.rs:294`. The stop's outcome is dropped; add a debug log.
-- **Likely (low)** — `app/events.rs` `finish_exit`. No unit test covers the arm gating (restart, second window,
-  another window running).
+### Claude Code 2.1.332 to 2.1.353
 
-Fable re-check of feature/opencode-worker-jobs at a76d310c, 2026-12-18 (bridge state folders and worker jobs; paths
-relative to the repository):
+What Switch does not handle yet (read 2026-12-20, checked again in the code 2026-12-22; not seen in the running app):
 
-- **Unlikely (low)** — `crates/core/src/bridge/folders.rs` `local_dir`. A junction or symlink on a local drive that
-  points to a network share passes the check. Canonicalize each folder in the scan job and run `local_dir` on the
-  result.
-- **Likely (low)** — `crates/core/src/bridge/folders.rs` `in_project`. Approvals may be under-detected: the owner's
-  `.claude.json` has no non-empty `enabledMcpjsonServers` in 98 projects, and newer Claude Code may keep the choice in
-  `.claude/settings.local.json`. Check with a real approved server.
-- **Unlikely (low)** — `crates/core/src/bridge/folders.rs:281,294`. One `.mcp.json` open under two accounts
-  overwrites itself, because `Folders.read` is keyed by path alone.
-- **Unlikely (low)** — `crates/core/src/bridge/folders.rs:267–271`. Each open project parses the account's whole
-  `.claude.json` again on every change of it.
-- **Unlikely (low)** — `bins/claude-switch/src/bridge_folders.rs:84`. The `looking` flag stays set if `refresh`
-  panics, and the configs are never looked at again; clear it with a guard.
+- **"Blocked by auto mode: Run anyway?" has no card in Chat** (since 2.1.347; since 2.1.353 only when auto mode gives a reason).
+  `attention.rs:238` `screen_permission_prompt` and `view/chat/question/screens.rs` know only "Do you want to…" and "Would you like
+  to…", so the "needs you" mark may be missing too. Record a block with a reason first. Offer once, this session, always.
+- **Code Mode** ran in three of the owner's sessions, though it is documented as off by default: a `REPL` tool, the real calls as
+  rows marked `isVirtual`, and `Poll`. Check Chat for doubled cards, false "may be waiting" and missing edits; show the real calls
+  with the code folded away; add a compatibility script. Such a session resumes only with `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`,
+  which Switch never sets, so resume, account copies and handovers in place fail. Read the `repl-mode` record
+  (`crates/core/src/records.rs:99` only skips it) and set the variable for that launch, or say why it cannot be resumed. Never
+  a default: our study (`research/plan-usage/study-2026-12-14.md`) found up to 36% more use on small file tasks.
+- **"Claude Code's own point" assumes 95% of 1M** (`auto_handover.rs:48`, text in `dialogs/settings.rs:188`); the default window is
+  becoming 400K (since 2.1.334, compacting near 367K). `alias_key` (`auto_handover.rs:1408`) maps `sonnet` to 4.6 and `haiku` to
+  4.5; both are 5.5 now.
+- **Further accounts no longer read `~/.claude` instructions by themselves** (2.1.347). Switch links `CLAUDE.md`, so that works; add
+  `rules` to `crates/core/src/share.rs:15` and warn when the link is broken.
+- **`/changelog`** (2.1.345) is missing from Chat's command list (`view/chat/commands.rs:72`, `builtins.txt:77`).
+- **Worth using,** best first: `claude agents --json --all` (working, blocked or done, and what a session waits for); the `Interrupt`
+  hook (2.1.335); hooks that get the model and the window size (2.1.345); resuming a failed workflow with `p` in `/workflows`
+  (2.1.345); `showNotificationPreviews` (2.1.348); `earlier_results` in `claude -p` output (2.1.353), in case the workers' reader
+  loses answers without it.
 
-Fable review of v0.1.24..a6bdac95, 2026-12-17 (paths relative to `bins/claude-switch/src/`; it did not read
-`opencode_chat/session.rs`, `hub.rs`, `reducer.rs`, `view/chat/submission.rs` or `question/blocked.rs` in full):
+### Native tabs
 
-- **Unlikely (low)** — `resume_tabs_pictures.rs:142–160`, `resume_tabs_disk.rs:65`. One saved picture file removed or
-  changed from outside (antivirus, a cleaner, a partial backup) makes the whole tab snapshot unreadable at start: no
-  tab is offered, text-only ones included. Nothing is deleted. Load the rows and mark only that prompt unavailable.
-- **Unlikely (low)** — `opencode_chat/session/send.rs:880–922`. Take Back on an `UncertainConfirmed` message (a lost
-  POST, absent from inbox and messages) returns the text without asking the server again; if OpenCode registered it
-  late, sending it again (new id) delivers it twice.
-- **Unlikely (low)** — `view/opencode/mod.rs:3008–3018`. An armed handover has no deadline while OpenCode connects:
-  if the server comes up minutes later, the approved prompt is sent then. Add a deadline or a visible "will send when
-  connected" state.
+"Do all items related to native tabs now" (owner, 2026-12-20). Milestones M1 to M5 are merged. What is left:
 
-Same-session compaction review, 2026-12-18 (paths relative to `bins/claude-switch/src/`):
+- **Permissions** ("too many prompts", owner). Stages 1 to 3 are merged (#187, #188).
+  - Still to be confirmed by the owner: that stage 3 ended his two complaints of 2026-12-22, several questions for one long
+    multi-line command, and "Allow for this session" that did not say what it covers.
+  - Stage 4, a better sandbox: branch `feat/better-sandbox`. Auto mode on Windows stays locked until its suite has passed in the
+    test VM.
+  - Stage 5, Reviewed mode: the sandbox first, and a model decides only about what has to leave it; it starts with a phase that
+    only logs. Not started.
+  - A list of sites the sandbox may reach: branch `feat/net-allowlist`.
+- **The interface audit against Claude tabs** (owner, 2026-12-21: "also do audit items properly"): 78 findings. 17 are merged
+  (#184: session lists, search, hiding, details, archive). The numbers below are the audit's.
+  - 25 are built on `native/composer`, not merged: prompt recall and Ctrl+R (6, 7), `/compact`, slash commands, their arguments,
+    pins and shortcuts (8, 20-23), Send turning into Stop under the pointer (18), attaching any file (19), starters, lists and
+    width (24-26), goals (43), paste cards (47, 48), copying (49), suggestions (51); and what happens to running work: closing
+    and restarting (1-3), background messages (4), model changes (27), cost (28), retry status (33), activity (37).
+  - Transcript, 16 not started: what a permission card shows, with diffs (5); actions and times on answers in between (9);
+    detailed timeline (10); subagent rows (11); running and finished times (30, 31); patches and tool details (32); waiting,
+    denied and interrupted calls (34-36); Undo under a prompt (44); "copied" said too early (50); branch after an answer (53);
+    file links and chips (54); pictures from tools (55); who a queued prompt was from (56).
+  - Panels, 13 not started: files of the whole session (16); shells one can look into (17); cost and reasoning (29); goal and limit
+    details (39, 40); from a task to its place (58); tasks after an undo (59); the first panel shown (60); a shell sent to the
+    background (62); background MCP calls (63); recovery of a failed MCP server (64); outputs (65); unfinished work from the
+    tab menu (67).
+  - Larger parts, 7 not started: shell commands from the box (52); Send now (57); a message to a running subagent (61); topics and
+    suggested names (72); related sessions (73); plan mode (76); a compaction point per tab (77).
+  - Left of finding 74: "Open a copy" from a native row in the Sessions list.
+  - Wording: text that still says OpenCode in a native tab, for example `app/pointer.rs:207`, `termapp.rs:523`, `tabs.rs:203`,
+    `switch_update.rs:471`, `view/opencode/mod.rs:75`, `view/opencode/asks/layout.rs:63`. A last sweep before the release.
+- **Pictures through the gateway, and models that take none:** #186.
+- **Remote mode: native tabs from the phone** (owner, 2026-12-22: "start remote mode work. in stages so it's usable in all new
+  releases with more and more features."). Off by default, one switch in Settings › Remote; with it off nothing listens. It
+  listens on 127.0.0.1 only and is reached through the owner's Cloudflare Access, whose token Switch checks on every route. Each
+  stage is a branch of its own and usable alone:
+  - R1 read only: the native tabs, live (written on `feat/remote-r1`, not reviewed).
+  - R2 steer: send, queue, Take back, Stop. After `native/composer`.
+  - R3 approve: questions, permission cards, modes, sandbox and network.
+  - R4 controls: model, effort, slash commands, goals, rename, close, details.
+  - R5 conversation: undo, redo, clear, handover, compaction.
+  - R6 panels: subagents, jobs, shells, file changes and diffs with comments. After the audit's transcript part.
+  - R7 attachments: pictures and files. After R2.
+  - R8 opening: new tabs, sessions, copies, worktrees. After R4.
+- **Memory round, for the stable version** (owner, 2026-12-20: "leave optimizations for stable"). The list and how to measure are in
+  `docs/OPENCODE-BORROW.md`: A is done, C was built and taken out again, B, H, E, D, I, G, K, J, F, L and N are left. Look at each
+  again first: tool upgrades, goals and long turns have changed the same files since.
+- **For the owner's PC:** the memory comparison (N9 and L8; steps in `docs/NATIVE-AGENT-PLAN.md`, section 7), Browse with Chrome and
+  Firefox on Windows, and the one-off conversion of the old OpenCode history (`crates/agent/examples/convert_opencode`, a dry run
+  unless `--write` is given; tried on sample rows only).
+- **Remove the OpenCode tabs** after the owner's next good trial of native tabs. `opencode_chat` is about 34,000 lines. The pane
+  `view/opencode` stays, with a neutral name, and so does the converter for old sessions; run the conversion above first.
 
-- **Unlikely (low)** — `handover_in_place.rs` `in_place_compacted`, `view/chat/in_place.rs` Prompt arm. The moved floor can give a false skip ("another message is already in progress") if Claude Code's own command record for `/compact` is read one poll after the boundary; check against a real transcript.
-- **Unlikely (low)** — `view/chat/in_place.rs` `late_compact_tick`. It sets `auto.ask = false` even when the ask came from an AskUser decision, not the timeout; it is set again on the next decision.
-- **Unlikely (low)** — `auto_handover.rs` `late_compact`. It stays set after a `/compact` error or Esc until the next compaction, session change or relaunch, and keeps the tab polled meanwhile.
-- **Unlikely (low)** — `view/chat/in_place.rs` compact Prompt arm. A minimized window holds the continue message until it is restored, possibly hours later; consider skipping it after a long hold.
-- **Owner's choice** — `handover_in_place.rs` `in_place_compacted`. The accepted idle offer also sends "Continue where you left off" though the agent had finished its turn; worth a look in use.
-
-### v0.1.27 release review, 2026-12-17
-
-- `account_copy.rs:306,378–390,463–493`, `delete.rs:515–522` — A write to the running copy during adoption can fail the final stamp check. Switch warns and keeps the original as a duplicate without retrying deletion.
-- `actions.rs:1109–1139`, `delete.rs:886–897,932–945` — The pre-existing “Open a copy, then delete the original…” flow can delete the original without checking that the copy contains the full conversation.
-- `view/chat/clipboard.rs:186–188`, `opencode_chat/types.rs:135–153`, `opencode_chat/link/sse.rs:19–20,106–107`, `opencode_chat/hub.rs:1564–1569` — Six pictures of about 17 MiB each pass both size checks, but their base64 echo exceeds the 128 MiB SSE frame limit and disconnects the shared OpenCode connection.
-- `opencode_chat/session/reducer.rs:255–264,1367–1397`, `crates/core/src/transcript.rs:121–159` — Loading many pictures can accumulate spill files without a combined limit on disk space or open handles.
-- `view/opencode/composer/pictures.rs:199–202,295–300` — If the preview queue fills between clipboard decoding and PNG
-  preparation, the accepted picture fails for good and must be pasted again (the restored-thumbnail retry does not cover it).
-- `view/opencode/composer.rs:1615`, `view/opencode/mod.rs:1829–1831`, `opencode_chat/session.rs:2336–2339` — Sending a paste
-  card of only whitespace clears it from the box, and the worker acknowledges it without sending or returning it.
-- `opencode_chat/session/ancestry.rs:45,67–73,79–80,117–118` — Leaving a child conversation before its nested child's lookup
-  completes, then reopening it, can keep an unverified cached edge and bring back a blank "Subagent" row.
-Tab activity marks review, 2026-12-17 (paths relative to `bins/claude-switch/src/`):
-
-- **Unlikely (low)** — `app/events.rs:176–178`, `dialogs/settings/peek.rs:58–60`, `dialogs/settings/pages.rs:298–299`.
-  Holding Space in Settings (Peek) with a working tab under the pill: once the fade settles Peek counts as uncovered,
-  and mark-only draws paint over the pill (y 50–82 vs marks 55–71). Include the pill's bounds in overlay coverage.
-- **Unlikely (low)** — `app/events.rs:165–171`, `termapp/paint.rs:52–62`. A mark-only frame delivered just after a
-  cursor blink deadline composes inside the mark clip, so that blink does not reach the cursor pixels. Re-request the
-  retained animation regions when it happens.
-
-OpenCode panel review, 2026-12-17 (paths relative to `bins/claude-switch/src/`):
-
-- **Unlikely (low)** — `view/opencode/panel.rs:647–662`. In a window short enough for the whole panel to scroll,
-  scroll until the tabs are visible. If Magic Context disappears, the tabs can jump out of view and leave you
-  partway down the card list.
-
-OpenCode paste card review, 2026-12-17 (paths relative to `bins/claude-switch/src/`):
-
-- **Unlikely** — `resume_tabs.rs:654`. A deliberately malformed local tab save can list as many revealed
-  paste spans as the draft has bytes, so restoring it allocates more than needed.
-- **Unlikely** — `opencode_chat_tab.rs:984`. The optional HTML clipboard read can still retry for up to 100 ms if
-  the clipboard becomes busy right after the plain-text read succeeded.
-"Open as…" review, 2026-12-17 (paths relative to `crates/core/src/`):
-
-- **Unlikely (safe)** — `duplicates.rs:494–512`. The copy check's message digest includes metadata such as
-  `requestSessionId`; an older background-fork recording shows that field changing. If Claude Code's CLI
-  `--fork-session` does the same, "Copy and continue" always keeps the original (with its warning) instead
-  of recycling it. Normalise more fields only after a real recording confirms what a fork changes.
-
-v0.1.26 release re-check, 2026-12-17 (paths relative to `bins/claude-switch/src/`):
-
-- **Unlikely (high)** — `view/opencode/mod.rs:2194–2209,369–385,2527–2532`, `view/opencode/revert.rs:558–570`. Open Undo in the
-  root conversation, then open a subagent from the Agents panel: the panel's press now runs before Undo's outside-click
-  dismissal, so the confirmation stays up, and after its delay pressing `1` can still restore the parent's files from the
-  child view. The confirmation stays visible; the sequence is uncommon. (Astra and Neon.)
-- **Unlikely (medium)** — `view/chat/input.rs:701–719,986–1023`, `view/chat/question.rs:3068–3102`. In a mixed Claude question
-  form, focus an editable answer field, then select text in another question's preview: the preview press keeps the
-  field's focus, which takes Ctrl+C before the preview copy. (Astra.)
-- **Unlikely (medium)** — `opencode_chat/session.rs:763–778,3161–3169`, `session/reducer.rs:311–325`. A shell left "running" in
-  interrupted history shows as stopped while the session is broken, but starting another turn removes that override and
-  the stale shell can show as running again until the server corrects its record. (Astra.)
-
-Second re-check, 2026-12-17. Line numbers refer to the reviewed revision.
-
-- **Fixed** — `opencode_chat/session/reducer.rs:848–859,1052–1064,1354–1363`. A replacement
-  snapshot could assign a different server message to the same local offset. The reducer
-  resets the rows and ID map together when offsets change owners, even for identical text.
-- **Fixed** — `resume_tabs.rs:580–586,2345–2362,2627`. Choosing Terminal at startup for a
-  saved native chat lost request acknowledgements on the return to Chat. The terminal
-  now keeps the saved session and acknowledgements through lookup and launch.
-
-Re-check, 2026-12-17. Line numbers refer to the reviewed revision.
-
-- **Fixed** — `attention.rs:101–124,192–199`. Viewing a marked tab during a disconnected sync
-  cleared the mark while leaving the request unseen. Clearing a visible mark now acknowledges
-  the known requests even while the server temporarily hides the cards.
-- **Fixed** — `attention.rs:591–595`, `resume_tabs.rs:616–624`. Switching to Terminal and back,
-  then leaving before pending requests reloaded, could repeat a toast. The tab and its saved
-  terminal row now retain request acknowledgements for the same session.
-
-Astra review, 2026-12-17. All three fixed in this branch. Line numbers refer to the reviewed revision.
-
-- **Fixed** — `attention.rs:74,93–100`. Starting a parent turn cleared the mark for an unseen
-  child request. Its unchanged ID prevented a second notice. The mark now stays until seen or settled.
-- **Fixed** — `view/opencode/mod.rs:659–660`, `opencode_chat_tab.rs:1061–1067,1104–1111`.
-  A paint timer due just before a hub wake could drain the status before attention saw it.
-  The timer leaves queued updates for the hub wake.
-- **Fixed** — `opencode_chat/session.rs:1953–1956,3044–3058`. A run starting and finishing
-  during one buffered sync replay left the turn number unchanged. Each transition to running
-  now advances it, including those inside replay.
-
-Paths are relative to `bins/claude-switch/src/`.
-
-- **Unlikely (medium)** — `opencode_chat/session/asks.rs:333,366`, `view/opencode/asks.rs:645–679,711–722`.
-  A child request arrives after its list read started and the user starts typing an answer before the
-  older, empty list reply lands: the worker keeps the request but publishes the stale absence, so the view
-  settles the draft as closed and recreates an empty field. The answer stays in Review unfinished work, but
-  editing is interrupted. Needs a slow list reply.
-- **Unlikely** — `opencode_chat/session/ancestry.rs`. Open a task outside the
-  listed child pages and lose its session lookup. If the transcript link
-  stays unchanged, the row can show Unknown until another listing confirms
-  it or the next sync retries it. Failed lookups are shared for one sync.
-- **Unlikely** — `opencode_chat/session/ancestry.rs:94–96`. One sync allows at
-  most 8,192 ancestry lookups; past that, further unverified task links wait
-  for another listing or the next sync and show Unknown meanwhile.
-- **Unlikely** — `opencode_chat/session/child_reads.rs`. Open a tree with more
-  than 512 settled children while every root history request fails. Trimming
-  waits for sync to finish so buffered events and unseen task links stay safe.
-  The tab can keep extra history until a successful sync.
-- **Unlikely** — `opencode_chat/session/child_reads.rs`. Disconnect repeatedly
-  before the next root page arrives. Each sync starts with the first page,
-  so later branches may never be discovered on a persistently unstable link.
-- **Unlikely** — `opencode_chat/session/children.rs`. If a previously empty child
-  gains a grandchild while disconnected without a change in `time.updated`,
-  reconnect can reuse the old empty lookup and miss the new descendant.
-
-- **High, unlikely** — `opencode_chat/session.rs` and `opencode_chat/session/asks.rs`.
-  Keep a child transcript open and reconnect to a replacement database that reuses
-  both the root and child IDs but changes their parent relationship. The reader
-  can request history using the previous connection's confirmed ancestry. The same
-  retained membership can route a new permission or question to the old tab. Reconfirm
-  the chain before resuming the reader or routing requests on a replacement server.
-- **Medium** — `view/ui/rows/compact.rs` and `opencode_chat/session/reducer.rs`.
-  Open history with a synthetic subagent result on the newest page and its launch
-  on an older page. Compact suppresses the result even though the agent row is
-  missing. Preserve the child ID through projection to suppress only matched results.
-
-- **High** — `view/chat/question/stream_card.rs:276–297`, `view/chat/question.rs:1078–1089`.
-  A JSON question first drawn from the request remaps selections when the transcript arrives,
-  but keyboard focus keeps its numeric index. Enter can choose a different option only if the
-  sources order the options differently and an option already has focus.
-  (found 2026-12-16 in the PR #85 review)
-- **High** — `fieldmouse.rs:398–418`, `view/chat/input.rs:843–849`. Open the edit menu on
-  question A, then choose Paste after Claude withdraws A and shows B. The menu remembers only
-  the field index, so it edits B even during cooldown. This requires replacement while the menu
-  is open.
-  (found 2026-12-16 in the PR #85 review)
-- **High** — `view/chat/question/stream_card.rs:427–439, 525–531`. Only a successful submit
-  clears the shared field. The next JSON request can inherit text if Claude cancels the previous
-  request while the user is editing a single answer or denial. Predates #85.
-  (found 2026-12-16 in the PR #85 review)
-- **Medium** — `view/chat/question/screens.rs:1142–1147`, `view/chat/question.rs:1444–1447`.
-  A custom answer can stall on a screen-only Claude Code 2.1.340 single-choice page ending in
-  “Type something else”, as in `ask340_form_page2.ansi`. The notes vector lacks that row's
-  index, so echo verification fails and Enter never follows. Predates #85.
-  (found 2026-12-16 in the PR #85 review)
-- **Medium** — `view/chat/question.rs:3102–3104, 3121–3124`, `view/chat/input.rs:686–688`.
-  Enter on the keyboard-focused “Open terminal” button moves focus to the drawer. A repeat can
-  answer the highlighted choice if the user holds Enter through the repeat delay.
-  (found 2026-12-16 in the PR #85 review)
-- **Medium** — `fieldmouse.rs:377`, `app.rs:421, 624`, `termfind.rs:544`. With Chat search
-  focused, right-click a card field and choose Paste: later typing still edits the search query
-  and Enter moves between matches. Needs search to stay focused and a right-click before any
-  left-click on the field. Predates the card focus fix.
-  (found 2026-12-16 in the card focus re-check)
-- **Medium** — `view/chat/drawer_panes.rs:65–78`, `view/chat/input.rs:694, 794, 967`. If Claude
-  takes over a focused split-shell drawer and the user right-clicks a card field first, the
-  shell's keyboard hold stays on, and typing and Enter are swallowed until a left-click. Needs
-  that takeover followed at once by the context menu. Predates the card focus fix.
-  (found 2026-12-16 in the card focus re-check)
-- **Medium** — `view/ui.rs:819–821`, `app/events.rs:105–114`, `opencode_chat_tab.rs:1053–1055`.
-  If a hidden OpenCode tab changes title while the displayed chat glides, a tab-strip-only repaint
-  advances the scroll offset and rebuilds hit targets without redrawing the transcript. A click
-  in the brief interval before the next full repaint can hit another row.
-  (found 2026-12-16 in the chat-motion review)
-- **Medium** — `view/ui/motion.rs:281–286`, `view/preview.rs:1463–1474, 1487–1495`. With the
-  reader scrolled far up, each appended chunk still requests selection geometry. For very large,
-  fast answers this can trigger extra exact Markdown layout and evict visible entries from the
-  renderer cache.
-  (found 2026-12-16 in the chat-motion review)
-- **Medium** — `view/ui/paint/opencode_trial_tests.rs:867–875`. The 2,000-item frame test now
-  compares against 200 items (3× limit, 2 s backstop) instead of a fixed 100 ms ceiling, so CI
-  speed no longer fails it. It still catches full-history painting and lost text reuse, but not
-  a cheap extra scan of every item, nor a slowdown that hits both sizes equally.
-  (found 2026-12-16 in the CI timing tests review)
-- **Medium** — `view/ui/select.rs:197–216`, `view/opencode/mod.rs:1978–1991`. A right-click near
-  the edge of a sent message during its 130 ms entrance uses the settled geometry, so its menu can
-  act on the neighbouring message. Needs a right-click within the six-pixel rise in that window.
-  (found 2026-12-16 in the chat-motion re-check)
-- **High, theoretical** — `resume_tabs.rs:2581–2589`, `opencode_tab.rs:41–46, 89–97`. A legacy
-  folder-only OpenCode tab restored against a server with no matching session starts fresh with
-  `Start::Fresh`, which skips the server-replacement confirm. A real replacement also needs a
-  version mismatch with the installed CLI.
-  (found 2026-12-16 in the v0.1.25 release review)
-- **High, theoretical** — `opencode_chat/session.rs:743–751`, `opencode_chat/session/tools.rs:956–965`,
-  `view/opencode/mod.rs:945–951`. Retry notices show the provider's error text word for word, so a
-  credential would show if a provider or gateway ever put one in an error message.
-  (found 2026-12-16 in the v0.1.25 release review)
-- **Medium** — `opencode_chat_tab.rs:565–571`, `app.rs:421–445`, `termfind.rs:448–457, 537–558`.
-  With terminal Find focused, switching the tab to Chat leaves Find taking the typing and Enter
-  while hidden. Needs a switch to Chat without closing Find first.
-  (found 2026-12-16 in the v0.1.25 release review)
-- **Medium** — `app.rs:890–894`, `termapp.rs:331–346`, `view/mod.rs:936–939, 1024–1028`. Ctrl+Tab
-  while dragging the terminal/transcript divider skips the release, so the shared divider stays
-  grabbed and later pointer movement resizes it. Needs a tab switch mid-drag.
-  (found 2026-12-16 in the mouse-release review)
-- **Medium** — `app.rs:895–899`, `fieldmouse.rs:296–311`, `view/chat/input.rs:837–849`. Selecting a
-  card's answer text, switching tabs by keyboard and releasing over a matching card field in
-  another Claude tab carries the drag into that field. Needs two such cards and a mid-press switch.
-  (found 2026-12-16 in the mouse-release review)
-- **Medium** — `term.rs:124, 345–359`, `termapp.rs:798, 863–874`. Terminal mouse reporting tracks
-  one held button: pressing a second button before releasing the first can make a TUI miss a
-  release. Predates v0.1.25.
-  (found 2026-12-16 in the mouse-release review)
-- **Medium** — `opencode_chat/hub.rs:630–641, 1259–1276`. Reads from tabs closed while loading
-  share the connection's cancel handle, so on a slow server they can keep using workers. The queue
-  stays bounded.
-  (found 2026-12-16 in the history-retry review)
-- **Medium** — `opencode_chat/session.rs:517–542, 572–580`, `view/opencode/mod.rs:1066–1085`. After
-  a disconnect during a turn, a reconnect whose history keeps failing leaves the old Working state
-  (and its pulse) on, as the end event waits for the sync.
-  (found 2026-12-16 in the history-retry review)
-- **Medium** — `opencode_chat/session.rs:1095–1110`. Any HTTP 404 on an established session is
-  taken as "deleted", even without OpenCode's error tag; Retry recovers. Switch talks to a verified
-  loopback server with proxies off, so a stray 404 is unlikely.
-  (found 2026-12-16 in the history-retry re-check)
-- **Medium** — `tabcontrols.rs:104–105`, `opencode_chat_tab.rs:837–845, 875–885`. Open in terminal
-  from a background tab whose session was deleted starts a fresh terminal without showing the
-  explanation, which sits in the unseen chat.
-  (found 2026-12-16 in the history-retry re-check)
-- **Medium, theoretical** — `opencode_chat/session.rs:1308–1315`, `opencode_chat/session/reducer.rs:788–813`.
-  The first sync checks that history has readable messages; later refreshes do not, so a
-  malformed non-empty reply could clear the shown history.
-  (found 2026-12-16 in the history-retry re-check)
-- **High, theoretical** — `crates/opencode/src/lib.rs:57–64` (repository root),
-  `opencode_chat/link/service.rs:443–451`, `opencode_chat/link/http.rs:848–865`,
-  `view/opencode/composer.rs:1617–1626`. A failed server start shows the start of its stderr in
-  the banner, cleaned of control characters but not of credentials. No sign that OpenCode prints
-  any there.
-  (found 2026-12-16 in the v0.1.25 broad review, Astra)
-- **Medium** — `opencode_chat/session.rs:690–695, 1095–1110`, `opencode_chat_tab.rs:599–602`,
-  `view/opencode/composer.rs:1660–1666`. A session deleted by another client while shown: the
-  live delete event sets Idle and a notice but not `session_missing`, so sending and Terminal stay
-  available on the deleted id until a 404 arrives.
-  (found 2026-12-16 in the v0.1.25 broad review, Astra)
-- **Medium** — `opencode_chat/hub.rs:612–622, 649–656, 712–729, 783`, `view/opencode/composer.rs:1617–1645`.
-  A server stopped for good after a connection leaves every chat reconnecting as `Lost`, with no
-  Start OpenCode button; new chats inherit it. Closing the chats or starting the server elsewhere
-  recovers.
-  (found 2026-12-16 in the v0.1.25 broad review, Astra)
-- **Medium** — `view/opencode/composer.rs:1646–1657`, `opencode_chat_tab.rs:823–836, 1197`. "Open
-  in terminal" on an unsupported server does nothing in a fresh chat that has no session id yet.
-  (found 2026-12-16 in the v0.1.25 broad review, Astra)
-- **Medium** — `view/attach.rs:156–192`, `opencode_chat_tab.rs:569–578, 673–695`. A file dropped
-  on an OpenCode tab just switched to Chat, while it is still picking or attaching, is pasted into
-  the hidden OpenCode terminal or split shell. Only in that short in-between state.
-  (found 2026-12-16 in the v0.1.25 broad review, Neon)
-- **Medium** — `panes.rs:327–329, 432–468, 559–564`, `actions.rs:1904–1907`,
-  `opencode_chat_tab.rs:569–578, 688–695`. A split OpenCode terminal tab switched to Chat still
-  offers Next pane and Close pane until attaching ends: Next pane focuses hidden panes, Close pane
-  can close a hidden idle shell. Needs a split OpenCode tab and a pane command in that window.
-  (found 2026-12-16 in the v0.1.25 broad review, Neon)
-- **Medium** — `view/opencode/mod.rs:2573–2596`, `view/opencode/composer.rs:1496–1527`,
-  `view/opencode/slash.rs:121–153`. A handover into OpenCode chat whose text starts with a known
-  `/command` is left unsent in the box with no notice. Handover texts start with prose.
-  (found 2026-12-16 in the v0.1.25 broad review, Neon)
-- **Medium** — `resume_tabs.rs:591, 2563–2574`. Two restore rows for the same OpenCode session, one
-  lookup failing first, and the restored terminal switching to another session before the retry:
-  duplicate detection can then focus that terminal. Predates #96.
-  (found 2026-12-16 in the session-pick review)
-- **Medium** — `view/opencode/asks/draw.rs:217–220`. A subagent title too long for the 900-point
-  column keeps both approvals disabled, even after widening; Reject still works. Needs an unusually
-  long title or a narrow pane.
-  (found 2026-12-16 in the queued-message review)
-- **Medium** — `tools/opencode-record/compat.py:167–173, 195–205`. A force-killed compatibility run
-  leaves its scratch folder and `.running` marker, which later pruning never removes. Normal exits
-  and exceptions clean up.
-  (found 2026-12-16 in the OpenCode compatibility check review)
-
-## Owner's live checks (released in 0.1.17, not yet seen)
-
-Each was built and tested offline (tests, recorded screens, pictures) but never seen in the running
-app against a real Claude Code. One line each: what to look at. `recorder compat` marks a recording.
-
-- **Antigravity job output on the Workers tab** (#57, merged after 0.1.23, so not in it; owner, 2026-12-14: 0.1.23
-  still shows "No readable output." for a running `agy-carbon-edit` job): in the next release, open a running and a
-  finished Antigravity job and look for messages, tool calls, command output and the final answer.
-New since 0.1.16 (today's builders and the old "Owed before the next release"):
-- Jump lines: tooltip with the first line, hover, click scrolls, the dotted top mark loading earlier pages until a message shows.
-- Model chip right after `/clear` in a terminal tab shows the model again (banner re-read).
-- `recorder compat`: one run confirming `record::end_tree` leaves no stray processes; the BLOCKED reminder release (a message queued into a reminder's turn that ends BLOCKED is not released before the screen settles, no extra reminder).
-- A real waiting agent holds a goal reminder, and holds a new-tab automatic handover until it ends.
-- A workflow run killed mid-way turns Unknown; a long agent step (no journal change for minutes, still alive) stays Running.
-- Sending while a turn runs, after the gate's decision is reused within a tick: goes in mid-turn, once, where the transcript has it.
-- Two tabs on one session: a manual and an automatic handover each; the progress card moves to the target tab.
-- An update restart with two windows open: the slow exit case and "reopen Never"; ended tabs reopen, then change "Restart to update" to "End the Claude Code sessions in your tabs (they reopen after the update)".
-- A JSON tab lists and publishes with the claude-artifacts tools; note whether its first turn feels slower.
-- The new screens: Workers page, helper questions and Settings rows, Chat search, the MCP list, the search-summary strip.
-- A real run of each helper test call (OpenCode, `workers.mjs list` and `test`) and a Haiku-written handover.
-- A live handover and an account switch under the new delete rules (originals to the Recycle Bin only once verified and covered).
-- `/mcp` from Chat and a multi-line `/compact`.
-- `/switch-compact` and the Handover chip: the original is deleted afterwards.
-- A handover across accounts from the CLI.
-- The Codex and ChatGPT buttons for real: the ChatGPT app takes `codex://new` `prompt` and `path`; a Codex installed only through npm.
-- Two real updater processes racing (only the in-process lock test exists).
-- A window older than its file: the refusal notice for a handover request of another protocol version (B7).
-
-Chat (redesign and questions):
-- Redesign: the banner on the empty state, real edit patch line numbers, "Run in background" on the working line, queued messages and Send now, a card scrolled under its pinned foot; start with the subagent permission card in a short window, two identical queued drafts, Stop held while a turn ends.
-- A form built from the transcript (tabs, Submit) and the rewind choices card.
-- Question previews (`preview`, `preview-form` recorded several times: does the transcript hold the call while the question waits) and the card's previews in the app, both ways.
-- A short finding then a four-question form in one turn: while the transcript lags, the finding and all tabs in Chat, answer through the review, the finding shown once when the transcript catches up.
-- Incoming session messages, Monitor events and task notifications as expandable lines.
-- Pictures: paste and remove large screenshots, close a tab during handoff, restore after an Office copy; `recorder compat` the two-picture `queued` script.
-- Alt+V image attach and pasted paths in a real CLI session.
-- Send during a turn (`queued` script) goes in mid-turn and shows where the transcript has it.
-- White selection bar: selection colour in a real session, Shift+drag when Claude Code reports the mouse.
-
-Goals and handovers:
-- Goal kept by Switch end to end (the list in DESIGN.md "A goal kept by Switch"): reminder as one message, "Goal · 2 of 5", MET and BLOCKED as Claude really writes them, the limit, own message, Stop, terminal typing, Resume, open cards, background agents and shells, hidden tab, handovers in place, new tab, automatic and `/switch-compact`, restart paused; `recorder compat` `/btw` and task notifications.
-- `recorder compat long-paste` at 50,000 and 100,000 units (sets `IN_PLACE_INLINE`, now 100,000, and the echo wait); a message ending in `\`.
-- A long handover in the same tab, manual and automatic: manual No before repaint, the Read pending, an Ink-wrapped path in a narrow terminal.
-- Handover rename cases (`screen-1795900378252`, `screen-1795902032054`), hidden tab, both layouts, the warning dot clearing.
-- Automatic handover with the `agent` trigger: a real run end to end, whether an interactive tab asks to trust `--settings` hooks, how Chat shows the hook line and the stop; `recorder compat` F64 (hooks in exec form by version), F66 (one of two parallel calls stopped), F20 (interrupt before any answer), W2-N2 (`/exit` over the suggestion list), hooks inside a subagent; whether Claude Code keeps a background shell across `/resume`.
-- A 500K configured window on a model whose transcript omits `[1m]` trips at the configured threshold; with `CLAUDE_CODE_DISABLE_1M_CONTEXT=true` it trips at 190K, or waits for 475K past 200K.
-- Further account: Resume in the desktop app with its window closed and open; memory saves in a new, resumed and restored tab with no prompt; `recorder compat` `memory-write` and `symlink-write`.
-
-Agents, workflows, panes:
-- Subagent states: background running, finished and stopped from the list (`stoppedByUser` or no mark), foreground finished and Esc'd, a closed session reopened.
-- A named agent's placeholder gives its name, not its type (`recorder compat`).
-- Waiting state and Ultracode workflow rows during a live run.
-- Workers tab: first scan of a full folder, live output, Cancel on a real job.
-- Branch button, tab and mark.
-- Find in the terminal; panes reopened with tabs; panes in Chat's drawer with a real shell and Claude Code.
-- `/permissions` › Recently blocked: `recorder compat` at about 40 and 26 columns and 5 rows, marked and not, mid-turn, an unapprovable call and the dialog-only states listed in DESIGN.md; then decide whether the card reads hidden calls.
-
-Memory, CPU, sessions, first checks:
-- Switch's CPU and memory against the desktop app in the same states (idle, streaming, minimised).
-- Task Manager before and after an idle trim; a sleeping tab shown again with a draft; `/exit` readable in the slash menu.
-- Name suggestions against live Claude (an explicitly authorised smoke test).
-- Items 7, 10, 11 (empty prompt and slash echo, picture send), 2 (desktop launch through the package alias), 17 (Stop via the shell manager), 21 (`--name`), 19 (installer PATH task), and the 0.1.0 guesses (comment field after Tab, permission phrases, Edit paths, /model picker, menu footers, Ctrl+B hint, paste echo within 2 s, two windows and the pipe).
-- JSON tabs in real use (docs/JSON-MODE.md, "Left after this build", holds the rest).
-
-- Pieces list (batch 4): `claude mcp list`'s output format against real Claude Code (Settings › Claude Code › Status › Check); one real Remove, Add to every account and `alwaysLoad` change on a test server, then Claude Code still lists it; the pieces rows on this PC (desktop version from its folder, node and codex `--version`); Copy output on the Workers tab and the account colour dots; the installer repair step on the next release runner; the publish script's `gh api -i rate_limit` in CI.
-- MCP parts not built without a live run: turning a server off per folder, and the per-tab "Artifacts tools" switch (one logged run to pick `--disallowedTools` or the connector setting).
-
-- MCP "Load its tools" change on a test server (Claude Code takes the temporary `<name>-switch-change` entry and the re-add), and Restore after a deliberately interrupted change.
-- The four connector states' wording in a JSON tab with a real connector that needs sign-in.
-- Restart to update with an idle Claude tab running a background shell (it waits and names the reason).
-
-## Parked by the owner (2026-12-07)
+## Parked by the owner
 
 - A Claude Code version chip (owner, 2026-12-13: deferred): in the status bar, "Claude Code 2.1.340 ✓" when up to date and checked, "2.1.340 · 2.1.346 waiting ⚠" when a newer version failed the daily check (tooltip names what Chat cannot read and the issue; a click opens it), "2.1.346 (not checked) ⚠" when installed outside Switch; small and grey when all is well.
 - Drop Chat over the terminal: not now; revisit once JSON mode is the default and runs the CLI's MCP tasks as well as the terminal.
-- Settings as in-window pages, then the toolkit's theme cards: deferred past this release (every page inline first, then `settings::Form::inline` with `show_as_theme_cards`).
-- The `fixed | agent` automatic handover setting: kept (owner, 2026-12-14), with "Chosen by the agent" as the default.
+- Settings as in-window pages, then the toolkit's theme cards: deferred (every page inline first, then `settings::Form::inline` with `show_as_theme_cards`).
 - Memory idea 3, restart a long-lived idle tab by size (RAM, not tokens): parked for later (owner, 2026-12-14: still parked).
-- 32. Font choices (interface, conversation, terminal and code fonts with sizes): deferred past this release; needs toolkit work first (rows CS16 and CS17 of markdown-shared-rs's roadmap).
-- 62. Dark outline on dim glyphs in a translucent terminal: stays parked (app side done); needs the toolkit's uniform default background under `BackgroundOpacity` (row CS26 of markdown-shared-rs's roadmap).
+- 32. Font choices (interface, conversation, terminal and code fonts with sizes): needs toolkit work first (rows CS16 and CS17 of markdown-shared-rs's roadmap).
+- 62. Dark outline on dim glyphs in a translucent terminal: app side done; needs the toolkit's uniform default background under `BackgroundOpacity` (row CS26 of markdown-shared-rs's roadmap).
+- Turning an MCP server off per folder, and an "Artifacts tools" switch per tab: not built; needs one logged run of Claude Code first, to pick `--disallowedTools` or the connector setting.
 
 ## Belongs elsewhere
 
@@ -676,6 +270,32 @@ Memory, CPU, sessions, first checks:
 
 ## Completed follow-ups
 
+- **This list checked against the code** (2026-12-22, at 562bfffc). Finished entries were moved here, shortened. The section
+  "Logged review findings" is closed: seven were already fixed, ten are faults a user can still meet and are now under
+  "Open", and the other 69 were dropped (OpenCode tabs only, unlikely, cosmetic or missing tests). The full text is in
+  `git show 562bfffc:docs/TODO.md`.
+- **"Owner's live checks" of 0.1.17 closed** (2026-12-22). The list held what had been built and tested offline but not seen in
+  the running app. It has been in every release since, but its points were never ticked off one by one. The text is in the same
+  revision.
+- **Native tabs: a long turn that fills the model's window** (#174, 2026-12-20). The conversation is compacted in the middle of the
+  turn and the turn goes on.
+- **Native agent milestones M1 to M5 merged** (December 2026; `docs/NATIVE-AGENT-ROADMAP.md`). M1: the tab, its tools,
+  history, keys and handover in place. M2: tasks, steering, questions, saved rules, pictures, model picker, cost. M3: sessions,
+  undo and redo, the turn's diff, background shells, custom commands. M4: subagents, agent files, MCP servers, workers, Browse,
+  the Responses format and the ChatGPT sign-in (tried live by the owner). M5: compaction, handover into and out of native tabs,
+  search and reading of web pages, skills. What only the owner's PC can show is under "Open", "Native tabs". The wiki was not
+  updated.
+- **Research on OpenCode and our own optimizations** (Fable, 2026-12-20). What came out of it is in `docs/OPENCODE-BORROW.md`.
+- **Antigravity job output on the Workers tab** (#57, `crates/core/src/bridge/log/agy.rs`): messages, tool calls, command output and
+  the final answer.
+- **The `fixed | agent` automatic handover setting stays** (owner, 2026-12-14), with "Chosen by the agent" as the default.
+- **A model without a saved context window made subagents fail within seconds** (owner, 2026-12-22; closed the same day, #194). A
+  subagent whose window is not known and too small as assumed is refused at once and says where to set it; a tab shows a note. A
+  changed window reaches open tabs and their subagents.
+- **Model lists of the endpoints kept fresh** (#194, 2026-12-22): read at the start and when the model menu opens on an old list.
+- **A save that ends can undo another window's endpoint change** (2026-12-22). Edits made while a save runs are carried
+  over with the same field-by-field merge as the save itself. A field another window changed meanwhile keeps that
+  window's value, and the window says so.
 - **Native agent: the gateway session header** (owner, 2026-12-19; closed 2026-12-22). Every native
   session sends `model-gateway-session` with its id. Continuation measured for Claude and Antigravity models
   on claude-workers pull request 69: `docs/NATIVE-AGENT.md`, "Through claude-workers' gateway".
@@ -1410,7 +1030,7 @@ Memory, CPU, sessions, first checks:
   post in read-only jobs.
 - **Raise Switch's toolkit pin** (2026-12-06, `feat/toolkit-adopt`): pinned to `010ac7e`;
   `$reviewedGit` and THIRD-PARTY-NOTICES updated; `updater::Guarded` adopted and the `.lck` added
-  to the uninstall list. The rows taken are in `docs/toolkit-suggestions-2026-12.md`.
+  to the uninstall list.
   Raised again to `6aef65e` (2026-12-08): the window host's Linux shadow and rounded corners
   (`host-shadow`, `client-margin`, the winit and softbuffer forks under `[patch.crates-io]`, both
   added to `$reviewedGit`). Nothing deprecated since `010ac7e`; the new opt-ins (settings
@@ -2089,7 +1709,7 @@ Memory, CPU, sessions, first checks:
   frame pixel for pixel in both themes, and an emptied box and a new row are drawn whole. Not seen
   in the running app with real Claude tabs (the demo's Chat tab only, through the bench).
 
-- Toolkit adoption, second batch (2026-12-01, branch `toolkit/adopt-mid`): the details facts use `propgrid` and the composer notice uses `InfoBar` with `action_with` kinds (`docs/toolkit-suggestions-2026-12.md`). Left: selecting and copying values in the details grid (the grid is built each frame; its selection state would have to live in `AppState`), and the InfoBar's pressed look is not wired. Seen only in picture tests (`notice`, `notice-wake`, `notice-unsaved`, the details shot).
+- Toolkit adoption, second batch (2026-12-01, branch `toolkit/adopt-mid`): the details facts use `propgrid` and the composer notice uses `InfoBar` with `action_with` kinds. Left: selecting and copying values in the details grid (the grid is built each frame; its selection state would have to live in `AppState`), and the InfoBar's pressed look is not wired. Seen only in picture tests (`notice`, `notice-wake`, `notice-unsaved`, the details shot).
 
 - The Sessions details show the conversation with the shared view, read-only, in a region that
   scrolls on its own (2026-11-28, branch `feature/workers-tab`; DESIGN.md, "Session organization").

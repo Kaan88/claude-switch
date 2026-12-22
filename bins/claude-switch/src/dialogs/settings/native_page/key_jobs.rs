@@ -210,6 +210,17 @@ fn take_with(st: &mut AppState, refresh_page: bool) -> bool {
         }
         Some(Update::Changed { name, typed, then, origin, result: Ok(()) }) => {
             st.native_page.saved.insert(name.clone(), typed.is_some());
+            let affected: Vec<String> = st
+                .config
+                .native_agent
+                .endpoints
+                .iter()
+                .filter(|e| e.secret() == name)
+                .map(|e| e.name.clone())
+                .collect();
+            for ep_name in affected {
+                st.bump_native_endpoint_generation(&ep_name);
+            }
             if let Some(typed) = typed {
                 if st.native_page.typed_keys.get(&name) == Some(&typed) {
                     st.native_page.typed_keys.remove(&name);
