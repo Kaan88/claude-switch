@@ -714,6 +714,14 @@ fn is_drive_or_fs_root(path: &Path) -> bool {
     !path.components().any(|c| matches!(c, Component::Normal(_))) || path.parent().is_none()
 }
 
+/// Whether `path`, inside `root`, is a `.env` file in one of the user's approved folders, which are
+/// not the chat's own: it asks each time.
+pub fn is_dotenv_in_approved(cwd: &Path, approved: &[PathBuf], root: &Path, path: &Path) -> bool {
+    canonical_dir(cwd).is_none_or(|own| !paths_equal(&own, root))
+        && approved.iter().any(|folder| paths_equal(folder, root))
+        && is_dotenv_path(cwd, path)
+}
+
 /// Validates a folder for an outside-folder Write/Edit grant (both when offering and when
 /// honoring a saved or session grant). Returns the canonical resolved folder path when safe, or
 /// `None` if the folder is relative, unresolvable/dangling, a file, a drive/filesystem root, the
@@ -733,7 +741,8 @@ pub fn validate_write_folder(folder: &Path, extra_private: &[PathBuf], env: &Env
     }
     let candidates = [&resolved, &lexical];
     for candidate in candidates {
-        if is_drive_or_fs_root(candidate) || match_protected_relative(candidate).is_some() {
+        // Named as a file in it, so that the root of `.claude/worktrees/<name>` is an ordinary folder.
+        if is_drive_or_fs_root(candidate) || match_protected_relative(&candidate.join("file")).is_some() {
             return None;
         }
     }
@@ -757,7 +766,13 @@ pub fn validate_write_folder(folder: &Path, extra_private: &[PathBuf], env: &Env
     Some(resolved)
 }
 
-/// Filters `allowed_folders` through [`validate_write_folder`] so protected or private locations
+/// [`validate_write_folder`] for a folder the user approved, kept as it was resolved then: one that
+/// leads elsewhere now, through a link put in its place, is not the folder the card named.
+pub fn validate_saved_folder(folder: &Path, extra_private: &[PathBuf], env: &EnvView) -> Option<PathBuf> {
+    validate_write_folder(folder, extra_private, env).filter(|valid| paths_equal(valid, &normalize_lexical(folder)))
+}
+
+/// Filters `allowed_folders` through [`validate_saved_folder`] so protected or private locations
 /// are never honored even if present in config or mutated directly.
 pub fn filter_valid_allowed_folders(
     allowed_folders: &[PathBuf],
@@ -766,22 +781,57 @@ pub fn filter_valid_allowed_folders(
 ) -> Vec<PathBuf> {
     let mut out = Vec::with_capacity(allowed_folders.len());
     for folder in allowed_folders {
-        if let Some(valid) = validate_write_folder(folder, extra_private, env) {
+        if let Some(valid) = validate_saved_folder(folder, extra_private, env) {
             push_unique_path(&mut out, valid);
         }
     }
     out
 }
 
-/// Returns the canonical parent folder that an outside-folder Write/Edit prompt may offer to
-/// grant, or `None` if the target file or its parent folder is protected, private, inside `cwd`,
-/// a home folder, a drive root, or unresolvable.
+/// What an outside-folder Write/Edit prompt may offer to grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteFolder {
+    pub path: PathBuf,
+    pub kind: WriteFolderKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteFolderKind {
+    /// The file's own folder.
+    Folder,
+    /// A linked git worktree, whole.
+    Worktree,
+    /// A repository's main folder, whole.
+    Repository,
+}
+
+/// The nearest git worktree or repository around `file` that may be granted whole.
+fn enclosing_repository(file: &Path, extra_private: &[PathBuf], env: &EnvView) -> Option<WriteFolder> {
+    // The nearest one or none: one further out is another project.
+    let root = file.ancestors().skip(1).find(|dir| std::fs::symlink_metadata(dir.join(".git")).is_ok())?;
+    let git = root.join(".git");
+    // A linked worktree's folder in `.git` names the common one beside its own; a submodule's does not.
+    let (gitdir, kind) = match resolve_git_pointer_targets(&git).as_slice() {
+        [] => (git, WriteFolderKind::Repository),
+        [own] => (own.clone(), WriteFolderKind::Repository),
+        [own, ..] => (own.clone(), WriteFolderKind::Worktree),
+    };
+    if !gitdir.join("HEAD").is_file() {
+        return None;
+    }
+    Some(WriteFolder { path: validate_write_folder(root, extra_private, env)?, kind })
+}
+
+/// The folder that an outside-folder Write/Edit prompt may offer to grant: the git worktree or
+/// repository around the file, else its parent folder. `None` if the target file or that folder is
+/// protected, private, inside `cwd`, a home folder, a drive root, or unresolvable, and for a `.env`
+/// file, which asks each time.
 pub fn outside_write_folder_for_file(
     cwd: &Path,
     raw_path: &str,
     extra_private: &[PathBuf],
     env: &EnvView,
-) -> Option<PathBuf> {
+) -> Option<WriteFolder> {
     let tool_path = resolve_tool_path(cwd, raw_path, env);
     let lexical = normalize_lexical(&tool_path);
     let resolved_file = resolve_strict_for_write(&tool_path)?;
@@ -799,11 +849,17 @@ pub fn outside_write_folder_for_file(
     {
         return None;
     }
+    if is_dotenv_path(cwd, &tool_path) {
+        return None;
+    }
     let parent = resolved_file.parent()?;
     if matches_git_pointer_target(parent, &resolved_file) {
         return None;
     }
-    validate_write_folder(parent, extra_private, env)
+    enclosing_repository(&resolved_file, extra_private, env).or_else(|| {
+        let path = validate_write_folder(parent, extra_private, env)?;
+        Some(WriteFolder { path, kind: WriteFolderKind::Folder })
+    })
 }
 
 /// Resolves a path strictly for write checks (same semantics as `rules::inside`: a dangling
