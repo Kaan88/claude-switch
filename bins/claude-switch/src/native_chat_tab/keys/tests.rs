@@ -1499,11 +1499,11 @@ fn running_background_shell_survives_model_switch_and_mcp_restart() {
     let cmd = |trigger: &str| {
         if cfg!(windows) {
             format!(
-                "Write-Output ('SHELL_LIVE_' + 'START'); while (!(Test-Path '{trigger}')) {{ Start-Sleep -Milliseconds 50 }}; Write-Output ('SHELL_LIVE_' + 'DONE'); exit 0"
+                "Write-Output ('SHELL_LIVE_' + 'START'); Set-Content -Path '{trigger}.up' -Value 1; while (!(Test-Path '{trigger}')) {{ Start-Sleep -Milliseconds 50 }}; Write-Output ('SHELL_LIVE_' + 'DONE'); exit 0"
             )
         } else {
             format!(
-                "printf 'SHELL_LIVE_%s\\n' START; while [ ! -e '{trigger}' ]; do sleep 0.05; done; printf 'SHELL_LIVE_%s\\n' DONE; exit 0"
+                "printf 'SHELL_LIVE_%s\\n' START; touch '{trigger}.up'; while [ ! -e '{trigger}' ]; do sleep 0.05; done; printf 'SHELL_LIVE_%s\\n' DONE; exit 0"
             )
         }
     };
@@ -1561,7 +1561,9 @@ fn running_background_shell_survives_model_switch_and_mcp_restart() {
         };
         let b = f.b_name.clone();
         f.say(id, "Start background shell");
-        // Approve the Bash tool call once it asks.
+        // Approve the Bash tool call once it asks. The command says when it has written its first
+        // line: on a loaded computer it is listed well before.
+        let up = f.dir.join(format!("{trigger}.up"));
         wait(&mut f, "bash started and foreground turn ended", |f| {
             let s = f.st.native_session(id).unwrap();
             if let Some(status) =
@@ -1573,7 +1575,7 @@ fn running_background_shell_survives_model_switch_and_mcp_restart() {
                     }
                 }
             }
-            !s.is_running() && s.shells().iter().any(|sh| sh.id == "bash_1" && sh.ended.is_none())
+            up.exists() && !s.is_running() && s.shells().iter().any(|sh| sh.id == "bash_1" && sh.ended.is_none())
         });
         f.turn_ends(id);
         wait(&mut f, "title settled", |f| f.st.native_session(id).is_some_and(|s| s.title().is_some()));

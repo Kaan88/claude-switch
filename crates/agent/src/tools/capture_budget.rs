@@ -11,20 +11,42 @@ const RECOUNT_BYTES: u64 = 16 * 1024 * 1024;
 /// on without its saved log rather than wait longer.
 pub(super) const LOCK_WAIT: Duration = Duration::from_secs(2);
 
+thread_local! {
+    static HURRIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: the lock is held elsewhere, as far as this thread sees.
+    #[cfg(test)]
+    pub(crate) static BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `work` without waiting for the cache: a busy lock, or a count that must be made first, is
+/// `WouldBlock` at once. For what is done while others wait on the caller.
+pub(crate) fn hurried<T>(work: impl FnOnce() -> T) -> T {
+    let before = HURRIED.replace(true);
+    let result = work();
+    HURRIED.set(before);
+    result
+}
+
+fn busy() -> io::Error {
+    io::Error::new(io::ErrorKind::WouldBlock, "the command output cache is busy")
+}
+
 /// The cache's lock, or `WouldBlock` once [`LOCK_WAIT`] has passed. Never held over a scan.
 pub(super) fn lock(dir: &Path) -> io::Result<File> {
+    #[cfg(test)]
+    if BUSY.get() {
+        return Err(busy());
+    }
     let shared = super::capture::quota_root(dir);
     let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(shared.join(".quota-v2"))?;
-    let deadline = Instant::now() + LOCK_WAIT;
+    let deadline = Instant::now() + if HURRIED.get() { Duration::ZERO } else { LOCK_WAIT };
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(file),
             Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            Err(TryLockError::WouldBlock) => {
-                return Err(io::Error::new(io::ErrorKind::WouldBlock, "the command output cache is busy"));
-            }
+            Err(TryLockError::WouldBlock) => return Err(busy()),
             Err(TryLockError::Error(error)) => return Err(error),
         }
     }
@@ -115,9 +137,74 @@ fn recount(roots: impl IntoIterator<Item = PathBuf>, growth: u64, limit: u64) ->
 type Scanned = Vec<(SystemTime, Vec<PathBuf>, u64)>;
 
 #[cfg(test)]
+type Hook = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
 thread_local! {
-    /// Runs in the middle of a scan of this thread.
-    static SCANNING: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+    /// Runs in the middle of a scan of this thread, and of one it starts in the background.
+    static SCANNING: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The one background count of a counter file at a time in this process.
+struct Counting(PathBuf);
+
+static COUNTING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+impl Counting {
+    fn claim(root: &Path) -> Option<Counting> {
+        let key = super::capture::quota_root(root);
+        let mut held = COUNTING.lock().unwrap_or_else(|e| e.into_inner());
+        (!held.contains(&key)).then(|| {
+            held.push(key.clone());
+            Counting(key)
+        })
+    }
+}
+
+impl Drop for Counting {
+    fn drop(&mut self) {
+        COUNTING.lock().unwrap_or_else(|e| e.into_inner()).retain(|key| *key != self.0);
+    }
+}
+
+/// Every root whose logs share `root`'s limit.
+fn shared_roots(root: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![root.to_owned()];
+    if root.file_name().and_then(|s| s.to_str()).is_some_and(|name| name.starts_with(super::capture::OUTPUT_DIR)) {
+        for other in super::capture::existing_roots() {
+            if !roots.contains(&other) {
+                roots.push(other);
+            }
+        }
+    }
+    roots
+}
+
+/// Scans without the lock, then makes room and records the count under it. `used` is what the
+/// counter held when the scan was claimed. Returns the new count.
+fn count_again(root: &Path, used: u64, growth: u64) -> io::Result<(File, u64, Option<[u64; 3]>)> {
+    let scanned = scan(shared_roots(root))?;
+    let mut quota = lock(root)?;
+    let state = read_state(&mut quota);
+    // What was charged during the scan may be in it or not: charging it twice errs safely.
+    let meanwhile = state.map_or(0, |state| state[0].saturating_sub(used));
+    let used = evict(scanned, growth.saturating_add(meanwhile), FOLDER)?.saturating_add(meanwhile);
+    Ok((quota, used, state))
+}
+
+/// A count that no write waits for.
+fn count_behind(root: PathBuf, used: u64, claim: Counting) {
+    #[cfg(test)]
+    let hook = SCANNING.with_borrow(Clone::clone);
+    let _ = std::thread::Builder::new().name("output-count".into()).spawn(move || {
+        let _claim = claim;
+        #[cfg(test)]
+        SCANNING.set(hook);
+        // A busy lock leaves the old count: the next one due tries again.
+        if let Ok((mut quota, counted, Some([_, bytes, checked]))) = count_again(&root, used, 0) {
+            let _ = write_state(&mut quota, [counted, bytes, checked]);
+        }
+    });
 }
 
 /// Lists and measures every log, without the lock: a large cache takes seconds.
@@ -173,6 +260,8 @@ fn evict(mut files: Scanned, growth: u64, limit: u64) -> io::Result<u64> {
     if used.saturating_add(growth) <= limit {
         return Ok(used);
     }
+    // At the limit, down to nine tenths of it: else every next write scans and evicts again.
+    let enough = limit - limit / 10;
     files.sort_unstable();
     for (_, paths, len) in files {
         let mut gone = true;
@@ -181,10 +270,13 @@ fn evict(mut files: Scanned, growth: u64, limit: u64) -> io::Result<u64> {
         }
         if gone {
             used -= len;
-            if used.saturating_add(growth) <= limit {
+            if used.saturating_add(growth) <= enough {
                 return Ok(used);
             }
         }
+    }
+    if used.saturating_add(growth) <= limit {
+        return Ok(used);
     }
     Err(io::Error::other("the command output folder has reached its 2 GB limit"))
 }
@@ -210,33 +302,38 @@ fn grow_with_free<T>(
     let cached = state.is_some();
     let [mut used, mut bytes, mut checked] = state.unwrap_or_default();
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    if !cached || bytes >= RECOUNT_BYTES || now.saturating_sub(checked) >= 60 || used.saturating_add(growth) > FOLDER {
-        let mut roots = vec![root.to_owned()];
-        if root.file_name().and_then(|s| s.to_str()).is_some_and(|name| name.starts_with(super::capture::OUTPUT_DIR)) {
-            for other in super::capture::existing_roots() {
-                if !roots.contains(&other) {
-                    roots.push(other);
-                }
-            }
+    let mut behind = None;
+    if !cached || used.saturating_add(growth) > FOLDER {
+        // Only a count says whether this fits: the write waits for it.
+        if HURRIED.get() {
+            return Err(busy());
         }
-        // Claimed, so that no one else scans for the same reason meanwhile.
         if cached {
             write_state(&mut quota, [used, 0, now])?;
         }
         drop(quota);
-        let scanned = scan(roots)?;
-        quota = lock(root)?;
-        // What was charged during the scan may be in it or not: charging it twice errs safely.
-        let meanwhile = read_state(&mut quota).map_or(0, |state| state[0].saturating_sub(used));
-        used = evict(scanned, growth.saturating_add(meanwhile), FOLDER)?.saturating_add(meanwhile);
+        (quota, used, _) = count_again(root, used, growth)?;
         (bytes, checked) = (0, now);
+    } else if (bytes >= RECOUNT_BYTES || now.saturating_sub(checked) >= 60)
+        && let Some(claim) = Counting::claim(root)
+    {
+        // It fits by the count there is. Claimed, so that no one else counts for the same
+        // reason meanwhile; a large cache takes seconds, which no command waits for.
+        write_state(&mut quota, [used, 0, now])?;
+        (bytes, checked) = (0, now);
+        behind = Some(claim);
     }
     let size_before = fs::metadata(path)?.len();
     let mut save = |total: u64| write_state(&mut quota, [total, bytes.saturating_add(growth), checked]);
     save(used.saturating_add(growth))?;
     let result = write();
     let size_after = fs::metadata(path)?.len();
-    save(used.saturating_sub(size_before).saturating_add(size_after))?;
+    let used = used.saturating_sub(size_before).saturating_add(size_after);
+    save(used)?;
+    // Started after the write, so that the count does not take it for one made meanwhile.
+    if let Some(claim) = behind {
+        count_behind(root.to_owned(), used, claim);
+    }
     result
 }
 
@@ -325,7 +422,7 @@ mod tests {
         File::create(&written).unwrap();
         let free = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (seen, shared) = (free.clone(), root.clone());
-        SCANNING.set(Some(Box::new(move || {
+        SCANNING.set(Some(std::sync::Arc::new(move || {
             seen.store(lock(&shared).is_ok(), std::sync::atomic::Ordering::SeqCst);
         })));
         let write = || OpenOptions::new().append(true).open(&written)?.write_all(b"y");
@@ -336,6 +433,76 @@ mod tests {
         let total = read_state(&mut lock(&root).unwrap()).unwrap()[0];
         assert!(total <= FOLDER, "{total}");
         drop(pin);
+    }
+
+    /// Waits for the background count of `root` to end.
+    fn counted(root: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while COUNTING.lock().unwrap().contains(&crate::tools::capture::quota_root(root)) {
+            assert!(Instant::now() < deadline, "the count did not end");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_due_count_runs_behind_the_write_and_only_one_at_a_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let written = root.join(format!("bash-{}.log", uuid::Uuid::new_v4()));
+        File::create(&written).unwrap();
+        let write = || OpenOptions::new().append(true).open(&written)?.write_all(b"x");
+        let due = || {
+            let mut quota = lock(&root).unwrap();
+            let [used, _, checked] = read_state(&mut quota).unwrap();
+            write_state(&mut quota, [used, RECOUNT_BYTES, checked]).unwrap();
+        };
+        let used = || read_state(&mut lock(&root).unwrap()).unwrap()[0];
+        grow_with_free(&root, &written, 1, || Ok(u64::MAX), write).unwrap();
+        fs::write(root.join(format!("ledger-{}.log", uuid::Uuid::new_v4())), "abc").unwrap();
+        // A scan that does not end until it is let go.
+        let (go, held) = std::sync::mpsc::channel::<()>();
+        let (held, scans) = (std::sync::Mutex::new(held), std::sync::Arc::new(AtomicUsize::new(0)));
+        let started = scans.clone();
+        SCANNING.set(Some(std::sync::Arc::new(move || {
+            started.fetch_add(1, Ordering::SeqCst);
+            let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(60));
+        })));
+        for _ in 0..2 {
+            due();
+            let start = Instant::now();
+            grow_with_free(&root, &written, 1, || Ok(u64::MAX), write).unwrap();
+            assert!(start.elapsed() < Duration::from_secs(30), "the write waited for the scan");
+        }
+        SCANNING.set(None);
+        assert_eq!(used(), 3, "the old count and what was written since");
+        go.send(()).unwrap();
+        counted(&root);
+        assert_eq!(scans.load(Ordering::SeqCst), 1);
+        assert!(used() >= 6, "counted: {}", used());
+    }
+
+    #[test]
+    fn room_is_made_down_to_nine_tenths() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..20 {
+            let path = dir.path().join(format!("bash-{}.log", uuid::Uuid::new_v4()));
+            fs::write(&path, "x").unwrap();
+            let age = UNIX_EPOCH + Duration::from_secs(i);
+            File::options().write(true).open(&path).unwrap().set_modified(age).unwrap();
+        }
+        assert_eq!(recount([dir.path().to_owned()], 1, 20).unwrap(), 17);
+        assert_eq!(recount([dir.path().to_owned()], 1, 20).unwrap(), 17, "room for the next writes");
+    }
+
+    #[test]
+    fn a_hurried_caller_does_not_wait_for_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let _held = lock(dir.path()).unwrap();
+        let start = Instant::now();
+        assert_eq!(hurried(|| lock(dir.path())).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert!(start.elapsed() < LOCK_WAIT, "{:?}", start.elapsed());
+        assert!(!HURRIED.get());
     }
 
     #[test]
@@ -403,6 +570,7 @@ mod tests {
         quota.write_all(&RECOUNT_BYTES.to_le_bytes()).unwrap();
         drop(quota);
         grow_with_free(root, &first, 1, free, write).unwrap();
+        counted(root);
         assert_eq!(count(), 6);
     }
 }

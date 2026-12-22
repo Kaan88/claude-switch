@@ -145,6 +145,11 @@ fn summary(b: &Background) -> String {
 /// The end of what the model has not read yet, and what to say of the rest. Output that fits is
 /// all the message gives, so it counts as read; what does not fit is left for `BashOutput`.
 fn result(b: &Background, read: usize) -> (String, String, usize) {
+    // A busy capture is waited for.
+    crate::tools::shells::off_runtime(|| result_now(b, read))
+}
+
+fn result_now(b: &Background, read: usize) -> (String, String, usize) {
     if matches!(b.ending(), Some(Ending::Lost)) {
         let note = if b.is_agent() {
             "Start a new subagent if you still need the result."

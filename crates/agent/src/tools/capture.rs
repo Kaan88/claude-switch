@@ -5,7 +5,7 @@
 use std::fs::{self, File};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use super::capture_budget as budget;
@@ -20,6 +20,22 @@ pub(crate) fn save_probe_for_test(dir: &Path, text: &str) -> PathBuf {
     let mut capture = Capture::in_dir(dir, dir, budget::COMMAND).unwrap();
     capture.push(text.as_bytes());
     capture.path.clone()
+}
+
+/// A lock a panic poisoned is taken all the same: what it guards is command output, which stays
+/// usable, and a second panic on an `unwrap` would leave a turn that never ends.
+pub(super) trait Unpoisoned<T> {
+    fn held(&self) -> MutexGuard<'_, T>;
+}
+
+impl<T> Unpoisoned<T> for Mutex<T> {
+    fn held(&self) -> MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn closed() -> io::Error {
+    io::Error::other("the command log was already closed")
 }
 
 pub(super) struct Capture {
@@ -318,10 +334,12 @@ impl Capture {
         if !self.path.as_os_str().is_empty() {
             self.observed.push(bytes);
         }
-        // Written after its end was published: kept in memory only.
+        // A write for a log with no file (closed when its end was published, say) is kept in
+        // memory, and the output says why.
         if self.failure.is_none() && self.file.is_none() {
-            self.incomplete = true;
-        } else if self.failure.is_none() {
+            self.failure = Some(closed());
+        }
+        if self.failure.is_none() {
             let before = self.total();
             let growth = (bytes.len() as u64).min(self.max_bytes.saturating_sub(self.size));
             let (root, path) = (self.root.clone(), self.path.clone());
@@ -355,7 +373,7 @@ impl Capture {
         let overflow = (self.size + bytes.len() as u64).saturating_sub(self.max_bytes);
         if overflow > 0 {
             let discard = overflow.max(tail_limit / 10).min(self.size - head);
-            let file = self.file.as_mut().expect("active capture");
+            let file = self.file.as_mut().ok_or_else(closed)?;
             let mut to = head;
             let mut buf = [0; 64 * 1024];
             while to + discard < self.size {
@@ -374,7 +392,7 @@ impl Capture {
     }
 
     fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let file = self.file.as_mut().expect("active capture");
+        let file = self.file.as_mut().ok_or_else(closed)?;
         file.seek(SeekFrom::Start(self.size))?;
         file.write_all(bytes)?;
         self.size += bytes.len() as u64;
@@ -890,7 +908,11 @@ fn account_home() -> Option<PathBuf> {
 }
 
 pub(super) fn directory() -> io::Result<PathBuf> {
-    prepare(&root()).or_else(|_| prepare(&fallback_root()?))
+    prepare(&root()).or_else(|error| match error.kind() {
+        // The fallback shares the busy lock: it would only be waited for again.
+        io::ErrorKind::WouldBlock => Err(error),
+        _ => prepare(&fallback_root()?),
+    })
 }
 
 pub(super) fn existing_roots() -> impl Iterator<Item = PathBuf> {
@@ -938,7 +960,7 @@ fn prepare(output: &Path) -> io::Result<PathBuf> {
     drop(budget::lock(&dir)?);
     static ROOTS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
     let start_sweeper = {
-        let mut roots = ROOTS.lock().unwrap();
+        let mut roots = ROOTS.held();
         if !roots.contains(&dir) {
             roots.push(dir.clone());
             true
@@ -1205,13 +1227,14 @@ mod tests {
             .unwrap();
 
         let _quota = budget::lock(dir.path()).unwrap();
-        let error = budget::reserve(dir.path(), 2, 5, 14, 5).unwrap_err();
+        // 15: full enough that the two bytes do not fit, and the oldest alone frees a tenth.
+        let error = budget::reserve(dir.path(), 2, 5, 15, 5).unwrap_err();
         assert!(error.to_string().contains("free disk space"));
         assert!(old.exists());
-        budget::reserve(dir.path(), 2, 7, 14, 5).unwrap();
+        budget::reserve(dir.path(), 2, 7, 15, 5).unwrap();
         assert!(!old.exists());
         assert!(recent.exists() && running.path.exists());
-        let error = budget::reserve(dir.path(), 9, 100, 14, 5).unwrap_err();
+        let error = budget::reserve(dir.path(), 10, 100, 15, 5).unwrap_err();
         assert!(error.to_string().contains("folder"));
         assert!(running.path.exists());
     }
@@ -1349,5 +1372,16 @@ mod tests {
         }
         fs::remove_file(dir.join(".quota-v2")).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod busy_tests {
+    #[test]
+    fn a_busy_cache_is_said_and_not_tried_again_in_the_fallback_folder() {
+        super::budget::BUSY.set(true);
+        let error = super::directory().unwrap_err();
+        super::budget::BUSY.set(false);
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
     }
 }
