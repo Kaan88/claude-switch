@@ -547,15 +547,17 @@ impl Subagents {
                 }
                 Err(FAULT.into())
             });
-            let clean = |text: String| this.used.held().text(&text).into_owned();
-            let result = result.map(clean).map_err(clean);
+            let clean = |text: String| {
+                panics::point(&child.id, "mask");
+                this.used.held().text(&text).into_owned()
+            };
+            // Without its words when they could not be masked.
+            let result = panics::caught_now(|| result.map(clean).map_err(clean)).unwrap_or_else(|_| Err(FAULT.into()));
             // Publishing the ending briefly borrows the parent (and its writer).
             // Finish that callback before a reader sees the child as stopped
             // and can close and immediately reopen the session.
             if let Some(work) = &child.background {
-                let _ = panics::caught_now(|| {
-                    this.shells.answered(work, &result, child.stop.load(Ordering::SeqCst));
-                });
+                this.shells.answered(work, &result, child.stop.load(Ordering::SeqCst));
             }
             let mut run = child.run.lock().unwrap();
             run.state = match &result {

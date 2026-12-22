@@ -17,6 +17,17 @@ pub(crate) const CALL: &str = "The tool stopped because of an internal fault in 
 /// What a side request (a review, a side question) that a fault ended says.
 pub(crate) const SIDE: &str = "The request ended because of an internal fault in Switch.";
 
+/// Makes a panic of this process say where it was and not what it says: the words go to stderr
+/// otherwise, which a terminal or a log keeps. Call it first in `main`.
+pub fn hide_words() {
+    std::panic::set_hook(Box::new(|info| {
+        use std::io::Write as _;
+        let thread = std::thread::current();
+        let place = info.location().map_or_else(String::new, |at| format!(" at {}:{}", at.file(), at.line()));
+        let _ = writeln!(std::io::stderr(), "thread '{}' panicked{place}", thread.name().unwrap_or("unnamed"));
+    }));
+}
+
 /// The work panicked.
 #[derive(Debug)]
 pub(crate) struct Panicked;

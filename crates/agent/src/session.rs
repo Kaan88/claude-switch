@@ -3282,8 +3282,9 @@ impl Inner {
                         inner.run(cancel).await;
                     }
                 }
-                Err(_) if inner.at_rest().is_some() => inner.abandon(None),
-                Err(_) => {}
+                Err(_) => {
+                    inner.abandon_if(None, |state| !state.running && state.asking.is_empty() && !state.closed);
+                }
             }
         });
     }
@@ -3358,9 +3359,16 @@ impl Inner {
     /// Ends the turn without running it. `lost` is the message that should have started it: it
     /// comes back with the ones that waited.
     fn finish(&self, end: End, lost: Option<event::Unsent>) {
+        let mut state = self.state.lock().unwrap();
+        self.finish_held(&mut state, end, lost);
+        drop(state);
+        self.events.wake();
+    }
+
+    /// [`Self::finish`] with the state held; the caller wakes the window once it let go.
+    fn finish_held(&self, state: &mut State, end: End, lost: Option<event::Unsent>) {
         // No turn ran: nothing was streamed that the conversation could lack.
         self.streamed_saved.store(true, Ordering::Release);
-        let mut state = self.state.lock().unwrap();
         state.running = false;
         state.cancel = None;
         state.quiet = true;
@@ -3371,8 +3379,6 @@ impl Inner {
             self.events.queue(Event::Unsent(unsent));
         }
         self.events.queue(Event::Idle(end));
-        drop(state);
-        self.events.wake();
     }
 
     fn queue_turn_end(&self, end: End, stopped: bool) {
@@ -3403,23 +3409,35 @@ impl Inner {
     /// A panic ended the turn's task outside the turn itself: settles what the task would have. The
     /// messages that wait come back, `lost` with them unless it is in the conversation.
     fn abandon(&self, lost: Option<event::Unsent>) {
-        self.settle_calls();
-        {
-            // The calls that asked have their result now.
-            let mut state = self.state.lock().unwrap();
-            state.asking.clear();
-            state.recovered.clear();
-            state.deadlines.clear();
+        self.abandon_if(lost, |_| true);
+    }
+
+    /// [`Self::abandon`] for work beside the turn, when `ours` says that no turn of another's runs.
+    /// Asked and settled under one lock: a message sent meanwhile starts its turn before or after,
+    /// and that turn is not taken for the one that ended.
+    fn abandon_if(&self, lost: Option<event::Unsent>, ours: impl FnOnce(&State) -> bool) {
+        let mut state = self.state.lock().unwrap();
+        if !ours(&state) {
+            return;
         }
+        self.settle_calls();
+        // The calls that asked have their result now.
+        state.asking.clear();
+        state.recovered.clear();
+        state.deadlines.clear();
         let taken: Vec<_> = self.events.steering.lock().unwrap().drain(..).collect();
         if !taken.is_empty() {
             self.events.queue(Event::Unsent(taken));
         }
         let lost = lost.filter(|message| !self.store.has_submission(&message.id));
-        self.finish(End::Failed { kind: event::Failure::Other, message: panics::TURN.into() }, lost);
+        let end = End::Failed { kind: event::Failure::Other, message: panics::TURN.into() };
+        self.finish_held(&mut state, end, lost);
+        drop(state);
+        self.events.wake();
     }
 
-    /// Gives every call that a panic left without a result one, so that the history stays whole.
+    /// Gives every call that a panic left without a result one, so that the history stays whole. The
+    /// window hears of it when the caller wakes it.
     fn settle_calls(&self) {
         let _ = panics::caught_now(|| {
             let Some(results) = unknown_results(&self.store.snapshot(), &[]) else { return };
@@ -3427,7 +3445,7 @@ impl Inner {
             event::from_message(&results, &mut events);
             // A failed save is told of by the next message, which cannot be saved either.
             let _ = self.store.append(results);
-            self.events.push(events);
+            self.events.queue_all(events);
         });
     }
 

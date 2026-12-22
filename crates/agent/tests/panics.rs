@@ -49,6 +49,11 @@ fn model() -> FakeModel {
             () if child => read("child_read"),
             () if last.contains("do: read") => read("read"),
             () if last.contains("do: ask") => calls(&[Call("ask", "Write", json!({"file_path": "a", "content": "b"}))]),
+            () if last.contains("do: command") => {
+                let background = last.contains("in the background");
+                let input = json!({"command": "echo written", "run_in_background": background});
+                calls(&[Call("command", "Bash", input)])
+            }
             () if last.contains("do: slow") => calls(&[Call("slow", "mcp__fake__slow", json!({"file": "go"}))]),
             () if last.contains("do: task") => {
                 let background = last.contains("in the background");
@@ -82,18 +87,28 @@ fn open(
     model: &FakeModel,
     change: impl FnOnce(&mut Config),
 ) -> (Session, String, mpsc::Receiver<()>) {
-    let (tx, woke) = mpsc::channel();
-    let tx = std::sync::Mutex::new(tx);
+    let mut config = settings(dir, model);
+    change(&mut config);
+    let id = format!("panics-{name}");
+    let (wake, woke) = waker();
+    (Session::open_file(&id, config, &dir.join(format!("{id}.jsonl")), wake).unwrap(), id, woke)
+}
+
+fn settings(dir: &std::path::Path, model: &FakeModel) -> Config {
     let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("synthetic-panic-key"), "sonnet");
     config.cwd = dir.to_path_buf();
     config.claude_home = None;
     config.gather_delay = Some(Duration::from_millis(30));
-    change(&mut config);
-    let id = format!("panics-{name}");
+    config
+}
+
+fn waker() -> (claude_switch_agent::session::Wake, mpsc::Receiver<()>) {
+    let (tx, woke) = mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
     let wake = Arc::new(move || {
         let _ = tx.lock().unwrap().send(());
     });
-    (Session::open_file(&id, config, &dir.join(format!("{id}.jsonl")), wake).unwrap(), id, woke)
+    (wake, woke)
 }
 
 impl Chat {
@@ -396,4 +411,113 @@ fn stop_and_an_answer_after_a_panic_find_nothing_stale() {
     assert!(c.result("ask").1);
     assert!(!c.dir.join("a").exists());
     c.works_on();
+}
+
+/// The threads that wait for a command and save what it writes: the command's end is told in every
+/// case, to a turn that waits for it and as news of one in the background.
+#[test]
+fn a_command_whose_threads_panic_ends_and_is_told() {
+    for (point, task) in
+        ["command end", "collect"].into_iter().flat_map(|p| [(p, "do: command"), (p, "do: command in the background")])
+    {
+        let background = task.ends_with("background");
+        let what = format!("{point}, background: {background}");
+        let mut c = chat(&format!("{}-{background}", point.replace(' ', "-")));
+        inject(&c.id, point);
+        c.s.send(task);
+        c.until(&what, |c| c.s.is_asking());
+        c.s.answer("command", Answer::Once);
+        let told = |c: &Chat| {
+            let words = if point == "collect" { "exit code 0" } else { FAULT };
+            match background {
+                false => c.ends().len() == 1 && (point == "collect" || c.result("command").0.contains(words)),
+                true => c.model.model_requests().iter().any(|r| r.json()["messages"].to_string().contains(words)),
+            }
+        };
+        c.until(&what, |c| told(c) && !c.s.is_running());
+        assert!(c.s.shells().iter().all(|shell| shell.ended.is_some()), "{what}");
+        c.works_on();
+    }
+}
+
+#[test]
+fn a_background_result_whose_telling_panics_is_told_as_failed() {
+    let mut c = chat("telling");
+    assert_eq!(c.turn("hello"), End::Done);
+    inject(&c.id, "call end");
+    c.s.fake_worker("w")();
+    c.until("the end is told", |c| c.ends().len() == 2 && !c.s.is_running());
+    assert!(c.s.shells()[0].ended.is_some());
+    assert!(c.model.model_requests().last().unwrap().json()["messages"].to_string().contains(FAULT));
+    c.works_on();
+}
+
+/// The subagent itself is done; what panics is the way of its answer to the parent.
+#[test]
+fn a_subagents_answer_that_panics_on_its_way_ends_the_parents_wait() {
+    for (point, task) in
+        [("mask", "do: task"), ("mask", "do: task in the background"), ("answered", "do: task in the background")]
+    {
+        let mut c = chat(&format!("way-{point}-{}", task.len()));
+        // The ledger of background work is the parent's.
+        let id = if point == "mask" { format!("{}-agent-*", c.id) } else { c.id.clone() };
+        inject(&id, point);
+        c.s.send(task);
+        let told = |c: &Chat| c.model.model_requests().iter().any(|r| r.json()["messages"].to_string().contains(FAULT));
+        c.until(&format!("{point}: {task}"), |c| told(c) && !c.ends().is_empty() && !c.s.is_running());
+        c.works_on();
+    }
+}
+
+/// The approvals are what a rule change on the window's thread takes too.
+#[test]
+fn a_mode_change_after_a_panic_with_the_approvals_held_goes_through() {
+    let mut c = chat("approvals");
+    inject(&c.id, "approvals held");
+    let end = c.turn("do: command");
+    assert!(failed(&end), "{end:?}");
+    c.s.rules().write().unwrap().auto = true;
+    c.s.rules().write().unwrap().auto = false;
+    c.works_on();
+}
+
+#[test]
+fn a_model_switch_and_a_handover_work_after_a_turn_that_panicked() {
+    let mut c = chat("switch");
+    inject(&c.id, "approvals held");
+    assert!(failed(&c.turn("do: command")));
+    let (wake, woke) = waker();
+    let mut config = settings(&c.dir, &c.model);
+    config.model = "other".into();
+    let next = c.s.reopen_file(config, wake, None).unwrap();
+    (c.s, c.woke, c.events) = (next, woke, Vec::new());
+    assert_eq!(c.turn("hello"), End::Done);
+
+    inject(&c.id, "end");
+    assert!(failed(&c.turn("do: read")));
+    let (next, id, woke) = open("switch-to", &c.dir, &c.model, |_| {});
+    c.s.handover_to(c.s.version(), &next).unwrap();
+    (c.s, c.id, c.woke, c.events) = (next, id, woke, Vec::new());
+    c.works_on();
+}
+
+/// Run again as a process of its own, whose stderr is read: the hook is the process's.
+#[test]
+fn a_panic_says_where_it_was_and_not_what_it_says() {
+    if std::env::var_os("CS_PANIC_HOOK").is_some() {
+        claude_switch_agent::panics::hide_words();
+        let _ = std::thread::Builder::new().name("worker".into()).spawn(|| panic!("{INJECTED}")).unwrap().join();
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "a_panic_says_where_it_was_and_not_what_it_says", "--nocapture"])
+        .env("CS_PANIC_HOOK", "1")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && said.contains("thread 'worker' panicked at ") && said.contains("panics.rs:"),
+        "{said}"
+    );
+    assert!(!said.contains("sk-secret"), "{said}");
 }

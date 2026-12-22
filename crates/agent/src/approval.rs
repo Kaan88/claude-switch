@@ -139,6 +139,9 @@ impl ToolApproval<Loaded> for Policy {
                             }
                         };
                         let mut approvals = self.bash.held();
+                        if let Some(cx) = &self.own {
+                            crate::panics::point(cx.session_id(), "approvals held");
+                        }
                         approvals.ready.remove(&r.id);
                         approvals.waiting.remove(&r.id);
                         if scope.is_outside_in_auto() && approvals.declined_outside.contains(&scope.key()) {

@@ -191,7 +191,7 @@ impl Context {
     /// Records a sandbox refusal for `(cwd, command)` in the current turn; returns `true` if
     /// an equivalent refusal was already recorded.
     pub(crate) fn record_sandbox_refusal(&self, cwd: &Path, command: &str) -> bool {
-        self.bash_approvals.as_ref().is_some_and(|a| a.lock().unwrap().record_refusal(cwd, command))
+        self.bash_approvals.as_ref().is_some_and(|a| a.held().record_refusal(cwd, command))
     }
 
     pub(crate) fn with_child_shells(
@@ -319,7 +319,7 @@ impl Context {
         };
         // B7: clone snapshot and drop shared rules lock before running execution_checked.
         let rules_snapshot = self.bash_rules.as_ref().map(|rules| (rules.read().unwrap().clone(), rules.revision()));
-        let ready = approvals.lock().unwrap().ready.remove(request_id).ok_or("This command needs a fresh approval.")?;
+        let ready = approvals.held().ready.remove(request_id).ok_or("This command needs a fresh approval.")?;
         let (scope, by_rule) = match ready {
             crate::bash_approval::Ready::ByAnswer(scope) => (scope, false),
             crate::bash_approval::Ready::ByRule(scope) => (scope, true),

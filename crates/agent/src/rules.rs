@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LockResult, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
+use crate::panics::Held as _;
 use claude_switch_core::config::NativeCommandMatch as CommandMatch;
 use globset::GlobMatcher;
 use serde_json::Value;
@@ -84,9 +85,11 @@ impl DerefMut for RulesWrite<'_> {
 impl Drop for RulesWrite<'_> {
     fn drop(&mut self) {
         let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
-        self.queues.lock().unwrap().retain(|queue| {
+        // On the window's thread as a rule: a turn that panicked with its approvals held must not
+        // take the window with it.
+        self.queues.held().retain(|queue| {
             let Some(queue) = queue.upgrade() else { return false };
-            queue.lock().unwrap().on_rules_changed(&self.rules, rev);
+            queue.held().on_rules_changed(&self.rules, rev);
             true
         });
     }

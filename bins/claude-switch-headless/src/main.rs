@@ -18,6 +18,7 @@ use claude_switch_headless::{Stop, exit, input, setup};
 static ALLOCATOR: claude_switch_agent::pdf_worker::WorkerAllocator = claude_switch_agent::pdf_worker::WorkerAllocator;
 
 fn main() {
+    claude_switch_agent::panics::hide_words();
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(claude_switch_agent::pdf_worker::ARG)) {
         std::process::exit(claude_switch_agent::pdf_worker::entry());
     }

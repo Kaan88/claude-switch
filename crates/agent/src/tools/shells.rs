@@ -811,6 +811,43 @@ impl Background {
         }
     }
 
+    /// Runs `publish`, which publishes this work's end. When it panics a failed end is published in its
+    /// place: whoever waits for the work, the model or a turn, hears of it.
+    fn publishing(&self, shells: &Weak<Shells>, publish: impl FnOnce()) {
+        if crate::panics::caught_now(publish).is_ok() {
+            return;
+        }
+        if let Work::Command(tree) = &self.work {
+            let _ = tree.request_end();
+        }
+        let shells = self.destination.held().clone().unwrap_or_else(|| shells.clone()).upgrade();
+        {
+            let gate = shells.as_ref().map(|s| s.sealed.held());
+            let mut end = self.end.held();
+            let first = end.is_none();
+            if first {
+                *end = Some((Ending::Failed("an internal fault in Switch".into()), now_ms()));
+            }
+            drop(end);
+            if first
+                && self.id.get().is_some()
+                && gate.as_deref() == Some(&false)
+                && let Some(s) = &shells
+            {
+                let _ = crate::panics::caught_now(|| s.save(self));
+            }
+            *self.published_end.held() = true;
+        }
+        if let Some(run) = self.sandbox_run.held().as_mut() {
+            run.budget_lease = None;
+        }
+        self.ended.notify_waiters();
+        self.published.notify_all();
+        if let Some(s) = shells {
+            let _ = crate::panics::caught_now(|| s.notify());
+        }
+    }
+
     /// Waits, without an async runtime, until the ending is published: the waiter does that once
     /// the process and its output are finished, so a caller that ends the work and at once reads
     /// its state does not find it running still. Gives up after half a minute.
@@ -1144,9 +1181,20 @@ pub(crate) fn spawn(
     let collect = {
         let (shell, arrived) = (shell.clone(), arrived.clone());
         std::thread::spawn(move || {
-            for chunk in chunks_rx {
-                shell.collect(&chunk);
-                arrived.fetch_add(1, Ordering::Release);
+            let saved = crate::panics::caught_now(|| {
+                for chunk in &chunks_rx {
+                    crate::panics::point(&shell.owner, "collect");
+                    shell.collect(&chunk);
+                    arrived.fetch_add(1, Ordering::Release);
+                }
+            });
+            if saved.is_err() {
+                // The command goes on, and its end is told: only its output is cut here. Read on, or
+                // it would wait for ever to write.
+                shell.capture.as_ref().unwrap().held().mark_incomplete();
+                for _ in &chunks_rx {
+                    arrived.fetch_add(1, Ordering::Release);
+                }
             }
             if !read.join().unwrap_or(false) {
                 shell.capture.as_ref().unwrap().held().mark_incomplete();
@@ -1164,38 +1212,41 @@ pub(crate) fn spawn(
     #[cfg(test)]
     let outlived = *cx.shells.outlived.held();
     std::thread::spawn(move || {
-        let Work::Command(tree) = &waiting.work else { return };
-        let waited = tree.wait();
-        // What it left running ends with it, so the output pipe closes. Drained once here.
-        let end_result = tree.drain_end(END_DRAIN_LIMIT);
-        #[cfg(test)]
-        let end_result = if outlived {
-            super::bash::EndResult::TimedOut { active_processes: Some(1), child_reaped: true }
-        } else {
-            end_result
-        };
-        if end_result == super::bash::EndResult::Ended
-            && let Some(record) = waiting.sandbox_run.held().as_mut().and_then(|r| r.container_record.take())
-        {
-            crate::sandbox::settle_container_record(&record);
-        }
-        // A tree that ended says how the command went, whether or not all it wrote was read.
-        if pipe_drained(&saved_rx, &arrived, PIPE_IDLE_LIMIT, PIPE_DRAIN_LIMIT) {
-            let _ = collect.join();
-        } else {
-            waiting.cut.store(true, Ordering::Release);
-        }
-        // The command itself ended: its exit code stands, whatever it left behind.
-        if matches!(end_result, super::bash::EndResult::TimedOut { child_reaped: true, .. }) && waited.is_ok() {
-            waiting.left_running.store(true, Ordering::Release);
-        } else if let Some(err) = end_result.error_message() {
-            waiting.finish_failed(err, &shells);
-            return;
-        }
-        if let Ok(code) = &waited {
-            waiting.record_sandbox_outcome(*code, approvals.as_ref());
-        }
-        waiting.finish(waited.map_or_else(|e| Ending::Failed(e.to_string()), Ending::Exit), &shells);
+        waiting.publishing(&shells, || {
+            let Work::Command(tree) = &waiting.work else { return };
+            let waited = tree.wait();
+            crate::panics::point(&waiting.owner, "command end");
+            // What it left running ends with it, so the output pipe closes. Drained once here.
+            let end_result = tree.drain_end(END_DRAIN_LIMIT);
+            #[cfg(test)]
+            let end_result = if outlived {
+                super::bash::EndResult::TimedOut { active_processes: Some(1), child_reaped: true }
+            } else {
+                end_result
+            };
+            if end_result == super::bash::EndResult::Ended
+                && let Some(record) = waiting.sandbox_run.held().as_mut().and_then(|r| r.container_record.take())
+            {
+                crate::sandbox::settle_container_record(&record);
+            }
+            // A tree that ended says how the command went, whether or not all it wrote was read.
+            if pipe_drained(&saved_rx, &arrived, PIPE_IDLE_LIMIT, PIPE_DRAIN_LIMIT) {
+                let _ = collect.join();
+            } else {
+                waiting.cut.store(true, Ordering::Release);
+            }
+            // The command itself ended: its exit code stands, whatever it left behind.
+            if matches!(end_result, super::bash::EndResult::TimedOut { child_reaped: true, .. }) && waited.is_ok() {
+                waiting.left_running.store(true, Ordering::Release);
+            } else if let Some(err) = end_result.error_message() {
+                waiting.finish_failed(err, &shells);
+                return;
+            }
+            if let Ok(code) = &waited {
+                waiting.record_sandbox_outcome(*code, approvals.as_ref());
+            }
+            waiting.finish(waited.map_or_else(|e| Ending::Failed(e.to_string()), Ending::Exit), &shells);
+        });
     });
     Ok(shell)
 }
@@ -1763,11 +1814,12 @@ impl Shells {
         let text = match answer {
             Ok(t) | Err(t) => t,
         };
-        work.collect(text.as_bytes());
-        work.finish(
-            if stopped { Ending::Killed } else { Ending::Exit(i32::from(answer.is_err())) },
-            &Arc::downgrade(self),
-        );
+        let shells = Arc::downgrade(self);
+        work.publishing(&shells, || {
+            crate::panics::point(&self.session_id(), "answered");
+            work.collect(text.as_bytes());
+            work.finish(if stopped { Ending::Killed } else { Ending::Exit(i32::from(answer.is_err())) }, &shells);
+        });
     }
 
     #[cfg(test)]
@@ -1917,11 +1969,16 @@ impl Shells {
             return String::new();
         };
         let shells = Arc::downgrade(self);
+        let session = self.session_id();
         let answer = answer(work.clone());
         crate::runtime::get().spawn(async move {
-            let (text, is_error) = answer.await;
-            work.collect(text.as_bytes());
-            work.finish(Ending::Exit(i32::from(is_error)), &shells);
+            let answered = crate::panics::caught(answer).await;
+            work.publishing(&shells, || {
+                crate::panics::point(&session, "call end");
+                let (text, is_error) = answered.unwrap_or_else(|_| (crate::panics::CALL.into(), true));
+                work.collect(text.as_bytes());
+                work.finish(Ending::Exit(i32::from(is_error)), &shells);
+            });
         });
         id
     }
