@@ -5355,6 +5355,74 @@ fn a_waiting_call_that_came_back_in_open_waits_for_the_user() {
     }
 }
 
+/// A rule granted in another tab of the folder settles the live cards everywhere, and never runs a
+/// command that came back with a conversation in a tab the user may not see.
+#[test]
+fn a_grant_in_another_tab_leaves_a_card_that_came_back() {
+    use claude_switch_agent::fake::{self, Call, FakeModel, Tokens};
+    use claude_switch_core::config::{NativeCommandMatch, NativeRuleKind};
+    for wide in [false, true] {
+        let (_scratch, mut st, project, model, row) = left_waiting("cs-grant-elsewhere", NativeMode::Ask, false);
+        let id = crate::resume_tabs::native_rows(&row)[0].2.session.clone();
+        crate::resume_tabs::restore_native_rows(&mut st, &row);
+        let back = st.native_tab_of(&id).unwrap().id;
+        // Another tab of the folder, on a server of its own, with a card of this run.
+        let other = FakeModel::start(vec![
+            fake::anthropic_turn(
+                &[],
+                &[Call("live", "Bash", serde_json::json!({"command": "echo ran > live.txt"}))],
+                Tokens::default(),
+            ),
+            fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+        ]);
+        let endpoint = config::Endpoint {
+            name: "Other".into(),
+            base_url: format!("{}/v1", other.url),
+            ..st.config.native_agent.endpoints[0].clone()
+        };
+        st.config.native_agent.endpoints.insert(0, endpoint);
+        let open = |st: &mut AppState| {
+            let tab = st.open_native_agent_tab(&project, None, None).unwrap();
+            st.set_native_mode(tab, NativeMode::Ask);
+            let end = Instant::now() + Duration::from_secs(20);
+            while st.native_session(tab).is_none() {
+                assert!(Instant::now() < end);
+                settle_window(st, Duration::from_millis(20));
+            }
+            tab
+        };
+        let (live, granting) = (open(&mut st), open(&mut st));
+        let session = st.native_session(live).unwrap();
+        session.send("Go");
+        let end = Instant::now() + Duration::from_secs(30);
+        while !session.is_asking() {
+            assert!(Instant::now() < end);
+            settle_window(&mut st, Duration::from_millis(20));
+        }
+        if wide {
+            st.toggle_native_all_tools(granting);
+        } else {
+            // What the port leaves when "all shell commands" is allowed on a card there.
+            let meter = st.native_meter(granting).unwrap();
+            let all = vec![("*".to_owned(), NativeCommandMatch::Prefix)];
+            meter.always.lock().unwrap().push((NativeRuleKind::Shell, all, None));
+        }
+        while !project.join("live.txt").exists() || session.is_running() {
+            assert!(Instant::now() < end, "the live card did not settle");
+            settle_window(&mut st, Duration::from_millis(20));
+        }
+        // Read again from Settings, as after another window saved it.
+        st.sync_native_rules(crate::native_chat_tab::RulesFrom::Settings);
+        settle_window(&mut st, Duration::from_millis(400));
+        assert_nothing_ran(&project, &model, "in the tab out of sight");
+        assert!(st.native_session(back).unwrap().is_asking());
+        drop(session);
+        for tab in [back, live, granting] {
+            st.close_tab_now(tab);
+        }
+    }
+}
+
 /// The mode is kept with the session: opened from the list, handed over or moved, a chat never
 /// comes out more open than the user left it.
 #[test]

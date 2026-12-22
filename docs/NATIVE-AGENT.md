@@ -146,7 +146,7 @@ skills, and the tools of the tab's MCP servers.
   Native tabs saved before there were modes move to Open, which the window says until you close
   the message. A mode you pick is kept with the conversation: opened again from the list, copied or
   handed over to a new native session, it stays. A call that waited when Switch closed waits again, in Open too, until you
-  answer it or change the mode or a rule so that it is allowed. Moving a tab to another folder, or finding another folder
+  answer it, or change the mode or a rule in that tab so that it is allowed. Moving a tab to another folder, or finding another folder
   at its path, sets Edits and Sandbox back to Ask. The headless agent has no modes and works as before.
 - **Unanswered cards.** A permission nobody answers for five minutes is declined, and the model is
   told that nobody was there, to take a safer route that needs no permission, and to say at the end

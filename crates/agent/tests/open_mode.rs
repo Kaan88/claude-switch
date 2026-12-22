@@ -14,8 +14,8 @@ use claude_switch_agent::{Answer, Config, Event, Format, Secret, Session};
 use oi_kit_provider_types::conversation::Conversation;
 use serde_json::{Value, json};
 
-/// One test at a time: a server or a git that one starts can inherit the output pipe of a command
-/// another has just started, which then seems not to end.
+/// One test at a time: each starts shells, servers or git, and on a busy computer a command's output
+/// was then sometimes not read to its end in time (`tools/shells.rs`, `PIPE_DRAIN_LIMIT`).
 fn alone() -> std::sync::MutexGuard<'static, ()> {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     ONE.lock().unwrap_or_else(|e| e.into_inner())
