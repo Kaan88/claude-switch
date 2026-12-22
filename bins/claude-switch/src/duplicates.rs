@@ -1060,7 +1060,8 @@ impl DuplicatesDialog {
                 let selected_row = self.selected_hidden.as_ref() == Some(&row.record);
                 let removable = Self::can_remove_hidden(row);
                 let is_ticked = removable && self.ticked_hidden.contains(&row.record);
-                if selected_row || d.hover == Some(Target::Dialog(id)) {
+                let lit = selected_row || d.hover == Some(Target::Dialog(id));
+                if lit {
                     p.rbox(r.inset(2.0), 4.0, pal.selection);
                 }
                 let tick = if removable { Tick::new(is_ticked) } else { Tick::disabled(false) };
@@ -1071,7 +1072,8 @@ impl DuplicatesDialog {
                 p.text(Face::Semibold, 13.0, tx, r.y + 17.0, &row.record.original, pal.text, tw);
                 let path = row.record.project.display().to_string();
                 let detail = row.blocked.as_deref().or(row.remove_blocked.as_deref()).unwrap_or(&path);
-                p.text(Face::Ui, 12.0, tx, r.y + 35.0, detail, pal.muted, tw);
+                let ink = if lit { pal.text } else { pal.muted };
+                p.text(Face::Ui, 12.0, tx, r.y + 35.0, detail, ink, tw);
                 d.hits.push((r, Target::Dialog(id)));
             }
             p.restore(clip);
@@ -1188,7 +1190,8 @@ impl DuplicatesDialog {
             if let Some(block) = row.block.filter(|_| row.found.kind.hideable()) {
                 line = format!("{block}  \u{b7}  {line}");
             }
-            p.text(Face::Ui, 12.0, tx, r.y + 35.0, &line, pal.muted, tw);
+            let ink = if highlighted { pal.text } else { pal.muted };
+            p.text(Face::Ui, 12.0, tx, r.y + 35.0, &line, ink, tw);
             self.drawn_keys.push(row.key.clone());
             d.hits.push((r, hit));
         }

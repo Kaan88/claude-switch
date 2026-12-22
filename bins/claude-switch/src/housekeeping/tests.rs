@@ -542,7 +542,7 @@ fn a_selection_is_asked_about_once_and_goes_to_the_bin_and_cancel_keeps_the_page
     t.press(REMOVE);
     let (title, text) = t.question();
     assert_eq!(title, format!("Move {} items ({size}) to the Recycle Bin?", picks.len()));
-    assert!(text.contains("2 worktrees") && text.contains("2 notes") && text.contains("1 folder"), "{text}");
+    assert!(text.contains("2 worktrees") && text.contains("2 notes") && text.contains("1 build folder"), "{text}");
     t.key(KeyName::Enter, false);
     assert_eq!(t.ticked().len(), picks.len(), "Enter is Cancel, and the ticks are still there");
     assert!(t.bin.moved().is_empty());

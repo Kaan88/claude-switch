@@ -186,9 +186,14 @@ impl Report {
         self.summary = format_summary(self.total_size, &self.groups);
     }
 
-    /// The number of things of one kind, in words ("3 worktrees").
+    /// The number of things of one kind, in words that tell the kinds apart ("3 worktrees").
     pub fn counted(kind: GroupKind, count: usize) -> String {
-        format!("{count} {}", kind.unit(count))
+        let which = match kind {
+            GroupKind::BuildFolders => "build ",
+            GroupKind::FormerWorktrees => "former worktree ",
+            _ => "",
+        };
+        format!("{count} {which}{}", kind.unit(count))
     }
 }
 
