@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.30 (2026-12-22)
+
 - Native tabs have one permission mode each, in the tab's menu: Ask, Edits, Open and Sandbox. **Open is the new default**: commands, file changes, web requests and MCP tools run without asking, in any folder and without a sandbox, deletes and force pushes included. File tools still ask for `.env` files and credential folders. Existing native tabs move to Open, which the window says once; pick Ask or Edits in the tab's menu to be asked again. Subagents, worktree tabs and forks inherit the mode, and a change holds for the running turn. The headless agent is unchanged.
 - In native tabs, a permission nobody answers for five minutes is declined and a question is left to the agent, so a turn no longer waits for hours. The agent is told that nobody answered, and to skip what needs permission. Typing or picking in a card starts the time again; cards that come back after a restart wait until their tab is shown.
 - Several busy native tabs with MCP servers no longer freeze each other: idle servers used up the threads that reading, editing and searching need.
