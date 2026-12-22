@@ -34,7 +34,8 @@
    `claudeMode: "cli"` it requires the exact published ID in every registered
    `mcpServers.workers.command` binary in the primary and configured accounts.
    Missing evidence, wrappers or an unknown bridge hold the update, and the
-   notice says which. A missing Workers file means Print JSON mode; one that
+   notice says which. A missing Workers file, or one without `claudeMode`, means
+   Print JSON mode; a mode Switch does not know holds the update. A file that
    cannot be read whole (Workers Desktop may be saving it) is read five times
    over about a second, then holds the update with the reason. The file name
    must be `workers-bridge.exe` (any case on Windows) or `workers-bridge`.
@@ -63,7 +64,8 @@
 
 ## Rollout and retest
 
-Merge and release Switch first. Run **Claude Code compatibility** manually on
+The first published pass was for Claude Code 2.1.353 (on release 0.1.29). For a
+change to the reader, merge and release Switch first. Run **Claude Code compatibility** manually on
 main, leaving `ref` and `only` blank (a previous marker may exist). Verify
 the release asset contains both entries for the installed version. Then
 release the matching bridge and enable CLI mode. For later fixes, use a
