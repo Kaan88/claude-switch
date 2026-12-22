@@ -7,12 +7,15 @@ Keep Switch running and the PC awake while you use it.
    `http://127.0.0.1:47615`, or use the local port you choose in Switch. The origin Host header
    must be the same as the public hostname. Leave the host override empty if it already matches.
 2. Protect that hostname with a Cloudflare Access self-hosted application. Give yourself an
-   **Allow** policy. An IP-based Allow policy is fine. A **Bypass** policy omits the
-   `Cf-Access-Jwt-Assertion` header, so Switch returns 403. Use Access for every path on the
-   hostname, including the scripts and live stream.
+   **Allow** policy for your own email address, not for an IP address or a whole domain. A
+   **Bypass** policy omits the `Cf-Access-Jwt-Assertion` header, so Switch returns 403. Use
+   Access for every path on the hostname, including the scripts and live stream.
 3. In **Settings › Remote**, enter the **Local port** (default **47615**), **Hostname**
    (the public DNS name without a scheme), **Team domain** (such as
-   `my-team.cloudflareaccess.com`), and **App AUD** (the application's Audience tag).
+   `my-team.cloudflareaccess.com`), **App AUD** (the application's Audience tag), and **Your
+   email** (the address you sign in to Access with; separate several with commas). Switch checks
+   the address itself: anyone else is refused, even if the Access policy lets them in, and
+   without an address nothing is served.
 4. Turn on **Phone view**, open your public HTTPS hostname on the phone, and sign in with Access.
    Turn off **Phone view** to release the port.
 

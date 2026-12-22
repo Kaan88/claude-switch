@@ -25,6 +25,8 @@ struct Endpoint {
     host: String,
     issuer: String,
     audience: String,
+    /// The only addresses that may read. Never empty.
+    readers: Vec<String>,
 }
 
 impl Endpoint {
@@ -53,8 +55,27 @@ impl Endpoint {
         {
             return Err("Enter the Access application's AUD tag.");
         }
-        Ok(Self { port, host, issuer: format!("https://{team}"), audience: audience.into() })
+        let readers = addresses(&settings.emails)
+            .ok_or("Enter the email address you sign in with. Nobody else can read your chats.")?;
+        Ok(Self { port, host, issuer: format!("https://{team}"), audience: audience.into(), readers })
     }
+}
+
+/// The addresses in `text`. `None` without any, and when one of them is not a whole address: a
+/// typing mistake must not quietly change who may read.
+fn addresses(text: &str) -> Option<Vec<String>> {
+    let entries = text.split(|c: char| matches!(c, ',' | ';') || c.is_whitespace()).filter(|entry| !entry.is_empty());
+    let readers: Vec<String> = entries
+        .map(|entry| {
+            let (name, domain) = entry.split_once('@')?;
+            let whole = !name.is_empty()
+                && name.bytes().all(|b| b.is_ascii_graphic())
+                && domain.contains('.')
+                && dns_name(domain);
+            whole.then(|| entry.to_owned())
+        })
+        .collect::<Option<_>>()?;
+    (!readers.is_empty()).then_some(readers)
 }
 
 fn dns_name(name: &str) -> bool {

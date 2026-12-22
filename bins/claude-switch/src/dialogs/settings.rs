@@ -1342,7 +1342,7 @@ mod tests {
                 native_page::NEW_SEARCH_URL,
                 native_page::ADD_SEARCH,
             ],
-            &[remote::ENABLED, remote::PORT, remote::HOSTNAME, remote::TEAM, remote::AUD],
+            &[remote::ENABLED, remote::PORT, remote::HOSTNAME, remote::TEAM, remote::AUD, remote::EMAILS],
             // Settings › Workers: its rows follow workers.json (`workers_page::tests`).
             &[],
             &[SET_TRAY, SET_CLOSE_TO_TRAY],

@@ -18,12 +18,16 @@ fn settings(port: u16) -> Remote {
         hostname: "switch.example.test".into(),
         team_domain: "team.cloudflareaccess.com".into(),
         audience: "switch-app".into(),
+        emails: "Me@Example.test".into(),
         ..Remote::default()
     }
 }
 
 fn claims(endpoint: &Endpoint, exp: u64) -> Value {
-    json!({"iss": endpoint.issuer, "aud": [endpoint.audience], "exp": exp, "nbf": unix_now() - 1})
+    json!({
+        "iss": endpoint.issuer, "aud": [endpoint.audience], "exp": exp, "nbf": unix_now() - 1,
+        "email": "me@example.test",
+    })
 }
 
 fn token(kid: &str, key: &str, claims: &Value) -> String {
@@ -65,6 +69,60 @@ fn default_is_off_and_never_binds_and_errors_leave_the_port_available() {
         assert!(service.error.is_some());
         assert!(service.server.is_none());
     }
+}
+
+#[test]
+fn without_a_clear_list_of_readers_nothing_listens() {
+    for emails in ["", " , ;", "me", "@example.test", "me@", "me@example", "a@b@example.test", "me@example.test, you"] {
+        let mut settings = settings(47615);
+        settings.emails = emails.into();
+        assert!(Endpoint::read(&settings).unwrap_err().contains("email"), "{emails:?}");
+        settings.enabled = true;
+        let mut service = Service::default();
+        service.configure(&settings, true);
+        assert!(service.server.is_none() && service.error.is_some(), "{emails:?}");
+    }
+    let mut settings = settings(47615);
+    settings.emails = " me@example.test,you@example.test;third@example.test ".into();
+    assert_eq!(
+        Endpoint::read(&settings).unwrap().readers,
+        ["me@example.test", "you@example.test", "third@example.test"]
+    );
+}
+
+/// The Access policy lets these people in, with a token Cloudflare signed for this application.
+#[tokio::test]
+async fn only_the_named_addresses_may_read() {
+    let mut settings = settings(47615);
+    settings.emails = "Me@Example.test, second@example.test".into();
+    let endpoint = Endpoint::read(&settings).unwrap();
+    let access = Access::fixture(&endpoint, &[JWK_A]);
+    let exp = unix_now() + 120;
+    let with = |email: Value| {
+        let mut claims = claims(&endpoint, exp);
+        claims["email"] = email;
+        token("key-a", KEY_A, &claims)
+    };
+    for email in ["me@example.test", "ME@EXAMPLE.TEST", "second@example.test"] {
+        assert_eq!(access.expires(&with(json!(email))).await, Some(exp), "{email}");
+    }
+    for email in [
+        json!("other@example.test"),
+        json!("me@example.test.evil.test"),
+        json!("me@example.test, second@example.test"),
+        json!(" me@example.test"),
+        json!(""),
+        Value::Null,
+        json!(["me@example.test"]),
+        json!({"email": "me@example.test"}),
+    ] {
+        assert!(access.expires(&with(email.clone())).await.is_none(), "{email}");
+    }
+    // A service token names a client instead of a person.
+    let mut service = claims(&endpoint, exp);
+    service.as_object_mut().unwrap().remove("email");
+    service["common_name"] = json!("me@example.test");
+    assert!(access.expires(&token("key-a", KEY_A, &service)).await.is_none());
 }
 
 #[tokio::test]

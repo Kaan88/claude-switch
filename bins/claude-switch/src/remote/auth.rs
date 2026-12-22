@@ -19,6 +19,7 @@ pub(super) struct Access {
     client: reqwest::Client,
     certs: String,
     issuer: String,
+    readers: Vec<String>,
     #[cfg(test)]
     fixtures: Option<std::sync::Mutex<std::collections::VecDeque<&'static [u8]>>>,
 }
@@ -35,6 +36,8 @@ struct Claims {
     exp: u64,
     iss: String,
     nbf: u64,
+    /// Who signed in. A token without one (a service token) is refused.
+    email: String,
 }
 
 #[derive(Deserialize)]
@@ -72,6 +75,7 @@ impl Access {
             certs: format!("{}/cdn-cgi/access/certs", endpoint.issuer),
             validation,
             issuer: endpoint.issuer.clone(),
+            readers: endpoint.readers.clone(),
             cache: Mutex::default(),
             #[cfg(test)]
             fixtures: None,
@@ -97,7 +101,10 @@ impl Access {
         let key = cache.key(&kid)?;
         let claims = decode::<Claims>(value, key, &self.validation).ok()?.claims;
         let now = unix_now();
-        (claims.exp > now && claims.nbf <= now && claims.iss == self.issuer).then_some(claims.exp)
+        // The Access policy may let in more people than the user meant to: a token proves who
+        // signed in, and only the addresses named in Settings may read.
+        let reader = self.readers.iter().any(|reader| reader.eq_ignore_ascii_case(&claims.email));
+        (reader && claims.exp > now && claims.nbf <= now && claims.iss == self.issuer).then_some(claims.exp)
     }
 
     #[cfg(test)]

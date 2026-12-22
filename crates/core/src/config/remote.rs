@@ -10,6 +10,8 @@ pub struct Remote {
     pub hostname: String,
     pub team_domain: String,
     pub audience: String,
+    /// The addresses that may read, as typed. With none, nobody may.
+    pub emails: String,
 }
 
 impl Default for Remote {
@@ -20,6 +22,7 @@ impl Default for Remote {
             hostname: String::new(),
             team_domain: String::new(),
             audience: String::new(),
+            emails: String::new(),
         }
     }
 }
@@ -36,6 +39,7 @@ impl Remote {
             hostname: value["hostname"].as_str().unwrap_or_default().to_owned(),
             team_domain: value["teamDomain"].as_str().unwrap_or_default().to_owned(),
             audience: value["audience"].as_str().unwrap_or_default().to_owned(),
+            emails: value["emails"].as_str().unwrap_or_default().to_owned(),
         }
     }
 
@@ -46,6 +50,17 @@ impl Remote {
             "hostname": self.hostname,
             "teamDomain": self.team_domain,
             "audience": self.audience,
+            "emails": self.emails,
         })
     }
+}
+
+#[test]
+fn readers_survive_saving_and_are_empty_in_older_settings() {
+    let mut remote = Remote { enabled: true, emails: "me@example.test".into(), ..Remote::default() };
+    assert_eq!(Remote::read(&remote.json()), remote);
+    remote.emails.clear();
+    let mut older = remote.json();
+    older.as_object_mut().unwrap().remove("emails");
+    assert_eq!(Remote::read(&older), remote);
 }

@@ -9,9 +9,10 @@ pub(super) const PORT: u32 = 16001;
 pub(super) const HOSTNAME: u32 = 16002;
 pub(super) const TEAM: u32 = 16003;
 pub(super) const AUD: u32 = 16004;
+pub(super) const EMAILS: u32 = 16005;
 
 pub(super) fn owns(id: u32) -> bool {
-    (ENABLED..=AUD).contains(&id)
+    (ENABLED..=EMAILS).contains(&id)
 }
 
 pub(super) fn rows(st: &AppState) -> Vec<Row> {
@@ -23,6 +24,8 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
         Row::text(HOSTNAME, "Hostname", settings.hostname.clone()),
         Row::text(TEAM, "Team domain", settings.team_domain.clone()),
         Row::text(AUD, "App AUD", settings.audience.clone()),
+        Row::text(EMAILS, "Your email", settings.emails.clone())
+            .help("Only this sign-in address can read. Separate several with commas."),
     ]
 }
 
@@ -37,6 +40,7 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Value) {
         (HOSTNAME, Value::Text(host)) => settings.hostname = host,
         (TEAM, Value::Text(team)) => settings.team_domain = team,
         (AUD, Value::Text(audience)) => settings.audience = audience,
+        (EMAILS, Value::Text(emails)) => settings.emails = emails,
         _ => return,
     }
     st.configure_remote();
