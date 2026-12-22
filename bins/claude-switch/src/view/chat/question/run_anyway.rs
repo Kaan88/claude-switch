@@ -93,14 +93,18 @@ fn names_key(row: &str) -> bool {
 fn read(screen: &Screen) -> Option<Prompt> {
     let (bottom, _) = screens::input_box(screen)?;
     let text = |row: usize| screens::clean(&screen.row_text(row)).1;
-    let title = (bottom.saturating_sub(ROWS)..bottom).rev().find(|&row| {
+    let (title, beside) = (bottom.saturating_sub(ROWS)..bottom).rev().find_map(|at| {
         // A sign before the title is let through, but not the bullet of Claude's own message.
-        let row = text(row);
+        let row = text(at);
         let row = row.trim_start_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '●' | '⏺' | '"' | '`'));
-        row == TITLE
+        // What stands beside the title is a row of the prompt like those under it.
+        let beside = row.strip_prefix(TITLE).filter(|rest| rest.is_empty() || rest.starts_with(' '))?;
+        Some((at, beside.trim().to_owned()))
     })?;
-    let rows: Vec<String> =
-        (title + 1..bottom).map(text).filter(|row| !row.is_empty() && !screens::is_rule(row)).collect();
+    let rows: Vec<String> = std::iter::once(beside)
+        .chain((title + 1..bottom).map(text))
+        .filter(|row| !row.is_empty() && !screens::is_rule(row))
+        .collect();
     rows.last().filter(|row| names_key(row))?;
     let mut answers = Some(Vec::new());
     for piece in rows.iter().filter(|row| names_key(row)).flat_map(|row| row.split('·')) {

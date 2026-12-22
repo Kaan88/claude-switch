@@ -128,6 +128,12 @@ fn the_command_must_be_one_the_transcript_says_auto_mode_blocked() {
     long.show(&over_input(&[TITLE, "git push origin main &&", "gh pr create --fill", HINTS]));
     long.pass(TICK);
     assert_eq!(answers(&mut long), Some(vec![Answer::Once, Answer::Always, Answer::Deny]));
+    // So is one beside the title.
+    let mut beside = blocked();
+    beside.show(&over_input(&[&format!("{TITLE} {COMMAND}"), HINTS]));
+    beside.pass(TICK);
+    assert_eq!(beside.card().run_anyway.as_ref().unwrap().rows, [COMMAND]);
+    assert_eq!(answers(&mut beside), Some(vec![Answer::Once, Answer::Always, Answer::Deny]));
 }
 
 #[test]
