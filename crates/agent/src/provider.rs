@@ -24,7 +24,9 @@ use rmcp::model::Tool;
 
 use crate::config::{Config, Format, MIN_MAX_TOKENS};
 
+mod call_ids;
 mod signed_responses;
+pub(crate) use call_ids::{Asker, detached};
 pub(crate) use signed_responses::{RefusedReasoning, TurnRouting};
 
 /// The identity of a connection that can replay signed or encrypted reasoning: the name of its
@@ -46,11 +48,18 @@ pub(crate) fn responses_identity(kind: &str, endpoint: Option<&str>, address: &s
 pub(crate) struct Identified {
     inner: Arc<dyn Provider>,
     identity: String,
+    /// The gateway can be behind the endpoint: calls of another connection or model go out under
+    /// other names ([`call_ids`]).
+    gateway: bool,
 }
 
 impl Identified {
     pub(crate) fn new(inner: Arc<dyn Provider>, identity: String) -> Self {
-        Self { inner, identity }
+        Self { inner, identity, gateway: false }
+    }
+
+    fn gateway(inner: Arc<dyn Provider>, identity: String) -> Self {
+        Self { inner, identity, gateway: true }
     }
 }
 
@@ -75,7 +84,22 @@ impl Provider for Identified {
         messages: &[Message],
         tools: &[Tool],
     ) -> Result<MessageStream, ProviderError> {
-        self.inner.stream(model_config, system, messages, tools).await
+        if !self.gateway {
+            return self.inner.stream(model_config, system, messages, tools).await;
+        }
+        let named = |model| detached(messages, Asker::Conversation { provider: &self.identity, model });
+        let sent = named(Some(&model_config.model_name));
+        let answer = self.inner.stream(model_config, system, &sent, tools).await;
+        if !answer.as_ref().is_err_and(|e| e.to_string().contains(crate::retry::STILL_ANSWERS)) {
+            return answer;
+        }
+        // claude-workers up to 0.8.6 ends a run that waits for a stopped call only for a request that
+        // names the call. Without the name, the conversation is refused until the run times out.
+        let own = named(None);
+        if own == sent {
+            return answer;
+        }
+        self.inner.stream(model_config, system, &own, tools).await
     }
 
     async fn get_context_limit(&self, model: &str, override_limit: Option<usize>) -> usize {
@@ -240,7 +264,7 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
                 .base_path("chat/completions")
                 .name("gateway-openai")
                 .build();
-            Arc::new(Identified::new(
+            Arc::new(Identified::gateway(
                 Arc::new(OpenAiStream { inner: Arc::new(inner) }),
                 responses_identity("chat-completions", config.endpoint_name.as_deref(), &root, &account),
             ))
@@ -301,7 +325,7 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             info.context_limit = config.context_window.map(|w| w as usize);
             info.request_params = field.map(|(name, value)| HashMap::from([(name.to_string(), value)]));
             model = model.with_max_tokens(Some(if session.is_some() { answer_limit(config) } else { MIN_MAX_TOKENS }));
-            Arc::new(Identified::new(
+            Arc::new(Identified::gateway(
                 Arc::new(
                     AnthropicProviderBuilder::new(guarded(config, client)?)
                         .name(ANTHROPIC_GATEWAY)

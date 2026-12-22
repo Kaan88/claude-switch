@@ -208,6 +208,7 @@ impl Inner {
     fn config_with(&self, key: Secret) -> Config {
         let mut config = self.config.clone();
         config.api_key = key;
+        config.context_window = *self.context_window.lock().unwrap();
         config
     }
 
