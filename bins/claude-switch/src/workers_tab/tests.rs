@@ -670,7 +670,7 @@ const REVIEW: &str = "Two faults.\n\nREVIEW chg_u1_1\nCOMMIT 5d1e0aa..81c3f7e\nn
 #[test]
 fn the_builders_job_shows_the_reviews_findings_and_copies_the_two_briefs() {
     let scratch = crate::testing::Scratch::created("cs-workers-reviews");
-    let mut st = AppState::new(crate::state::Source::Demo, Some(true), Default::default());
+    let mut st = AppState::new(crate::source::Source::Demo, Some(true), Default::default());
     st.workers = WorkersTab::new(usage_jobs(&scratch));
     st.workers.poll(|| {});
     settle(&mut st.workers);

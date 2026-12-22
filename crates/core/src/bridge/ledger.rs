@@ -53,10 +53,6 @@ impl Record {
         self.started_ms / 1000
     }
 
-    fn worth_keeping(&self) -> bool {
-        self.branch.is_some() || self.counted_to.is_some()
-    }
-
     /// Takes over what `other` knows and this does not.
     fn fill_from(&mut self, other: Self) {
         self.session = self.session.take().or(other.session);
@@ -259,25 +255,30 @@ impl Book {
         for (key, job) in &by_key {
             self.update(key, job);
         }
-        // The selected job's branch first; the others' as time allows.
+        // The selected job's branch first; the others' as time allows, but at least one a run: a
+        // slow run must not leave them waiting for ever.
+        let mut looked = false;
         for key in std::iter::once(selected).chain(by_key.keys()) {
-            let Some(job) = by_key.get(key) else { continue };
-            if from.elapsed() >= budget && key != selected {
+            let Some(job) = by_key.get(key).filter(|job| self.lacks_branch(key, job)) else { continue };
+            if looked && from.elapsed() >= budget {
                 more = true;
                 break;
             }
             self.find_branch(key, job);
+            looked = true;
         }
+        let mut others = false;
         for key in self.wanted(selected) {
             let Some(job) = by_key.get(&key) else { continue };
             if self.is_final(&key, job) {
                 continue;
             }
-            if from.elapsed() >= budget && key != *selected {
+            let own = key == *selected;
+            if (!own && others && from.elapsed() >= budget) || self.count(&key, job, from, budget) {
                 more = true;
                 break;
             }
-            more |= self.count(&key, job, from, budget);
+            others |= !own;
         }
         self.meters.retain(|key, _| by_key.contains_key(key));
         if !self.dirty.is_empty() && (!more || self.saved.is_none_or(|at| at.elapsed() >= SAVE_EVERY)) {
@@ -346,11 +347,14 @@ impl Book {
         }
     }
 
+    fn lacks_branch(&self, key: &Key, job: &Job) -> bool {
+        job.state != State::Queued
+            && !self.no_branch.contains(key)
+            && self.records.get(key).is_some_and(|r| r.branch.is_none())
+    }
+
     fn find_branch(&mut self, key: &Key, job: &Job) {
         let Some(record) = self.records.get_mut(key) else { return };
-        if record.branch.is_some() || job.state == State::Queued || self.no_branch.contains(key) {
-            return;
-        }
         record.branch = branch::at(&job.directory, record.started_s());
         if record.branch.is_some() {
             self.dirty.insert(key.clone());

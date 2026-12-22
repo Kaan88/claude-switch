@@ -598,7 +598,7 @@ mod tests {
             "agy-flash": {"runs": "agy", "model": "gemini-4-flash"},
             "custom": {"runs": "custom-cli"}
         }});
-        remember(Known { installed: true, workers: workers::list(&agy_file), defaults: Defaults::default() });
+        remember(Known { installed: true, workers: workers::list(&agy_file), ..Default::default() });
         assert_eq!(job_effort(None, Some("agy-neon-edit")).as_deref(), Some("high (default)"));
         assert_eq!(job_effort(None, Some("agy-flash")).as_deref(), Some("medium (default)"));
         assert_eq!(job_effort(None, Some("custom")).as_deref(), Some("default"));
