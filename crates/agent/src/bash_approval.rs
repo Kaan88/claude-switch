@@ -40,7 +40,8 @@ impl Scope {
         let command = input["command"].as_str().ok_or("command is required.")?.to_owned();
         let cwd = cwd.canonicalize().map_err(|_| "The working folder is unavailable.")?;
         let sandbox = (rules.auto && !bash::outside(input))
-            .then(|| Sandbox::for_folder_with_extra(&cwd, rules.auto_network, &rules.auto_writable));
+            .then(|| Sandbox::for_folder_with_extra(&cwd, rules.auto_network, &rules.auto_writable))
+            .map(|sandbox| sandbox.protecting_git(rules.sandbox_mode));
         Ok(Self {
             command,
             cwd,
@@ -59,11 +60,11 @@ impl Scope {
     pub fn tighten(mut self, rules: &Rules) -> Self {
         let network_tightened = self.asked_with_network && !rules.auto_network;
         if self.sandbox.is_some() || (rules.auto && !self.was_auto) || network_tightened {
-            self.sandbox = Some(Sandbox::for_folder_with_extra(
-                &self.cwd,
-                self.asked_with_network && rules.auto_network,
-                &rules.auto_writable,
-            ));
+            // Once protected it stays so: what waits can only become tighter.
+            let protected = rules.sandbox_mode || self.sandbox.as_ref().is_some_and(|s| s.protect_git);
+            let network = self.asked_with_network && rules.auto_network;
+            let sandbox = Sandbox::for_folder_with_extra(&self.cwd, network, &rules.auto_writable);
+            self.sandbox = Some(sandbox.protecting_git(protected));
         }
         self.was_auto = rules.auto;
         self.asked_with_network &= rules.auto_network;
