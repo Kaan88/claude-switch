@@ -191,6 +191,7 @@
 - Holding Enter on a question card's "Open terminal" no longer answers the question in the terminal.
 - The menu of a question card's answer field gives that field the keyboard, also from the search bar or after Claude took the terminal drawer from a shell.
 - The Files and Outputs lists beside a Claude chat show local times. They showed UTC.
+- On Linux and macOS, times in chats, usage limit resets and goals follow the computer's time zone. They were UTC, and "resets 3pm" in a limit notice was read as UTC too.
 
 ## 0.1.29 (2026-12-18)
 
