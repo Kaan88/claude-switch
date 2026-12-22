@@ -41,6 +41,12 @@ pub fn models_named(config: &Config, named: &[String]) -> Result<Vec<Listed>, St
     crate::runtime::get().block_on(models_async(config))
 }
 
+/// Whether `model`, as OpenAI lists it for a ChatGPT sign-in, takes effort `level`:
+/// `supported_reasoning_levels` holds `{"effort": "low", ...}` for each.
+fn for_sign_in(model: &Value, level: &str) -> bool {
+    model["supported_reasoning_levels"].as_array().is_some_and(|all| all.iter().any(|one| one["effort"] == level))
+}
+
 pub async fn models_async(config: &Config) -> Result<Vec<Listed>, String> {
     crate::runtime::install_crypto();
     let url = format!("{}/v1/models", crate::provider::root(&config.base_url));
@@ -98,10 +104,11 @@ pub async fn models_async(config: &Config) -> Result<Vec<Listed>, String> {
         let window = given.or_else(|| model_info_for_provider_model(catalogue, id).context_limit.map(|w| w as u64));
         let efforts = ["low", "medium", "high", "xhigh", "max"]
             .iter()
-            .filter(|level| m["capabilities"]["effort"][**level]["supported"] == true)
+            .filter(|level| m["capabilities"]["effort"][**level]["supported"] == true || for_sign_in(m, level))
             .map(|level| (*level).to_owned())
             .collect();
         // The gateway names the model's own default level, or null when it publishes none.
+        // A sign-in's `default_reasoning_level` is not that: Codex sends it, and Switch sends nothing.
         let default_effort =
             m["default_effort"].as_str().and_then(Effort::from_wire).map(|effort| effort.wire().to_owned());
         out.push(Listed { id: id.to_owned(), window, live_window: given.is_some(), efforts, default_effort });

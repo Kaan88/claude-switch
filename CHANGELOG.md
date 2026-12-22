@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A native chat that turns out to be too long for its model while the gateway is already answering is summarized and goes on. Before, the turn ended with a general error.
+- GPT models of a ChatGPT sign-in have effort levels in native tabs. Press "Read models" once in Settings › Native agent to get them.
 - When the gateway is busy, with too many runs at once or with an earlier request of the same chat, native tabs, their subagents and the summaries in the middle of a turn wait and try again by themselves for up to ten minutes, and say so under the message box. Before, the turn ended after a few seconds with "This account is out of usage for now." Stop ends the wait. That notice also goes away once the model answers again.
 - A request a service refuses for good (`x-should-retry: false`) is no longer sent three more times. The error shows at once.
 - After Stop during a tool call, a native chat goes on when you change the model or the API format, and a side question or a fork works while the original's call still runs. Before, the gateway could refuse them with a 409 for up to half an hour, because the history held a call it still waited for.
