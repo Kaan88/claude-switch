@@ -1987,8 +1987,11 @@ it. It needs that provider's consent already recorded; otherwise it
 asks first and says so. Either way it happens once per session in a tab. If an automatic
 handover fails (OpenCode missing, the summary failing, the handover not opening or not
 continuing in place), the notice says why and that tab is watched again, asking with the dialog
-from then on instead of trying by itself. Before an automatic summary that would continue in
-place is paid for, Switch checks what only that tab shows and would hold its `/clear` (review
+from then on instead of trying by itself. When the tab's account is known to be out of usage (the
+tab stopped on its limit, its usage reads 100% for the session or week, or Claude refused a summary
+for it), nothing is tried on it (`auto_handover/usage.rs`): the dialog opens with the signed-in
+account that has the most usage left, and only that one writes. An account known to be out is never
+chosen; with none left the handover waits. Before an automatic summary that would continue inplace is paid for, Switch checks what only that tab shows and would hold its `/clear` (review
 C1, 2026-12-03): a draft, a picture or a send in its message box (a JSON tab: a draft), a
 subagent's conversation open in it, and, after a handover there stopped for it, the tab showing
 its terminal (Chat off alone is no reason: the handover turns Chat on in its tab). While one is
@@ -4387,13 +4390,20 @@ never on the window thread), says `"Started as <email>, which no account in Swit
 and offers signing the remembered (or fallback) account back in, copying to the fallback account,
 or **Open as…**. **Open a copy** still falls back to the folder default.
 
-When the chosen login differs from the indexed owner, Switch asks before sharing the conversation.
+When the user picked the account by name (**Open as…**), that is the yes to a copy: it starts at
+once, and a note under the title bar offers Undo for 15 seconds (`copy_undo.rs`). Until the note
+goes the original is neither marked nor moved. Undo closes the copy's tab and moves the copy to the
+Recycle Bin, but only while it holds no message the original lacks; this is checked before the tab
+closes and again under the delete lock. The saved tab keeps the pick, so it restores as a copy too,
+as long as the account's login and the session's owner stay the same.
+In every other case where the login differs from the indexed owner, Switch asks before sharing the
+conversation.
 Claude Code 2.1.346 can wait until the first message to ask which account to use. Its own
 instructions for continuing on the current sign-in give Switch a prompt-free path in both
 terminal and JSON mode, `--resume <original> --fork-session --session-id <copy>`. The Desktop
 link takes only a session id, so Switch offers the copy in CLI. A live terminal notice can also
 bring up the card when the indexed owner and approved login confirm the mismatch.
-Saved tabs with a different owner ask the same question even if an older version approved the
+Other saved tabs with a different owner ask the same question even if an older version approved the
 resume. A pending fork travels with the tab's saved approval. Closing the tab cancels adoption.
 `account_copy.rs` checks the live tab before verification and again before adoption. For an
 external terminal, the same process must be the only live match for the allocated session id,
@@ -4557,7 +4567,8 @@ notice. `--demo` deletes nothing and says so. The Delete key still toggles **Ses
 cold-cache warning when it applies), capturing the original's canonical path, handle stamp, and
 last conversation message UUID before copying. It deletes the original only while the copy's tab
 is still alive and once the copy's transcript contains both the copy's session ID and the
-original's last conversation message UUID. Under the delete lock, Switch rechecks the original's
+original's last conversation message UUID. Under the delete lock, Switch proves the copy as it does an
+account copy (the whole history and the files of the session's folder), and rechecks the original's
 identity, account-root containment, ambiguity, and Recycle Bin acceptance before moving marks/pins
 or recycling. Until then the original is kept; if the copy's tab ends first, it is kept and a
 notice says why (a copy in an external terminal is waited for while the window runs). The check

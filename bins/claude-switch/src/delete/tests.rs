@@ -289,7 +289,7 @@ fn a_copy_deletes_its_original_only_once_the_copy_is_written() {
     put(
         &r.transcript,
         &format!(
-            "{{\"type\":\"user\",\"uuid\":\"turn-last\",\"sessionId\":\"{ID}\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n"
+            "{{\"type\":\"user\",\"uuid\":\"turn-last\",\"parentUuid\":null,\"sessionId\":\"{ID}\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n"
         ),
     );
     let original = r.st.sessions[0].clone();
@@ -307,9 +307,11 @@ fn a_copy_deletes_its_original_only_once_the_copy_is_written() {
     put(
         &copy,
         &format!(
-            "{{\"type\":\"user\",\"uuid\":\"turn-last\",\"sessionId\":\"{NEW}\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n"
+            "{{\"type\":\"user\",\"uuid\":\"turn-last\",\"parentUuid\":null,\"sessionId\":\"{NEW}\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n"
         ),
     );
+    // The original's folder goes only when the copy has its files too.
+    put(&copy.with_extension("").join("subagents").join("agent-1.jsonl"), "{}\n");
     let title = r.st.title_of(&original).to_owned();
     assert!(r.st.check_copy_deletes(Instant::now()));
     r.deleted();

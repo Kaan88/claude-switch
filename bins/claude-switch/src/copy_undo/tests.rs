@@ -41,7 +41,8 @@ fn open_as_work(app: &mut AppState, now: Instant) -> (u64, String) {
     app.drain_stream_tabs(now);
     assert!(app.dialog.is_none(), "the account was picked: nothing is asked");
     let tab = app.tabs.shown().expect("the copy's tab");
-    (tab.id, tab.session.clone().unwrap())
+    // The tab has no session of its own until its process is identified.
+    (tab.id, tab.resume_approval.as_ref().unwrap().session.clone())
 }
 
 /// What Claude Code writes for the fork, and the scan that finds it.
