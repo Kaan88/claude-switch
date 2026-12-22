@@ -11,7 +11,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use oi_kit_provider_types::conversation::Conversation;
 use oi_kit_provider_types::conversation::message::MessageContent;
@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use crate::agents::AgentFile;
 use crate::config::{Config, Effort};
 use crate::event::{End, Event};
+use crate::panics::{self, Held as _, Mutex};
 use crate::session::{Answer, Session};
 
 use crate::tools::shells::{Background, Shells, WILL_HEAR};
@@ -158,6 +159,18 @@ struct Run {
     result: Option<Result<String, String>>,
 }
 
+const FAULT: &str = "The subagent ended because of an internal fault in Switch.";
+
+/// One of the places for children that run at once; the next child takes it when this goes.
+struct Place<'a>(&'a Subagents);
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        *self.0.running.lock().unwrap() -= 1;
+        self.0.place.notify_waiters();
+    }
+}
+
 type Notify = Arc<dyn Fn() + Send + Sync>;
 type Relay = Arc<dyn Fn(Event) + Send + Sync>;
 
@@ -176,7 +189,7 @@ pub struct Subagents {
     config: Config,
     key_loader: Option<crate::KeyLoader>,
     /// Every key the parent used: kept out of a child's file and of what it shows too.
-    used: Arc<Mutex<crate::redact::Redactor>>,
+    used: Arc<std::sync::Mutex<crate::redact::Redactor>>,
     dir: Option<PathBuf>,
     undo: Arc<crate::undo::Undo>,
     limit: Mutex<usize>,
@@ -205,7 +218,7 @@ impl Subagents {
         config: Config,
         dir: Option<PathBuf>,
         key_loader: Option<crate::KeyLoader>,
-        used: Arc<Mutex<crate::redact::Redactor>>,
+        used: Arc<std::sync::Mutex<crate::redact::Redactor>>,
         undo: Arc<crate::undo::Undo>,
         cx: &crate::tools::Context,
     ) -> Subagents {
@@ -527,9 +540,19 @@ impl Subagents {
         let this = self.clone();
         let started = child.clone();
         crate::runtime::get().spawn(async move {
-            let result = this.drive(&child).await;
-            let clean = |text: String| this.used.lock().unwrap().text(&text).into_owned();
-            let result = result.map(clean).map_err(clean);
+            let result = panics::caught(this.drive(&child)).await.unwrap_or_else(|_| {
+                // Its turn may still run, with nobody left to read it.
+                if let Some(session) = child.session.get() {
+                    let _ = panics::caught_now(|| session.stop());
+                }
+                Err(FAULT.into())
+            });
+            let clean = |text: String| {
+                panics::point(&child.id, "mask");
+                this.used.held().text(&text).into_owned()
+            };
+            // Without its words when they could not be masked.
+            let result = panics::caught_now(|| result.map(clean).map_err(clean)).unwrap_or_else(|_| Err(FAULT.into()));
             // Publishing the ending briefly borrows the parent (and its writer).
             // Finish that callback before a reader sees the child as stopped
             // and can close and immediately reopen the session.
@@ -575,14 +598,13 @@ impl Subagents {
             }
             place.await;
         }
-        let result = self.run_child(child).await;
-        *self.running.lock().unwrap() -= 1;
-        self.place.notify_waiters();
-        result
+        let _place = Place(self);
+        self.run_child(child).await
     }
 
     async fn run_child(&self, child: &Child) -> Result<String, String> {
         let woke = &child.woke;
+        panics::point(&child.id, "child");
         if child.session.get().is_none() {
             let mut config = self.config.clone();
             if child.model != config.model {
@@ -623,7 +645,7 @@ impl Subagents {
         session.prepare_child()?;
         let child_keys = session.used_keys();
         let used = {
-            let mut used = self.used.lock().unwrap();
+            let mut used = self.used.held();
             used.also(&child_keys);
             used.clone()
         };

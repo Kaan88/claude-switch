@@ -25,6 +25,8 @@ mod machine;
 pub mod mcp;
 mod news;
 pub mod orphans;
+#[doc(hidden)]
+pub mod panics;
 pub mod path_policy;
 pub mod pdf_worker;
 mod pictures;

@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use anyhow::Result;
@@ -14,6 +14,7 @@ use oi_kit_agent::tool::ToolProvider;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, ErrorData, JsonObject, Tool};
 use serde_json::Value;
 
+use crate::panics::{Held as _, Mutex};
 use crate::store::Loaded;
 
 pub mod bash;
@@ -69,7 +70,7 @@ pub struct Context {
     session_id: String,
     /// True when this tool context belongs to a subagent; restricts shell access to own entries.
     child: bool,
-    pub(crate) bash_approvals: Option<Arc<Mutex<crate::bash_approval::Approvals>>>,
+    pub(crate) bash_approvals: Option<Arc<std::sync::Mutex<crate::bash_approval::Approvals>>>,
     pub(crate) bash_rules: Option<crate::rules::SharedRules>,
     /// The session's MCP servers and their fingerprints, as the approval step has them.
     pub(crate) servers: Vec<(String, String)>,
@@ -190,7 +191,7 @@ impl Context {
     /// Records a sandbox refusal for `(cwd, command)` in the current turn; returns `true` if
     /// an equivalent refusal was already recorded.
     pub(crate) fn record_sandbox_refusal(&self, cwd: &Path, command: &str) -> bool {
-        self.bash_approvals.as_ref().is_some_and(|a| a.lock().unwrap().record_refusal(cwd, command))
+        self.bash_approvals.as_ref().is_some_and(|a| a.held().record_refusal(cwd, command))
     }
 
     pub(crate) fn with_child_shells(
@@ -318,7 +319,7 @@ impl Context {
         };
         // B7: clone snapshot and drop shared rules lock before running execution_checked.
         let rules_snapshot = self.bash_rules.as_ref().map(|rules| (rules.read().unwrap().clone(), rules.revision()));
-        let ready = approvals.lock().unwrap().ready.remove(request_id).ok_or("This command needs a fresh approval.")?;
+        let ready = approvals.held().ready.remove(request_id).ok_or("This command needs a fresh approval.")?;
         let (scope, by_rule) = match ready {
             crate::bash_approval::Ready::ByAnswer(scope) => (scope, false),
             crate::bash_approval::Ready::ByRule(scope) => (scope, true),
@@ -523,7 +524,7 @@ pub struct Tools {
     skills: Vec<crate::skills::SkillFile>,
     subagents: Option<Arc<crate::subagents::Subagents>>,
     /// Every key the session used, shared with it: what SessionHistory returns hides them.
-    history_redactor: Arc<Mutex<crate::redact::Redactor>>,
+    history_redactor: Arc<std::sync::Mutex<crate::redact::Redactor>>,
     handlers: Vec<Arc<dyn Handler>>,
     /// Whether Bash is offered, and the variables its commands run without.
     shell: Option<Vec<String>>,
@@ -587,7 +588,7 @@ impl Tools {
         )
     }
 
-    pub(crate) fn with_history(mut self, used: Arc<Mutex<crate::redact::Redactor>>) -> Self {
+    pub(crate) fn with_history(mut self, used: Arc<std::sync::Mutex<crate::redact::Redactor>>) -> Self {
         self.history_redactor = used;
         let Value::Object(schema) = recall::schema() else { unreachable!() };
         self.definitions.push(Tool::new(recall::NAME, recall::DESCRIPTION, Arc::new(schema)));
@@ -691,6 +692,7 @@ impl ToolProvider<Loaded> for Tools {
         Ok(all)
     }
 
+    /// The call's result, an error one when the tool panics: the turn goes on with it.
     async fn call(
         &self,
         session: &Loaded,
@@ -698,6 +700,21 @@ impl ToolProvider<Loaded> for Tools {
         call: CallToolRequestParams,
         emit: &Emitter,
     ) -> std::result::Result<CallToolResult, ErrorData> {
+        crate::panics::caught(self.run_call(session, request_id, call, emit))
+            .await
+            .unwrap_or_else(|_| Ok(CallToolResult::error(vec![ContentBlock::text(crate::panics::CALL)])))
+    }
+}
+
+impl Tools {
+    async fn run_call(
+        &self,
+        session: &Loaded,
+        request_id: &str,
+        call: CallToolRequestParams,
+        emit: &Emitter,
+    ) -> std::result::Result<CallToolResult, ErrorData> {
+        crate::panics::point(self.cx.session_id(), "tool");
         let by_rule = call.name != bash::NAME && self.cx.take_rule_call(request_id);
         // Also a call approved on a card, as one from an older Switch.
         if !self.cx.unattended
@@ -720,7 +737,7 @@ impl ToolProvider<Loaded> for Tools {
             return Ok(
                 match source
                     .ok_or_else(|| "No such Task in this session.".to_owned())
-                    .and_then(|c| recall::read(c, &input, &self.history_redactor.lock().unwrap()))
+                    .and_then(|c| recall::read(c, &input, &self.history_redactor.held()))
                 {
                     Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
                     Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
@@ -814,6 +831,7 @@ impl ToolProvider<Loaded> for Tools {
         let cancel = emit.cancel_token().clone();
         let output = tokio::task::spawn_blocking(move || {
             let _edit = if edit { cx.undo.as_ref().map(|undo| undo.edits.lock().unwrap()) } else { None };
+            crate::panics::point(cx.session_id(), "file tool");
             if cancel.is_cancelled() {
                 return Err("The tool was stopped before it ran.".into());
             }
@@ -826,7 +844,7 @@ impl ToolProvider<Loaded> for Tools {
             }
         })
         .await
-        .unwrap_or_else(|e| Err(format!("The tool failed: {e}")));
+        .unwrap_or_else(|_| Err(crate::panics::CALL.into()));
         if let Some(id) = killed
             && output.is_ok()
         {

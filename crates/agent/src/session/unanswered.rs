@@ -96,7 +96,15 @@ impl Inner {
                     _ = tokio::time::sleep_until(due.into()) => {}
                 }
                 let Some(inner) = this.upgrade() else { return };
-                Session { owner: false, inner }.expire_asks(Instant::now());
+                let session = Session { owner: false, inner };
+                let expired = crate::panics::caught_now(|| {
+                    crate::panics::point(&session.inner.id, "expire");
+                    session.expire_asks(Instant::now())
+                });
+                // Nobody would settle these cards any more.
+                if expired.is_err() {
+                    session.inner.abandon_if(None, |state| !state.running && !state.closed);
+                }
             }
         });
     }
