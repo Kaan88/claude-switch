@@ -1789,9 +1789,9 @@ fn b7_automatic_partwise_compaction_retries_only_failed_part_and_never_restarts_
         fake::error(true, 400, "invalid_request_error", "prompt is too long: input exceeds limit"),
         // 3. Part 1 succeeds (PAID!).
         summary_reply("b7-paid-part-1"),
-        // 4. Part 2 hits a non-context error (invalid_request_error so HTTP middleware does not
-        //    multiply retries) -> evidence.rs must retry ONLY Part 2 once, NOT Part 1!
-        fake::error(true, 400, "invalid_request_error", "temporary writer failure"),
+        // 4. Part 2 hits a non-context error (403 so oi-kit's HTTP client does not multiply retries)
+        //    -> evidence.rs must retry ONLY Part 2 once, NOT Part 1!
+        fake::error(true, 403, "permission_error", "temporary writer failure"),
         // 5. Part 2 retry succeeds.
         summary_reply("b7-paid-part-2"),
         // 6. Post-compaction turn finishes cleanly.
@@ -1832,8 +1832,8 @@ fn b7_automatic_partwise_compaction_retries_only_failed_part_and_never_restarts_
         step(1, 20_000),
         fake::error(true, 400, "invalid_request_error", "prompt is too long: input exceeds limit"),
         summary_reply("b7-paid-part-1"),
-        fake::error(true, 400, "invalid_request_error", "temporary writer failure"),
-        fake::error(true, 400, "invalid_request_error", "temporary writer failure"),
+        fake::error(true, 403, "permission_error", "temporary writer failure"),
+        fake::error(true, 403, "permission_error", "temporary writer failure"),
     ]);
     let (tx2, rx2) = mpsc::channel();
     let mut c2 = Config::new(Format::Anthropic, &model2.url, Secret::new("k"), "sonnet");
@@ -1856,7 +1856,20 @@ fn b7_automatic_partwise_compaction_retries_only_failed_part_and_never_restarts_
     let events2 = idle(&s2, &rx2);
     assert!(matches!(events2.last(), Some(Event::Idle(End::Failed { .. }))), "{events2:?}");
     let reqs2 = model2.model_requests();
-    assert_eq!(reqs2.len(), 5, "failing Part 2 twice must stop without restarting compaction; got {}", reqs2.len());
+    let req_summary: Vec<_> = reqs2
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let s = r.json().to_string();
+            format!("#{i}(len={},p1={},p2={})", s.len(), s.contains(part1_marker), s.contains(part2_marker))
+        })
+        .collect();
+    assert_eq!(
+        reqs2.len(),
+        5,
+        "failing Part 2 twice must stop without restarting compaction; got {}: {req_summary:?}",
+        reqs2.len()
+    );
     let part1_hits2 = reqs2.iter().skip(2).filter(|r| r.json().to_string().contains(part1_marker)).count();
     assert_eq!(part1_hits2, 1, "Part 1 must NEVER be re-sent on Part 2 failure");
 }
