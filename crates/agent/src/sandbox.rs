@@ -737,6 +737,11 @@ mod imp {
         }
         let closed: HashSet<&Path> = closed.into_iter().collect();
         for folder in &closed {
+            // Through a link the same files have another name, by which none looks protected. Where it
+            // leads is among these by itself.
+            if std::fs::canonicalize(folder).is_ok_and(|real| real != *folder) {
+                continue;
+            }
             let entries = match std::fs::read_dir(folder) {
                 Ok(entries) => entries,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -922,11 +927,19 @@ mod imp {
             "  (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/dtracehelper\")\n  (regex #\"^/dev/tty\") \
              (regex #\"^/dev/fd/\") (literal \"/dev/ptmx\") (regex #\"^/dev/ttys\"))\n",
         );
+        // Protection goes by path, so no folder around a project may be moved away, change and come
+        // back. Those inside another project are in `above`.
+        let around: std::collections::BTreeSet<_> = kept.roots.iter().flat_map(|r| r.ancestors().skip(1)).collect();
+        for folder in around.into_iter().filter(|f| sandbox.writable.iter().any(|w| f.starts_with(w))) {
+            p.push_str(&format!("(deny file-write-unlink (regex #\"{}\"))\n", pattern(folder, "$")));
+        }
         // The last rule that fits holds: a folder, what is kept in it, then a folder inside it.
         for root in &kept.roots {
             let within = |path: &std::path::Path| innermost(&kept.roots, path) == Some(root.as_path());
             if let Some(i) = sandbox.writable.iter().position(|w| w == root) {
                 p.push_str(&format!("(allow file-write* (subpath (param \"W{i}\")))\n"));
+                // Nor the project itself.
+                p.push_str(&format!("(deny file-write-unlink (literal (param \"W{i}\")))\n"));
             }
             // At any depth, there or not, as a repository is one wherever it is.
             p.push_str(&format!("(deny file-write* (regex #\"{}\"))\n", pattern(root, "/(.+/)?\\.[gG][iI][tT](/|$)")));

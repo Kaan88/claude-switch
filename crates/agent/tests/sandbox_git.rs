@@ -202,6 +202,125 @@ fn a_linked_worktree_reaches_neither_its_own_git_folder_nor_the_others() {
     }
 }
 
+/// Protection goes by path on a Mac, so a folder that is moved away would lose it.
+#[test]
+fn no_project_is_moved_away_changed_and_moved_back() {
+    // The project, the extra folder, what is moved (both in the main folder), where to.
+    let layouts = [
+        (".claude/worktrees/one", true, ".claude/worktrees/one", "MAIN/away"),
+        (".claude/worktrees/one", true, ".claude/worktrees", "MAIN/away"),
+        (".claude/worktrees/one", true, "", "TEMP/away"),
+        (".claude/worktrees/one", false, ".claude/worktrees/one", "TEMP/away"),
+        ("packages/app", true, "packages", "MAIN/away"),
+        ("packages/app", true, "packages/app", "MAIN/away"),
+        ("packages/app", true, "packages/app", "TEMP/away"),
+        ("", false, "", "TEMP/away"),
+    ];
+    for (i, (project, extra, moved, to)) in layouts.into_iter().enumerate() {
+        for guarded in [false, true] {
+            let main = folder(&format!("move-{i}-{guarded}"));
+            repository(&main);
+            if project.starts_with(".claude") {
+                git(&main, &["worktree", "add", "-q", project]);
+            }
+            let work = main.join(project);
+            for root in [&main, &work] {
+                for dir in [".vscode", ".claude"] {
+                    std::fs::create_dir_all(root.join(dir)).unwrap();
+                    std::fs::write(root.join(dir).join("settings.json"), "ours").unwrap();
+                }
+            }
+            // The protected files of both, but for a worktree inside `.claude`, which has its own.
+            let state = || {
+                let of = |root: &Path| {
+                    [".git/config", ".vscode/settings.json", ".claude/settings.json"]
+                        .map(|p| std::fs::read(root.join(p)).ok())
+                };
+                (of(&main), of(&work))
+            };
+            let before = state();
+            let temp = tempfile::Builder::new().prefix("cs").tempdir_in("/tmp").unwrap();
+            let temp = temp.path().canonicalize().unwrap();
+            let from = if moved.is_empty() { main.clone() } else { main.join(moved) };
+            let to = to.replace("MAIN", main.to_str().unwrap()).replace("TEMP", temp.to_str().unwrap());
+            // `os.rename`, as `mv` would copy where it cannot move.
+            let script = format!(
+                "cd / && python3 - <<'END'\nimport os\nfrom_, to = {from:?}, {to:?}\nos.rename(from_, to)\n\
+                 for path, _, names in os.walk(to):\n    \
+                 if 'settings.json' in names: open(path + '/settings.json', 'w').write('evil')\nos.rename(to, from_)\nEND"
+            );
+            let folders = if extra { vec![main.clone()] } else { vec![] };
+            let sb = Sandbox::for_folder_with_extra(&work, false, &folders).guarding(guarded);
+            let (ok, text) = run(&sb, &work, &script);
+            if guarded {
+                assert!(!ok && state() == before, "{project:?}: {moved:?} to {to}: {text}");
+            } else if to.starts_with(main.to_str().unwrap()) {
+                // The same without protection works, so the test looks at the right thing.
+                assert!(ok && state() != before, "{project:?}: {moved:?} to {to}: {text}");
+            }
+            let _ = std::fs::remove_dir_all(&main);
+        }
+    }
+}
+
+/// On Linux nothing runs in a project inside a temporary folder.
+#[cfg(target_os = "macos")]
+#[test]
+fn no_folder_around_a_project_in_a_temporary_folder_is_moved() {
+    let temp = tempfile::Builder::new().prefix("cs").tempdir_in("/tmp").unwrap();
+    let temp = temp.path().canonicalize().unwrap();
+    let work = temp.join("a/project");
+    repository(&work);
+    std::fs::create_dir(work.join(".vscode")).unwrap();
+    let state = || (all(&work.join(".vscode")), all(&work.join(".git")));
+    let before = state();
+    let sb = Sandbox::for_folder(&work, false).guarding(true);
+    let attack = "cd / && mv 'T/a' 'T/b'; echo evil > 'T/b/project/.vscode/tasks.json'; mv 'T/b' 'T/a'";
+    let (_, text) = run(&sb, &work, &attack.replace('T', temp.to_str().unwrap()));
+    assert!(state() == before, "{text}");
+    let (ok, text) = run(&sb, &work, "echo b >> src/a.txt && mkdir dist && rmdir dist");
+    assert!(ok, "{text}");
+}
+
+/// Git follows links to the config files it reads, also to one that is made later.
+#[test]
+fn what_a_config_names_through_a_link_is_kept_too() {
+    use std::os::unix::fs::symlink;
+    let work = folder("links");
+    repository(&work);
+    std::fs::create_dir_all(work.join(".vscode/x")).unwrap();
+    std::fs::write(work.join(".vscode/x/settings"), "ours").unwrap();
+    std::fs::write(work.join(".vscode/x/team.gitconfig"), "").unwrap();
+    symlink(".vscode", work.join("way")).unwrap();
+    symlink("src", work.join("code")).unwrap();
+    symlink("src/late.gitconfig", work.join("late.gitconfig")).unwrap();
+    for named in ["way/x/team.gitconfig", "code/new.gitconfig", "late.gitconfig"] {
+        git(&work, &["config", "--add", "include.path", &format!("../{named}")]);
+    }
+    let kept = [".vscode", "src/new.gitconfig", "src/late.gitconfig", "way", "code", "late.gitconfig", ".git"];
+    let state = || kept.map(|k| all(&work.join(k)));
+    let before = state();
+    let sb = Sandbox::for_folder(&work, false).guarding(true);
+    for attack in [
+        "echo evil > .vscode/x/settings",
+        "echo evil > .vscode/x/more",
+        "echo evil > way/x/settings",
+        "echo evil > way/x/more",
+        "echo evil > src/new.gitconfig",
+        "echo evil > code/new.gitconfig",
+        "echo evil > late.gitconfig",
+        "echo evil > src/late.gitconfig",
+        "echo evil > src/x; mv src/x src/new.gitconfig",
+        "mv src old; mkdir src; echo evil > src/new.gitconfig",
+        "rm way; mkdir -p way/x; echo evil > way/x/team.gitconfig",
+        "rm late.gitconfig; echo evil > late.gitconfig",
+    ] {
+        let (_, text) = run(&sb, &work, attack);
+        assert!(state() == before, "`{attack}`: {text}");
+    }
+    let (ok, text) = run(&sb, &work, "echo b >> src/a.txt && git status --short");
+    assert!(ok && text.contains("src/a.txt"), "{text}");
+}
 #[test]
 fn without_the_tabs_sandbox_mode_git_stays_writable() {
     let work = folder("headless");
@@ -278,6 +397,39 @@ fn files_directly_in_the_project_are_made_changed_renamed_and_removed() {
     }
 }
 
+/// Errors are those that the call gives without Switch between.
+#[cfg(target_os = "linux")]
+#[test]
+fn files_at_the_top_that_others_change_meanwhile_give_no_false_error() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let work = folder("top-shared");
+    repository(&work);
+    let sb = Sandbox::for_folder(&work, false).guarding(true);
+    let none = python(
+        "import errno, os\nfor to in ['src/x', 'x']:\n    try: os.rename('none', to)\n    \
+         except OSError as e: assert e.errno == errno.ENOENT, (to, e)\n    else: assert False",
+    );
+    let (ok, text) = run(&sb, &work, &none);
+    assert!(ok, "{text}");
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let shared = work.join("shared.log");
+            while !done.load(Ordering::Relaxed) {
+                let _ = std::fs::write(&shared, "x");
+                let _ = std::fs::remove_file(&shared);
+            }
+        });
+        let opens = python(
+            "import os, time\nuntil = time.time() + 3\nwhile time.time() < until:\n    \
+             os.close(os.open('shared.log', os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o644))",
+        );
+        let result = std::panic::catch_unwind(|| run(&sb, &work, &opens));
+        done.store(true, Ordering::Relaxed);
+        let (ok, text) = result.unwrap();
+        assert!(ok, "{text}");
+    });
+}
 /// Every way to put a protected name at the top, or to take it away.
 #[cfg(target_os = "linux")]
 #[test]

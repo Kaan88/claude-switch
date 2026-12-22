@@ -2534,6 +2534,11 @@ impl Session {
     /// On the window's thread, so no folder is looked through: a card that depends on that keeps
     /// asking, for the reason it had.
     pub fn refresh_ask_reasons(&self) {
+        self.refresh_ask_reasons_after(|| {});
+    }
+
+    /// `looked` runs between the look at the waiting calls and the change of their reasons.
+    fn refresh_ask_reasons_after(&self, looked: impl FnOnce()) {
         let pending = crate::approval::pending(&self.inner.store.snapshot());
         // Which repositories are new does not follow from the rules. Taken before the reasons: the
         // approval step locks these two in that order.
@@ -2552,9 +2557,14 @@ impl Session {
                 fresh.insert(ask.id.clone(), why);
             }
         }
+        looked();
+        // A turn goes on meanwhile: a call that came since keeps its reason, and so does one that
+        // depends on a repository since.
+        let approvals = self.inner.bash_approvals().held();
+        let by_git = |id: &str| approvals.git.get(id).is_some_and(|git| !git.is_empty());
         let mut map = self.inner.ask_reasons.lock().unwrap();
-        map.retain(|id, _| git.contains(id));
-        map.extend(fresh);
+        map.retain(|id, _| by_git(id) || !pending.iter().any(|ask| ask.id == *id));
+        map.extend(fresh.into_iter().filter(|(id, _)| !by_git(id)));
     }
 
     fn approved_read_target_for_call(
@@ -4238,6 +4248,19 @@ mod tests {
         assert!(!Arc::ptr_eq(&shared(&s), &shared(&fork)));
     }
 
+    #[test]
+    fn a_card_that_comes_while_the_reasons_are_renewed_keeps_its_repository_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = FakeModel::start(Vec::new());
+        let s = Session::open("s", config_in(dir.path(), &model), Conversation::empty(), Arc::new(|| ())).unwrap();
+        s.refresh_ask_reasons_after(|| {
+            // As the approval step does it for a Git call.
+            let unknown = crate::sandbox::trust::Unknown { not_whole: Some("too deep".into()), ..Default::default() };
+            s.inner.bash_approvals().held().git.insert("new".into(), unknown);
+            s.inner.ask_reasons.lock().unwrap().insert("new".into(), "repositories".into());
+        });
+        assert_eq!(s.ask_reason("new").as_deref(), Some("repositories"));
+    }
     #[test]
     fn model_replacement_keeps_session_command_approvals() {
         let dir = tempfile::tempdir().unwrap();

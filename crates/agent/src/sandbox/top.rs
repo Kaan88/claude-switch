@@ -196,13 +196,17 @@ fn folders(kept: &Kept) -> Folders {
         if (!is_root && protected) || scan::is_bare(folder) {
             continue;
         }
+        // Through a link it has another name, by which it may not look protected. Where the link
+        // leads is among these by itself.
+        if std::fs::canonicalize(folder).ok().as_ref() != Some(folder) {
+            continue;
+        }
         let Ok(meta) = std::fs::symlink_metadata(folder) else { continue };
         if !meta.is_dir() {
             continue;
         }
         let names = places.iter().filter_map(|p| p.strip_prefix(folder).ok()?.components().next());
-        let names = names.map(|name| plain(name.as_os_str())).collect();
-        out.insert((meta.dev(), meta.ino()), names);
+        out.entry((meta.dev(), meta.ino())).or_default().extend(names.map(|name| plain(name.as_os_str())));
     }
     out
 }
@@ -212,13 +216,27 @@ fn folders(kept: &Kept) -> Folders {
 fn plain(name: &OsStr) -> String {
     let text = name.to_string_lossy();
     let text = text.split(':').next().unwrap_or("");
-    let ascii = text.chars().filter_map(|c| match c {
-        // The two that are letters of ASCII in another case.
-        '\u{17f}' => Some('s'),
-        '\u{212a}' => Some('k'),
-        c => c.is_ascii().then(|| c.to_ascii_lowercase()),
-    });
-    ascii.collect::<String>().trim_end_matches(['.', ' ']).to_owned()
+    let mut ascii = String::with_capacity(text.len());
+    for c in text.chars() {
+        // Those that are letters of ASCII in another case.
+        ascii.push_str(match c {
+            '\u{17f}' => "s",
+            '\u{212a}' => "k",
+            '\u{131}' => "i",
+            '\u{df}' | '\u{1e9e}' => "ss",
+            '\u{fb00}' => "ff",
+            '\u{fb01}' => "fi",
+            '\u{fb02}' => "fl",
+            '\u{fb03}' => "ffi",
+            '\u{fb04}' => "ffl",
+            '\u{fb05}' | '\u{fb06}' => "st",
+            c => {
+                ascii.extend(c.is_ascii().then(|| c.to_ascii_lowercase()));
+                continue;
+            }
+        });
+    }
+    ascii.trim_end_matches(['.', ' ']).to_owned()
 }
 
 fn may_change(refused: &HashSet<String>, name: &OsStr) -> bool {
@@ -365,9 +383,9 @@ fn answer(listener: &OwnedFd, folders: &Folders, n: &Notif) -> Option<Answer> {
                         .then(|| Answer::Done(from.rename(&to, flags)))
                 }
                 // As between two disks: programs then copy the file and remove the old one.
-                (Place::Closed(one), Place::Elsewhere(other)) | (Place::Elsewhere(other), Place::Closed(one)) => {
-                    let file = |at: &At| matches!(at.kind(), None | Some(libc::S_IFREG));
-                    (file(&one) && file(&other)).then_some(Answer::Done(Err(libc::EXDEV)))
+                (Place::Closed(from), Place::Elsewhere(to)) | (Place::Elsewhere(from), Place::Closed(to)) => {
+                    (from.is_file() && matches!(to.kind(), None | Some(libc::S_IFREG)))
+                        .then_some(Answer::Done(Err(libc::EXDEV)))
                 }
                 _ => None,
             }
@@ -462,6 +480,18 @@ impl At {
     }
 
     fn open(&self, flags: i32, mode: u32) -> Option<Answer> {
+        // A program outside may make or remove the file between the look and the opening.
+        for _ in 0..16 {
+            match self.open_once(flags, mode) {
+                Some(Answer::Done(Err(libc::EEXIST))) if flags & libc::O_EXCL == 0 => {}
+                Some(Answer::Done(Err(libc::ENOENT))) if flags & libc::O_CREAT != 0 => {}
+                answer => return answer,
+            }
+        }
+        None
+    }
+
+    fn open_once(&self, flags: i32, mode: u32) -> Option<Answer> {
         let known = libc::O_ACCMODE
             | libc::O_CREAT
             | libc::O_EXCL
@@ -639,6 +669,7 @@ mod tests {
             "tools",
             "TOOLS",
             "team.gitconfig",
+            "team.gitcon\u{fb01}g",
             "ENVRC~1",
             ".mcp.json",
             ".claude",

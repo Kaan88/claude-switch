@@ -241,7 +241,7 @@ skills, and the tools of the tab's MCP servers.
   - Folders and links directly there a command cannot make, rename or remove (`mkdir dist`, `cargo clean`),
     since Linux gives no rights to a new folder once a command runs. `target` and `node_modules` are made
     before a command that runs Cargo or a Node package manager. The same goes for files when a process has
-    detached itself on a system that forbids looking into it, and before Linux 5.19.
+    detached itself on a system that forbids looking into it.
   - On Linux no command can run in a project inside `/tmp`.
   - Build caches you allowed, and the temporary folders, are not protected.
 - **Git outside, in Sandbox mode.** A command can still make a new repository in a subfolder, or put the
