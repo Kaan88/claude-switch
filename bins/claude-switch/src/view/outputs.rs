@@ -195,8 +195,9 @@ fn caption(name: &str, file_path: Option<&str>, index: usize, count: usize) -> S
 
 pub(super) fn collect(id: ItemId, item: &Item, result: Option<&ResultDetails>, files: Option<&Files>) -> Vec<Output> {
     let from_result = result.and_then(|r| r.timestamp.as_deref());
-    let time = from_result.or(item.timestamp.as_deref()).and_then(|s| s.get(11..19)).unwrap_or("");
-    let at = from_result.or(item.timestamp.as_deref()).and_then(timestamp_ms);
+    let stamp = from_result.or(item.timestamp.as_deref());
+    let time = &stamp.and_then(crate::local_clock::time_of_day).unwrap_or_default();
+    let at = stamp.and_then(timestamp_ms);
     let mut out = match &item.kind {
         ItemKind::Assistant { markdown, .. } => urls(markdown, time),
         ItemKind::Tool { .. } => result.map_or_else(Vec::new, |r| urls(&r.text, time)),
@@ -367,10 +368,13 @@ mod tests {
             },
         };
         let result = ResultDetails {
-            timestamp: Some("2026-11-26T12:05:00Z".into()),
+            // 12:05 UTC, written with another offset: its digits are the local time in no zone but that one.
+            timestamp: Some("2026-11-26T17:50:00+05:45".into()),
             text: "https://example.test/result".into(),
         };
-        assert_eq!(collect(id(3), &bash, Some(&result), None)[0].time, "12:05:00");
+        let local = crate::local_clock::at(timestamp_ms("2026-11-26T12:05:00Z").unwrap() / 1000);
+        let local = format!("{:02}:{:02}:00", local.hour, local.minute);
+        assert_eq!(collect(id(3), &bash, Some(&result), None)[0].time, local);
     }
 
     #[test]

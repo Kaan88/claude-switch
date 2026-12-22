@@ -160,6 +160,20 @@ fn put_tool(model: &mut Model, cwd: &Path, offset: u64, name: &str, path: &str, 
     id
 }
 
+#[test]
+fn a_changed_file_says_the_local_time_of_its_edit() {
+    let demo = crate::demo::Transcript::new_chat().unwrap();
+    let mut model = Model::new(Source::Demo(demo.path().into()), demo.cwd().into(), || {});
+    model.items.clear();
+    let id = put_tool(&mut model, demo.cwd(), 1, "Write", "notes.md", ToolState::Ok);
+    // 12:05 UTC, written with another offset: its digits are the local time in no zone but that one.
+    model.items.get_mut(&id).unwrap().timestamp = Some("2026-11-26T17:50:00+05:45".into());
+    let utc = claude_switch_core::transcript::timestamp_ms("2026-11-26T12:05:00Z").unwrap();
+    let local = crate::local_clock::at(utc / 1000);
+    let files = changed_files(&model, demo.cwd());
+    assert_eq!(files[0].edits[0].label, format!("Write · {:02}:{:02}:00", local.hour, local.minute));
+}
+
 fn hit(model: &Model, side: Side, index: usize, part: Part) -> Hit {
     Hit::new(model, TAB, side, index, part)
 }

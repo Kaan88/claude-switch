@@ -9,6 +9,13 @@ pub fn at(secs: i64) -> Civil {
     Civil::from_unix(secs, claude_switch_core::clock::local_offset_minutes())
 }
 
+/// The local time of day of a transcript's timestamp, "14:03:09".
+pub fn time_of_day(timestamp: &str) -> Option<String> {
+    let ms = claude_switch_core::transcript::timestamp_ms(timestamp)?;
+    let Civil { hour, minute, second, .. } = at(ms.div_euclid(1000));
+    Some(format!("{hour:02}:{minute:02}:{second:02}"))
+}
+
 #[cfg(windows)]
 fn windows_time(
     secs: i64,

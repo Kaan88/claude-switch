@@ -356,6 +356,7 @@ fn the_answer_field_menu_lets_go_of_keys_held_for_a_shell() {
     assert!(f.app.field_menu(frame.x + 8.0, frame.cy(), now));
     assert!(!f.chat().hold_shell_key(), "typing goes to the field");
 }
+
 #[test]
 fn the_answer_field_takes_clicks_drags_shift_clicks_and_its_edit_menu() {
     use crate::fieldmouse::FieldId;

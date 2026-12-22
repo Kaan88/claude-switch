@@ -484,7 +484,7 @@ fn changed_files(model: &Model, cwd: &Path) -> Vec<ChangedFile> {
             entry.file = named.and_then(|paths| paths.get(path)).cloned();
         }
         let mut label = name.to_string();
-        if let Some(time) = item.timestamp.as_deref().and_then(|s| s.get(11..19)) {
+        if let Some(time) = item.timestamp.as_deref().and_then(crate::local_clock::time_of_day) {
             label.push_str(&format!(" · {time}"));
         }
         if let Some(ToolCard::Edit { added, removed, .. }) = card {
