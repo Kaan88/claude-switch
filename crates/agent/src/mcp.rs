@@ -21,7 +21,7 @@ use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
-use crate::tools::bash::tree::Tree;
+use crate::tools::bash::{Pipes, tree::Tree};
 use crate::tools::shells::{CALL_MOVED_LIMIT, MOVED, Shells, WILL_HEAR};
 
 /// The prefix of every MCP tool's name.
@@ -555,6 +555,35 @@ fn embedded_pictures(result: &mut CallToolResult) {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+async fn start(command: std::process::Command) -> std::io::Result<(ReapedTree, Pipes)> {
+    Tree::spawn(command, false).map(|(tree, pipes)| (ReapedTree::new(tree), pipes))
+}
+
+/// Starts a server on the one thread that starts them all and never ends: the system ties the
+/// death signal `transport` asks for to the thread, not to the process.
+#[cfg(target_os = "linux")]
+async fn start(command: std::process::Command) -> std::io::Result<(ReapedTree, Pipes)> {
+    use std::sync::mpsc;
+    use tokio::sync::oneshot;
+    type Start = (std::process::Command, oneshot::Sender<std::io::Result<(ReapedTree, Pipes)>>);
+    static STARTER: std::sync::OnceLock<mpsc::Sender<Start>> = std::sync::OnceLock::new();
+    let starter = STARTER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Start>();
+        let _ = std::thread::Builder::new().name("mcp-start".into()).spawn(move || {
+            for (command, answer) in rx {
+                // Nobody waits any more (the start took too long): the server ends as it is dropped.
+                let _ = answer.send(Tree::spawn(command, false).map(|(tree, pipes)| (ReapedTree::new(tree), pipes)));
+            }
+        });
+        tx
+    });
+    let (answer, started) = oneshot::channel();
+    let gone = || std::io::Error::other("the thread that starts MCP servers is not running");
+    starter.send((command, answer)).map_err(|_| gone())?;
+    started.await.map_err(|_| gone())?
+}
+
 async fn transport(
     spec: &ServerSpec,
     cwd: &std::path::Path,
@@ -576,7 +605,9 @@ async fn transport(
     command.envs(env);
     #[cfg(target_os = "linux")]
     // SAFETY: one system call between the fork and the program. It asks for SIGTERM when the thread
-    // that starts the server ends, which is one of the runtime's workers: they last as the process.
+    // that starts the server ends, so that is one that lasts as long as the process (`start`):
+    // a worker of the runtime may end earlier (`runtime::waiting`). It is what ends the servers of
+    // a window that was killed: `orphans` is on in the headless binary only.
     unsafe {
         use std::os::unix::process::CommandExt as _;
         command.pre_exec(|| {
@@ -586,8 +617,7 @@ async fn transport(
     }
     // Started here, not by oi-kit, so that one owner holds the process from its start to its end
     // also when it fails to answer or dies early.
-    let (process, pipes) = Tree::spawn(command, false).map_err(|e| e.to_string())?;
-    let process = ReapedTree::new(process);
+    let (process, pipes) = start(command).await.map_err(|e| e.to_string())?;
     let (Some(stdin), Some(stdout), Some(stderr)) = (pipes.stdin, pipes.stdout, pipes.stderr) else {
         return Err("its pipes could not be opened".into());
     };

@@ -23,8 +23,10 @@ fn workers() -> usize {
 
 /// Runs `wait`, which may block for long (another thread's work, a lock, the credential store),
 /// so that on one of the runtime's workers the other chats go on: another thread takes the
-/// worker's place meanwhile. Elsewhere it is a plain call.
-pub(crate) fn waiting<T>(wait: impl FnOnce() -> T) -> T {
+/// worker's place meanwhile, and the worker's own may end once it is idle. Elsewhere it is a plain
+/// call.
+#[doc(hidden)]
+pub fn waiting<T>(wait: impl FnOnce() -> T) -> T {
     use tokio::runtime::{Handle, RuntimeFlavor};
     match Handle::try_current() {
         Ok(rt) if rt.runtime_flavor() == RuntimeFlavor::MultiThread => tokio::task::block_in_place(wait),
