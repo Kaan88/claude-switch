@@ -23,6 +23,7 @@ impl App for AppState {
         windowlook::apply(self, cx);
         let now = cx.now();
         self.refresh(now);
+        self.refresh_native_models_on_start();
         self.tell_handover_scale();
         self.request_usage(now, Demand::Automatic, None);
         self.resume_polling(now);
@@ -332,6 +333,7 @@ impl AppState {
             }
             Event::Focus(true) => {
                 self.term_focus(true);
+                self.follow_native_settings();
                 self.see_shown();
                 self.retheme();
                 let now = cx.now();
@@ -374,6 +376,7 @@ impl AppState {
                 if time("sync_usage_setting", || self.sync_usage_setting()) {
                     cx.request_redraw_all();
                 }
+                time("follow_native_settings", || self.follow_native_settings());
                 time("attention_tick", || self.attention_tick(cx));
                 time("auto_handover_tick", || self.auto_handover_tick(cx));
                 time("usage_warning_tick", || self.usage_warning_tick(now));
@@ -584,6 +587,7 @@ impl AppState {
                     | time("take_claude_code_jobs", || crate::dialogs::take_claude_code_jobs(self))
                     | time("take_native_handovers", || self.take_native_handovers())
                     | time("take_native_open_jobs", || self.take_native_open_jobs(cx.now()))
+                    | time("take_native_model_refreshes", || self.take_native_model_refreshes(cx.now()))
                     | time("cc_update_tick", || self.cc_update_tick(cx.now()))
                     | time("cc_after_event", || self.cc_after_event(cx.now()))
                     | time("shell_open_failures", || self.shell_open_failures());

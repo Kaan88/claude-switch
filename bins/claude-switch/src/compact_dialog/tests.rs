@@ -568,6 +568,7 @@ fn in_native_agent_opens_a_native_tab_with_the_handover_and_keeps_the_original()
         format: NativeFormat::Anthropic,
         base_url: "http://gw".into(),
         key_env: None,
+        env_origin_unverified: false,
         chatgpt: false,
         models: vec![NativeModel {
             id: "sonnet".into(),
@@ -599,6 +600,7 @@ fn a_native_endpoint_writes_the_handover_after_its_own_consent() {
         format: NativeFormat::Anthropic,
         base_url: "http://gw".into(),
         key_env: None,
+        env_origin_unverified: false,
         chatgpt: false,
         models: vec![NativeModel {
             id: "sonnet[1m]".into(),
