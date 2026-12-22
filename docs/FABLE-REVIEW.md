@@ -1,5 +1,10 @@
 # Waiting for a Fable review
 
+> **History (2026-12-22).** This list covers 0.1.9 and the days after it and is no longer kept: no entry was
+> ever moved to "Done". Since 2026-12-06 the standing rule in [TODO.md](TODO.md) asks for a Fable review of
+> everything since the last tag before each release. Whether the entries below were ever reviewed one by one
+> is not recorded here.
+
 Work that no Fable review has read in its final form, for a later review round (owner,
 2026-11-30). Each entry names the commits to read and what to look at first. When Fable has
 reviewed an entry and its findings are fixed, move it to "Done" with the date and the commit.
