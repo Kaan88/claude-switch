@@ -197,8 +197,7 @@ impl Site {
         let before = if let Some(query) = query {
             let Some(cursor) = query
                 .strip_prefix("before=")
-                .and_then(|cursor| cursor.split_once('.'))
-                .and_then(|(message, block)| Some((message.parse().ok()?, block.parse().ok()?)))
+                .and_then(snapshot::cursor)
             else {
                 return empty(StatusCode::BAD_REQUEST);
             };

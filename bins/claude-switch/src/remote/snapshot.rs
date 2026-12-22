@@ -11,8 +11,13 @@ use super::render;
 
 pub(super) const MAX_RESPONSE: usize = 512 * 1024;
 const PAGE_ITEMS: usize = 100;
+/// The most text in one item.
 const MAX_TEXT: usize = 32 * 1024;
-type ItemKey = (usize, usize);
+/// Where a longer message goes on in a next item. The rest is for the fence of a cut code block.
+const PIECE: usize = MAX_TEXT - 1024;
+const CUT: &str = "\nCut here, read the rest on the PC.";
+/// The message, its block, and the piece of a long one.
+type ItemKey = (usize, usize, usize);
 
 /// A small copy of the native port's live state, independent of which conversation the pane draws.
 /// The tab alone keeps the session: a closed tab's chat ends with the tab, not when the server's
@@ -35,7 +40,7 @@ impl Parent {
             .rev()
             .take(8)
             .rev()
-            .map(|(id, text, thought)| (id.clone(), prefix(text, MAX_TEXT).into(), *thought))
+            .cloned()
             .collect();
         let notices = notices
             .rev()
@@ -182,13 +187,15 @@ impl Tab {
     }
 
     fn build_page(&self, before: Option<ItemKey>, generation: &str) -> Vec<u8> {
+        let session = self.session();
         let mut items = self.parent.as_ref().map(Parent::items).unwrap_or_default();
         let status_items = items.last().map_or(1, |item| item.key.0 + 1);
         if let Some(text) = &self.notice {
-            items.push(Item::new((status_items, 0), "Notice", self.mask(text, MAX_TEXT)));
+            items.push(Item::new((status_items, 0, 0), "Notice", self.mask(text, MAX_TEXT)));
         }
         for (i, card) in self.cards.iter().enumerate() {
-            items.push(Item::new((status_items, i + 1), card.label, self.mask(&card.text, MAX_TEXT)));
+            let text = session.as_ref().map(|session| clipped(session, &card.text)).unwrap_or_default();
+            items.push(Item::new((status_items, i + 1, 0), card.label, text));
         }
         encode_page(&items, before, generation, self.mask_revision())
     }
@@ -213,7 +220,7 @@ fn encode_page(items: &[Item], before: Option<ItemKey>, generation: &str, mask: 
     }
     let mut json = format!(
         "{{\"generation\":\"{generation}\",\"mask\":{mask},\"earlier\":{},\"items\":[",
-        earlier.map_or_else(|| "null".into(), |(message, block)| format!("\"{message}.{block}\"")),
+        earlier.map_or_else(|| "null".into(), |key| format!("\"{}\"", written(key))),
     )
     .into_bytes();
     for (i, (_, item)) in page.into_iter().rev().enumerate() {
@@ -241,7 +248,6 @@ impl Parent {
             if hidden.is_some_and(|start| item.message >= start) {
                 break;
             }
-            let key = (item.message + 1, item.block);
             let (label, text) = match &item.kind {
                 ShownKind::Prompt(text) if text.trim().is_empty() => match item.pictures.len() {
                     0 | 1 => ("You", "Picture".into()),
@@ -262,23 +268,19 @@ impl Parent {
                     ("Tool", text)
                 }
             };
-            let text = if text.len() > MAX_TEXT {
-                let mut clipped = session.mask_stream_text(prefix(&text, MAX_TEXT - 4));
-                clipped.push_str("\n…");
-                clipped
+            let (message, block) = (item.message + 1, item.block);
+            if label == "Tool" {
+                items.push(Item::new((message, block, 0), label, clipped(&session, &text)));
             } else {
-                text
-            };
-            items.push(Item::new(key, label, text));
+                // Masked as a whole already, so no cut can fall into a key.
+                push_whole(&mut items, (message, block), label, text);
+            }
         }
         if hidden.is_none() {
             for (i, (id, text, thought)) in self.live.iter().enumerate() {
                 if !known.contains(id.as_str()) {
-                    items.push(Item::new(
-                        (end + 1, i),
-                        if *thought { "Reasoning" } else { "Assistant" },
-                        session.mask_stream_text(text),
-                    ));
+                    let label = if *thought { "Reasoning" } else { "Assistant" };
+                    push_whole(&mut items, (end + 1, i), label, session.mask_stream_text(text));
                 }
             }
         }
@@ -290,22 +292,111 @@ impl Parent {
                 .find(|item| item.message_id.as_deref() == Some(piece.anchor.as_str()))
                 .map_or(end, |item| item.message + 1);
             if hidden.is_none_or(|start| offset <= start) {
-                items.push(Item::new(
-                    (offset, usize::MAX / 4 + i),
-                    if piece.thought { "Reasoning" } else { "Assistant" },
-                    session.mask_stream_text(prefix(&piece.text, MAX_TEXT)),
-                ));
+                let label = if piece.thought { "Reasoning" } else { "Assistant" };
+                push_whole(&mut items, (offset, usize::MAX / 4 + i), label, session.mask_stream_text(&piece.text));
             }
         }
         for (i, (at, notice)) in self.notices.iter().enumerate() {
             let at = at.map_or(end, |at| at as usize);
             if hidden.is_none_or(|start| at <= start) {
-                items.push(Item::new((at, usize::MAX / 2 + i), "Notice", session.mask_stream_text(notice)));
+                items.push(Item::new((at, usize::MAX / 2 + i, 0), "Notice", session.mask_stream_text(notice)));
             }
         }
         items.sort_by_key(|item| item.key);
         items
     }
+}
+
+/// The start of a tool call or a card, with a mark where it is cut.
+fn clipped(session: &Session, text: &str) -> String {
+    let most = MAX_TEXT - CUT.len();
+    if text.len() <= most {
+        return session.mask_text(text);
+    }
+    let mut start = session.mask_stream_text(prefix(text, most));
+    start.push_str(CUT);
+    start
+}
+
+/// Adds all of a message, a long one in several items.
+fn push_whole(items: &mut Vec<Item>, (message, block): (usize, usize), label: &'static str, text: String) {
+    for (piece, text) in pieces(text).into_iter().enumerate() {
+        items.push(Item::new((message, block, piece), label, text));
+    }
+}
+
+/// Cuts a long text between paragraphs, else between lines, else anywhere. A code block that goes
+/// on is closed and opened again. Text added at the end moves no earlier cut.
+fn pieces(text: String) -> Vec<String> {
+    if text.len() <= MAX_TEXT {
+        return vec![text];
+    }
+    let mut pieces = Vec::new();
+    let mut rest = text.as_str();
+    let mut opened: Option<&str> = None;
+    while !rest.is_empty() {
+        let mut piece = opened.map(|line| format!("{line}\n")).unwrap_or_default();
+        if rest.len() <= PIECE {
+            piece.push_str(rest);
+            pieces.push(piece);
+            break;
+        }
+        // The last end of a line, and the last blank line, with the code block open there.
+        let (mut line_end, mut paragraph) = (None, None);
+        let (mut at, mut open) = (0, opened);
+        for line in rest.split_inclusive('\n') {
+            if at + line.len() > PIECE {
+                break;
+            }
+            at += line.len();
+            open = fence(open, line.trim_end());
+            line_end = Some((at, open));
+            if open.is_none() && line.trim().is_empty() {
+                paragraph = line_end;
+            }
+        }
+        let far_enough = |cut: &(usize, Option<&str>)| cut.0 > PIECE / 2;
+        let (cut, open) =
+            paragraph.filter(far_enough).or(line_end.filter(far_enough)).unwrap_or((prefix(rest, PIECE).len(), open));
+        piece.push_str(&rest[..cut]);
+        if let Some(line) = open {
+            let mark = line.trim_start();
+            let same = mark.chars().next().unwrap_or('`');
+            piece.push('\n');
+            piece.extend(mark.chars().take_while(|c| *c == same));
+        }
+        pieces.push(piece);
+        (rest, opened) = (&rest[cut..], open);
+    }
+    pieces
+}
+
+/// The line that opened the code block `line` leaves open.
+fn fence<'a>(open: Option<&'a str>, line: &'a str) -> Option<&'a str> {
+    let run = |line: &str| {
+        let mark = line.trim_start();
+        let same = mark.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+        let length = mark.chars().take_while(|c| *c == same).count();
+        (length >= 3).then_some((same, length, mark.len() == length))
+    };
+    match (open.and_then(run), run(line)) {
+        (Some((same, length, _)), Some((mark, long, bare))) if mark == same && long >= length && bare => None,
+        (Some(_), _) => open,
+        // A line with more than a short name after the mark is not opened again as it stands.
+        (None, Some(_)) => Some(line).filter(|line| line.len() <= 256),
+        (None, None) => None,
+    }
+}
+
+/// The place an earlier page ends before, as [`written`].
+pub(super) fn cursor(text: &str) -> Option<ItemKey> {
+    let mut parts = text.split('.').map(|part| part.parse().ok());
+    let key = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(key)
+}
+
+fn written(key: ItemKey) -> String {
+    format!("{}.{}.{}", key.0, key.1, key.2)
 }
 
 #[derive(Serialize)]
@@ -363,7 +454,7 @@ impl Item {
         } else {
             vec![render::Token::Text(text.into())]
         };
-        Rendered { key: format!("{}.{}", self.key.0, self.key.1), label: self.label, tokens }
+        Rendered { key: written(self.key), label: self.label, tokens }
     }
 }
 
@@ -439,7 +530,7 @@ fn card(ask: &Ask) -> Item {
             "Question"
         }
     };
-    Item::new((0, 0), label, text)
+    Item::new((0, 0, 0), label, text)
 }
 
 fn prefix(text: &str, bytes: usize) -> &str {
@@ -452,28 +543,80 @@ mod tests {
 
     #[test]
     fn latest_hundred_and_earlier_page_use_exclusive_cursors() {
-        let items: Vec<_> = (1..=202).map(|n| Item::new((n, 0), "Assistant", format!("Message {n}"))).collect();
+        let items: Vec<_> = (1..=202).map(|n| Item::new((n, 0, 0), "Assistant", format!("Message {n}"))).collect();
         let page: serde_json::Value = serde_json::from_slice(&encode_page(&items, None, "first", 0)).unwrap();
         let latest = page["items"].as_array().unwrap();
         assert_eq!(latest.len(), 100);
-        assert_eq!(latest[0]["key"], "103.0");
-        assert_eq!(latest[99]["key"], "202.0");
-        assert_eq!(page["earlier"], "103.0");
-        let page: serde_json::Value = serde_json::from_slice(&encode_page(&items, Some((103, 0)), "first", 0)).unwrap();
-        assert_eq!(page["items"][0]["key"], "3.0");
-        assert_eq!(page["items"][99]["key"], "102.0");
-        assert_eq!(page["earlier"], "3.0");
+        assert_eq!(latest[0]["key"], "103.0.0");
+        assert_eq!(latest[99]["key"], "202.0.0");
+        assert_eq!(page["earlier"], "103.0.0");
+        let page: serde_json::Value = serde_json::from_slice(&encode_page(&items, cursor("103.0.0"), "first", 0)).unwrap();
+        assert_eq!(page["items"][0]["key"], "3.0.0");
+        assert_eq!(page["items"][99]["key"], "102.0.0");
+        assert_eq!(page["earlier"], "3.0.0");
     }
 
     #[test]
     fn encoded_page_respects_byte_limit_even_with_json_escaping() {
-        let items: Vec<_> = (1..=100).map(|n| Item::new((n, 0), "Tool", "\u{1}".repeat(MAX_TEXT))).collect();
+        let items: Vec<_> = (1..=100).map(|n| Item::new((n, 0, 0), "Tool", "\u{1}".repeat(MAX_TEXT))).collect();
         let body = encode_page(&items, None, "first", 0);
         assert!(body.len() <= MAX_RESPONSE);
         let page: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert!(!page["earlier"].is_null());
         assert!(!page["items"].as_array().unwrap().is_empty());
         assert!(page["items"].as_array().unwrap().len() < PAGE_ITEMS);
+    }
+
+    #[test]
+    fn a_long_message_goes_on_in_more_items_with_its_code_block() {
+        let prose: String = (0..700).map(|n| format!("Paragraph {n} says something about the work.\n\n")).collect();
+        let code: String = (0..1500).map(|n| format!("let line_{n} = {n}; // a line of code\n")).collect();
+        let text = format!("{prose}```rust\n{code}```\n\nThe very end.");
+        let whole = pieces(text.clone());
+        assert!(whole.len() >= 3);
+        assert!(whole.iter().all(|piece| piece.len() <= MAX_TEXT));
+        assert!(whole.last().unwrap().ends_with("The very end."));
+        let all = whole.concat();
+        for line in text.lines().filter(|line| line.contains("Paragraph") || line.contains("line_")) {
+            assert_eq!(all.lines().filter(|found| *found == line).count(), 1, "{line}");
+        }
+        for piece in &whole {
+            let tokens = serde_json::to_value(render::markdown(piece)).unwrap();
+            let outside = tokens.as_array().unwrap().windows(2).any(|pair| {
+                pair[0] == serde_json::json!({"kind": "open", "value": "p"})
+                    && pair[1]["value"].as_str().is_some_and(|text| text.contains("line_"))
+            });
+            assert!(!outside, "code outside a code block");
+        }
+        // More text at the end leaves the pieces before it alone.
+        let longer = pieces(format!("{text} And more."));
+        assert_eq!(longer[..whole.len() - 1], whole[..whole.len() - 1]);
+        // No line ends to cut at.
+        let line = "é".repeat(MAX_TEXT);
+        assert_eq!(pieces(line.clone()).concat(), line);
+        assert_eq!(pieces("short".into()), ["short"]);
+    }
+
+    #[test]
+    fn long_streaming_text_is_all_there_and_a_key_across_a_cut_stays_masked() {
+        use claude_switch_agent::{Config, Format, Secret};
+
+        let scratch = crate::testing::Scratch::created("remote-long");
+        let secret = Secret::new("fixture-secret-12345");
+        let mut config = Config::new(Format::Anthropic, "http://127.0.0.1:1", secret.clone(), "model");
+        config.claude_home = None;
+        config.cwd = scratch.to_path_buf();
+        let session = Arc::new(Session::open("remote-long", config, Default::default(), Arc::new(|| {})).unwrap());
+        session.protect_key(&secret);
+        let text = format!("{}fixture-secret-12345{}the newest words", "x".repeat(PIECE - 7), "y".repeat(MAX_TEXT));
+        let items = Parent::new(&session, &[("m".into(), text, false)], std::iter::empty()).items();
+        assert!(items.len() >= 3);
+        assert!(items.iter().all(|item| !item.text.contains("fixture") && !item.text.contains("12345")));
+        assert!(items.last().unwrap().text.ends_with("the newest words"));
+
+        let card = clipped(&session, &format!("{}fixture-secret-12345", "z".repeat(MAX_TEXT - CUT.len() - 7)));
+        assert!(card.ends_with(CUT) && card.len() <= MAX_TEXT && !card.contains("fixture"));
+        assert_eq!(clipped(&session, "git status"), "git status");
     }
 
     #[test]
