@@ -2860,7 +2860,7 @@ impl Session {
         self.shown_with_pictures(true)
     }
 
-    /// The text of the displayed conversation without copies of inline picture data.
+    /// The text of the displayed conversation. Its pictures are named, without copies of their data.
     pub fn shown_text(&self) -> Vec<crate::shown::Shown> {
         self.shown_with_pictures(false)
     }

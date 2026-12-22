@@ -114,9 +114,8 @@ pub(crate) fn shown_with_pictures(conversation: &Conversation, include_pictures:
                         text.push(crate::steer::unwrap(&t.text).to_owned())
                     }
                     MessageContent::Image(p) => {
-                        if include_pictures {
-                            pictures.push((p.mime_type.clone(), p.data.clone()));
-                        }
+                        let data = if include_pictures { p.data.clone() } else { String::new() };
+                        pictures.push((p.mime_type.clone(), data));
                     }
                     _ => continue,
                 }

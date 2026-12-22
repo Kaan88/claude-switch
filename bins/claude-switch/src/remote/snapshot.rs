@@ -243,6 +243,10 @@ impl Parent {
             }
             let key = (item.message + 1, item.block);
             let (label, text) = match &item.kind {
+                ShownKind::Prompt(text) if text.trim().is_empty() => match item.pictures.len() {
+                    0 | 1 => ("You", "Picture".into()),
+                    n => ("You", format!("{n} pictures")),
+                },
                 ShownKind::Prompt(text) => ("You", text.clone()),
                 ShownKind::Answer(text) => ("Assistant", text.clone()),
                 ShownKind::Thought(text) => ("Reasoning", text.clone()),
@@ -470,6 +474,30 @@ mod tests {
         assert!(!page["earlier"].is_null());
         assert!(!page["items"].as_array().unwrap().is_empty());
         assert!(page["items"].as_array().unwrap().len() < PAGE_ITEMS);
+    }
+
+    #[test]
+    fn a_prompt_with_only_pictures_says_so() {
+        use claude_switch_agent::fake::{self, FakeModel, Tokens};
+        use claude_switch_agent::{Config, Event, Format, Prompt, Secret};
+        use std::time::{Duration, Instant};
+
+        let scratch = crate::testing::Scratch::created("remote-picture");
+        let model = FakeModel::start(vec![fake::anthropic_turn(&["a red dot"], &[], Tokens::default())]);
+        let mut config =
+            Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("key-of-a-test"), "model");
+        config.claude_home = None;
+        config.cwd = scratch.to_path_buf();
+        let session = Arc::new(Session::open("remote-picture", config, Default::default(), Arc::new(|| {})).unwrap());
+        let picture = ("image/png".to_owned(), "iVBORw0KGgo=".to_owned());
+        session.send(Prompt { text: String::new(), pictures: vec![picture.clone(), picture] });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !session.drain().iter().any(|event| matches!(event, Event::Idle(_))) {
+            assert!(Instant::now() < deadline, "the turn did not end");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let items = Parent::new(&session, &[], std::iter::empty()).items();
+        assert_eq!((items[0].label, items[0].text.as_str()), ("You", "2 pictures"));
     }
 
     #[test]
