@@ -108,6 +108,7 @@ fn ready_status() -> Status {
                 id: "claude-sonnet-4".into(),
                 name: "Claude Sonnet 4".into(),
                 variants: vec!["low".into(), "high".into()],
+                default_variant: None,
             },
             ModelInfo {
                 images: Some(true),
@@ -115,6 +116,7 @@ fn ready_status() -> Status {
                 id: "gpt-5".into(),
                 name: "GPT-5".into(),
                 variants: Vec::new(),
+                default_variant: None,
             },
         ],
         outgoing: Vec::new(),
@@ -134,6 +136,7 @@ fn many_models() -> Vec<ModelInfo> {
             id: "claude-sonnet-4".into(),
             name: "Claude Sonnet 4".into(),
             variants: vec!["low".into(), "high".into(), "max".into()],
+            default_variant: None,
         },
         ModelInfo {
             images: Some(true),
@@ -141,6 +144,7 @@ fn many_models() -> Vec<ModelInfo> {
             id: "claude-opus-4".into(),
             name: "Claude Opus 4".into(),
             variants: vec!["medium".into(), "high".into()],
+            default_variant: None,
         },
         ModelInfo {
             images: Some(true),
@@ -148,6 +152,7 @@ fn many_models() -> Vec<ModelInfo> {
             id: "claude-haiku-4".into(),
             name: "Claude Haiku 4".into(),
             variants: Vec::new(),
+            default_variant: None,
         },
         ModelInfo {
             images: Some(true),
@@ -155,6 +160,7 @@ fn many_models() -> Vec<ModelInfo> {
             id: "gpt-5".into(),
             name: "GPT-5".into(),
             variants: vec!["medium".into(), "high".into()],
+            default_variant: None,
         },
         ModelInfo {
             images: Some(true),
@@ -162,6 +168,7 @@ fn many_models() -> Vec<ModelInfo> {
             id: "gpt-5-mini".into(),
             name: "GPT-5 Mini".into(),
             variants: Vec::new(),
+            default_variant: None,
         },
         ModelInfo {
             images: Some(true),
@@ -169,6 +176,7 @@ fn many_models() -> Vec<ModelInfo> {
             id: "o3".into(),
             name: "o3".into(),
             variants: vec!["low".into(), "high".into()],
+            default_variant: None,
         },
         ModelInfo {
             images: Some(true),
@@ -176,6 +184,7 @@ fn many_models() -> Vec<ModelInfo> {
             id: "gemini-2.5-pro".into(),
             name: "Gemini 2.5 Pro".into(),
             variants: Vec::new(),
+            default_variant: None,
         },
         ModelInfo {
             images: Some(true),
@@ -183,6 +192,7 @@ fn many_models() -> Vec<ModelInfo> {
             id: "gemini-2.5-flash".into(),
             name: "Gemini 2.5 Flash".into(),
             variants: Vec::new(),
+            default_variant: None,
         },
         ModelInfo {
             images: Some(true),
@@ -190,6 +200,7 @@ fn many_models() -> Vec<ModelInfo> {
             id: "deepseek-r1".into(),
             name: "DeepSeek R1".into(),
             variants: Vec::new(),
+            default_variant: None,
         },
         ModelInfo {
             images: Some(true),
@@ -197,6 +208,7 @@ fn many_models() -> Vec<ModelInfo> {
             id: "deepseek-v3".into(),
             name: "DeepSeek V3".into(),
             variants: Vec::new(),
+            default_variant: None,
         },
     ];
     assert!(out.len() > MODEL_SEARCH_THRESHOLD);
@@ -942,6 +954,81 @@ fn model_agent_and_terminal_toolbar_controls_work_including_search_and_variants(
             variant: Some("medium".into()),
         })]
     );
+}
+
+#[test]
+fn effort_menu_and_chip_show_resolved_default_and_keep_explicit_choice() {
+    let port = FakePort::new();
+    let mut st = ready_status();
+    st.model = Some(ModelRef { provider: "Claude".into(), id: "sonnet[1m]".into(), variant: None });
+    st.models = vec![
+        ModelInfo {
+            provider: "Claude".into(),
+            id: "sonnet[1m]".into(),
+            name: "sonnet[1m]".into(),
+            variants: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+            default_variant: Some("medium".into()),
+            images: Some(true),
+        },
+        ModelInfo {
+            provider: "OpenAI".into(),
+            id: "gpt-5".into(),
+            name: "gpt-5".into(),
+            variants: vec!["low".into(), "medium".into(), "high".into()],
+            default_variant: None,
+            images: Some(true),
+        },
+    ];
+    // Chip shows resolved default ("medium (default)") when variant is None.
+    assert_eq!(super::composer::model_chip_label(&st), "sonnet[1m] · medium (default) ▾");
+
+    port.push_status(st.clone());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    let now = Instant::now();
+    draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+
+    // Open model menu -> open sonnet[1m] effort submenu -> "Default (medium)" is checked.
+    let model_r = pane.composer.hit_rect(ToolbarHit::Model).expect("Model chip");
+    pane.pointer_press(model_r.cx(), model_r.cy(), Button::Left, 1, Mods::default(), now);
+    pane.pointer_release(model_r.cx(), model_r.cy(), Button::Left, Mods::default(), now);
+    draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+    // Root menu has heading "Claude" (index 0) and model item "sonnet[1m] (medium, default)" (index 1).
+    let root_items = pane.composer.picker_menu_items(0);
+    assert!(
+        root_items.iter().any(|(label, checked)| *label == "sonnet[1m] (medium, default)" && *checked),
+        "root item should show resolved default: {root_items:?}"
+    );
+    pane.key(Some(&KeyName::Down), Mods::default(), None, false, now);
+    pane.key(Some(&KeyName::Right), Mods::default(), None, false, now);
+    draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+    assert_eq!(
+        pane.composer.picker_menu_items(1),
+        vec![("Default (medium)", true), ("low", false), ("medium", false), ("high", false), ("max", false),]
+    );
+    pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
+    pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
+
+    // Explicit choice stays as today ("sonnet[1m] · high ▾") with "high" checked and "Default (medium)" unchecked.
+    st.model = Some(ModelRef { provider: "Claude".into(), id: "sonnet[1m]".into(), variant: Some("high".into()) });
+    assert_eq!(super::composer::model_chip_label(&st), "sonnet[1m] · high ▾");
+    port.push_status(st.clone());
+    pane.drain();
+    draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+    let model_r = pane.composer.hit_rect(ToolbarHit::Model).expect("Model chip");
+    pane.pointer_press(model_r.cx(), model_r.cy(), Button::Left, 1, Mods::default(), now);
+    pane.pointer_release(model_r.cx(), model_r.cy(), Button::Left, Mods::default(), now);
+    draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+    pane.key(Some(&KeyName::Down), Mods::default(), None, false, now);
+    pane.key(Some(&KeyName::Right), Mods::default(), None, false, now);
+    draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+    assert_eq!(
+        pane.composer.picker_menu_items(1),
+        vec![("Default (medium)", false), ("low", false), ("medium", false), ("high", true), ("max", false),]
+    );
+
+    // Provider with unknown/provider-side default (default_variant: None) shows plain chip & "Default".
+    st.model = Some(ModelRef { provider: "OpenAI".into(), id: "gpt-5".into(), variant: None });
+    assert_eq!(super::composer::model_chip_label(&st), "gpt-5 ▾");
 }
 
 fn navigation_pane(port: &FakePort, now: Instant) -> OpenCodePane {

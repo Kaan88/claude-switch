@@ -137,6 +137,10 @@ pub struct Rules {
     pub mcp_servers: Vec<(String, String)>,
     /// `("server_name/tool_name", server_fingerprint)` grants (B20).
     pub mcp_tools: Vec<(String, String)>,
+    /// Exact normalized host names allowed for `WebFetch`.
+    pub web_domains: Vec<String>,
+    /// `WebSearch` runs without asking.
+    pub web_search: bool,
 }
 
 /// Programs that run whatever their arguments say: "Always" keeps their whole command, never a
@@ -242,6 +246,67 @@ pub fn valid_path(glob: &str) -> bool {
     globset::Glob::new(&glob.replace('\\', "/")).is_ok()
 }
 
+/// Extracts the exact normalized DNS host name from an `http` or `https` URL for WebFetch domain
+/// rules. Returns `None` for non-http(s) schemes, IP literals (IPv4, IPv6, hex/octal/decimal
+/// IPv4, IPv4-mapped IPv6), or malformed hosts. Handles userinfo (`user@host`), ports, case, and
+/// IDNA normalization through `url::Url`.
+pub fn web_fetch_domain(raw_url: &str) -> Option<String> {
+    let url = url::Url::parse(raw_url.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let url::Host::Domain(domain) = url.host()? else {
+        return None;
+    };
+    validate_domain_host(domain)
+}
+
+/// Normalizes and validates a saved WebFetch domain rule pattern. Rejects IP literals, wildcards,
+/// ports, userinfo, paths, schemes, and malformed host names.
+pub fn normalize_web_domain(pattern: &str) -> Option<String> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '@' | ':' | '*' | '[' | ']')
+        })
+    {
+        return None;
+    }
+    let url = url::Url::parse(&format!("https://{trimmed}/")).ok()?;
+    if !url.username().is_empty() || url.password().is_some() || url.port().is_some() {
+        return None;
+    }
+    let url::Host::Domain(domain) = url.host()? else {
+        return None;
+    };
+    validate_domain_host(domain)
+}
+
+fn validate_domain_host(host: &str) -> Option<String> {
+    if host.ends_with("..") {
+        return None;
+    }
+    let stripped = host.strip_suffix('.').unwrap_or(host);
+    if stripped.is_empty() || stripped.len() > 253 {
+        return None;
+    }
+    let lower = stripped.to_ascii_lowercase();
+    let mut last_label = "";
+    for label in lower.split('.') {
+        if label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-') {
+            return None;
+        }
+        if !label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+            return None;
+        }
+        last_label = label;
+    }
+    if last_label.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(lower)
+}
+
 /// Additional Windows/host shells and script hosts that must never get a saved
 /// "always run outside the sandbox" prefix.
 const EXTRA_OUTSIDE_BLOCKED_RUNNERS: &[&str] = &[
@@ -258,13 +323,30 @@ const EXTRA_OUTSIDE_BLOCKED_RUNNERS: &[&str] = &[
     "pwsh-preview",
 ];
 
-/// Whether a command prefix names a shell, interpreter, or generic command runner as such,
-/// which must NEVER be saved as an "always run outside the sandbox" rule (C2).
+fn is_blocked_outside_program(name: &str) -> bool {
+    RUNNERS.contains(&name)
+        || EXTRA_OUTSIDE_BLOCKED_RUNNERS.contains(&name)
+        || name
+            .strip_prefix("python")
+            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '.'))
+}
+
+/// Whether a command prefix names a shell, interpreter, generic command runner, or runner
+/// subcommand, which must NEVER be saved as an "always run outside the sandbox" rule (C2).
 pub fn is_shell_or_interpreter_prefix(prefix: &str) -> bool {
     let Some(words) = split_strict(prefix) else { return true };
     let Some(program) = words.first() else { return true };
     let name = program_name(program);
-    RUNNERS.contains(&name.as_str()) || EXTRA_OUTSIDE_BLOCKED_RUNNERS.contains(&name.as_str())
+    if is_blocked_outside_program(&name) {
+        return true;
+    }
+    if WITH_COMMANDS.contains(&name.as_str())
+        && let Some(sub) = words.get(1)
+        && (!is_subcommand(sub) || RUNNER_SUBCOMMANDS.iter().any(|(p, s)| *p == name && *s == sub.to_ascii_lowercase()))
+    {
+        return true;
+    }
+    false
 }
 
 /// Programs whose subcommands execute arbitrary code/programs: saved ONLY as exact full commands
@@ -610,7 +692,7 @@ impl Rules {
     ) -> (bool, Option<String>) {
         let env = EnvView::process();
         let reason = self.ask_reason_with_env_and_project_ready(cwd, shell, name, input, &env, project_ready);
-        if self.allows_with_reason_and_project_ready(cwd, shell, name, input, reason.as_deref(), project_ready) {
+        if self.allows_with_reason_and_project_ready(cwd, shell, name, input, reason.as_deref(), project_ready, &env) {
             return (true, None);
         }
         let server_list: Vec<(&'a str, &'a str)> = servers.into_iter().collect();
@@ -752,6 +834,60 @@ impl Rules {
         }
     }
 
+    /// Adds an exact normalized host name allowed for `WebFetch`. Returns `false` for IP literals
+    /// or malformed patterns.
+    pub fn add_web_domain(&mut self, domain: &str) -> bool {
+        let Some(norm) = normalize_web_domain(domain) else {
+            return false;
+        };
+        if !self.web_domains.contains(&norm) {
+            self.web_domains.push(norm);
+        }
+        true
+    }
+
+    /// Whether `raw_url` targets an exact host present in `self.web_domains`.
+    pub fn allows_web_fetch(&self, raw_url: &str) -> bool {
+        let Some(host) = web_fetch_domain(raw_url) else {
+            return false;
+        };
+        self.web_domains.iter().any(|d| d == &host)
+    }
+
+    /// Validates and adds an outside folder for Write/Edit grants using the process environment.
+    /// Returns the canonical path if valid and added (or already present), else `None`.
+    pub fn add_allowed_folder(&mut self, folder: &Path) -> Option<PathBuf> {
+        self.add_allowed_folder_with_env(folder, &EnvView::process())
+    }
+
+    /// Like [`Self::add_allowed_folder`], with an explicit [`EnvView`] for deterministic tests.
+    pub fn add_allowed_folder_with_env(&mut self, folder: &Path, env: &EnvView) -> Option<PathBuf> {
+        let extra_private: Vec<PathBuf> = self.private.iter().filter(|p| !p.is_empty()).map(PathBuf::from).collect();
+        let valid = path_policy::validate_write_folder(folder, &extra_private, env)?;
+        if !self.allowed_folders.iter().any(|existing| path_policy::paths_equal(existing, &valid)) {
+            self.allowed_folders.push(valid.clone());
+        }
+        Some(valid)
+    }
+
+    /// Returns the canonical folder that an outside-folder Write/Edit prompt may offer to allow,
+    /// or `None` when the file or folder is protected, private, inside `cwd`, home, or a drive root.
+    pub fn would_save_outside_folder(cwd: &Path, input: &Value, private: &[String]) -> Option<PathBuf> {
+        Self::would_save_outside_folder_with_env(cwd, input, private, &EnvView::process())
+    }
+
+    /// Like [`Self::would_save_outside_folder`], with an explicit [`EnvView`] for tests.
+    pub fn would_save_outside_folder_with_env(
+        cwd: &Path,
+        input: &Value,
+        private: &[String],
+        env: &EnvView,
+    ) -> Option<PathBuf> {
+        let path = input["file_path"].as_str()?;
+        let extra_private: Vec<PathBuf> = private.iter().filter(|p| !p.is_empty()).map(PathBuf::from).collect();
+        path_policy::outside_write_folder_for_file(cwd, path, &extra_private, env)
+    }
+
     /// Pin the sandbox decision across a Settings change. Windows also pins
     /// commands that match a saved rule while auto mode is on.
     pub fn allows_only_sandboxed(&self, cwd: &Path, shell: Shell, name: &str, input: &Value) -> bool {
@@ -767,9 +903,38 @@ impl Rules {
         let Some(commands) = &checked.commands else { return false };
         !commands.is_empty()
             && commands.iter().all(|words| {
-                !words.first().is_none_or(|p| is_shell_or_interpreter_prefix(p))
+                outside_prefix_of(words).is_some()
                     && self.outside_commands.iter().any(|prefix| starts_with(shell, words, prefix))
             })
+    }
+
+    /// Validated command prefix words for an outside-sandbox command (session or persistent rule).
+    /// Returns `None` for dangerous commands, compound commands, unparseable scripts, shells,
+    /// interpreters, runner subcommands (`cargo run`, `uv run`, `docker exec`, ...), or bare
+    /// subcommand tools (`git`, `cargo`).
+    pub(crate) fn outside_prefix_words(shell: Shell, script: &str) -> Option<Vec<String>> {
+        let checked = command_safety::check(shell, script);
+        let commands = checked.commands.filter(|c| !checked.dangerous && c.len() == 1)?;
+        let prefix = outside_prefix_of(&commands[0])?;
+        let joined = join(&prefix);
+        (!is_shell_or_interpreter_prefix(&joined)).then_some(prefix)
+    }
+
+    /// Whether a single outside-sandbox command matches a validated session prefix without being
+    /// dangerous, compound, or invoking a blocked shell/interpreter/runner subcommand.
+    pub(crate) fn matches_outside_prefix_command(shell: Shell, script: &str, prefix: &[String]) -> bool {
+        if prefix.is_empty() {
+            return false;
+        }
+        let checked = command_safety::check(shell, script);
+        if checked.dangerous {
+            return false;
+        }
+        let Some(commands) = checked.commands.filter(|c| c.len() == 1) else {
+            return false;
+        };
+        let words = &commands[0];
+        outside_prefix_of(words).is_some() && starts_with(shell, words, prefix)
     }
 
     /// Why a call must still ask the user, even with "Allow all tools in this folder" or a broad
@@ -928,6 +1093,8 @@ impl Rules {
 
                 if !analysis.write_redirects.is_empty() {
                     let temp_dirs = path_policy::temp_roots(env);
+                    let valid_allowed =
+                        path_policy::filter_valid_allowed_folders(&self.allowed_folders, &extra_private, env);
                     for target in &analysis.write_redirects {
                         match target {
                             RedirectTarget::Discard | RedirectTarget::Dynamic(_) => {}
@@ -949,7 +1116,7 @@ impl Rules {
                                         let full_str = full.to_string_lossy();
                                         let Some((root, rel)) = path_policy::inside_allowed_with_temps(
                                             cwd,
-                                            &self.allowed_folders,
+                                            &valid_allowed,
                                             &temp_dirs,
                                             &full_str,
                                         ) else {
@@ -976,7 +1143,7 @@ impl Rules {
                                         let full_str = full.to_string_lossy();
                                         let Some((root, rel)) = path_policy::prefix_inside_allowed_with_temps(
                                             cwd,
-                                            &self.allowed_folders,
+                                            &valid_allowed,
                                             &temp_dirs,
                                             &full_str,
                                         ) else {
@@ -1025,9 +1192,11 @@ impl Rules {
                 }
                 let tool_path = path_policy::resolve_tool_path(cwd, path, env);
                 let temp_dirs = if self.all_tools || self.auto { path_policy::temp_roots(env) } else { Vec::new() };
+                let valid_allowed =
+                    path_policy::filter_valid_allowed_folders(&self.allowed_folders, &extra_private, env);
                 let Some((root, rel)) = path_policy::inside_allowed_with_temps(
                     cwd,
-                    &self.allowed_folders,
+                    &valid_allowed,
                     &temp_dirs,
                     &tool_path.to_string_lossy(),
                 ) else {
@@ -1072,9 +1241,10 @@ impl Rules {
     pub fn allows_with_env(&self, cwd: &Path, shell: Shell, name: &str, input: &Value, env: &EnvView) -> bool {
         let project_ready = !(self.auto && name == bash::NAME && !bash::outside(input)) || project_ready_for_auto(cwd);
         let reason = self.ask_reason_with_env_and_project_ready(cwd, shell, name, input, env, project_ready);
-        self.allows_with_reason_and_project_ready(cwd, shell, name, input, reason.as_deref(), project_ready)
+        self.allows_with_reason_and_project_ready(cwd, shell, name, input, reason.as_deref(), project_ready, env)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn allows_with_reason_and_project_ready(
         &self,
         cwd: &Path,
@@ -1083,6 +1253,7 @@ impl Rules {
         input: &Value,
         reason: Option<&str>,
         project_ready: bool,
+        env: &EnvView,
     ) -> bool {
         match name {
             bash::NAME => {
@@ -1153,15 +1324,31 @@ impl Rules {
                 if self.all_tools || self.folder_edits || self.auto {
                     return true;
                 }
-                let Some(rel) = input["file_path"].as_str().and_then(|p| inside(cwd, p)) else { return false };
+                let Some(path) = input["file_path"].as_str() else { return false };
+                if !self.allowed_folders.is_empty() {
+                    let extra_private: Vec<PathBuf> =
+                        self.private.iter().filter(|p| !p.is_empty()).map(PathBuf::from).collect();
+                    let valid_allowed =
+                        path_policy::filter_valid_allowed_folders(&self.allowed_folders, &extra_private, env);
+                    if !valid_allowed.is_empty() {
+                        let tool_path = path_policy::resolve_tool_path(cwd, path, env);
+                        if path_policy::inside_only_folders(cwd, &valid_allowed, &tool_path.to_string_lossy()).is_some()
+                        {
+                            return true;
+                        }
+                    }
+                }
+                let Some(rel) = inside(cwd, path) else { return false };
                 self.paths.iter().any(|(_, m)| m.is_match(&rel))
             }
             "Read" | "Grep" | "Glob" => reason.is_none(),
-            _ if self.all_tools
-                && (name.starts_with(crate::mcp::PREFIX) || matches!(name, "WebFetch" | "WebSearch")) =>
-            {
-                true
+            "WebFetch" => {
+                self.all_tools
+                    || self.tools.iter().any(|t| t == "WebFetch")
+                    || input["url"].as_str().is_some_and(|u| self.allows_web_fetch(u))
             }
+            "WebSearch" => self.all_tools || self.web_search || self.tools.iter().any(|t| t == "WebSearch"),
+            _ if self.all_tools && name.starts_with(crate::mcp::PREFIX) => true,
             _ => self
                 .tools
                 .iter()
@@ -1171,22 +1358,14 @@ impl Rules {
 
     /// What "Always run outside the sandbox" would save from a refusal card: exactly one
     /// non-shell, non-interpreter command prefix (e.g. `windows-ci`, `linux-ci`, `cargo test`).
-    /// Empty for dangerous commands, compound pipelines, shells, or interpreters (C2).
+    /// Empty for dangerous commands, compound pipelines, shells, interpreters, or runner
+    /// subcommands (C2).
     pub fn would_save_outside(shell: Shell, input: &Value) -> Vec<String> {
         if !bash::outside(input) {
             return Vec::new();
         }
         let Some(script) = input["command"].as_str() else { return Vec::new() };
-        let checked = command_safety::check(shell, script);
-        let Some(commands) = checked.commands.filter(|c| !checked.dangerous && c.len() == 1) else {
-            return Vec::new();
-        };
-        let words = &commands[0];
-        if words.first().is_none_or(|p| is_shell_or_interpreter_prefix(p)) {
-            return Vec::new();
-        }
-        let prefix = join(&outside_prefix_of(words));
-        if is_shell_or_interpreter_prefix(&prefix) { Vec::new() } else { vec![prefix] }
+        Self::outside_prefix_words(shell, script).map(|p| vec![join(&p)]).unwrap_or_default()
     }
 
     /// What "Always" would save for this call: command patterns with explicit [`CommandMatch`]
@@ -1294,16 +1473,22 @@ const WITH_COMMANDS: &[&str] = &[
 /// - Known safe single-word tools (`SAFE_ONE_WORD`) and built-in PowerShell cmdlets keep `[prog]`
 ///   (`CommandMatch::Prefix`).
 /// - Everything UNKNOWN is ONLY saved as an exact full command (`CommandMatch::Exact`).
-fn outside_prefix_of(words: &[String]) -> Vec<String> {
-    let program = program_name(&words[0]);
-    if WITH_COMMANDS.contains(&program.as_str()) {
-        return match words.get(1) {
-            Some(sub) if is_subcommand(sub) => words[..2].to_vec(),
-            Some(_) => words.to_vec(),
-            None => words.to_vec(),
-        };
+fn outside_prefix_of(words: &[String]) -> Option<Vec<String>> {
+    let first = words.first()?;
+    let program = program_name(first);
+    if is_blocked_outside_program(&program) {
+        return None;
     }
-    words[..1].to_vec()
+    if WITH_COMMANDS.contains(&program.as_str()) {
+        let sub = words.get(1)?;
+        if !is_subcommand(sub)
+            || RUNNER_SUBCOMMANDS.iter().any(|(p, s)| *p == program && *s == sub.to_ascii_lowercase())
+        {
+            return None;
+        }
+        return Some(words[..2].to_vec());
+    }
+    Some(words[..1].to_vec())
 }
 
 fn prefix_of_kind(words: &[String]) -> (Vec<String>, CommandMatch) {
@@ -2000,23 +2185,42 @@ mod tests {
         let win_ci = json!({"command": "windows-ci --wait test -p claude-switch-agent", "outside_sandbox": true});
         let lin_ci = json!({"command": "linux-ci --wait test -p claude-switch-agent", "outside_sandbox": true});
 
-        // Refusal card proposes one prefix for non-shell tools.
+        // Refusal card proposes one prefix for non-shell tools and safe subcommand tools.
         assert_eq!(Rules::would_save_outside(shell, &win_ci), vec!["windows-ci"]);
         assert_eq!(Rules::would_save_outside(shell, &lin_ci), vec!["linux-ci"]);
+        assert_eq!(
+            Rules::would_save_outside(shell, &json!({"command": "cargo test -p core", "outside_sandbox": true})),
+            vec!["cargo test"]
+        );
+        assert_eq!(
+            Rules::would_save_outside(shell, &json!({"command": "git push origin feat", "outside_sandbox": true})),
+            vec!["git push"]
+        );
 
-        // Shells, interpreters, and compound commands NEVER get an outside-sandbox prefix.
+        // Shells, interpreters, runner subcommands, bare subcommand tools, and compound commands
+        // NEVER get an outside-sandbox prefix.
         for blocked in [
             "powershell -Command echo hi",
             "pwsh -Command echo hi",
             "cmd /c echo hi",
+            "bash",
             "bash -c 'echo hi'",
             "sh -c 'echo hi'",
             "python script.py",
             "python3 -c 'print(1)'",
+            "python3.11 -c 'print(1)'",
             "node app.js",
+            "node -e 'process.exit(0)'",
             "ruby run.rb",
-            "perl run.pl",
+            "perl -e 'print 1'",
             "wscript a.vbs",
+            "cargo",
+            "cargo run -- arg",
+            "uv run pytest",
+            "docker exec -it box sh",
+            "pnpm dlx cowsay hi",
+            "git",
+            "git -c core.sshCommand=evil status",
             "windows-ci --wait test && linux-ci --wait test",
         ] {
             let input = json!({"command": blocked, "outside_sandbox": true});
@@ -2024,7 +2228,7 @@ mod tests {
         }
 
         // Ordinary allow rules do NOT authorize leaving the Windows sandbox; only the separate
-        // outside-sandbox list does, and add_outside_command refuses shells/interpreters too.
+        // outside-sandbox list does, and add_outside_command refuses shells/interpreters/runners too.
         let mut rules = Rules::new(&["windows-ci".into()], &[], false);
         rules.auto = true;
         #[cfg(windows)]
@@ -2032,9 +2236,17 @@ mod tests {
 
         assert!(!rules.add_outside_command("powershell"));
         assert!(!rules.add_outside_command("python"));
+        assert!(!rules.add_outside_command("python3.11"));
         assert!(!rules.add_outside_command("bash -c"));
+        assert!(!rules.add_outside_command("cargo run"));
+        assert!(!rules.add_outside_command("uv run"));
+        assert!(!rules.add_outside_command("docker exec"));
+        assert!(!rules.add_outside_command("git -c"));
         assert!(rules.add_outside_command("windows-ci"));
+        assert!(rules.add_outside_command("cargo test"));
         assert!(rules.allows(&cwd, shell, "Bash", &win_ci));
+        assert!(rules.allows(&cwd, shell, "Bash", &json!({"command": "cargo test --locked", "outside_sandbox": true})));
+        assert!(!rules.allows(&cwd, shell, "Bash", &json!({"command": "cargo run -- foo", "outside_sandbox": true})));
         assert!(!rules.allows(&cwd, shell, "Bash", &lin_ci));
     }
 
@@ -2175,5 +2387,345 @@ mod tests {
             "Bash",
             &json!({"command": "cargo test", "outside_sandbox": true})
         ));
+    }
+
+    #[test]
+    fn web_fetch_domain_rule_matches_exact_host_only() {
+        let cwd = dir("web-domain-exact");
+        let mut rules = Rules::default();
+        assert!(rules.add_web_domain("Docs.RS"));
+        assert!(!rules.add_web_domain("*.docs.rs"));
+        assert!(!rules.add_web_domain("127.0.0.1"));
+        assert!(!rules.add_web_domain("[::1]"));
+        assert!(!rules.add_web_domain("0x7f000001"));
+        assert!(!rules.add_web_domain("2130706433"));
+        assert!(!rules.add_web_domain("docs.rs:443"));
+        assert!(!rules.add_web_domain("user@docs.rs"));
+        assert!(!rules.add_web_domain("docs.rs/path"));
+
+        let allows_url = |url: &str| rules.allows(&cwd, Shell::Bash, "WebFetch", &json!({"url": url}));
+        assert!(allows_url("https://docs.rs/tokio/latest/tokio/"));
+        assert!(allows_url("http://DOCS.RS:8080/foo?q=1#top"));
+        assert!(allows_url("https://user:pass@Docs.RS:8443/private"));
+        assert!(allows_url("https://docs.rs./tokio"));
+
+        // Suffix tricks, subdomains, userinfo spoofing, IP literals, and non-http schemes must fail.
+        for blocked in [
+            "https://sub.docs.rs/",
+            "https://notdocs.rs/",
+            "https://docs.rs.evil.com/",
+            "https://evil-docs.rs/",
+            "https://docs.rs@evil.com/",
+            "https://docs.rs:443@evil.com/",
+            "http://127.0.0.1/",
+            "http://0x7f000001/",
+            "http://2130706433/",
+            "http://0177.0.0.1/",
+            "http://127.1/",
+            "http://[::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "file:///docs.rs",
+            "ftp://docs.rs/",
+            "https://docs.rs../",
+            "not a url",
+        ] {
+            assert!(!allows_url(blocked), "domain rule for docs.rs must not allow {blocked}");
+        }
+
+        // IP literals produce no domain for "Always allow <domain>".
+        for ip_url in [
+            "http://127.0.0.1:8080/a",
+            "http://0x7f000001/a",
+            "http://2130706433/a",
+            "http://0177.0.0.1/a",
+            "http://127.1/a",
+            "http://[::1]:8080/a",
+            "http://[::ffff:127.0.0.1]/a",
+        ] {
+            assert_eq!(web_fetch_domain(ip_url), None, "IP literal must not yield a domain: {ip_url}");
+        }
+        assert_eq!(web_fetch_domain("https://docs.rs@evil.com/x").as_deref(), Some("evil.com"));
+        assert_eq!(web_fetch_domain("https://user:pw@Docs.RS:8443/x").as_deref(), Some("docs.rs"));
+
+        // WebSearch rule.
+        assert!(!rules.allows(&cwd, Shell::Bash, "WebSearch", &json!({"query": "rust"})));
+        rules.web_search = true;
+        assert!(rules.allows(&cwd, Shell::Bash, "WebSearch", &json!({"query": "rust"})));
+    }
+
+    #[test]
+    fn outside_folder_grant_covers_folder_and_below_and_refuses_escapes() {
+        let root = dir("outside-folder-grant");
+        let cwd = root.join("project");
+        let home = root.join("home");
+        let extra = home.join("workspace").join("shared-lib");
+        let sub = extra.join("src");
+        let sibling = home.join("workspace").join("secret-sibling");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+
+        let env = EnvView::from_pairs([
+            ("HOME", home.to_str().unwrap()),
+            ("USERPROFILE", home.to_str().unwrap()),
+            ("APPDATA", home.join("AppData").join("Roaming").to_str().unwrap()),
+            ("LOCALAPPDATA", home.join("AppData").join("Local").to_str().unwrap()),
+        ]);
+
+        let target_a = extra.join("README.md");
+        let target_b = sub.join("lib.rs");
+        let offered = Rules::would_save_outside_folder_with_env(
+            &cwd,
+            &json!({"file_path": target_a.to_string_lossy()}),
+            &[],
+            &env,
+        );
+        let canonical_extra = extra.canonicalize().map(path_policy::strip_verbatim).unwrap();
+        assert_eq!(offered.as_deref(), Some(canonical_extra.as_path()));
+
+        // Grant covers `extra` and below even with folder_edits/auto/all_tools all false.
+        let mut rules = Rules::default();
+        assert!(rules.add_allowed_folder_with_env(&extra, &env).is_some());
+        for tool in ["Write", "Edit"] {
+            assert!(
+                rules.allows_with_env(&cwd, Shell::Bash, tool, &json!({"file_path": target_a.to_string_lossy()}), &env),
+                "{tool} directly in granted folder must be allowed"
+            );
+            assert!(
+                rules.allows_with_env(&cwd, Shell::Bash, tool, &json!({"file_path": target_b.to_string_lossy()}), &env),
+                "{tool} below granted folder must be allowed"
+            );
+        }
+        // Grant on `extra` must not bypass prompts inside `cwd`.
+        assert!(!rules.allows_with_env(
+            &cwd,
+            Shell::Bash,
+            "Write",
+            &json!({"file_path": cwd.join("inside.rs").to_string_lossy()}),
+            &env
+        ));
+
+        // Case-insensitive match on Windows.
+        #[cfg(windows)]
+        {
+            let upper = target_b.to_string_lossy().to_ascii_uppercase();
+            assert!(rules.allows_with_env(&cwd, Shell::Bash, "Edit", &json!({"file_path": upper}), &env));
+        }
+
+        // `..` escapes (existing and non-existent intermediate segments) must be refused.
+        let dotdot_existing = extra.join("..").join("secret-sibling").join("leak.txt");
+        let dotdot_nonexistent =
+            extra.join("no-such-dir").join("..").join("..").join("secret-sibling").join("leak.txt");
+        for escaped in [&dotdot_existing, &dotdot_nonexistent] {
+            assert!(
+                !rules.allows_with_env(
+                    &cwd,
+                    Shell::Bash,
+                    "Write",
+                    &json!({"file_path": escaped.to_string_lossy()}),
+                    &env
+                ),
+                ".. escape must be refused: {}",
+                escaped.display()
+            );
+        }
+
+        // Protected files inside an allowed folder remain refused.
+        for prot in [
+            extra.join(".git").join("config"),
+            extra.join(".claude").join("settings.json"),
+            extra.join(".mcp.json"),
+            extra.join(".vscode").join("tasks.json"),
+            extra.join(".cargo").join("config.toml"),
+        ] {
+            assert!(
+                !rules.allows_with_env(&cwd, Shell::Bash, "Write", &json!({"file_path": prot.to_string_lossy()}), &env),
+                "protected file inside allowed folder must be refused: {}",
+                prot.display()
+            );
+        }
+
+        // Real Windows NTFS junction escape out of allowed folder must be refused.
+        #[cfg(windows)]
+        {
+            let junction = extra.join("junc-out");
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junction)
+                .arg(&sibling)
+                .status()
+                .expect("mklink /J");
+            assert!(status.success(), "mklink /J must create junction for test");
+            let via_junction = junction.join("escaped.txt");
+            assert!(
+                !rules.allows_with_env(
+                    &cwd,
+                    Shell::Bash,
+                    "Write",
+                    &json!({"file_path": via_junction.to_string_lossy()}),
+                    &env
+                ),
+                "NTFS junction escape outside allowed folder must be refused"
+            );
+            // Junction to ~/.ssh must never be offered or honored.
+            let ssh_dir = home.join(".ssh");
+            std::fs::create_dir_all(&ssh_dir).unwrap();
+            let ssh_junc = home.join("workspace").join("junc-ssh");
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&ssh_junc)
+                .arg(&ssh_dir)
+                .status()
+                .expect("mklink /J ssh");
+            assert!(status.success());
+            assert!(
+                Rules::would_save_outside_folder_with_env(
+                    &cwd,
+                    &json!({"file_path": ssh_junc.join("authorized_keys").to_string_lossy()}),
+                    &[],
+                    &env,
+                )
+                .is_none(),
+                "junction to ~/.ssh must never be offered"
+            );
+            let mut forced = Rules::default();
+            forced.allowed_folders.push(ssh_junc.clone());
+            assert!(
+                !forced.allows_with_env(
+                    &cwd,
+                    Shell::Bash,
+                    "Write",
+                    &json!({"file_path": ssh_junc.join("authorized_keys").to_string_lossy()}),
+                    &env
+                ),
+                "junction to ~/.ssh must never be honored"
+            );
+            let _ = std::fs::remove_dir(&junction);
+            let _ = std::fs::remove_dir(&ssh_junc);
+        }
+
+        // Symlink escape on Unix must be refused.
+        #[cfg(unix)]
+        {
+            let link = extra.join("sym-out");
+            std::os::unix::fs::symlink(&sibling, &link).unwrap();
+            assert!(!rules.allows_with_env(
+                &cwd,
+                Shell::Bash,
+                "Write",
+                &json!({"file_path": link.join("escaped.txt").to_string_lossy()}),
+                &env
+            ));
+        }
+    }
+
+    #[test]
+    fn outside_folder_never_offers_or_honors_protected_private_home_or_drive_roots() {
+        let root = dir("outside-folder-protected");
+        let cwd = root.join("project");
+        let home = root.join("home");
+        let roaming = home.join("AppData").join("Roaming");
+        let local = home.join("AppData").join("Local");
+        let switch_cfg = root.join("custom-switch-settings");
+        let other = home.join("other-repo");
+        for p in [
+            cwd.clone(),
+            other.join(".git"),
+            other.join(".claude"),
+            other.join(".vscode"),
+            other.join(".cargo"),
+            home.join(".ssh"),
+            home.join(".aws"),
+            home.join(".gnupg"),
+            home.join(".azure"),
+            home.join(".kube"),
+            home.join(".docker"),
+            home.join(".claude"),
+            home.join(".codex"),
+            roaming.join("claude-switch"),
+            roaming.join("Mozilla").join("Firefox"),
+            local.join("Google").join("Chrome").join("User Data"),
+            local.join("Microsoft").join("Edge").join("User Data"),
+            local.join("claude-switch"),
+            switch_cfg.clone(),
+        ] {
+            std::fs::create_dir_all(&p).unwrap();
+        }
+        let env = EnvView::from_pairs([
+            ("HOME", home.to_str().unwrap()),
+            ("USERPROFILE", home.to_str().unwrap()),
+            ("APPDATA", roaming.to_str().unwrap()),
+            ("LOCALAPPDATA", local.to_str().unwrap()),
+        ]);
+        let private = vec![switch_cfg.to_string_lossy().into_owned()];
+
+        let drive_root = root.ancestors().last().unwrap().to_path_buf();
+
+        let forbidden_folders = vec![
+            drive_root,
+            home.clone(),
+            root.clone(), // ancestor of home
+            home.join("AppData"),
+            roaming.clone(),
+            local.clone(),
+            other.join(".git"),
+            other.join(".claude"),
+            other.join(".vscode"),
+            other.join(".cargo"),
+            home.join(".ssh"),
+            home.join(".aws"),
+            home.join(".gnupg"),
+            home.join(".azure"),
+            home.join(".kube"),
+            home.join(".docker"),
+            home.join(".claude"),
+            home.join(".codex"),
+            roaming.join("claude-switch"),
+            roaming.join("Mozilla").join("Firefox"),
+            local.join("Google").join("Chrome").join("User Data"),
+            local.join("Microsoft").join("Edge").join("User Data"),
+            local.join("claude-switch"),
+            switch_cfg.clone(),
+        ];
+
+        for folder in &forbidden_folders {
+            let file = folder.join("probe.txt");
+            assert!(
+                Rules::would_save_outside_folder_with_env(
+                    &cwd,
+                    &json!({"file_path": file.to_string_lossy()}),
+                    &private,
+                    &env,
+                )
+                .is_none(),
+                "must never offer folder grant for {}",
+                folder.display()
+            );
+            let mut rules = Rules { private: private.clone(), ..Rules::default() };
+            assert!(
+                rules.add_allowed_folder_with_env(folder, &env).is_none(),
+                "add_allowed_folder must reject {}",
+                folder.display()
+            );
+            // Even if pushed directly into `allowed_folders`, `allows` must refuse to honor it.
+            rules.allowed_folders.push(folder.clone());
+            assert!(
+                !rules.allows_with_env(&cwd, Shell::Bash, "Write", &json!({"file_path": file.to_string_lossy()}), &env),
+                "must never honor forced allowed_folders entry for {}",
+                folder.display()
+            );
+        }
+
+        // Targeting `.mcp.json` in an otherwise normal outside folder must NOT offer a grant on that folder.
+        assert!(
+            Rules::would_save_outside_folder_with_env(
+                &cwd,
+                &json!({"file_path": other.join(".mcp.json").to_string_lossy()}),
+                &private,
+                &env,
+            )
+            .is_none(),
+            "writing .mcp.json must never offer an outside-folder grant"
+        );
     }
 }

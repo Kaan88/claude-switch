@@ -296,6 +296,12 @@ pub enum RuleKind {
     AllTools,
     /// A Write or Edit of a path that matches this glob, relative to the folder.
     Path,
+    /// A WebFetch to an exact normalized host name.
+    WebDomain,
+    /// WebSearch calls in this project.
+    WebSearch,
+    /// Write and Edit in an extra folder outside the project (canonical path, and below).
+    WriteFolder,
 }
 
 /// Filesystem folder identity for permission grants, project MCP approvals, and project memory
@@ -688,6 +694,9 @@ impl NativeAgent {
                 Some("shell") => RuleKind::Shell,
                 Some("allTools") => RuleKind::AllTools,
                 Some("path") => RuleKind::Path,
+                Some("webDomain") => RuleKind::WebDomain,
+                Some("webSearch") => RuleKind::WebSearch,
+                Some("writeFolder") => RuleKind::WriteFolder,
                 _ => continue,
             };
             let Some(pattern) =
@@ -1002,6 +1011,9 @@ impl NativeAgent {
                     RuleKind::Shell => "shell",
                     RuleKind::AllTools => "allTools",
                     RuleKind::Path => "path",
+                    RuleKind::WebDomain => "webDomain",
+                    RuleKind::WebSearch => "webSearch",
+                    RuleKind::WriteFolder => "writeFolder",
                 };
                 let mut obj = json!({"folder": r.folder, "kind": kind, "pattern": r.pattern});
                 if let Some(fid) = &r.folder_id {
@@ -1289,6 +1301,33 @@ mod tests {
                     folder_id: None,
                     kind: RuleKind::Path,
                     pattern: "docs/**".into(),
+                    match_kind: CommandMatch::Prefix,
+                    fingerprint: None,
+                    disabled: false,
+                },
+                Rule {
+                    folder: Some(folder.into()),
+                    folder_id: work_id.clone(),
+                    kind: RuleKind::WebDomain,
+                    pattern: "docs.rs".into(),
+                    match_kind: CommandMatch::Prefix,
+                    fingerprint: None,
+                    disabled: false,
+                },
+                Rule {
+                    folder: Some(folder.into()),
+                    folder_id: work_id.clone(),
+                    kind: RuleKind::WebSearch,
+                    pattern: "*".into(),
+                    match_kind: CommandMatch::Prefix,
+                    fingerprint: None,
+                    disabled: false,
+                },
+                Rule {
+                    folder: Some(folder.into()),
+                    folder_id: work_id.clone(),
+                    kind: RuleKind::WriteFolder,
+                    pattern: other_dir.to_str().unwrap().into(),
                     match_kind: CommandMatch::Prefix,
                     fingerprint: None,
                     disabled: false,

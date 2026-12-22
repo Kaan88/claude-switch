@@ -646,6 +646,11 @@ struct Events {
     uncounted: Arc<std::sync::atomic::AtomicU32>,
 }
 
+fn has_pending_ask(events: &[Event], id: &str) -> bool {
+    let start = events.iter().rposition(|e| matches!(e, Event::Idle(_))).map_or(0, |i| i + 1);
+    events[start..].iter().any(|e| matches!(e, Event::Ask { id: existing, .. } if existing == id))
+}
+
 impl Events {
     /// Queues `event` without waking the window: for a caller that holds the session's state and
     /// wakes once it has let go ([`Self::wake`]).
@@ -656,7 +661,14 @@ impl Events {
     fn queue_all(&self, events: impl IntoIterator<Item = Event>) {
         let mut q = self.queue.lock().unwrap();
         q.catch_up();
-        q.events.extend(events);
+        for e in events {
+            if let Event::Ask { id, .. } = &e
+                && has_pending_ask(&q.events, id)
+            {
+                continue;
+            }
+            q.events.push(e);
+        }
     }
 
     fn wake(&self) {
@@ -669,6 +681,11 @@ impl Events {
             let mut q = self.queue.lock().unwrap();
             q.catch_up();
             for e in events {
+                if let Event::Ask { id, .. } = &e
+                    && has_pending_ask(&q.events, id)
+                {
+                    continue;
+                }
                 q.events.push(e);
                 any = true;
             }
@@ -2765,6 +2782,10 @@ impl Session {
 
     pub fn claude_home(&self) -> Option<&std::path::Path> {
         self.inner.config.claude_home.as_deref()
+    }
+
+    pub fn default_effort(&self) -> Option<crate::Effort> {
+        self.inner.config.resolved_default_effort()
     }
 
     /// Refreshes slash commands through the same checks as other automatic loads.

@@ -231,7 +231,7 @@ pub struct NativeTab {
     pub model: String,
     /// Write and Edit run without asking anywhere inside the tab's folder (decision E3).
     pub edits: bool,
-    /// The effort level picked in the model picker (`low` ... `max`); `None`: high.
+    /// The effort level picked in the model picker (`low` ... `max`); `None`: provider default.
     pub effort: Option<String>,
     /// Auto mode (decision E11): commands run unasked in the sandbox.
     pub auto: bool,
@@ -364,9 +364,7 @@ pub(crate) fn agent_config_at(
     c.subagent_models = e.models.iter().map(|m| m.id.clone()).filter(|m| m != model).collect();
     c.subagent_windows =
         e.models.iter().filter(|m| m.id != model).filter_map(|m| Some((m.id.clone(), m.context_window?))).collect();
-    if let Some(effort) = effort.and_then(claude_switch_agent::Effort::from_wire) {
-        c.effort = effort;
-    }
+    c.effort = effort.and_then(claude_switch_agent::Effort::from_wire);
     c
 }
 
@@ -412,6 +410,18 @@ impl AppState {
                 uncertain.push(r.pattern.clone());
             }
         }
+        rules.private = private_folders.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        rules.readable = private_folders
+            .iter()
+            .flat_map(|d| [Some(d.clone()), std::fs::canonicalize(d).ok()])
+            .flatten()
+            .flat_map(|d| {
+                [
+                    d.join(claude_switch_agent::instructions::OWN_FILE),
+                    d.join(claude_switch_agent::instructions::OWN_SKILLS),
+                ]
+            })
+            .collect();
         for r in native_agent.rules.iter().filter(|r| !r.disabled && r.folder.is_some() && r.holds_in(folder)) {
             match r.kind {
                 // Only load MCP grants bound to a server fingerprint; unbound legacy grants
@@ -428,6 +438,13 @@ impl AppState {
                 }
                 NativeRuleKind::Shell => rules.shell |= r.pattern == "*",
                 NativeRuleKind::AllTools => rules.all_tools |= r.pattern == "*",
+                NativeRuleKind::WebDomain => {
+                    rules.add_web_domain(&r.pattern);
+                }
+                NativeRuleKind::WebSearch => rules.web_search |= r.pattern == "*",
+                NativeRuleKind::WriteFolder => {
+                    rules.add_allowed_folder(Path::new(&r.pattern));
+                }
                 _ => {}
             }
         }
@@ -441,18 +458,6 @@ impl AppState {
             .auto_writable
             .iter()
             .filter_map(|p| claude_switch_agent::sandbox::validate_extra_writable_folder(Path::new(p)).ok())
-            .collect();
-        rules.private = private_folders.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-        rules.readable = private_folders
-            .iter()
-            .flat_map(|d| [Some(d.clone()), std::fs::canonicalize(d).ok()])
-            .flatten()
-            .flat_map(|d| {
-                [
-                    d.join(claude_switch_agent::instructions::OWN_FILE),
-                    d.join(claude_switch_agent::instructions::OWN_SKILLS),
-                ]
-            })
             .collect();
         (rules, uncertain)
     }
@@ -540,6 +545,13 @@ impl AppState {
                     if let Some(fp) = r.fingerprint.as_ref().filter(|s| !s.is_empty()) {
                         rules.mcp_servers.push((r.pattern.clone(), fp.clone()));
                     }
+                }
+                NativeRuleKind::WebDomain => {
+                    rules.add_web_domain(&r.pattern);
+                }
+                NativeRuleKind::WebSearch => rules.web_search |= r.pattern == "*",
+                NativeRuleKind::WriteFolder => {
+                    rules.add_allowed_folder(Path::new(&r.pattern));
                 }
             }
         }
@@ -756,20 +768,69 @@ impl AppState {
     fn keep_native_always(&mut self) {
         let mut added = false;
         let mut session_only_notice = false;
-        let mut pending: Vec<(u64, PathBuf, Vec<crate::native_chat::PendingRule>, Vec<String>)> = Vec::new();
+        struct PendingGrants {
+            tab_id: u64,
+            folder: PathBuf,
+            saved: Vec<crate::native_chat::PendingRule>,
+            session_only: Vec<crate::native_chat::PendingRule>,
+            saved_outside: Vec<String>,
+        }
+        let mut pending: Vec<PendingGrants> = Vec::new();
         for (id, live) in &self.native_lives {
             let saved = std::mem::take(&mut *live.meter.always.lock().unwrap());
+            let session_only = std::mem::take(&mut *live.meter.session_only.lock().unwrap());
             let saved_outside = std::mem::take(&mut *live.meter.always_outside.lock().unwrap());
-            if saved.is_empty() && saved_outside.is_empty() {
+            if saved.is_empty() && session_only.is_empty() && saved_outside.is_empty() {
                 continue;
             }
             let Some(folder) = self.tabs.get(*id).and_then(|t| t.folder.clone()) else {
                 continue;
             };
-            pending.push((*id, folder, saved, saved_outside));
+            pending.push(PendingGrants { tab_id: *id, folder, saved, session_only, saved_outside });
         }
-        for (tab_id, folder, saved, saved_outside) in pending {
+        let private_folders = self.native_private_folders();
+        let env = claude_switch_agent::path_policy::EnvView::process();
+        for PendingGrants { tab_id, folder, saved, session_only, saved_outside } in pending {
             let Some(folder_str) = folder.to_str() else { continue };
+            if !session_only.is_empty()
+                && let Some(live) = self.native_lives.get_mut(&tab_id)
+            {
+                for (kind, patterns, fingerprint) in session_only {
+                    for (pattern, match_kind) in patterns {
+                        let pattern = match kind {
+                            NativeRuleKind::WebDomain => {
+                                let Some(norm) = claude_switch_agent::rules::normalize_web_domain(&pattern) else {
+                                    continue;
+                                };
+                                norm
+                            }
+                            NativeRuleKind::WriteFolder => {
+                                let Some(valid) = claude_switch_agent::path_policy::validate_write_folder(
+                                    Path::new(&pattern),
+                                    &private_folders,
+                                    &env,
+                                ) else {
+                                    continue;
+                                };
+                                valid.to_string_lossy().into_owned()
+                            }
+                            _ => pattern,
+                        };
+                        let session_rule = NativeRule {
+                            folder: Some(folder_str.to_owned()),
+                            folder_id: None,
+                            kind,
+                            pattern,
+                            match_kind,
+                            fingerprint: fingerprint.clone(),
+                            disabled: false,
+                        };
+                        if !live.session_only_rules.contains(&session_rule) {
+                            live.session_only_rules.push(session_rule);
+                        }
+                    }
+                }
+            }
             let folder_id = claude_switch_core::config::permission_folder_key(&folder);
             for (kind, patterns, fingerprint) in saved {
                 for (pattern, match_kind) in patterns {
@@ -778,6 +839,25 @@ impl AppState {
                     {
                         continue;
                     }
+                    let pattern = match kind {
+                        NativeRuleKind::WebDomain => {
+                            let Some(norm) = claude_switch_agent::rules::normalize_web_domain(&pattern) else {
+                                continue;
+                            };
+                            norm
+                        }
+                        NativeRuleKind::WriteFolder => {
+                            let Some(valid) = claude_switch_agent::path_policy::validate_write_folder(
+                                Path::new(&pattern),
+                                &private_folders,
+                                &env,
+                            ) else {
+                                continue;
+                            };
+                            valid.to_string_lossy().into_owned()
+                        }
+                        _ => pattern,
+                    };
                     if matches!(kind, NativeRuleKind::McpServer | NativeRuleKind::McpTool)
                         && fingerprint.as_deref().is_none_or(str::is_empty)
                     {
@@ -852,18 +932,30 @@ impl AppState {
     /// Every model of every endpoint, as the model picker lists them: the endpoint is the
     /// provider, effort levels are the variants.
     pub(crate) fn native_models(&self) -> Vec<crate::native_chat::ModelLookupEntry> {
+        let claude_home = match &self.source {
+            crate::source::Source::Real(roots) => Some(roots.home.as_path()),
+            crate::source::Source::Demo => None,
+        };
+        let claude_effort = claude_switch_agent::config::claude_settings_effort(claude_home);
         let mut out = Vec::new();
         for e in &self.config.native_agent.endpoints {
-            let plain = agent_config_at(e, String::new(), "", None);
+            let mut plain = agent_config_at(e, String::new(), "", None);
+            plain.claude_home = claude_home.map(Path::to_path_buf);
+            let catalogue = plain.catalogue().to_owned();
+            let custom = plain.provider.is_none();
             for m in &e.models {
+                plain.model.clone_from(&m.id);
+                let default_variant =
+                    plain.resolved_default_effort_with_claude(claude_effort).map(|effort| effort.wire().to_owned());
                 out.push((
-                    plain.catalogue().to_owned(),
-                    plain.provider.is_none(),
+                    catalogue.clone(),
+                    custom,
                     crate::opencode_chat::types::ModelInfo {
                         provider: e.name.clone(),
                         id: m.id.clone(),
                         name: m.id.clone(),
                         variants: m.efforts.clone(),
+                        default_variant,
                         images: None,
                     },
                 ));

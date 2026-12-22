@@ -37,6 +37,8 @@ pub struct ModelInfo {
     pub id: String,
     pub name: String,
     pub variants: Vec<String>,
+    /// Resolved effort level used when the user selects "Default" (`ModelRef.variant == None`).
+    pub default_variant: Option<String>,
     pub images: Option<bool>,
 }
 
@@ -529,7 +531,11 @@ pub struct AskKey {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NativeScope {
     Shell,
+    OutsideShell { prefix: String },
     Mcp { server: String, tool: String },
+    WebFetch { domain: String },
+    WebSearch,
+    OutsideFolder { folder: String, display: String },
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PermissionAsk {

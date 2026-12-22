@@ -113,6 +113,9 @@ pub struct Meter {
     pub(crate) accepted_sends: Mutex<Vec<String>>,
     /// Rules saved by "Always" in this tab: `(kind, patterns, optional_mcp_fingerprint)` (B20).
     pub always: Mutex<Vec<PendingRule>>,
+    /// Session-only rules granted by "Allow for this session" on non-Bash cards (kept across
+    /// Settings syncs in `Live::session_only_rules`, never persisted to Settings).
+    pub session_only: Mutex<Vec<PendingRule>>,
     /// Separate "always run outside the sandbox" command prefixes saved from refusal cards (C2).
     pub always_outside: Mutex<Vec<String>>,
     /// Revisit the next batch even if a switch changed between approval and event delivery.
@@ -202,6 +205,7 @@ impl Meter {
             handover_waiting: _, // waited for on switches/handovers; dropped on Clear
             accepted_sends, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
             always, // carried defensively (keep_native_always drains beforehand; dropped on FolderMove)
+            session_only, // carried on same-folder ModelSwitch/McpRestart; dropped on FolderMove/Handover/Clear
             always_outside, // carried defensively (keep_native_always drains beforehand; dropped on FolderMove)
             rules_changed: _, // dropped: recomputed for the replacement tab's folder & rules
             switch, // carried on non-Clear replacements and synced onto next.session()
@@ -268,6 +272,11 @@ impl Meter {
             always.lock().unwrap().clear();
             always_outside.lock().unwrap().clear();
             allow_mcp.lock().unwrap().clear();
+        }
+        if matches!(kind, ReplaceKind::ModelSwitch { .. } | ReplaceKind::McpRestart) {
+            next.session_only.lock().unwrap().append(&mut *session_only.lock().unwrap());
+        } else {
+            session_only.lock().unwrap().clear();
         }
 
         let allowed_sends = next.submission_endpoint(true);
@@ -772,6 +781,7 @@ impl NativePort {
                 id: model.id.clone(),
                 name: model.id.clone(),
                 variants: Vec::new(),
+                default_variant: session.default_effort().map(|e| e.wire().to_owned()),
                 images: None,
             }],
             ..Status::default()
@@ -1204,6 +1214,22 @@ impl Inner {
                 rules.shell = true;
                 (NativeRuleKind::Shell, vec![("*".into(), NativeCommandMatch::Prefix)], None)
             }
+            Some(NativeScope::WebFetch { domain }) => {
+                let Some(norm) = claude_switch_agent::rules::normalize_web_domain(&domain) else { return };
+                if !rules.add_web_domain(&norm) {
+                    return;
+                }
+                (NativeRuleKind::WebDomain, vec![(norm, NativeCommandMatch::Prefix)], None)
+            }
+            Some(NativeScope::WebSearch) => {
+                rules.web_search = true;
+                (NativeRuleKind::WebSearch, vec![("*".into(), NativeCommandMatch::Prefix)], None)
+            }
+            Some(NativeScope::OutsideFolder { folder, .. }) => {
+                let Some(canonical) = rules.add_allowed_folder(Path::new(&folder)) else { return };
+                let text = canonical.to_string_lossy().into_owned();
+                (NativeRuleKind::WriteFolder, vec![(text, NativeCommandMatch::Prefix)], None)
+            }
             _ if ask.action == "bash" => {
                 let pairs: Vec<(String, NativeCommandMatch)> = self
                     .ask_command_kinds
@@ -1238,9 +1264,41 @@ impl Inner {
         self.meter.rules_changed.store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// Session-only grant for non-Bash permission cards (WebFetch domain, WebSearch): applies to
+    /// the live session rules immediately and records into `meter.session_only` so Settings syncs
+    /// keep it for the rest of this session without persisting it to disk.
+    fn for_session_non_bash(&self, ask: PermissionAsk) {
+        let mut rules = self.session.rules().write().unwrap();
+        let grant = match ask.native_scope {
+            Some(NativeScope::WebFetch { domain }) => {
+                let Some(norm) = claude_switch_agent::rules::normalize_web_domain(&domain) else { return };
+                if !rules.add_web_domain(&norm) {
+                    return;
+                }
+                (NativeRuleKind::WebDomain, vec![(norm, NativeCommandMatch::Prefix)], None)
+            }
+            Some(NativeScope::WebSearch) => {
+                rules.web_search = true;
+                (NativeRuleKind::WebSearch, vec![("*".into(), NativeCommandMatch::Prefix)], None)
+            }
+            Some(NativeScope::OutsideFolder { folder, .. }) => {
+                let Some(canonical) = rules.add_allowed_folder(Path::new(&folder)) else { return };
+                let text = canonical.to_string_lossy().into_owned();
+                (NativeRuleKind::WriteFolder, vec![(text, NativeCommandMatch::Prefix)], None)
+            }
+            _ => return,
+        };
+        drop(rules);
+        self.meter.session_only.lock().unwrap().push(grant);
+        self.meter.rules_changed.store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// A call that waits for the user, the session's own (`subagent` none) or a subagent's: a
     /// form for questions, else a permission card.
     fn add_ask(&mut self, session: &str, id: String, name: String, input: Value, subagent: Option<String>) {
+        if self.status.asks.iter().any(|a| a.session() == session && a.id() == id) {
+            return;
+        }
         self.ask_revision += 1;
         let subagent = subagent.map(|label| self.session.mask_text(&label));
         let mut input = input;
@@ -1311,6 +1369,15 @@ impl Inner {
         } else {
             None
         };
+        let reason = if session == self.session.id() {
+            self.session.ask_reason(&id)
+        } else {
+            self.session.child(session).and_then(|s| s.ask_reason(&id))
+        }
+        .map(|why| self.session.mask_text(&why));
+        if let Some(why) = &reason {
+            self.ask_reason.insert((key.session.clone(), key.id.clone()), why.clone());
+        }
         let native_scope = if !masked && subagent.is_none() && name.starts_with(claude_switch_agent::mcp::PREFIX) {
             let resolved = mcp_offer
                 .as_ref()
@@ -1332,32 +1399,52 @@ impl Inner {
             && !claude_switch_agent::tools::bash::outside(&input)
         {
             Some(NativeScope::Shell)
+        } else if auto_outside && !save.is_empty() {
+            Some(NativeScope::OutsideShell { prefix: save[0].clone() })
+        } else if !masked && subagent.is_none() && name == "WebFetch" {
+            input["url"].as_str().and_then(claude_switch_agent::rules::web_fetch_domain).map(|domain| {
+                save = vec![domain.clone()];
+                NativeScope::WebFetch { domain }
+            })
+        } else if !masked && subagent.is_none() && name == "WebSearch" {
+            save = vec!["*".into()];
+            Some(NativeScope::WebSearch)
+        } else if !masked
+            && subagent.is_none()
+            && matches!(name.as_str(), "Write" | "Edit")
+            && reason.as_deref() == Some("Writes outside the working folder.")
+        {
+            let private = self.session.rules().read().unwrap().private.clone();
+            claude_switch_agent::rules::Rules::would_save_outside_folder(self.session.cwd(), &input, &private).map(
+                |folder| {
+                    let display = short_folder_name(&folder);
+                    let folder_str = folder.to_string_lossy().into_owned();
+                    save = vec![folder_str.clone()];
+                    NativeScope::OutsideFolder { folder: folder_str, display }
+                },
+            )
         } else {
             None
         };
         if let Some(offer) = mcp_offer {
             self.ask_mcp.insert((key.session.clone(), key.id.clone()), offer);
         }
-        let resources = ["command", "file_path", "path"]
+        let resources = ["command", "file_path", "path", "url", "query"]
             .iter()
             .find_map(|k| input[*k].as_str())
             .map(|s| vec![s.to_owned()])
             .unwrap_or_default();
-        let for_session = !masked
+        let bash_for_session = !masked
             && name == claude_switch_agent::tools::bash::NAME
             && !resources.is_empty()
             && self.session.rules().read().unwrap().auto;
+        let for_session = bash_for_session
+            || matches!(
+                native_scope,
+                Some(NativeScope::WebFetch { .. } | NativeScope::WebSearch | NativeScope::OutsideFolder { .. })
+            );
         if self.status.asks.is_empty() {
             self.rules_version = self.session.rules().version();
-        }
-        let reason = if session == self.session.id() {
-            self.session.ask_reason(&id)
-        } else {
-            self.session.child(session).and_then(|s| s.ask_reason(&id))
-        }
-        .map(|why| self.session.mask_text(&why));
-        if let Some(why) = &reason {
-            self.ask_reason.insert((key.session.clone(), key.id.clone()), why.clone());
         }
         let policy = if name == claude_switch_agent::tools::bash::NAME {
             let label = if session == self.session.id() {
@@ -1373,7 +1460,7 @@ impl Inner {
             None
         };
         let message = compose_permission_message(policy, reason.as_deref()).or_else(|| {
-            for_session.then(|| {
+            bash_for_session.then(|| {
                 if claude_switch_agent::tools::bash::outside(&input) {
                     "Auto mode needs your approval to run this command outside the sandbox.".into()
                 } else {
@@ -1569,8 +1656,10 @@ impl Inner {
                     return;
                 };
                 // "No, and tell the agent what to do instead": the reason is the call's result.
+                let bash_for_session = decision == Decision::ForSession && card.action == "bash";
+                let non_bash_for_session = decision == Decision::ForSession && card.action != "bash";
                 let answer = match message.filter(|m| !m.trim().is_empty()) {
-                    _ if decision == Decision::ForSession => Answer::ForSession,
+                    _ if bash_for_session => Answer::ForSession,
                     _ if decision != Decision::Reject => Answer::Once,
                     Some(reason) => Answer::RejectWith(reason),
                     None => Answer::Reject,
@@ -1584,6 +1673,8 @@ impl Inner {
                     self.session.answer_card(&key.id, policy, answer, || {
                         if matches!(decision, Decision::Always | Decision::AlwaysWide) {
                             self.always(card.clone(), decision == Decision::AlwaysWide, is_outside);
+                        } else if non_bash_for_session {
+                            self.for_session_non_bash(card.clone());
                         }
                     })
                 } else {
@@ -2306,6 +2397,16 @@ impl Inner {
                     && self.outside_asks.remove(&ask.key.id)
                 {
                     ask.save.clear();
+                    if matches!(ask.native_scope, Some(NativeScope::OutsideShell { .. })) {
+                        ask.native_scope = None;
+                    }
+                }
+                if matches!(ask.native_scope, Some(NativeScope::OutsideFolder { .. }))
+                    && fresh_reason.as_deref() != Some("Writes outside the working folder.")
+                {
+                    ask.save.clear();
+                    ask.native_scope = None;
+                    ask.for_session = false;
                 }
                 match label {
                     Some(l) => {
@@ -3141,6 +3242,20 @@ fn files_named(paths: &[PathBuf], cwd: &Path) -> String {
         [one] => name(one),
         [a, b] => format!("{} and {}", name(a), name(b)),
         more => format!("{} files", more.len()),
+    }
+}
+
+fn short_folder_name(folder: &Path) -> String {
+    let raw = folder
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| folder.to_str().unwrap_or("folder"));
+    if raw.chars().count() > 28 {
+        let cut: String = raw.chars().take(27).collect();
+        format!("{cut}…")
+    } else {
+        raw.to_owned()
     }
 }
 

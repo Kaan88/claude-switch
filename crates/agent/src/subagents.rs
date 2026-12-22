@@ -594,7 +594,7 @@ impl Subagents {
                 config.tools_only = agent.tools.clone();
             }
             if let Some(effort) = child.effort {
-                config.effort = effort;
+                config.effort = Some(effort);
             }
             config.subagent_models = Vec::new();
             config.subagent_windows.clear();
@@ -649,7 +649,9 @@ impl Subagents {
                 match e {
                     Event::Ask { id, name, input } => {
                         let mut run = child.run.lock().unwrap();
-                        run.asks.push(ChildAsk { id, name, input });
+                        if !run.asks.iter().any(|a| a.id == id) {
+                            run.asks.push(ChildAsk { id, name, input });
+                        }
                         run.state = ChildState::Asking;
                         changed = true;
                     }

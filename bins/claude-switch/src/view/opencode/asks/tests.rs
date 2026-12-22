@@ -2523,3 +2523,148 @@ fn http_success_clears_exact_answers_and_choices_but_keeps_edits() {
         }
     }
 }
+
+#[test]
+fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
+    use crate::opencode_chat::types::NativeScope;
+
+    let fetch = PermissionAsk {
+        key: AskKey { session: "s1".into(), id: "wf1".into(), revision: 1 },
+        subagent: None,
+        native_scope: Some(NativeScope::WebFetch { domain: "docs.rs".into() }),
+        action: "webfetch".into(),
+        resources: vec!["https://docs.rs/tokio".into()],
+        save: vec!["docs.rs".into()],
+        for_session: true,
+        message: None,
+        incomplete: false,
+    };
+    let choices = layout::permission_choice_rows(&fetch, 440.0, 1.0);
+    assert!(choices.scope_complete);
+    let labels: Vec<(&str, Hit)> = choices.rows.iter().map(|r| (r.label.as_str(), r.hit)).collect();
+    assert_eq!(
+        labels,
+        vec![
+            ("Allow once", Hit::AllowOnce),
+            ("Allow for this session", Hit::AllowForSession),
+            ("Always allow docs.rs", Hit::AlwaysAllow),
+            ("Reject", Hit::Reject),
+        ]
+    );
+
+    let search = PermissionAsk {
+        key: AskKey { session: "s1".into(), id: "ws1".into(), revision: 1 },
+        subagent: None,
+        native_scope: Some(NativeScope::WebSearch),
+        action: "websearch".into(),
+        resources: vec!["rust borrow checker".into()],
+        save: vec!["*".into()],
+        for_session: true,
+        message: None,
+        incomplete: false,
+    };
+    let choices = layout::permission_choice_rows(&search, 440.0, 1.0);
+    let labels: Vec<(&str, Hit)> = choices.rows.iter().map(|r| (r.label.as_str(), r.hit)).collect();
+    assert_eq!(
+        labels,
+        vec![
+            ("Allow once", Hit::AllowOnce),
+            ("Allow for this session", Hit::AllowForSession),
+            ("Always allow web search", Hit::AlwaysAllow),
+            ("Reject", Hit::Reject),
+        ]
+    );
+
+    let outside = PermissionAsk {
+        key: AskKey { session: "s1".into(), id: "of1".into(), revision: 1 },
+        subagent: None,
+        native_scope: Some(NativeScope::OutsideFolder {
+            folder: r"C:\work\shared-lib".into(),
+            display: "shared-lib".into(),
+        }),
+        action: "write".into(),
+        resources: vec![r"C:\work\shared-lib\lib.rs".into()],
+        save: vec![r"C:\work\shared-lib".into()],
+        for_session: true,
+        message: Some("Writes outside the working folder.".into()),
+        incomplete: false,
+    };
+    let choices = layout::permission_choice_rows(&outside, 440.0, 1.0);
+    assert!(choices.scope_complete);
+    let labels: Vec<(&str, Hit)> = choices.rows.iter().map(|r| (r.label.as_str(), r.hit)).collect();
+    assert_eq!(
+        labels,
+        vec![
+            ("Allow once", Hit::AllowOnce),
+            ("Allow edits in shared-lib for this session", Hit::AllowForSession),
+            ("Always allow edits in shared-lib", Hit::AlwaysAllow),
+            ("Reject", Hit::Reject),
+        ]
+    );
+
+    let outside_shell = PermissionAsk {
+        key: AskKey { session: "s1".into(), id: "os1".into(), revision: 1 },
+        subagent: None,
+        native_scope: Some(NativeScope::OutsideShell { prefix: "windows-ci".into() }),
+        action: "bash".into(),
+        resources: vec!["windows-ci --wait test".into()],
+        save: vec!["windows-ci".into()],
+        for_session: true,
+        message: Some("Runs outside the sandbox with network access.".into()),
+        incomplete: false,
+    };
+    let choices = layout::permission_choice_rows(&outside_shell, 440.0, 1.0);
+    assert!(choices.scope_complete);
+    let labels: Vec<(&str, Hit)> = choices.rows.iter().map(|r| (r.label.as_str(), r.hit)).collect();
+    assert_eq!(
+        labels,
+        vec![
+            ("Allow once", Hit::AllowOnce),
+            ("Allow for this session", Hit::AllowForSession),
+            ("Always allow commands starting with windows-ci outside the sandbox", Hit::AlwaysAllow),
+            ("Reject", Hit::Reject),
+        ]
+    );
+    assert_eq!(choices.rows[2].desc, "For this project");
+}
+
+#[test]
+fn asks_set_deduplicates_duplicate_prompts_for_one_call() {
+    let mut asks = Asks::default();
+    let p1 = Ask::Permission(PermissionAsk {
+        key: AskKey { session: "s1".into(), id: "call-1".into(), revision: 1 },
+        subagent: None,
+        native_scope: None,
+        action: "bash".into(),
+        resources: vec!["echo hi".into()],
+        save: vec![],
+        for_session: false,
+        message: None,
+        incomplete: false,
+    });
+    let p1_dup = Ask::Permission(PermissionAsk {
+        key: AskKey { session: "s1".into(), id: "call-1".into(), revision: 2 },
+        subagent: None,
+        native_scope: None,
+        action: "bash".into(),
+        resources: vec!["echo hi".into()],
+        save: vec![],
+        for_session: false,
+        message: None,
+        incomplete: false,
+    });
+    let p2 = Ask::Permission(PermissionAsk {
+        key: AskKey { session: "s1".into(), id: "call-2".into(), revision: 3 },
+        subagent: None,
+        native_scope: None,
+        action: "write".into(),
+        resources: vec!["a.txt".into()],
+        save: vec![],
+        for_session: false,
+        message: None,
+        incomplete: false,
+    });
+    asks.set(&[p1, p1_dup, p2]);
+    let ids: Vec<&str> = asks.asks.iter().map(Ask::id).collect();
+    assert_eq!(ids, vec!["call-1", "call-2"]);
+}

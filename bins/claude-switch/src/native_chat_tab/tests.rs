@@ -1969,11 +1969,8 @@ fn the_picker_moves_the_tab_to_another_model_and_effort_once_idle() {
     assert!(text.contains(r#""effort":"max""#) && text.contains(r#""model":"opus""#), "{text}");
     assert!(!file.exists() || file.is_file());
     let config = agent_config_at(&st.config.native_agent.endpoints[0], String::new(), "opus", Some("max"));
-    assert_eq!((config.model.as_str(), config.effort), ("opus", claude_switch_agent::Effort::Max));
-    assert_eq!(
-        agent_config_at(&endpoint(&model.url), String::new(), "sonnet", Some("bogus")).effort,
-        claude_switch_agent::Effort::High
-    );
+    assert_eq!((config.model.as_str(), config.effort), ("opus", Some(claude_switch_agent::Effort::Max)));
+    assert_eq!(agent_config_at(&endpoint(&model.url), String::new(), "sonnet", Some("bogus")).effort, None);
 }
 
 #[test]

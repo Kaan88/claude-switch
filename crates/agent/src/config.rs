@@ -16,8 +16,10 @@ pub enum Format {
     Responses,
 }
 
-/// How hard the model thinks. Always sent: the gateway runs Claude with thinking off when a
-/// request names no effort.
+/// How hard the model thinks. When `Config::effort` is `None` ("Default"), Claude models resolve
+/// from `~/.claude/settings.json` (`effortLevel`) or Claude's default and are always sent (the
+/// gateway runs Claude with thinking off when a request names no effort); other providers use the
+/// model's catalogue default (`oi-kit` `ModelConfig`), else the provider's own default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effort {
     Low,
@@ -30,7 +32,7 @@ pub enum Effort {
 impl Effort {
     /// The level a gateway name stands for (`low` ... `max`).
     pub fn from_wire(name: &str) -> Option<Effort> {
-        Some(match name {
+        Some(match name.trim().to_ascii_lowercase().as_str() {
             "low" => Effort::Low,
             "medium" => Effort::Medium,
             "high" => Effort::High,
@@ -47,6 +49,62 @@ impl Effort {
             Effort::High => "high",
             Effort::XHigh => "xhigh",
             Effort::Max => "max",
+        }
+    }
+}
+
+/// Reads Claude Code's `effortLevel` from `<claude_home>/.claude/settings.json`.
+pub fn claude_settings_effort(claude_home: Option<&std::path::Path>) -> Option<Effort> {
+    const MAX_SETTINGS: u64 = 1 << 20;
+    let file = claude_home?.join(".claude").join("settings.json");
+    std::fs::metadata(&file).ok().filter(|m| m.is_file() && m.len() <= MAX_SETTINGS)?;
+    let text = std::fs::read_to_string(&file).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let raw = claude_switch_core::workers::claude_default(&value)?;
+    Effort::from_wire(&raw)
+}
+
+fn is_claude_model_name(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.contains("claude") {
+        return true;
+    }
+    let tail = lower.rsplit('/').next().unwrap_or(&lower);
+    let base = tail.split('[').next().unwrap_or(tail);
+    ["opus", "sonnet", "haiku", "fable"].iter().any(|family| {
+        base == *family
+            || base
+                .strip_prefix(family)
+                .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('.') || rest.starts_with('_'))
+    })
+}
+
+fn claude_fallback_effort(model: &str) -> Effort {
+    let lower = model.to_ascii_lowercase();
+    let medium =
+        ["fable-5-2", "fable-5.2", "opus-5-5", "opus-5.5", "sonnet-5-5", "sonnet-5.5", "haiku-5-5", "haiku-5.5"];
+    if medium.iter().any(|m| lower.contains(m)) {
+        Effort::Medium
+    } else if lower.contains("opus-4-7") || lower.contains("opus-4.7") {
+        Effort::XHigh
+    } else {
+        Effort::High
+    }
+}
+
+fn effort_from_thinking(effort: oi_kit_provider_types::thinking::ThinkingEffort, model: &str) -> Option<Effort> {
+    use oi_kit_provider_types::thinking::ThinkingEffort;
+    match effort {
+        ThinkingEffort::Off => None,
+        ThinkingEffort::Low => Some(Effort::Low),
+        ThinkingEffort::Medium => Some(Effort::Medium),
+        ThinkingEffort::High => Some(Effort::High),
+        ThinkingEffort::Max => {
+            if oi_kit_provider_types::formats::openai::is_openai_responses_model(model) {
+                Some(Effort::XHigh)
+            } else {
+                Some(Effort::Max)
+            }
         }
     }
 }
@@ -136,7 +194,8 @@ pub struct Config {
     pub summary_cancel: Option<tokio_util::sync::CancellationToken>,
     /// Only mid-turn summaries charge the running turn.
     pub(crate) summary_budget: Option<std::sync::Arc<crate::session::Budget>>,
-    pub effort: Effort,
+    /// Explicit effort choice (`None`: provider default, resolved via [`Config::resolved_default_effort`]).
+    pub effort: Option<Effort>,
     /// Model calls since the last message the user wrote before a turn stops and asks
     /// (`budget`); a notice of background work does not start the count over. `0`: no limit.
     pub max_turns: u32,
@@ -247,7 +306,7 @@ impl Config {
             summary_budget: None,
             endpoint_name: None,
             endpoint_id: None,
-            effort: Effort::High,
+            effort: None,
             max_turns: DEFAULT_MAX_TURNS,
             wake_turns: DEFAULT_WAKE_TURNS,
             cwd: std::env::current_dir().unwrap_or_default(),
@@ -303,6 +362,50 @@ impl Config {
             (None, Format::OpenAi | Format::Responses) => "openai",
         }
     }
+
+    /// True when this config targets a Claude model (gateway Anthropic endpoint, Anthropic preset,
+    /// or a Claude model id on another provider).
+    pub fn is_claude_model(&self) -> bool {
+        (self.provider.is_none() && self.format == Format::Anthropic)
+            || self.provider.as_ref().is_some_and(|p| p.id == "anthropic")
+            || is_claude_model_name(&self.model)
+    }
+
+    /// Resolves the provider's default effort when `self.effort` is `None`.
+    /// - For Claude models: `~/.claude/settings.json`'s `effortLevel`, else Claude's model default.
+    /// - For other providers: the model's oi-kit `ModelConfig` default thinking effort, else `None`
+    ///   (use the provider's own default without overriding).
+    pub fn resolved_default_effort(&self) -> Option<Effort> {
+        let claude = if self.is_claude_model() { claude_settings_effort(self.claude_home.as_deref()) } else { None };
+        self.resolved_default_effort_with_claude(claude)
+    }
+
+    /// Like [`Self::resolved_default_effort`], taking a pre-read Claude `effortLevel` so callers
+    /// listing many models only read `~/.claude/settings.json` once.
+    pub fn resolved_default_effort_with_claude(&self, claude_setting: Option<Effort>) -> Option<Effort> {
+        if self.is_claude_model() {
+            return Some(claude_setting.unwrap_or_else(|| claude_fallback_effort(&self.model)));
+        }
+        let mut mc = oi_kit_provider_types::model::ModelConfig::new(&self.model);
+        if let Some(choice) = &self.provider
+            && let Some(preset) = crate::providers::find(&choice.id)
+        {
+            if preset.family == crate::providers::Family::Azure {
+                mc.model_name.clone_from(&self.model);
+            }
+            for name in preset.catalogues() {
+                mc = mc.with_canonical_limits(name);
+            }
+        } else {
+            mc = mc.with_canonical_limits(self.catalogue());
+        }
+        mc.thinking_effort().and_then(|te| effort_from_thinking(te, &self.model))
+    }
+
+    /// The effort level to send on the wire: the explicit choice if set, else the resolved default.
+    pub fn effective_effort(&self) -> Option<Effort> {
+        self.effort.or_else(|| self.resolved_default_effort())
+    }
 }
 
 #[cfg(test)]
@@ -315,5 +418,69 @@ mod tests {
         let text = format!("{config:?}");
         assert!(!text.contains("sk-live-123"), "{text}");
         assert!(text.contains("<hidden>"));
+    }
+
+    #[test]
+    fn default_effort_resolves_per_provider() {
+        let tmp = tempfile::tempdir().unwrap();
+        let claude_dir = tmp.path().join(".claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::write(claude_dir.join("settings.json"), r#"{"effortLevel":"medium"}"#).unwrap();
+
+        // 1. Claude gateway model reads ~/.claude/settings.json effortLevel.
+        let mut claude = Config::new(Format::Anthropic, "http://gw", Secret::default(), "sonnet[1m]");
+        claude.claude_home = Some(tmp.path().to_path_buf());
+        assert_eq!(claude.effort, None);
+        assert_eq!(claude.resolved_default_effort(), Some(Effort::Medium));
+        assert_eq!(claude.effective_effort(), Some(Effort::Medium));
+
+        // Explicit choice overrides Claude's settings.json.
+        claude.effort = Some(Effort::Max);
+        assert_eq!(claude.effective_effort(), Some(Effort::Max));
+
+        // Without settings.json, Claude falls back to its model default (never None).
+        let mut claude_no_home = Config::new(Format::Anthropic, "http://gw", Secret::default(), "sonnet[1m]");
+        claude_no_home.claude_home = None;
+        assert_eq!(claude_no_home.resolved_default_effort(), Some(Effort::High));
+        let mut opus47 = Config::new(Format::Anthropic, "http://gw", Secret::default(), "claude-opus-4-7");
+        opus47.claude_home = None;
+        assert_eq!(opus47.resolved_default_effort(), Some(Effort::XHigh));
+        let mut sonnet55 = Config::new(Format::Anthropic, "http://gw", Secret::default(), "claude-sonnet-5-5");
+        sonnet55.claude_home = None;
+        assert_eq!(sonnet55.resolved_default_effort(), Some(Effort::Medium));
+
+        // 2. Anthropic preset reads ~/.claude/settings.json too.
+        let mut anth_preset = Config::for_provider(
+            crate::providers::Choice { id: "anthropic".into(), values: vec![] },
+            Secret::default(),
+            "claude-sonnet-4-5",
+        );
+        anth_preset.claude_home = Some(tmp.path().to_path_buf());
+        assert_eq!(anth_preset.resolved_default_effort(), Some(Effort::Medium));
+
+        // 3. Non-Claude OpenAI model with oi-kit ModelConfig suffix uses it; plain model uses provider default (None).
+        let mut o3_low = Config::new(Format::OpenAi, "http://gw", Secret::default(), "o3-low");
+        o3_low.claude_home = Some(tmp.path().to_path_buf());
+        assert_eq!(o3_low.resolved_default_effort(), Some(Effort::Low));
+        let mut gpt = Config::new(Format::OpenAi, "http://gw", Secret::default(), "gpt-6.2-sol");
+        gpt.claude_home = Some(tmp.path().to_path_buf());
+        assert_eq!(gpt.resolved_default_effort(), None);
+        assert_eq!(gpt.effective_effort(), None);
+
+        // 4. Non-Claude provider preset (OpenAI, Google, MiniMax) ignores ~/.claude/settings.json.
+        let mut google = Config::for_provider(
+            crate::providers::Choice { id: "google".into(), values: vec![] },
+            Secret::default(),
+            "gemini-2.5-pro",
+        );
+        google.claude_home = Some(tmp.path().to_path_buf());
+        assert_eq!(google.resolved_default_effort(), None);
+        let mut minimax = Config::for_provider(
+            crate::providers::Choice { id: "minimax".into(), values: vec![] },
+            Secret::default(),
+            "MiniMax-M2.5",
+        );
+        minimax.claude_home = Some(tmp.path().to_path_buf());
+        assert_eq!(minimax.resolved_default_effort(), None);
     }
 }

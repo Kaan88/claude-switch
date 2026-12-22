@@ -343,43 +343,122 @@ pub(super) fn measure_choice(label: &str, desc: &str, text_w: f32, scale: f32) -
     ChoiceMetrics { label_h, row_h }
 }
 
+pub(super) struct ChoiceRow {
+    pub hit: super::Hit,
+    pub focus: super::FocusTarget,
+    pub label: String,
+    pub desc: String,
+    pub metrics: ChoiceMetrics,
+}
+
 pub(super) struct PermissionChoices {
-    pub rows: Vec<(String, String, ChoiceMetrics)>,
+    pub rows: Vec<ChoiceRow>,
     pub scope_complete: bool,
 }
 
 /// Measured heights and the exact scope for the permission choice rows.
 pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: f32) -> PermissionChoices {
+    use super::{FocusTarget, Hit};
     let text_w = (inner_w - 28.0).max(40.0);
-    let mut rows = Vec::with_capacity(4);
-    rows.push(("Allow once".into(), String::new(), measure_choice("Allow once", "", text_w, scale)));
+    let mut rows = Vec::with_capacity(5);
+    let push = |rows: &mut Vec<ChoiceRow>, hit: Hit, focus: FocusTarget, label: String, desc: String| {
+        let metrics = measure_choice(&label, &desc, text_w, scale);
+        rows.push(ChoiceRow { hit, focus, label, desc, metrics });
+    };
+    push(&mut rows, Hit::AllowOnce, FocusTarget::AllowOnce, "Allow once".into(), String::new());
     if perm.for_session {
-        let label = "Allow for this session";
-        rows.push((label.into(), String::new(), measure_choice(label, "", text_w, scale)));
+        let session_label = match &perm.native_scope {
+            Some(crate::opencode_chat::types::NativeScope::OutsideFolder { display, .. }) => {
+                format!("Allow edits in {} for this session", escape_visible(display))
+            }
+            _ => "Allow for this session".into(),
+        };
+        push(&mut rows, Hit::AllowForSession, FocusTarget::AllowForSession, session_label, String::new());
     }
     let mut scope_complete = true;
     if let Some(native) = &perm.native_scope {
         use crate::opencode_chat::types::NativeScope;
-        let (narrow, wide) = match native {
-            NativeScope::Shell => (
-                "Always allow commands starting with".to_owned(),
-                "Always allow shell commands in this folder".to_owned(),
-            ),
+        match native {
+            NativeScope::Shell => {
+                let (scope, complete) = save_scope_text(&perm.save, text_w, scale);
+                scope_complete = complete;
+                push(
+                    &mut rows,
+                    Hit::AlwaysAllow,
+                    FocusTarget::AlwaysAllow,
+                    "Always allow commands starting with".into(),
+                    scope,
+                );
+                push(
+                    &mut rows,
+                    Hit::AlwaysWide,
+                    FocusTarget::AlwaysWide,
+                    "Always allow shell commands in this folder".into(),
+                    String::new(),
+                );
+            }
+            NativeScope::OutsideShell { prefix } => {
+                let (label, desc, complete) = if prefix.len() <= 24 {
+                    (
+                        format!("Always allow commands starting with {} outside the sandbox", escape_visible(prefix)),
+                        "For this project".into(),
+                        true,
+                    )
+                } else {
+                    let (scope, complete) = save_scope_text(&perm.save, text_w, scale);
+                    ("Always allow commands outside the sandbox".into(), scope, complete)
+                };
+                scope_complete = complete;
+                push(&mut rows, Hit::AlwaysAllow, FocusTarget::AlwaysAllow, label, desc);
+            }
             NativeScope::Mcp { server, tool } => {
                 let server = scope_literal(server);
                 let tool = scope_literal(tool);
-                (format!("Always allow {tool} from {server}"), format!("Always allow every tool from {server}"))
+                push(
+                    &mut rows,
+                    Hit::AlwaysAllow,
+                    FocusTarget::AlwaysAllow,
+                    format!("Always allow {tool} from {server}"),
+                    String::new(),
+                );
+                push(
+                    &mut rows,
+                    Hit::AlwaysWide,
+                    FocusTarget::AlwaysWide,
+                    format!("Always allow every tool from {server}"),
+                    String::new(),
+                );
             }
-        };
-        let (scope, complete) = if matches!(native, NativeScope::Shell) {
-            save_scope_text(&perm.save, text_w, scale)
-        } else {
-            (String::new(), true)
-        };
-        scope_complete = complete;
-        for (label, desc) in [(narrow, scope), (wide, String::new())] {
-            let metrics = measure_choice(&label, &desc, text_w, scale);
-            rows.push((label, desc, metrics));
+            NativeScope::WebFetch { domain } => {
+                let (label, desc, complete) = if domain.len() <= 32 {
+                    (format!("Always allow {}", escape_visible(domain)), String::new(), true)
+                } else {
+                    let (scope, complete) = save_scope_text(&perm.save, text_w, scale);
+                    ("Always allow this domain".into(), scope, complete)
+                };
+                scope_complete = complete;
+                push(&mut rows, Hit::AlwaysAllow, FocusTarget::AlwaysAllow, label, desc);
+            }
+            NativeScope::WebSearch => {
+                push(
+                    &mut rows,
+                    Hit::AlwaysAllow,
+                    FocusTarget::AlwaysAllow,
+                    "Always allow web search".into(),
+                    String::new(),
+                );
+            }
+            NativeScope::OutsideFolder { display, .. } => {
+                let (scope, complete) = save_scope_text(&perm.save, text_w, scale);
+                scope_complete = complete;
+                push(
+                    &mut rows,
+                    Hit::AlwaysAllow,
+                    FocusTarget::AlwaysAllow,
+                    format!("Always allow edits in {}", escape_visible(display)),
+                    scope,
+                );
+            }
         }
     } else if !perm.save.is_empty() {
         let title = if perm.for_session && perm.message.as_deref().is_some_and(|m| m.contains("outside the sandbox")) {
@@ -388,11 +467,10 @@ pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: 
             "Always allow"
         };
         let (scope, complete) = save_scope_text(&perm.save, text_w, scale);
-        let metrics = measure_choice(title, &scope, text_w, scale);
-        rows.push((title.into(), scope, metrics));
         scope_complete = complete;
+        push(&mut rows, Hit::AlwaysAllow, FocusTarget::AlwaysAllow, title.into(), scope);
     }
-    rows.push(("Reject".into(), String::new(), measure_choice("Reject", "", text_w, scale)));
+    push(&mut rows, Hit::Reject, FocusTarget::Reject, "Reject".into(), String::new());
     PermissionChoices { rows, scope_complete }
 }
 
@@ -500,8 +578,8 @@ pub(super) fn measure_card_height(
             h += text_height("Do you want to allow this?", scale, inner_w, CHOICE_SIZE, true) + 8.0;
             let choices = permission_choice_rows(perm, inner_w, scale);
             // Approval requires the entire scope and the first action on screen together.
-            let approval_bottom = h + choices.rows[0].2.row_h;
-            h += choices.rows.iter().map(|(_, _, m)| m.row_h).sum::<f32>() + 10.0;
+            let approval_bottom = h + choices.rows[0].metrics.row_h;
+            h += choices.rows.iter().map(|r| r.metrics.row_h).sum::<f32>() + 10.0;
             h += FIELD_H + 10.0;
             let footer_start = h;
             if let Some((text, _)) = status {

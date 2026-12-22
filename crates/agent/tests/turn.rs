@@ -13,6 +13,7 @@ const KEY: &str = "sk-test-key-0123456789";
 fn config(format: Format, url: &str) -> Config {
     let mut c = Config::new(format, format!("{url}/v1"), Secret::new(KEY), "sonnet[1m]");
     c.system_prompt = "You are a test.".into();
+    c.claude_home = None;
     c
 }
 
@@ -100,6 +101,7 @@ fn an_openai_turn_goes_to_chat_completions_with_an_effort() {
     let tx = std::sync::Mutex::new(tx);
     let mut c = config(Format::OpenAi, &model.url);
     c.model = "gpt-6.2-sol".into();
+    c.effort = Some(claude_switch_agent::Effort::High);
     let session = Session::open(
         "s2",
         c,
@@ -122,6 +124,59 @@ fn an_openai_turn_goes_to_chat_completions_with_an_effort() {
     if let Some(m) = body.get("max_tokens").or(body.get("max_completion_tokens")) {
         assert!(m.as_i64().unwrap() >= 32000, "{body}");
     }
+}
+
+#[test]
+fn default_effort_sends_claude_settings_level_and_omits_openai_override() {
+    let tmp = tempfile::tempdir().unwrap();
+    let claude_dir = tmp.path().join(".claude");
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    std::fs::write(claude_dir.join("settings.json"), r#"{"effortLevel":"medium"}"#).unwrap();
+
+    // Claude on Default sends the resolved level from ~/.claude/settings.json.
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["ok"], &[], Tokens::default())]);
+    let (tx, wake) = mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let mut c = config(Format::Anthropic, &model.url);
+    c.claude_home = Some(tmp.path().to_path_buf());
+    assert_eq!(c.effort, None);
+    let session = Session::open(
+        "s-claude-default",
+        c,
+        Conversation::empty(),
+        Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        }),
+    )
+    .unwrap();
+    session.send("hi");
+    let _ = until_idle(&session, &wake);
+    assert_eq!(model.model_requests()[0].json()["output_config"]["effort"], "medium");
+
+    // OpenAI on Default does not force reasoning_effort: high.
+    let model = FakeModel::start(vec![fake::openai_turn(&["ok"], &[], None)]);
+    let (tx, wake) = mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let mut c = config(Format::OpenAi, &model.url);
+    c.model = "gpt-6.2-sol".into();
+    c.claude_home = Some(tmp.path().to_path_buf());
+    assert_eq!(c.effort, None);
+    let session = Session::open(
+        "s-openai-default",
+        c,
+        Conversation::empty(),
+        Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        }),
+    )
+    .unwrap();
+    session.send("hi");
+    let _ = until_idle(&session, &wake);
+    assert!(
+        model.model_requests()[0].json().get("reasoning_effort").is_none(),
+        "OpenAI default must not force reasoning_effort: {}",
+        model.model_requests()[0].json()
+    );
 }
 
 #[test]

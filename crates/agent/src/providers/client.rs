@@ -126,15 +126,24 @@ fn model(config: &Config, preset: &Preset) -> ModelConfig {
             | Family::DatabricksGateway
     );
     model.max_tokens = known.map(|n| n.min(MIN_MAX_TOKENS)).or(must_name.then_some(UNKNOWN_MAX_TOKENS));
-    // oi-kit sends it as each provider takes it, and only to models that reason.
-    let effort = match config.effort {
+    // oi-kit sends an explicit effort as each provider takes it, and only to models that reason.
+    // On Default (`config.effort == None`), Claude models apply the resolved Claude effort while
+    // other providers keep any model-catalogue default and otherwise let the provider choose.
+    let to_thinking = |e: Effort| match e {
         Effort::Low => ThinkingEffort::Low,
         Effort::Medium => ThinkingEffort::Medium,
         Effort::High => ThinkingEffort::High,
         Effort::XHigh | Effort::Max => ThinkingEffort::Max,
     };
+    if let Some(effort) = config.effort {
+        model = model.with_thinking_effort(to_thinking(effort));
+    } else if config.is_claude_model()
+        && let Some(effort) = config.resolved_default_effort()
+    {
+        model = model.with_default_thinking_effort(Some(to_thinking(effort)));
+    }
     let pictures = crate::probe::picture_support(&preset.id, &config.model, false).unwrap_or(false);
-    model.with_thinking_effort(effort).with_vision_support(pictures)
+    model.with_vision_support(pictures)
 }
 
 /// Gives a definition's client the key the user entered, whatever variable it asks for.

@@ -140,8 +140,14 @@ impl ToolApproval<Loaded> for Policy {
                             });
                             continue;
                         }
-                        if allowed || (rules.auto && self.unattended.is_none() && approvals.is_remembered(&scope)) {
+                        if allowed {
                             approvals.ready.insert(r.id.clone(), crate::bash_approval::Ready::ByRule(scope));
+                            self.set_reason(&r.id, None);
+                            decisions.push(ApprovalDecision::Allow);
+                            continue;
+                        }
+                        if rules.auto && self.unattended.is_none() && approvals.is_remembered(&scope) {
+                            approvals.ready.insert(r.id.clone(), crate::bash_approval::Ready::ByAnswer(scope));
                             self.set_reason(&r.id, None);
                             decisions.push(ApprovalDecision::Allow);
                             continue;
@@ -202,12 +208,14 @@ pub fn pending(conversation: &Conversation) -> Vec<Pending> {
         }
     }
     let mut out = Vec::new();
+    let mut seen = HashSet::new();
     for m in messages.iter().filter(|m| !crate::history::inherited(m)) {
         for c in &m.content {
             if let MessageContent::ActionRequired(a) = c
                 && let ActionRequiredData::ToolConfirmation { id, tool_name, arguments, .. } = &a.data
                 && !answered.contains(id)
                 && !responded.contains(id)
+                && seen.insert(id.clone())
             {
                 out.push(Pending {
                     id: id.clone(),
@@ -342,5 +350,34 @@ mod tests {
             assert!(matches!(decisions.as_slice(), [ApprovalDecision::Deny { .. }]));
             assert_eq!(tools.bound_call_count(), 0, "denied call must not retain bound search/MCP references");
         });
+    }
+
+    #[test]
+    fn pending_deduplicates_duplicate_tool_confirmations_for_one_call_id() {
+        use oi_kit_provider_types::conversation::message::Message;
+
+        let args = serde_json::json!({"command": "echo hi"}).as_object().unwrap().clone();
+        let ask1 = Message::assistant().with_content(MessageContent::action_required(
+            "call-dup".to_owned(),
+            "Bash".to_owned(),
+            args.clone(),
+            None,
+        ));
+        let ask2 = Message::assistant().with_content(MessageContent::action_required(
+            "call-dup".to_owned(),
+            "Bash".to_owned(),
+            args.clone(),
+            None,
+        ));
+        let other = Message::assistant().with_content(MessageContent::action_required(
+            "call-other".to_owned(),
+            "Write".to_owned(),
+            serde_json::json!({"file_path": "a.txt", "content": "x"}).as_object().unwrap().clone(),
+            None,
+        ));
+        let conv = Conversation::new_unvalidated([Message::user().with_text("go"), ask1, ask2, other]);
+        let found = pending(&conv);
+        let ids: Vec<&str> = found.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["call-dup", "call-other"]);
     }
 }

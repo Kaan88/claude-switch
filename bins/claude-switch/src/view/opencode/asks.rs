@@ -708,13 +708,19 @@ impl Asks {
     /// for requests that remain in the list; cancels held presses and re-arms whenever the
     /// front request's full [`AskKey`] (session, id, or revision) changes.
     pub fn set(&mut self, asks: &[Ask]) {
+        let mut unique: Vec<Ask> = Vec::with_capacity(asks.len());
+        for ask in asks {
+            if !unique.iter().any(|existing| existing.session() == ask.session() && existing.id() == ask.id()) {
+                unique.push(ask.clone());
+            }
+        }
         let prev_front_key = self.asks.first().map(|a| a.key().clone());
-        let next_front_key = asks.first().map(|a| a.key().clone());
+        let next_front_key = unique.first().map(|a| a.key().clone());
         let prev_front_dkey = self.asks.first().map(draft_key);
-        let next_front_dkey = asks.first().map(draft_key);
+        let next_front_dkey = unique.first().map(draft_key);
 
-        let changed_scope = matches!(asks.first(), Some(Ask::Permission(_))) && asks.first() != self.asks.first();
-        self.asks = asks.to_vec();
+        let changed_scope = matches!(unique.first(), Some(Ask::Permission(_))) && unique.first() != self.asks.first();
+        self.asks = unique;
         for ask in &self.asks {
             match ask {
                 Ask::Form(FormAsk { key, title, description, fields: Some(fields), .. }) => {
@@ -1644,7 +1650,13 @@ impl Asks {
                     }
                     if !perm.save.is_empty() {
                         stops.push(FocusTarget::AlwaysAllow);
-                        if perm.native_scope.is_some() {
+                        if matches!(
+                            perm.native_scope,
+                            Some(
+                                crate::opencode_chat::types::NativeScope::Shell
+                                    | crate::opencode_chat::types::NativeScope::Mcp { .. }
+                            )
+                        ) {
                             stops.push(FocusTarget::AlwaysWide);
                         }
                     }
