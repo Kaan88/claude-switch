@@ -998,6 +998,7 @@ impl OpenCodePane {
             // One line each, such as several instruction files; a long list is cut, not the chat.
             lines.extend(message.lines().take(4).map(|l| (l.to_owned(), false)));
         }
+        lines.extend(self.status.native_busy.iter().map(|l| (l.clone(), false)));
         if self.model.agent.is_none()
             && let Some(message) = self.composer.limit_notice()
         {

@@ -12,6 +12,8 @@ pub use evidence::{Evidence, Snapshot, Written};
 pub(crate) use meter::Meter;
 use oi_kit_provider_types::conversation::Conversation;
 use oi_kit_provider_types::conversation::message::{Message, MessageContent, MessageMetadata};
+/// In the text of a failed summary: the service refused the request for good.
+pub use oi_kit_provider_types::retry::REFUSED;
 pub(crate) use request::Capture;
 pub use running::{Policy, SUMMARY_FAILED, WRITER_CHANGED, running_point, threshold};
 pub(crate) use running::{Progress, Running};
