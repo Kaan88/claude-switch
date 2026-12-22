@@ -1,27 +1,26 @@
 # Chat over Claude Code's JSON mode: implementation design
 
-Status: **planned (owner, 2026-12-02; briefly dropped the same day on an overstated Q5).** Owner's
-answers so far: Q2 JSON becomes the default only once fully built; Q3 Switch asks about an untrusted
-folder itself; Q4 keep the one screen read; Q5 acceptable: Chat loses only its own box for typing
-straight into a running subagent (as the desktop app has none), and the user asks the main agent to
-message it instead; the agent's own SendMessage is a tool and is unaffected. Stage 0 must also record
-whether a stream session receives messages from other sessions. More answers (2026-12-02): Q1 no: a version is taken only
-if every check passes, JSON and terminal alike (the start-up version check in TODO, not built yet,
-stays the gate); Q7 a setting, off by default; Q8 yes, restored tabs start when shown; Q10 Stop
-ends only the turn, as the desktop app does; Q6 build rewind in Chat; Q9 Stop cancels queued
-messages and puts their text back in the box; Q11 a plain Deny sends exactly what the terminal's
-"No" sends (Stage 0 records it) and stops the turn; a typed reason replaces it. Agent cards and
-their live conversations stay (read from the transcripts, as now). Measured the same day: no memory
-gain per session (TODO, memory); the gain is update resistance.
-Design reviewed once the same day; the review's points are worked in ("Review answers" at the end
-lists what was not taken). **Building (branch `json-mode`, 2026-12-02):** Stage 0 recorded (section
-"Stage 0: what was recorded": a stream session does receive other sessions' messages; the
-terminal's "No" text is recorded and a stream Deny writes the same records); Stage 1 built;
-Stage 2 built, behind the setting (off by default): see "Stage 2 as built"; Stage 3 built (moves,
-sleep and wake): see "Stage 3 as built"; Stage 4 built and Stage 5 built: see their sections;
-rewind in Chat built (Q6): see "Rewind as built"; next-prompt suggestions built as a setting, off
-by default (Q7): see "Suggestions as built"; the typing measurement under a stream flood done: see
-"Typing under a stream flood (measured)".
+Status (2026-12-22): **built and released as an option since 0.1.12
+(2026-12-03), off by default.** Settings › Chat › "Chat
+talks to Claude Code" offers "Through the terminal" (the default) and "Directly (JSON)"; one session
+can also be opened in JSON mode on its own (section 7). Stages 0 to 6 are built. Not done: JSON as
+the default (the owner's decision) and Stage 7, retiring the terminal path (section 6).
+
+How to read this file: sections 1 to 8 are the design of 2026-12-02, so "today", "to record" and "a
+stage builds" in them speak of that day, and their line numbers have moved since. What was recorded and
+built is in "Stage 0" to "Stage 6 as built", "Rewind as built", "Suggestions as built" and "Decided
+while building"; where they differ from the design, they hold.
+
+The owner's answers to section 10 (2026-12-02): Q1 no: a version is taken only if every check passes,
+JSON and terminal alike; Q2 JSON becomes the default only once fully built; Q3 Switch asks about an
+untrusted folder itself; Q4 keep the one screen read; Q5 acceptable: Chat loses only its own box for
+typing straight into a running subagent (as the desktop app has none), and the user asks the main agent
+to message it instead; the agent's own SendMessage is a tool and is unaffected; Q6 build rewind in
+Chat; Q7 a setting, off by default; Q8 yes, restored tabs start when shown; Q9 Stop cancels queued
+messages and puts their text back in the box; Q10 Stop ends only the turn, as the desktop app does;
+Q11 a plain Deny sends exactly what the terminal's "No" sends and stops the turn; a typed reason
+replaces it. Agent cards and their live conversations stay, read from the transcripts. Measured the same
+day: no memory gain per session; the gain is update resistance.
 
 How sure each fact is:
 
@@ -98,22 +97,19 @@ and how a break shows.
    ConPTY: it spawns the CLI with pipes through the same launch code as Switch (the account's
    environment, every session variable removed), plays a script (`say`, `request`, `expect`,
    `answer`, `close`, `tscopy`) and writes the raw exchange. Scripts live in
-   `tools/screen-recorder/stream/`, expectations in `tools/screen-recorder/stream/expect/`.
-3. **The app's own parser reads them.** An ignored test `stream_compat` in `crates/stream`
-   replays each raw exchange through `stream::Session` and checks the end state, as `cli_compat`
-   (`VC/question/screens/compat.rs`) does for screens today. The recorder depends on the same
+   `tools/screen-recorder/stream/`, expectations in `crates/stream/src/compat.rs` (`expected`).
+3. **The app's own parser reads them.** `recorder stream-check` replays each raw exchange through
+   `stream::Session` and checks the end state, as `cli_compat`
+   (`VC/question/screens/compat.rs`) does for screens. The recorder depends on the same
    crate, so the check and the app cannot drift apart.
 4. **The transcript and flag checks stay** (`branch`, `fork`, `context`, `memory-write`,
    `config-list`, the `/config` key scan of `tools/cli-compat.ps1 -KeysOnly`). They run on
    transcripts a stream process wrote.
 5. **Both sets run while the fallback exists.** The published list of passed versions
-   (`claude-code-ok.txt`, TODO "Update Claude Code only to versions the compatibility check
-   passed") names what passed per version, for example `2.1.340 json terminal`.
-6. **Which pass lets Switch take a version.** While the default engine is the terminal: the
-   terminal set, as today. Once the default is JSON: the JSON set plus the two terminal
-   recordings `idle` and `input`, because terminal tabs keep that one screen read for sleep and
-   for moving back (section 6). A version that passed these but not the rest of the terminal set
-   is taken, and the fallback is not offered on it (the setting says why). See Q1.
+   (`claude-code-ok.txt`) has one `ok: <version>` line per version, and only for a version that
+   passed the terminal screens, the names and the JSON recordings together (owner, Q1).
+6. **If JSON becomes the default**, which pass lets Switch take a version stays the same (Q1). The
+   design had proposed the JSON set plus the terminal recordings `idle` and `input`; the owner said no.
 7. **At run time.**
    - A stream process is asked `initialize` before the first message. It answers before any user
      message and costs nothing (seen: 0.45 s). The reply carries `claude_code_version`. A version
@@ -128,6 +124,9 @@ and how a break shows.
 
 "The same compatibility recordings" means: each behaviour the 35 scripts cover has a stream
 script, or is listed in section 5 as dropped or terminal-only with its reason.
+
+The table is the plan. The scripts that exist are the files in `tools/screen-recorder/stream/`; the
+daily check records nine of them ("Stage 6 as built").
 
 | Today's scripts | Stream scripts |
 | --- | --- |
@@ -1304,11 +1303,10 @@ not record it). **Never tried in the running app.**
 
 Tested: the module's tests; `recorder names` against the installed `claude.exe` 2.1.333 and the
 SDK's `sdk.d.ts` (all 71 found); `recorder stream-check` over the fixtures (all as expected).
-**Not run:** the workflow itself (it runs on GitHub with the key; the YAML parses).
 
-Not built: `claude-code-ok.txt` (the list of versions that passed, which the start-up version
-check in TODO is to read; that check is not built either), and the default: JSON stays off by
-default (owner, Q2).
+Built since: the workflow runs daily and publishes `claude-code-ok.txt` with the newest release, and
+Switch reads that list at start ("Version gates" in section 3; `B/cc_update.rs`). `used.txt` holds 96
+names on 2026-12-22. JSON stays off by default (owner, Q2).
 
 ## Rewind as built (Q6)
 
@@ -1473,8 +1471,8 @@ uses).
 ## Left after this build (2026-12-02)
 
 Nothing of the design's list is left but making JSON the default, which is not to be done yet
-(owner); the start-up version check and `claude-code-ok.txt` (TODO) gate that. Never tried in the
-running app with real Claude Code: rewind, suggestions, and everything since Stage 2.
+(owner). The start-up version check and `claude-code-ok.txt`, which it waited for, are built. "Never
+tried in the running app" in the sections above is as of this date (2026-12-02).
 
 ## Decided while building
 
@@ -1838,6 +1836,8 @@ running app with real Claude Code: rewind, suggestions, and everything since Sta
 
 ## 9. Risks
 
+As seen before Stage 0 (2026-12-02). Stage 0 has since recorded the first two.
+
 - **Almost nothing is proven in Switch's own environment yet.** The probe ran as a child session.
   Stage 0 comes before any design decision is treated as settled.
 - **The move depends on an unrecorded fact** (a stream-written session resumed in the terminal).
@@ -1863,6 +1863,8 @@ running app with real Claude Code: rewind, suggestions, and everything since Sta
   with the naming runs; to watch in Stage 2.
 
 ## 10. Questions for the owner
+
+All answered on 2026-12-02; the answers are at the top of this file.
 
 - **Q1.** Once JSON is the default, may Switch take a Claude Code version that passed the JSON
   checks and the terminal's `idle` and `input` recordings, but failed the rest of the terminal
