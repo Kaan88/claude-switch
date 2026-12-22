@@ -103,6 +103,14 @@ Updated 2026-12-22. Read `DESIGN.md` first. Line numbers under "Open" are those 
   title wider than the card, or a narrow window, asks for permission. `view/opencode/asks/draw.rs`, `draw_subagent_badge`: the
   badge counts as read only when the whole title fits on one line. Wrap the title, or count the shortened badge as seen.
 
+- **Every handover and search leaves a chat behind in OpenCode** (owner, 2026-12-22: "why does it leave clutter?"). To see it:
+  let OpenCode write a handover, then count the sessions named "Claude Switch handover" in its database; `opencode session list`
+  does not show them. On the owner's PC there were 1,543, 235 of them from one day, since each part of a long summary is a run
+  of its own. Cause: `bins/claude-switch/src/compact_runner.rs` (`make_metered`, `search_request`) runs OpenCode with
+  `--archived`, which only hides the session, and nothing deletes it. OpenCode 2.6.7 has no option to save nothing. To do:
+  - Delete the session once its answer is read, and also after a failure, a timeout or a cancel.
+  - Clear out what a crash left behind: only sessions Switch made itself (its title and its `cs-` agent), older than a day.
+
 ### Asked for by the owner
 
 - **Opening a session in another account should just work, without the question about copying the chat** (owner,
