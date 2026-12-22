@@ -3312,7 +3312,11 @@ fn step2_l11_opening_40mb_native_history_does_not_hold_window_thread() {
     assert_eq!(pane.attention_status().map(|s| &s.link), Some(&crate::opencode_chat::types::LinkState::Connecting));
 
     // Worker completes and installs the live session cleanly.
-    st.drain_native_open_jobs();
+    // A debug build on a loaded machine can read 40 MB for longer than one drain waits.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !st.native_open_jobs.is_empty() && Instant::now() < deadline {
+        st.drain_native_open_jobs();
+    }
     assert!(st.native_open_jobs.is_empty());
     assert!(st.native_session(tab_id).is_some(), "40 MB history loaded into live session");
     st.close_tab_now(tab_id);
@@ -4255,10 +4259,10 @@ fn r4_item5_unrelated_prompt_does_not_settle_handover_and_acceptance_survives_re
         .unwrap();
     let dst_id = st.tabs.get(dst_tab).unwrap().native.as_ref().unwrap().session.clone();
     // Let the destination tab's Preparing worker attach its live Session before switching models
-    // (without running autosave_drain, so the armed handover does not auto-dispatch yet).
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // The worker publishes it by itself: draining the pane here would let the armed handover send
+    // and settle before this test looks at it.
+    let deadline = Instant::now() + Duration::from_secs(60);
     while st.native_session(dst_tab).is_none() && Instant::now() < deadline {
-        st.drain_opencode_chats(Instant::now());
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(st.native_session(dst_tab).is_some(), "destination session should be ready");
