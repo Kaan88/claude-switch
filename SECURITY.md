@@ -2,7 +2,8 @@
 
 Claude Switch reads Claude Code's local session files and starts the Claude Code CLI and the Claude desktop
 app as the account you choose. It keeps separate sign-ins apart. Its native agent tabs run commands and
-change files on the computer, and keep API keys and a ChatGPT sign-in in the system's credential store.
+change files on the computer, and keep API keys and a ChatGPT sign-in in Credential Manager on Windows, in
+the Keychain on macOS, and on Linux in a file only you can read, not encrypted.
 
 These are security faults: accounts mixed up, one account's login passed to another, a key or sign-in
 sent anywhere but its own service or written to a log or a session file, a native tab doing without asking what its

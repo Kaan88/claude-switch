@@ -170,7 +170,7 @@ jobs:
       - name: Read a real PDF through the native worker
         run: cargo test --locked -p claude-switch-agent --test read_tools read_extracts_only_the_requested_pdf_pages -- --exact
       # Packaged before the tests, so a build to try is there while the tests' macOS failures
-      # (docs/MACOS-PORT.md) are being fixed; the job still fails on them.
+      # are being fixed; the job still fails on them.
       - name: Build the app bundle
         run: tools/package-macos.sh --out dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

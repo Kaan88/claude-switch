@@ -36,6 +36,9 @@ tag again, and builds the AppImage on `ubuntu-22.04`, which sets the glibc floor
   session on across machines: not planned; import and compact instead (below).
 - **Input method preview in terminal tabs**: the text being composed is not shown there (`app/events.rs` drops it).
 - **SIGTERM**: the app has no handler for it, so it ends without its normal close.
+- **Folder names that differ only in case** (`/a/Repo` and `/a/repo`) count as one folder (`sessions::folder_key`).
+- **Background handover from the AppImage** starts the program from the AppImage's temporary mount, not from
+  `$APPIMAGE` (`compact_cli/background.rs`).
 
 Claude Code on Linux keeps its login in `<cli_dir>/.credentials.json`; it is never copied or synced.
 Each machine keeps its own settings.
