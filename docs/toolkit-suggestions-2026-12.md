@@ -1,5 +1,13 @@
 # Toolkit suggestions, 2026-12
 
+> **Status (2026-12-22, checked against the code and the pinned toolkit `1641f1e3`): closed.** Every row is
+> done or was decided against, as its last column says; the pins and line numbers in the text are those of
+> its day. Since then: the session list's bar uses `BarPointer` too, the native and OpenCode chat has a
+> keyboard menu, and Claude Switch ships on Linux and macOS, so "Porting" at the end is out of date.
+> `NumberField` and `datepicker` are not used. Left as they are: copying from the details grid, a keyboard
+> menu in the Claude chat's editor and conversation, and `BarPointer` for the conversation and the side
+> panel. The toolkit's rows CS21 to CS24 are still open at that pin.
+
 New pieces merged in markdown-shared-rs (main 79e7fb9): `propgrid` (#135), `controls::number::NumberField` (#136), `datepicker` (#137), the `taskbar` count badge and `mdshared_ui::Image` (#134). `combo` (#139) is not merged yet and is left out. Read `docs/features/*.md` and the CATALOGUE row in the toolkit before adopting. Each item below needs a toolkit pin at or after 79e7fb9.
 
 | Where | Piece | What it replaces or fills | Effort |
