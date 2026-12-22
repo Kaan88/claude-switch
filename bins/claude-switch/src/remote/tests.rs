@@ -308,6 +308,17 @@ fn closing_the_other_tabs_takes_their_chats_off_the_phone() {
     assert_eq!(sent(), Some(vec![keep, other]));
     app.drain_opencode_chats(Instant::now());
     assert_eq!(sent(), None, "nothing changed");
+
+    // While a chat streams its copies keep a pace, and the last change still goes out.
+    let now = Instant::now();
+    app.publish_remote_soon(now);
+    assert!(sent().is_some());
+    app.publish_remote_soon(now + PUBLISH / 4);
+    app.publish_remote_soon(now + PUBLISH / 2);
+    assert_eq!((sent(), app.remote.deadline()), (None, Some(now + PUBLISH)));
+    app.remote_tick(now + PUBLISH);
+    assert!(sent().is_some() && app.remote.publish.is_none());
+
     app.close_other_tabs(keep);
     assert_eq!(sent(), Some(vec![keep]));
 }

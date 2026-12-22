@@ -298,6 +298,39 @@ test("a read that never ends is given up", async () => {
   }
 });
 
+test("a stream that went silent is opened again", async () => {
+  const phone = await reading(5);
+  const streams = phone.streams.length;
+  for (let n = 0; n < 6; n += 1) {
+    await phone.pass(20_000);
+    phone.streams.at(-1).fire("heartbeat");
+  }
+  assert.equal(phone.streams.length, streams, "the server is still there");
+  phone.say("1", 2);
+  await phone.pass(55_000);
+  assert.equal(phone.streams.length, streams + 1);
+  assert.deepEqual(phone.shown(), range(1, 7));
+});
+
+test("the result of a call that left the newest page is read again", async () => {
+  const phone = await reading(4);
+  const { items } = phone.server.tabs.get("1");
+  items.push({ ...item(5, "Bash", "Tool"), pending: true });
+  phone.say("1", 3);
+  phone.update();
+  await phone.pass(2000);
+  assert.deepEqual(phone.shown(), range(1, 8));
+  items[4] = item(5, "Bash with its result", "Tool");
+  phone.say("1", 99);
+  phone.update();
+  await phone.pass(2000);
+  assert.deepEqual(phone.shown(), range(6, 107));
+  phone.byId.earlier.click();
+  await phone.pass(100);
+  assert.deepEqual(phone.shown(), range(1, 107));
+  assert.match(phone.articles()[4].textContent, /with its result/);
+});
+
 test("notices beside each other all stay when the page moves on", async () => {
   const phone = await reading(5);
   // As `snapshot.rs` numbers them: from half of the largest usize.

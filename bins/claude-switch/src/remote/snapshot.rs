@@ -268,7 +268,8 @@ impl Parent {
             };
             let (message, block) = (item.message + 1, item.block);
             if label == "Tool" {
-                items.push(Item::new((message, block, 0), label, clipped(&session, &text)));
+                let pending = matches!(&item.kind, ShownKind::Tool { result: None, .. });
+                items.push(Item { pending, ..Item::new((message, block, 0), label, clipped(&session, &text)) });
             } else {
                 // Whole keys are masked already, so no cut can fall into one. An answer that was
                 // stopped may end inside a key.
@@ -444,11 +445,13 @@ struct Item {
     key: ItemKey,
     label: &'static str,
     text: String,
+    /// A tool call without its result, which is added to this item later.
+    pending: bool,
 }
 
 impl Item {
     fn new(key: ItemKey, label: &'static str, text: String) -> Self {
-        Self { key, label, text }
+        Self { key, label, text, pending: false }
     }
 
     fn render(&self) -> Rendered<'_> {
@@ -458,7 +461,7 @@ impl Item {
         } else {
             vec![render::Token::Text(text.into())]
         };
-        Rendered { key: written(self.key), label: self.label, tokens }
+        Rendered { key: written(self.key), label: self.label, tokens, pending: self.pending }
     }
 }
 
@@ -467,6 +470,8 @@ struct Rendered<'a> {
     key: String,
     label: &'static str,
     tokens: Vec<render::Token<'a>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pending: bool,
 }
 
 fn activity(status: Option<&Status>) -> (&'static str, String) {

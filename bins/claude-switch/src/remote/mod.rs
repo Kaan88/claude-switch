@@ -102,6 +102,10 @@ const CHECK: Duration = Duration::from_secs(3);
 /// must take over from it later.
 const CHECK_OFF: Duration = Duration::from_secs(30);
 
+/// The least time between two copies of the chats while one streams: each holds all that was
+/// written so far, and a phone reads once a second at most.
+const PUBLISH: Duration = Duration::from_millis(250);
+
 struct Server {
     input: Arc<ArrayQueue<Vec<snapshot::Tab>>>,
     shutdown: Option<oneshot::Sender<()>>,
@@ -151,6 +155,9 @@ pub(crate) struct Service {
     check: Option<Instant>,
     /// The saved settings being read, and the ones here when that began.
     saved: Option<(Remote, Ticket<Option<Remote>>)>,
+    /// When a chat's change was last sent to the server, and when the next one waits to be.
+    published: Option<Instant>,
+    publish: Option<Instant>,
 }
 
 impl Service {
@@ -162,6 +169,8 @@ impl Service {
         self.unconfirmed = false;
         self.check = None;
         self.saved = None;
+        self.published = None;
+        self.publish = None;
     }
 
     /// The port it listens on.
@@ -172,7 +181,7 @@ impl Service {
 
     /// When [`AppState::remote_tick`] has something to do.
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        self.typed.into_iter().chain(self.check).min()
+        self.typed.into_iter().chain(self.check).chain(self.publish).min()
     }
 
     fn configure(&mut self, settings: &Remote, allowed: bool) {
@@ -232,6 +241,10 @@ impl AppState {
             self.remote.check = Some(now + if enabled { CHECK } else { CHECK_OFF });
             self.read_saved_remote();
             // Whatever closed or changed a tab without saying so here.
+            self.publish_remote();
+        }
+        if self.remote.publish.is_some_and(|at| at <= now) {
+            self.remote.published = Some(now);
             self.publish_remote();
         }
         let changed = self.take_saved_remote(now) | (self.remote.error != error);
@@ -295,7 +308,22 @@ impl AppState {
         }
     }
 
-    pub(crate) fn publish_remote(&self) {
+    /// A chat changed: the phone's copy follows at once, else [`PUBLISH`] after the last one.
+    pub(crate) fn publish_remote_soon(&mut self, now: Instant) {
+        if self.remote.server.is_none() || self.remote.publish.is_some() {
+            return;
+        }
+        match self.remote.published.map(|at| at + PUBLISH).filter(|at| *at > now) {
+            Some(at) => self.remote.publish = Some(at),
+            None => {
+                self.remote.published = Some(now);
+                self.publish_remote();
+            }
+        }
+    }
+
+    pub(crate) fn publish_remote(&mut self) {
+        self.remote.publish = None;
         let Some(server) = &self.remote.server else { return };
         let tabs = self.tabs.list.iter().filter(|tab| tab.is_native()).map(snapshot::Tab::read).collect();
         let _ = server.input.force_push(tabs);

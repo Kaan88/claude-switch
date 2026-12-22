@@ -15,6 +15,8 @@ const PACE = 1000;
 /** How long a read may wait for its answer, and then for all of it: a connection lost on the way may never say so. */
 const ANSWER = 30_000;
 const WHOLE = 120_000;
+/** The server says something at least every 20 seconds. A stream lost on the way may stay silent. */
+const SILENT = 50_000;
 const INTERRUPTED = "Connection interrupted. Retrying…";
 const ENDED = "Your sign-in has ended.";
 
@@ -39,7 +41,10 @@ let problem = "";
 let notice = "";
 let retry;
 let reconnect;
+let silence;
 const positions = new Map();
+/** The tool calls without a result that were let go once, to be read again. */
+const reread = new Set();
 /** What each message and tab on the page was built from. */
 const contents = new WeakMap();
 const markup = new Set(["p", "h3", "blockquote", "pre", "ol", "ul", "li", "em", "strong", "s", "code"]);
@@ -87,6 +92,7 @@ function arrange(container, nodes) {
 function itemNode(item) {
   const root = element("article");
   root.dataset.kind = item.label;
+  if (item.pending) root.dataset.pending = "1";
   root.append(element("h2", item.label));
   const body = element("div");
   if (!["Assistant", "You", "Compacted"].includes(item.label)) body.className = "lines";
@@ -141,7 +147,14 @@ function merge(page) {
   const keys = new Set(page.items.map(item => item.key));
   // Without a message in both, others are missing in between: Earlier loads them again.
   const joined = same && old.some(node => keys.has(node.dataset.key));
-  const before = joined ? old.filter(node => order(node.dataset.key, page.items[0].key) < 0) : [];
+  let before = joined ? old.filter(node => order(node.dataset.key, page.items[0].key) < 0) : [];
+  // A result goes into its call, which this page no longer covers: Earlier loads it again.
+  const waiting = before.findLastIndex(node => node.dataset.pending && !reread.has(node.dataset.key));
+  if (waiting >= 0) {
+    for (const node of before.slice(0, waiting + 1)) if (node.dataset.pending) reread.add(node.dataset.key);
+    before = before.slice(waiting + 1);
+    cursor = before[0]?.dataset.key;
+  }
   if (!before.length) cursor = page.earlier;
   generation = page.generation;
   maskRevision = page.mask;
@@ -156,6 +169,7 @@ function show(id) {
   pageTag = undefined;
   cursor = null;
   olderPending = false;
+  reread.clear();
   items.replaceChildren();
   tabs.hidden = id !== null;
   chat.hidden = id === null;
@@ -257,6 +271,7 @@ function signOut() {
   source?.close();
   clearTimeout(retry);
   clearTimeout(reconnect);
+  clearTimeout(silence);
   positions.clear();
   list = undefined;
   tabs.replaceChildren();
@@ -365,14 +380,23 @@ earlier.addEventListener("click", async () => {
 
 function connect() {
   clearTimeout(reconnect);
+  clearTimeout(silence);
   source?.close();
   if (document.hidden || signedOut) return;
   refresh();
   const stream = new EventSource("/events");
   source = stream;
-  stream.addEventListener("snapshot", refresh);
-  stream.addEventListener("update", refresh);
-  stream.onopen = refresh;
+  const heard = () => {
+    if (source !== stream || signedOut) return;
+    clearTimeout(silence);
+    silence = setTimeout(connect, SILENT);
+  };
+  const changed = () => { heard(); refresh(); };
+  heard();
+  stream.addEventListener("heartbeat", heard);
+  stream.addEventListener("snapshot", changed);
+  stream.addEventListener("update", changed);
+  stream.onopen = changed;
   stream.onerror = () => {
     if (source !== stream) return;
     tell("Reconnecting…");

@@ -230,6 +230,7 @@ impl AppState {
             self.configure_remote();
         } else if self.config.remote != remote {
             self.remote_adopted(&remote, Instant::now());
+            crate::dialogs::refresh_remote_rows(self);
         }
         if self.config_job.is_none() {
             self.apply_pending_native_model_refreshes();
@@ -251,6 +252,7 @@ impl AppState {
                 self.config = config;
                 self.cc_follow_base();
                 self.config_damaged = false;
+                self.configure_remote();
                 self.disable_usage();
                 self.info = None;
                 self.retheme();
@@ -313,8 +315,10 @@ fn ui_settings_publish_bridge_only_after_commit_and_after_reset() {
     std::fs::write(roots.config_file(), b"invalid").unwrap();
     app.save_config();
     assert!(app.config_damaged);
+    assert_eq!(app.remote.deadline(), None);
     app.reset_settings(Instant::now());
     assert!(!app.config_damaged);
+    assert!(app.remote.deadline().is_some(), "another window's Remote is looked for again");
     assert_eq!(bridge(), before);
 }
 

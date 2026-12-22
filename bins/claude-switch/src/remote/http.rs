@@ -24,6 +24,7 @@ use super::events::Events;
 use super::snapshot::{self, Revision, Tab};
 
 const MAX_CONNECTIONS: usize = 32;
+/// `app.js` opens the stream again after two and a half of these without a word.
 const HEARTBEAT: Duration = Duration::from_secs(20);
 const COALESCE: Duration = Duration::from_millis(100);
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
@@ -300,7 +301,7 @@ fn stream(
                 biased;
                 _ = tokio::time::sleep_until(deadline) => break,
                 result = changed.changed() => if result.is_err() { break; },
-                _ = heartbeat.tick() => yield Ok(Frame::data(Bytes::from_static(b": heartbeat\n\n"))),
+                _ = heartbeat.tick() => yield Ok(Frame::data(Bytes::from_static(b"event: heartbeat\ndata: 1\n\n"))),
             }
         }
     });

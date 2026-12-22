@@ -1361,7 +1361,7 @@ impl AppState {
             self.autosave_soon(now);
         }
         if publish {
-            self.publish_remote();
+            self.publish_remote_soon(now);
         }
         (shown_changed, strip_changed)
     }
