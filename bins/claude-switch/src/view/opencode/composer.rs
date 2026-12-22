@@ -1881,6 +1881,13 @@ impl Composer {
         (menu.row_rect(index), &menu.items[index].label)
     }
 
+    /// The picker's filter field, and its right-click menu: where that is and how far it scrolled.
+    #[cfg(test)]
+    pub(super) fn picker_filter_menu(&self) -> (Rect, Option<(Rect, f32)>) {
+        let picker = self.picker.as_ref().unwrap();
+        let menu = picker.filter_input.menu().and_then(|m| m.menu(0));
+        (picker.cascade.menu(0).unwrap().filter_rect(), menu.map(|m| (m.rect(), m.scroll())))
+    }
     #[cfg(test)]
     pub(super) fn picker_menu_items(&self, level: usize) -> Vec<(&str, bool)> {
         self.picker

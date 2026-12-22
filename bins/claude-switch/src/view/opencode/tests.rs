@@ -904,6 +904,55 @@ fn the_wheel_scrolls_the_open_model_list_the_right_way_round() {
     }
 }
 
+/// The right-click menus of the model filter and of the find field scroll like every other list
+/// when the window is too short for them.
+#[test]
+fn the_wheel_scrolls_the_field_menus_the_right_way_round() {
+    let now = Instant::now();
+    let pal = dark_pal();
+    let short = |pane: &mut OpenCodePane| draw_frame(pane, &pal, 900.0, 100.0, 1.0, now);
+    let check = |pane: &mut OpenCodePane, menu: &dyn Fn(&OpenCodePane) -> (Rect, f32)| {
+        short(pane);
+        let (r, at_rest) = menu(pane);
+        assert_eq!(at_rest, 0.0);
+        pane.wheel(r.cx(), r.cy(), 0.0, -40.0, now);
+        assert_eq!(menu(pane).1, 40.0, "towards you goes down the menu");
+        pane.wheel(r.cx(), r.cy(), 0.0, 40.0, now);
+        assert_eq!(menu(pane).1, 0.0, "away from you comes back up");
+    };
+
+    let port = FakePort::new();
+    let mut st = ready_status();
+    st.models = (0..60)
+        .map(|i| ModelInfo {
+            images: Some(true),
+            provider: "acme".into(),
+            id: format!("model-{i}"),
+            name: format!("Model {i}"),
+            variants: Vec::new(),
+            default_variant: None,
+        })
+        .collect();
+    port.push_status(st);
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    draw_frame(&mut pane, &pal, 900.0, 600.0, 1.0, now);
+    let chip = pane.composer.hit_rect(ToolbarHit::Model).expect("Model chip");
+    click(&mut pane, chip, now);
+    draw_frame(&mut pane, &pal, 900.0, 600.0, 1.0, now);
+    let (field, _) = pane.composer.picker_filter_menu();
+    pane.pointer_press(field.cx(), field.cy(), Button::Right, 1, Mods::default(), now);
+    check(&mut pane, &|pane| pane.composer.picker_filter_menu().1.expect("the filter's menu is open"));
+
+    let mut pane = navigation_pane(&FakePort::new(), now);
+    pane.open_find();
+    draw_frame(&mut pane, &pal, 900.0, 600.0, 1.0, now);
+    let field = pane.find_field_rect;
+    pane.pointer_press(field.cx(), field.cy(), Button::Right, 1, Mods::default(), now);
+    check(&mut pane, &|pane| {
+        let menu = pane.find_input.menu().and_then(|m| m.menu(0)).expect("the find field's menu is open");
+        (menu.rect(), menu.scroll())
+    });
+}
 #[test]
 fn effort_menu_and_chip_show_resolved_default_and_keep_explicit_choice() {
     let port = FakePort::new();
