@@ -141,6 +141,8 @@ pub struct ChildInfo {
     pub started_ms: i64,
     pub ended_ms: Option<i64>,
     pub asks: Vec<ChildAsk>,
+    /// Its model call waits this long for a busy gateway ([`Event::Busy`]).
+    pub busy: Option<std::time::Duration>,
 }
 
 struct Child {
@@ -173,6 +175,7 @@ struct Run {
     ended_ms: Option<i64>,
     asks: Vec<ChildAsk>,
     result: Option<Result<String, String>>,
+    busy: Option<std::time::Duration>,
 }
 
 const FAULT: &str = "The subagent ended because of an internal fault in Switch.";
@@ -342,6 +345,7 @@ impl Subagents {
                     started_ms: c.started_ms,
                     ended_ms: run.ended_ms,
                     asks: run.asks.clone(),
+                    busy: run.busy,
                 }
             })
             .collect()
@@ -575,7 +579,13 @@ impl Subagents {
             anchor,
             session: previous.as_ref().map(|c| c.session.clone()).unwrap_or_default(),
             woke: previous.as_ref().map(|c| c.woke.clone()).unwrap_or_default(),
-            run: Mutex::new(Run { state: ChildState::Waiting, ended_ms: None, asks: Vec::new(), result: None }),
+            run: Mutex::new(Run {
+                state: ChildState::Waiting,
+                ended_ms: None,
+                asks: Vec::new(),
+                result: None,
+                busy: None,
+            }),
             stop: AtomicBool::new(false),
             finished: tokio::sync::Notify::new(),
         });
@@ -612,6 +622,7 @@ impl Subagents {
             };
             run.ended_ms = Some(now_ms());
             run.asks.clear();
+            run.busy = None;
             run.result = Some(result);
             drop(run);
             child.finished.notify_waiters();
@@ -735,6 +746,7 @@ impl Subagents {
                     // Settled without this side: nobody answered the card in time.
                     Event::ToolResult { id, .. } => self.card_gone(child, &id),
                     Event::Idle(e) => end = Some(e),
+                    Event::Busy(wait) => child.run.lock().unwrap().busy = wait,
                     Event::Declined { id, name, input, .. } => {
                         if let Some(relay) = self.relay.get() {
                             relay(Event::Declined { id, name, input, parent: Some(child.call.clone()) });

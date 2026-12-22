@@ -2465,6 +2465,61 @@ fn native_limit_without_reset_can_only_retry() {
     assert_eq!(model.model_requests().len(), 2);
 }
 
+fn too_many_runs() -> Reply {
+    Reply::status_with(
+        429,
+        &[("x-should-retry", "true"), ("retry-after", "1")],
+        json!({"type": "error", "error": {"type": "rate_limit_error",
+            "message": "this key has as many runs as it may have; try again shortly"}}),
+    )
+}
+
+#[test]
+fn an_answer_takes_the_out_of_usage_notice_away_and_no_other() {
+    let script = vec![usage_stop(None), answer("done"), usage_stop(None), answer("done again")];
+    let model = FakeModel::start(script);
+    let mut p = open(&model, &tempfile_dir("usage-notice"));
+    let used_up = Some("This account is out of usage for now.");
+    p.send(1, "msg-1", "check");
+    p.until("the notice", |p| p.status.notice.as_deref() == used_up);
+    p.send(2, "msg-2", "again");
+    p.until("answered", |p| p.status.run == RunState::Idle && model.model_requests().len() == 2);
+    assert_eq!(p.status.notice, None);
+    assert!(p.status.native_limit.is_none());
+
+    p.send(3, "msg-3", "check");
+    p.until("the notice again", |p| p.status.notice.as_deref() == used_up);
+    p.port.inner.lock().unwrap().notice("Something else.");
+    p.send(4, "msg-4", "again");
+    p.until("answered again", |p| p.status.run == RunState::Idle && model.model_requests().len() == 4);
+    assert_eq!(p.status.notice.as_deref(), Some("Something else."));
+}
+
+#[test]
+fn a_wait_for_a_busy_gateway_is_said_and_then_gone() {
+    let model = FakeModel::start(vec![too_many_runs(), answer("done")]);
+    let mut p = open(&model, &tempfile_dir("busy-gateway"));
+    p.send(1, "msg-1", "check");
+    p.until("the wait", |p| p.status.native_busy.is_some());
+    assert_eq!(p.status.native_busy.as_deref(), Some("The gateway is busy. Trying again in 1 s."));
+    p.until("answered", |p| p.status.run == RunState::Idle);
+    assert_eq!((p.status.native_busy.as_deref(), p.status.notice.as_deref()), (None, None));
+}
+
+#[test]
+fn a_subagents_wait_for_a_busy_gateway_is_said_and_then_gone() {
+    let task = Call("t1", "Task", json!({"description": "Look", "prompt": "Find it"}));
+    let start = fake::anthropic_turn(&[], &[task], Tokens::default());
+    let model = FakeModel::start(vec![start, too_many_runs(), answer("found"), answer("done")]);
+    let mut p = open(&model, &tempfile_dir("busy-subagent"));
+    p.send(1, "msg-1", "check");
+    p.until("the wait", |p| p.status.native_busy.is_some());
+    assert_eq!(p.status.native_busy.as_deref(), Some("The gateway is busy. A subagent tries again in 1 s."));
+    p.until("answered", |p| p.status.run == RunState::Idle);
+    assert_eq!(p.status.native_busy, None);
+    assert_eq!(p.status.panels.children[0].state, crate::opencode_chat::panels::ChildState::Finished);
+}
+
 /// The meter settles news that was not told yet, as the window asks before it starts the session
 /// again on another model or writes a handover: a session opened on the file then reads it, and
 /// does not call the work lost.

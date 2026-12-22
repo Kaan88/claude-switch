@@ -328,6 +328,7 @@ impl Running {
             let used = self.used.clone();
             let source = Snapshot::new(&config, conversation.clone(), Some(capture), self.redactor())
                 .track(self.current.clone());
+            let turn = crate::retry::Carried::from_turn();
             let result = tokio::task::spawn_blocking(move || {
                 let stopped = || cancel.is_cancelled();
                 let session = claude_switch_core::sessions::read_transcript(&file)
@@ -338,7 +339,7 @@ impl Running {
                     return Err("Stopped.".into());
                 }
                 let data = Self::evidence(data, &config, used, false);
-                policy.write(data, source, Ok(&config), &stopped)
+                turn.run(|| policy.write(data, source, Ok(&config), &stopped))
             })
             .await;
             match result {
@@ -348,7 +349,9 @@ impl Running {
                     self.usage.reset();
                     return applied([Effect::from(note)]);
                 }
-                Ok(Err(why)) if why.contains(PART_FAILED) || why.contains(TOO_LARGE) => bail!("{why}"),
+                Ok(Err(why)) if [PART_FAILED, TOO_LARGE, super::REFUSED].iter().any(|s| why.contains(s)) => {
+                    bail!("{why}")
+                }
                 _ => {}
             }
         }

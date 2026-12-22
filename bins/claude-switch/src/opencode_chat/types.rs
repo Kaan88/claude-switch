@@ -730,6 +730,9 @@ pub struct Status {
     pub(crate) native_model_unlisted: bool,
     /// Small note shown in the model picker when a background refresh failed.
     pub(crate) native_models_note: Option<String>,
+    /// A model call of a native tab, or of its subagents, waits for a busy gateway: the line that
+    /// says so. Not `notice`, which it would push out.
+    pub(crate) native_busy: Option<String>,
     /// The cards that give up when nobody answers (native agent).
     pub(crate) ask_deadlines: Vec<AskDeadline>,
     /// Unfinished answer and reasoning parts in the visible transcript.

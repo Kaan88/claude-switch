@@ -233,13 +233,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   own per endpoint; the remembered OpenCode model that automatic handovers use is left as it was. A native endpoint's
   model can also be the search-by-meaning model, in Settings › Sessions, under the same ask before anything is
   sent).
-- **Native agent: the gateway session header** (owner, 2026-12-19, from the Magic Context research). Done on its
-  own branch, after M3's: every native session sends `model-gateway-session` with its id. Measured for Antigravity on 2026-12-22
-  (claude-workers 0.8.5): no conversation is continued, because oi-kit removes the line break at the end of an
-  answer and the gateway compares the history exactly. To see it: `cache_trial --model gemini-helium --tokens 12000`
-  reports 0 cached. The fix belongs in the gateway's comparison. Not measured for Claude and Codex: compare
-  cache writes and reads on a second turn in the Context panel. A follow-up the research suggests and the owner has
-  not asked for: hand a Claude tab over only when its cache is cold or near 160K, about 1 to 2 days.
 - **Automatic handover when the tab's account is out of usage** (owner, 2026-12-18). The stale warning's in-place
   handover has the summary written only by the account the tab runs as (and the one it opens as, if different:
   `helpers::writer_accounts`). When that account has hit its weekly or session limit, the Haiku summary fails
@@ -680,6 +673,9 @@ Memory, CPU, sessions, first checks:
 - **A save that ends can undo another window's endpoint change** (2026-12-22). Edits made while a save runs are carried
   over with the same field-by-field merge as the save itself. A field another window changed meanwhile keeps that
   window's value, and the window says so.
+- **Native agent: the gateway session header** (owner, 2026-12-19; closed 2026-12-22). Every native
+  session sends `model-gateway-session` with its id. Continuation measured for Claude and Antigravity models
+  on claude-workers pull request 69: `docs/NATIVE-AGENT.md`, "Through claude-workers' gateway".
 - **Native agent permission and turn ordering** (2026-12-20). Ask events and the paused
   state are published together. A new prompt can close an ask as soon as it is shown.
   Idle is queued after the state settles, and a view no longer owns a child session.

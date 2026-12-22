@@ -375,6 +375,11 @@ struct State {
     running: bool,
     cancel: Option<CancellationToken>,
     idle_summary: CancellationToken,
+    /// The summary being written beside the conversation, automatic or asked for. A turn that starts
+    /// ends it.
+    summary_writer: Option<CancellationToken>,
+    /// Until then the gateway may still answer a request that was given up ([`crate::retry::SETTLE`]).
+    settling: Option<std::time::Instant>,
     queue: VecDeque<Submission>,
     /// The message taken from `queue` for the next turn, until that turn has it: it comes back if a
     /// fault falls in between.
@@ -412,8 +417,25 @@ impl State {
         self.switching || self.selection_invalid
     }
 
+    fn writes_summary(&self) -> bool {
+        self.summary_writer.as_ref().is_some_and(|w| !w.is_cancelled())
+    }
+
+    /// A request is given up now.
+    fn settle(&mut self) {
+        self.settling = Some(std::time::Instant::now() + crate::retry::SETTLE);
+    }
+
     /// Starts a turn: its cancel token.
     fn start(&mut self) -> CancellationToken {
+        // The conversation moves on, so the summary would be dropped. The tab's own model writes it
+        // under the conversation's name, which the gateway answers one request at a time.
+        if self.writes_summary() {
+            self.settle();
+        }
+        if let Some(writer) = self.summary_writer.take() {
+            writer.cancel();
+        }
         let cancel = CancellationToken::new();
         self.running = true;
         self.cancel = Some(cancel.clone());
@@ -1875,6 +1897,8 @@ impl Session {
             running,              // waited for: checked below
             cancel: _,            // dropped: no turn is running
             idle_summary: _,      // waited for: window waits while live.writing()
+            summary_writer: _,    // as `idle_summary`
+            settling,             // carried: the gateway knows the conversation by its name
             next: _,              // none: no turn is running or about to
             queue: _,             // dropped: no turn is running / empty at rest
             asking,               // waited for: checked below
@@ -1894,7 +1918,7 @@ impl Session {
         if self.has_active_children() {
             return Err("Wait for the subagents to finish.".into());
         }
-        let quiet = *quiet;
+        let (quiet, settling) = (*quiet, *settling);
         let shells = &self.inner.tools.context().shells;
         let mut sealed = shells.sealed.lock().unwrap();
         self.protect_key(incoming);
@@ -1922,7 +1946,11 @@ impl Session {
         // Redirect running commands on the same history file while next.state.quiet is still true
         // and source is sealed, keeping launch identity, capture references, and read offsets.
         shells.redirect_running(next.inner.tools.context(), running_shells);
-        next.inner.state.lock().unwrap().quiet = quiet;
+        {
+            let mut next = next.inner.state.lock().unwrap();
+            next.quiet = quiet;
+            next.settling = settling;
+        }
         *sealed = true;
         state.closed = true;
         self.inner.close_cancel.cancel();
@@ -2565,11 +2593,29 @@ impl Session {
         Some(message)
     }
 
-    /// An automatic idle writer can overlap a later turn. Stop cancels both,
-    /// even if a new prompt immediately reopens automatic admission.
+    /// What ends an automatic idle writer: Stop, even if a new prompt immediately reopens automatic
+    /// admission, and the next turn ([`State::start`]).
     pub fn idle_summary_cancel(&self) -> CancellationToken {
-        let state = self.inner.state.lock().unwrap();
-        if state.closed { self.inner.close_cancel.clone() } else { state.idle_summary.clone() }
+        self.summary_writer(|state| state.idle_summary.child_token())
+    }
+
+    /// What ends a compaction the user asked for: closing, and the next turn, after which it could
+    /// not be used. Not Stop.
+    pub fn asked_summary_cancel(&self) -> CancellationToken {
+        self.summary_writer(|_| self.inner.close_cancel.child_token())
+    }
+
+    fn summary_writer(&self, token: impl FnOnce(&State) -> CancellationToken) -> CancellationToken {
+        let mut state = self.inner.state.lock().unwrap();
+        if state.closed {
+            return self.inner.close_cancel.clone();
+        }
+        let writer = token(&state);
+        if state.running {
+            writer.cancel();
+        }
+        state.summary_writer = Some(writer.clone());
+        writer
     }
 
     /// Cancelled when this session closes (tab close, app exit, or replacement), so in-flight
@@ -2587,6 +2633,9 @@ impl Session {
         }
         let asking = {
             let mut state = self.inner.state.lock().unwrap();
+            if state.running || state.writes_summary() {
+                state.settle();
+            }
             std::mem::take(&mut state.idle_summary).cancel();
             if let Some(cancel) = &state.cancel {
                 cancel.cancel();
@@ -3863,12 +3912,15 @@ impl Inner {
         }));
         let retried = self.events.clone();
         let redact_retry = self.redactor();
-        let retried = Arc::new(move |mut r: crate::retry::Retry| {
-            r.error = redact_retry.debug_text(&r.error);
-            retried.push([Event::Retry(r)]);
+        let retried = Arc::new(move |mut e: Event| {
+            if let Event::Retry(r) = &mut e {
+                r.error = redact_retry.debug_text(&r.error);
+            }
+            retried.push([e]);
         });
         oi_kit_provider_types::alive::listen(answer_goes_on);
-        let run = crate::retry::telling(retried, machine.run(&self.store, &self.id, &emit));
+        let settling = self.state.lock().unwrap().settling;
+        let run = crate::retry::telling(retried, settling, machine.run(&self.store, &self.id, &emit));
         let ran = panics::caught(ANSWERING.scope(self.events.silence.clone(), run)).await;
         self.events.silence.set(None);
         drop(emit);

@@ -55,6 +55,12 @@ pub fn models_named_checked(config: &Config, named: &[String]) -> Result<ModelRe
     crate::runtime::get().block_on(models_async(config)).map(|models| ModelRead { models, fallback: false })
 }
 
+/// Whether `model`, as OpenAI lists it for a ChatGPT sign-in, takes effort `level`:
+/// `supported_reasoning_levels` holds `{"effort": "low", ...}` for each.
+fn for_sign_in(model: &Value, level: &str) -> bool {
+    model["supported_reasoning_levels"].as_array().is_some_and(|all| all.iter().any(|one| one["effort"] == level))
+}
+
 pub async fn models_async(config: &Config) -> Result<Vec<Listed>, String> {
     crate::runtime::install_crypto();
     let url = format!("{}/v1/models", crate::provider::root(&config.base_url));
@@ -112,10 +118,11 @@ pub async fn models_async(config: &Config) -> Result<Vec<Listed>, String> {
         let window = given.or_else(|| model_info_for_provider_model(catalogue, id).context_limit.map(|w| w as u64));
         let efforts = ["low", "medium", "high", "xhigh", "max"]
             .iter()
-            .filter(|level| m["capabilities"]["effort"][**level]["supported"] == true)
+            .filter(|level| m["capabilities"]["effort"][**level]["supported"] == true || for_sign_in(m, level))
             .map(|level| (*level).to_owned())
             .collect();
         // The gateway names the model's own default level, or null when it publishes none.
+        // A sign-in's `default_reasoning_level` is not that: Codex sends it, and Switch sends nothing.
         let default_effort =
             m["default_effort"].as_str().and_then(Effort::from_wire).map(|effort| effort.wire().to_owned());
         out.push(Listed { id: id.to_owned(), window, live_window: given.is_some(), efforts, default_effort });
@@ -221,8 +228,24 @@ fn request(
 
 /// An error's text without the key, in case a server echoed it.
 fn clean(config: &Config, text: &str) -> String {
+    use crate::compaction::REFUSED;
     let text = redact(config.api_key.expose(), text);
-    text.chars().take(300).collect()
+    let mut short: String = text.chars().take(300).collect();
+    // It stands at the end, and says not to send the same again.
+    if text.contains(REFUSED) && !short.contains(REFUSED) {
+        short.push_str(&format!("... ({REFUSED})"));
+    }
+    short
+}
+
+#[cfg(test)]
+#[test]
+fn a_long_error_keeps_that_it_is_not_to_be_sent_again() {
+    use crate::compaction::REFUSED;
+    let config = Config::new(crate::Format::OpenAi, "http://127.0.0.1:1", crate::Secret::new("sk-test-key-0123"), "m");
+    let long = "x".repeat(400);
+    assert!(clean(&config, &format!("{long} ({REFUSED})")).ends_with(&format!("({REFUSED})")));
+    assert_eq!(clean(&config, &long).len(), 300);
 }
 
 pub(crate) fn redact(key: &str, text: &str) -> String {

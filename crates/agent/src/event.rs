@@ -1,6 +1,6 @@
 //! What a session tells the window. Plain data: no tokio or oi-kit type crosses into the GUI.
 
-use oi_kit_provider_types::conversation::message::{Message, MessageContent, MessageErrorKind};
+use oi_kit_provider_types::conversation::message::{BUSY, Message, MessageContent, MessageErrorKind};
 use oi_kit_provider_types::conversation::token_usage::ProviderUsage;
 use rmcp::model::Role;
 
@@ -30,6 +30,9 @@ pub enum Event {
     Warning(String),
     /// A model call failed and is made again ([`crate::retry::listen`]).
     Retry(crate::retry::Retry),
+    /// The gateway is busy: the model call waits this long and is made again.
+    /// `None` once it was taken.
+    Busy(Option<std::time::Duration>),
     /// A call that would have asked was declined, where nobody answers (`Config::unattended`).
     /// `parent` is the Task call of the subagent that made it.
     Declined { id: String, name: String, input: serde_json::Value, parent: Option<String> },
@@ -211,6 +214,7 @@ pub(crate) fn end_of(last: Option<&Message>) -> End {
         MessageErrorKind::Authentication => Failure::Auth,
         MessageErrorKind::ContextLengthExceeded => Failure::ContextFull,
         MessageErrorKind::CreditsExhausted | MessageErrorKind::ResourceExhausted => Failure::Exhausted,
+        MessageErrorKind::Other if text.starts_with(BUSY) => Failure::Other,
         // oi-kit gives a 429 that outlasted its retries no kind of its own; its text names it.
         MessageErrorKind::Other if text.contains("Rate limit exceeded") => Failure::Exhausted,
         MessageErrorKind::Other => Failure::Other,

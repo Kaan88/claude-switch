@@ -55,7 +55,10 @@ const NOT_SAVED: &str = "Not saved: what the model wrote is still on screen; cop
 pub enum CompactionOutcome {
     Applied,
     Discarded,
-    Failed,
+    /// `refused`: by the service, for good.
+    Failed {
+        refused: bool,
+    },
 }
 pub const ENDPOINT_CHANGED: &str =
     "This tab's endpoint changed. Choose a model again or restore the endpoint in Settings.";
@@ -552,6 +555,10 @@ struct Inner {
     viewing: Option<String>,
     /// The subagent and its conversation's version the items were built from.
     child_built: Option<(String, u64)>,
+    /// How long the turn's model call waits for a busy gateway.
+    busy: Option<Duration>,
+    /// The notice a failed turn left: the next answer takes it away.
+    failure_notice: Option<String>,
     /// An undo asked for while a turn ran: staged once the turn is over.
     pending_undo: Option<(String, bool)>,
     mask_revision: usize,
@@ -789,6 +796,8 @@ impl NativePort {
             mcp_waiting: Vec::new(),
             viewing: None,
             child_built: None,
+            busy: None,
+            failure_notice: None,
             custom: Vec::new(),
             home,
             page: PAGE_PROMPTS,
@@ -1473,6 +1482,7 @@ impl Inner {
             self.status.panels.children = Arc::new(rows);
             self.status_changed = true;
         }
+        self.say_busy();
         // Asks of children that no longer wait go; new ones come.
         let own = self.session.id().to_owned();
         let waiting: Vec<(String, String)> =
@@ -1942,7 +1952,42 @@ impl Inner {
         self.turn_event(e, loss);
     }
 
+    /// The model answered: what the last failure said no longer holds.
+    fn answers_again(&mut self) {
+        if let Some(said) = self.failure_notice.take()
+            && self.status.notice.as_ref() == Some(&said)
+        {
+            self.status.notice = None;
+            self.status_changed = true;
+        }
+        let mut limit = self.meter.limit.lock().unwrap();
+        if limit.waiting() {
+            limit.clear();
+        }
+    }
+
+    /// The line about a busy gateway, for the turn's own call or else a subagent's.
+    fn say_busy(&mut self) {
+        let child = || self.session.children().iter().filter_map(|c| c.busy).min();
+        let line = match self.busy {
+            Some(wait) => Some(format!("The gateway is busy. Trying again in {} s.", wait.as_secs().max(1))),
+            None => child()
+                .map(|wait| format!("The gateway is busy. A subagent tries again in {} s.", wait.as_secs().max(1))),
+        };
+        if self.status.native_busy != line {
+            self.status.native_busy = line;
+            self.status_changed = true;
+        }
+    }
+
     fn turn_event(&mut self, e: Event, loss: Option<claude_switch_agent::session::TurnLoss>) {
+        if matches!(e, Event::Text { .. } | Event::Reasoning { .. } | Event::ToolCall { .. } | Event::Idle(End::Done)) {
+            self.answers_again();
+        }
+        if let Event::Busy(_) | Event::Idle(_) = e {
+            self.busy = if let Event::Busy(wait) = e { wait } else { None };
+            self.say_busy();
+        }
         match e {
             Event::Text { message, text } => self.stream(message, text, false),
             Event::Reasoning { message, text } => self.stream(message, text, true),
@@ -2032,6 +2077,7 @@ impl Inner {
             Event::Shells => self.shells(),
             Event::Woke => self.start_turn(),
             Event::Mcp => self.mcp_panel(),
+            Event::Busy(_) => {}
             Event::Title(title) => {
                 self.status.title = Some(self.session.mask_text(&title));
                 self.status_changed = true;
@@ -2104,6 +2150,8 @@ impl Inner {
                 };
                 if let Some(reason) = &reason {
                     self.notice(reason);
+                    // A full conversation stays full until it is compacted.
+                    self.failure_notice = self.status.notice.clone().filter(|_| reason != CONTEXT_FULL);
                 }
                 if !unsaved.is_empty() {
                     let pieces = unsaved;
@@ -2165,6 +2213,11 @@ impl Inner {
                 }
                 self.session.compact_written(&summary, basis)
             }
+            // Ended by Stop or by a message sent meanwhile: nothing failed.
+            Err(why) if quiet && why.ends_with(": Stopped.") => return CompactionOutcome::Discarded,
+            Err(why) if why.ends_with(": Stopped.") => {
+                Err("The conversation was not compacted: it moved on while the summary was written.".into())
+            }
             Err(why) => Err(why),
         };
         match applied {
@@ -2189,7 +2242,7 @@ impl Inner {
                 } else {
                     self.notice(&why);
                 }
-                CompactionOutcome::Failed
+                CompactionOutcome::Failed { refused: why.contains(claude_switch_agent::compaction::REFUSED) }
             }
         }
     }
