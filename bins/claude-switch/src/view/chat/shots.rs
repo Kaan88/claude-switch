@@ -447,12 +447,14 @@ fn shot(state: &str, dark: bool, size: Size) -> Bitmap {
             assert!(pane(&mut st, id).chat.question.prompt_answers());
             (demo, st, later)
         }
-        "denied-under-card" => {
+        "denied-under-card" | "run-anyway" | "run-anyway-unknown" => {
             // A call denied earlier in the turn, and now a permission card holds the card's place.
             use claude_switch_core::transcript::{Denial, DenialKind, Item, ItemId};
             let demo = Transcript::new_showcase(Some(BENCH)).unwrap();
             let (mut st, id) = shots::chat_window(dark, &demo);
-            shots::running(&mut st, id, "Waiting for your approval");
+            if state == "denied-under-card" {
+                shots::running(&mut st, id, "Waiting for your approval");
+            }
             let pane = pane(&mut st, id);
             let at = pane.model.chat.prompt.unwrap() + 1;
             let denial = Denial {
@@ -474,7 +476,16 @@ fn shot(state: &str, dark: bool, size: Size) -> Bitmap {
                 card: Some(ToolCard::Shell { command: "rm -rf target/bench-old".into(), result: vec![] }),
             };
             pane.model.items.insert(ItemId { offset: at, block: 0 }, Item { kind, timestamp: None });
-            let later = shots::show(&mut st, id, shots::PERMISSION, now);
+            // Written from Claude Code's documentation, not recorded (`question::run_anyway`).
+            use crate::view::chat::question::run_anyway::tests::prompt_for;
+            let screen = match state {
+                "run-anyway" => {
+                    prompt_for("rm -rf target/bench-old", "ctrl+x y to always allow · ctrl+x o to allow once")
+                }
+                "run-anyway-unknown" => prompt_for("rm -rf target/bench-old", "ctrl+x y to allow"),
+                _ => shots::PERMISSION.to_owned(),
+            };
+            let later = shots::show(&mut st, id, &screen, now);
             (demo, st, later)
         }
         // A card read from the screen alone over the showcase: a form's question, a plain menu, a
@@ -835,6 +846,8 @@ fn chat_shots() {
         "panes-asking",
         "blocked-reason",
         "blocked-marked",
+        "run-anyway",
+        "run-anyway-unknown",
     ];
     for (n, state) in states.into_iter().enumerate().filter(|(_, state)| want(state)) {
         let sizes = match state {

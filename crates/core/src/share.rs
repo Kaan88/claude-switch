@@ -8,12 +8,16 @@ use crate::{Account, Refusal, Roots};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-/// The names shared by link, in order: `projects`, `skills`, `agents`, `plugins`, `mcp-servers`
-/// (folders), `CLAUDE.md`, `keybindings.json` (files). `settings.json` is not among them: Claude
+/// The names shared by link, in order: `projects`, `skills`, `agents`, `plugins`, `mcp-servers`,
+/// `rules` (folders), `CLAUDE.md`, `keybindings.json` (files). `settings.json` is not among them: Claude
 /// Code saves it as a new file, which breaks a hard link, so it is copied instead
 /// ([`crate::settings_sync`]).
-pub const SHARED: [&str; 7] =
-    ["projects", "skills", "agents", "plugins", "mcp-servers", "CLAUDE.md", "keybindings.json"];
+pub const SHARED: [&str; 8] =
+    ["projects", "skills", "agents", "plugins", "mcp-servers", "rules", "CLAUDE.md", "keybindings.json"];
+
+/// The instructions among them. Since Claude Code 2.1.347 an account with a folder of its own reads
+/// the first account's only through these, so a broken link leaves its sessions without them.
+pub const INSTRUCTIONS: [&str; 2] = ["rules", "CLAUDE.md"];
 
 /// How one shared name stands in an account's CLI folder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +103,12 @@ fn state_of(source: &Path, target: &Path) -> LinkState {
     }
 }
 
+/// The account's own `CLAUDE.md` brings in the first account's with the line Claude Code documents
+/// for it, which does what the link does.
+fn imports_instructions(target: &Path) -> bool {
+    std::fs::read_to_string(target).is_ok_and(|text| text.lines().any(|line| line.trim() == "@~/.claude/CLAUDE.md"))
+}
+
 /// How each shared name stands for the account. For the first account every row is `Linked`.
 pub fn status(roots: &Roots, account: &Account) -> Vec<ShareState> {
     let primary = roots.primary_cli_dir();
@@ -106,10 +116,14 @@ pub fn status(roots: &Roots, account: &Account) -> Vec<ShareState> {
         .iter()
         .map(|&name| ShareState {
             name,
-            state: if account.primary {
-                LinkState::Linked
-            } else {
-                state_of(&primary.join(name), &account.cli_dir.join(name))
+            state: match () {
+                _ if account.primary => LinkState::Linked,
+                _ => match state_of(&primary.join(name), &account.cli_dir.join(name)) {
+                    LinkState::Conflict if name == "CLAUDE.md" && imports_instructions(&account.cli_dir.join(name)) => {
+                        LinkState::Linked
+                    }
+                    state => state,
+                },
             },
         })
         .collect()
@@ -331,6 +345,7 @@ mod tests {
                 ("agents", LinkState::Conflict),
                 ("plugins", LinkState::NoSource),
                 ("mcp-servers", LinkState::NoSource),
+                ("rules", LinkState::NoSource),
                 ("CLAUDE.md", LinkState::Conflict),
                 ("keybindings.json", LinkState::Missing),
             ]
@@ -353,6 +368,37 @@ mod tests {
         assert!(!work.cli_dir.join("settings.json").exists());
         // Doing it again changes nothing.
         assert_eq!(states(&apply(&roots, &work).unwrap()), expected);
+    }
+
+    #[test]
+    fn rules_are_linked_and_a_link_that_no_longer_leads_there_is_a_conflict() {
+        let t = TempDir::new("sh-rules");
+        let roots = t.roots();
+        let p = roots.primary_cli_dir();
+        put(&p.join("rules").join("style.md"), "short words");
+        put(&p.join("CLAUDE.md"), "primary notes");
+        let work = further(&roots, "work", "Work");
+        let instructions = || {
+            let rows = status(&roots, &work);
+            INSTRUCTIONS.map(|name| rows.iter().find(|row| row.name == name).unwrap().state)
+        };
+        apply(&roots, &work).unwrap();
+        assert_eq!(instructions(), [LinkState::Linked; 2]);
+        assert_eq!(std::fs::read_to_string(work.cli_dir.join("rules").join("style.md")).unwrap(), "short words");
+        // Saved as a new file by a program, and a folder put in the link's place.
+        std::fs::remove_file(work.cli_dir.join("CLAUDE.md")).unwrap();
+        put(&work.cli_dir.join("CLAUDE.md"), "primary notes, edited");
+        #[cfg(windows)]
+        std::fs::remove_dir(work.cli_dir.join("rules")).unwrap();
+        #[cfg(not(windows))]
+        std::fs::remove_file(work.cli_dir.join("rules")).unwrap();
+        put(&work.cli_dir.join("rules").join("own.md"), "own");
+        assert_eq!(instructions(), [LinkState::Conflict; 2]);
+        apply(&roots, &work).unwrap();
+        assert_eq!(instructions(), [LinkState::Conflict; 2], "the account's own is never replaced");
+        // The documented line in a CLAUDE.md of its own does what the link does.
+        put(&work.cli_dir.join("CLAUDE.md"), "@~/.claude/CLAUDE.md\nand mine");
+        assert_eq!(instructions(), [LinkState::Conflict, LinkState::Linked]);
     }
 
     #[test]

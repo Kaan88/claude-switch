@@ -30,6 +30,7 @@ const CLI_COMMANDS: &[&str] = &[
     "background",
     "branch",
     "cd",
+    "changelog",
     "chrome",
     "clear",
     "color",

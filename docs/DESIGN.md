@@ -161,7 +161,7 @@ A further account **shares** with the first, so nothing has to be kept in step b
 
 - linked into its CLI folder (directory junctions or hard links):
   `projects` (transcripts and memory), `skills`, `agents`, `plugins`, `mcp-servers`,
-  `CLAUDE.md`, `keybindings.json`;
+  `rules`, `CLAUDE.md`, `keybindings.json`;
 - copied: `settings.json` and a few `/config` choices of `.claude.json`, by the settings sync
   (`settings_sync`), since Claude Code saves `settings.json` as a new file, which breaks a link;
 - the user-scope `mcpServers` of `.claude.json`: shared by the settings sync below. A launch can

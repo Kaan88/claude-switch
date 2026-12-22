@@ -178,11 +178,18 @@ struct Signals<'a> {
     typed: bool,
     /// The screen shows the CLI's input at rest (empty or not): quiet, with no working line.
     resting: bool,
+    /// Claude waits for a Code Mode script of its own, and no dialog has the input box's place.
+    polling: bool,
 }
 
 /// The CLI's live input box is on the screen: no prompt or menu has its place.
 pub(crate) fn input_box_shown(screen: &mdshared_term::Screen) -> bool {
     question::screens::input_box(screen).is_some()
+}
+
+/// Claude Code asks whether to run a call that auto mode blocked (`question::run_anyway`).
+pub(crate) fn run_anyway_waits(screen: &mdshared_term::Screen) -> bool {
+    question::run_anyway::waits(screen)
 }
 
 fn assess(s: Signals<'_>) -> (Gate, Option<Reason>) {
@@ -208,7 +215,7 @@ fn assess(s: Signals<'_>) -> (Gate, Option<Reason>) {
     // then shows something Chat has no card for.
     let silent_tool = s.pending_for.is_some_and(|age| age >= TOOL_WAIT) && s.quiet_for >= QUIET;
     let silent_turn = s.fresh && s.phase == Some(ChatPhase::Active) && s.quiet_for >= TOOL_WAIT && !s.typed;
-    if (silent_tool || silent_turn) && !s.working {
+    if (silent_tool || silent_turn) && !s.working && !s.polling {
         return (Gate::Check, Some(Reason::Tool));
     }
     // OSC title strings are not a protocol. Only an explicit busy label is a veto; no
@@ -1050,6 +1057,7 @@ impl Chat {
         let first = self.first_send_open(info);
         // A call the screen showed to be over waits for nothing.
         let pending = self.pending_call(info, &term.screen);
+        let polling = info.polling && input_box_shown(&term.screen);
         let mut decision = assess(Signals {
             phase: if first { Some(ChatPhase::EndTurn) } else { info.latest.map(|(_, phase)| phase) },
             fresh: self.fresh || first,
@@ -1069,9 +1077,11 @@ impl Chat {
             working: !self.demo && submission::screen::working(&term.screen),
             typed: self.demo || submission::screen::prompt(&term.screen).is_some_and(|text| !text.is_empty()),
             resting: self.screen_resting(term, now),
+            polling,
         });
         if self.reason == Some(Reason::Tool)
             && self.pending.is_some()
+            && !polling
             && !self.call_is_over(info, &term.screen)
             && decision.1.is_none()
             && decision.0 != Gate::Ready

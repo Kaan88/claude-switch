@@ -451,6 +451,27 @@ fn sessions_started(roots: &Roots, config: &Config, s: &Session, account: &str) 
 }
 
 #[test]
+fn only_a_launch_that_continues_a_code_mode_session_turns_code_mode_on() {
+    let t = TempDir::new("lau-code-mode");
+    let (roots, config) = setup(&t);
+    let mut s = session(&t.0);
+    s.file = roots.primary_cli_dir().join("projects").join("C--x").join(format!("{ID}.jsonl"));
+    let on = |launch: &Launch| launch.env.get("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE").cloned();
+    put(&s.file, "{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n");
+    for account in ["main", "work"] {
+        assert!(sessions_started(&roots, &config, &s, account).iter().all(|launch| on(launch).is_none()));
+    }
+    put(&s.file, "{\"type\":\"repl-mode\",\"replMode\":true}\n{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n");
+    for account in ["main", "work"] {
+        let set: Vec<_> = sessions_started(&roots, &config, &s, account).iter().map(on).collect();
+        // New, resume, copy, branch.
+        assert_eq!(set, [None, Some("1".into()), Some("1".into()), Some("1".into())], "{account}");
+        let desktop = resume(&roots, &config, &s, account, App::Desktop, &[]).unwrap_err();
+        assert!(matches!(&desktop, Refusal::Invalid(why) if why.contains("Code Mode")), "{account}: {desktop:?}");
+    }
+}
+
+#[test]
 fn a_linked_further_account_is_told_where_its_memory_is_however_a_session_starts() {
     let t = TempDir::new("lau-memory");
     let (roots, mut config) = setup(&t);

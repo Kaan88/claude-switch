@@ -45,6 +45,8 @@ pub struct ChatInfo {
     /// The transcript's local `/clear` command, which Claude Code can write into the new session.
     pub local_clear: Option<u64>,
     pub pending: Option<u64>,
+    /// A Code Mode script runs in the background and Claude waits for it (`Poll`), not for the user.
+    pub polling: bool,
     pub model: Option<String>,
     pub context: Option<u64>,
     /// Epoch milliseconds of the newest assistant record that carried usage or model.
@@ -503,6 +505,7 @@ fn preview(value: Option<&Value>) -> Option<String> {
 const MAX_QUESTIONS: usize = 4;
 /// A plan longer than this is cut for the conversation; the terminal shows it whole.
 const MAX_PLAN: usize = 20_000;
+const MAX_SCRIPT: usize = 4_000;
 const MAX_OPTIONS: usize = 8;
 const MAX_QUESTION_TEXT: usize = 2000;
 
@@ -579,6 +582,8 @@ impl ToolCard {
             "Bash" | "PowerShell" => {
                 Some(Self::Shell { command: short(input["command"].as_str()?, 500), result: Vec::new() })
             }
+            // Code Mode: the script, folded like a command. Its calls have rows of their own.
+            "REPL" => Some(Self::Shell { command: short(input["code"].as_str()?, MAX_SCRIPT), result: Vec::new() }),
             "AskUserQuestion" => {
                 let questions = input["questions"].as_array()?;
                 (!questions.is_empty() && questions.len() <= MAX_QUESTIONS).then_some(())?;
