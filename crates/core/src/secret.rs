@@ -148,7 +148,12 @@ pub fn remove_long(roots: &crate::Roots, name: &str) -> io::Result<()> {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-mod imp {
+use file as imp;
+
+/// The store in a file of the user's own: Linux's, and on macOS that of a test whose home has no
+/// login keychain.
+#[cfg(any(all(unix, not(target_os = "macos")), all(target_os = "macos", any(test, feature = "test-support"))))]
+mod file {
     use std::collections::BTreeMap;
     use std::io;
     use std::path::PathBuf;
@@ -192,6 +197,14 @@ mod imp {
 
     const ACCOUNT: &str = "claude-switch";
 
+    /// A test's disposable home has no login keychain, and `security` then waits for someone to
+    /// make one. Such a test keeps its keys in the file store.
+    #[cfg(any(test, feature = "test-support"))]
+    fn no_login_keychain() -> bool {
+        std::env::var_os("HOME")
+            .is_none_or(|home| !std::path::Path::new(&home).join("Library/Keychains/login.keychain-db").exists())
+    }
+
     /// `security` in interactive mode, the command fed on standard input so the key is not on a
     /// command line other processes can read.
     fn interactive(line: &str) -> io::Result<std::process::Output> {
@@ -210,6 +223,10 @@ mod imp {
     }
 
     pub fn save(_roots: &crate::Roots, target: &str, key: &str) -> io::Result<()> {
+        #[cfg(any(test, feature = "test-support"))]
+        if no_login_keychain() {
+            return super::file::save(_roots, target, key);
+        }
         let line = format!("add-generic-password -U -a {} -s {} -w {}\n", quote(ACCOUNT), quote(target), quote(key));
         let out = interactive(&line)?;
         if out.status.success() && out.stderr.is_empty() {
@@ -220,6 +237,10 @@ mod imp {
     }
 
     pub fn read(_roots: &crate::Roots, target: &str) -> io::Result<Option<String>> {
+        #[cfg(any(test, feature = "test-support"))]
+        if no_login_keychain() {
+            return super::file::read(_roots, target);
+        }
         let out = Command::new("/usr/bin/security")
             .args(["find-generic-password", "-a", ACCOUNT, "-s", target, "-w"])
             .stdin(Stdio::null())
@@ -233,6 +254,10 @@ mod imp {
     }
 
     pub fn remove(_roots: &crate::Roots, target: &str) -> io::Result<()> {
+        #[cfg(any(test, feature = "test-support"))]
+        if no_login_keychain() {
+            return super::file::remove(_roots, target);
+        }
         let out = Command::new("/usr/bin/security")
             .args(["delete-generic-password", "-a", ACCOUNT, "-s", target])
             .stdin(Stdio::null())
