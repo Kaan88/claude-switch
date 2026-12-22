@@ -157,6 +157,18 @@ pub fn current(notes: &[&str]) -> std::ops::Range<usize> {
     notes.iter().rposition(|note| note.len() * 2 >= longest).unwrap_or(0)..notes.len()
 }
 
+/// The note after `new` came in on top of `was`: `new` alone where it is complete ([`current`]),
+/// else `was` with `new` under it.
+pub fn add_note(was: &str, new: &str) -> String {
+    const SINCE: &str = "\n\n**Changed since:**\n\n";
+    let new = new.trim();
+    if was.contains(new) {
+        return was.to_owned();
+    }
+    let complete = was.split(SINCE).next().unwrap_or(was);
+    if new.len() * 2 >= complete.len() { new.to_owned() } else { format!("{was}{SINCE}{new}") }
+}
+
 /// The rollover's first message: the agent's own note (labelled as such and unverified) above the
 /// generated handover, and one closing line to check the state and go on. Without a note the
 /// handover goes as it is: no automatic continue (owner, 2026-12-01).

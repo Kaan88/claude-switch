@@ -6,6 +6,9 @@
 //! `/clear` costs nothing and is not lost. A new summary is written only when there is none, when
 //! too much came in for the old one, or when Claude Code replaced the conversation, with growing
 //! pauses ([`paid_pause`]). At the hard limit the last summary goes, whatever came in.
+//!
+//! The first one is written ahead ([`Ahead`]), once the context is near its point and while the
+//! chat works on, so that the handover itself is a matter of seconds.
 use super::*;
 use claude_switch_core::compact::{Finished, Handover};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,10 +17,12 @@ const PAID_PAUSE: Duration = Duration::from_secs(2 * 60);
 const PAID_PAUSE_MAX: Duration = Duration::from_secs(60 * 60);
 /// What may come in after a summary before it is written anew: one part of a summary.
 const ADDED: usize = compact::PART_CHARS;
-/// The recent messages kept word for word beside a summary, at least and at most (tokens).
+/// The recent messages kept word for word beside a summary, at least and at most (tokens; the
+/// most is a native chat's, `compaction::recent_tokens`).
 const RECENT_MIN: usize = 2_000;
-const RECENT: usize = 6_000;
-/// The whole text stays below what is pasted rather than read from its file.
+const RECENT: usize = 15_000;
+/// The whole text stays below what is pasted rather than read from its file
+/// (`compact_open::IN_PLACE_INLINE`), unless what came in since alone is more.
 const ROOM: usize = 96_000;
 /// After this many failures at the hard limit the agent's own note goes without a summary.
 const FAILURES: u32 = 3;
@@ -31,6 +36,7 @@ pub(crate) const WENT_ON: &str = "the chat went on; what came in is added at its
 const OUTGROWN: &str = "too much came in since the summary; a new one is written after a pause";
 const REPLACED: &str = "Claude Code compacted the chat since the summary; a new one is written after a pause";
 const FAILED: &str = "the summary could not be written; Switch tries again after a pause";
+const WRITING: &str = "its summary is being written";
 
 /// The wait after the `n`th summary paid for (from 1) before the next: 2 minutes, doubling to an
 /// hour. A chat whose handover never lands costs at most five summaries in its first hour (at 0,
@@ -100,9 +106,17 @@ impl Landing {
         }
     }
 
-    fn paid(&mut self, now: Instant) {
+    /// A summary was asked for, whatever became of it.
+    pub fn paid(&mut self, now: Instant) {
         self.paid += 1;
         self.until = Some(now + paid_pause(self.paid));
+    }
+
+    /// A try was cancelled: what it asked for counts all the same.
+    pub fn cancelled(&mut self, paid: &AtomicBool) {
+        if paid.load(Ordering::Relaxed) {
+            self.paid(Instant::now());
+        }
     }
 }
 
@@ -190,6 +204,35 @@ fn land(brief: &Brief, finished: &Finished, any: bool, cancelled: &dyn Fn() -> b
     Ok(Land::Ready(Done { text, stamp: sampled, finished: Some(finished.clone()), fell_back: None }))
 }
 
+/// A new summary of the transcript as far as it can be read now, kept on disk. The chat may work
+/// on meanwhile: what it writes after that is added by [`land`]. `None`: read in the middle of a
+/// record, tried again at no cost.
+fn summarize(
+    brief: &Brief,
+    roots: Option<&Roots>,
+    write: impl FnOnce(Handover) -> Result<String, String>,
+    paid: &AtomicBool,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<Finished>, String> {
+    let file = &brief.session.file;
+    let data = Handover::read_cancel(brief.session.clone(), brief.name.clone(), cancelled)
+        .map_err(|e| format!("Could not read the transcript: {e}"))?
+        .with_goal(brief.goal.as_deref());
+    let basis = data.basis();
+    if !whole(file, basis) {
+        return Ok(None);
+    }
+    paid.store(true, Ordering::Relaxed);
+    let body = write(data)?;
+    let finished = Finished::new(&brief.session.id, file, basis, body, brief.note.clone())
+        .map_err(|e| format!("The transcript changed under the summary: {e}"))?;
+    if let Some(roots) = roots {
+        // Only a restart or a crash needs the file; without it the summary is written again.
+        let _ = finished.save(roots);
+    }
+    Ok(Some(finished))
+}
+
 /// One try, off the window's thread: the kept summary with what came in since, else a new one
 /// from `write`, else (at the hard limit, or when the writer fails) whatever there is.
 pub(super) fn make(
@@ -220,18 +263,12 @@ pub(super) fn make(
     if !brief.may_pay {
         return Ok(End::Later(why.unwrap_or(FAILED)));
     }
-    let Some((data, sampled)) = read(brief, cancelled)? else { return Ok(End::Moved(kept)) };
-    paid.store(true, Ordering::Relaxed);
-    let failure = match write(data) {
-        Ok(body) => {
-            let finished = Finished::new(&brief.session.id, file, sampled.1, body, brief.note.clone())
-                .map_err(|e| format!("The transcript changed under the summary: {e}"))?;
-            if let Some(roots) = roots {
-                // Only a restart or a crash needs the file; without it the summary is written again.
-                let _ = finished.save(roots);
-            }
-            return Ok(match land(brief, &finished, true, cancelled)? {
-                Land::Ready(done) => End::Ready(Box::new(done)),
+    let failure = match summarize(brief, roots, write, paid, cancelled) {
+        Ok(None) => return Ok(End::Moved(kept)),
+        Ok(Some(finished)) => {
+            return Ok(match land(brief, &finished, true, cancelled) {
+                Ok(Land::Ready(done)) => End::Ready(Box::new(done)),
+                // Paid for: it stays for the next try, whatever kept this one.
                 _ => End::Moved(Some(finished)),
             });
         }
@@ -245,6 +282,7 @@ pub(super) fn make(
     let last = match kept {
         Some(finished) => finished,
         None if brief.hard && brief.note.is_some() && brief.failed + 1 >= FAILURES => {
+            let Some((_, sampled)) = read(brief, cancelled)? else { return Ok(End::Moved(None)) };
             Finished::new(&brief.session.id, file, sampled.1, compact::THIN_SUMMARY.into(), brief.note.clone())
                 .map_err(|e| format!("{failure} ({e})"))?
         }
@@ -257,6 +295,15 @@ pub(super) fn make(
     }
 }
 
+/// A summary being written ahead of its handover.
+pub(super) struct Ahead {
+    pub tab: u64,
+    pub session: String,
+    pub job: Job<Result<Option<Finished>, String>>,
+    pub paid: Arc<AtomicBool>,
+    pub fell_back: Fallback,
+}
+
 impl TabAuto {
     /// Why the handover of `session` that is due has not continued yet, for the tab's mark.
     pub(super) fn landing_status(&self, session: Option<&str>) -> Option<(&'static str, &'static str)> {
@@ -265,15 +312,16 @@ impl TabAuto {
     }
 
     /// The summary kept on disk for `session` (Switch was restarted since), looked for once, with
-    /// the note it was made with: the agent is not asked for another one.
-    pub(super) fn recall_finished(&mut self, roots: &Roots, session: &str, prompt: Option<u64>) {
+    /// the note it was made with when the handover is due (`due`): the agent is not asked for
+    /// another one. Below its point a session only reopened is not handed over for an old note.
+    pub(super) fn recall_finished(&mut self, roots: &Roots, session: &str, prompt: Option<u64>, due: bool) {
         let landing = self.landing.of(session);
         if std::mem::replace(&mut landing.looked, true) || landing.finished.is_some() {
             return;
         }
         let Some(finished) = Finished::load(roots, session) else { return };
         // A message of the user's since then: the note is old, the summary with it added is not.
-        if self.note.is_none() && finished.note.is_some() && prompt.is_none_or(|at| at < finished.basis) {
+        if due && self.note.is_none() && finished.note.is_some() && prompt.is_none_or(|at| at < finished.basis) {
             self.note = Some(Note::Ready { session: session.to_owned(), note: finished.note.clone(), elapsed: None });
             self.note_turn = Some(finished.basis);
         }
@@ -284,12 +332,91 @@ impl TabAuto {
 impl AppState {
     /// Whether a try for `session` may start; if not, it is looked at again at the next poll.
     pub(super) fn landing_due(&mut self, tab: u64, session: &str, now: Instant) -> bool {
+        let writing = self.compact.auto.ahead.as_ref().is_some_and(|a| a.session.eq_ignore_ascii_case(session));
         let Some(t) = self.tabs.get_mut(tab) else { return false };
-        let due = t.auto.landing.of(session).due(now);
+        let landing = t.auto.landing.of(session);
+        if writing {
+            landing.why = Some(WRITING);
+        }
+        let due = !writing && landing.due(now);
         if !due {
             t.auto.stamp = None;
         }
         due
+    }
+
+    /// Writes the summary of a session near its handover point while the chat works on, once: it
+    /// is one of the summaries [`paid_pause`] counts. One is written at a time.
+    pub(super) fn write_ahead(&mut self, tab: u64, session: &str, now: Instant) {
+        if self.compact.auto.ahead.is_some() || self.compact.auto.making.is_some() {
+            return;
+        }
+        let busy = self.compact.jobs.of(session).is_some() || self.handover_continuing(session).is_some();
+        let Source::Real(roots) = &self.source else { return };
+        let roots = roots.clone();
+        let Some(t) = self.tabs.get_mut(tab).filter(|_| !busy) else { return };
+        let landing = t.auto.landing.of(session);
+        if landing.finished.is_some() || !landing.due(now) {
+            return;
+        }
+        let Some(account) = t.account.clone() else { return };
+        let Some(source) = self.by_id.get(session).and_then(|&i| self.sessions.get(i)).cloned() else { return };
+        let name = self.title_of(&source).to_owned();
+        let goal = self.marks.goal(session).map(str::to_owned);
+        let (writer, fell_back) = self.summary_writer(&roots, &account);
+        let Some(t) = self.tabs.get_mut(tab) else { return };
+        let brief = t.auto.landing.of(session).brief(source, name, goal, None, false);
+        let paid = Arc::new(AtomicBool::new(false));
+        let paying = paid.clone();
+        let job = Job::start(self.wake_fn(), move |cancel, _| {
+            let cancelled = || cancel.cancelled();
+            summarize(&brief, Some(&roots), |data| writer(data, &cancelled), &paying, &cancelled)
+        });
+        if let Ok(job) = job {
+            self.compact.auto.ahead = Some(Ahead { tab, session: session.to_owned(), job, paid, fell_back });
+        }
+    }
+
+    /// The summary written ahead, once it is finished: kept for the handover.
+    pub(super) fn take_ahead(&mut self, now: Instant) {
+        let Some(Ahead { tab, session, job, paid, fell_back }) =
+            self.compact.auto.ahead.take_if(|ahead| !ahead.job.running())
+        else {
+            return;
+        };
+        self.say_fell_back(&fell_back);
+        let end = job.take().unwrap_or_else(|| Err("The handover worker stopped.".into()));
+        // A closed tab, or one that went on elsewhere: the file is there if the session comes back.
+        let Some(t) = self.tabs.get_mut(tab).filter(|t| t.resume_id.as_deref() == Some(session.as_str())) else {
+            return;
+        };
+        t.auto.stamp = None;
+        let landing = t.auto.landing.of(&session);
+        if paid.load(Ordering::Relaxed) {
+            landing.paid(now);
+        }
+        landing.why = None;
+        match end {
+            Ok(Some(finished)) => landing.finished = Some(finished),
+            Ok(None) => {}
+            // Said to the user only if it is still so when the handover is due.
+            Err(why) => {
+                landing.why = Some(FAILED);
+                self.log_not_landed(tab, &session, &format!("written ahead: {why}"), now);
+            }
+        }
+    }
+
+    /// The summary written ahead for `session` or `tab` is of no use any more.
+    pub(super) fn cancel_ahead(&mut self, tab: Option<u64>, session: Option<&str>) {
+        let of = |a: &mut Ahead| {
+            tab == Some(a.tab) || session.is_some_and(|session| session.eq_ignore_ascii_case(&a.session))
+        };
+        let Some(ahead) = self.compact.auto.ahead.take_if(of) else { return };
+        ahead.job.cancel();
+        if let Some(t) = self.tabs.get_mut(ahead.tab) {
+            t.auto.landing.of(&ahead.session).cancelled(&ahead.paid);
+        }
     }
 
     /// The try for `session` did not continue: said on the tab and in the start log, and tried
@@ -304,14 +431,18 @@ impl AppState {
         self.auto_retry(tab, session);
     }
 
+    /// Why the handover did not go on, in the start log; also for a tab closed meanwhile.
     pub(crate) fn log_not_landed(&mut self, tab: u64, session: &str, why: &str, now: Instant) {
-        let Some(t) = self.tabs.get_mut(tab) else { return };
-        let landing = t.auto.landing.of(session);
-        if landing.logged.as_ref().is_some_and(|(was, at)| was == why && now < *at + LOG_AGAIN) {
-            return;
+        let mut state = (0, false);
+        if let Some(t) = self.tabs.get_mut(tab) {
+            let landing = t.auto.landing.of(session);
+            if landing.logged.as_ref().is_some_and(|(was, at)| was == why && now < *at + LOG_AGAIN) {
+                return;
+            }
+            landing.logged = Some((why.to_owned(), now));
+            state = (landing.paid, landing.finished.is_some());
         }
-        landing.logged = Some((why.to_owned(), now));
-        let (paid, kept) = (landing.paid, landing.finished.is_some());
+        let (paid, kept) = state;
         if let Source::Real(roots) = &self.source {
             // An error text of the writer's: one line, and no more than says what failed.
             let why: String = why.chars().map(|c| if c.is_control() { ' ' } else { c }).take(300).collect();
@@ -500,6 +631,30 @@ mod tests {
     }
 
     #[test]
+    fn a_summary_written_while_the_turn_runs_on_is_there_when_the_handover_is_due() {
+        let (root, mut brief) = chat("ahead");
+        let paid = AtomicBool::new(false);
+        brief.note = None;
+        let write = |_: Handover| {
+            answer(&brief, "Step two is done.");
+            Ok("## Goal\n\n> Ship it.".to_owned())
+        };
+        let finished = summarize(&brief, None, write, &paid, &|| false).unwrap();
+        assert!(finished.is_some() && paid.load(Ordering::Relaxed));
+        // In the middle of a record nothing is asked for.
+        let text = std::fs::read(&brief.session.file).unwrap();
+        std::fs::write(&brief.session.file, [text.as_slice(), b"{\"type\":\"us"].concat()).unwrap();
+        let paid = AtomicBool::new(false);
+        assert_eq!(summarize(&brief, None, unpaid, &paid, &|| false), Ok(None));
+        assert!(!paid.load(Ordering::Relaxed));
+        std::fs::write(&brief.session.file, text).unwrap();
+        (brief.finished, brief.note) = (finished, Some(NOTE.into()));
+        let done = ready(attempt(&brief, unpaid).0);
+        assert!(done.text.contains("Step two is done.") && done.text.contains("Ship it.") && done.text.contains(NOTE));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn an_outdated_summary_is_kept_and_goes_at_the_hard_limit_with_all_that_came_in() {
         let (root, mut brief) = chat("outdated");
         let first = ready(attempt(&brief, |_| Ok("## Goal\n\n> Ship it.".into())).0);
@@ -548,7 +703,10 @@ mod tests {
         report(&brief, "While Switch was closed.");
         // A new window knows nothing but the file.
         let mut auto = TabAuto::default();
-        auto.recall_finished(&roots, &brief.session.id, None);
+        auto.recall_finished(&roots, &brief.session.id, None, false);
+        assert!(auto.note.is_none(), "one only reopened is not handed over for its old note");
+        let mut auto = TabAuto::default();
+        auto.recall_finished(&roots, &brief.session.id, None, true);
         assert!(matches!(&auto.note, Some(Note::Ready { note: Some(note), .. }) if note == NOTE), "not asked again");
         brief.finished = auto.landing.finished.clone();
         let done = ready(attempt(&brief, unpaid).0);

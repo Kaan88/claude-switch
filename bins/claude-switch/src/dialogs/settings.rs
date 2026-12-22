@@ -185,10 +185,10 @@ fn build_folders(text: &str) -> Vec<String> {
 const CLAUDE_POINT: u32 = 172;
 
 /// The models the page names the points for: one with a 1M context and one with 200K.
-const SHOWN_MODELS: [&str; 2] = ["claude-opus-5-5", "claude-sonnet-4-6"];
+const SHOWN_MODELS: [&str; 2] = ["claude-opus-5-6", "claude-sonnet-4-6"];
 
-/// Where a percentage of the model's context lands for the shown models (Opus 5.5 has 1M,
-/// Sonnet 4.6 200K): "Opus 5.5 400K · Sonnet 4.6 80K". Short: a help line has one line.
+/// Where a percentage of the model's context lands for the shown models (Opus 5.6 has 1M,
+/// Sonnet 4.6 200K): "Opus 5.6 400K · Sonnet 4.6 80K". Short: a help line has one line.
 fn tokens_at(percent: u8) -> String {
     use crate::auto_handover::{Limits, model_label, model_window, tokens_label};
     SHOWN_MODELS
@@ -204,7 +204,7 @@ fn tokens_at(percent: u8) -> String {
 /// (`autoCompactWindow` per model and top level, `CLAUDE_CODE_AUTO_COMPACT_WINDOW`,
 /// `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`).
 fn claude_points(st: &AppState) -> (String, String) {
-    use crate::auto_handover::{CLAUDE_PERCENT, account_limits, point, tokens_label};
+    use crate::auto_handover::{account_limits, point, tokens_label};
     let account = st.current();
     let enabled = match &st.source {
         crate::source::Source::Real(roots) => claude_switch_core::accounts::auto_compact_enabled(roots, account),
@@ -214,10 +214,9 @@ fn claude_points(st: &AppState) -> (String, String) {
     let (window, at) = point(Some(SHOWN_MODELS[0]), 0, &limits, HardPoint::Claude);
     let opus_point = tokens_label(at);
     let window_label = tokens_label(window);
-    let pct = limits.percent.filter(|p| (1..=100).contains(p)).map_or(CLAUDE_PERCENT, |p| p.min(CLAUDE_PERCENT));
     let detail = match (limits.window, limits.percent) {
-        (None, None) => format!("{pct}% of {window_label}, its defaults"),
-        _ => format!("{pct}% of this account's {window_label} window"),
+        (None, None) => format!("in a {window_label} window, its defaults"),
+        _ => format!("in this account's {window_label} window"),
     };
     let help = if enabled {
         format!("Compacts at {opus_point} ({detail}) in tabs without automatic handover.")
@@ -1649,7 +1648,7 @@ mod tests {
         assert_eq!(label, "Claude Code's own compaction");
         assert_eq!(options, ["Off"]);
         assert!(help.starts_with("Off in Claude Code"), "{help}");
-        assert!(help.contains("380K") && help.contains("95% of this account's 400K window"), "{help}");
+        assert!(help.contains("367K") && help.contains("in this account's 400K window"), "{help}");
         assert!(!help.contains(&st.current().name), "no account name in help: {help}");
 
         // Switched On in `.claude.json` with no custom window: defaults wording.
@@ -1658,7 +1657,7 @@ mod tests {
         refresh_handover_page(&mut st);
         let Some(Row::Choice { options, help, .. }) = row_of(&st, CLAUDE_POINT) else { panic!() };
         assert_eq!(options, ["On"]);
-        assert!(help.starts_with("Compacts at 950K") && help.contains("its defaults"), "{help}");
+        assert!(help.starts_with("Compacts at 367K") && help.contains("its defaults"), "{help}");
     }
 
     #[test]

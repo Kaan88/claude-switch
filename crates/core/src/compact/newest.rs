@@ -61,6 +61,7 @@ pub fn newest(
         return Err(io::Error::other("too much came in since the summary to read back"));
     }
     // A record is whole from the summary's own end; from anywhere else the first may be cut.
+    let cut = start != 0 && start != since;
     let mut handle = std::fs::File::open(file)?;
     handle.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::new();
@@ -75,7 +76,7 @@ pub fn newest(
     for (n, line) in bytes.split_inclusive(|&b| b == b'\n').enumerate() {
         let from = at;
         at += line.len() as u64;
-        if n == 0 && start != 0 {
+        if n == 0 && cut {
             continue;
         }
         let Ok(record) = serde_json::from_slice::<Value>(line) else { continue };

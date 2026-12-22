@@ -942,7 +942,7 @@ mod tests {
         let p40 = menu.items.iter().find(|i| i.label == "40% of Opus 5.5's context").unwrap();
         assert_eq!(p40.hint, "400K");
         let claude = menu.items.iter().find(|i| i.label == "Just before Claude Code would compact").unwrap();
-        assert_eq!(claude.hint, "380K");
+        assert_eq!(claude.hint, "367K");
         let use_cont = menu.items.iter().find(|i| i.id == CONTINUE_IN_USE_SETTING).unwrap();
         assert_eq!(
             (use_cont.label.as_str(), use_cont.hint.as_str()),

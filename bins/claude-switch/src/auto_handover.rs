@@ -41,7 +41,13 @@ const BACKGROUND_WAIT: Duration = Duration::from_secs(120);
 const WINDOW: u64 = 200_000;
 const LONG_WINDOW: u64 = 1_000_000;
 const MIN_COMPACT_WINDOW: u64 = 100_000;
-/// Where Claude Code compacts by default, as a share of the window (see DESIGN.md).
+/// The auto-compact window Claude Code uses by itself on models with a native 1M window (2.1.334
+/// and later).
+const AUTO_WINDOW: u64 = 400_000;
+/// What Claude Code keeps free of its auto-compact window: it compacts near 367K of 400K and near
+/// 967K of 1M.
+const COMPACT_ROOM: u64 = 33_000;
+/// The most of a window a handover waits for (see DESIGN.md).
 pub const CLAUDE_PERCENT: u8 = 95;
 
 /// Per tab: what the watcher knows and did.
@@ -194,6 +200,8 @@ pub struct Watcher {
     job: Option<Job<PollOutput>>,
     next: Option<Instant>,
     making: Option<Making>,
+    /// A summary written before its handover is due (`landing`).
+    ahead: Option<landing::Ahead>,
     /// Each account's `settings.json` as `auto_handover_reached` last read it (the UI thread asks
     /// on every goal look at an ended turn).
     settings: std::cell::RefCell<std::collections::HashMap<PathBuf, crate::file_cache::FileCached<Settings>>>,
@@ -856,6 +864,14 @@ impl TabAuto {
     }
 
     fn receive_note(&mut self, sample: &Sample, note: Option<String>, now: Instant) {
+        // One note per handover: a short one that only says what changed goes under the one it
+        // adds to.
+        let note = match (&self.note, note) {
+            (Some(Note::Ready { session, note: Some(was), .. }), Some(new)) if *session == sample.session => {
+                Some(rollover::add_note(was, &new))
+            }
+            (_, note) => note,
+        };
         self.note = Some(Note::received(self.note.as_ref(), sample, note, now));
         self.note_turn = sample.turn;
     }
@@ -1159,15 +1175,18 @@ fn long_by_default(model: &str) -> bool {
         || version("opus").is_some_and(|v| v >= (4, 7))
 }
 
-/// The auto-compact window: a configured one, else the model's context window (1M for `[1m]`
-/// and long-by-default models unless 1M context is turned off; also once the context is past
-/// the ordinary window, which it otherwise cannot be).
+/// The auto-compact window: a configured one, else [`AUTO_WINDOW`] for long-by-default models
+/// (`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` keeps theirs at 1M), else the model's context window (1M for
+/// `[1m]` models; 200K with 1M context turned off; 1M once the context is past the ordinary
+/// window, which it otherwise cannot be).
 pub fn window(model: Option<&str>, context: u64, limits: &Limits) -> u64 {
     let long = model.is_some_and(|m| m.to_ascii_lowercase().contains("[1m]") || long_by_default(m));
     // A transcript can omit the [1m] opt-in. The guess is only for unconfigured windows.
     let cap = if limits.no_long && context <= WINDOW { WINDOW } else { LONG_WINDOW };
     let model_window = if long || context > WINDOW { cap } else { WINDOW };
-    limits.window.filter(|&w| w >= MIN_COMPACT_WINDOW).map_or(model_window, |w| w.max(context).min(cap))
+    let auto = (limits.percent.is_none() && model.is_some_and(long_by_default)).then_some(AUTO_WINDOW);
+    let set = limits.window.filter(|&w| w >= MIN_COMPACT_WINDOW).or(auto);
+    set.map_or(model_window, |w| w.max(context).min(cap))
 }
 
 /// The model's whole context window: 1M for `[1m]` and long-by-default models (unless 1M context
@@ -1319,8 +1338,12 @@ pub fn point_label(model: Option<&str>, window: u64, at: u64, set: HardPoint) ->
 /// The context size that triggers a handover: the owner's percentage, else Claude Code's own
 /// point (its percentage override only lowers it, as in Claude Code).
 pub fn threshold(window: u64, set: Option<u8>, claude_override: Option<u8>) -> u64 {
+    let share = |percent: u8| window * u64::from(percent) / 100;
+    if let Some(set) = set {
+        return share(set);
+    }
     let claude = claude_override.filter(|p| (1..=100).contains(p)).map_or(CLAUDE_PERCENT, |p| p.min(CLAUDE_PERCENT));
-    window * u64::from(set.unwrap_or(claude)) / 100
+    share(claude).min(window.saturating_sub(COMPACT_ROOM))
 }
 
 /// What Claude Code is told about compaction for an account, as far as Switch can read it.
@@ -1376,15 +1399,16 @@ fn model_key(model: &str) -> String {
     }
 }
 
-/// Claude Code 2.1.332's settings key resolves aliases before canonicalizing. We can see the
-/// account's default-model env overrides and the bundle's built-ins, not live provider routing.
+/// Claude Code's settings key resolves aliases before canonicalizing. We can see the account's
+/// default-model env overrides and the built-ins on the Anthropic API (2.1.354 and later), not
+/// live provider routing.
 fn alias_key(model: &str, var: &impl Fn(&str) -> Option<String>) -> String {
     let normalized = model.trim().to_ascii_lowercase();
     let alias = normalized.strip_suffix("[1m]").unwrap_or(&normalized);
     let (env, default) = match alias {
-        "opus" => ("ANTHROPIC_DEFAULT_OPUS_MODEL", "claude-opus-5-5"),
-        "sonnet" | "opusplan" => ("ANTHROPIC_DEFAULT_SONNET_MODEL", "claude-sonnet-4-6"),
-        "haiku" => ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "claude-haiku-4-5"),
+        "opus" | "best" => ("ANTHROPIC_DEFAULT_OPUS_MODEL", "claude-opus-5-6"),
+        "sonnet" | "opusplan" => ("ANTHROPIC_DEFAULT_SONNET_MODEL", "claude-sonnet-5-6"),
+        "haiku" => ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "claude-haiku-5-5"),
         "fable" => ("ANTHROPIC_DEFAULT_FABLE_MODEL", "claude-fable-5-2"),
         _ => return model_key(model),
     };
@@ -1470,6 +1494,8 @@ pub(crate) struct Decided {
     at: u64,
     ended: bool,
     model: Option<String>,
+    /// The context was at the hard limit.
+    hard: bool,
 }
 
 /// An automatic start's line, with the numbers it was decided on.
@@ -1522,7 +1548,7 @@ fn handover_line(
     let (window, at) = point(model.as_deref(), context, &limits, set);
     decided_line(
         how,
-        &Decided { session: session.to_owned(), context, window, at, ended, model, background_wait: None },
+        &Decided { session: session.to_owned(), context, window, at, ended, model, background_wait: None, hard: false },
         set,
     )
 }
@@ -1570,8 +1596,15 @@ fn sample_band(sample: &Sample, prefs: &compact::Preferences, limits: &Limits) -
 }
 
 fn sample_band_for(sample: &Sample, set: HardPoint, limits: &Limits) -> rollover::Band {
-    let (window, at) = point(sample.model.as_deref(), sample.context, limits, set);
-    rollover::band(window, at)
+    let model = sample.model.as_deref();
+    let (window, at) = point(model, sample.context, limits, set);
+    let mut band = rollover::band(window, at);
+    if set == HardPoint::Claude {
+        // Claude Code's own compaction is off in these tabs: past its point there is room up to
+        // the model's window, not only up to the compaction window.
+        band.force = rollover::band(model_window(model, sample.context, limits), at).force;
+    }
+    band
 }
 
 /// The hints a tab started with the rollover hooks gets from this sample: the line at the window
@@ -2005,6 +2038,7 @@ impl AppState {
 
     pub fn auto_handover_tick(&mut self, cx: &mut Cx<'_, Msg>) {
         let now = cx.now();
+        self.take_ahead(now);
         self.forget_landed();
         for tab in &mut self.tabs.list {
             if let Some(session) = tab.resume_id.as_deref()
@@ -2234,14 +2268,17 @@ impl AppState {
     /// (`auto_making_of` let the request through), is cancelled, its card says why, and its tab
     /// samples again. One that still covers the session is left alone.
     pub(crate) fn auto_give_way(&mut self, session: &str) {
+        self.cancel_ahead(None, Some(session));
         let moved_past =
             |m: &mut Making| m.session.id.eq_ignore_ascii_case(session) && !covers(&m.session.file, m.stamp);
-        let Some(Making { tab, job, card, session: of, .. }) = self.compact.auto.making.take_if(moved_past) else {
+        let Some(Making { tab, job, card, session: of, paid, .. }) = self.compact.auto.making.take_if(moved_past)
+        else {
             return;
         };
         job.cancel();
         if let Some(t) = self.tabs.get_mut(tab) {
             t.handover_card = Some(card);
+            t.auto.landing.of(&of.id).cancelled(&paid);
         }
         self.stop_handover_card(
             tab,
@@ -2269,12 +2306,15 @@ impl AppState {
             self.forget_rollover_hints(&session);
         }
         let mut cancelled_any = false;
-        if let Some(Making { tab, job, mut card, session: of, .. }) = self.compact.auto.making.take_if(|m| m.tab == id)
+        self.cancel_ahead(Some(id), None);
+        if let Some(Making { tab, job, mut card, session: of, paid, .. }) =
+            self.compact.auto.making.take_if(|m| m.tab == id)
         {
             job.cancel();
             card.stop(CANCEL_MSG);
             if let Some(t) = self.tabs.get_mut(tab) {
                 t.handover_card = Some(card);
+                t.auto.landing.of(&of.id).cancelled(&paid);
             }
             self.auto_retry(tab, &of.id);
             self.toast(CANCEL_MSG.into(), now);
@@ -2390,6 +2430,7 @@ impl AppState {
             Source::Demo => None,
         };
         let mut toasts = Vec::new();
+        let mut near = Vec::new();
         let mut changed = false;
         for (file, mut sample, limits) in samples {
             if self.compact.auto.stopped_after_clear.iter().any(|s| s.eq_ignore_ascii_case(&sample.session))
@@ -2425,14 +2466,13 @@ impl AppState {
             if tab.auto.note.as_ref().is_some_and(|n| !n.session().eq_ignore_ascii_case(&sample.session)) {
                 tab.drop_rollover_note(now);
             }
-            if automatic
-                && !compact_in_place
-                && sample.context >= band.open
-                && let Source::Real(roots) = &self.source
-            {
-                tab.auto.recall_finished(roots, &sample.session, sample.prompt);
-            } else if sample.context < band.open {
+            let lands = automatic && !compact_in_place && sample.context >= band.open;
+            if !lands {
                 tab.auto.landing.of(&sample.session).why = None;
+            } else if let Source::Real(roots) = &self.source
+                && self.marks.handed_over_to(&sample.session).is_none()
+            {
+                tab.auto.recall_finished(roots, &sample.session, sample.prompt, sample.context >= band.at);
             }
             // Before anything reads the note: an overtaken one is gone for this sample's decision.
             if overtaken(tab, &sample) {
@@ -2486,6 +2526,9 @@ impl AppState {
                 }
             }
             changed |= asked;
+            if lands && due.is_none() && tab.auto.chain.grown(&sample.session, sample.context) {
+                near.push((sample.tab, sample.session.clone()));
+            }
             if let Some(percent) = due {
                 let waited = tab
                     .auto
@@ -2511,6 +2554,7 @@ impl AppState {
                     at: band.at,
                     ended: sample.ended,
                     model: sample.model.clone(),
+                    hard: sample.context >= band.force,
                 });
                 match decide {
                     BackgroundGate::Clear => {
@@ -2538,6 +2582,9 @@ impl AppState {
         }
         for toast in toasts {
             self.toast(toast, now);
+        }
+        for (tab, session) in near {
+            self.write_ahead(tab, &session, now);
         }
         changed
     }
@@ -2755,27 +2802,13 @@ impl AppState {
         if note.is_some() {
             card.done.push((HandoverPhase::Note, elapsed));
         }
-        let decided_hard = decided.as_ref().is_some_and(|d| d.context >= rollover::band(d.window, d.at).force);
+        let hard = decided.as_ref().is_some_and(|d| d.hard);
         if let Some(wait) = decided.and_then(|d| d.background_wait) {
             card.done.push((HandoverPhase::Background, Some(wait)));
         }
-        // The chosen writer first, then Claude (`helpers::handover_order`); both failing stops as before.
-        let order = self.config.helpers.handover_order(&self.config.compact);
-        let opencode_model = order.iter().find_map(|w| match w {
-            claude_switch_core::helpers::Writer::OpenCode(model) => Some(model.clone()),
-            claude_switch_core::helpers::Writer::Claude => None,
-        });
-        // The account the tab runs as writes (a transcript's folder cannot say: linked `projects`).
-        let owners: Vec<_> = claude_switch_core::helpers::writer_accounts(&self.config, Some(&account), &account)
-            .into_iter()
-            .cloned()
-            .collect();
-        let fell_back = Fallback::default();
-        let noted = fell_back.clone();
+        let (writer, fell_back) = self.summary_writer(&roots, &account);
         let from = self.title_of(&session).to_owned();
-        let prefs = self.config.compact.clone();
         let goal = self.marks.goal(&session.id).map(str::to_owned);
-        let hard = decided_hard;
         let Some(t) = self.tabs.get_mut(tab) else { return };
         let brief = t.auto.landing.of(&session.id).brief(session.clone(), from.clone(), goal, note.clone(), hard);
         // An idle offer the user took is written now, whatever failed before.
@@ -2784,26 +2817,9 @@ impl AppState {
         let paying = paid.clone();
         let job = Job::start(self.wake_fn(), move |cancel, _| {
             let cancelled = || cancel.cancelled();
-            let write = |data: compact::Handover| {
-                // Read here, off the window's thread: the new tab's agent is then known (review M4).
-                let _ = claude_switch_core::sessions::agent_setting(&brief.session.file);
-                let focus = data.chosen_focus(&prefs).1;
-                let data = data.defer_context();
-                let opencode =
-                    opencode_model.as_deref().and_then(|model| Some((crate::compact_runner::opencode().ok()?, model)));
-                let first = opencode.as_ref().map(|(program, model)| {
-                    crate::compact_runner::make(&roots, program, model, &data, &focus, cancelled)
-                });
-                let model = opencode.as_ref().map(|(_, model)| (*model).to_owned()).unwrap_or_default();
-                let claude_fallback = || {
-                    let program = crate::compact_runner::claude()?;
-                    crate::compact_runner::make_with_claude(&program, &owners, &data, &focus, cancelled)
-                };
-                write_in_order(first, Some(claude_fallback), cancel.cancelled(), |why| {
-                    *noted.lock().unwrap_or_else(|e| e.into_inner()) = Some((model, why))
-                })
-            };
-            landing::make(&brief, Some(&roots), write, &paying, &cancelled)
+            // Read here, off the window's thread: the new tab's agent is then known (review M4).
+            let _ = claude_switch_core::sessions::agent_setting(&brief.session.file);
+            landing::make(&brief, Some(&roots), |data| writer(data, &cancelled), &paying, &cancelled)
         });
         match job {
             Ok(job) => {
@@ -2836,6 +2852,58 @@ impl AppState {
                 }
                 self.auto_failed(tab, &session.id, "Could not start the handover worker.");
             }
+        }
+    }
+
+    /// What writes a summary for a tab of `account`, on a worker: the chosen writer first, then Claude
+    /// (`helpers::handover_order`), without the local context, which each try adds anew.
+    fn summary_writer(
+        &self,
+        roots: &Roots,
+        account: &str,
+    ) -> (impl FnOnce(compact::Handover, &dyn Fn() -> bool) -> Result<String, String> + Send + use<>, Fallback) {
+        let order = self.config.helpers.handover_order(&self.config.compact);
+        let opencode_model = order.iter().find_map(|w| match w {
+            claude_switch_core::helpers::Writer::OpenCode(model) => Some(model.clone()),
+            claude_switch_core::helpers::Writer::Claude => None,
+        });
+        // The account the tab runs as writes (a transcript's folder cannot say: linked `projects`).
+        let owners: Vec<_> = claude_switch_core::helpers::writer_accounts(&self.config, Some(account), account)
+            .into_iter()
+            .cloned()
+            .collect();
+        let fell_back = Fallback::default();
+        let (noted, prefs, roots) = (fell_back.clone(), self.config.compact.clone(), roots.clone());
+        let write = move |data: compact::Handover, cancelled: &dyn Fn() -> bool| {
+            let focus = data.chosen_focus(&prefs).1;
+            let data = data.defer_context();
+            let opencode =
+                opencode_model.as_deref().and_then(|model| Some((crate::compact_runner::opencode().ok()?, model)));
+            let first = opencode
+                .as_ref()
+                .map(|(program, model)| crate::compact_runner::make(&roots, program, model, &data, &focus, cancelled));
+            let model = opencode.as_ref().map(|(_, model)| (*model).to_owned()).unwrap_or_default();
+            let claude_fallback = || {
+                let program = crate::compact_runner::claude()?;
+                crate::compact_runner::make_with_claude(&program, &owners, &data, &focus, cancelled)
+            };
+            write_in_order(first, Some(claude_fallback), cancelled(), |why| {
+                *noted.lock().unwrap_or_else(|e| e.into_inner()) = Some((model, why))
+            })
+        };
+        (write, fell_back)
+    }
+
+    /// OpenCode failed and Claude was asked: said, and recorded so the next one goes to Claude at
+    /// once instead of waiting on that model again.
+    fn say_fell_back(&mut self, fell_back: &Fallback) {
+        let fell_back = fell_back.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some((model, why)) = fell_back {
+            self.warn(
+                "OpenCode did not write the handover",
+                format!("{model} failed ({why}). Claude wrote it instead; Settings › OpenCode can test it again."),
+            );
+            self.record_helper_run(model, Err(why));
         }
     }
 
@@ -2985,41 +3053,51 @@ impl AppState {
         }
         let Making { tab, in_place, session, from, account, job, card, paid, asked, fell_back, .. } =
             self.compact.auto.making.take()?;
-        // OpenCode failed and Claude was asked: said, and recorded so the next one goes to
-        // Claude at once instead of waiting on that model again.
-        let fell_back = fell_back.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some((model, why)) = fell_back {
-            self.warn(
-                "OpenCode did not write the handover",
-                format!("{model} failed ({why}). Claude wrote it instead; Settings › OpenCode can test it again."),
-            );
-            self.record_helper_run(model, Err(why));
-        }
-        if let Some(t) = self.tabs.get_mut(tab) {
-            t.handover_card = Some(card);
-        }
+        self.say_fell_back(&fell_back);
         let end = job.take().unwrap_or_else(|| Err("The handover worker stopped.".into()));
+        let Some(t) = self.tabs.get_mut(tab) else {
+            // Closed meanwhile: a handover that is ready stays in the list. One that is not has its
+            // summary on disk, for when the session is opened again.
+            match end {
+                Ok(landing::End::Ready(done)) => self.auto_kept(tab, &session.id, "the tab was closed", &done.text),
+                Ok(_) => self.log_not_landed(tab, &session.id, "the tab was closed", now),
+                Err(why) => self.log_not_landed(tab, &session.id, &format!("the tab was closed; {why}"), now),
+            }
+            return None;
+        };
+        t.handover_card = Some(card);
         // An idle offer the user took: a failure is said at once, not tried again by itself.
         if let (true, Err(why)) = (asked, &end) {
             self.auto_failed(tab, &session.id, why);
             return None;
         }
         let paid = paid.load(std::sync::atomic::Ordering::Relaxed);
-        let Some(landing::Done { text, stamp: sampled, .. }) = self.landing_ended(tab, &session.id, paid, end) else {
+        // Written since: the summary stays, and the next try adds what came in.
+        let done = self.landing_ended(tab, &session.id, paid, end).filter(|done| {
+            let covered = covers(&session.file, done.stamp);
+            if !covered {
+                self.auto_land_again(tab, &session.id, WENT_ON, LAND_AGAIN);
+            }
+            covered
+        });
+        let Some(landing::Done { text, stamp: sampled, .. }) = done else {
             // It is tried again: a "stopped" card could stay for good if the handover is no longer due.
             if let Some(t) = self.tabs.get_mut(tab) {
                 t.handover_card = None;
             }
+            if asked {
+                // The chat is in use again, and below its point nothing tries again by itself.
+                if let Some(t) = self.tabs.get_mut(tab) {
+                    t.auto.landing.of(&session.id).why = None;
+                }
+                self.warn(
+                    "The chat went on",
+                    "It was used while its handover was made, so it stays here. The summary is kept for the next handover."
+                        .into(),
+                );
+            }
             return None;
         };
-        // Written since: the summary stays, and the next try adds what came in.
-        if !covers(&session.file, sampled) {
-            if let Some(t) = self.tabs.get_mut(tab) {
-                t.handover_card = None;
-            }
-            self.auto_land_again(tab, &session.id, WENT_ON, LAND_AGAIN);
-            return None;
-        }
         if let Some(card) = self.tabs.get_mut(tab).and_then(|t| t.handover_card.as_mut()) {
             card.advance(HandoverPhase::Save, now);
         }
@@ -3034,6 +3112,11 @@ impl AppState {
                 if let Some(t) = self.tabs.get_mut(tab) {
                     t.handover_card = None;
                     t.auto.note = None;
+                    t.auto.landing = Landing::default();
+                }
+                // The old tab stays open: after a restart it must not go on from the same summary.
+                if let Source::Real(roots) = &self.source {
+                    compact::Finished::forget(roots, &session.id);
                 }
                 self.toast("Handed over: the new chat continues from a summary.".into(), Instant::now());
             }
@@ -4394,7 +4477,7 @@ ROLLOVER: READY",
             handover_line("dialog", "s3", None, None, HardPoint::Tokens(250_000)),
             "dialog session=s3 context=unread threshold=250K"
         );
-        assert!(line.contains("(Claude Code's point, 950K of 1M)"), "{line}");
+        assert!(line.contains("(Claude Code's point, 387K of 420K)"), "{line}");
         // An automatic start logs the sample it was decided on, not a later read (review F25).
         let decided = Decided {
             background_wait: None,
@@ -4404,6 +4487,7 @@ ROLLOVER: READY",
             at: 400_000,
             ended: true,
             model: Some("claude-opus-5-5".into()),
+            hard: false,
         };
         assert_eq!(
             decided_line("automatic", &decided, HardPoint::Percent(40)),
@@ -4437,7 +4521,7 @@ ROLLOVER: READY",
             200_000,
             "1M context turned off"
         );
-        assert_eq!(point(opus, 10_000, &configured, HardPoint::Claude), (400_000, 380_000), "Claude Code's own point");
+        assert_eq!(point(opus, 10_000, &configured, HardPoint::Claude), (400_000, 367_000), "Claude Code's own point");
         let short = Limits { no_long: true, ..Limits::default() };
         assert_eq!(point(opus, 10_000, &short, HardPoint::Percent(40)).1, 80_000, "1M context turned off");
         assert_eq!(point(opus, 300_000, &short, HardPoint::Percent(40)).1, 400_000, "but already past 200K");
@@ -4558,8 +4642,19 @@ ROLLOVER: READY",
         assert_eq!(window(Some("claude-sonnet-4-6[1m]"), 10, &none), LONG_WINDOW);
         for long in ["claude-opus-4-7", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"]
         {
-            assert_eq!(window(Some(long), 10, &none), LONG_WINDOW, "{long}");
+            assert_eq!(window(Some(long), 10, &none), AUTO_WINDOW, "{long}");
+            assert_eq!(model_window(Some(long), 10, &none), LONG_WINDOW, "{long}");
         }
+        // As Claude Code's docs give them (2.1.354): near 367K by itself, near 967K of a 1M window
+        // (this side of it, so that the next turn fits), and 1M again with a percentage set.
+        let opus = Some("claude-opus-5-6");
+        assert_eq!(point(opus, 10, &none, HardPoint::Claude), (400_000, 367_000));
+        let million = Limits { window: Some(1_000_000), ..Default::default() };
+        assert_eq!(point(opus, 10, &million, HardPoint::Claude), (1_000_000, 950_000));
+        let half = Limits { percent: Some(50), ..Default::default() };
+        assert_eq!(point(opus, 10, &half, HardPoint::Claude), (1_000_000, 500_000));
+        // A chat already past it is due, not left until 1M.
+        assert!(point(opus, 450_000, &none, HardPoint::Claude).1 < 450_000);
         assert_eq!(window(Some("claude-haiku-4-5-20251001"), 10, &none), WINDOW);
         let short = Limits { no_long: true, ..Default::default() };
         assert_eq!(window(Some("claude-opus-5-5"), 10, &short), WINDOW);
@@ -4579,8 +4674,75 @@ ROLLOVER: READY",
         assert_eq!(threshold(200_000, Some(60), Some(80)), 120_000);
         assert_eq!(threshold(200_000, None, Some(80)), 160_000);
         assert_eq!(threshold(200_000, None, Some(100)), threshold(200_000, None, None), "an override only lowers");
-        assert_eq!(threshold(200_000, None, None), 200_000 * u64::from(CLAUDE_PERCENT) / 100);
-        assert_eq!(threshold(200_000, None, Some(0)), 200_000 * u64::from(CLAUDE_PERCENT) / 100);
+        assert_eq!(threshold(200_000, None, None), 167_000);
+        assert_eq!(threshold(200_000, None, Some(0)), 167_000);
+    }
+
+    #[test]
+    fn claude_codes_own_point_leaves_the_agent_mode_room_up_to_the_models_window() {
+        let prefs = compact::Preferences { auto_point: HardPoint::Claude, ..Default::default() };
+        let opus = Sample { model: Some("claude-opus-5-6".into()), ..sample(300_000, true) };
+        let band = sample_band(&opus, &prefs, &Limits::default());
+        assert_eq!((band.window, band.at, band.force), (400_000, 367_000, 403_700));
+        assert!(band.has_room());
+        let small = Sample { model: Some("claude-sonnet-4-6".into()), ..sample(100_000, true) };
+        assert!(!sample_band(&small, &prefs, &Limits::default()).has_room());
+    }
+
+    #[test]
+    fn aliases_name_the_models_claude_code_gives_them_now() {
+        let none = |_: &str| None;
+        for (alias, model) in [
+            ("opus", "claude-opus-5-6"),
+            ("best", "claude-opus-5-6"),
+            ("sonnet[1m]", "claude-sonnet-5-6"),
+            ("opusplan", "claude-sonnet-5-6"),
+            ("haiku", "claude-haiku-5-5"),
+            ("fable", "claude-fable-5-2"),
+        ] {
+            assert_eq!(alias_key(alias, &none), model, "{alias}");
+        }
+        let pinned = |name: &str| (name == "ANTHROPIC_DEFAULT_OPUS_MODEL").then(|| "claude-opus-5-5".to_owned());
+        assert_eq!(alias_key("opus", &pinned), "claude-opus-5-5");
+    }
+
+    #[test]
+    fn a_full_context_is_due_and_claude_codes_error_is_not_taken_for_the_note() {
+        let scratch = crate::testing::Scratch::created("cs-auto-full");
+        let file = scratch.join("s.jsonl");
+        let records = [
+            serde_json::json!({"type":"user","message":{"role":"user","content":"Go on."}}),
+            serde_json::json!({"type":"assistant","message":{"role":"assistant","model":"claude-opus-5-6",
+                "stop_reason":"end_turn","usage":{"input_tokens":998_000,"output_tokens":10},
+                "content":[{"type":"text","text":"Working."}]}}),
+            serde_json::json!({"type":"user","origin":{"kind":"task-notification"},
+                "message":{"role":"user","content":"Job 7 ended."}}),
+            serde_json::json!({"type":"assistant","isApiErrorMessage":true,"message":{"role":"assistant",
+                "model":"<synthetic>","stop_reason":"stop_sequence",
+                "content":[{"type":"text","text":"Prompt is too long"}]}}),
+        ];
+        std::fs::write(&file, records.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        let read = read_answer(&file, 0).unwrap();
+        assert!(read.ended && read.context >= 998_000, "{} {}", read.ended, read.context);
+        assert_eq!(read.answer, None);
+        let full = Sample { note_received: true, model: read.model, ..sample(read.context, read.ended) };
+        let prefs = compact::Preferences { trigger: rollover::Mode::Agent, ..Default::default() };
+        let decided = decision(&full, &prefs, &Limits::default(), &rollover::Chain::default(), Instant::now());
+        assert!(matches!(decided, rollover::Decision::Roll { .. }), "{decided:?}");
+    }
+
+    #[test]
+    fn a_short_later_note_goes_under_the_one_it_adds_to() {
+        let mut auto = TabAuto::default();
+        let (now, full) = (Instant::now(), "Branch, jobs and next step. ".repeat(20));
+        for (note, whole) in [(full.as_str(), false), ("Job 7 is blocked.", true), ("Job 7 is blocked.", true)] {
+            auto.receive_note(&sample(1, true), Some(note.into()), now);
+            let Some(Note::Ready { note: Some(kept), .. }) = &auto.note else { panic!() };
+            assert!(kept.starts_with(full.trim()) && kept.matches("Job 7 is blocked.").count() == usize::from(whole));
+        }
+        auto.receive_note(&sample(1, true), Some("Another branch and other jobs. ".repeat(20)), now);
+        let Some(Note::Ready { note: Some(kept), .. }) = &auto.note else { panic!() };
+        assert!(!kept.contains("Job 7"), "a new complete note replaces them");
     }
 
     #[test]
@@ -5363,8 +5525,8 @@ ROLLOVER: READY",
             Limits { window: settings_window(&settings, opus.model.as_deref(), &|_| None), ..Default::default() };
         let prefs = compact::Preferences { auto_point: HardPoint::Claude, ..Default::default() };
         assert_eq!(due(&opus, &prefs, &limits), None);
-        opus.context = 475_000;
-        assert_eq!(due(&opus, &prefs, &limits), Some(95));
+        opus.context = 467_000;
+        assert_eq!(due(&opus, &prefs, &limits), Some(93));
         let oversized = Limits { window: Some(2_000_000), ..Default::default() };
         assert_eq!(window(opus.model.as_deref(), 190_000, &oversized), LONG_WINDOW);
     }
@@ -5381,14 +5543,14 @@ ROLLOVER: READY",
             "autoCompactWindow": 500000
         });
         std::fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
-        let mut opus = sample(189_999, true);
+        let mut opus = sample(166_999, true);
         opus.model = Some("claude-opus-4-6[1m]".into());
         let limits = account_limits(&dir, opus.model.as_deref());
         let prefs = compact::Preferences { auto_point: HardPoint::Claude, ..Default::default() };
         assert_eq!(window(opus.model.as_deref(), opus.context, &limits), WINDOW);
         assert_eq!(due(&opus, &prefs, &limits), None);
         opus.context += 1;
-        assert_eq!(due(&opus, &prefs, &limits), Some(95));
+        assert_eq!(due(&opus, &prefs, &limits), Some(83));
 
         // The opt-out is not enforced by every model. An observed 300K proves this session
         // is long; it should not hand over until it approaches the configured 500K window.
