@@ -217,6 +217,23 @@ skills, and the tools of the tab's MCP servers.
   lets through a script whose every command starts with an allowed prefix. [Windows auto mode](NATIVE-WINDOWS-SANDBOX.md) remains
   unavailable pending disposable-VM verification and owner approval; its availability check runs
   off the window thread only when a user first switches it on.
+- **What Sandbox mode asks about.** With network access on, WebFetch and WebSearch run unasked; MCP tools
+  always ask, as they run outside. A forced delete runs unasked where every path it names is written out
+  and lies inside the writable folders. The project folder itself, a protected file, a repository inside
+  the project and a path the script does not show still ask. Programs that reach past the sandbox
+  (`docker`, `systemctl`, `osascript`) ask where they are run, not where a text has their name.
+- **Git in Sandbox mode.** `.git`, the hooks folder that `core.hooksPath` names, included config files and
+  the `.git` of submodules are read-only on every system, in linked worktrees too, so `git add` and
+  `git commit` need an approval to run outside. Letting them run inside is not safe: with the index
+  writable a command can enter a folder of its own as a submodule, and the next `git status` outside
+  runs the `core.fsmonitor` program of that folder's config. Linux uses read-only mounts in a namespace of
+  the command's own. Where the system allows a program none (Ubuntu since 24.04), a command cannot make
+  new files or folders directly in the repository's top folder, only below it, and cannot run at all in a
+  repository inside `/tmp`. A new repository can still be made in a folder that has none.
+- **Build caches.** Settings › Native agent offers the caches it finds (Cargo's build, `registry` and `git`
+  folders, npm, pnpm, pip, uv, Go, Gradle), each with one click. The card for a command that could not
+  write to one offers it too, and the agent then runs the command in the sandbox again. Other projects use
+  these folders, so a command could change what they build with. `.cargo` as a whole cannot be added.
 - **Background commands** show in the Shells panel (see "Background work").
 - **Commands run unattended.** Input is closed, PowerShell is noninteractive, and common pager,
   editor, Git and SSH credential prompts are disabled. Pass required input as arguments or through
