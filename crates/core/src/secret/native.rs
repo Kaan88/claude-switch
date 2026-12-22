@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::{Roots, util};
 
@@ -94,9 +95,42 @@ pub fn queue_remove(roots: &Roots, name: &str) -> io::Result<()> {
     keep(&path, &names)
 }
 
+/// How long a removed key must stay away. Credential Manager was seen to show one again right
+/// after it had reported it gone (on GitHub's Windows Server), for a reason not found.
+const STAYS_AWAY: Duration = Duration::from_millis(if cfg!(windows) { 150 } else { 0 });
+
+/// Removes an entry and watches that it stays away for `watch`; one that comes back is removed
+/// again, three times in all.
+fn remove_for_good(
+    mut remove: impl FnMut() -> io::Result<()>,
+    mut present: impl FnMut() -> io::Result<bool>,
+    watch: Duration,
+) -> io::Result<()> {
+    let mut failed = None;
+    'again: for _ in 0..3 {
+        if let Err(e) = remove() {
+            failed = Some(e);
+            continue;
+        }
+        let until = Instant::now() + watch;
+        loop {
+            if present()? {
+                failed = None;
+                continue 'again;
+            }
+            if Instant::now() >= until {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    Err(failed.unwrap_or_else(|| io::Error::other("The credential store still shows the removed key.")))
+}
+
 fn remove_pending(roots: &Roots, path: &Path, name: &str) -> io::Result<()> {
     if pending(path)?.contains(name) {
-        super::remove(roots, name)?;
+        // While its removal is pending the key is not used, so one that comes back does no harm.
+        remove_for_good(|| super::remove(roots, name), || Ok(super::read(roots, name)?.is_some()), STAYS_AWAY)?;
         let _held = util::lock_beside(path).map_err(io::Error::other)?;
         let mut names = pending(path)?;
         names.remove(name);
@@ -132,6 +166,35 @@ mod tests {
         let migrated = bind_legacy("fixture", "https://old.invalid").unwrap();
         assert_eq!(at_origin(&migrated, "https://old.invalid").unwrap(), "fixture");
         assert!(bind_legacy(&migrated, "https://new.invalid").is_none());
+    }
+
+    /// The store shows the entry again at the looks numbered in `back`, until it is removed again.
+    fn removal(back: &[usize]) -> (io::Result<()>, usize) {
+        let (removed, looks) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let result = remove_for_good(
+            || {
+                removed.set(removed.get() + 1);
+                Ok(())
+            },
+            || {
+                looks.set(looks.get() + 1);
+                Ok(back.contains(&looks.get()))
+            },
+            Duration::from_millis(40),
+        );
+        (result, removed.get())
+    }
+
+    #[test]
+    fn a_removed_key_that_comes_back_is_removed_again() {
+        let (result, removed) = removal(&[]);
+        assert!(result.is_ok() && removed == 1);
+        // Gone at the first look, back at the second.
+        let (result, removed) = removal(&[2]);
+        assert!(result.is_ok() && removed == 2, "{result:?}, removed {removed} times");
+        // Back every time: an error, so that the removal stays pending.
+        let (result, removed) = removal(&[1, 2, 3]);
+        assert!(result.is_err() && removed == 3, "{result:?}, removed {removed} times");
     }
 
     #[test]
