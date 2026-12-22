@@ -934,6 +934,43 @@ fn a_background_writer_cannot_take_the_final_call_or_fail_its_answer() {
     assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
 }
 
+/// A read of the transcript beside an append is refused. Two in a row once left the part out until
+/// the conversation had grown by another 48K.
+#[test]
+fn a_part_whose_reads_fell_beside_appends_is_still_written() {
+    for (lost, in_first_turn) in [(2, 1), (6, 0)] {
+        let dir = Dir::new(&format!("lost-reads-{lost}"));
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(
+                &[&"x".repeat(52_000)],
+                &[fake::Call("scan", "Glob", serde_json::json!({"pattern":"*.none"}))],
+                Tokens { input: 45_000, ..Default::default() },
+            ),
+            fake::anthropic_turn(&["done"], &[], Tokens::default()),
+            fake::anthropic_turn(&["done"], &[], Tokens::default()),
+        ]);
+        let written = Arc::new(AtomicUsize::new(0));
+        let n = written.clone();
+        let policy = Policy::new(
+            HardPoint::Claude,
+            Arc::new(move |_, _, _| {
+                n.fetch_add(1, Ordering::SeqCst);
+                Err("one try is enough".into())
+            }),
+        )
+        .in_background();
+        let (s, rx) = long(&model, &dir, policy);
+        s.lose_part_reads_for_test(lost);
+        s.send("work");
+        // The end of a turn waits for the part, so the counts are final.
+        assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
+        assert_eq!(written.load(Ordering::SeqCst), in_first_turn, "{lost} lost");
+        s.send("next");
+        assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
+        assert_eq!(written.load(Ordering::SeqCst), 1, "{lost} lost");
+    }
+}
+
 #[test]
 fn silent_work_is_evidence_only_for_the_original_destination() {
     let dir = Dir::new("silent");
