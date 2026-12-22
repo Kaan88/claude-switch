@@ -980,7 +980,7 @@ mod tests {
         let p40 = menu.items.iter().find(|i| i.label == "40% of Sonnet 4.6's context").unwrap();
         assert_eq!(p40.hint, "80K");
         let claude = menu.items.iter().find(|i| i.label == "Just before Claude Code would compact").unwrap();
-        assert_eq!(claude.hint, "190K");
+        assert_eq!(claude.hint, "167K");
     }
 
     #[test]

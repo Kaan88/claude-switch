@@ -5497,6 +5497,10 @@ ROLLOVER: READY",
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    fn fixed_at_claudes_point() -> compact::Preferences {
+        compact::Preferences { auto_point: HardPoint::Claude, trigger: rollover::Mode::Fixed, ..Default::default() }
+    }
+
     #[test]
     fn per_model_compaction_uses_canonical_keys_and_precedence() {
         let scratch = crate::testing::Scratch::new("cs-auto-model-limits");
@@ -5519,10 +5523,7 @@ ROLLOVER: READY",
         let get = |model| account_limits(&scratch, Some(model));
         let limits = get(opus.model.as_deref().unwrap());
         assert_eq!(limits.window, Some(400_000));
-        assert_eq!(
-            due(&opus, &compact::Preferences { auto_point: HardPoint::Claude, ..Default::default() }, &limits),
-            Some(100)
-        );
+        assert_eq!(due(&opus, &fixed_at_claudes_point(), &limits), Some(100));
         for model in ["us.anthropic.claude-opus-5-5-20261120-v1:0", "claude-opus-5.5@20261120"] {
             assert_eq!(get(model).window, Some(400_000));
         }
@@ -5544,10 +5545,16 @@ ROLLOVER: READY",
         let settings = serde_json::json!({"autoCompactWindow": 500000});
         let limits =
             Limits { window: settings_window(&settings, opus.model.as_deref(), &|_| None), ..Default::default() };
-        let prefs = compact::Preferences { auto_point: HardPoint::Claude, ..Default::default() };
+        let prefs = fixed_at_claudes_point();
         assert_eq!(due(&opus, &prefs, &limits), None);
         opus.context = 467_000;
         assert_eq!(due(&opus, &prefs, &limits), Some(93));
+        // The agent mode has room up to the model's window: at the same point it asks for the note.
+        let agent = compact::Preferences { trigger: rollover::Mode::Agent, ..prefs };
+        assert_eq!(
+            decision(&opus, &agent, &limits, &rollover::Chain::default(), Instant::now()),
+            rollover::Decision::AskNote { percent: 93 }
+        );
         let oversized = Limits { window: Some(2_000_000), ..Default::default() };
         assert_eq!(window(opus.model.as_deref(), 190_000, &oversized), LONG_WINDOW);
     }
@@ -5567,7 +5574,7 @@ ROLLOVER: READY",
         let mut opus = sample(166_999, true);
         opus.model = Some("claude-opus-4-6[1m]".into());
         let limits = account_limits(&dir, opus.model.as_deref());
-        let prefs = compact::Preferences { auto_point: HardPoint::Claude, ..Default::default() };
+        let prefs = fixed_at_claudes_point();
         assert_eq!(window(opus.model.as_deref(), opus.context, &limits), WINDOW);
         assert_eq!(due(&opus, &prefs, &limits), None);
         opus.context += 1;
@@ -5601,19 +5608,19 @@ ROLLOVER: READY",
                 "sonnet": {"autoCompactWindow": 550000},
                 "claude-opus-5-5": {"autoCompactWindow": 400000},
                 "claude-opus-5-5-20261120[1m]": {"autoCompactWindow": 450000},
-                "claude-sonnet-4-6": {"autoCompactWindow": 99999}
+                "claude-sonnet-5-6": {"autoCompactWindow": 99999}
             }
         });
         let get = |settings: &serde_json::Value, model| settings_window(settings, Some(model), &|_| None);
         assert_eq!(get(&settings, "claude-opus-5-5-20261120[1m]"), Some(450_000));
         assert_eq!(get(&settings, "claude-opus-5-5-20261120"), Some(400_000));
-        assert_eq!(get(&settings, "claude-sonnet-4-6"), Some(550_000), "invalid literal falls through");
+        assert_eq!(get(&settings, "claude-sonnet-5-6"), Some(550_000), "invalid literal falls through");
         let override_model = |name: &str| (name == "ANTHROPIC_DEFAULT_OPUS_MODEL").then(|| "claude-opus-4-6".into());
         assert_eq!(settings_window(&settings, Some("claude-opus-4-6"), &override_model), Some(350_000));
         assert_eq!(get(&settings, "claude-opus-4-6"), Some(640_000), "no family-wide alias match");
         settings["autoCompactWindow"] = 99999.into();
         assert_eq!(get(&settings, "claude-opus-4-6"), None);
-        assert_eq!(get(&settings, "claude-sonnet-4-6"), Some(550_000));
+        assert_eq!(get(&settings, "claude-sonnet-5-6"), Some(550_000));
         assert_eq!(settings_window(&settings, None, &|_| None), None);
         assert_eq!(tokens("99999"), Some(MIN_COMPACT_WINDOW), "only the environment clamps");
     }

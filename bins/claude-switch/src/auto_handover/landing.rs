@@ -689,7 +689,7 @@ mod tests {
         brief.hard = true;
         let done = ready(attempt(&brief, unpaid).0);
         assert!((0..12).all(|n| done.text.matches(&format!("Late {n}: ")).count() == 1));
-        assert_eq!(done.text.matches("finding ").count(), 12_000, "no report is cut");
+        assert_eq!(done.text.matches("finding").count(), 12_000, "no report is cut");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -709,7 +709,7 @@ mod tests {
         }
         let done = ready(attempt(&brief, fails).0);
         assert!(done.fell_back.is_some() && done.text.contains("Ship it."));
-        assert_eq!(done.text.matches("finding ").count(), 12_000);
+        assert_eq!(done.text.matches("finding").count(), 12_000);
         let _ = std::fs::remove_dir_all(root);
     }
 

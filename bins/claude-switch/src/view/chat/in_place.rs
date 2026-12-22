@@ -3190,6 +3190,7 @@ Continue.",
         for minimized in [true, false] {
             let now = Instant::now();
             let (mut r, _) = Real::auto("auto-unattended", now);
+            r.tab().term.program = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
             r.st.release_automatic(now, false, minimized);
             r.st.in_place_tick_in(now, false);
             assert_eq!(!r.chat().writes.is_empty(), minimized, "a dialog just opened holds it");
@@ -4012,6 +4013,8 @@ Continue.",
         let now = Instant::now();
         let (mut r, file) = Real::auto("making-closed", now);
         let id = r.id;
+        let crate::source::Source::Real(roots) = &r.st.source else { panic!() };
+        std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
         r.tab().in_place = None;
         let session = session_of(&mut r, &file);
         r.st.try_landing(id, &session, Some("## Goal\n\nThe kept summary."));
