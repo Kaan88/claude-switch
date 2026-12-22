@@ -3649,12 +3649,15 @@ check is on by default.
 Settings › Claude Code › Updates and About can check on demand.
 
 Switch reads `<base>/claude-switch-update.txt` over HTTPS with a five-second limit. The release
-publishes this toolkit manifest beside Hub's `hub.txt`. It names the version, the tagged Windows
-executable URL, its SHA-256 and its size. Only newer versions qualify. A stable build accepts
-stable updates. The manifest can come from the Forgejo mirror. The asset must be named
-`claude-switch.exe` and its URL must match
-`https://github.com/Kaan88/claude-switch/releases/download/v{version}/claude-switch.exe`
-exactly, using the version in the manifest. A mismatch fails the check.
+publishes this toolkit manifest beside Hub's `hub.txt`. It names the version and, for each platform,
+the tagged asset's URL, its SHA-256 and its size. Only newer versions qualify. A stable build accepts
+stable updates. The manifest can come from the Forgejo mirror. Each platform takes one asset (`ASSET`
+in `switch_update.rs`): `claude-switch.exe` on Windows, `claude-switch-x86_64.AppImage` on Linux,
+`claude-switch-macos-aarch64.zip` or `-x86_64.zip` on macOS (the whole `.app` is swapped there), at
+most 128 MiB. Its URL must match
+`https://github.com/Kaan88/claude-switch/releases/download/v{version}/<asset>`
+exactly, using the version in the manifest. A mismatch fails the check. The file names below are
+Windows'.
 
 Once the app check returns, the executable downloads in the background and Claude Code's check
 can start. The toolkit keeps the download in memory under the size limit, checks its exact size
@@ -3956,6 +3959,8 @@ calendar headings: Today, Yesterday, This week (Monday onward), Earlier this mon
 It uses the current local offset for the comparison; historical daylight-saving transitions
 are not resolved separately. See [Session organization](#session-organization) for the alternate modes.
 Only the visible rows and sticky heading are drawn. Mode and Show hidden are config preferences.
+Sessions of the native agent are in the same list, search, quick switcher and details, with a "Native"
+badge; see [Native agent](NATIVE-AGENT.md), "Sessions list, details, handover, and Scout icon".
 
 Rows show the latest `last-prompt` record (`lastPrompt`) or real user message found in the
 bounded transcript tail, including a human message delivered from Claude Code's queue.
@@ -4576,7 +4581,9 @@ The transcript goes first: if it does not move, nothing does. A folder that then
 reported as a partial deletion with its path and reason, never silently. The desktop app's records
 (`claude-code-sessions/…/local_*.json`) are not touched; when the session has one, the
 confirmation says the desktop app may still list it. Switch checks that each path is gone
-afterwards.
+afterwards. A native session's history file goes the same way with what belongs to it (its undo
+data, subagent records and the like, `core::delete`), from Switch's own `native` folder; **Open a
+copy, then delete the original** is not offered for it.
 
 Afterwards the session's own entry in `marks.json` (name, topic, pin, hide, archive, seen time,
 handover links) is removed under the marks lock through the marks' merge, so another window's
@@ -4627,7 +4634,8 @@ Switch's periodic scan and running poll run a background cleanup off the window 
 (`claude_switch_core::handed_over`, `bins/claude-switch/src/handed_over_cleanup.rs`). Cleanup does
 not run while `config.json` is damaged (and rechecks the saved setting under the delete lock),
 while saved tabs are unread, or before a complete scan has finished (persisted across activity
-polls). It protects running tabs, sleeping tabs, deferred JSON/stream tabs (`waiting_to_resume`
+polls). A handover with a native session on either side never deletes the original: Switch offers to
+archive it once the new session has answered (`handover_archive_ready`). It protects running tabs, sleeping tabs, deferred JSON/stream tabs (`waiting_to_resume`
 and their resume IDs), and pending restore requests. For each session marked `handedOverTo`, once
 its successor has a started transcript (no pending launch pin, and at least one dated conversation
 turn) and either:
