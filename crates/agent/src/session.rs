@@ -1205,6 +1205,10 @@ impl Session {
             Some(file) => file.shared(),
             None => Arc::new(std::sync::Mutex::new(crate::redact::Redactor::new(&config.api_key))),
         };
+        // A search provider's error may repeat it.
+        if let Some(key) = config.search.as_ref().and_then(|search| search.key.as_ref()) {
+            used.held().add(key);
+        }
         calls.credentials.join(&used);
         let silence = Silence::default();
         let events = Events {

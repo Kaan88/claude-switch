@@ -237,6 +237,9 @@ pub struct Redactor {
     keys: Vec<Secret>,
 }
 
+/// What Read, Grep and WebFetch write where they cut a text.
+const CUTS: [&str; 3] = [" [line cut]", "\n\n[Output cut: ", "\n\n[Cut: "];
+
 /// Only a suffix that might still become a key remains private. A match
 /// beginning before that suffix can already cover some of it.
 #[derive(Default)]
@@ -366,17 +369,29 @@ impl Redactor {
     }
 
     /// For text that will not grow. A few last letters that could begin a key are kept; a part of
-    /// a key long enough to be one, left by a turn that was stopped inside it, is not.
+    /// a key long enough to be one, left by a turn that was stopped inside it or by a tool that cut
+    /// its text there, is not.
     pub(crate) fn ended_text(&self, text: &str) -> String {
-        let part = |key: &[u8]| (SHORTEST..key.len()).rev().find(|&n| text.as_bytes().ends_with(&key[..n]));
-        let held = self.keys.iter().filter_map(|key| part(key.expose().as_bytes())).max().unwrap_or(0);
         let mut out = text.to_owned();
+        if self.is_empty() {
+            return out;
+        }
         if self.keys.iter().any(|key| text.contains(key.expose())) {
             // Keeps every byte's place.
             self.output(&mut out);
         }
-        out.truncate(text.len() - held);
+        for (at, _) in CUTS.iter().flat_map(|cut| text.match_indices(cut)) {
+            let held = self.begun(&text[..at]);
+            out.replace_range(at - held..at, &"*".repeat(held));
+        }
+        out.truncate(text.len() - self.begun(text));
         out
+    }
+
+    /// How much of a key's beginning `text` ends with, when that is long enough to be a key.
+    fn begun(&self, text: &str) -> usize {
+        let part = |key: &[u8]| (SHORTEST..key.len()).rev().find(|&n| text.as_bytes().ends_with(&key[..n]));
+        self.keys.iter().filter_map(|key| part(key.expose().as_bytes())).max().unwrap_or(0)
     }
 
     /// A persisted preview uses the same byte offsets as its archive.
@@ -449,6 +464,17 @@ impl Redactor {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_part_of_a_key_left_where_a_tool_cut_its_text_goes() {
+        let r = Redactor::new(&Secret::new("fixture-secret-12345"));
+        for cut in CUTS {
+            let text = format!("é fixture-secret{cut}9 fixture-secret-12345 fixture{cut}");
+            let clean = format!("é {}{cut}9 {} fixture{cut}", "*".repeat(14), "*".repeat(20));
+            assert_eq!(r.ended_text(&text), clean);
+        }
+        assert_eq!(r.ended_text("ends in fixture-se"), "ends in ");
+    }
 
     #[test]
     fn the_key_goes_and_the_shape_stays() {

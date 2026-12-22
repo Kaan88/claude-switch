@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 
@@ -195,17 +196,28 @@ impl Tab {
             let text = session.as_ref().map(|session| clipped(session, &card.text)).unwrap_or_default();
             items.push(Item::new((status_items, i + 1, 0), card.label, text));
         }
-        encode_page(&items, before, generation, self.mask_revision())
+        let masked = |text: &str| match session.as_ref()?.masked(text) {
+            Cow::Owned(text) => Some(text),
+            Cow::Borrowed(_) => None,
+        };
+        encode_page(&items, before, generation, self.mask_revision(), &masked)
     }
 }
 
-fn encode_page(items: &[Item], before: Option<ItemKey>, generation: &str, mask: usize) -> Vec<u8> {
+/// `masked` gives a text without its keys, if it has any.
+fn encode_page(
+    items: &[Item],
+    before: Option<ItemKey>,
+    generation: &str,
+    mask: usize,
+    masked: &dyn Fn(&str) -> Option<String>,
+) -> Vec<u8> {
     let mut page = Vec::new();
     let mut bytes = 256;
     let mut earlier = None;
     let mut candidates = items.iter().rev().filter(|item| before.is_none_or(|before| item.key < before));
     for item in candidates.by_ref().take(PAGE_ITEMS) {
-        let encoded = serde_json::to_vec(&item.render()).expect("item serializes");
+        let encoded = serde_json::to_vec(&item.render(masked)).expect("item serializes");
         if bytes + encoded.len() + 1 > MAX_RESPONSE {
             earlier = page.last().map(|(key, _)| *key);
             break;
@@ -316,7 +328,7 @@ fn clipped(session: &Session, text: &str) -> String {
     if text.len() <= most {
         return session.mask_ended_text(text);
     }
-    let mut start = session.mask_stream_text(prefix(text, most));
+    let mut start = session.mask_ended_text(&session.mask_stream_text(prefix(text, most)));
     start.push_str(CUT);
     start
 }
@@ -454,10 +466,16 @@ impl Item {
         Self { key, label, text, pending: false }
     }
 
-    fn render(&self) -> Rendered<'_> {
+    fn render(&self, masked: &dyn Fn(&str) -> Option<String>) -> Rendered<'_> {
         let text = prefix(&self.text, MAX_TEXT);
         let tokens = if matches!(self.label, "Assistant" | "You" | "Compacted") {
-            render::markdown(text)
+            let tokens = render::markdown(text);
+            // A key written with Markdown's escapes is whole only now.
+            let plain: String = tokens
+                .iter()
+                .filter_map(|t| if let render::Token::Text(text) = t { Some(&**text) } else { None })
+                .collect();
+            masked(&plain).map_or(tokens, |text| vec![render::Token::Text(text.into())])
         } else {
             vec![render::Token::Text(text.into())]
         };
@@ -553,14 +571,15 @@ mod tests {
     #[test]
     fn latest_hundred_and_earlier_page_use_exclusive_cursors() {
         let items: Vec<_> = (1..=202).map(|n| Item::new((n, 0, 0), "Assistant", format!("Message {n}"))).collect();
-        let page: serde_json::Value = serde_json::from_slice(&encode_page(&items, None, "first", 0)).unwrap();
+        let page: serde_json::Value =
+            serde_json::from_slice(&encode_page(&items, None, "first", 0, &|_| None)).unwrap();
         let latest = page["items"].as_array().unwrap();
         assert_eq!(latest.len(), 100);
         assert_eq!(latest[0]["key"], "103.0.0");
         assert_eq!(latest[99]["key"], "202.0.0");
         assert_eq!(page["earlier"], "103.0.0");
         let page: serde_json::Value =
-            serde_json::from_slice(&encode_page(&items, cursor("103.0.0"), "first", 0)).unwrap();
+            serde_json::from_slice(&encode_page(&items, cursor("103.0.0"), "first", 0, &|_| None)).unwrap();
         assert_eq!(page["items"][0]["key"], "3.0.0");
         assert_eq!(page["items"][99]["key"], "102.0.0");
         assert_eq!(page["earlier"], "3.0.0");
@@ -569,7 +588,7 @@ mod tests {
     #[test]
     fn encoded_page_respects_byte_limit_even_with_json_escaping() {
         let items: Vec<_> = (1..=100).map(|n| Item::new((n, 0, 0), "Tool", "\u{1}".repeat(MAX_TEXT))).collect();
-        let body = encode_page(&items, None, "first", 0);
+        let body = encode_page(&items, None, "first", 0, &|_| None);
         assert!(body.len() <= MAX_RESPONSE);
         let page: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert!(!page["earlier"].is_null());
@@ -676,6 +695,19 @@ mod tests {
         }
         let items = Parent::new(&session, &[], std::iter::empty()).items();
         assert_eq!((items[1].label, items[1].text.as_str()), ("Assistant", "The key is "));
+    }
+
+    #[test]
+    fn a_key_written_with_markdown_escapes_is_hidden() {
+        let hide = |text: &str| text.contains("gsk_abc_12345").then(|| text.replace("gsk_abc_12345", "[key]"));
+        for text in [r"It is gsk\_abc\_12345, **really**.", "It is gsk&#95;abc_12345, **really**."] {
+            let page = encode_page(&[Item::new((1, 0, 0), "Assistant", text.into())], None, "first", 0, &hide);
+            let page: serde_json::Value = serde_json::from_slice(&page).unwrap();
+            assert_eq!(
+                page["items"][0]["tokens"],
+                serde_json::json!([{"kind": "text", "value": "It is [key], really."}])
+            );
+        }
     }
 
     #[test]
