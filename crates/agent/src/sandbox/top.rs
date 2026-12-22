@@ -483,7 +483,8 @@ impl At {
         unsafe {
             let mut meta: libc::stat = std::mem::zeroed();
             let r = libc::fstatat(self.folder.as_raw_fd(), self.name.as_ptr(), &mut meta, libc::AT_SYMLINK_NOFOLLOW);
-            (r == 0).then_some(meta)
+            // Without a name it was removed while the system looked, so nothing is there.
+            (r == 0 && meta.st_nlink > 0).then_some(meta)
         }
     }
 
