@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 
@@ -196,15 +195,16 @@ impl Tab {
             let text = session.as_ref().map(|session| clipped(session, &card.text)).unwrap_or_default();
             items.push(Item::new((status_items, i + 1, 0), card.label, text));
         }
-        let masked = |text: &str| match session.as_ref()?.masked(text) {
-            Cow::Owned(text) => Some(text),
-            Cow::Borrowed(_) => None,
+        let masked = |text: &str| {
+            let clean = session.as_ref()?.mask_ended_text(text);
+            (clean != text).then_some(clean)
         };
         encode_page(&items, before, generation, self.mask_revision(), &masked)
     }
 }
 
-/// `masked` gives a text without its keys, if it has any.
+/// `masked` gives a text without its keys, if it has any. `waiting` in the page names every tool
+/// call without a result, also those before it: the phone may still show them that way.
 fn encode_page(
     items: &[Item],
     before: Option<ItemKey>,
@@ -228,8 +228,11 @@ fn encode_page(
     if earlier.is_none() && candidates.next().is_some() {
         earlier = page.last().map(|(key, _)| *key);
     }
+    let waiting: Vec<_> =
+        items.iter().filter(|item| item.pending).map(|item| format!("\"{}\"", written(item.key))).collect();
     let mut json = format!(
-        "{{\"generation\":\"{generation}\",\"mask\":{mask},\"earlier\":{},\"items\":[",
+        "{{\"generation\":\"{generation}\",\"mask\":{mask},\"waiting\":[{}],\"earlier\":{},\"items\":[",
+        waiting.join(","),
         earlier.map_or_else(|| "null".into(), |key| format!("\"{}\"", written(key))),
     )
     .into_bytes();
@@ -328,7 +331,8 @@ fn clipped(session: &Session, text: &str) -> String {
     if text.len() <= most {
         return session.mask_ended_text(text);
     }
-    let mut start = session.mask_ended_text(&session.mask_stream_text(prefix(text, most)));
+    // Masked first: the cut may fall into a key, or into the mark after a part of one.
+    let mut start = prefix(&session.mask_ended_text(text), most).to_owned();
     start.push_str(CUT);
     start
 }
@@ -586,6 +590,15 @@ mod tests {
     }
 
     #[test]
+    fn a_page_names_the_calls_that_wait_before_it() {
+        let mut items: Vec<_> = (1..=150).map(|n| Item::new((n, 0, 0), "Tool", "Bash".into())).collect();
+        items[4].pending = true;
+        let page = encode_page(&items, None, "first", 0, &|_| None);
+        let page: serde_json::Value = serde_json::from_slice(&page).unwrap();
+        assert_eq!((&page["waiting"], &page["items"][0]["key"]), (&serde_json::json!(["5.0.0"]), &"51.0.0".into()));
+    }
+
+    #[test]
     fn encoded_page_respects_byte_limit_even_with_json_escaping() {
         let items: Vec<_> = (1..=100).map(|n| Item::new((n, 0, 0), "Tool", "\u{1}".repeat(MAX_TEXT))).collect();
         let body = encode_page(&items, None, "first", 0, &|_| None);
@@ -680,21 +693,35 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let scratch = crate::testing::Scratch::created("remote-stopped");
-        let model = FakeModel::start(vec![fake::anthropic_turn(&["The key is fixture-sec"], &[], Tokens::default())]);
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(&["The key is fixture-sec"], &[], Tokens::default()),
+            fake::anthropic_turn(&[r"Escaped it is fixture\-sec"], &[], Tokens::default()),
+        ]);
         let secret = Secret::new("fixture-secret-12345");
         let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), secret.clone(), "model");
         config.claude_home = None;
         config.cwd = scratch.to_path_buf();
         let session = Arc::new(Session::open("remote-stopped", config, Default::default(), Arc::new(|| {})).unwrap());
         session.protect_key(&secret);
-        session.send("What is it?");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !session.drain().iter().any(|event| matches!(event, Event::Idle(_))) {
-            assert!(Instant::now() < deadline, "the turn did not end");
-            std::thread::sleep(Duration::from_millis(10));
+        for prompt in ["What is it?", "And escaped?"] {
+            session.send(prompt);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !session.drain().iter().any(|event| matches!(event, Event::Idle(_))) {
+                assert!(Instant::now() < deadline, "the turn did not end");
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
-        let items = Parent::new(&session, &[], std::iter::empty()).items();
+        let parent = Parent::new(&session, &[], std::iter::empty());
+        let items = parent.items();
         assert_eq!((items[1].label, items[1].text.as_str()), ("Assistant", "The key is "));
+        let page = Tab { parent: Some(parent), ..Tab::sample(1) }.page(None, "first");
+        let page = String::from_utf8(page).unwrap();
+        assert!(page.contains("Escaped it is") && !page.contains("fixture"), "{page}");
+
+        // The cut for a long text falls into the mark a tool left after a part of the key.
+        let most = MAX_TEXT - CUT.len();
+        let text = format!("{}fixture-sec [line cut] and more", "x".repeat(most - 15));
+        assert!(!clipped(&session, &text).contains("fixture"));
     }
 
     #[test]

@@ -179,6 +179,7 @@ class Phone {
       body = JSON.stringify({
         generation: `${run}:${tab.generation ?? 1}`,
         mask: 0,
+        waiting: tab.items.filter(item => item.pending).map(item => item.key),
         earlier: start ? tab.items[start].key : null,
         items: tab.items.slice(start, end),
       });
@@ -319,9 +320,12 @@ test("the result of a call that left the newest page is read again", async () =>
   phone.say("1", 3);
   phone.update();
   await phone.pass(2000);
-  assert.deepEqual(phone.shown(), range(1, 8));
+  phone.say("1", 98);
+  phone.update();
+  await phone.pass(2000);
+  assert.deepEqual(phone.shown(), range(1, 106), "it still runs, so nothing is missing");
   items[4] = item(5, "Bash with its result", "Tool");
-  phone.say("1", 99);
+  phone.say("1", 1);
   phone.update();
   await phone.pass(2000);
   assert.deepEqual(phone.shown(), range(6, 107));

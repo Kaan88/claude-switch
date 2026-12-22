@@ -43,8 +43,7 @@ let retry;
 let reconnect;
 let silence;
 const positions = new Map();
-/** The tool calls without a result that were let go once, to be read again. */
-const reread = new Set();
+
 /** What each message and tab on the page was built from. */
 const contents = new WeakMap();
 const markup = new Set(["p", "h3", "blockquote", "pre", "ol", "ul", "li", "em", "strong", "s", "code"]);
@@ -149,10 +148,9 @@ function merge(page) {
   const joined = same && old.some(node => keys.has(node.dataset.key));
   let before = joined ? old.filter(node => order(node.dataset.key, page.items[0].key) < 0) : [];
   // A result goes into its call, which this page no longer covers: Earlier loads it again.
-  const waiting = before.findLastIndex(node => node.dataset.pending && !reread.has(node.dataset.key));
-  if (waiting >= 0) {
-    for (const node of before.slice(0, waiting + 1)) if (node.dataset.pending) reread.add(node.dataset.key);
-    before = before.slice(waiting + 1);
+  const done = before.findLastIndex(node => node.dataset.pending && !page.waiting.includes(node.dataset.key));
+  if (done >= 0) {
+    before = before.slice(done + 1);
     cursor = before[0]?.dataset.key;
   }
   if (!before.length) cursor = page.earlier;
@@ -169,7 +167,7 @@ function show(id) {
   pageTag = undefined;
   cursor = null;
   olderPending = false;
-  reread.clear();
+
   items.replaceChildren();
   tabs.hidden = id !== null;
   chat.hidden = id === null;
