@@ -34,8 +34,8 @@ static FIRST_WAIT_MS: AtomicU64 = AtomicU64::new(1_000);
 /// How long the gateway may take to notice that a request of the session was given up (Stop, or a
 /// message sent over a summary).
 pub(crate) const SETTLE: std::time::Duration = std::time::Duration::from_secs(15);
-/// claude-workers 0.8.5 then refuses the next one with these words, and for good. Later ones say
-/// that the session is busy.
+/// claude-workers up to 0.8.6 then refuses the next one with these words, and for good. From pull
+/// request 69 on it says that the session is busy.
 pub(crate) const STILL_ANSWERS: &str = "the tool results do not match the run";
 
 /// For tests: the waits grow from `ms`. A longer `Retry-After` still counts.

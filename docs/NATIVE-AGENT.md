@@ -374,7 +374,7 @@ Use **Pause**, **Edit goal…** or **Clear goal** above the toolbar or in the ta
 
 ## Usage limits
 
-A busy gateway is not a usage limit: it has too many runs at once, or still answers an earlier request of the same conversation (`session_busy`). It refuses with a 429 that names a short `Retry-After` (up to a minute), and Switch waits and makes the same model call again, for the chat, for subagents and for a summary in the middle of a turn: the waits grow from one second to half a minute, never shorter than the `Retry-After`, up to ten minutes in all. A line under the message box says so, and Stop ends the wait. A 429 without `Retry-After`, or one that speaks of a usage limit, quota or credit, counts as an account out of usage. A refusal with `x-should-retry: false`, such as the gateway's 409 and 400, is shown at once and not sent again (one exception: "Through claude-workers' gateway"). An automatic summary refused so waits until the conversation has changed.
+A busy gateway is not a usage limit: it has too many runs at once, or still answers an earlier request of the same conversation (`session_busy`). It refuses with a 429 that names a short `Retry-After` (up to a minute), and Switch waits and makes the same model call again, for the chat, for subagents and for a summary in the middle of a turn: the waits grow from one second to half a minute, never shorter than the `Retry-After`, up to ten minutes in all. A line under the message box says so, and Stop ends the wait. A 429 without `Retry-After`, or one that speaks of a usage limit, quota or credit, counts as an account out of usage. A refusal with `x-should-retry: false`, such as the gateway's 409 and 400, is shown at once and not sent again (two exceptions, both for older gateways: "Through claude-workers' gateway"). An automatic summary refused so waits until the conversation has changed.
 
 After a usage limit, **Try again** continues the interrupted task. When the provider gives a reset time and Switch can identify the account, **Continue at HH:MM** schedules one continuation at that local time. The notice uses the provider’s time zone when given and local time otherwise. It shows the local date for another day. Past or unknown reset times and waits longer than eight days leave only Try again. Nothing is scheduled until you choose it. **Cancel**, Stop, sending a message or changing models cancels it. A repeated limit needs a new choice. A paused goal stays paused.
 
@@ -645,14 +645,14 @@ model uses them again.
 Providers from the list are sent the original names. claude-workers up to 0.8.6 ends the stopped run only
 for a request that names its call. When it refuses the new names after a change of model on the same
 connection, Switch therefore asks once more with the original ones. Those versions still refuse the first
-message after stopping in a tool, asking another API format and coming back, until that run times out;
-pull request 69 ends the old run instead.
+message after stopping in a tool, asking another API format or an Antigravity model and coming back,
+until that run times out; pull request 69 ends the old run instead.
 
 A session answers one request at a time. A message ends the summary that is being written beside the
 conversation, automatic or asked for with `/compact`, since it could not be used any more. The gateway can
 take a moment to notice that a request was given up, by this or by Stop. Pull request 69 then answers 429
-`session_busy`, which Switch waits for. 0.8.5 answers 409 with `x-should-retry: false`, so for 15 seconds
-after giving a request up Switch tries that one refusal again, up to three times.
+`session_busy`, which Switch waits for. Versions up to 0.8.6 answer 409 with `x-should-retry: false`, so
+for 15 seconds after giving a request up Switch tries that one refusal again, up to three times.
 
 Each summary in the middle of a turn starts two new processes, one for the summary and one to go on
 from it. Both are read almost uncached; the calls after it use the cache again. **Measured 2026-12-22**
