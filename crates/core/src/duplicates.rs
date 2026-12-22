@@ -15,15 +15,23 @@
 //!
 //! Two kinds are found:
 //!
-//! - **Copy:** session A begins with the same record as session B, is strictly shorter, and its
-//!   records appear in B in the same order (a subsequence, counting repeats). Two sessions of
-//!   equal length are never copies of each other.
+//! - **Copy:** session A begins with the same record as session B and its records appear in B in the
+//!   same order (a subsequence, counting repeats). Of two sessions with the same records (a copy
+//!   that was never used) only the one changed later is listed.
 //! - **Handed over (report-only):** the opening human message of session N is a handover note
 //!   naming session O (`## Source session` with `ID: O`, or `"Read the handover file at …"` for a
 //!   saved file named after O in Switch's `handover` folder), every conversation turn of O carries
 //!   a usable timestamp, and O has no turn after that message. Because N holds only a summary,
 //!   these rows are listed for information only and are never tickable or eligible to hide unless O also
 //!   passes the full content-coverage check (in which case it is listed as a `Copy`).
+//!
+//! Three things a copy never shares are not part of that comparison, because they carry nothing of
+//! the chat: the context Claude Code writes for itself ([`records::own_context`]), the session's
+//! name, and a queued or last prompt that only repeats a message the same transcript holds (that
+//! message is compared).
+//!
+//! A pair that is mostly the same but not wholly is reported as [`Kind::Almost`] with what the
+//! shorter one has of its own. It can never be hidden.
 //!
 //! Right before hiding, [`still_holds`]
 //! re-reads the candidate's full content digest, the holder's scanned prefix digest, the 15-minute
@@ -47,8 +55,11 @@ use crate::util::reparse as is_reparse;
 /// A transcript changed this recently may still be written to: it is left out.
 pub const QUIET_MS: u64 = 15 * 60 * 1000;
 
-/// A transcript (or sibling folder file) larger than this is skipped and kept.
+/// A transcript (or sibling folder file) larger than this is kept.
 pub const MAX_TRANSCRIPT: u64 = 64 * 1024 * 1024;
+
+/// A longer session may be this large and still be read to see what it holds. It is only read.
+pub const MAX_HOLDER: u64 = 512 * 1024 * 1024;
 
 /// Top-level record fields that provably differ between a session copy/fork and the longer session
 /// that holds its turns, carrying no conversation content of their own:
@@ -73,6 +84,37 @@ pub enum Kind {
     Copy,
     /// Report-only: a handover note opening the holder names it, and every turn predates the note.
     HandedOver,
+    /// Report-only: most of it is in the holder, but not all.
+    Almost(Own),
+}
+
+/// What a session that is almost a copy has of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Own {
+    /// This many messages (prompts, answers, tool calls and results) are in no form in the holder.
+    Messages(usize),
+    /// Every message is in the holder, but other records or their order differ.
+    Records,
+    /// Its records are all held, but its own folder has files the holder's folder lacks.
+    Files,
+    /// Its records are all held, but it is over [`MAX_TRANSCRIPT`].
+    TooLarge,
+}
+
+/// Sessions the scan could not judge, or would have listed at a quieter moment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LeftOut {
+    /// Held by another session, but running or changed in the last [`QUIET_MS`].
+    pub busy: usize,
+    /// Over [`MAX_HOLDER`], unreadable, or holding records Switch does not know.
+    pub unread: usize,
+}
+
+/// Everything a scan has to say.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Scan {
+    pub found: Vec<Found>,
+    pub left_out: LeftOut,
 }
 
 impl Kind {
@@ -168,8 +210,16 @@ pub struct Transcript {
     pub modified_ms: u64,
     /// Byte count and SHA-256 of the whole file as scanned.
     pub digest: Digest,
-    /// Conversation, title and resume records in file order.
+    /// The compared records in file order.
     turns: Vec<Record>,
+    /// Uuids of records that are not compared, with the nearest compared record before each, so
+    /// that a link to one of them is followed to what it stands for.
+    passed: HashMap<Arc<str>, Option<Box<str>>>,
+    /// The texts of its own prompts, whitespace squeezed; only until [`Transcript::settle`].
+    prompts: Vec<String>,
+    /// Records that may only repeat one of `prompts`: index in `turns`, text, whether a part of a
+    /// prompt is enough.
+    repeats: Vec<(usize, String, bool)>,
     project: Option<Arc<str>>,
     folders: HashMap<String, Arc<str>>,
     uuids: HashSet<Arc<str>>,
@@ -188,6 +238,7 @@ pub struct Transcript {
 #[derive(Clone, Debug)]
 struct Record {
     digest: [u8; 32],
+    message: bool,
     cwd: Option<Arc<str>>,
     uuid: Option<Arc<str>>,
     links: [Option<Box<str>>; RECORD_LINKS.len()],
@@ -214,11 +265,11 @@ fn record_id<'a>(v: &'a Value, field: &str) -> Option<Option<&'a str>> {
     if v[field].is_null() { Some(None) } else { v[field].as_str().filter(|id| !id.is_empty()).map(Some) }
 }
 
-/// Reads one transcript whole, up to [`MAX_TRANSCRIPT`], refusing links, folders, oversized files,
+/// Reads one transcript whole, up to [`MAX_HOLDER`], refusing links, folders, oversized files,
 /// read errors, malformed lines, unknown record types, and files that change while being read.
 /// `None` keeps the session out of the list.
 pub fn read(id: &str, key: FileKey) -> Option<Transcript> {
-    read_within(id, key, MAX_TRANSCRIPT, || false)
+    read_within(id, key, MAX_HOLDER, || false)
 }
 
 /// [`read`] with a caller-supplied size limit (bytes) and cancellation check.
@@ -278,6 +329,7 @@ pub(crate) fn read_within(id: &str, key: FileKey, max: u64, cancelled: impl Fn()
         return None;
     }
     t.digest = Digest { bytes: total, sha256: finish_sha256(hasher) };
+    t.settle();
     Some(t)
 }
 
@@ -295,7 +347,14 @@ impl Transcript {
             self.repeated_uuid |= !self.uuids.insert(Arc::clone(uuid));
         }
         self.calls.add(v);
-        if is_bookkeeping(v) {
+        // A name is shown with the session wherever it is listed; it is no part of the chat.
+        let named = kind == "custom-title" && v["customTitle"].is_string();
+        if is_bookkeeping(v) || records::own_context(v) || named {
+            let Some(parent) = record_id(v, "parentUuid") else { return false };
+            if let Some(uuid) = uuid {
+                let parent = parent.and_then(|id| self.followed(id));
+                self.passed.insert(uuid, parent);
+            }
             return true;
         }
         let Some(digest) = record_digest(v) else { return false };
@@ -317,9 +376,11 @@ impl Transcript {
         let mut links = [const { None }; RECORD_LINKS.len()];
         for (slot, field) in links.iter_mut().zip(RECORD_LINKS) {
             let Some(id) = record_id(v, field) else { return false };
-            *slot = id.map(Box::from);
+            *slot = id.and_then(|id| self.followed(id));
         }
-        self.turns.push(Record { digest, cwd, uuid, links });
+        let message = matches!(kind, "user" | "assistant");
+        self.note_prompts(kind, v);
+        self.turns.push(Record { digest, message, cwd, uuid, links });
 
         if matches!(kind, "custom-title" | "last-prompt" | "agent-setting") {
             return true;
@@ -336,6 +397,56 @@ impl Transcript {
             self.check_opening(kind, v, at);
         }
         true
+    }
+
+    /// The record a link to `id` stands for: itself, or the nearest compared one before it.
+    fn followed(&self, id: &str) -> Option<Box<str>> {
+        self.passed.get(id).map_or_else(|| Some(Box::from(id)), Clone::clone)
+    }
+
+    /// Remembers the text of a prompt, and of a record that may only repeat one.
+    fn note_prompts(&mut self, kind: &str, v: &Value) {
+        match kind {
+            "user" => self.prompts.extend(plain_texts(&v["message"]["content"]).0),
+            "attachment" if v["attachment"]["type"] == "queued_command" => {
+                self.prompts.extend(plain_texts(&v["attachment"]["prompt"]).0);
+            }
+            "queue-operation" => {
+                if let (texts, true) = plain_texts(&v["content"])
+                    && let [text] = texts.as_slice()
+                {
+                    self.repeats.push((self.turns.len(), text.clone(), false));
+                }
+            }
+            "last-prompt" if records::kind(v) == records::Kind::Aside => {
+                let text = squeezed(v["lastPrompt"].as_str().unwrap_or_default());
+                self.repeats.push((self.turns.len(), text.trim_end_matches('…').trim_end().to_owned(), true));
+            }
+            _ => {}
+        }
+    }
+
+    /// Once the whole file is read: drops the records that only repeat a prompt it holds. One that
+    /// repeats nothing (a prompt queued and never sent) stays and is compared.
+    fn settle(&mut self) {
+        let prompts = std::mem::take(&mut self.prompts);
+        let whole: HashSet<&str> = prompts.iter().map(String::as_str).collect();
+        let mut known: HashMap<String, bool> = HashMap::new();
+        let mut drop = HashSet::new();
+        for (at, text, part) in std::mem::take(&mut self.repeats) {
+            let held = whole.contains(text.as_str())
+                || part
+                    && (text.is_empty()
+                        || *known.entry(text).or_insert_with_key(|text| prompts.iter().any(|p| p.contains(text))));
+            if held {
+                drop.insert(at);
+            }
+        }
+        let mut at = 0;
+        self.turns.retain(|_| {
+            at += 1;
+            !drop.contains(&(at - 1))
+        });
     }
 
     /// Checks whether this record closes the session's opening slot (and if so, whether it is a
@@ -383,6 +494,29 @@ impl Transcript {
             }
             _ => {}
         }
+    }
+}
+
+/// Text with every run of whitespace as one space.
+fn squeezed(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The text blocks of a prompt, squeezed, and whether text is all it has.
+fn plain_texts(content: &Value) -> (Vec<String>, bool) {
+    match content {
+        Value::String(text) => (vec![squeezed(text)], true),
+        Value::Array(blocks) => {
+            let texts: Vec<String> = blocks
+                .iter()
+                .filter(|b| b["type"] == "text")
+                .filter_map(|b| b["text"].as_str())
+                .map(squeezed)
+                .collect();
+            let all = texts.len() == blocks.len();
+            (texts, all)
+        }
+        _ => (Vec::new(), false),
     }
 }
 
@@ -526,11 +660,13 @@ fn hash_value(v: &Value, h: &mut Context) {
 }
 
 /// Matches in file order and translates each edge through its already matched target. Duplicate
-/// UUIDs and edges to records we cannot map (such as dangling or forward links) leave the copy kept.
+/// UUIDs and edges to records we cannot map (such as forward links) leave the copy kept. An edge to
+/// a record that neither file has (what came before a compaction) is the same when its id is.
 fn subsequence(part: &Transcript, whole: &Transcript) -> bool {
     if part.project.is_none() || part.project != whole.project || part.repeated_uuid || whole.repeated_uuid {
         return false;
     }
+    let absent = |id: &str| !part.uuids.contains(id) && !whole.uuids.contains(id);
     let mut mapping: HashMap<&str, &str> = HashMap::new();
     let mut rest = whole.turns.iter();
     for (index, want) in part.turns.iter().enumerate() {
@@ -540,7 +676,7 @@ fn subsequence(part: &Transcript, whole: &Transcript) -> bool {
                 && want.uuid.is_some() == have.uuid.is_some()
                 && want.links.iter().zip(&have.links).all(|(from, to)| match (from.as_deref(), to.as_deref()) {
                     (None, None) => true,
-                    (Some(from), Some(to)) => mapping.get(from).copied() == Some(to),
+                    (Some(from), Some(to)) => mapping.get(from).copied() == Some(to) || (from == to && absent(from)),
                     _ => false,
                 })
         };
@@ -619,6 +755,13 @@ pub fn find_with_ambiguous(
     ambiguous: &HashSet<String>,
     now_ms: u64,
 ) -> Vec<Found> {
+    let found = find_all(all, running, ambiguous, now_ms).found;
+    found.into_iter().filter(|f| !matches!(f.kind, Kind::Almost(_))).collect()
+}
+
+/// As [`find_with_ambiguous`], with the pairs that are almost the same and what was left out.
+pub fn find_all(all: &[Transcript], running: &HashSet<String>, ambiguous: &HashSet<String>, now_ms: u64) -> Scan {
+    let mut left_out = LeftOut::default();
     let mut by_id: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, t) in all.iter().enumerate() {
         by_id.entry(t.id.to_ascii_lowercase()).or_default().push(i);
@@ -645,17 +788,23 @@ pub fn find_with_ambiguous(
     let mut listed = HashSet::new();
     for (a, t) in all.iter().enumerate() {
         let Some(first) = t.turns.first() else { continue };
-        if !quiet(t, running, &all_ambiguous, now_ms) {
-            continue;
-        }
         let holder = by_first[&first.digest]
             .iter()
             .copied()
-            .filter(|&b| b != a && all[b].turns.len() > t.turns.len() && subsequence(t, &all[b]))
+            .filter(|&b| {
+                let (len, own) = (all[b].turns.len(), t.turns.len());
+                // Of two with the same records the later one is the copy, so that one always stays.
+                b != a && (len > own || len == own && rank(b) < rank(a)) && subsequence(t, &all[b])
+            })
             .min_by(|&x, &y| rank(x).cmp(&rank(y)));
         if let Some(b) = holder {
             listed.insert(a);
-            out.push(between(&all[a], &all[b], Kind::Copy));
+            if !quiet(t, running, &all_ambiguous, now_ms) {
+                left_out.busy += 1;
+                continue;
+            }
+            let kind = if t.digest.bytes > MAX_TRANSCRIPT { Kind::Almost(Own::TooLarge) } else { Kind::Copy };
+            out.push(between(&all[a], &all[b], kind));
         }
     }
 
@@ -685,7 +834,32 @@ pub fn find_with_ambiguous(
             handed.remove(&o);
         }
     }
-    out
+
+    // Pairs that went on separately after most of the chat: never to hide, but worth a reason.
+    let tail = out.len();
+    for group in by_first.values().filter(|group| group.len() > 1) {
+        let messages: HashMap<usize, HashSet<[u8; 32]>> =
+            group.iter().map(|&i| (i, all[i].turns.iter().filter(|r| r.message).map(|r| r.digest).collect())).collect();
+        for &a in group.iter().filter(|a| !listed.contains(*a) && !handed.contains(*a)) {
+            let t = &all[a];
+            let total = t.turns.iter().filter(|r| r.message).count();
+            let holder = group
+                .iter()
+                .copied()
+                .filter(|&b| b != a && rank(b) < rank(a) && t.project.is_some() && t.project == all[b].project)
+                .map(|b| (t.turns.iter().filter(|r| r.message && messages[&b].contains(&r.digest)).count(), b))
+                .max_by(|x, y| x.0.cmp(&y.0).then_with(|| rank(y.1).cmp(&rank(x.1))));
+            let Some((shared, b)) = holder.filter(|(shared, _)| *shared >= 2 && shared * 2 >= total) else { continue };
+            if !quiet(t, running, &all_ambiguous, now_ms) {
+                left_out.busy += 1;
+                continue;
+            }
+            let own = if shared < total { Own::Messages(total - shared) } else { Own::Records };
+            out.push(between(t, &all[b], Kind::Almost(own)));
+        }
+    }
+    out[tail..].sort_by(|x, y| x.id.cmp(&y.id));
+    Scan { found: out, left_out }
 }
 
 fn between(t: &Transcript, holder: &Transcript, kind: Kind) -> Found {
@@ -871,7 +1045,7 @@ fn digest_open_file_with(mut f: &File, max: u64, before_final_stamp: impl FnOnce
 /// Computes the SHA-256 digest of the first `prefix_len` bytes of `file` (refusing symlinks,
 /// folders, shorter files and read errors). Growth is allowed only after a newline.
 pub fn prefix_digest(file: &Path, prefix_len: u64) -> Option<Digest> {
-    if prefix_len == 0 || prefix_len > MAX_TRANSCRIPT {
+    if prefix_len == 0 || prefix_len > MAX_HOLDER {
         return None;
     }
     let meta = std::fs::symlink_metadata(file).ok()?;
@@ -971,14 +1145,13 @@ pub fn verify_candidate_handle(found: &Found, file: &File, now_ms: u64) -> Resul
     Ok(())
 }
 
-/// Reads every transcript within [`MAX_TRANSCRIPT`] and finds what can go.
+/// Reads every transcript within [`MAX_HOLDER`] and finds what can go.
 pub fn scan(entries: &[Entry], running: &HashSet<String>, now_ms: u64) -> Vec<Found> {
     scan_cancel(entries, running, &HashSet::new(), now_ms, || false).unwrap_or_default()
 }
 
-/// As [`scan`], also treating `ambiguous` ids as keep, filtering out candidates whose sibling
-/// folder holds any file not byte-identical in the holder's folder, and stopping early when
-/// `cancelled()` turns true.
+/// As [`scan`], also treating `ambiguous` ids as keep and stopping early when `cancelled()` turns
+/// true. Only what [`find`] lists: copies whose sibling folder is covered, and handed-over sessions.
 pub fn scan_cancel(
     entries: &[Entry],
     running: &HashSet<String>,
@@ -986,28 +1159,45 @@ pub fn scan_cancel(
     now_ms: u64,
     cancelled: impl Fn() -> bool,
 ) -> Option<Vec<Found>> {
+    let scan = scan_all(entries, running, ambiguous, now_ms, cancelled)?;
+    Some(scan.found.into_iter().filter(|f| !matches!(f.kind, Kind::Almost(_))).collect())
+}
+
+/// Everything the scan has to say: also the pairs that are almost the same, a copy whose sibling
+/// folder holds a file that is not byte-identical in the holder's folder among them, and what was
+/// left out. `None` when `cancelled()` turned true.
+pub fn scan_all(
+    entries: &[Entry],
+    running: &HashSet<String>,
+    ambiguous: &HashSet<String>,
+    now_ms: u64,
+    cancelled: impl Fn() -> bool,
+) -> Option<Scan> {
+    let mut unread = 0;
     let mut all = Vec::with_capacity(entries.len());
     for entry in entries {
         if cancelled() {
             return None;
         }
-        if let Some(t) = read_within(&entry.id, entry.key.clone(), MAX_TRANSCRIPT, &cancelled) {
-            all.push(t);
+        match read_within(&entry.id, entry.key.clone(), MAX_HOLDER, &cancelled) {
+            Some(t) => all.push(t),
+            None => unread += 1,
         }
     }
     if cancelled() {
         return None;
     }
-    let mut found = Vec::new();
-    for f in find_with_ambiguous(&all, running, ambiguous, now_ms) {
+    let mut scan = find_all(&all, running, ambiguous, now_ms);
+    scan.left_out.unread = unread;
+    for f in &mut scan.found {
         if cancelled() {
             return None;
         }
-        if sibling_folder_covered(&f.key.file, &f.holder_key.file) {
-            found.push(f);
+        if f.kind == Kind::Copy && !sibling_folder_covered(&f.key.file, &f.holder_key.file) {
+            f.kind = Kind::Almost(Own::Files);
         }
     }
-    Some(found)
+    Some(scan)
 }
 
 #[cfg(test)]

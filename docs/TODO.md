@@ -913,8 +913,14 @@ Memory, CPU, sessions, first checks:
   folders, worktrees, former worktrees, handover notes, orphaned marks: path-based Recycle Bin and Trash, no git
   commands that can write, unmarked pre-delivery notes, forgotten import sources), so nothing is removed; each
   group's hint now says why it is list-only, and DESIGN.md records the blockers per kind. Checked: `cargo test
-  --workspace` (3,254 passed), CI on Windows and Linux, CodeQL. Not checked: the page on real data. Removal needs
-  handle-based recycling first; reopen only with that.
+  --workspace` (3,254 passed), CI on Windows and Linux, CodeQL. Not checked: the page on real data. Replaced on
+  2026-12-22 (next item).
+- **Housekeeping can act, and Clean up duplicates says why** (owner, 2026-12-22, `fix/housekeeping`): Housekeeping
+  has a filter, a selection and Remove… to the Recycle Bin after one question, checked again per item right before
+  the move; rows that cannot go say why. Clean up duplicates compares what a fork really shares, lists pairs that are almost the
+  same with what is missing, and a row that cannot be ticked shows its reason on a click. Checked: the tests of
+  both pages and their core modules, clippy, pictures of both pages. Not checked: a real Recycle Bin call, the live
+  window.
 - **A refused ChatGPT handover is offered again after a restart** (merged 2026-12-14, PR #66): the submitted text is
   saved unopened before the shell call and settled only when the shell accepts the link; the active mark holds a
   flat `covers:` list of earlier revisions (only plain kept handovers of the same session). Checked: `cargo test

@@ -7,13 +7,15 @@ use std::time::Instant;
 
 use claude_switch_core::delete::Bin;
 use claude_switch_core::duplicates::hidden::{self, Record};
-use claude_switch_core::duplicates::{self, Entry, FileKey, Found, Kind};
+use claude_switch_core::duplicates::{self, Entry, FileKey, Found, Kind, LeftOut, Own, Scan};
+use claude_switch_core::housekeeping::size_text;
 use claude_switch_core::sessions::{folder_key, folder_name};
 use claude_switch_core::{Config, Refusal, Roots, Session};
 use mdshared_app::job::Job;
-use mdshared_ui::check::{TICK, Tick, draw_tick};
+use mdshared_ui::check::{TICK, Tick, draw_tick, draw_tick_state};
+use mdshared_ui::controls::checkbox::State as TickState;
 use mdshared_ui::gfx::{Face, Painter, Rect};
-use mdshared_ui::keys::KeyName;
+use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::overlay::{DIALOG_FOOTER, DIALOG_PAD, dialog_card};
 
 use crate::dialogs::{CANCEL, Dialog, Draw, OK, Pending};
@@ -77,6 +79,73 @@ struct Row {
     block: Option<&'static str>,
 }
 
+/// The parts of the list, in their order.
+const SECTIONS: [(&str, &str); 3] = [
+    ("Duplicates", "everything in them is also in a longer session"),
+    ("Almost the same", "kept: each has something of its own"),
+    ("Handed over", "kept: the new session has a summary, not the messages"),
+];
+
+fn section(kind: Kind) -> usize {
+    match kind {
+        Kind::Copy => 0,
+        Kind::Almost(_) => 1,
+        Kind::HandedOver => 2,
+    }
+}
+
+/// A line of the list: a part's heading, or a row by its index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Line {
+    Head(usize),
+    Row(usize),
+}
+
+impl Row {
+    /// How it relates to the other session, for its second line.
+    fn relation(&self) -> String {
+        let holder = &self.holder;
+        match self.found.kind {
+            Kind::Copy => format!("all in “{holder}”"),
+            Kind::HandedOver => format!("handed over to “{holder}”"),
+            Kind::Almost(Own::Messages(1)) => format!("1 message of its own, the rest in “{holder}”"),
+            Kind::Almost(Own::Messages(n)) => format!("{n} messages of its own, the rest in “{holder}”"),
+            Kind::Almost(Own::Records) => format!("notes of its own, all messages in “{holder}”"),
+            Kind::Almost(Own::Files) => format!("files of its own, all messages in “{holder}”"),
+            Kind::Almost(Own::TooLarge) => format!("all in “{holder}”, but too large to hide"),
+        }
+    }
+
+    /// The whole reason it has no box, for the line under the list.
+    fn why_kept(&self) -> Option<String> {
+        let holder = &self.holder;
+        let why = match self.found.kind {
+            Kind::Copy => return self.block.map(block_text),
+            Kind::HandedOver => {
+                format!("Not a duplicate: “{holder}” began with a summary of it, so its own messages are nowhere else.")
+            }
+            Kind::Almost(Own::Messages(1)) => {
+                format!("Not a duplicate: 1 of its messages (a prompt, an answer or a tool call) is not in “{holder}”.")
+            }
+            Kind::Almost(Own::Messages(n)) => {
+                format!("Not a duplicate: {n} of its messages (prompts, answers and tool calls) are not in “{holder}”.")
+            }
+            Kind::Almost(Own::Records) => format!(
+                "Every message is in “{holder}”, but something else is not: a prompt that was never sent, \
+                 a hook's output or another order."
+            ),
+            Kind::Almost(Own::Files) => format!(
+                "Every message is in “{holder}”, but its folder has files (agents' chats or long tool output) \
+                 that the other's folder lacks."
+            ),
+            Kind::Almost(Own::TooLarge) => {
+                format!("Everything is in “{holder}”, but Switch hides no transcript over 64 MB.")
+            }
+        };
+        Some(format!("{why} Show in list takes you to it, to open or delete it yourself."))
+    }
+}
+
 /// Input for one ticked row sent to the background hide worker.
 struct HideItem {
     id: String,
@@ -102,12 +171,14 @@ struct HideReport {
 }
 
 pub(crate) type HiddenRows = Result<Vec<hidden::Entry>, String>;
-type DuplicateScan = (u64, Job<(Vec<Scanned>, HiddenRows)>);
+type DuplicateScan = (u64, Job<(Vec<Scanned>, LeftOut, HiddenRows)>);
 type HiddenJob = Job<(Result<(), Refusal>, HiddenRows)>;
 type RemoveHiddenJob = Job<(RemoveHiddenReport, HiddenRows)>;
 const SHOW_HIDDEN: u32 = 3;
 const FORGET: u32 = 4;
 const REMOVE_HIDDEN: u32 = 5;
+const SHOW_IN_LIST: u32 = 6;
+const TICK_ALL: u32 = 7;
 
 enum RemoveHiddenOutcome {
     Removed,
@@ -178,6 +249,8 @@ pub struct DuplicatesDialog {
     notice: Option<String>,
     scroll: usize,
     rows_in_view: usize,
+    /// What the scan could not list.
+    left_out: LeftOut,
     /// The exact `(account, path)` painted for each visible hit slot `ROW + slot`.
     drawn_keys: Vec<RowKey>,
 }
@@ -262,12 +335,13 @@ impl AppState {
         out
     }
 
-    /// Why a duplicates row cannot be ticked: running/open/pinned, or report-only (`HandedOver`).
+    /// Why a duplicates row cannot be ticked: running/open/pinned, or report-only (`HandedOver`
+    /// and `Almost`).
     fn row_block(&self, id: &str, kind: Kind, paths: Option<&PhysicalPaths>) -> Option<&'static str> {
         if let Some(block) = self.delete_block(id) {
             Some(block)
         } else if !kind.hideable() {
-            Some("Report only \u{2014} summary only")
+            Some("Report only")
         } else if !self.source.is_demo()
             && let Some(reason) = hidden::hide_unavailable()
         {
@@ -341,6 +415,7 @@ impl AppState {
             notice: None,
             scroll: 0,
             rows_in_view: 8,
+            left_out: LeftOut::default(),
             drawn_keys: Vec::new(),
         })));
         let Source::Real(roots) = &self.source else {
@@ -362,19 +437,21 @@ impl AppState {
             if partial {
                 // An account's projects folder could not be read: uniqueness across accounts cannot
                 // be verified, so keep everything rather than risk a false match.
-                return (Vec::new(), hidden);
+                return (Vec::new(), LeftOut { unread: entries.len(), ..LeftOut::default() }, hidden);
             }
             let entries: Vec<_> =
                 entries.into_iter().filter(|entry| hidden::is_project_transcript(&config, &entry.key.file)).collect();
             let mut ambiguous = known_ambiguous;
             ambiguous.extend(disk_ambiguous);
+            let Scan { found, left_out } =
+                duplicates::scan_all(&entries, &running, &ambiguous, now, || cancel.cancelled()).unwrap_or_default();
             (
-                duplicates::scan_cancel(&entries, &running, &ambiguous, now, || cancel.cancelled())
-                    .unwrap_or_default()
+                found
                     .into_iter()
                     .take_while(|_| !cancel.cancelled())
                     .map(|found| Scanned { paths: PhysicalPaths::resolve(&found), found })
                     .collect(),
+                left_out,
                 hidden,
             )
         }) {
@@ -419,8 +496,8 @@ impl AppState {
             })
             .collect();
         rows.sort_by(|a, b| {
-            (a.found.kind != Kind::Copy, std::cmp::Reverse(a.active_ms), &a.key.account, &a.key.file).cmp(&(
-                b.found.kind != Kind::Copy,
+            (section(a.found.kind), std::cmp::Reverse(a.active_ms), &a.key.account, &a.key.file).cmp(&(
+                section(b.found.kind),
                 std::cmp::Reverse(b.active_ms),
                 &b.key.account,
                 &b.key.file,
@@ -497,9 +574,14 @@ impl AppState {
         {
             let generation = *generation;
             self.duplicates.scan = None;
-            if let PollJob::Done((found, hidden)) = outcome {
+            if let PollJob::Done((found, left_out, hidden)) = outcome {
                 self.apply_hidden_duplicates(hidden);
                 self.duplicates_found(generation, found);
+                if let Some(Dialog::Duplicates(d)) = &mut self.dialog
+                    && d.generation == generation
+                {
+                    d.left_out = left_out;
+                }
             } else {
                 self.duplicates_found(generation, Vec::new());
             }
@@ -820,6 +902,18 @@ fn demo_found(st: &AppState) -> Vec<Found> {
             digest: duplicates::Digest::default(),
             holder_digest: duplicates::Digest::default(),
         });
+        if same.len() > 3 {
+            let almost = same[1];
+            out.push(Found {
+                id: almost.id.clone(),
+                key: st.row_key(almost),
+                holder: newest.id.clone(),
+                holder_key: st.row_key(newest),
+                kind: Kind::Almost(Own::Messages(4)),
+                digest: duplicates::Digest::default(),
+                holder_digest: duplicates::Digest::default(),
+            });
+        }
         if out.len() >= 6 {
             break;
         }
@@ -876,13 +970,65 @@ impl DuplicatesDialog {
         picked
     }
 
+    /// Ticks or unticks a row; one without a box says why instead.
     fn toggle_key(&mut self, key: &RowKey) {
-        let allowed = self.rows.as_ref().is_some_and(|rows| rows.iter().any(|r| &r.key == key && r.block.is_none()));
+        let row = self.rows.iter().flatten().find(|r| &r.key == key);
+        let allowed = row.is_some_and(|r| r.block.is_none());
+        self.notice = row.filter(|r| r.block.is_some()).and_then(Row::why_kept);
         if allowed && !self.ticked.remove(key) {
             self.ticked.insert(key.clone());
         }
-        self.notice = None;
         self.highlight = Some(key.clone());
+    }
+
+    /// Every row that can be hidden, ticked or not.
+    fn tickable(&self) -> impl Iterator<Item = &Row> {
+        self.rows.iter().flatten().filter(|r| r.block.is_none())
+    }
+
+    fn tick_state(&self) -> Option<TickState> {
+        let all = self.tickable().count();
+        (all > 0).then_some(match self.ticked_count() {
+            0 => TickState::Unchecked,
+            n if n == all => TickState::Checked,
+            _ => TickState::Mixed,
+        })
+    }
+
+    /// Ticks every row that can be hidden, or none when all were ticked.
+    fn tick_all(&mut self) {
+        self.ticked = match self.tick_state() {
+            None | Some(TickState::Checked) => HashSet::new(),
+            _ => self.tickable().map(|r| r.key.clone()).collect(),
+        };
+        self.notice = None;
+    }
+
+    /// The rows under the headings of the parts that have any.
+    fn lines(&self) -> Vec<Line> {
+        let mut out = Vec::new();
+        let mut part = None;
+        for (at, row) in self.rows.iter().flatten().enumerate() {
+            let own = section(row.found.kind);
+            if part != Some(own) {
+                out.push(Line::Head(own));
+                part = Some(own);
+            }
+            out.push(Line::Row(at));
+        }
+        out
+    }
+
+    fn left_out_text(&self) -> String {
+        let LeftOut { busy, unread } = self.left_out;
+        let mut out = String::new();
+        if busy > 0 {
+            out.push_str(&format!(" {busy} more run or changed in the last 15 minutes."));
+        }
+        if unread > 0 {
+            out.push_str(&format!(" {unread} could not be read or hold records Switch does not know."));
+        }
+        out
     }
 
     pub(crate) fn draw(&mut self, d: &mut Draw<'_>, p: &mut Painter, w: f32, h: f32) {
@@ -970,70 +1116,117 @@ impl DuplicatesDialog {
         let head = match &self.rows {
             None => "Scanning the transcripts\u{2026}".to_owned(),
             Some(r) if r.is_empty() => "No duplicates found.".to_owned(),
-            Some(r) => format!("{} found \u{b7} {ticked} ticked", r.len()),
+            Some(r) => {
+                let count = |part: usize| r.iter().filter(|r| section(r.found.kind) == part).count();
+                let mut head = match count(0) {
+                    0 => "No duplicates".to_owned(),
+                    1 => "1 duplicate".to_owned(),
+                    n => format!("{n} duplicates"),
+                };
+                if ticked > 0 {
+                    let bytes = r.iter().filter(|r| self.ticked.contains(&r.key)).map(|r| r.found.digest.bytes).sum();
+                    head.push_str(&format!(" \u{b7} {ticked} ticked, {}", size_text(bytes)));
+                }
+                for (part, what) in [(1, "almost the same"), (2, "handed over")] {
+                    if count(part) > 0 {
+                        head.push_str(&format!(" \u{b7} {} {what}", count(part)));
+                    }
+                }
+                head
+            }
         };
         p.text(Face::Semibold, 13.0, x, card.y + 66.0, &head, pal.text, width);
         let list = Rect::new(x, card.y + 82.0, width, rows as f32 * ROW_H);
         p.frame(list, 5.0, pal.field, pal.line);
         let clip = p.clip(list);
         let now = crate::list::now_ms();
-        let total = self.rows.as_ref().map_or(0, Vec::len);
-        let max_scroll = total.saturating_sub(rows);
-        self.scroll = self.scroll.min(max_scroll);
+        let lines = self.lines();
+        self.scroll = self.scroll.min(lines.len().saturating_sub(rows));
         self.drawn_keys.clear();
-        if let Some(all) = &self.rows {
-            for (slot, row) in all.iter().skip(self.scroll).take(rows).enumerate() {
-                let r = Rect::new(list.x, list.y + slot as f32 * ROW_H, list.w, ROW_H);
-                let hit_id = ROW + slot as u32;
-                let hot = d.hover == Some(Target::Dialog(hit_id));
-                let highlighted = self.highlight.as_ref() == Some(&row.key);
-                let is_ticked = self.ticked.contains(&row.key);
-                if (hot && row.block.is_none()) || highlighted {
-                    p.rbox(r.inset(2.0), 4.0, pal.selection);
+        let all_state = self.tick_state();
+        for (slot, line) in lines.iter().skip(self.scroll).take(rows).enumerate() {
+            let r = Rect::new(list.x, list.y + slot as f32 * ROW_H, list.w, ROW_H);
+            let tick_box = Rect::new(r.x + 12.0, r.cy() - TICK / 2.0, TICK, TICK);
+            let tx = r.x + 20.0 + TICK;
+            let tw = r.w - TICK - 32.0;
+            let row = match *line {
+                Line::Head(part) => {
+                    p.fill(r, pal.pane);
+                    if let Some(state) = all_state.filter(|_| part == 0) {
+                        if d.hover == Some(Target::Dialog(TICK_ALL)) {
+                            p.rbox(r.inset(2.0), 4.0, pal.hover);
+                        }
+                        draw_tick_state(p, &pal, tick_box, state, Tick::new(false));
+                        d.hits.push((r, Target::Dialog(TICK_ALL)));
+                    }
+                    let (title, about) = SECTIONS[part];
+                    p.text(Face::Semibold, 13.0, tx, r.y + 16.0, title, pal.text, tw);
+                    p.text(Face::Ui, 12.0, tx, r.y + 33.0, about, pal.muted, tw);
+                    p.fill(Rect::new(r.x, r.bottom() - p.px(), r.w, p.px()), pal.line);
+                    continue;
                 }
-                let tick = if row.block.is_some() { Tick::disabled(is_ticked) } else { Tick::new(is_ticked) };
-                let tick = if highlighted { tick.with_focus() } else { tick };
-                draw_tick(p, &pal, Rect::new(r.x + 12.0, r.cy() - TICK / 2.0, TICK, TICK), tick);
-                let tx = r.x + 20.0 + TICK;
-                let tw = r.w - TICK - 32.0;
-                let title = match row.block {
-                    Some(block) => format!("{}  ({block})", row.title),
-                    None => row.title.clone(),
-                };
-                p.text(Face::Semibold, 13.0, tx, r.y + 17.0, &title, pal.text, tw);
-                let what = match row.found.kind {
-                    Kind::Copy => "all in",
-                    Kind::HandedOver => "handed over to",
-                };
-                let line = format!(
-                    "{}  \u{b7}  {}  \u{b7}  {what} \u{201c}{}\u{201d}",
-                    folder_name(&row.folder),
-                    crate::list::ago(now, row.active_ms),
-                    row.holder
-                );
-                p.text(Face::Ui, 12.0, tx, r.y + 35.0, &line, pal.muted, tw);
-                self.drawn_keys.push(row.key.clone());
-                d.hits.push((r, Target::Dialog(hit_id)));
+                Line::Row(at) => match self.rows.as_ref().and_then(|rows| rows.get(at)) {
+                    Some(row) => row,
+                    None => continue,
+                },
+            };
+            let hit = Target::Dialog(ROW + self.drawn_keys.len() as u32);
+            let highlighted = self.highlight.as_ref() == Some(&row.key);
+            if highlighted || d.hover == Some(hit) {
+                p.rbox(r.inset(2.0), 4.0, if highlighted { pal.selection } else { pal.hover });
             }
+            // A row that is only reported has no box, so none looks broken.
+            if row.found.kind.hideable() {
+                let on = self.ticked.contains(&row.key);
+                let tick = if row.block.is_some() { Tick::disabled(on) } else { Tick::new(on) };
+                draw_tick(p, &pal, tick_box, if highlighted { tick.with_focus() } else { tick });
+            }
+            p.text(Face::Semibold, 13.0, tx, r.y + 17.0, &row.title, pal.text, tw);
+            let folder = folder_name(&row.folder);
+            let mut line =
+                format!("{}  \u{b7}  {folder}  \u{b7}  {}", row.relation(), crate::list::ago(now, row.active_ms));
+            if let Some(block) = row.block.filter(|_| row.found.kind.hideable()) {
+                line = format!("{block}  \u{b7}  {line}");
+            }
+            p.text(Face::Ui, 12.0, tx, r.y + 35.0, &line, pal.muted, tw);
+            self.drawn_keys.push(row.key.clone());
+            d.hits.push((r, hit));
         }
         p.restore(clip);
+        if let Some((track, thumb)) =
+            mdshared_ui::scroll::scrollbar(list, lines.len() as f32 * ROW_H, list.h, self.scroll as f32 * ROW_H)
+        {
+            mdshared_ui::scroll::draw_scrollbar(p, &pal, track, thumb, false);
+        }
         let (note, ink) = match &self.notice {
-            Some(msg) => (msg.as_str(), pal.warn),
+            Some(msg) => (msg.clone(), pal.warn),
             None => (
-                "\u{201c}All in\u{201d}: every conversation record appears in order in a longer session. \
-                 \u{201c}Handed over\u{201d}: report only (the other session holds a summary, not its turns). \
-                 Running sessions, live tabs, oversized or unverifiable transcripts and files changed in the \
-                 last 15 minutes are left out. Hidden copies can be restored from Hidden duplicates.",
+                format!(
+                    "Hide puts a ticked duplicate out of the list; Hidden duplicates brings it back. \
+                     Rows without a box are only reported; click one to see why.{}",
+                    self.left_out_text()
+                ),
                 pal.muted,
             ),
         };
-        p.paragraph(Face::Ui, 12.0, x, list.bottom() + 10.0, width, note, ink);
-        let disabled: &[u32] = if ticked == 0 { &[OK] } else { &[] };
+        p.paragraph(Face::Ui, 12.0, x, list.bottom() + 10.0, width, &note, ink);
+        let mut disabled = Vec::new();
+        if ticked == 0 {
+            disabled.push(OK);
+        }
+        if self.highlight.is_none() {
+            disabled.push(SHOW_IN_LIST);
+        }
         d.footer_disabled(
             p,
             footer,
-            &[("Hide", false, OK), ("Hidden duplicates", false, SHOW_HIDDEN), ("Close", true, CANCEL)],
-            disabled,
+            &[
+                ("Hide", false, OK),
+                ("Show in list", false, SHOW_IN_LIST),
+                ("Hidden duplicates", false, SHOW_HIDDEN),
+                ("Close", true, CANCEL),
+            ],
+            &disabled,
         );
     }
 
@@ -1049,6 +1242,20 @@ impl DuplicatesDialog {
                 if let Some(row) = self.selected_hidden().filter(|r| r.blocked.is_none()) {
                     st.edit_hidden_duplicate(row.record.clone(), HiddenAction::Restore);
                 }
+                st.dialog = Some(Dialog::Duplicates(self));
+            }
+            SHOW_IN_LIST if !self.show_hidden => {
+                let row = self.rows.iter().flatten().find(|r| self.highlight.as_ref() == Some(&r.key));
+                match row.map(|r| r.id.clone()) {
+                    Some(id) => {
+                        st.duplicates.cancel_scan();
+                        st.select(&id);
+                    }
+                    None => st.dialog = Some(Dialog::Duplicates(self)),
+                }
+            }
+            TICK_ALL if !self.show_hidden => {
+                self.tick_all();
                 st.dialog = Some(Dialog::Duplicates(self));
             }
             FORGET if self.show_hidden => {
@@ -1137,8 +1344,8 @@ impl DuplicatesDialog {
         }
     }
 
-    /// Up and Down move the highlight, Space ticks it. True when the key was used.
-    pub(crate) fn key(&mut self, key: &KeyName) -> bool {
+    /// Up and Down move the highlight, Space ticks it, Ctrl+A ticks all. True when the key was used.
+    pub(crate) fn key(&mut self, key: &KeyName, mods: Mods) -> bool {
         if self.show_hidden {
             if matches!(key, KeyName::Space) {
                 if let Some(selected) = self.selected_hidden.clone() {
@@ -1163,6 +1370,7 @@ impl DuplicatesDialog {
         }
         let n = self.rows.as_ref().map_or(0, Vec::len);
         match key {
+            KeyName::Char(c) if mods.ctrl && c.eq_ignore_ascii_case(&'a') => self.tick_all(),
             KeyName::Space => {
                 if let Some(k) = self.highlight.clone() {
                     self.toggle_key(&k);
@@ -1172,18 +1380,24 @@ impl DuplicatesDialog {
                 let current =
                     self.highlight.as_ref().and_then(|k| self.rows.as_ref()?.iter().position(|r| &r.key == k));
                 let at = match (current, key) {
-                    (None, _) => self.scroll.min(n - 1),
+                    (None, _) => {
+                        let shown = self.lines().into_iter().skip(self.scroll);
+                        {
+                            let mut shown = shown;
+                            shown.find_map(|l| if let Line::Row(at) = l { Some(at) } else { None }).unwrap_or(0)
+                        }
+                    }
                     (Some(a), KeyName::Up) => a.saturating_sub(1),
                     (Some(a), _) => (a + 1).min(n - 1),
                 };
                 if let Some(row) = self.rows.as_ref().and_then(|rows| rows.get(at)) {
                     self.highlight = Some(row.key.clone());
                 }
-                if at < self.scroll {
-                    self.scroll = at;
-                } else if at >= self.scroll + self.rows_in_view {
-                    self.scroll = at + 1 - self.rows_in_view;
-                }
+                self.notice = None;
+                let line = self.lines().iter().position(|l| *l == Line::Row(at)).unwrap_or(at);
+                // The first row of a part brings its heading along.
+                let top = line - usize::from(line > 0 && matches!(self.lines()[line - 1], Line::Head(_)));
+                self.scroll = self.scroll.min(top).max((line + 1).saturating_sub(self.rows_in_view));
             }
             _ => return false,
         }
@@ -1197,7 +1411,7 @@ impl DuplicatesDialog {
             self.hidden_scroll = self.hidden_scroll.saturating_add_signed(step).min(max);
             return;
         }
-        let max = self.rows.as_ref().map_or(0, Vec::len).saturating_sub(self.rows_in_view);
+        let max = self.lines().len().saturating_sub(self.rows_in_view);
         self.scroll = self.scroll.saturating_add_signed(step).min(max);
     }
 }

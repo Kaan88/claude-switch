@@ -161,6 +161,12 @@ pub fn unclassified(record: &Value) -> Option<String> {
     Some(format!("{name}/{}", part.as_str().filter(|part| !part.is_empty()).unwrap_or("(none)")))
 }
 
+/// Context Claude Code writes for itself on every start (the date, the tools and skills there are,
+/// the mode). Nobody typed it and no answer is in it, and a copy gets its own.
+pub fn own_context(record: &Value) -> bool {
+    record["type"] == "attachment" && kind(record) == Kind::Aside
+}
+
 /// Whether the conversation is the same with `record` appended to it.
 pub fn leaves_conversation(record: &Value) -> bool {
     matches!(kind(record), Kind::Bookkeeping | Kind::Aside)

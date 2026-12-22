@@ -69,11 +69,14 @@ fn a_shorter_session_held_whole_by_a_longer_one_that_begins_the_same_is_a_copy()
 }
 
 #[test]
-fn equal_length_sessions_are_never_copies_whichever_changed_later() {
+fn of_two_sessions_with_the_same_records_only_the_later_one_is_a_copy() {
     let first = transcript("first", NOW - 3 * HOUR, &BASE, "a");
     let later = transcript("later", NOW - 2 * HOUR, &BASE, "b");
-    assert!(find(&[later.clone(), first.clone()], &none(), NOW).is_empty());
-    assert!(find(&[first, later], &none(), NOW).is_empty());
+    for all in [[later.clone(), first.clone()], [first, later]] {
+        let found = find(&all, &none(), NOW);
+        assert_eq!(found.len(), 1, "one of the two always stays");
+        assert_eq!((found[0].id.as_str(), found[0].holder.as_str(), found[0].kind), ("later", "first", Kind::Copy));
+    }
 }
 
 #[test]
@@ -738,7 +741,7 @@ fn identical_records_in_different_projects_are_not_copies() {
 }
 
 #[test]
-fn copy_matches_uuid_links_and_keeps_missing_titles_and_rewinds() {
+fn copy_matches_uuid_links_and_keeps_missing_rewinds() {
     let t = TempDir::new("duplicate-project-links");
     let project = t.0.join("work");
     std::fs::create_dir(&project).unwrap();
@@ -788,7 +791,8 @@ fn copy_matches_uuid_links_and_keeps_missing_titles_and_rewinds() {
         let changed = build("copy", "My title", Some(link), true);
         assert!(find(&[holder.clone(), changed], &none(), NOW).is_empty(), "{link}");
     }
-    assert!(find(&[holder, build("copy", "Another title", None, true)], &none(), NOW).is_empty());
+    // A name is no part of the chat: every copy gets its own, and the list shows it.
+    assert_eq!(find(&[holder, build("copy", "Another title", None, true)], &none(), NOW).len(), 1);
     assert!(find(&[build("holder", "My title", None, false), copy], &none(), NOW).is_empty());
 }
 
@@ -972,4 +976,216 @@ fn newer_bookkeeping_is_ignored_and_a_call_without_its_message_keeps_the_candida
     };
     assert_eq!(found(&announced("a.txt")), 1);
     assert_eq!(found(&announced("b.txt")), 0, "it ran with another input than its message says");
+}
+
+const FIRST: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+const BRANCH: &str = "bbbbbbbb-0000-4000-8000-000000000002";
+
+/// Turn `n` as Claude Code writes it: the queued prompt, the context it adds, the prompt, the
+/// answer and its notes, each linked to the record before.
+fn exchange(id: &str, n: usize, text: &str) -> Vec<Value> {
+    let uuid = |part: &str| format!("{text}-{part}");
+    let base = |kind: &str, part: &str, parent: Value| {
+        json!({"type":kind, "uuid":uuid(part), "parentUuid":parent, "sessionId":id, "cwd":PROJECT,
+            "timestamp":format!("2026-12-01T10:{n:02}:00.000Z")})
+    };
+    let with = |mut record: Value, field: &str, value: Value| {
+        record[field] = value;
+        record
+    };
+    let context = json!({"type":"environment", "text":format!("only in {id}")});
+    vec![
+        json!({"type":"queue-operation", "operation":"enqueue", "content":text, "sessionId":id,
+            "timestamp":"2026-12-01T10:00:00.000Z"}),
+        with(base("attachment", "context", json!(null)), "attachment", context),
+        with(base("user", "ask", json!(uuid("context"))), "message", json!({"role":"user", "content":text})),
+        with(
+            base("assistant", "answer", json!(uuid("ask"))),
+            "message",
+            json!({"role":"assistant", "content":[{"type":"text", "text":format!("done: {text}")}]}),
+        ),
+        json!({"type":"last-prompt", "lastPrompt":text, "leafUuid":uuid("answer"), "sessionId":id}),
+        json!({"type":"custom-title", "customTitle":format!("Name of {id}"), "sessionId":id}),
+    ]
+}
+
+fn text_of(records: &[Value]) -> String {
+    records.iter().map(|r| format!("{r}\n")).collect()
+}
+
+/// A session of three exchanges and the branch of it that Switch writes ([`crate::branch::write`]).
+struct Branched {
+    _folder: TempDir,
+    first: PathBuf,
+    branch: PathBuf,
+}
+
+impl Branched {
+    fn new(tag: &str) -> Self {
+        let folder = TempDir::new(tag);
+        let first = folder.0.join(format!("{FIRST}.jsonl"));
+        let records: Vec<Value> = (1..=3).flat_map(|n| exchange(FIRST, n, &format!("step {n}"))).collect();
+        put(&first, &text_of(&records));
+        let end = std::fs::metadata(&first).unwrap().len();
+        let branch = crate::branch::write(&first, FIRST, BRANCH, crate::branch::Cut::Before(end)).unwrap();
+        Self { _folder: folder, first, branch }
+    }
+
+    fn append(file: &Path, records: &[Value]) {
+        File::options().append(true).open(file).unwrap().write_all(text_of(records).as_bytes()).unwrap();
+    }
+
+    fn scan(&self) -> Scan {
+        old(&self.branch);
+        old(&self.first);
+        let entries = [entry(FIRST, "main", &self.first), entry(BRANCH, "main", &self.branch)];
+        scan_all(&entries, &none(), &none(), crate::modified_ms(&self.first) + QUIET_MS + 1000, || false).unwrap()
+    }
+
+    fn kinds(&self) -> Vec<(String, Kind)> {
+        self.scan().found.into_iter().map(|f| (f.id, f.kind)).collect()
+    }
+}
+
+#[test]
+fn a_branch_switch_wrote_is_found_whichever_of_the_two_went_on() {
+    let unused = Branched::new("dup-branch-unused");
+    assert_eq!(unused.kinds().iter().map(|(_, kind)| *kind).collect::<Vec<_>>(), [Kind::Copy], "one of the two");
+
+    let went_on = Branched::new("dup-branch-first");
+    Branched::append(&went_on.first, &exchange(FIRST, 4, "step 4"));
+    assert_eq!(went_on.kinds(), [(BRANCH.to_owned(), Kind::Copy)]);
+
+    let branch_went_on = Branched::new("dup-branch-second");
+    Branched::append(&branch_went_on.branch, &exchange(BRANCH, 4, "step 4"));
+    let scan = branch_went_on.scan();
+    assert_eq!((scan.found[0].id.as_str(), scan.found[0].kind), (FIRST, Kind::Copy));
+    let later = crate::modified_ms(&branch_went_on.first) + QUIET_MS + 1000;
+    assert_eq!(still_holds(&scan.found[0], later), Ok(()));
+}
+
+/// A new context record, name and last prompt on every start hid every real copy.
+#[test]
+fn what_claude_code_writes_on_every_start_does_not_hide_a_copy() {
+    let pair = Branched::new("dup-own-context");
+    Branched::append(&pair.branch, &exchange(BRANCH, 4, "step 4"));
+    let mut context = exchange(FIRST, 5, "never asked").remove(1);
+    context["parentUuid"] = json!("step 3-answer");
+    let name = json!({"type":"custom-title", "customTitle":"A name of its own", "sessionId":FIRST});
+    let last = json!({"type":"last-prompt", "lastPrompt":"step 3", "leafUuid":"never asked-context"});
+    Branched::append(&pair.first, &[context, name, last]);
+    assert_eq!(pair.kinds(), [(FIRST.to_owned(), Kind::Copy)]);
+}
+
+#[test]
+fn a_session_with_anything_of_its_own_is_only_reported_with_what_it_is() {
+    let cases: Vec<(&str, Vec<Value>, Own)> = vec![
+        ("one more exchange", exchange(FIRST, 5, "only here"), Own::Messages(2)),
+        (
+            "a prompt that was queued and never sent",
+            vec![json!({"type":"queue-operation", "operation":"enqueue", "content":"unsent idea"})],
+            Own::Records,
+        ),
+        (
+            "a last prompt no message holds",
+            vec![json!({"type":"last-prompt", "lastPrompt":"unsent idea", "leafUuid":"step 3-answer"})],
+            Own::Records,
+        ),
+    ];
+    for (what, extra, own) in cases {
+        let pair = Branched::new("dup-almost");
+        Branched::append(&pair.branch, &exchange(BRANCH, 4, "step 4"));
+        Branched::append(&pair.branch, &exchange(BRANCH, 5, "step 5"));
+        Branched::append(&pair.first, &extra);
+        let scan = pair.scan();
+        assert_eq!(scan.found.len(), 1, "{what}");
+        assert_eq!((scan.found[0].id.as_str(), scan.found[0].kind), (FIRST, Kind::Almost(own)), "{what}");
+        assert_eq!(still_holds(&scan.found[0], u64::MAX), Err(Kept::ReportOnly), "{what}");
+    }
+}
+
+#[test]
+fn a_copy_with_files_of_its_own_and_a_busy_one_are_told_rather_than_dropped() {
+    let pair = Branched::new("dup-files");
+    Branched::append(&pair.branch, &exchange(BRANCH, 4, "step 4"));
+    put(&pair.first.with_extension("").join("subagents").join("agent-1.jsonl"), "its own agent\n");
+    assert_eq!(pair.kinds(), [(FIRST.to_owned(), Kind::Almost(Own::Files))]);
+
+    let entries = [entry(FIRST, "main", &pair.first), entry(BRANCH, "main", &pair.branch)];
+    let running = HashSet::from([FIRST.to_owned()]);
+    let later = crate::modified_ms(&pair.first) + QUIET_MS + 1000;
+    let scan = scan_all(&entries, &running, &none(), later, || false).unwrap();
+    assert_eq!((scan.found.len(), scan.left_out.busy), (0, 1));
+}
+
+#[test]
+fn a_link_to_what_neither_file_has_is_the_same_only_with_the_same_id() {
+    let boundary = |id: &str, gone: &str| {
+        json!({"type":"system", "subtype":"compact_boundary", "content":"Conversation compacted", "uuid":format!("{id}-cut"),
+            "parentUuid":null, "logicalParentUuid":gone, "sessionId":id, "cwd":PROJECT,
+            "timestamp":"2026-12-01T09:00:00.000Z"})
+    };
+    let build = |id: &str, gone: &str, turns: usize| {
+        let mut t = transcript(id, NOW - 2 * HOUR, &BASE[..turns], id);
+        assert!(t.add(&boundary(id, gone)));
+        t
+    };
+    let holder = |gone: &str| {
+        let mut t = build("holder", gone, 2);
+        assert!(t.add(&record("user", json!("more"), "more", "2026-12-01T11:00:00Z")));
+        t
+    };
+    assert_eq!(find(&[holder("before"), build("copy", "before", 2)], &none(), NOW).len(), 1);
+    assert!(find(&[holder("before"), build("copy", "something else", 2)], &none(), NOW).is_empty());
+}
+
+/// An original with a folder of its own (subagents, tool results) was left out without a word.
+#[test]
+fn a_handed_over_original_with_files_of_its_own_is_still_listed() {
+    let folder = TempDir::new("dup-handed-files");
+    let original = folder.0.join(format!("{FIRST}.jsonl"));
+    let new = folder.0.join(format!("{BRANCH}.jsonl"));
+    put(&original, &text_of(&exchange(FIRST, 1, "step 1")));
+    put(&original.with_extension("").join("tool-results").join("a.txt"), "output");
+    let note = format!("Handover note\n\n## Source session\n\nName: x\nID: {FIRST}\n");
+    put(&new, &text_of(&exchange(BRANCH, 30, &note)));
+    old(&original);
+    old(&new);
+    let entries = [entry(FIRST, "main", &original), entry(BRANCH, "main", &new)];
+    let found = scan(&entries, &none(), crate::modified_ms(&new) + QUIET_MS + 1000);
+    assert_eq!(found.iter().map(|f| (f.id.as_str(), f.kind)).collect::<Vec<_>>(), [(FIRST, Kind::HandedOver)]);
+}
+
+/// Counts what the rules find in real folders, by hand: `CS_DUPLICATES_PROJECTS=<...\.claude\projects>`.
+/// It reads only and prints numbers only.
+#[test]
+#[ignore = "reads real sessions; run by hand"]
+fn count_by_hand() {
+    let Some(projects) = std::env::var_os("CS_DUPLICATES_PROJECTS") else { return };
+    let mut entries = Vec::new();
+    for project in std::fs::read_dir(projects).unwrap().flatten() {
+        for file in std::fs::read_dir(project.path()).into_iter().flatten().flatten() {
+            let path = file.path();
+            if path.extension().is_some_and(|e| e == "jsonl") {
+                entries.push(entry(&path.file_stem().unwrap().to_string_lossy(), "main", &path));
+            }
+        }
+    }
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let start = std::time::Instant::now();
+    let scan = scan_all(&entries, &none(), &none(), now, || false).unwrap();
+    let count = |wanted: fn(Kind) -> bool| scan.found.iter().filter(|f| wanted(f.kind)).count();
+    println!(
+        "sessions {}  copies {}  almost: messages {} records {} files {} large {}  handed over {}  busy {}  unread {}  {:?}",
+        entries.len(),
+        count(|k| k == Kind::Copy),
+        count(|k| matches!(k, Kind::Almost(Own::Messages(_)))),
+        count(|k| k == Kind::Almost(Own::Records)),
+        count(|k| k == Kind::Almost(Own::Files)),
+        count(|k| k == Kind::Almost(Own::TooLarge)),
+        count(|k| k == Kind::HandedOver),
+        scan.left_out.busy,
+        scan.left_out.unread,
+        start.elapsed()
+    );
 }

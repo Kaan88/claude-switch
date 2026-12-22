@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Housekeeping can now clean up. Filter the list by what can be removed, tick rows, a whole group or everything, and move them to the Recycle Bin after one question with their number and size. Each one is checked again right before it moves: what a session or tab uses, has uncommitted or unpushed work, or is open in a program stays, and its row says why.
+- Clean up duplicates finds copies and unused branches it used to miss because of their name or Claude Code's own bookkeeping. It also lists sessions that are almost the same with what each has of its own, says how many were left out, and shows the reason when you click a row that cannot be ticked.
 - Native tabs have one permission mode each, in the tab's menu: Ask, Edits, Open and Sandbox. **Open is the new default**: commands, file changes, web requests and MCP tools run without asking, in any folder and without a sandbox, deletes and force pushes included. File tools still ask for `.env` files and credential folders. Existing native tabs move to Open, which the window says once; pick Ask or Edits in the tab's menu to be asked again. Subagents, worktree tabs and forks inherit the mode, and a change holds for the running turn. The headless agent is unchanged.
 - In native tabs, a permission nobody answers for five minutes is declined and a question is left to the agent, so a turn no longer waits for hours. The agent is told that nobody answered, and to skip what needs permission. Typing or picking in a card starts the time again; cards that come back after a restart wait until their tab is shown.
 - Several busy native tabs with MCP servers no longer freeze each other: idle servers used up the threads that reading, editing and searching need.

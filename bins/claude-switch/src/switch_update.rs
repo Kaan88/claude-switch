@@ -588,6 +588,8 @@ impl AppState {
             "An MCP server is still being changed."
         } else if self.duplicates.changing() {
             "A duplicate hide or restore is still running."
+        } else if self.housekeeping_work.is_some() {
+            "Housekeeping is still moving something to the Recycle Bin."
         } else if self.workers.cancel_pending() {
             "A worker is still being stopped."
         } else if let Some(why) = self.handover_restart_blocker() {

@@ -14,6 +14,7 @@ use crate::delete::{is_link, size_of};
 use crate::{Config, Roots};
 
 mod disk;
+pub mod remove;
 mod report;
 mod worktree_add;
 pub use disk::{Drive, drive_of, space};
@@ -26,6 +27,8 @@ pub use worktree_add::{CreatedWorktree, add_worktree, check_worktree_name};
 /// Where to look.
 #[derive(Clone, Debug, Default)]
 pub struct Places {
+    /// Sessions (lower case) that run or are open, and those they were handed over from.
+    pub active: HashSet<String>,
     /// The session folders (each session's `cwd`), repeats allowed.
     pub folders: Vec<PathBuf>,
     /// Folders a running session or an open tab works in.
@@ -92,6 +95,8 @@ pub struct Loose {
 /// A folder of cargo's build output.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Build {
+    /// Why it stays, when something speaks against removing it.
+    pub kept: Option<String>,
     pub path: PathBuf,
     pub size: u64,
     /// The drive it is on ([`drive_of`]).
@@ -111,6 +116,8 @@ pub struct Found {
     /// The drives of the build output and of the named build folders, with their free space.
     pub drives: Vec<Drive>,
     pub notes: Vec<crate::compact::HandoverNote>,
+    /// Notes that are too new, or whose session runs, is open or went on in one that is.
+    pub notes_in_use: HashSet<PathBuf>,
     /// The session ids with a transcript (lower case): the ones the window knows and the ones on disk.
     pub present: HashSet<String>,
     /// True when every account's `projects` folder was read without error.
@@ -305,7 +312,16 @@ pub fn scan(places: &Places, roots: &Roots, config: &Config, known: &HashSet<Str
         }
         // The verified path has no links, so use its canonical spelling for display and copying.
         let Some(path) = canonical(&path) else { continue };
-        found.builds.push(Build { size: size_of(&path), drive: drive_of(&path), path });
+        let kept = if remove::build_in_use(&busy, &path) {
+            Some("a session or tab works in its project".to_owned())
+        } else {
+            match remove::foreign_entry(&path) {
+                Ok(None) => None,
+                Ok(Some(name)) => Some(format!("it holds \u{201c}{name}\u{201d}, which cargo did not make")),
+                Err(e) => Some(format!("it could not be read ({e})")),
+            }
+        };
+        found.builds.push(Build { size: size_of(&path), drive: drive_of(&path), path, kept });
     }
     let mut drives: Vec<PathBuf> =
         found.builds.iter().map(|b| b.drive.clone()).chain(places.build_roots.iter().map(|r| drive_of(r))).collect();
@@ -314,7 +330,12 @@ pub fn scan(places: &Places, roots: &Roots, config: &Config, known: &HashSet<Str
     found.drives = drives.into_iter().filter_map(|root| space(&root)).collect();
 
     match crate::compact::stored_notes(roots) {
-        Ok(notes) => found.notes = notes,
+        Ok(notes) => {
+            let active = |id: &str| places.active.contains(&id.to_ascii_lowercase());
+            let kept = notes.iter().filter(|n| crate::compact::note_in_use(roots, &n.path, &active).is_some());
+            found.notes_in_use = kept.map(|n| n.path.clone()).collect();
+            found.notes = notes;
+        }
         Err(e) => found.problems.push(format!("Handover notes: {e}")),
     }
     found

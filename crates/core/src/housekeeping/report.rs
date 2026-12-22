@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::compact::{HandoverMarker, HandoverNote};
 
+use super::remove::Removal;
 use super::{Build, Drive, Found, Loose, Worktree, size_text};
 
 /// Groups below this total size start collapsed by default (unless every non-empty group is small,
@@ -43,14 +44,14 @@ impl GroupKind {
         }
     }
 
-    /// Why this group stays list-only instead of offering in-app removal.
-    pub fn list_only_reason(self) -> &'static str {
+    /// What the group is, and what removing one of its rows means.
+    pub fn about(self) -> &'static str {
         match self {
-            Self::BuildFolders => "List-only: Cargo tag cannot prove no user files or links",
-            Self::Worktrees => "List-only: uncommitted work is not checked",
-            Self::FormerWorktrees => "List-only: Git cannot verify contents; remove by hand",
-            Self::HandoverNotes => "List-only: delivery and imported sources cannot be proved",
-            Self::SessionMarks => "List-only: Switch prunes them after 90 days of observed absence",
+            Self::BuildFolders => "Cargo makes them again with the next build",
+            Self::Worktrees => "Removable once merged, pushed and free of changes",
+            Self::FormerWorktrees => "Git no longer knows them; removable when nothing but its marker is left",
+            Self::HandoverNotes => "Removable a day after they were opened",
+            Self::SessionMarks => "Names and pins of sessions that are gone; Switch clears them after 90 days",
         }
     }
 
@@ -126,6 +127,8 @@ pub struct ReportItem {
     pub action: ItemAction,
     /// Existing folder on disk that "Open folder" can open, if any.
     pub open_folder: Option<PathBuf>,
+    /// What the Recycle Bin can take, or the sentence that says why this row is only reported.
+    pub removal: Result<Removal, String>,
 }
 
 /// One collapsible section of the Housekeeping report.
@@ -169,6 +172,24 @@ pub struct Report {
     pub summary: String,
     pub groups: Vec<Group>,
     pub problems: Vec<String>,
+}
+
+impl Report {
+    /// Takes out a row that was removed, and what it added to the totals.
+    pub fn removed(&mut self, removal: &Removal) {
+        for group in &mut self.groups {
+            group.items.retain(|item| item.removal.as_ref() != Ok(removal));
+            group.count = group.items.len();
+            group.total_size = group.items.iter().map(|item| item.size).sum();
+        }
+        self.total_size = self.groups.iter().map(|group| group.total_size).sum();
+        self.summary = format_summary(self.total_size, &self.groups);
+    }
+
+    /// The number of things of one kind, in words ("3 worktrees").
+    pub fn counted(kind: GroupKind, count: usize) -> String {
+        format!("{count} {}", kind.unit(count))
+    }
 }
 
 /// Builds a grouped, sorted, and summarized [`Report`] from a [`Found`] scan and orphaned marks.
@@ -276,6 +297,7 @@ fn build_group(found: &Found) -> Group {
             safety: Safety::Unknown,
             action: ItemAction::Info,
             open_folder: None,
+            removal: Err("There is nothing here to remove: this folder was not looked at.".into()),
         });
 
     let items: Vec<ReportItem> = found.builds.iter().map(build_item).chain(unchecked).collect();
@@ -286,8 +308,7 @@ fn build_group(found: &Found) -> Group {
     } else {
         None
     };
-    let detail = drives_text(&found.drives)
-        .or_else(|| (count > 0).then(|| GroupKind::BuildFolders.list_only_reason().to_owned()));
+    let detail = drives_text(&found.drives).or_else(|| (count > 0).then(|| GroupKind::BuildFolders.about().to_owned()));
     Group {
         kind: GroupKind::BuildFolders,
         title: GroupKind::BuildFolders.title(),
@@ -303,15 +324,19 @@ fn build_group(found: &Found) -> Group {
 fn build_item(b: &Build) -> ReportItem {
     ReportItem {
         title: b.path.display().to_string(),
-        summary: format!(
-            "List-only (Cargo tag cannot prove no user files or links)  ·  on {} — review before cargo clean",
-            b.drive.display()
-        ),
+        summary: match &b.kept {
+            None => "Build output  ·  cargo makes it again with the next build".into(),
+            Some(why) => format!("Build output  ·  kept: {why}"),
+        },
         path_note: None,
         size: b.size,
-        safety: Safety::Unknown,
+        safety: if b.kept.is_none() { Safety::LikelySafe } else { Safety::Keep },
         action: ItemAction::CopyPath(b.path.clone()),
         open_folder: Some(b.path.clone()),
+        removal: match &b.kept {
+            None => Ok(Removal::Build(b.path.clone())),
+            Some(why) => Err(format!("This build folder stays because {why}.")),
+        },
     }
 }
 
@@ -325,7 +350,7 @@ fn worktree_group(found: &Found) -> Group {
         items,
         total_size,
         count,
-        detail: (count > 0).then(|| GroupKind::Worktrees.list_only_reason().to_owned()),
+        detail: (count > 0).then(|| GroupKind::Worktrees.about().to_owned()),
         empty_hint: None,
         default_expanded: false,
     }
@@ -347,7 +372,29 @@ fn worktree_item(w: &Worktree) -> ReportItem {
         safety,
         action: ItemAction::CopyCommand(command),
         open_folder: (!w.gone).then(|| w.path.clone()),
+        removal: worktree_removal(w),
     }
+}
+
+/// A worktree may go when its commits are in the main branch and on a remote and nobody works in
+/// it. Files that are not committed are looked for right before it goes (`remove`).
+pub(super) fn worktree_removal(w: &Worktree) -> Result<Removal, String> {
+    let why = if w.gone {
+        "Its folder is already gone. Copy command gives the Git command that clears its entry."
+    } else if w.busy {
+        "A session or tab works in it."
+    } else if w.locked {
+        "It is locked in Git."
+    } else if w.history_error.is_some() || w.merged.is_none() {
+        "Git could not tell whether its commits are in the main branch."
+    } else if w.merged == Some(false) {
+        "Its branch is not merged into the main branch."
+    } else if w.unpushed > 0 {
+        "It has commits that are on no remote."
+    } else {
+        return Ok(Removal::Worktree { repo: w.repo.clone(), path: w.path.clone() });
+    };
+    Err(why.into())
 }
 
 fn worktree_assessment(w: &Worktree) -> (Safety, String) {
@@ -377,7 +424,7 @@ fn worktree_assessment(w: &Worktree) -> (Safety, String) {
         let looks_safe = !w.busy && !w.locked && matches!(merged_into, Some((_, true))) && w.unpushed == 0;
         if looks_safe {
             let base = w.base.as_deref().unwrap_or("main");
-            parts.push(format!("Merged into {base}, pushed — check git status before removing"));
+            parts.push(format!("Merged into {base}, pushed"));
             Safety::LikelySafe
         } else {
             parts.push(match merged_into {
@@ -398,7 +445,14 @@ fn worktree_assessment(w: &Worktree) -> (Safety, String) {
         }
     };
 
-    parts.push("Uncommitted work not checked".into());
+    parts.push(
+        if safety == Safety::LikelySafe {
+            "uncommitted work is checked before it goes"
+        } else {
+            "uncommitted work not checked"
+        }
+        .into(),
+    );
     (safety, parts.join("  ·  "))
 }
 
@@ -412,7 +466,7 @@ fn former_worktree_group(found: &Found) -> Group {
         items,
         total_size,
         count,
-        detail: (count > 0).then(|| GroupKind::FormerWorktrees.list_only_reason().to_owned()),
+        detail: (count > 0).then(|| GroupKind::FormerWorktrees.about().to_owned()),
         empty_hint: None,
         default_expanded: false,
     }
@@ -439,11 +493,20 @@ fn loose_item(l: &Loose) -> ReportItem {
         safety,
         action: ItemAction::CopyPath(l.path.clone()),
         open_folder: Some(l.path.clone()),
+        removal: match (&l.repo, &l.error) {
+            _ if l.busy => Err("A session or tab works in it.".into()),
+            (_, Some(error)) => {
+                Err(format!("It {error}, and Git can no longer tell whether they are saved. Look at it yourself."))
+            }
+            (None, None) => Err("Its repository is gone, so nothing can say what it was.".into()),
+            (Some(repo), None) => Ok(Removal::Former { repo: repo.clone(), path: l.path.clone() }),
+        },
     }
 }
 
 fn handover_group(found: &Found) -> Group {
-    let items: Vec<ReportItem> = found.notes.iter().map(note_item).collect();
+    let items: Vec<ReportItem> =
+        found.notes.iter().map(|n| note_item(n, found.notes_in_use.contains(&n.path))).collect();
     let total_size = items.iter().map(|i| i.size).sum();
     let count = items.len();
     Group {
@@ -452,17 +515,20 @@ fn handover_group(found: &Found) -> Group {
         items,
         total_size,
         count,
-        detail: (count > 0).then(|| GroupKind::HandoverNotes.list_only_reason().to_owned()),
+        detail: (count > 0).then(|| GroupKind::HandoverNotes.about().to_owned()),
         empty_hint: None,
         default_expanded: false,
     }
 }
 
-fn note_item(note: &HandoverNote) -> ReportItem {
+fn note_item(note: &HandoverNote, in_use: bool) -> ReportItem {
     let (safety, summary) = match note.marker {
         HandoverMarker::Unopened => (Safety::Keep, "Marked unopened — saved handover note".into()),
+        HandoverMarker::Absent if in_use => {
+            (Safety::Keep, "Saved handover note  ·  new, or its session is open".into())
+        }
         HandoverMarker::Absent => {
-            (Safety::Unknown, "Saved handover note  ·  no unopened marker (delivery unconfirmed)".into())
+            (Safety::LikelySafe, "Saved handover note  ·  older than a day, session closed".into())
         }
         HandoverMarker::Unreadable => {
             (Safety::Unknown, "Saved handover note  ·  unopened marker could not be checked".into())
@@ -476,6 +542,14 @@ fn note_item(note: &HandoverNote) -> ReportItem {
         safety,
         action: ItemAction::CopyPath(note.path.clone()),
         open_folder: note.path.parent().map(Path::to_path_buf),
+        removal: match note.marker {
+            HandoverMarker::Unopened => Err("This handover was not opened yet. Switch offers it again.".into()),
+            HandoverMarker::Unreadable => Err("Switch could not tell whether this handover was opened.".into()),
+            HandoverMarker::Absent if in_use => {
+                Err("It was saved in the last 24 hours, or its session is open.".into())
+            }
+            HandoverMarker::Absent => Ok(Removal::Note(note.path.clone())),
+        },
     }
 }
 
@@ -484,7 +558,7 @@ fn marks_group(found: &Found, marks: &[OrphanMark], total: usize) -> Group {
         let uncertain = |id: &str| found.uncertain_transcripts.contains(&id.to_ascii_lowercase());
         let uncertain_count = marks.iter().filter(|m| uncertain(&m.id)).count();
         let mut detail = format!(
-            "List-only  ·  {} of {total} entries have missing transcripts  ·  Switch prunes them after 90 days of observed absence",
+            "{} of {total} entries have missing transcripts  ·  Switch prunes them after 90 days of observed absence",
             marks.len() - uncertain_count
         );
         if uncertain_count > 0 {
@@ -495,28 +569,32 @@ fn marks_group(found: &Found, marks: &[OrphanMark], total: usize) -> Group {
         "Transcript check incomplete  ·  marks may be uncertain".into()
     };
 
-    let items: Vec<ReportItem> = marks
-        .iter()
-        .map(|mark| {
-            let is_uncertain = found.uncertain_transcripts.contains(&mark.id.to_ascii_lowercase());
-            let summary = if is_uncertain {
-                format!("{}  ·  Uncertain: could not verify the hidden transcript", mark.id)
-            } else if mark.name.is_some() {
-                format!("{}  ·  Transcript missing", mark.id)
-            } else {
-                "Transcript missing".into()
-            };
-            ReportItem {
-                title: mark.name.as_deref().unwrap_or(&mark.id).to_owned(),
-                summary,
-                path_note: None,
-                size: 0,
-                safety: Safety::Unknown,
-                action: ItemAction::Info,
-                open_folder: None,
-            }
-        })
-        .collect();
+    let items: Vec<ReportItem> =
+        marks
+            .iter()
+            .map(|mark| {
+                let is_uncertain = found.uncertain_transcripts.contains(&mark.id.to_ascii_lowercase());
+                let summary = if is_uncertain {
+                    format!("{}  ·  Uncertain: could not verify the hidden transcript", mark.id)
+                } else if mark.name.is_some() {
+                    format!("{}  ·  Transcript missing", mark.id)
+                } else {
+                    "Transcript missing".into()
+                };
+                ReportItem {
+                    title: mark.name.as_deref().unwrap_or(&mark.id).to_owned(),
+                    summary,
+                    path_note: None,
+                    size: 0,
+                    safety: Safety::Unknown,
+                    action: ItemAction::Info,
+                    open_folder: None,
+                    removal: Err(
+                        "A name or pin takes no space. Switch clears it 90 days after its session is gone.".into()
+                    ),
+                }
+            })
+            .collect();
     let count = items.len();
     Group {
         kind: GroupKind::SessionMarks,
@@ -584,8 +662,8 @@ mod tests {
                 busy_wt,
             ],
             builds: vec![
-                Build { path: PathBuf::from("/cargo/a"), size: 1_000_000_000, drive: PathBuf::from("/") },
-                Build { path: PathBuf::from("/cargo/b"), size: 4_000_000_000, drive: PathBuf::from("/") },
+                Build { path: PathBuf::from("/cargo/a"), size: 1_000_000_000, drive: PathBuf::from("/"), kept: None },
+                Build { path: PathBuf::from("/cargo/b"), size: 4_000_000_000, drive: PathBuf::from("/"), kept: None },
             ],
             notes: vec![HandoverNote {
                 path: PathBuf::from("/app/handover/1-note.md"),
@@ -639,8 +717,8 @@ mod tests {
     fn summary_reports_total_and_top_groups() {
         let found = Found {
             builds: vec![
-                Build { path: PathBuf::from("/cargo/a"), size: 20_000_000_000, drive: PathBuf::from("/") },
-                Build { path: PathBuf::from("/cargo/b"), size: 24_000_000_000, drive: PathBuf::from("/") },
+                Build { path: PathBuf::from("/cargo/a"), size: 20_000_000_000, drive: PathBuf::from("/"), kept: None },
+                Build { path: PathBuf::from("/cargo/b"), size: 24_000_000_000, drive: PathBuf::from("/"), kept: None },
             ],
             worktrees: vec![wt("done", 2_147_483_648, Some(true), 0)],
             notes: vec![HandoverNote {
@@ -740,7 +818,8 @@ mod tests {
 
         let ok = find_wt("merged-ok");
         assert_eq!(ok.safety, Safety::LikelySafe);
-        assert!(ok.summary.contains("check git status") && ok.summary.contains("Uncommitted work not checked"));
+        assert!(ok.summary.contains("uncommitted work is checked before it goes"), "{}", ok.summary);
+        assert!(ok.removal.is_ok());
         assert!(ok.open_folder.is_some());
 
         let unk = find_wt("detached-base");
@@ -769,73 +848,47 @@ mod tests {
         assert_eq!(unopened.safety, Safety::Keep);
         assert_eq!(unopened.open_folder, Some(PathBuf::from("/h")));
         let absent = notes.items.iter().find(|i| i.title == "b.md").unwrap();
-        assert_eq!(absent.safety, Safety::Unknown);
-        assert!(absent.summary.contains("delivery unconfirmed"));
+        assert_eq!((absent.safety, absent.removal.is_ok()), (Safety::LikelySafe, true));
+        assert!(unopened.removal.is_err() && unk.removal.is_err() && gl.removal.is_err() && g.removal.is_err());
+        assert!(empty_loose.removal.is_ok() && files_loose.removal.is_err());
     }
 
     #[test]
-    fn every_non_empty_group_explains_why_it_stays_list_only_and_offers_no_destructive_action() {
-        let found = Found {
-            builds: vec![Build { path: PathBuf::from("/cargo/app"), size: 1_000, drive: PathBuf::from("/") }],
-            drives: vec![Drive { root: PathBuf::from("/"), free: 10_000, total: 20_000 }],
-            worktrees: vec![wt("done", 2_000, Some(true), 0)],
-            loose: vec![Loose {
-                path: PathBuf::from("/work/old"),
-                repo: Some(PathBuf::from("/work/repo")),
-                size: 100,
-                busy: false,
-                error: None,
-            }],
-            notes: vec![
-                HandoverNote { path: PathBuf::from("/h/unopened.md"), size: 10, marker: HandoverMarker::Unopened },
-                HandoverNote { path: PathBuf::from("/h/unmarked.md"), size: 10, marker: HandoverMarker::Absent },
-                HandoverNote { path: PathBuf::from("/h/unreadable.md"), size: 10, marker: HandoverMarker::Unreadable },
+    fn every_row_can_be_removed_or_says_why_not() {
+        let mut found = Found {
+            builds: vec![
+                Build { path: PathBuf::from("/cargo/app"), size: 1_000, drive: PathBuf::from("/"), kept: None },
+                Build { path: "/cargo/used".into(), size: 900, drive: "/".into(), kept: Some("it is busy".into()) },
             ],
+            worktrees: vec![
+                wt("done", 2_000, Some(true), 0),
+                wt("ahead", 2_000, Some(true), 1),
+                wt("open", 2_000, Some(false), 0),
+                wt("unknown", 2_000, None, 0),
+            ],
+            notes: ["old", "new"]
+                .map(|n| HandoverNote { path: format!("/h/{n}.md").into(), size: 10, marker: HandoverMarker::Absent })
+                .into(),
+            notes_in_use: HashSet::from([PathBuf::from("/h/new.md")]),
             transcripts_complete: true,
             ..Found::default()
         };
         let marks = vec![OrphanMark { id: "m1".into(), name: Some("Old".into()) }];
-
-        let rep = report(&found, &marks, 1);
-        for group in &rep.groups {
-            let header = group.header_detail();
-            match group.kind {
-                GroupKind::BuildFolders => {
-                    assert!(header.contains("free of"), "{header}");
-                    assert_eq!(group.items[0].safety, Safety::Unknown);
-                    assert!(group.items[0].summary.contains("List-only"), "{}", group.items[0].summary);
-                    assert!(
-                        group.items[0].summary.contains("Cargo tag cannot prove no user files or links"),
-                        "{}",
-                        group.items[0].summary
-                    );
-                }
-                GroupKind::Worktrees => {
-                    assert!(header.contains("List-only: uncommitted work is not checked"), "{header}");
-                }
-                GroupKind::FormerWorktrees => {
-                    assert!(header.contains("List-only: Git cannot verify contents"), "{header}");
-                }
-                GroupKind::HandoverNotes => {
-                    assert!(header.contains("List-only: delivery and imported sources cannot be proved"), "{header}");
-                    assert!(group.items.iter().all(|item| item.safety != Safety::LikelySafe));
-                }
-                GroupKind::SessionMarks => {
-                    assert!(header.contains("List-only") && header.contains("90 days"), "{header}");
-                }
+        let removable = |found: &Found| -> Vec<PathBuf> {
+            let report = report(found, &marks, 1);
+            let items = report.groups.iter().flat_map(|g| &g.items);
+            for why in items.clone().filter_map(|i| i.removal.as_ref().err()) {
+                assert!(why.ends_with('.') && why.len() > 20, "{why}");
             }
-            for item in &group.items {
-                assert!(
-                    matches!(item.action, ItemAction::CopyCommand(_) | ItemAction::CopyPath(_) | ItemAction::Info),
-                    "{:?}",
-                    item.action
-                );
-            }
-        }
-
-        // Without drive space reported, BuildFolders falls back to its list-only reason in the header.
-        let no_drives = report(&Found { drives: Vec::new(), ..found }, &marks, 1);
-        let builds = no_drives.groups.iter().find(|g| g.kind == GroupKind::BuildFolders).unwrap();
-        assert!(builds.header_detail().contains(GroupKind::BuildFolders.list_only_reason()));
+            let mut paths: Vec<_> = items.filter_map(|i| i.removal.as_ref().ok()).map(|r| r.path().into()).collect();
+            paths.sort();
+            paths
+        };
+        assert_eq!(removable(&found), ["/cargo/app", "/h/old.md", "/work/done"].map(PathBuf::from));
+        found.worktrees[0].busy = true;
+        assert_eq!(removable(&found), ["/cargo/app", "/h/old.md"].map(PathBuf::from));
+        found.worktrees[0].busy = false;
+        found.worktrees[0].locked = true;
+        assert_eq!(removable(&found).len(), 2);
     }
 }

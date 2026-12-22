@@ -125,6 +125,7 @@ fn a_result_from_a_closed_or_older_generation_scan_is_dropped() {
         notice: None,
         scroll: 0,
         rows_in_view: 8,
+        left_out: LeftOut::default(),
         drawn_keys: Vec::new(),
     })));
     st.duplicates_found(gen1, stale.clone());
@@ -308,7 +309,7 @@ fn hiding_runs_in_the_background_and_restore_works_from_the_hidden_list() {
     dialog(&mut f.st).click(&mut f.st, Instant::now(), SHOW_HIDDEN);
     let mut hidden_dialog = dialog(&mut f.st);
     assert_eq!(hidden_dialog.hidden_entries().len(), 1);
-    assert!(hidden_dialog.key(&KeyName::Down));
+    assert!(hidden_dialog.key(&KeyName::Down, Mods::default()));
     hidden_dialog.click(&mut f.st, Instant::now(), OK);
     finish_jobs(&mut f.st);
     assert!(f.copy.is_file());
@@ -334,7 +335,7 @@ fn interrupted_record_can_be_forgotten_from_the_hidden_list() {
     finish_jobs(&mut f.st);
     dialog(&mut f.st).click(&mut f.st, Instant::now(), SHOW_HIDDEN);
     let mut d = dialog(&mut f.st);
-    assert!(d.key(&KeyName::Down));
+    assert!(d.key(&KeyName::Down, Mods::default()));
     assert!(d.selected_hidden().unwrap().can_forget);
     d.click(&mut f.st, Instant::now(), FORGET);
     finish_jobs(&mut f.st);
@@ -392,7 +393,7 @@ fn scan_and_hide_collect_both_reports_from_their_wake() {
         move || {
             let _ = scan_wake.send(());
         },
-        |_, _| (vec![], Err("index unavailable".into())),
+        |_, _| (vec![], LeftOut::default(), Err("index unavailable".into())),
     )
     .unwrap();
     let hide = Job::start(
@@ -649,6 +650,7 @@ fn a_holder_ticked_alongside_its_copy_cannot_be_recycled_in_the_same_batch() {
         notice: None,
         scroll: 0,
         rows_in_view: 8,
+        left_out: LeftOut::default(),
         drawn_keys: Vec::new(),
     })));
     f.st.duplicates_found(
@@ -828,8 +830,8 @@ fn selected_hidden_duplicates_require_confirmation_and_move_to_recycle_bin() {
     finish_jobs(&mut f.st);
     dialog(&mut f.st).click(&mut f.st, Instant::now(), SHOW_HIDDEN);
     let mut d = dialog(&mut f.st);
-    assert!(d.key(&KeyName::Down));
-    assert!(d.key(&KeyName::Space));
+    assert!(d.key(&KeyName::Down, Mods::default()));
+    assert!(d.key(&KeyName::Space, Mods::default()));
     assert_eq!(d.ticked_hidden_count(), 1);
     d.click(&mut f.st, Instant::now(), REMOVE_HIDDEN);
     crate::dialogs::click(&mut f.st, Instant::now(), OK, 0.0);
@@ -839,4 +841,122 @@ fn selected_hidden_duplicates_require_confirmation_and_move_to_recycle_bin() {
     assert_eq!(bin.moved().len(), 1);
     assert!(hidden::list(&f.roots, &f.st.config).unwrap().is_empty());
     assert!(f.st.toasts.find(|t| t == "Moved 1 hidden duplicate(s) to the Recycle Bin").is_some());
+}
+
+/// A press where the target is drawn, through the window's own hit test and dialog route.
+fn press(st: &mut AppState, target: u32) {
+    let size = Size { w: 1100.0, h: 760.0, scale: 1.0 };
+    readme_shots::settled_at(st, Instant::now(), size);
+    let hit = st.hits.iter().rev().find(|(_, t)| *t == Target::Dialog(target)).map(|(r, _)| *r);
+    let r = hit.unwrap_or_else(|| panic!("{target} is not drawn"));
+    let (x, y) = (r.x + 12.0 + TICK / 2.0, r.cy());
+    let on_top = st.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, t)| *t);
+    assert_eq!(on_top, Some(Target::Dialog(target)), "something covers the box");
+    crate::dialogs::click(st, Instant::now(), target, x);
+}
+
+fn type_key(st: &mut AppState, key: KeyName, ctrl: bool) {
+    let mods = Mods { ctrl, ..Mods::default() };
+    crate::dialogs::key(st, Instant::now(), &key, mods, None);
+}
+
+fn shown(st: &AppState) -> &DuplicatesDialog {
+    match &st.dialog {
+        Some(Dialog::Duplicates(d)) => d,
+        _ => panic!("no duplicates dialog"),
+    }
+}
+
+/// The window over a session, and the branch of it Switch wrote; `more` goes to the branch only
+/// and `own` to the first only.
+fn branched(tag: &str, more: &[serde_json::Value], own: &[serde_json::Value]) -> Fixture {
+    let mut f = fixture(tag);
+    std::fs::remove_file(&f.copy).unwrap();
+    let end = std::fs::metadata(&f.long).unwrap().len();
+    let cut = claude_switch_core::branch::Cut::Before(end);
+    claude_switch_core::branch::write(&f.long, LONG, COPY, cut).unwrap();
+    for (file, extra) in [(&f.copy, more), (&f.long, own)] {
+        let text = std::fs::read_to_string(file).unwrap();
+        let extra: String = extra.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(file, text + &extra).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(file).unwrap().set_modified(old).unwrap();
+    }
+    f.st.ask_duplicates();
+    finish_jobs(&mut f.st);
+    f
+}
+
+/// The owner's report (2026-12-22): the one row found was highlighted by a click and never ticked,
+/// and nothing said why.
+#[test]
+fn a_row_that_is_only_reported_has_no_box_and_says_why_when_it_is_chosen() {
+    let more = [turn("assistant", "sure", "4"), turn("user", "and more", "5"), turn("assistant", "ok", "6")];
+    let own = [turn("assistant", "another answer", "7")];
+    let mut f = branched("cs-dup-only-reported", &more, &own);
+    let d = shown(&f.st);
+    let rows = d.rows.as_ref().unwrap();
+    assert_eq!(rows.iter().map(|r| r.found.kind).collect::<Vec<_>>(), [Kind::Almost(Own::Messages(1))]);
+    assert_eq!(rows[0].id, LONG);
+    assert!(d.notice.is_none());
+
+    press(&mut f.st, ROW);
+    let d = shown(&f.st);
+    assert_eq!(d.ticked_count(), 0);
+    let why = d.notice.clone().expect("the click says why");
+    assert!(why.contains("1 of its messages") && why.contains("Show in list"), "{why}");
+    type_key(&mut f.st, KeyName::Char('a'), true);
+    assert_eq!(shown(&f.st).ticked_count(), 0, "all of nothing");
+
+    press(&mut f.st, SHOW_IN_LIST);
+    assert!(f.st.dialog.is_none());
+    assert_eq!(f.st.selected.as_deref(), Some(LONG));
+    assert!(f.long.is_file() && f.copy.is_file());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_duplicate_is_ticked_by_mouse_by_keyboard_and_with_all_the_others() {
+    let more = [turn("assistant", "sure", "4")];
+    let mut f = branched("cs-dup-tick", &more, &[]);
+    assert_eq!(shown(&f.st).rows.as_ref().unwrap()[0].found.kind, Kind::Copy);
+    let ticked = |st: &AppState| shown(st).ticked_count();
+
+    press(&mut f.st, ROW);
+    assert_eq!(ticked(&f.st), 1, "a click on the box");
+    press(&mut f.st, ROW);
+    assert_eq!(ticked(&f.st), 0);
+    type_key(&mut f.st, KeyName::Down, false);
+    type_key(&mut f.st, KeyName::Space, false);
+    assert_eq!(ticked(&f.st), 1, "the keyboard");
+    press(&mut f.st, TICK_ALL);
+    assert_eq!(ticked(&f.st), 0, "all were ticked, so none is");
+    type_key(&mut f.st, KeyName::Char('a'), true);
+    assert_eq!(ticked(&f.st), 1);
+
+    press(&mut f.st, OK);
+    finish_jobs(&mut f.st);
+    assert!(!f.long.exists() && f.copy.is_file(), "the one that is held went, the one that went on stays");
+}
+
+/// Pictures for a look by hand: `CS_PAGE_SHOTS=<folder>`.
+#[test]
+fn both_themes_and_widths_draw_every_part_of_the_list() {
+    for (dark, narrow) in [(true, false), (false, false), (true, true), (false, true)] {
+        let mut st = readme_shots::window(dark);
+        st.ask_duplicates();
+        let size = Size { w: if narrow { 560.0 } else { 1100.0 }, h: if narrow { 620.0 } else { 760.0 }, scale: 1.5 };
+        let row = shown(&st).rows.as_ref().unwrap().iter().position(|r| r.found.kind == Kind::Copy).unwrap();
+        crate::dialogs::click(&mut st, Instant::now(), ROW + row as u32, 0.0);
+        let shot = readme_shots::settled_at(&mut st, Instant::now(), size);
+        for target in [ROW, TICK_ALL, OK, SHOW_IN_LIST] {
+            assert!(st.hits.iter().any(|(_, t)| *t == Target::Dialog(target)), "{target}");
+        }
+        if let Some(dir) = std::env::var_os("CS_PAGE_SHOTS").map(PathBuf::from) {
+            std::fs::create_dir_all(&dir).unwrap();
+            let theme = if dark { "dark" } else { "light" };
+            let width = if narrow { "narrow" } else { "normal" };
+            shot.write_png(&dir.join(format!("duplicates-{theme}-{width}.png"))).unwrap();
+        }
+    }
 }
