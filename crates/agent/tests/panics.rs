@@ -223,6 +223,22 @@ fn a_message_that_waited_behind_a_turn_that_panics_is_sent_next() {
     c.works_on();
 }
 
+/// The fault falls between the end of one turn and the start of the next, with the message that
+/// waited taken from the queue and not in the conversation yet.
+#[test]
+fn a_message_between_two_turns_comes_back() {
+    let mut c = chat("between");
+    inject(&c.id, "next");
+    c.s.send("hello");
+    c.s.send("precious words");
+    c.until("the end", |c| c.ends().iter().any(|end| failed(end)) && !c.s.is_running());
+    let back = |e: &Event| matches!(e, Event::Unsent(all) if all.iter().any(|u| u.text == "precious words"));
+    assert_eq!(c.events.iter().filter(|e| back(e)).count(), 1, "{:?}", c.events);
+    let told = c.model.model_requests().iter().any(|r| r.json()["messages"].to_string().contains("precious words"));
+    assert!(!told, "it came back and was sent too");
+    c.works_on();
+}
+
 #[test]
 fn a_message_that_was_not_saved_comes_back() {
     let mut c = chat("enter");
@@ -499,6 +515,30 @@ fn a_model_switch_and_a_handover_work_after_a_turn_that_panicked() {
     c.s.handover_to(c.s.version(), &next).unwrap();
     (c.s, c.id, c.woke, c.events) = (next, id, woke, Vec::new());
     c.works_on();
+}
+
+/// Run again as a process of its own, as below: the chat says where the fault was, from the crate
+/// on and without the words.
+#[test]
+fn the_chat_says_where_a_fault_was() {
+    if std::env::var_os("CS_PANIC_PLACE").is_some() {
+        claude_switch_agent::panics::hide_words();
+        for (point, call) in [("approval", false), ("tool", true), ("file tool", true)] {
+            let mut c = chat(&format!("place-{}", point.replace(' ', "-")));
+            inject(&c.id, point);
+            let end = c.turn("do: read");
+            let said = if call { c.result("read").0 } else { format!("{end:?}") };
+            assert!(said.contains(FAULT) && said.contains("(Fault at agent/src/panics.rs:"), "{point}: {said}");
+            c.works_on();
+        }
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "the_chat_says_where_a_fault_was", "--nocapture"])
+        .env("CS_PANIC_PLACE", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
 }
 
 /// Run again as a process of its own, whose stderr is read: the hook is the process's.

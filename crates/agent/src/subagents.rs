@@ -350,12 +350,20 @@ impl Subagents {
     /// The user's answer to child `child`'s call `call`.
     pub fn answer(&self, child: &str, call: &str, answer: Answer) {
         let policy = self.session(child).and_then(|session| session.bash_approval_label(call));
-        self.answer_card(child, call, policy, answer);
+        self.answer_card(child, call, policy, answer, || {});
     }
 
-    pub(crate) fn answer_card(&self, child: &str, call: &str, policy: Option<&str>, answer: Answer) -> bool {
-        self.finish_card(child, call, |session| session.answer_card(call, policy, answer, || {}))
+    pub(crate) fn answer_card(
+        &self,
+        child: &str,
+        call: &str,
+        policy: Option<&str>,
+        answer: Answer,
+        on_answer: impl FnOnce(),
+    ) -> bool {
+        self.finish_card(child, call, |session| session.answer_card(call, policy, answer, on_answer))
     }
+
     pub(crate) fn finish_card(&self, child: &str, call: &str, answer: impl FnOnce(&crate::Session) -> bool) -> bool {
         let Some(c) = self.find(child) else { return false };
         let Some(session) = c.session.get() else { return false };
@@ -550,19 +558,20 @@ impl Subagents {
         let this = self.clone();
         let started = child.clone();
         crate::runtime::get().spawn(async move {
-            let result = panics::caught(this.drive(&child)).await.unwrap_or_else(|_| {
+            let result = panics::caught(this.drive(&child)).await.unwrap_or_else(|fault| {
                 // Its turn may still run, with nobody left to read it.
                 if let Some(session) = child.session.get() {
                     let _ = panics::caught_now(|| session.stop());
                 }
-                Err(FAULT.into())
+                Err(fault.told(FAULT))
             });
             let clean = |text: String| {
                 panics::point(&child.id, "mask");
                 this.used.held().text(&text).into_owned()
             };
             // Without its words when they could not be masked.
-            let result = panics::caught_now(|| result.map(clean).map_err(clean)).unwrap_or_else(|_| Err(FAULT.into()));
+            let result =
+                panics::caught_now(|| result.map(clean).map_err(clean)).unwrap_or_else(|fault| Err(fault.told(FAULT)));
             // Publishing the ending briefly borrows the parent (and its writer).
             // Finish that callback before a reader sees the child as stopped
             // and can close and immediately reopen the session.

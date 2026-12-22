@@ -13,3 +13,7 @@ adaptive and no `output_config.effort` is sent (upstream sends `thinking: disabl
 a short `Retry-After`, `ProviderError::busy`) is waited for with growing waits inside a turn
 (`retry::patient`), and the failure that is left says so. Everything else is tried again as upstream
 does. Switch reads the log lines of `retry.rs` (`crates/agent/src/retry.rs`).
+
+`alive.rs`: the streaming parsers of `formats/` (Anthropic, Google, OpenAI, Responses; Ollama uses
+OpenAI's) tell of every line of an answer, also of thinking and tool arguments, which they give
+nothing for. Switch shows how long a service has been silent by it.

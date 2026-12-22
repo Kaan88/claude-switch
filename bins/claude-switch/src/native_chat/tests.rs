@@ -891,7 +891,7 @@ fn subagents_show_in_the_agents_panel_ask_through_the_tab_and_open_on_their_own(
     assert_eq!(child.state, ChildState::Running);
     let Ask::Permission(ask) = pane.status.asks[0].clone() else { panic!("a permission ask") };
     assert_eq!((ask.key.session.as_str(), ask.subagent.as_deref()), (child.id.as_str(), Some("Say hi fixture-later")));
-    assert!(ask.save.is_empty(), "no Always on a subagent's card");
+    assert_eq!(ask.save, [command.split(' ').next().unwrap()], "as on the chat's own card");
 
     // The very same approval stays pending across a replacement.
     let session = pane.port.inner.lock().unwrap().session.clone();
@@ -3183,7 +3183,7 @@ fn outside_sandbox_auto_prompt_offers_session_prefix_and_always_outside_and_refu
     pane.until("b1 asks", |p| !p.status.asks.is_empty());
     let Ask::Permission(ask1) = pane.status.asks[0].clone() else { panic!() };
     assert_eq!(ask1.key.id, "b1");
-    assert_eq!(ask1.native_scope, Some(NativeScope::OutsideShell { prefix: "echo".into() }));
+    assert_eq!(ask1.native_scope, Some(NativeScope::OutsideShell { prefixes: vec!["echo".into()] }));
     assert!(ask1.for_session);
     assert_eq!(ask1.save, vec!["echo"]);
 
@@ -3196,11 +3196,11 @@ fn outside_sandbox_auto_prompt_offers_session_prefix_and_always_outside_and_refu
     assert_eq!(ask3.native_scope, None, "bash -c must not offer an outside prefix rule");
     assert!(ask3.save.is_empty(), "bash -c must have empty save list");
 
-    // Reject b3 so b4 runs and asks with OutsideShell { prefix: "whoami" }.
+    // Reject b3 so b4 runs and asks with OutsideShell { prefixes: vec!["whoami"] }.
     assert!(pane.port.send(Command::Permission { key: ask3.key, decision: Decision::Reject, message: None }));
     pane.until("b4 asks", |p| p.status.asks.iter().any(|a| matches!(a, Ask::Permission(card) if card.key.id == "b4")));
     let Ask::Permission(ask4) = pane.status.asks[0].clone() else { panic!() };
-    assert_eq!(ask4.native_scope, Some(NativeScope::OutsideShell { prefix: "whoami".into() }));
+    assert_eq!(ask4.native_scope, Some(NativeScope::OutsideShell { prefixes: vec!["whoami".into()] }));
     assert_eq!(ask4.save, vec!["whoami"]);
 
     // "Always allow commands starting with whoami outside the sandbox" saves into always_outside
@@ -3210,6 +3210,140 @@ fn outside_sandbox_auto_prompt_offers_session_prefix_and_always_outside_and_refu
     let inner = pane.port.inner.lock().unwrap();
     assert!(inner.meter.always.lock().unwrap().is_empty());
     assert_eq!(*inner.meter.always_outside.lock().unwrap(), vec!["whoami".to_owned()]);
+}
+
+/// Each subagent runs one command outside the sandbox and ends; the chat then runs `after`.
+fn two_subagents_and_the_chat(first: &'static str, second: &'static str, after: &'static str) -> FakeModel {
+    let outside = |command: &str| json!({"command": command, "outside_sandbox": true});
+    FakeModel::start_dynamic(move |request| {
+        let body = request.json();
+        let said = body["messages"].to_string();
+        let answered = said.matches("\"tool_result\"").count();
+        // Both subagents name their call the same.
+        let step = match (said.contains("Do the first"), said.contains("Do the second")) {
+            (true, false) if answered == 0 => Some(vec![Call("c1", "Bash", outside(first))]),
+            (false, true) if answered == 0 => Some(vec![Call("c1", "Bash", outside(second))]),
+            (false, false) => Some(vec![
+                Call("t1", "Task", json!({"description": "First", "prompt": "Do the first"})),
+                Call("t2", "Task", json!({"description": "Second", "prompt": "Do the second"})),
+            ]),
+            (true, true) if answered == 2 => Some(vec![Call("c1", "Bash", outside(after))]),
+            _ => None,
+        };
+        match step {
+            Some(calls) => fake::anthropic_turn(&[], &calls, Tokens::default()),
+            None => fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+        }
+    })
+}
+
+fn auto_mode(pane: &Pane) {
+    let inner = pane.port.inner.lock().unwrap();
+    let mut rules = inner.session.rules().write().unwrap();
+    rules.auto = true;
+    rules.auto_network = true;
+}
+
+fn cards(pane: &Pane) -> Vec<PermissionAsk> {
+    let cards = pane.status.asks.iter().filter_map(|a| match a {
+        Ask::Permission(card) => Some(card.clone()),
+        _ => None,
+    });
+    cards.collect()
+}
+
+/// A subagent's card names it and offers what the chat's would; "for this session" there covers the
+/// card of another subagent that waits, and the chat's own later command.
+#[test]
+fn a_session_approval_on_a_subagents_card_holds_for_the_chat_and_the_other_subagents() {
+    let dir = tempfile_dir("shared-approvals");
+    let model = two_subagents_and_the_chat("echo one", "echo two", "echo three");
+    let mut pane = open(&model, &dir);
+    auto_mode(&pane);
+    pane.send(1, "m1", "Go");
+    pane.until("both ask", |p| p.status.asks.len() == 2);
+    let shown = cards(&pane);
+    for card in &shown {
+        assert!(matches!(card.subagent.as_deref(), Some("First" | "Second")), "{:?}", card.subagent);
+        assert!(card.for_session);
+        assert_eq!(card.covers.session, Some(SessionCommand::OutsidePrefixes(vec!["echo".into()])));
+        assert_eq!(card.native_scope, Some(NativeScope::OutsideShell { prefixes: vec!["echo".into()] }));
+        assert_eq!(card.save, ["echo"]);
+    }
+    let key = shown[0].key.clone();
+    assert!(pane.port.send(Command::Permission { key, decision: Decision::ForSession, message: None }));
+    pane.until("all ran without another card", |p| p.status.run == RunState::Idle);
+    assert!(pane.status.asks.is_empty());
+    let last = model.model_requests().last().unwrap().json()["messages"].to_string();
+    assert!(last.contains("three") && !last.contains("declined"), "{last}");
+    let inner = pane.port.inner.lock().unwrap();
+    assert!(inner.meter.always_outside.lock().unwrap().is_empty() && inner.meter.always.lock().unwrap().is_empty());
+}
+
+/// Two subagents whose calls have one id: "Always" on each saves where its card says.
+#[test]
+fn always_on_two_subagents_cards_with_one_call_id_saves_both_for_outside_the_sandbox() {
+    let dir = tempfile_dir("one-call-id");
+    let model = two_subagents_and_the_chat("echo one", "hostname", "hostname");
+    let mut pane = open(&model, &dir);
+    auto_mode(&pane);
+    pane.send(1, "m1", "Go");
+    pane.until("both ask", |p| p.status.asks.len() == 2);
+    let echo = cards(&pane).into_iter().find(|c| c.save == ["echo"]).unwrap();
+    assert!(pane.port.send(Command::Permission { key: echo.key, decision: Decision::Always, message: None }));
+    pane.until("the other waits", |p| p.status.asks.len() == 1);
+    let host = cards(&pane).remove(0);
+    assert_eq!((host.key.id.as_str(), host.save.as_slice()), ("c1", ["hostname".to_owned()].as_slice()));
+    assert!(pane.port.send(Command::Permission { key: host.key, decision: Decision::Always, message: None }));
+    pane.until("idle", |p| p.status.run == RunState::Idle);
+    let inner = pane.port.inner.lock().unwrap();
+    assert_eq!(*inner.meter.always_outside.lock().unwrap(), ["echo", "hostname"]);
+    assert!(inner.meter.always.lock().unwrap().is_empty());
+}
+
+/// Ask mode: "Always" on a subagent's card for a script of several commands saves each part, and
+/// the chat's later script of the same parts does not ask. One more part does.
+#[test]
+fn always_on_a_subagents_script_saves_each_part_for_the_whole_chat() {
+    let dir = tempfile_dir("parts");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("t1", "Task", json!({"description": "Do", "prompt": "Do it"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(
+            &[],
+            &[Call("e1", "Bash", json!({"command": "cd sub; echo a; hostname"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Child done."], &[], Tokens::default()),
+        fake::anthropic_turn(
+            &[],
+            &[Call("e2", "Bash", json!({"command": "hostname; cd sub; echo b"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(
+            &[],
+            &[Call("e3", "Bash", json!({"command": "echo c; git push origin x"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "m1", "Go");
+    pane.until("the subagent asks", |p| !p.status.asks.is_empty());
+    let card = cards(&pane).remove(0);
+    assert_eq!((card.subagent.as_deref(), card.save.as_slice()), (Some("Do"), &["echo".into(), "hostname".into()][..]));
+    assert_eq!(card.covers.exact, [false, false]);
+    assert!(pane.port.send(Command::Permission { key: card.key, decision: Decision::Always, message: None }));
+    pane.until("the push asks", |p| cards(p).iter().any(|c| c.key.id == "e3"));
+    let push = cards(&pane).remove(0);
+    assert_eq!(push.save, ["echo", "git push origin x"]);
+    assert_eq!(push.covers.exact, [false, true]);
+    assert!(pane.port.send(Command::Permission { key: push.key, decision: Decision::Reject, message: None }));
+    pane.until("idle", |p| p.status.run == RunState::Idle);
 }
 
 #[test]

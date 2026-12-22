@@ -53,7 +53,10 @@ const WAKE_NOTE: &str = " A command still running at its timeout is not ended: i
 pub(crate) const NO_INPUT: &str = "Commands run without interactive input. Pass any required values as arguments.";
 
 /// `wake`: the model hears of the end of background work (`Config::wake`).
-pub fn description(wake: bool) -> String {
+const APPROVAL_NOTE: &str = " Where commands need approval, plain commands joined by ; can be approved once for later.";
+
+/// `asks`: somebody is there to approve commands.
+pub fn description(wake: bool, asks: bool) -> String {
     let base = if cfg!(windows) {
         "Runs a PowerShell command on Windows in the working folder (the tool keeps the name Bash). \
              Use PowerShell syntax, not bash. timeout is in milliseconds (default 120000, at most 600000). \
@@ -67,7 +70,9 @@ pub fn description(wake: bool) -> String {
     // Said where a sandbox exists, the same in and out of auto mode, so the tool list stays
     // the same when the user flips it. On Windows this avoids probing MXC at startup.
     let sandbox = if crate::sandbox::note_included() { SANDBOX_NOTE } else { "" };
-    format!("{base} {NO_INPUT}{}{sandbox}", if wake { WAKE_NOTE } else { "" })
+    // The same in every permission mode, so the tool list stays the same when the user changes it.
+    let approval = if asks { APPROVAL_NOTE } else { "" };
+    format!("{base}{approval} {NO_INPUT}{}{sandbox}", if wake { WAKE_NOTE } else { "" })
 }
 
 pub fn schema(wake: bool) -> Value {
@@ -114,9 +119,10 @@ pub(crate) async fn run_in_step(
     let spawn_epoch = cx.shells.stop_epoch();
     let child_info = cx.child_call();
     let undone_launch = child_info.as_ref().and_then(|(_, launch)| launch.as_deref());
-    let grant = cx.bash_execution(request_id, input)?;
+    // It looks at the folder again, which may be on a network drive.
+    let grant = super::shells::off_runtime(|| cx.bash_execution(request_id, input))?;
     let gate = super::shells::LaunchGate::new(cx, spawn_epoch, cancel, Some((&grant, input)), undone_launch);
-    gate.check()?;
+    super::shells::off_runtime(|| gate.check())?;
 
     let cwd = grant.cwd.clone();
     let sandbox = grant.sandbox.clone();
@@ -153,7 +159,8 @@ pub(crate) async fn run_in_step(
     };
 
     // B6 + Stop/close: re-check effective policy and lifecycle state after waiting for a sandbox slot.
-    gate.check()?;
+    super::shells::off_runtime(|| gate.check())?;
+    let gate = gate.until(deadline.into_std());
 
     // F23: run blocking sandbox preparation off the shared Tokio runtime, inside the command's
     // single time limit, and cancellable when the future is dropped or Stop arrives.
@@ -197,8 +204,8 @@ pub(crate) async fn run_in_step(
     });
     let about = string(input, "description");
     // Final unified pre-launch gate (closing, sealed, cancel, stop_epoch, undone child launch,
-    // AND B6 policy recheck) runs inside `shells::spawn` right before `Tree::spawn`, after
-    // `Capture::new` and pipe setup, with nothing blocking between the check and process creation.
+    // AND B6 policy recheck) runs inside `shells::spawn` before the process is made and again
+    // before it runs.
     if background {
         return cx.shells.start(cx, request_id, &command, about, prepared.command, sandbox_run, &gate);
     }
@@ -562,6 +569,58 @@ impl Pipes {
     }
 }
 
+type Make = Box<dyn FnOnce() + Send>;
+
+/// Makes a process on a thread of its own and hands it to `made`: the system can take long over it
+/// (a scanner, a network drive), and whoever waits must be able to give up. A process that nobody
+/// takes any more is ended before it runs, or on Unix as soon as it is there.
+///
+/// The threads never end, and one that is held up holds up nobody else: the system may tie a
+/// process's life to the thread that made it (`PR_SET_PDEATHSIG`, see `mcp::transport`).
+pub(crate) fn create_apart(
+    command: Command,
+    sandboxed: bool,
+    made: impl FnOnce(std::io::Result<tree::Created>) + Send + 'static,
+) -> std::io::Result<()> {
+    use std::sync::mpsc;
+    static IDLE: crate::panics::Mutex<Vec<mpsc::Sender<Make>>> = crate::panics::Mutex::new(Vec::new());
+    #[cfg(test)]
+    let hold = HOLD.with_borrow(Clone::clone);
+    let make: Make = Box::new(move || {
+        let created = tree::Tree::create(command, sandboxed);
+        #[cfg(test)]
+        if let Some(hold) = hold {
+            hold();
+        }
+        made(created);
+    });
+    let idle = IDLE.lock().unwrap().pop();
+    let thread = match idle {
+        Some(thread) => thread,
+        None => {
+            let (thread, work) = mpsc::channel::<Make>();
+            let own = thread.clone();
+            std::thread::Builder::new().name("process-start".into()).spawn(move || {
+                for make in work {
+                    let _ = crate::panics::caught_now(make);
+                    IDLE.lock().unwrap().push(own.clone());
+                }
+            })?;
+            thread
+        }
+    };
+    thread.send(make).map_err(|_| std::io::Error::other("the thread that starts processes is not running"))
+}
+
+#[cfg(test)]
+type Hold = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs between a process's making and its being handed over, for processes this thread asks for.
+    pub(crate) static HOLD: std::cell::RefCell<Option<Hold>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Outcome of terminating and draining a [`tree::Tree`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum EndResult {
@@ -620,7 +679,13 @@ pub(crate) mod tree {
     }
 
     impl Tree {
-        pub fn spawn(mut cmd: Command, _sandboxed: bool) -> std::io::Result<(Tree, super::Pipes)> {
+        #[cfg(test)]
+        pub fn spawn(cmd: Command, sandboxed: bool) -> std::io::Result<(Tree, super::Pipes)> {
+            Self::create(cmd, sandboxed)?.resume()
+        }
+
+        /// Starts the process. It runs at once here: there is no way to make one that waits.
+        pub(crate) fn create(mut cmd: Command, _sandboxed: bool) -> std::io::Result<Created> {
             // SAFETY: setsid is async-signal-safe. It also creates the process group used below
             // for cleanup, without giving the child a controlling terminal to prompt on.
             unsafe {
@@ -630,19 +695,17 @@ pub(crate) mod tree {
             let registration = Registration::new(&mut cmd);
             let mut child = cmd.spawn()?;
             let pipes = super::Pipes::of(&mut child);
-            Ok((
-                Tree {
-                    pgid: child.id() as i32,
-                    state: Mutex::new(TreeState { owned: Some((child, registration)), end_requested: None }),
-                    reaped: AtomicBool::new(false),
-                    drained: OnceLock::new(),
-                    #[cfg(test)]
-                    terminate_calls: AtomicU32::new(0),
-                    #[cfg(test)]
-                    drain_calls: AtomicU32::new(0),
-                },
-                pipes,
-            ))
+            let tree = Tree {
+                pgid: child.id() as i32,
+                state: Mutex::new(TreeState { owned: Some((child, registration)), end_requested: None }),
+                reaped: AtomicBool::new(false),
+                drained: OnceLock::new(),
+                #[cfg(test)]
+                terminate_calls: AtomicU32::new(0),
+                #[cfg(test)]
+                drain_calls: AtomicU32::new(0),
+            };
+            Ok(Created(Some((tree, pipes))))
         }
 
         /// Waits for the process, then ends what it left running.
@@ -852,6 +915,23 @@ pub(crate) mod tree {
         }
     }
 
+    /// A process just made. Dropped before [`Self::resume`], it is ended and reaped.
+    pub(crate) struct Created(Option<(Tree, super::Pipes)>);
+
+    impl Created {
+        pub fn resume(mut self) -> std::io::Result<(Tree, super::Pipes)> {
+            Ok(self.0.take().unwrap())
+        }
+    }
+
+    impl Drop for Created {
+        fn drop(&mut self) {
+            if let Some((tree, _)) = self.0.take() {
+                tree.reap_async();
+            }
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -1037,34 +1117,41 @@ pub(crate) mod tree {
     }
 
     impl Tree {
+        #[cfg(test)]
         pub fn spawn(cmd: Command, sandboxed: bool) -> io::Result<(Tree, super::Pipes)> {
-            let limits = sandboxed.then(JobLimits::for_sandbox);
-            Self::spawn_with_limits(cmd, sandboxed, limits)
+            Self::create(cmd, sandboxed)?.resume()
         }
 
+        #[cfg(test)]
         pub(crate) fn spawn_with_limits(
             cmd: Command,
             sandboxed: bool,
             limits: Option<JobLimits>,
         ) -> io::Result<(Tree, super::Pipes)> {
+            Self::create_with_limits(cmd, sandboxed, limits)?.resume()
+        }
+
+        /// Makes the process, in its job and suspended: nothing of it runs before
+        /// [`Created::resume`].
+        pub(crate) fn create(cmd: Command, sandboxed: bool) -> io::Result<Created> {
+            Self::create_with_limits(cmd, sandboxed, sandboxed.then(JobLimits::for_sandbox))
+        }
+
+        fn create_with_limits(cmd: Command, sandboxed: bool, limits: Option<JobLimits>) -> io::Result<Created> {
             let job = new_job(limits)?;
-            let mut child = spawn_assigned(cmd, job.as_raw_handle())?;
-            start_workload(&mut child, sandboxed)?;
-            let pipes = super::Pipes::of(&mut child);
-            Ok((
-                Tree {
-                    job,
-                    child: Mutex::new(Some(child)),
-                    reaped: AtomicBool::new(false),
-                    end_requested: OnceLock::new(),
-                    drained: OnceLock::new(),
-                    #[cfg(test)]
-                    terminate_calls: AtomicU32::new(0),
-                    #[cfg(test)]
-                    drain_calls: AtomicU32::new(0),
-                },
-                pipes,
-            ))
+            let child = spawn_assigned(cmd, job.as_raw_handle())?;
+            let tree = Tree {
+                job,
+                child: Mutex::new(Some(child)),
+                reaped: AtomicBool::new(false),
+                end_requested: OnceLock::new(),
+                drained: OnceLock::new(),
+                #[cfg(test)]
+                terminate_calls: AtomicU32::new(0),
+                #[cfg(test)]
+                drain_calls: AtomicU32::new(0),
+            };
+            Ok(Created { tree: Some(tree), sandboxed })
         }
 
         /// The VM lifetime fixture records the launcher PID before the tree ends.
@@ -1331,9 +1418,8 @@ pub(crate) mod tree {
     fn spawn_assigned(mut cmd: Command, job: HANDLE) -> io::Result<Child> {
         let mut child = cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED).spawn()?;
         // SAFETY: the caller owns the job handle and the child owns the live process handle.
-        let assigned = unsafe { AssignProcessToJobObject(job, child.as_raw_handle()) };
-        let started = if assigned == 0 { Err(io::Error::last_os_error()) } else { resume(&child) };
-        if let Err(error) = started {
+        if unsafe { AssignProcessToJobObject(job, child.as_raw_handle()) } == 0 {
+            let error = io::Error::last_os_error();
             let _ = child.kill();
             let _ = child.wait();
             return Err(error);
@@ -1376,6 +1462,34 @@ pub(crate) mod tree {
     impl Drop for Tree {
         fn drop(&mut self) {
             let _ = self.request_end();
+        }
+    }
+
+    /// A process that is made and has not run yet. Dropped so, it is ended without having run.
+    pub(crate) struct Created {
+        tree: Option<Tree>,
+        sandboxed: bool,
+    }
+
+    impl Created {
+        /// Lets it run.
+        pub fn resume(mut self) -> io::Result<(Tree, super::Pipes)> {
+            let pipes = {
+                let mut child = self.tree.as_ref().unwrap().child.lock().unwrap();
+                let child = child.as_mut().unwrap();
+                resume(child)?;
+                start_workload(child, self.sandboxed)?;
+                super::Pipes::of(child)
+            };
+            Ok((self.tree.take().unwrap(), pipes))
+        }
+    }
+
+    impl Drop for Created {
+        fn drop(&mut self) {
+            if let Some(tree) = self.tree.take() {
+                tree.reap_async();
+            }
         }
     }
 

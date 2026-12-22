@@ -247,7 +247,9 @@ fn stop_ends_foreground_command_with_descendants_while_background_shell_continue
     }
 
     // Background shell continues after Stop and finishes on its own (its notice waits for the user's next message).
-    until("background shell finishes after Stop", || bg_done.is_file());
-    assert_eq!(std::fs::read_to_string(&bg_done).unwrap().trim(), "bg-ok");
+    // The file is there a moment before its words are.
+    until("background shell finishes after Stop", || {
+        std::fs::read_to_string(&bg_done).is_ok_and(|text| text.trim() == "bg-ok")
+    });
     assert!(!session.is_running(), "background completion after Stop must not auto-start a turn");
 }

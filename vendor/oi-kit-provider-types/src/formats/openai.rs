@@ -1311,7 +1311,7 @@ fn output_token_limit_marker(id: Option<String>) -> Message {
 }
 
 pub fn response_to_streaming_message<S>(
-    mut stream: S,
+    stream: S,
 ) -> impl Stream<Item = anyhow::Result<(Option<Message>, Option<ProviderUsage>)>> + 'static
 where
     S: Stream<Item = anyhow::Result<String>> + Unpin + MaybeSend + 'static,
@@ -1319,6 +1319,7 @@ where
     try_stream! {
         use futures::StreamExt;
 
+        let mut stream = crate::alive::watched(stream);
         let mut accumulated_reasoning: Vec<Value> = Vec::new();
         let mut accumulated_reasoning_content = String::new();
         let mut think_filter = ThinkFilter::new();
