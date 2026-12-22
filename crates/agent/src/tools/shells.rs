@@ -3303,7 +3303,8 @@ mod tests {
         let marker = dir.path().join("ran");
         let command = match cfg!(windows) {
             true => format!("Set-Content -Path '{}' -Value 'ran'", marker.display()),
-            false => format!("sleep 1; touch '{}'", marker.display()),
+            // It runs as soon as it is made here, so it must still be at it when it is ended.
+            false => format!("sleep 3; touch '{}'", marker.display()),
         };
         let mut cx = Context::new(dir.path().to_path_buf());
         cx.capture_root = Some(Capture::prepare_test_root(&dir.path().join("cap")));
@@ -3337,7 +3338,7 @@ mod tests {
         stopper.join().unwrap();
         // The process comes late: it must not run.
         drop(release);
-        std::thread::sleep(Duration::from_millis(1500));
+        std::thread::sleep(Duration::from_millis(if cfg!(windows) { 1500 } else { 3500 }));
         (result, took, marker.exists())
     }
 

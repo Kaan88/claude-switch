@@ -1061,7 +1061,8 @@ impl Rules {
     }
 
     /// The canonical folder that an outside-folder Write/Edit prompt may offer to allow: the git
-    /// worktree or repository around the file, else the file's own folder. `None` when the file or folder is protected, private, inside `cwd`, home, or a drive root.
+    /// worktree or repository around the file, else the file's own folder. `None` when the file or
+    /// folder is protected, private, inside `cwd`, home, or a drive root.
     pub fn would_save_outside_folder(
         cwd: &Path,
         input: &Value,
