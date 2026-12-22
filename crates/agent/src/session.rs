@@ -643,7 +643,7 @@ struct Events {
     wake: Wake,
     /// Messages the running turn took between two steps and has not saved yet.
     steering: Arc<Mutex<VecDeque<event::Unsent>>>,
-    usage: Arc<std::sync::atomic::AtomicU64>,
+    usage: Arc<crate::compaction::Meter>,
     parts: Arc<crate::compaction::Progress>,
     /// Model calls of the running turn whose usage came as zeros, since the last real count.
     uncounted: Arc<std::sync::atomic::AtomicU32>,
@@ -781,11 +781,10 @@ impl Observer for Events {
             self.uncounted.fetch_add(1, Relaxed);
             return;
         }
-        let usage = Usage::from_provider(usage, 1 + self.uncounted.swap(0, Relaxed));
+        let mut usage = Usage::from_provider(usage, 1 + self.uncounted.swap(0, Relaxed));
         // What the running compaction measures its point against: the context after the newest of
         // these calls (their average when the gateway summed them).
-        let used = usage.context(self.usage.load(Ordering::Relaxed));
-        self.usage.store(used, Ordering::Relaxed);
+        self.usage.measure(&mut usage);
         self.push([Event::Usage(usage)]);
     }
 
@@ -1750,7 +1749,7 @@ impl Session {
         // model is told again after it, under the gate no ending can arrive between.
         let gate = shells.sealed.lock().unwrap();
         let note = crate::compaction::marker(&conversation, summary, &self.inner.config);
-        self.inner.events.usage.store(0, Ordering::Relaxed);
+        self.inner.events.usage.reset();
         let saved = self
             .inner
             .store
@@ -3201,7 +3200,7 @@ impl Inner {
         };
         if let Some(at) = conversation.messages().iter().position(|m| m.id.as_deref() == Some(&staged.message_id)) {
             let kept = Conversation::new_unvalidated(conversation.messages()[..at].iter().cloned());
-            self.events.usage.store(0, Ordering::Relaxed);
+            self.events.usage.reset();
             self.store.cut(&staged.message_id, kept).map_err(|e| format!("Could not save the undo: {e}"))?;
             if let Some(children) = &self.subagents {
                 children.discard_from(at);
