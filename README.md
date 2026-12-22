@@ -41,15 +41,14 @@ against the terminal screen first, and the CLI keeps running in a drawer underne
 **🧳 Hand over instead of compacting.** When a session gets long, Claude (Haiku, on the
 session's own account) writes an editable handover, or OpenCode if you chose it. It continues in
 the same tab, in a new one, as another account, in a native agent tab, or in OpenCode, Codex CLI
-or, on Windows, the ChatGPT app.
-It can also start by itself when the context fills up, from Chat's Handover chip, or from
-`/switch-compact` inside Claude Code.
+or, on Windows, the ChatGPT app. It can also start by itself when the context fills up, from Chat's
+Handover chip, or from `/switch-compact` inside Claude Code.
 
 **🛡️ Safe by default.** A session already running is never started twice. Deleting moves files to
-the Recycle Bin (the Trash on Linux and macOS). Switch works with Claude Code alone: OpenCode and claude-workers are used only
-after you say yes once, and are tested before use. There is no telemetry. The experimental native
-agent tab is different: it [runs without asking](#the-native-agent-tab-experimental) until you
-change its mode.
+the Recycle Bin (the Trash on Linux and macOS). Switch works with Claude Code alone: OpenCode and
+claude-workers are used only after you say yes once, and are tested before use. There is no
+telemetry. The experimental native agent tab is different: it
+[runs without asking](#the-native-agent-tab-experimental) until you change its mode.
 
 **🖥️ A proper terminal, too.** Tabs for Claude Code, OpenCode and plain shells, with Windows
 Terminal mouse behaviour, Shift+Enter for new lines, your own themes, Mica and Acrylic
@@ -136,9 +135,10 @@ For jobs started by another program there is a version without a window, built f
 
 ### `/switch-compact` inside Claude Code
 
-The plugin needs `claude-switch` on `PATH`. The Windows installer adds it (on by default); on Linux
-and macOS add it yourself under that name. Then add this repository's
-[plugin marketplace](https://code.claude.com/docs/en/plugins/marketplaces) and install the plugin:
+The plugin runs `claude-switch` from `PATH`. The Windows installer adds it (on by default), and on
+Windows the installed copy is found without it too; on Linux and macOS put the program on `PATH`
+under that name yourself. Then add this repository's
+[plugin marketplace](https://code.claude.com/docs/en/plugin-marketplaces) and install the plugin:
 
 ```sh
 claude plugin marketplace add Kaan88/claude-switch
