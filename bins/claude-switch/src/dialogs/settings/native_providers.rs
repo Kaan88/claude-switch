@@ -32,8 +32,8 @@ pub(super) const ADD_ROWS_END: u32 = 12040;
 const PAGE: u32 = 14;
 const SPEAKS: u32 = 15;
 const ADDRESS: u32 = 16;
-const USE_TYPED: u32 = 17;
-const TYPED: u32 = 18;
+pub(super) const USE_TYPED: u32 = 17;
+pub(super) const TYPED: u32 = 18;
 const FIELD: u32 = 84;
 const HEADER: u32 = 90;
 /// The most fields, and the most headers, one provider has rows for (a test of the agent crate
@@ -291,7 +291,9 @@ pub(super) fn add(st: &mut AppState) {
         st.native_page.typed_keys.insert(secret.clone(), new.key);
         super::native_page::key_jobs::save(st, &secret, Some(endpoint));
     } else {
+        let ep_name = endpoint.name.clone();
         let i = st.config.native_agent.add_endpoint(endpoint);
+        st.bump_native_endpoint_generation(&ep_name);
         save(st);
         if preset.key != Key::Needed && !st.source.is_demo() {
             start(st, i, true);
@@ -350,8 +352,11 @@ pub(super) fn change(st: &mut AppState, i: usize, part: u32, value: &Option<Valu
             Some(false)
         }
         (USE_TYPED, None) => {
-            if let Some(text) = st.native_page.typed_models.remove(&e.name) {
+            let ep_name = e.name.clone();
+            if let Some(text) = st.native_page.typed_models.remove(&ep_name) {
+                let e = &mut st.config.native_agent.endpoints[i];
                 use_typed(e, &text);
+                st.bump_native_endpoint_generation(&ep_name);
                 save(st);
             }
             Some(true)
@@ -371,12 +376,17 @@ pub(super) fn change(st: &mut AppState, i: usize, part: u32, value: &Option<Valu
                     return Some(false);
                 }
                 let origin_changed = providers::origin(&address) != providers::origin(&e.base_url);
+                let ep_name = e.name.clone();
                 *p = changed;
                 e.base_url.clone_from(&address);
-                let slot = st.native_page.endpoint_slots[&e.name];
+                if origin_changed && e.key_env.is_some() {
+                    e.env_origin_unverified = true;
+                }
+                let slot = st.native_page.endpoint_slots[&ep_name];
                 if origin_changed {
                     super::native_page::forget_key_draft(st, i);
                 }
+                st.bump_native_endpoint_generation(&ep_name);
                 save(st);
                 show(st, id(slot, ADDRESS), address);
             }
@@ -422,6 +432,23 @@ pub(super) fn merged(e: &Endpoint, mut listed: Vec<Listed>) -> Vec<NativeModel> 
         if out.len() < MODELS && !out.iter().any(|m| m.id == l.id) {
             out.push(model(l, &e.models));
         }
+    }
+    out
+}
+
+/// An endpoint's models after its list was read again: [`merged`], then the models with a typed
+/// window that the list leaves out. A gateway leaves models out while an account behind it is
+/// down, and the typed window would go with them. Once its window is cleared such a model goes too.
+pub(super) fn read_again(e: &Endpoint, listed: Vec<Listed>) -> Vec<NativeModel> {
+    let mut out = merged(e, listed);
+    for m in e.models.iter().filter(|m| m.manual_window) {
+        if !out.iter().any(|o| o.id == m.id) {
+            out.push(m.clone());
+        }
+    }
+    while out.len() > MODELS {
+        let Some(last) = out.iter().rposition(|m| !m.manual_window) else { break };
+        out.remove(last);
     }
     out
 }
@@ -620,6 +647,39 @@ mod tests {
         e.models[0].manual_window = true;
         e.models = merged(e, live(16_384));
         assert_eq!(e.models[0].context_window, Some(4_096));
+    }
+
+    #[test]
+    fn a_model_with_a_typed_window_stays_when_the_list_leaves_it_out() {
+        let live = |id: &str| Listed {
+            id: id.into(),
+            window: Some(200_000),
+            live_window: true,
+            efforts: Vec::new(),
+            default_effort: None,
+        };
+        let had = |id: &str, manual_window| NativeModel {
+            id: id.into(),
+            context_window: Some(1_000_000),
+            manual_window,
+            ..NativeModel::default()
+        };
+        let mut e = Endpoint { models: vec![had("typed", true), had("found", false)], ..Endpoint::default() };
+        let names = |m: &[NativeModel]| m.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+        e.models = read_again(&e, vec![live("other")]);
+        assert_eq!(names(&e.models), ["other", "typed"]);
+        assert_eq!(e.window_of("typed"), Some(1_000_000));
+        // Listed again, it still has the typed window.
+        e.models = read_again(&e, vec![live("typed"), live("other")]);
+        assert_eq!(names(&e.models), ["typed", "other"]);
+        assert_eq!(e.window_of("typed"), Some(1_000_000));
+        // A full list drops a model without a typed window for it.
+        let full = read_again(&e, (0..100).map(|n| live(&format!("m{n}"))).collect());
+        assert_eq!(full.len(), MODELS);
+        assert_eq!(full.last().unwrap().id, "typed");
+        // Its window cleared, it goes with the next list.
+        e.models[0].manual_window = false;
+        assert_eq!(names(&read_again(&e, vec![live("other")])), ["other"]);
     }
 
     #[test]

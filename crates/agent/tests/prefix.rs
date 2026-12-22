@@ -134,6 +134,29 @@ fn parts(format: Format, r: &Recorded) -> (Value, Vec<String>) {
     (body, history.iter().map(Value::to_string).collect())
 }
 
+/// The history without the names of the tool calls: a request gives other names to calls that are not
+/// its own (`provider/call_ids.rs`).
+fn unnamed(history: Vec<String>) -> Vec<String> {
+    fn strip(v: &mut Value) {
+        match v {
+            Value::Object(o) => {
+                for name in ["id", "call_id", "tool_call_id", "tool_use_id"] {
+                    o.remove(name);
+                }
+                o.values_mut().for_each(strip);
+            }
+            Value::Array(a) => a.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    let one = |entry: String| {
+        let mut entry: Value = serde_json::from_str(&entry).unwrap();
+        strip(&mut entry);
+        entry.to_string()
+    };
+    history.into_iter().map(one).collect()
+}
+
 /// `next` is `before` with more at the end of its history and nothing else changed.
 fn extends(format: Format, before: &Recorded, next: &Recorded, what: &str) {
     let ((head, history), (next_head, next_history)) = (parts(format, before), parts(format, next));
@@ -228,7 +251,8 @@ fn every_request_of_a_conversation_starts_with_the_one_before() {
         extends(format, &r[2], &r[3], "the next turn");
         extends(format, &r[3], &r[4], "reopened on another branch");
         starts_with(format, &parts(format, &r[4]).1, &parts(format, &r[5]).1, "at another effort");
-        starts_with(format, &parts(format, &r[5]).1, &parts(format, &r[6]).1, "on another model");
+        // Another model has a cache of its own, and the calls are not its own.
+        starts_with(format, &unnamed(parts(format, &r[5]).1), &unnamed(parts(format, &r[6]).1), "on another model");
         for i in 4..7 {
             assert_eq!(system(format, &r[4]), system(format, &r[i]));
             assert_eq!(r[4].json()["tools"].to_string(), r[i].json()["tools"].to_string());
@@ -558,7 +582,8 @@ fn asks_like(format: Format, own: &Recorded, side: &Recorded, what: &str) {
         assert_eq!(own.json()[field].to_string(), side.json()[field].to_string(), "{format:?}, {what}: {field}");
     }
     assert!(side.json()["tools"].as_array().is_none_or(Vec::is_empty), "{format:?}, {what}: no tools");
-    let (history, side_history) = (parts(format, own).1, parts(format, side).1);
+    // The last round goes under other names; the rounds before keep theirs (`gateway_refusals.rs`).
+    let (history, side_history) = (unnamed(parts(format, own).1), unnamed(parts(format, side).1));
     let (last, kept) = history.split_last().expect("a history");
     starts_with(format, kept, &side_history, what);
     let with_question = side_history.get(kept.len()).expect("the question");
