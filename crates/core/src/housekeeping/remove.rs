@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use super::{Busy, Marker, check_path, former_contents, git, holds_home, is_target, key, listed_worktrees, own_marker};
 use crate::Roots;
-use crate::delete::Bin;
+use crate::delete::{Bin, is_link};
 
 /// One thing a row stands for.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -62,7 +62,8 @@ pub(super) fn foreign_entry(build: &Path) -> io::Result<Option<String>> {
         ".future-incompat-report.json",
     ];
     const FOLDERS: [&str; 7] = ["debug", "release", "doc", "tmp", "package", "nextest", "criterion"];
-    let profile = |dir: &Path| [".fingerprint", "deps", ".cargo-lock"].iter().any(|part| dir.join(part).exists());
+    // `deps` alone does not tell: other tools name folders so too.
+    let profile = |dir: &Path| [".fingerprint", ".cargo-lock"].iter().any(|part| dir.join(part).exists());
     for entry in std::fs::read_dir(build)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -100,14 +101,14 @@ pub fn remove(item: &Removal, roots: &Roots, in_use: &InUse, bin: &dyn Bin) -> R
             if let Some(name) = foreign_entry(path).map_err(|e| format!("It could not be read ({e})."))? {
                 return Err(format!("It holds \u{201c}{name}\u{201d}, which cargo did not make."));
             }
-            if tracked(path) {
-                return Err("Git tracks files in it.".into());
-            }
+            untracked(path)?;
+            stands_alone(path, false)?;
             recycle_folder(path, bin)
         }
         Removal::Worktree { repo, path } => {
             folder(path, in_use)?;
             worktree_is_spare(repo, path, &busy)?;
+            stands_alone(path, true)?;
             recycle_folder(path, bin)
         }
         Removal::Former { repo, path } => {
@@ -135,12 +136,49 @@ fn folder(path: &Path, in_use: &InUse) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether Git tracks anything in `path`; no repository there tracks nothing.
-fn tracked(path: &Path) -> bool {
+/// Git tracks nothing in `path`, or there is no repository.
+fn untracked(path: &Path) -> Result<(), String> {
     match git(path, &["ls-files", "-z", "--", "."]) {
-        Ok(files) => !files.is_empty(),
-        Err(e) => !e.to_string().contains("not a git repository"),
+        Ok(files) if files.is_empty() => Ok(()),
+        Ok(_) => Err("Git tracks files in it.".into()),
+        Err(e) if e.to_string().contains("not a git repository") => Ok(()),
+        Err(e) => Err(format!("Git could not check it ({e}).")),
     }
+}
+
+/// Nothing in `root` leads or belongs somewhere else: no link goes out of it and, with `checkouts`,
+/// no other checkout lies in it. Git says nothing of a worktree or repository in an ignored folder,
+/// and that one may hold work of its own.
+fn stands_alone(root: &Path, checkouts: bool) -> Result<(), String> {
+    let unread = |e: io::Error| format!("It could not be read whole ({e}).");
+    let shown = |path: &Path| path.strip_prefix(root).unwrap_or(path).display().to_string();
+    let real = std::fs::canonicalize(root).map_err(unread)?;
+    let mut folders = vec![(root.to_owned(), checkouts)];
+    while let Some((folder, checkouts)) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).map_err(unread)? {
+            let path = entry.map_err(unread)?.path();
+            let meta = std::fs::symlink_metadata(&path).map_err(unread)?;
+            if checkouts && folder != root && path.file_name().is_some_and(|name| name == ".git") {
+                return Err(format!("It holds another Git checkout, \u{201c}{}\u{201d}.", shown(&folder)));
+            }
+            if is_link(&meta) {
+                match std::fs::canonicalize(&path) {
+                    Ok(to) if to.starts_with(&real) => {}
+                    Ok(_) => return Err(format!("\u{201c}{}\u{201d} in it is a link to another place.", shown(&path))),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(unread(e)),
+                }
+            } else if meta.is_dir() {
+                // The tests of a project make repositories in its build folder.
+                let output = checkouts
+                    && path.file_name().is_some_and(|name| name == "target")
+                    && is_target(&path)
+                    && matches!(foreign_entry(&path), Ok(None));
+                folders.push((path, checkouts && !output));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Everything the worktree holds is somewhere else too: its commits are in the main branch and on
@@ -150,9 +188,26 @@ fn worktree_is_spare(repo: &Path, path: &Path, busy: &Busy) -> Result<(), String
     let mut listed = listed_worktrees(repo).map_err(git_said)?.into_iter();
     let base = listed.next().and_then(|main| main.branch);
     let own = listed.find(|l| key(&l.path) == key(path)).ok_or("Git no longer lists it as a worktree.")?;
-    let now = super::read_worktree(repo, base, own, busy);
-    if let Err(why) = super::report::worktree_removal(&now) {
-        return Err(why);
+    let head = own.head.clone();
+    super::report::worktree_removal(&super::read_worktree(repo, base, own, busy))?;
+    // The list knows the place, not what is there now: another repository may have taken it, or
+    // without its `.git` file Git would answer for the repository around it.
+    let here = git(path, &["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "HEAD"])
+        .map_err(git_said)?;
+    let common = git(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).map_err(git_said)?;
+    let same = |a: &str, b: &Path| key(Path::new(a)) == key(b);
+    match here.lines().collect::<Vec<_>>().as_slice() {
+        [top, of, at] if same(top, path) && same(of, Path::new(common.trim_end())) && *at == head => {}
+        _ => return Err("Something else is in its place now.".into()),
+    }
+    // `git status` says nothing of files it was told not to look at.
+    let flagged = git(path, &["ls-files", "-v", "-z"]).map_err(git_said)?;
+    let unseen = flagged.split('\0').filter_map(|line| line.split_once(' ')).find(|(tag, file)| {
+        (*tag == "S" || tag.starts_with(|c: char| c.is_ascii_lowercase()))
+            && std::fs::symlink_metadata(path.join(file)).is_ok()
+    });
+    if let Some((_, file)) = unseen {
+        return Err(format!("Git was told not to look at changes in \u{201c}{file}\u{201d}."));
     }
     let status = git(path, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"])
         .map_err(git_said)?;

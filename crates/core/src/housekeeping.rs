@@ -524,6 +524,8 @@ fn git_command() -> Command {
     command
         .args(["--no-lazy-fetch", "-c", "core.fsmonitor=false", "-c", "credential.helper="])
         .env("GIT_TERMINAL_PROMPT", "0")
+        // Its messages are read ("not a git repository") and shown: always in English.
+        .env("LC_ALL", "C")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
         // Trace2 initializes before Git processes its command-line configuration.

@@ -384,7 +384,7 @@ pub(super) fn worktree_removal(w: &Worktree) -> Result<Removal, String> {
     } else if w.busy {
         "A session or tab works in it."
     } else if w.locked {
-        "It is locked in Git."
+        "It is locked in Git, so it stays until it is unlocked there."
     } else if w.history_error.is_some() || w.merged.is_none() {
         "Git could not tell whether its commits are in the main branch."
     } else if w.merged == Some(false) {

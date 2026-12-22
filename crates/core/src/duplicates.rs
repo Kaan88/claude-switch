@@ -64,9 +64,22 @@ pub const MAX_HOLDER: u64 = 512 * 1024 * 1024;
 /// Top-level record fields that provably differ between a session copy/fork and the longer session
 /// that holds its turns, carrying no conversation content of their own:
 /// Every other field on a conversation-carrying record counts as content.
-const PER_COPY_FIELDS: &[&str] = &[
+const PER_COPY_FIELDS: [&str; 2] = [
     "sessionId", // The copy's own session UUID.
     "timestamp", // When the copy wrote or replayed the entry.
+];
+
+/// Top-level fields that say which run wrote a record. Claude Code gives a fork its own or leaves
+/// them out, while the message under the same UUID stays the same. An account copy keeps them, so
+/// [`fork_digest`] still compares them.
+const RUN_FIELDS: [&str; 7] = [
+    "requestSessionId",   // The session the request was sent for.
+    "promptId",           // The id of the prompt's run.
+    "slug",               // The name given to the session's plan file.
+    "forkedFrom",         // The session and record a fork took it from.
+    "turnAttributionKey", // Whom the turn's cost is counted for.
+    "entrypoint",         // The program it ran in.
+    "sessionKind",        // Whether it ran in the background.
 ];
 
 const RECORD_LINKS: [&str; 5] = [
@@ -564,9 +577,14 @@ fn hash_str(h: &mut Context, s: &str) {
     h.update(s.as_bytes());
 }
 
-/// Validate and hash a conversation record for duplicate and account-copy
-/// checks. The type is part of the digest, even for identical message bodies.
+/// Validate and hash a conversation record for the duplicate check.
 fn record_digest(v: &Value) -> Option<[u8; 32]> {
+    digest_without(v, &RUN_FIELDS)
+}
+
+/// Validate and hash a conversation record without the fields every copy has its own of, and
+/// without `also`. The type is part of the digest, even for identical message bodies.
+fn digest_without(v: &Value, also: &[&str]) -> Option<[u8; 32]> {
     let recognized = match v["type"].as_str()? {
         "user" | "assistant" => !v["message"]["content"].is_null() || !v["toolUseResult"].is_null(),
         _ => matches!(records::kind(v), records::Kind::Conversation | records::Kind::Aside),
@@ -575,7 +593,7 @@ fn record_digest(v: &Value) -> Option<[u8; 32]> {
         return None;
     }
     let mut h = Context::new(&SHA256);
-    hash_record(v, &mut h);
+    hash_record(v, also, &mut h);
     Some(finish_sha256(h))
 }
 
@@ -588,7 +606,7 @@ pub(crate) fn fork_digest(v: &Value) -> Result<Option<[u8; 32]>, ()> {
         return Ok(None);
     }
     let mut h = Context::new(&SHA256);
-    h.update(&record_digest(v).ok_or(())?);
+    h.update(&digest_without(v, &[]).ok_or(())?);
     for field in ["uuid", "cwd"].into_iter().chain(RECORD_LINKS) {
         record_id(v, field).ok_or(())?;
         hash_value(&v[field], &mut h);
@@ -596,8 +614,8 @@ pub(crate) fn fork_digest(v: &Value) -> Result<Option<[u8; 32]>, ()> {
     Ok(Some(finish_sha256(h)))
 }
 
-/// Hashes the record, excluding copy-specific fields and fields compared by the matcher.
-fn hash_record(v: &Value, h: &mut Context) {
+/// Hashes the record, excluding copy-specific fields, `also` and fields compared by the matcher.
+fn hash_record(v: &Value, also: &[&str], h: &mut Context) {
     let Value::Object(o) = v else {
         hash_value(v, h);
         return;
@@ -606,7 +624,10 @@ fn hash_record(v: &Value, h: &mut Context) {
         .keys()
         .filter(|k| {
             let key = k.as_str();
-            !PER_COPY_FIELDS.contains(&key) && !RECORD_LINKS.contains(&key) && !matches!(key, "cwd" | "uuid")
+            !PER_COPY_FIELDS.contains(&key)
+                && !also.contains(&key)
+                && !RECORD_LINKS.contains(&key)
+                && !matches!(key, "cwd" | "uuid")
         })
         .collect();
     keys.sort();

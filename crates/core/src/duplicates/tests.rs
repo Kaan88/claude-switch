@@ -1156,36 +1156,73 @@ fn a_handed_over_original_with_files_of_its_own_is_still_listed() {
     assert_eq!(found.iter().map(|f| (f.id.as_str(), f.kind)).collect::<Vec<_>>(), [(FIRST, Kind::HandedOver)]);
 }
 
-/// Counts what the rules find in real folders, by hand: `CS_DUPLICATES_PROJECTS=<...\.claude\projects>`.
-/// It reads only and prints numbers only.
+/// What Claude Code gives a fork of its own, or leaves out of it: on real sessions no fork had all of
+/// these in common with the session it came from.
 #[test]
-#[ignore = "reads real sessions; run by hand"]
-fn count_by_hand() {
-    let Some(projects) = std::env::var_os("CS_DUPLICATES_PROJECTS") else { return };
-    let mut entries = Vec::new();
-    for project in std::fs::read_dir(projects).unwrap().flatten() {
-        for file in std::fs::read_dir(project.path()).into_iter().flatten().flatten() {
-            let path = file.path();
-            if path.extension().is_some_and(|e| e == "jsonl") {
-                entries.push(entry(&path.file_stem().unwrap().to_string_lossy(), "main", &path));
-            }
+fn what_only_says_which_run_wrote_a_record_does_not_hide_a_fork() {
+    let build = |id: &str, turns: usize, change: &dyn Fn(&mut Value)| {
+        let mut t =
+            Transcript { id: id.into(), key: key("main", id), modified_ms: NOW - 2 * HOUR, ..Transcript::default() };
+        t.digest.bytes = turns as u64;
+        for (k, (role, text)) in BASE[..turns].iter().enumerate() {
+            let mut r = record(role, json!(text), &format!("same-{k}"), &format!("2026-12-01T10:{k:02}:00.000Z"));
+            change(&mut r);
+            assert!(t.add(&r));
         }
+        t
+    };
+    let copies = |of_copy: &dyn Fn(&mut Value), of_holder: &dyn Fn(&mut Value)| {
+        let found = find(&[build("holder", 4, of_holder), build("copy", 2, of_copy)], &none(), NOW);
+        found.iter().filter(|f| f.id == "copy" && f.kind == Kind::Copy).count()
+    };
+    let plain = |_: &mut Value| {};
+    for field in RUN_FIELDS {
+        let own = |r: &mut Value| r[field] = json!({"of": "the copy"});
+        let other = |r: &mut Value| r[field] = json!("of the holder");
+        assert_eq!(copies(&own, &plain), 1, "{field} only in the copy");
+        assert_eq!(copies(&plain, &own), 1, "{field} only in the holder");
+        assert_eq!(copies(&own, &other), 1, "{field} in both");
+        // The same name inside the message is something Claude or the user wrote.
+        assert_eq!(copies(&|r| r["message"][field] = json!("written"), &plain), 0, "message.{field}");
+        // An account copy keeps them: without one it is not whole.
+        let (mut with, without) = (record("user", json!("x"), "u", "t"), record("user", json!("x"), "u", "t"));
+        own(&mut with);
+        assert_ne!(fork_digest(&with), fork_digest(&without), "{field}");
     }
-    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64;
-    let start = std::time::Instant::now();
-    let scan = scan_all(&entries, &none(), &none(), now, || false).unwrap();
-    let count = |wanted: fn(Kind) -> bool| scan.found.iter().filter(|f| wanted(f.kind)).count();
-    println!(
-        "sessions {}  copies {}  almost: messages {} records {} files {} large {}  handed over {}  busy {}  unread {}  {:?}",
-        entries.len(),
-        count(|k| k == Kind::Copy),
-        count(|k| matches!(k, Kind::Almost(Own::Messages(_)))),
-        count(|k| k == Kind::Almost(Own::Records)),
-        count(|k| k == Kind::Almost(Own::Files)),
-        count(|k| k == Kind::Almost(Own::TooLarge)),
-        count(|k| k == Kind::HandedOver),
-        scan.left_out.busy,
-        scan.left_out.unread,
-        start.elapsed()
-    );
+    assert_eq!(copies(&|r| RUN_FIELDS.iter().for_each(|f| r[*f] = json!("own")), &plain), 1, "all at once");
+    for field in ["gitBranch", "toolUseResult", "isMeta", "aFieldOfTomorrow"] {
+        assert_eq!(copies(&|r| r[field] = json!("own"), &plain), 0, "{field} counts");
+    }
+}
+
+/// The same with files on disk, up to the last check before a copy is hidden.
+#[test]
+fn a_fork_with_run_fields_of_its_own_is_found_and_kept_once_either_file_changes() {
+    let pair = Branched::new("dup-run-fields");
+    let text = std::fs::read_to_string(&pair.branch).unwrap();
+    let fork: Vec<Value> = text
+        .lines()
+        .map(|line| {
+            let mut r: Value = serde_json::from_str(line).unwrap();
+            if r["uuid"].is_string() {
+                r["forkedFrom"] = json!({"sessionId":FIRST, "messageUuid":r["uuid"]});
+                r["requestSessionId"] = json!(BRANCH);
+                r["promptId"] = json!("another run");
+            }
+            r
+        })
+        .collect();
+    put(&pair.branch, &text_of(&fork));
+    Branched::append(&pair.branch, &exchange(BRANCH, 4, "step 4"));
+    let scan = pair.scan();
+    assert_eq!(scan.found.iter().map(|f| (f.id.as_str(), f.kind)).collect::<Vec<_>>(), [(FIRST, Kind::Copy)]);
+    let later = crate::modified_ms(&pair.first) + 24 * HOUR;
+    assert_eq!(still_holds(&scan.found[0], later), Ok(()));
+
+    let (first, branch) = (std::fs::read(&pair.first).unwrap(), std::fs::read(&pair.branch).unwrap());
+    Branched::append(&pair.first, &exchange(FIRST, 5, "written since"));
+    assert_eq!(still_holds(&scan.found[0], later), Err(Kept::Changed));
+    std::fs::write(&pair.first, first).unwrap();
+    std::fs::write(&pair.branch, &branch[..branch.len() / 2]).unwrap();
+    assert_eq!(still_holds(&scan.found[0], later), Err(Kept::HolderMissing));
 }

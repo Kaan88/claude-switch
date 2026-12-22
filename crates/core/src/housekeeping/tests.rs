@@ -859,3 +859,278 @@ fn empty_and_non_empty_former_worktrees_are_preserved_read_only() {
     assert!(empty_former.join(".git").is_file());
     assert_eq!(std::fs::read_to_string(dirty_former.join("notes.txt")).unwrap(), "keep me");
 }
+
+mod removal {
+    use super::super::remove::{InUse, Removal, remove};
+    use super::*;
+    use crate::delete::FolderBin;
+
+    /// A folder with everything a test needs, and a bin that takes nothing from outside it.
+    struct Place {
+        _temp: TempDir,
+        base: PathBuf,
+        roots: Roots,
+        bin: FolderBin,
+        in_use: InUse,
+    }
+
+    impl Place {
+        fn new(tag: &str) -> Self {
+            let temp = TempDir::new(tag);
+            let base = canonical(&temp.0).unwrap();
+            put(&base.join("outside/precious.txt"), "not part of any item");
+            Self {
+                roots: temp.roots(),
+                bin: FolderBin::new(base.join("bin"), base.clone()),
+                in_use: InUse::default(),
+                _temp: temp,
+                base,
+            }
+        }
+
+        /// Removes `item`. Whatever comes of it, no file outside the item may be touched, and a
+        /// refusal touches none at all.
+        fn remove(&self, item: &Removal) -> Result<(), String> {
+            let before = snapshot_files(&self.base);
+            let result = remove(item, &self.roots, &self.in_use, &self.bin);
+            let mut changed = changed_files(&before, &snapshot_files(&self.base));
+            changed.retain(|p| !p.starts_with(&self.bin.dir) && p.extension().is_none_or(|e| e != "lock"));
+            if result.is_ok() {
+                assert!(changed.iter().all(|p| p.starts_with(item.path())), "{changed:?}");
+                assert!(std::fs::symlink_metadata(item.path()).is_err(), "it went");
+                assert_eq!(self.bin.moved().last().map(PathBuf::as_path), Some(item.path()));
+            } else {
+                assert_eq!(changed, Vec::<PathBuf>::new(), "{result:?}");
+                assert!(std::fs::symlink_metadata(item.path()).is_ok(), "{result:?}");
+            }
+            assert!(self.bin.removed_permanently().is_empty());
+            result
+        }
+
+        fn stays(&self, item: &Removal, why: &str) {
+            let said = self.remove(item).expect_err(why);
+            assert!(said.contains(why) && said.ends_with('.'), "{why:?} expected: {said}");
+        }
+
+        fn outside(&self) -> PathBuf {
+            self.base.join("outside")
+        }
+    }
+
+    fn unlink(link: &Path) {
+        if cfg!(windows) { std::fs::remove_dir(link) } else { std::fs::remove_file(link) }.unwrap();
+    }
+
+    #[test]
+    fn a_build_folder_goes_alone_and_stays_when_it_changed_or_leads_elsewhere() {
+        let mut place = Place::new("hk-rm-build");
+        let Some(main) = repo(&place.base) else { return };
+        let target = main.join("target");
+        let item = Removal::Build(target.clone());
+        cargo_output(&target);
+        cargo_output(&place.base.join("other/target"));
+
+        // What came since the list was made.
+        put(&target.join("notes.txt"), "mine");
+        place.stays(&item, "notes.txt");
+        std::fs::remove_file(target.join("notes.txt")).unwrap();
+        put(&target.join("elixir-app/deps/mine.ex"), "mine");
+        place.stays(&item, "elixir-app");
+        std::fs::remove_dir_all(target.join("elixir-app")).unwrap();
+        run(&main, &["add", "-f", "target/debug/app"]);
+        place.stays(&item, "Git tracks");
+        run(&main, &["rm", "-q", "--cached", "target/debug/app"]);
+        place.in_use.folders = vec![main.join("src")];
+        std::fs::create_dir_all(main.join("src")).unwrap();
+        place.stays(&item, "works in its project");
+        place.in_use.folders = Vec::new();
+        place.in_use.home = Some(target.join("debug"));
+        place.stays(&item, "may be removed");
+        place.in_use.home = None;
+
+        // Links, in it and in its place.
+        make_dir_link(&target.join("debug/out"), &place.outside());
+        place.stays(&item, "link to another place");
+        unlink(&target.join("debug/out"));
+        make_dir_link(&target.join("release"), &place.outside());
+        place.stays(&item, "release");
+        unlink(&target.join("release"));
+        let aside = place.base.join("aside");
+        std::fs::rename(&target, &aside).unwrap();
+        make_dir_link(&target, &place.base.join("other/target"));
+        place.stays(&item, "a link");
+        unlink(&target);
+        std::fs::rename(&aside, &target).unwrap();
+        std::fs::rename(target.join("CACHEDIR.TAG"), &aside).unwrap();
+        place.stays(&item, "no longer a cargo build folder");
+        std::fs::rename(&aside, target.join("CACHEDIR.TAG")).unwrap();
+
+        // A link that stays inside goes with it.
+        make_dir_link(&target.join("debug/same"), &target.join("debug"));
+        assert_eq!(place.remove(&item), Ok(()));
+        assert!(place.base.join("other/target/debug/app").is_file() && main.join(".gitignore").is_file());
+    }
+
+    /// The worktrees `done` and `beside` of a pushed repository, kept in an ignored folder of it.
+    fn pushed(place: &Place) -> Option<(PathBuf, PathBuf)> {
+        let main = repo(&place.base)?;
+        let remote = place.base.join("remote.git");
+        std::fs::create_dir_all(&remote).unwrap();
+        run(&remote, &["init", "-q", "--bare"]);
+        run(&main, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        run(&main, &["push", "-q", "origin", "main"]);
+        put(&main.join(".git/info/exclude"), ".claude/\n");
+        let trees = main.join(".claude/worktrees");
+        for name in ["done", "beside"] {
+            run(&main, &["worktree", "add", "-q", trees.join(name).to_str().unwrap(), "-b", name]);
+        }
+        let done = canonical(&trees.join("done")).unwrap();
+        Some((main, done))
+    }
+
+    #[test]
+    fn a_worktree_goes_alone_and_stays_with_any_work_of_its_own() {
+        let mut place = Place::new("hk-rm-tree");
+        let Some((main, done)) = pushed(&place) else { return };
+        let item = Removal::Worktree { repo: main.clone(), path: done.clone() };
+
+        put(&done.join("idea.txt"), "new");
+        place.stays(&item, "1 changed or new file");
+        std::fs::remove_file(done.join("idea.txt")).unwrap();
+        put(&done.join(".gitignore"), "target/\nmine\n");
+        place.stays(&item, "1 changed or new file");
+        run(&done, &["update-index", "--skip-worktree", ".gitignore"]);
+        place.stays(&item, "told not to look at changes in");
+        run(&done, &["update-index", "--no-skip-worktree", "--assume-unchanged", ".gitignore"]);
+        place.stays(&item, "told not to look at changes in");
+        run(&done, &["update-index", "--no-assume-unchanged", ".gitignore"]);
+        run(&done, &["checkout", "-q", "--", ".gitignore"]);
+
+        run(&main, &["worktree", "lock", done.to_str().unwrap()]);
+        place.stays(&item, "locked");
+        run(&main, &["worktree", "unlock", done.to_str().unwrap()]);
+        place.in_use.folders = vec![done.clone()];
+        place.stays(&item, "works in it");
+        place.in_use.folders = Vec::new();
+
+        run(&done, &["commit", "-q", "--allow-empty", "-m", "own work"]);
+        place.stays(&item, "not merged");
+        run(&main, &["merge", "-q", "--ff-only", "done"]);
+        place.stays(&item, "on no remote");
+        run(&main, &["push", "-q", "origin", "main"]);
+
+        assert_eq!(place.remove(&item), Ok(()));
+        assert!(main.join(".claude/worktrees/beside/.gitignore").is_file());
+        assert_eq!(run(&main, &["branch", "--list", "done"]).trim_start_matches(['+', ' ']).trim(), "done");
+        place.in_use = InUse::default();
+        let main_item = Removal::Worktree { repo: main.clone(), path: main.clone() };
+        place.stays(&main_item, "no longer lists it");
+    }
+
+    #[test]
+    fn a_worktree_stays_when_something_else_is_in_it_or_in_its_place() {
+        let place = Place::new("hk-rm-tree-place");
+        let Some((main, done)) = pushed(&place) else { return };
+        let item = Removal::Worktree { repo: main.clone(), path: done.clone() };
+        // Git ignores `target/`, so its status says nothing of what is in there.
+        let ignored = done.join("target");
+        std::fs::create_dir_all(&ignored).unwrap();
+        make_dir_link(&ignored.join("out"), &place.outside());
+        assert_eq!(run(&done, &["status", "--porcelain"]), "");
+        place.stays(&item, "link to another place");
+        unlink(&ignored.join("out"));
+        let inner = ignored.join("inner");
+        run(&main, &["worktree", "add", "-q", inner.to_str().unwrap(), "-b", "inner"]);
+        put(&inner.join("draft.txt"), "work of the inner worktree");
+        place.stays(&item, "another Git checkout");
+        run(&main, &["worktree", "remove", "--force", inner.to_str().unwrap()]);
+
+        // Its place was taken since the list was made.
+        let aside = place.base.join("aside");
+        std::fs::rename(&done, &aside).unwrap();
+        std::fs::create_dir_all(&done).unwrap();
+        run(&done, &["init", "-q", "-b", "main"]);
+        run(&done, &["commit", "-q", "--allow-empty", "-m", "another repository"]);
+        place.stays(&item, "Something else is in its place");
+        std::fs::remove_dir_all(&done).unwrap();
+        // Without a `.git` Git answers for the repository around it, where the folder is ignored.
+        put(&done.join("only-here.txt"), "nowhere else");
+        place.stays(&item, "Something else is in its place");
+        std::fs::remove_dir_all(&done).unwrap();
+        make_dir_link(&done, &aside);
+        place.stays(&item, "a link");
+        unlink(&done);
+        std::fs::rename(&aside, &done).unwrap();
+        assert_eq!(place.remove(&item), Ok(()));
+    }
+
+    #[test]
+    fn a_former_worktree_goes_only_while_nothing_but_its_marker_is_left() {
+        let mut place = Place::new("hk-rm-former");
+        let Some((main, done)) = pushed(&place) else { return };
+        let item = Removal::Former { repo: main.clone(), path: done.clone() };
+        place.stays(&item, "worktree again");
+        std::fs::remove_dir_all(main.join(".git/worktrees/done")).unwrap();
+        place.stays(&item, "contains files");
+        std::fs::remove_file(done.join(".gitignore")).unwrap();
+        make_dir_link(&done.join("out"), &place.outside());
+        place.stays(&item, "contains files");
+        unlink(&done.join("out"));
+        place.in_use.folders = vec![done.clone()];
+        place.stays(&item, "works in it");
+        place.in_use.folders = Vec::new();
+        assert_eq!(place.remove(&item), Ok(()));
+        assert!(main.join(".claude/worktrees/beside/.git").is_file());
+    }
+
+    #[test]
+    fn a_note_goes_alone_and_stays_when_it_is_new_waiting_open_or_replaced() {
+        const ID: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+        let mut place = Place::new("hk-rm-note");
+        let note = crate::compact::save(&place.roots, ID, "the note").unwrap();
+        let item = Removal::Note(note.clone());
+        let old = |file: &Path| {
+            let at = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600);
+            std::fs::File::options().write(true).open(file).unwrap().set_modified(at).unwrap();
+        };
+        place.stays(&item, "last 24 hours");
+        old(&note);
+        let marker = note.with_extension("unopened");
+        put(&marker, "");
+        place.stays(&item, "not opened yet");
+        std::fs::remove_file(&marker).unwrap();
+        place.in_use.sessions = HashSet::from([ID.to_owned()]);
+        place.stays(&item, "is open");
+        place.in_use.sessions = HashSet::new();
+        // Written again since the list was made.
+        put(&note, "a newer note");
+        place.stays(&item, "last 24 hours");
+        std::fs::remove_file(&note).unwrap();
+        make_dir_link(&note, &place.outside());
+        place.stays(&item, "no longer there");
+        unlink(&note);
+
+        put(&note, "the note");
+        old(&note);
+        let elsewhere = place.outside().join(note.file_name().unwrap());
+        put(&elsewhere, "a file of the same name");
+        old(&elsewhere);
+        place.stays(&Removal::Note(elsewhere), "not a saved handover note");
+        assert_eq!(place.remove(&item), Ok(()));
+    }
+
+    /// Windows would move only a part of a folder in which a program has a file open.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_with_an_open_file_keeps_its_place_and_name() {
+        let place = Place::new("hk-rm-open");
+        let target = place.base.join("app/target");
+        cargo_output(&target);
+        let item = Removal::Build(target.clone());
+        let open = std::fs::File::open(target.join("debug/app")).unwrap();
+        place.stays(&item, "open");
+        assert_eq!(std::fs::read_dir(target.parent().unwrap()).unwrap().count(), 1, "nothing left aside");
+        drop(open);
+        assert_eq!(place.remove(&item), Ok(()));
+    }
+}

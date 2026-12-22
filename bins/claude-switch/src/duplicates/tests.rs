@@ -946,8 +946,11 @@ fn both_themes_and_widths_draw_every_part_of_the_list() {
         let mut st = readme_shots::window(dark);
         st.ask_duplicates();
         let size = Size { w: if narrow { 560.0 } else { 1100.0 }, h: if narrow { 620.0 } else { 760.0 }, scale: 1.5 };
-        let row = shown(&st).rows.as_ref().unwrap().iter().position(|r| r.found.kind == Kind::Copy).unwrap();
-        crate::dialogs::click(&mut st, Instant::now(), ROW + row as u32, 0.0);
+        // A row can be pressed once it is drawn.
+        readme_shots::settled_at(&mut st, Instant::now(), size);
+        assert_eq!(shown(&st).rows.as_ref().unwrap()[0].found.kind, Kind::Copy, "copies come first");
+        crate::dialogs::click(&mut st, Instant::now(), ROW, 0.0);
+        assert_eq!(shown(&st).ticked_count(), 1);
         let shot = readme_shots::settled_at(&mut st, Instant::now(), size);
         for target in [ROW, TICK_ALL, OK, SHOW_IN_LIST] {
             assert!(st.hits.iter().any(|(_, t)| *t == Target::Dialog(target)), "{target}");

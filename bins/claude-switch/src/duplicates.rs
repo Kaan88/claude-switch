@@ -1381,11 +1381,8 @@ impl DuplicatesDialog {
                     self.highlight.as_ref().and_then(|k| self.rows.as_ref()?.iter().position(|r| &r.key == k));
                 let at = match (current, key) {
                     (None, _) => {
-                        let shown = self.lines().into_iter().skip(self.scroll);
-                        {
-                            let mut shown = shown;
-                            shown.find_map(|l| if let Line::Row(at) = l { Some(at) } else { None }).unwrap_or(0)
-                        }
+                        let mut shown = self.lines().into_iter().skip(self.scroll);
+                        shown.find_map(|l| if let Line::Row(at) = l { Some(at) } else { None }).unwrap_or(0)
                     }
                     (Some(a), KeyName::Up) => a.saturating_sub(1),
                     (Some(a), _) => (a + 1).min(n - 1),
