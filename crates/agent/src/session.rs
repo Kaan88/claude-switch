@@ -374,6 +374,9 @@ struct State {
     cancel: Option<CancellationToken>,
     idle_summary: CancellationToken,
     queue: VecDeque<Submission>,
+    /// The message taken from `queue` for the next turn, until that turn has it: it comes back if a
+    /// fault falls in between.
+    next: Option<event::Unsent>,
     /// Calls waiting for the user's answer; the turn goes on when every one is answered.
     asking: Vec<String>,
     /// When a card gives up waiting (`Config::answer_within`), by call. A card reopened from the
@@ -537,6 +540,56 @@ struct Stream {
     /// the conversation holds them all.
     ids: Vec<String>,
     turn: Option<tokio::sync::mpsc::UnboundedReceiver<AgentEvent>>,
+    silence: Silence,
+}
+
+/// How long the service has not answered the model call under way, read when it is shown. Two are
+/// equal when they are of one session.
+#[derive(Clone, Default)]
+pub struct Silence(Arc<Mutex<Option<std::time::Instant>>>);
+
+impl Silence {
+    /// Since when nothing came. `None`: no model call is under way.
+    pub fn since(&self) -> Option<std::time::Instant> {
+        *self.0.lock().unwrap()
+    }
+
+    /// A piece of the answer came. Not a call by itself: one after the last call's end is late.
+    fn heard(&self) {
+        let mut since = self.0.lock().unwrap();
+        if since.is_some() {
+            *since = Some(std::time::Instant::now());
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn set(&self, since: Option<std::time::Instant>) {
+        *self.0.lock().unwrap() = since;
+    }
+}
+
+tokio::task_local! {
+    /// The clock of the session whose turn the running task is.
+    static ANSWERING: Silence;
+}
+
+/// A line of a streamed answer came, on the task that reads it.
+fn answer_goes_on() {
+    let _ = ANSWERING.try_with(Silence::heard);
+}
+
+impl PartialEq for Silence {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Silence {}
+
+impl std::fmt::Debug for Silence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "silent since {:?}", self.since())
+    }
 }
 
 /// Missing messages at one Idle boundary, before the next queued prompt.
@@ -548,6 +601,10 @@ pub struct TurnLoss {
 impl Stream {
     fn streamed(&mut self, e: AgentEvent) {
         if let AgentEvent::Message(m) = e {
+            // Also for a provider that does not go through the parsers `answer_goes_on` hears of.
+            if m.role == rmcp::model::Role::Assistant {
+                self.silence.heard();
+            }
             if let Some(id) = &m.id
                 && self.ids.last().is_none_or(|last| last != id)
             {
@@ -590,6 +647,8 @@ struct Events {
     parts: Arc<crate::compaction::Progress>,
     /// Model calls of the running turn whose usage came as zeros, since the last real count.
     uncounted: Arc<std::sync::atomic::AtomicU32>,
+    /// The same as the queue's.
+    silence: Silence,
 }
 
 fn has_pending_ask(events: &[Event], id: &str) -> bool {
@@ -699,6 +758,7 @@ impl Budget {
             anyhow::bail!(why);
         }
         crate::retry::new_call();
+        self.events.silence.set(Some(std::time::Instant::now()));
         self.events.push([Event::Calling]);
         Ok(())
     }
@@ -902,7 +962,7 @@ impl Session {
             key_loader: _,      // dropped: replaced by incoming key_loader
             used: _,            // carried via file.replace_writer's merged redactor
             store: _,           // carried via history file reload
-            tools: old_tools,   // carried: running shells handed over + remembered bash approvals copied
+            tools: _,           // carried: running shells handed over
             events: _,          // dropped: old pane's event channel ends with old port
             turn: _,            // dropped: switch_model requires !state.running
             state: _,           // carried/waited for via switch_model's exhaustive State destructuring
@@ -922,6 +982,15 @@ impl Session {
         let file = file.as_ref().ok_or_else(|| anyhow::anyhow!("The session has no history file."))?;
         config.calls = Some(calls.clone());
         let cwd = config.cwd.clone();
+        // Blocker 7: carry what was allowed for this session ONLY when BOTH path AND the stored
+        // filesystem directory identity captured when the old session opened match the new folder
+        // (fail closed if identity is unavailable or if the directory at that path was replaced).
+        let same_folder = cwd == old_config.cwd
+            && old_cwd_id
+                .as_deref()
+                .zip(claude_switch_core::config::permission_folder_key(&cwd).as_deref())
+                .is_some_and(|(a, b)| a == b);
+        config.session_approvals = old_config.session_approvals.clone().filter(|_| same_folder);
         let model = config.model.clone();
         config.capture_scope.clone_from(&old_config.capture_scope);
         config.command_output.clone_from(&old_config.command_output);
@@ -953,20 +1022,6 @@ impl Session {
                 .map_err(|e| e.to_string())
             })
             .map_err(anyhow::Error::msg)?;
-        // Blocker 7: carry in-memory remembered bash approvals ONLY when BOTH path AND the stored
-        // filesystem directory identity captured when the old session opened match the new folder
-        // (fail closed if identity is unavailable or if the directory at that path was replaced).
-        let same_folder = cwd == old_config.cwd
-            && old_cwd_id
-                .as_deref()
-                .zip(claude_switch_core::config::permission_folder_key(&cwd).as_deref())
-                .is_some_and(|(a, b)| a == b);
-        if same_folder {
-            let old = old_tools.cx.bash_approvals.as_ref().unwrap().held();
-            let mut new = session.inner.bash_approvals().held();
-            new.remembered = old.remembered.clone();
-            new.remembered_outside_prefixes = old.remembered_outside_prefixes.clone();
-        }
         *session.inner.unsaved.lock().unwrap() = unsaved.lock().unwrap().clone();
         // Section 5: persist explicit endpoint/model selection on switch so reopening after an
         // API error or undo stays on the selected service.
@@ -1123,9 +1178,11 @@ impl Session {
             None => Arc::new(std::sync::Mutex::new(crate::redact::Redactor::new(&config.api_key))),
         };
         calls.credentials.join(&used);
+        let silence = Silence::default();
         let events = Events {
             calls: calls.clone(),
-            queue: Arc::default(),
+            queue: Arc::new(Mutex::new(Stream { silence: silence.clone(), ..Stream::default() })),
+            silence,
             wake,
             steering: Arc::default(),
             uncounted: Arc::default(),
@@ -1166,7 +1223,7 @@ impl Session {
             .with_capture_scope(scope)
             .with_read_images(config.supports_pictures())
             .with_undo(undo.clone())
-            .require_bash_approval()
+            .with_session_approvals(config.session_approvals.get_or_insert_with(Default::default).clone())
             .with_wake(config.wake)
             .with_unattended(config.unattended.is_some());
         cx.bash_rules = Some(config.rules.clone());
@@ -1744,6 +1801,12 @@ impl Session {
         }
     }
 
+    /// The next `n` reads of the transcript for a background summary fall beside an append.
+    #[cfg(any(test, feature = "fake"))]
+    pub fn lose_part_reads_for_test(&self, n: usize) {
+        self.inner.events.parts.lost_reads.store(n, Ordering::SeqCst);
+    }
+
     /// The session's background shells, oldest first. A subagent sees only its own entries;
     /// the parent (and user panel) sees all.
     pub fn shells(&self) -> Vec<crate::tools::shells::ShellInfo> {
@@ -1803,6 +1866,7 @@ impl Session {
             running,              // waited for: checked below
             cancel: _,            // dropped: no turn is running
             idle_summary: _,      // waited for: window waits while live.writing()
+            next: _,              // none: no turn is running or about to
             queue: _,             // dropped: no turn is running / empty at rest
             asking,               // waited for: checked below
             deadlines: _,         // dropped: no call is asking
@@ -1943,8 +2007,16 @@ impl Session {
         }
     }
 
-    pub fn answer_child_card(&self, child: &str, call: &str, policy: Option<&str>, answer: Answer) -> bool {
-        self.inner.subagents.as_ref().is_some_and(|s| s.answer_card(child, call, policy, answer))
+    /// [`Self::answer_card`] for a subagent's call.
+    pub fn answer_child_card(
+        &self,
+        child: &str,
+        call: &str,
+        policy: Option<&str>,
+        answer: Answer,
+        on_answer: impl FnOnce(),
+    ) -> bool {
+        self.inner.subagents.as_ref().is_some_and(|s| s.answer_card(child, call, policy, answer, on_answer))
     }
 
     pub fn allow_child_by_rule(&self, child: &str, call: &str) -> bool {
@@ -1952,6 +2024,11 @@ impl Session {
             .subagents
             .as_ref()
             .is_some_and(|s| s.finish_card(child, call, |session| session.allow_pending_by_rule(call)))
+    }
+
+    /// How long the service has not answered the model call under way.
+    pub fn silence(&self) -> Silence {
+        self.inner.events.silence.clone()
     }
 
     /// How many subagents may run at once.
@@ -2267,7 +2344,7 @@ impl Session {
     }
 
     fn finish_card(&self, id: &str, policy: Option<&str>, answer: Answer, by: By, on_answer: impl FnOnce()) -> bool {
-        let by_rule = by == By::Rule;
+        let mut by_rule = by == By::Rule;
         let mut state = self.inner.state.lock().unwrap();
         let Some(at) = state.asking.iter().position(|a| a == id) else { return false };
         if by_rule && state.recovered.contains(id) {
@@ -2300,7 +2377,16 @@ impl Session {
                     &call.input,
                     server_fps.iter().map(|(s, fp)| (*s, fp.as_str())),
                 ) {
-                    return false;
+                    // The user allowed it for the session on another card, the chat's or a
+                    // subagent's: that is their answer to this one too.
+                    let (scope, session) = {
+                        let approvals = self.inner.bash_approvals().held();
+                        (approvals.waiting.get(id).cloned(), approvals.session.held().clone())
+                    };
+                    if !rules.auto || !scope.is_some_and(|scope| session.covers(&scope, &rules)) {
+                        return false;
+                    }
+                    by_rule = false;
                 }
                 if call.name == crate::tools::bash::NAME && policy.is_none() {
                     return false;
@@ -2321,7 +2407,13 @@ impl Session {
             {
                 return false;
             }
-            approvals.waiting.remove(id).map(|s| s.with_revision(rev))
+            let scope = approvals.waiting.remove(id).map(|s| s.with_revision(rev));
+            drop(approvals);
+            let prefixes = match &scope {
+                Some(scope) if answer == Answer::ForSession => scope.session_prefixes(&rules),
+                _ => Vec::new(),
+            };
+            scope.map(|scope| (scope, prefixes))
         };
         let approved_read_target = if matches!(answer, Answer::Once | Answer::ForSession) && !by_rule {
             crate::approval::pending(&self.inner.store.snapshot())
@@ -2380,16 +2472,16 @@ impl Session {
             self.inner.tools.cx.approved_reads().lock().unwrap().insert(id.to_owned(), target);
         }
         if matches!(answer, Answer::Once | Answer::ForSession)
-            && let Some(scope) = scope
+            && let Some((scope, prefixes)) = scope
         {
             let mut approvals = self.inner.bash_approvals().held();
             if answer == Answer::ForSession {
-                approvals.remember(scope.clone());
+                approvals.session.held().add(scope.clone(), prefixes);
             }
             use crate::bash_approval::Ready;
             approvals.ready.insert(id.to_owned(), if by_rule { Ready::ByRule(scope) } else { Ready::ByAnswer(scope) });
         } else if matches!(answer, Answer::Reject | Answer::RejectWith(_))
-            && let Some(scope) = scope
+            && let Some((scope, _)) = scope
             && scope.is_outside_in_auto()
         {
             self.inner.bash_approvals().held().declined_outside.insert(scope.key());
@@ -2725,6 +2817,7 @@ impl Session {
         config.rules = self.inner.config.rules.read().ok()?.clone().shared();
         config.shared_mcp = None;
         config.calls = None;
+        config.session_approvals = None;
         config.capture_scope = None;
         config.command_output = None;
         config.api_key = self.inner.own_config().ok()?.api_key;
@@ -3282,8 +3375,8 @@ impl Inner {
                         inner.run(cancel).await;
                     }
                 }
-                Err(_) => {
-                    inner.abandon_if(None, |state| !state.running && state.asking.is_empty() && !state.closed);
+                Err(fault) => {
+                    inner.abandon_if(None, &fault, |state| !state.running && state.asking.is_empty() && !state.closed);
                 }
             }
         });
@@ -3401,21 +3494,21 @@ impl Inner {
     /// The turn that `cancel` stops, and those that wait behind it. However it goes, the session does
     /// not stay running.
     async fn run(self: Arc<Self>, cancel: CancellationToken) {
-        if panics::caught(self.turns(cancel)).await.is_err() {
-            self.abandon(None);
+        if let Err(fault) = panics::caught(self.turns(cancel)).await {
+            self.abandon(None, &fault);
         }
     }
 
     /// A panic ended the turn's task outside the turn itself: settles what the task would have. The
     /// messages that wait come back, `lost` with them unless it is in the conversation.
-    fn abandon(&self, lost: Option<event::Unsent>) {
-        self.abandon_if(lost, |_| true);
+    fn abandon(&self, lost: Option<event::Unsent>, fault: &panics::Panicked) {
+        self.abandon_if(lost, fault, |_| true);
     }
 
     /// [`Self::abandon`] for work beside the turn, when `ours` says that no turn of another's runs.
     /// Asked and settled under one lock: a message sent meanwhile starts its turn before or after,
     /// and that turn is not taken for the one that ended.
-    fn abandon_if(&self, lost: Option<event::Unsent>, ours: impl FnOnce(&State) -> bool) {
+    fn abandon_if(&self, lost: Option<event::Unsent>, fault: &panics::Panicked, ours: impl FnOnce(&State) -> bool) {
         let mut state = self.state.lock().unwrap();
         if !ours(&state) {
             return;
@@ -3429,8 +3522,9 @@ impl Inner {
         if !taken.is_empty() {
             self.events.queue(Event::Unsent(taken));
         }
-        let lost = lost.filter(|message| !self.store.has_submission(&message.id));
-        let end = End::Failed { kind: event::Failure::Other, message: panics::TURN.into() };
+        let next = state.next.take();
+        let lost = lost.or(next).filter(|message| !self.store.has_submission(&message.id));
+        let end = End::Failed { kind: event::Failure::Other, message: fault.told(panics::TURN) };
         self.finish_held(&mut state, end, lost);
         drop(state);
         self.events.wake();
@@ -3453,9 +3547,12 @@ impl Inner {
     async fn begin(&self, submission: Option<Submission>) -> bool {
         let lost = submission.as_ref().map(|s| event::Unsent { id: s.id.clone(), text: s.prompt.text.clone() });
         match panics::caught(self.enter(submission)).await {
-            Ok(entered) => entered,
-            Err(_) => {
-                self.abandon(lost);
+            Ok(entered) => {
+                self.state.lock().unwrap().next = None;
+                entered
+            }
+            Err(fault) => {
+                self.abandon(lost, &fault);
                 false
             }
         }
@@ -3501,6 +3598,7 @@ impl Inner {
                 let next = match state.queue.pop_front() {
                     Some(text) if !cancel.is_cancelled() => {
                         state.quiet = false;
+                        state.next = Some(event::Unsent { id: text.id.clone(), text: text.prompt.text.clone() });
                         Some(Next::Prompt(text))
                     }
                     None if self.may_wake(&state) => Some(Next::News),
@@ -3522,6 +3620,7 @@ impl Inner {
                 }
                 next
             };
+            panics::point(&self.id, "next");
             self.events.wake();
             let prompt = match next {
                 Some(Next::Prompt(prompt)) => Some(prompt),
@@ -3612,6 +3711,10 @@ impl Inner {
             own: Some(self.tools.cx.clone()),
             reasons: self.ask_reasons.clone(),
             unattended: self.config.unattended.clone(),
+            answered: {
+                let silence = self.events.silence.clone();
+                Box::new(move || silence.set(None))
+            },
             declined: {
                 let events = self.events.clone();
                 Box::new(move |c| {
@@ -3666,7 +3769,8 @@ impl Inner {
         // The date and the branch may have changed while the turn ran, as long as it ran: told
         // again after the message, where a message that starts a turn has its note.
         let (store, cwd) = (self.store.clone(), self.config.cwd.clone());
-        let note: crate::steer::Note = Arc::new(move || crate::prompt::fresh_note(&store.snapshot(), &cwd));
+        let note: crate::steer::Note =
+            Arc::new(move || crate::runtime::waiting(|| crate::prompt::fresh_note(&store.snapshot(), &cwd)));
         let steps: Vec<Step<'static, Loaded, crate::store::Effect>> = vec![
             Step::Operation(Arc::new(ExitOnErrorOperation)),
             Step::Operation(Arc::new(approval)),
@@ -3711,14 +3815,20 @@ impl Inner {
             r.error = redact_retry.debug_text(&r.error);
             retried.push([Event::Retry(r)]);
         });
-        let ran = panics::caught(crate::retry::telling(retried, machine.run(&self.store, &self.id, &emit))).await;
+        oi_kit_provider_types::alive::listen(answer_goes_on);
+        let run = crate::retry::telling(retried, machine.run(&self.store, &self.id, &emit));
+        let ran = panics::caught(ANSWERING.scope(self.events.silence.clone(), run)).await;
+        self.events.silence.set(None);
         drop(emit);
         drop(machine);
         self.events.parts.finish(&cancel).await;
         let _ = forward.await;
-        let Ok((result, reset)) = ran else {
-            self.settle_calls();
-            return Some(End::Failed { kind: event::Failure::Other, message: panics::TURN.into() });
+        let (result, reset) = match ran {
+            Ok(ran) => ran,
+            Err(fault) => {
+                self.settle_calls();
+                return Some(End::Failed { kind: event::Failure::Other, message: fault.told(panics::TURN) });
+            }
         };
 
         // Stopped only when nothing is left to want: an answer that could not be saved is a
@@ -4083,6 +4193,23 @@ mod tests {
     }
 
     #[test]
+    fn a_fork_does_not_share_what_was_allowed_for_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = FakeModel::start(vec![fake::anthropic_turn(&["Hi."], &[], Tokens::default())]);
+        let wake: Wake = Arc::new(|| ());
+        let s = Session::open("s", config_in(dir.path(), &model), Conversation::empty(), wake.clone()).unwrap();
+        s.send("Hello");
+        turn_end(&s);
+        let prompt = s.shown().into_iter().find_map(|item| match item.kind {
+            crate::shown::ShownKind::Prompt(_) => item.message_id,
+            _ => None,
+        });
+        let fork = s.fork_preview("fork".into(), &prompt.unwrap(), wake).unwrap();
+        let shared = |s: &Session| s.inner.config.session_approvals.clone().unwrap();
+        assert!(!Arc::ptr_eq(&shared(&s), &shared(&fork)));
+    }
+
+    #[test]
     fn model_replacement_keeps_session_command_approvals() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("session.jsonl");
@@ -4100,16 +4227,16 @@ mod tests {
         };
         {
             let mut approvals = old.inner.bash_approvals().held();
-            approvals.remember(scope("windows-ci --wait test", true));
-            approvals.remember(scope("echo exact", false));
+            approvals.remember(scope("windows-ci --wait test", true), &rules);
+            approvals.remember(scope("echo exact", false), &rules);
         }
         let mut switched = config.clone();
         switched.model = "second".into();
         let new = old.reopen_file(switched, wake, None).unwrap();
         let approvals = new.inner.bash_approvals().held();
-        assert!(approvals.is_remembered(&scope("windows-ci status", true)), "the prefix");
-        assert!(approvals.is_remembered(&scope("echo exact", false)), "the exact command");
-        assert!(!approvals.is_remembered(&scope("linux-ci status", true)));
+        assert!(approvals.is_remembered(&scope("windows-ci status", true), &rules), "the prefix");
+        assert!(approvals.is_remembered(&scope("echo exact", false), &rules), "the exact command");
+        assert!(!approvals.is_remembered(&scope("linux-ci status", true), &rules));
     }
 
     #[test]
