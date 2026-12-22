@@ -247,6 +247,11 @@ fn valid_accounts(value: &Value) -> bool {
     })
 }
 
+/// Settings › Remote as saved now, perhaps by another window. `None` when the file cannot be read.
+pub fn saved_remote(roots: &Roots) -> Option<Remote> {
+    read_settings(&roots.config_file()).ok().map(|file| Remote::read(&file["remote"]))
+}
+
 /// The second result is true when an existing config could not be trusted.
 pub fn load_checked(roots: &Roots) -> (Config, bool) {
     let loaded = read_settings(&roots.config_file());

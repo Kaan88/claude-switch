@@ -35,13 +35,7 @@ impl Parent {
         live: &[(String, String, bool)],
         notices: impl DoubleEndedIterator<Item = (Option<u64>, &'a str)>,
     ) -> Self {
-        let live = live
-            .iter()
-            .rev()
-            .take(8)
-            .rev()
-            .cloned()
-            .collect();
+        let live = live.iter().rev().take(8).rev().cloned().collect();
         let notices = notices
             .rev()
             .take(32)
@@ -160,13 +154,12 @@ impl Tab {
     }
 
     fn clean_title(&self) -> String {
-        self.session()
-            .and_then(|session| session.title())
-            .map(|title| prefix(&title, 1024).to_owned())
-            .unwrap_or_else(|| {
+        self.session().and_then(|session| session.title()).map(|title| prefix(&title, 1024).to_owned()).unwrap_or_else(
+            || {
                 let title = self.mask(&self.title, 1024);
                 if title.is_empty() { "Native tab".into() } else { title }
-            })
+            },
+        )
     }
 
     pub(super) fn page(&self, before: Option<ItemKey>, generation: &str) -> Vec<u8> {
@@ -550,7 +543,8 @@ mod tests {
         assert_eq!(latest[0]["key"], "103.0.0");
         assert_eq!(latest[99]["key"], "202.0.0");
         assert_eq!(page["earlier"], "103.0.0");
-        let page: serde_json::Value = serde_json::from_slice(&encode_page(&items, cursor("103.0.0"), "first", 0)).unwrap();
+        let page: serde_json::Value =
+            serde_json::from_slice(&encode_page(&items, cursor("103.0.0"), "first", 0)).unwrap();
         assert_eq!(page["items"][0]["key"], "3.0.0");
         assert_eq!(page["items"][99]["key"], "102.0.0");
         assert_eq!(page["earlier"], "3.0.0");
@@ -676,11 +670,8 @@ mod tests {
         session.protect_key(&secret);
 
         let mut tab = Tab { title: "fixture-secret-12345".into(), ..Tab::sample(1) };
-        tab.parent = Some(Parent::new(
-            &session,
-            &[("m".into(), "hello fixture-sec".into(), false)],
-            std::iter::empty(),
-        ));
+        tab.parent =
+            Some(Parent::new(&session, &[("m".into(), "hello fixture-sec".into(), false)], std::iter::empty()));
         let partial = String::from_utf8(tab.page(None, "test")).unwrap();
         assert!(partial.contains("hello "));
         assert!(!partial.contains("fixture"));

@@ -309,3 +309,53 @@ fn closing_the_other_tabs_takes_their_chats_off_the_phone() {
     app.close_other_tabs(keep);
     assert_eq!(sent(), Some(vec![keep]));
 }
+
+#[test]
+fn off_in_one_window_is_off_in_all_and_a_freed_port_is_taken() {
+    use claude_switch_core::{Roots, config};
+
+    let scratch = crate::testing::Scratch::new("cs-remote-windows");
+    let folder = scratch.to_path_buf();
+    let roots = Roots { home: folder.clone(), appdata: folder };
+    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
+    let mut config = config::load(&roots);
+    config.remote = Remote { enabled: true, ..settings(port) };
+    config::save(&roots, &config).unwrap();
+    let window = || {
+        let mut app = AppState::new(Source::Real(roots.clone()), None, Default::default());
+        app.configure_remote();
+        app
+    };
+    let later = || Instant::now() + CHECK;
+    let (mut first, mut second) = (window(), window());
+    assert!(first.remote.server.is_some() && first.remote.error.is_none());
+    assert!(second.remote.error.as_ref().unwrap().contains("in use"));
+    second.remote_tick(later());
+    assert!(second.remote.server.is_none(), "still in use");
+
+    // The first window closes: the second serves the phone.
+    first.remote.stop();
+    assert!(second.remote_tick(later()));
+    assert!(second.remote.server.is_some() && second.remote.error.is_none());
+
+    // Off in a window that does not serve ends it in the one that does.
+    let mut third = window();
+    third.config.remote.enabled = false;
+    third.save_config();
+    assert!(second.remote_tick(later()));
+    assert!(second.remote.server.is_none() && !second.config.remote.enabled);
+    assert_eq!(second.remote.deadline(), None, "nothing to check while it is off");
+    assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok());
+
+    // A change made here while the file was read is not undone by it.
+    third.config.remote.enabled = true;
+    third.save_config();
+    third.configure_remote();
+    let read = crate::save_queue::submit(|| {}, move || Some(settings(port)));
+    third.remote.saved = Some((third.config.remote.clone(), read));
+    third.config.remote.emails = "second@example.test".into();
+    third.save_config();
+    assert!(!third.take_saved_remote());
+    assert!(third.config.remote.enabled);
+    assert_eq!(third.config.remote.emails, "second@example.test");
+}

@@ -195,10 +195,7 @@ impl Site {
 
     async fn transcript(&self, id: u64, query: Option<&str>) -> Response<Body> {
         let before = if let Some(query) = query {
-            let Some(cursor) = query
-                .strip_prefix("before=")
-                .and_then(snapshot::cursor)
-            else {
+            let Some(cursor) = query.strip_prefix("before=").and_then(snapshot::cursor) else {
                 return empty(StatusCode::BAD_REQUEST);
             };
             Some(cursor)

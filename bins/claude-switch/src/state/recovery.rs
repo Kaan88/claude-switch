@@ -83,6 +83,17 @@ impl AppState {
         self.config_baseline.native_agent.endpoints.iter().any(|e| e.secret() == name)
     }
 
+    /// The settings as last read from the file or saved to it.
+    pub(crate) fn saved_config(&self) -> &Config {
+        &self.config_baseline
+    }
+
+    /// Settings › Remote as another window saved it.
+    pub(crate) fn adopt_saved_remote(&mut self, saved: claude_switch_core::config::Remote) {
+        self.config.remote = saved.clone();
+        self.config_baseline.remote = saved;
+    }
+
     /// Waits for a save of the settings still under way and applies it (the exit).
     pub fn drain_config(&mut self) {
         // A change made while one ran is saved after it: wait for that one too.

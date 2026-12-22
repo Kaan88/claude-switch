@@ -8,6 +8,8 @@ use claude_switch_core::config::Remote;
 use crossbeam_queue::ArrayQueue;
 use tokio::sync::oneshot;
 
+use crate::save_queue::{self, Poll, Ticket};
+use crate::source::Source;
 use crate::state::AppState;
 
 mod auth;
@@ -94,6 +96,9 @@ fn dns_name(name: &str) -> bool {
 /// How long after the last key a change typed in Settings is used: each one ends the phone's
 /// connection, and half a port number is another port.
 const TYPED: Duration = Duration::from_secs(1);
+/// How often the saved settings are read while Remote is on, so switching it off in one window
+/// ends it in all, and how often a port that was in use is tried again.
+const CHECK: Duration = Duration::from_secs(3);
 
 struct Server {
     input: Arc<ArrayQueue<Vec<snapshot::Tab>>>,
@@ -138,6 +143,10 @@ pub(crate) struct Service {
     pub(crate) error: Option<String>,
     /// When what was typed in Settings is used.
     typed: Option<Instant>,
+    /// The next [`CHECK`]; none while Remote is off.
+    check: Option<Instant>,
+    /// The saved settings being read, and the ones here when that began.
+    saved: Option<(Remote, Ticket<Option<Remote>>)>,
 }
 
 impl Service {
@@ -146,6 +155,8 @@ impl Service {
         self.requested = None;
         self.error = None;
         self.typed = None;
+        self.check = None;
+        self.saved = None;
     }
 
     /// The port it listens on.
@@ -156,7 +167,7 @@ impl Service {
 
     /// When [`AppState::remote_tick`] has something to do.
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        self.typed
+        self.typed.into_iter().chain(self.check).min()
     }
 
     fn configure(&mut self, settings: &Remote, allowed: bool) {
@@ -170,10 +181,16 @@ impl Service {
         }
         self.stop();
         self.requested = Some(settings.clone());
-        match Endpoint::read(settings)
-            .map_err(str::to_owned)
-            .and_then(|endpoint| Server::start(endpoint).map_err(|e| format!("Could not start Remote. {e}")))
-        {
+        self.check = Some(Instant::now() + CHECK);
+        match Endpoint::read(settings).map_err(str::to_owned).and_then(|endpoint| {
+            let port = endpoint.port;
+            Server::start(endpoint).map_err(|e| match e.kind() {
+                io::ErrorKind::AddrInUse => {
+                    format!("Port {port} is in use, perhaps by another Switch window. Trying again.")
+                }
+                _ => format!("Could not start Remote. {e}"),
+            })
+        }) {
             Ok(server) => self.server = Some(server),
             Err(error) => self.error = Some(error),
         }
@@ -198,11 +215,55 @@ impl AppState {
         if self.remote.typed.is_some_and(|at| at <= now) {
             self.configure_remote();
         }
-        let changed = self.remote.error != error;
+        if self.remote.check.is_some_and(|at| at <= now) {
+            if self.remote.server.is_none() && self.remote.typed.is_none() {
+                self.remote.requested = None;
+                self.configure_remote();
+            }
+            self.remote.check = Some(now + CHECK);
+            self.read_saved_remote();
+            // Whatever closed or changed a tab without saying so here.
+            self.publish_remote();
+        }
+        let changed = self.take_saved_remote() | (self.remote.error != error);
         if changed {
             crate::dialogs::refresh_remote_rows(self);
         }
         changed
+    }
+
+    /// Whether the settings here are the saved ones, with no edit or save on its way.
+    fn remote_is_saved(&self) -> bool {
+        self.config_job.is_none() && self.config.remote == self.saved_config().remote
+    }
+
+    fn read_saved_remote(&mut self) {
+        if self.remote.saved.is_some() || !self.remote_is_saved() {
+            return;
+        }
+        let Source::Real(roots) = &self.source else { return };
+        let roots = roots.clone();
+        let ticket = save_queue::submit(self.wake_fn(), move || claude_switch_core::config::saved_remote(&roots));
+        self.remote.saved = Some((self.config.remote.clone(), ticket));
+    }
+
+    /// Takes over what another window saved. An edit made here since the read began wins.
+    fn take_saved_remote(&mut self) -> bool {
+        let Some((here, ticket)) = self.remote.saved.take() else { return false };
+        let saved = match ticket.poll() {
+            Poll::Pending => {
+                self.remote.saved = Some((here, ticket));
+                return false;
+            }
+            Poll::Done(Some(saved)) => saved,
+            Poll::Done(None) | Poll::Lost => return false,
+        };
+        if saved == here || self.config.remote != here || !self.remote_is_saved() {
+            return false;
+        }
+        self.adopt_saved_remote(saved);
+        self.configure_remote();
+        true
     }
 
     pub(crate) fn publish_remote(&self) {
