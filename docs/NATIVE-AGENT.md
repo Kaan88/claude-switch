@@ -128,13 +128,36 @@ Read, Write, Edit, Bash, Grep, Glob, WebFetch, TodoWrite, AskUserQuestion, BashO
 KillShell, then WebSearch when a search provider is set, Task for subagents, Skill when there are
 skills, and the tools of the tab's MCP servers.
 
-- **Asking:** Write, Edit, Bash, WebFetch, WebSearch and every MCP tool ask before they run.
-  **No** can carry a reason, which the model reads.
+- **Permission mode**, one per tab, in the tab's `⋯` menu. A change holds at once, for the running
+  turn and its subagents too: waiting cards that the new mode allows settle themselves, and calls
+  that have not started ask again if it no longer does. Worktree tabs and forks start in their
+  tab's mode.
+  - **Open** (the default): everything runs without asking, in any folder and without a sandbox.
+    That includes deletes, force pushes, `.git` and other protected files, WebFetch, WebSearch and
+    MCP tools. Only the file tools still ask: Read, Grep, Write and Edit for `.env` files (not
+    `.env.example`), and these with Glob for credential and private folders. Read never opens
+    Switch's own settings folder, which holds its keys. Commands are not checked for any of this.
+  - **Ask**: Write, Edit, Bash, WebFetch, WebSearch and every MCP tool ask before they run, unless
+    a saved rule covers the call.
+  - **Edits**: as Ask, but Write and Edit run without asking inside the tab's folder.
+  - **Sandbox**: auto mode, below, with network access as its option.
+
+  Native tabs saved before there were modes move to Open, which the window says once. A mode you
+  pick afterwards is kept with the tab. Moving a tab to another folder, or finding another folder
+  at its path, sets Edits and Sandbox back to Ask. The headless agent has no modes and works as before.
+- **Unanswered cards.** A permission nobody answers for five minutes is declined, and the model is
+  told that nobody was there, to take a safer route that needs no permission, and to say at the end
+  what it skipped. The same call does not ask again in that turn. A question is left to the model,
+  which picks the best option and says so; that is not your approval for anything destructive.
+  Typing, picking or scrolling in a card starts the time again, for every card of the tab. A card
+  that comes back when Switch restarts counts from when you first open its tab. The card says when
+  it will settle, and the conversation shows "nobody answered".
+- **No** can carry a reason, which the model reads.
 - **Always allow** saves a command prefix, all shell commands, a path pattern, one MCP tool
   or a whole MCP server for the tab's working folder. A `cd` in a command does not change
   which folder's rules apply. Remove saved rules in Settings › Native agent.
-- **Allow edits in this folder without asking** covers Write and Edit in this tab.
-  **Allow all tools in this folder without asking** (off by default, per folder) runs commands
+- **Allow all tools in this folder** is a saved rule from before the modes. It still holds in Ask
+  and Edits mode where it was saved; the tab's menu shows it there, to switch it off. It runs commands
   with your rights and without a sandbox — including redirections, variables, substitutions, loops,
   heredocs, here-strings and multi-line scripts. The check of the command text is a help, not a
   wall. Changing a switch or saving a rule immediately releases matching calls already waiting for
@@ -158,8 +181,8 @@ skills, and the tools of the tab's MCP servers.
   keep the reader's place.
 - **CLI sign-in:** Commands run without provider key variables. If a CLI uses one of those variables
   to sign in, set up that CLI's own sign-in or credential mechanism before using it from a native tab.
-- **Auto mode** runs commands in a sandbox on supported Linux and macOS systems, switched on per
-  tab in the tab's `⋯` menu or in Settings › Native agent (off by default and off after restore on
+- **Sandbox mode** (auto mode) runs commands in a sandbox on supported Linux and macOS systems, picked per
+  tab in the tab's `⋯` menu or switched on in Settings › Native agent (off by default and off after restore on
   Windows). On Linux and macOS, commands can read almost all your files, including browser profiles,
   SSH files and Switch's own settings and sessions, and can write in the project and shared
   temporary folders (such as `/tmp`), plus any extra build-cache folders you explicitly allow in
