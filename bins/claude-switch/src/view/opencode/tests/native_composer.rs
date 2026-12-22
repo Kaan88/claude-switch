@@ -2359,3 +2359,59 @@ fn next_prompt_suggestion_never_executes_as_command_counts_cost_and_cancels_on_s
     }
     assert!(saw_suggestion.is_none(), "Stop must cancel in-flight suggestion: {saw_suggestion:?}");
 }
+
+/// The window reads old model lists again when the model menu opens: the bar's button, the overflow
+/// menu, `/model` and an ambiguous `/model name` all say that it did.
+#[test]
+fn every_way_to_the_model_menu_says_that_it_opened() {
+    let now = Instant::now();
+    let mut status = native_status();
+    let mut other = status.models[0].clone();
+    other.provider = "backup".into();
+    status.models.push(other);
+    let opened = |ev: Option<PaneEvent>, pane: &OpenCodePane, way: &str| {
+        assert_eq!(pane.composer.picker_kind(), Some(PickerKind::Model), "{way}");
+        assert_eq!(ev, Some(PaneEvent::NativeModelPickerOpened), "{way}");
+    };
+
+    let (mut pane, _port) = make_native_pane(status.clone());
+    draw_at(&mut pane, 1100, 640, true);
+    let button = pane.composer.hit_rect(ToolbarHit::Model).unwrap();
+    let ev = pane.pointer_press(button.cx(), button.cy(), Button::Left, 1, Mods::default(), now);
+    opened(ev, &pane, "the button");
+
+    for line in ["/model", "/model claude-sonnet-5-5"] {
+        let (mut pane, _port) = make_native_pane(status.clone());
+        draw_at(&mut pane, 1100, 640, true);
+        pane.text(line, now);
+        let ev = pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+        opened(ev, &pane, line);
+    }
+
+    let (mut pane, _port) = make_native_pane(status);
+    pane.composer.native_prefs.chips =
+        vec![Control::Effort, Control::Context, Control::Mode, Control::Handover, Control::Clear, Control::Model];
+    draw_at(&mut pane, 400, 640, true);
+    let more = pane.composer.hit_rect(ToolbarHit::Overflow).expect("overflow button");
+    pane.pointer_press(more.cx(), more.cy(), Button::Left, 1, Mods::default(), now);
+    draw_at(&mut pane, 400, 640, true);
+    let row = pane.composer.picker_menu_items(0).iter().position(|(l, _)| l.starts_with("Model: ")).expect("a row");
+    let row = pane.composer.picker_row(row).0;
+    let ev = pane.pointer_press(row.cx(), row.cy(), Button::Left, 1, Mods::default(), now);
+    opened(ev, &pane, "the overflow menu");
+}
+
+/// A model its endpoint no longer lists has no known effort levels; naming it keeps the tab's own.
+#[test]
+fn naming_the_unlisted_model_keeps_its_effort() {
+    let mut status = native_status();
+    status.native_model_unlisted = true;
+    status.models[0].variants.clear();
+    let current = status.model.clone().unwrap();
+    let (mut pane, port) = make_native_pane(status);
+    draw_at(&mut pane, 1100, 640, true);
+    let now = Instant::now();
+    pane.text("/model claude-sonnet-5-5", now);
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert_eq!(port.take_commands(), vec![Command::Model(current)]);
+}

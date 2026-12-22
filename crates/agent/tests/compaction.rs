@@ -2245,3 +2245,73 @@ fn a_chat_completions_request_after_a_summary_ends_in_a_new_prompt() {
     assert!(last["content"].to_string().contains(claude_switch_agent::compaction::GO_ON));
     assert_eq!(earlier.last().unwrap()["role"], "tool");
 }
+
+/// The window the settings give is followed while idle, but it does not undo a lower one learned
+/// from a refusal, and the next turn's client has the limits of the window in use.
+#[test]
+fn a_learned_window_outlasts_the_same_settings_and_the_client_follows_a_new_one() {
+    let dir = Dir::new("learned-window");
+    let done = |text: &str| fake::anthropic_turn(&[text], &[], Tokens { input: 900, output: 20, ..Default::default() });
+    let model = FakeModel::start(vec![step(1, 180_000), full(), done("recovered"), done("small")]);
+    let (tx, rx) = mpsc::channel();
+    let mut c = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    c.cwd = dir.0.clone();
+    c.context_window = Some(1_000_000);
+    c.compaction = Some(counted(Default::default()));
+    let s = Session::open_file(
+        "learned",
+        c,
+        &dir.0.join("learned.jsonl"),
+        Arc::new(move || {
+            let _ = tx.send(());
+        }),
+    )
+    .unwrap();
+    s.send("go");
+    let events = idle(&s, &rx);
+    assert!(matches!(events.last(), Some(Event::Idle(End::Done))), "{events:?}");
+    let learned = s.effective_window().unwrap();
+    assert!(learned < 1_000_000, "{learned}");
+    assert!(s.follow_context_window(Some(1_000_000)));
+    assert_eq!(s.effective_window(), Some(learned), "the settings say what they said before");
+    assert!(s.follow_context_window(Some(30_000)));
+    assert_eq!(s.effective_window(), Some(30_000));
+    s.send("again");
+    idle(&s, &rx);
+    let requests = model.model_requests();
+    assert_eq!(requests.last().unwrap().json()["max_tokens"], 10_000, "a third of the window in use");
+}
+
+/// A part of a summary that the service refuses for good is not sent a second time.
+#[test]
+fn a_summary_refused_for_good_is_sent_once() {
+    let dir = Dir::new("refused-part");
+    let refused = fake::Reply::status_with(
+        409,
+        &[("x-should-retry", "false")],
+        serde_json::json!({"type": "error", "error": {"type": "invalid_request_error", "message": "another session"}}),
+    );
+    let model = FakeModel::start(vec![step(1, 20_000), refused, summary_reply("never asked for")]);
+    let (tx, rx) = mpsc::channel();
+    // Not a short key: an error is hidden whole for one, and with it that this is not to be sent again.
+    let mut c = Config::new(Format::Anthropic, &model.url, Secret::new("sk-test-key-0123"), "sonnet");
+    c.cwd = dir.0.clone();
+    c.context_window = Some(100_000);
+    c.compaction = Some(Policy::local(claude_switch_core::compact::Preferences {
+        auto_point: HardPoint::Tokens(12_000),
+        ..Default::default()
+    }));
+    let s = Session::open_file(
+        "refused-part",
+        c,
+        &dir.0.join("refused.jsonl"),
+        Arc::new(move || {
+            let _ = tx.send(());
+        }),
+    )
+    .unwrap();
+    s.send("go");
+    let events = idle(&s, &rx);
+    assert!(matches!(events.last(), Some(Event::Idle(End::Failed { .. }))), "{events:?}");
+    assert_eq!(model.model_requests().len(), 2, "{events:?}");
+}
