@@ -38,6 +38,7 @@ pub(crate) use native_page::Read as NativeRead;
 pub(crate) use native_page::key_jobs::{finish as finish_key_jobs, startup as start_key_jobs};
 pub(crate) use native_page::{AutoCheckError, AutoCheckRequest};
 pub(crate) use pages::Settings;
+pub(crate) use remote::refresh as refresh_remote_rows;
 
 pub(crate) fn refresh_native_endpoint_rows(st: &mut AppState, before: &[claude_switch_core::config::Endpoint]) {
     native_page::refresh_after_save(st, before);

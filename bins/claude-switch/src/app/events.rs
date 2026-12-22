@@ -430,6 +430,9 @@ impl AppState {
                 if time("take_native_open_jobs", || self.take_native_open_jobs(now)) {
                     cx.request_redraw_all();
                 }
+                if time("remote_tick", || self.remote_tick(now)) {
+                    cx.request_redraw_all();
+                }
                 if self.marks_flush_at.is_some_and(|at| at <= now) {
                     time("save_marks", || self.save_marks_soon());
                     if self.info.is_some() {
@@ -565,6 +568,7 @@ impl AppState {
                 use crate::keytrace::time;
                 let changed = time("take_switch_update", || self.take_switch_update(cx.now()))
                     | time("collect_config", || self.collect_config())
+                    | time("remote_tick", || self.remote_tick(cx.now()))
                     | time("take_jobs", || self.take_jobs())
                     | time("take_launch_profiles", || self.take_launch_profiles(cx.now()))
                     | time("take_workers", || self.take_workers())

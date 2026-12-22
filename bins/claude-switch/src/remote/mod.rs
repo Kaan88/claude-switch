@@ -2,6 +2,7 @@ use std::io;
 use std::net::{Ipv4Addr, TcpListener};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use claude_switch_core::config::Remote;
 use crossbeam_queue::ArrayQueue;
@@ -90,6 +91,10 @@ fn dns_name(name: &str) -> bool {
         })
 }
 
+/// How long after the last key a change typed in Settings is used: each one ends the phone's
+/// connection, and half a port number is another port.
+const TYPED: Duration = Duration::from_secs(1);
+
 struct Server {
     input: Arc<ArrayQueue<Vec<snapshot::Tab>>>,
     shutdown: Option<oneshot::Sender<()>>,
@@ -131,6 +136,8 @@ pub(crate) struct Service {
     requested: Option<Remote>,
     server: Option<Server>,
     pub(crate) error: Option<String>,
+    /// When what was typed in Settings is used.
+    typed: Option<Instant>,
 }
 
 impl Service {
@@ -138,6 +145,18 @@ impl Service {
         self.server = None;
         self.requested = None;
         self.error = None;
+        self.typed = None;
+    }
+
+    /// The port it listens on.
+    #[cfg(test)]
+    pub(crate) fn listening(&self) -> Option<&str> {
+        self.server.as_ref().and(self.requested.as_ref()).map(|settings| settings.port.as_str())
+    }
+
+    /// When [`AppState::remote_tick`] has something to do.
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.typed
     }
 
     fn configure(&mut self, settings: &Remote, allowed: bool) {
@@ -145,6 +164,7 @@ impl Service {
             self.stop();
             return;
         }
+        self.typed = None;
         if self.requested.as_ref() == Some(settings) {
             return;
         }
@@ -164,6 +184,25 @@ impl AppState {
     pub(crate) fn configure_remote(&mut self) {
         self.remote.configure(&self.config.remote, !self.source.is_demo() && !self.config_damaged);
         self.publish_remote();
+    }
+
+    /// A text in Settings › Remote was edited: it is used once the typing pauses. Nothing listens
+    /// while Remote is off, so there is nothing to wait for then.
+    pub(crate) fn remote_typed(&mut self, now: Instant) {
+        self.remote.typed = self.config.remote.enabled.then_some(now + TYPED);
+    }
+
+    /// What is due at [`Service::deadline`]. True when the window should be drawn again.
+    pub(crate) fn remote_tick(&mut self, now: Instant) -> bool {
+        let error = self.remote.error.clone();
+        if self.remote.typed.is_some_and(|at| at <= now) {
+            self.configure_remote();
+        }
+        let changed = self.remote.error != error;
+        if changed {
+            crate::dialogs::refresh_remote_rows(self);
+        }
+        changed
     }
 
     pub(crate) fn publish_remote(&self) {

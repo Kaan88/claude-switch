@@ -43,13 +43,73 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Value) {
         (EMAILS, Value::Text(emails)) => settings.emails = emails,
         _ => return,
     }
-    st.configure_remote();
+    if id == ENABLED {
+        st.configure_remote();
+    } else {
+        st.remote_typed(std::time::Instant::now());
+    }
     st.save_config();
+    refresh(st);
+}
 
+/// Shows the settings, and why nothing listens, as they are now.
+pub(crate) fn refresh(st: &mut AppState) {
     let rows = rows(st);
     if let Some(Dialog::Settings(settings)) = &mut st.dialog
         && settings.category() == NAME
     {
         settings.form.set_rows(rows);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::time::{Duration, Instant};
+
+    use claude_switch_core::{Roots, config};
+
+    use super::*;
+    use crate::source::Source;
+
+    #[test]
+    fn a_typed_change_is_used_after_a_pause_and_switching_off_at_once() {
+        let scratch = crate::testing::Scratch::new("cs-remote-typed");
+        let folder = scratch.to_path_buf();
+        let roots = Roots { home: folder.clone(), appdata: folder };
+        config::save(&roots, &config::load(&roots)).unwrap();
+        let mut st = AppState::new(Source::Real(roots), None, Default::default());
+        let free = || {
+            let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            probe.local_addr().unwrap().port().to_string()
+        };
+        let (first, second) = (free(), free());
+        let text = |value: &str| Value::Text(value.into());
+        for (id, value) in [
+            (PORT, first.as_str()),
+            (HOSTNAME, "switch.example.test"),
+            (TEAM, "team.cloudflareaccess.com"),
+            (AUD, "switch-app"),
+            (EMAILS, "me@example.test"),
+        ] {
+            apply(&mut st, id, text(value));
+        }
+        assert_eq!((st.remote.listening(), st.remote.deadline()), (None, None), "off, so nothing waits");
+        apply(&mut st, ENABLED, Value::Bool(true));
+        assert_eq!(st.remote.listening(), Some(first.as_str()));
+
+        for typed in 1..=second.len() {
+            apply(&mut st, PORT, text(&second[..typed]));
+            st.remote_tick(Instant::now());
+            assert_eq!(st.remote.listening(), Some(first.as_str()), "still being typed: {}", &second[..typed]);
+        }
+        assert_eq!(st.config.remote.port, second);
+        assert!(st.remote.deadline().is_some());
+        st.remote_tick(Instant::now() + Duration::from_secs(1));
+        assert_eq!(st.remote.listening(), Some(second.as_str()));
+
+        apply(&mut st, HOSTNAME, text("other.example.test"));
+        apply(&mut st, ENABLED, Value::Bool(false));
+        assert_eq!((st.remote.listening(), st.remote.deadline()), (None, None));
     }
 }
