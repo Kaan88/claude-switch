@@ -531,8 +531,21 @@ fn native_handover_archives_reversibly_only_on_delivery_and_never_deletes() {
     let project = scratch.join("proj");
     std::fs::create_dir_all(&project).unwrap();
     let src_id = "ses_ho_source_1";
-    let fake = claude_switch_agent::fake::FakeModel::start_dynamic(|_| {
-        claude_switch_agent::fake::anthropic_turn(&["Continuing."], &[], claude_switch_agent::fake::Tokens::default())
+    // The source's goal round gets no answer until the test ends: an answered one goes to the goal
+    // reviewer, and a review that pauses the goal before the handover is taken leaves none to copy.
+    let held = std::sync::Mutex::new(Vec::new());
+    let fake = claude_switch_agent::fake::FakeModel::start_dynamic(move |request| {
+        let reply = claude_switch_agent::fake::anthropic_turn(
+            &["Continuing."],
+            &[],
+            claude_switch_agent::fake::Tokens::default(),
+        );
+        if !request.json()["messages"].to_string().contains("Build feature X") {
+            return reply;
+        }
+        let (release, gate) = std::sync::mpsc::channel();
+        held.lock().unwrap().push(release);
+        claude_switch_agent::fake::Reply::Gate(gate, Box::new(reply))
     });
     let bin = Arc::new(FolderBin::new(scratch.join("bin"), scratch.to_path_buf()));
     st.recycle = bin.clone();

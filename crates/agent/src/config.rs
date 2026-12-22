@@ -51,7 +51,7 @@ impl Effort {
     }
 }
 
-fn is_claude_model_name(model: &str) -> bool {
+pub(crate) fn is_claude_model_name(model: &str) -> bool {
     let lower = model.trim().to_ascii_lowercase();
     if lower.contains("claude") {
         return true;
@@ -370,21 +370,26 @@ impl Config {
         mc.thinking_effort().and_then(|te| effort_from_thinking(te, &self.model))
     }
 
-    /// The level "Default" stands for, to show: the one in the model id, else the endpoint's
-    /// advertised default. `None`: nobody says, and only "Default" is shown.
+    /// The level Default stands for on a Claude model over an OpenAI format, on an endpoint of the
+    /// user's own: the gateway runs older models with thinking off when a request names no level,
+    /// and the format has no other way to ask. The advertised one, else `high`.
+    fn needed_effort(&self) -> Option<Effort> {
+        let needed = self.provider.is_none() && self.format != Format::Anthropic && self.is_claude_model();
+        needed.then(|| self.default_efforts.get(&self.model).copied().unwrap_or(Effort::High))
+    }
+
+    /// The level "Default" stands for, to show: the one in the model id, the one that has to be
+    /// sent, else the endpoint's advertised default. `None`: nobody says, and only "Default" is
+    /// shown.
     pub fn default_effort(&self) -> Option<Effort> {
-        self.named_effort().or_else(|| self.default_efforts.get(&self.model).copied())
+        self.named_effort().or_else(|| self.needed_effort()).or_else(|| self.default_efforts.get(&self.model).copied())
     }
 
     /// The level an endpoint of the user's own is sent: the explicit choice, else the one in the
-    /// model id. On Default the field is left out, so the provider applies its own. The one
-    /// exception is a Claude model on an OpenAI format, where the gateway runs thinking off when a
-    /// request names no level and the format has no other way to ask: the advertised one goes.
+    /// model id. On Default the field is otherwise left out, so the provider applies its own; the
+    /// exception is [`Self::needed_effort`].
     pub fn effective_effort(&self) -> Option<Effort> {
-        self.effort.or_else(|| self.named_effort()).or_else(|| {
-            let needs_one = self.is_claude_model() && self.format != Format::Anthropic;
-            self.default_efforts.get(&self.model).copied().filter(|_| needs_one)
-        })
+        self.effort.or_else(|| self.named_effort()).or_else(|| self.needed_effort())
     }
 }
 
@@ -420,11 +425,14 @@ mod tests {
         claude.effort = Some(Effort::Max);
         assert_eq!(claude.effective_effort(), Some(Effort::Max));
 
-        // Claude on an OpenAI format: the advertised level is sent, as nothing else turns thinking on.
-        let mut chat = Config::new(Format::OpenAi, "http://gw", Secret::default(), "sonnet");
-        assert_eq!(chat.effective_effort(), None);
-        chat.default_efforts.insert("sonnet".into(), Effort::High);
-        assert_eq!(chat.effective_effort(), Some(Effort::High));
+        // Claude on an OpenAI format: a level is sent, as nothing else turns thinking on.
+        for format in [Format::OpenAi, Format::Responses] {
+            let mut chat = Config::new(format, "http://gw", Secret::default(), "sonnet");
+            chat.claude_home = Some(tmp.path().to_path_buf());
+            assert_eq!((chat.default_effort(), chat.effective_effort()), (Some(Effort::High), Some(Effort::High)));
+            chat.default_efforts.insert("sonnet".into(), Effort::Low);
+            assert_eq!((chat.default_effort(), chat.effective_effort()), (Some(Effort::Low), Some(Effort::Low)));
+        }
 
         let o3_low = Config::new(Format::OpenAi, "http://gw", Secret::default(), "o3-low");
         assert_eq!((o3_low.default_effort(), o3_low.effective_effort()), (Some(Effort::Low), Some(Effort::Low)));

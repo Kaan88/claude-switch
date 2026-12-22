@@ -2556,7 +2556,7 @@ fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
         labels,
         vec![
             ("Allow once", Hit::AllowOnce),
-            ("Allow for this session", Hit::AllowForSession),
+            ("Allow docs.rs for this session", Hit::AllowForSession),
             ("Always allow docs.rs", Hit::AlwaysAllow),
             ("Reject", Hit::Reject),
         ]
@@ -2580,7 +2580,7 @@ fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
         labels,
         vec![
             ("Allow once", Hit::AllowOnce),
-            ("Allow for this session", Hit::AllowForSession),
+            ("Allow web search for this session", Hit::AllowForSession),
             ("Always allow web search", Hit::AlwaysAllow),
             ("Reject", Hit::Reject),
         ]

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use oi_kit_provider_types::base::ModelInfo;
+use oi_kit_provider_types::canonical::maybe_get_canonical_model;
 use oi_kit_provider_types::model::ModelConfig;
 use oi_kit_providers::anthropic::{ANTHROPIC_API_VERSION, AnthropicProviderBuilder};
 use oi_kit_providers::api_client::{ApiClient, AuthMethod, DEFAULT_CONNECT_TIMEOUT_SECS, RequestBuilderDecorator};
@@ -183,6 +184,9 @@ pub(crate) fn root(base_url: &str) -> String {
     trimmed.strip_suffix("/v1").unwrap_or(trimmed).to_string()
 }
 
+/// The name of the client of an Anthropic endpoint of the user's own: what oi-kit looks a model up by.
+const ANTHROPIC_GATEWAY: &str = "gateway-anthropic";
+
 /// The provider and the model settings every request of a session is made with.
 pub struct Client {
     pub provider: Arc<dyn Provider>,
@@ -282,20 +286,25 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             }
             // The effort goes as a declared request parameter: oi-kit sends its own only for models
             // its catalogue knows to reason, and the gateway's ids (`sonnet[1m]`) are often not there.
-            // On Default no effort is named, so the provider applies its own. The gateway runs
-            // Claude with thinking off when a request names neither, so thinking is asked for.
-            let (field, value) = match effort {
-                Some(effort) => ("output_config", json!({ "effort": effort.wire() })),
-                None => ("thinking", json!({ "type": "adaptive" })),
+            // On Default no effort is named, so the provider applies its own. For a model the
+            // catalogue knows, the formatter asks for thinking as that model takes it. A Claude
+            // name it does not know is the gateway's (`sonnet[1m]`, `opus`), which runs thinking
+            // off when a request names neither, so thinking is asked for. Any other unknown name
+            // is sent nothing: a server may refuse the field.
+            let gateways_own = crate::config::is_claude_model_name(&config.model)
+                && maybe_get_canonical_model(ANTHROPIC_GATEWAY, &config.model).is_none();
+            let field = match effort {
+                Some(effort) => Some(("output_config", json!({ "effort": effort.wire() }))),
+                None => gateways_own.then(|| ("thinking", json!({ "type": "adaptive", "display": "summarized" }))),
             };
             let mut info = ModelInfo::new(&config.model);
             info.context_limit = config.context_window.map(|w| w as usize);
-            info.request_params = Some(HashMap::from([(field.to_string(), value)]));
+            info.request_params = field.map(|(name, value)| HashMap::from([(name.to_string(), value)]));
             model = model.with_max_tokens(Some(if session.is_some() { answer_limit(config) } else { MIN_MAX_TOKENS }));
             Arc::new(Identified::new(
                 Arc::new(
                     AnthropicProviderBuilder::new(guarded(config, client)?)
-                        .name("gateway-anthropic")
+                        .name(ANTHROPIC_GATEWAY)
                         .custom_models(Some(vec![info]))
                         .build(),
                 ),

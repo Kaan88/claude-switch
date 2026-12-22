@@ -883,7 +883,7 @@ impl Session {
             key_loader: _,      // dropped: replaced by incoming key_loader
             used: _,            // carried via file.replace_writer's merged redactor
             store: _,           // carried via history file reload
-            tools: old_tools,   // carried: running shells handed over + bash_approvals.remembered copied
+            tools: old_tools,   // carried: running shells handed over + remembered bash approvals copied
             events: _,          // dropped: old pane's event channel ends with old port
             turn: _,            // dropped: switch_model requires !state.running
             state: _,           // carried/waited for via switch_model's exhaustive State destructuring
@@ -943,8 +943,10 @@ impl Session {
                 .zip(claude_switch_core::config::permission_folder_key(&cwd).as_deref())
                 .is_some_and(|(a, b)| a == b);
         if same_folder {
-            session.inner.bash_approvals().lock().unwrap().remembered =
-                old_tools.cx.bash_approvals.as_ref().unwrap().lock().unwrap().remembered.clone();
+            let old = old_tools.cx.bash_approvals.as_ref().unwrap().lock().unwrap();
+            let mut new = session.inner.bash_approvals().lock().unwrap();
+            new.remembered = old.remembered.clone();
+            new.remembered_outside_prefixes = old.remembered_outside_prefixes.clone();
         }
         *session.inner.unsaved.lock().unwrap() = unsaved.lock().unwrap().clone();
         // Section 5: persist explicit endpoint/model selection on switch so reopening after an
@@ -3872,6 +3874,36 @@ mod tests {
         assert!(reader.conversation().last().unwrap().as_concat_text().contains("Second answer."));
         drop(reader);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn model_replacement_keeps_session_command_approvals() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let model = FakeModel::start(Vec::new());
+        let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "first");
+        config.cwd = dir.path().to_path_buf();
+        config.claude_home = None;
+        let wake: Wake = Arc::new(|| ());
+        let old = Session::open_file("s", config.clone(), &path, wake.clone()).unwrap();
+        let mut rules = crate::rules::Rules::default();
+        rules.auto = true;
+        let scope = |command: &str, outside: bool| {
+            let input = serde_json::json!({"command": command, "outside_sandbox": outside});
+            crate::bash_approval::Scope::new(&config.cwd, &rules, &input).unwrap()
+        };
+        {
+            let mut approvals = old.inner.bash_approvals().lock().unwrap();
+            approvals.remember(scope("windows-ci --wait test", true));
+            approvals.remember(scope("echo exact", false));
+        }
+        let mut switched = config.clone();
+        switched.model = "second".into();
+        let new = old.reopen_file(switched, wake, None).unwrap();
+        let approvals = new.inner.bash_approvals().lock().unwrap();
+        assert!(approvals.is_remembered(&scope("windows-ci status", true)), "the prefix");
+        assert!(approvals.is_remembered(&scope("echo exact", false)), "the exact command");
+        assert!(!approvals.is_remembered(&scope("linux-ci status", true)));
     }
 
     #[test]
