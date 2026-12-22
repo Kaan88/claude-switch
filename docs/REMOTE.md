@@ -17,7 +17,8 @@ Keep Switch running and the PC awake while you use it.
    the address itself: anyone else is refused, even if the Access policy lets them in, and
    without an address nothing is served.
 4. Turn on **Phone view**, open your public HTTPS hostname on the phone, and sign in with Access.
-   Turn off **Phone view** to release the port.
+   Turn off **Phone view** to release the port. It is one setting for all Switch windows: one of
+   them serves the phone, with its own tabs, and another takes over when that one closes.
 
 The phone shows conversation text, reasoning, tools and their results, and pending cards.
 Use **Earlier** to load more history. Answer questions and approve tools on the PC.
