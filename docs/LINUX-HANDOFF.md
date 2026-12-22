@@ -1,5 +1,9 @@
 # Linux port: handoff to the Linux desktop (2026-12-08)
 
+> **History.** The port is merged and released since 0.1.20 (2026-12-09), and `release.yml` has published
+> the AppImage with every release since. How Linux stands today is in [LINUX-PORT.md](LINUX-PORT.md); the
+> branches, CI runs and "open" lists below are as of 2026-12-08 and were not checked again.
+
 Plan: [LINUX-PORT.md](LINUX-PORT.md) (scope, later, dropped, phases). Read it first.
 
 ## Where it stands
