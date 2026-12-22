@@ -26,6 +26,7 @@ use crate::list::now_ms;
 use crate::state::{AppState, Target};
 
 mod go_on;
+mod review_view;
 mod usage_view;
 
 /// How often the jobs and the shown output are read while the tab shows.
@@ -773,11 +774,14 @@ impl AppState {
                 }
             }
             Target::WorkerCancel => self.ask_cancel_worker(),
-            Target::WorkerContinue | Target::WorkerFresh => {
+            Target::WorkerContinue | Target::WorkerFresh | Target::WorkerReview | Target::WorkerCheck => {
                 let Some(job) = self.workers.selected_job() else { return };
-                let branch = self.workers.usage.of(job).and_then(|f| f.branch.as_ref()).map(|(name, _)| name.as_str());
+                let Some(facts) = self.workers.usage.of(job) else { return };
+                let branch = facts.branch.as_ref().map(|(name, _)| name.as_str());
                 let (text, title) = match t {
                     Target::WorkerContinue => (go_on::continue_text(job), "Request to continue copied"),
+                    Target::WorkerReview => (review_view::full_text(job, &facts.change), "Review brief copied"),
+                    Target::WorkerCheck => (review_view::check_text(job, &facts.change), "Check brief copied"),
                     _ => (go_on::fresh_text(job, branch), "Brief copied"),
                 };
                 if !cfg!(test) {
@@ -1081,6 +1085,12 @@ fn draw_details(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect) {
     if let Some(last) = usage.and_then(|f| f.large) {
         p.fill(Rect::new(x, y - 8.0, w, p.px()), pal.line);
         y += go_on::draw(st, p, pal, Rect::new(x, y, w, 0.0), &last) + 18.0;
+    }
+    // Work that still goes on is not ready for a review.
+    let change = st.workers.usage.of(&job).filter(|f| !f.live).map(|f| f.change.clone());
+    if let Some(change) = change {
+        p.fill(Rect::new(x, y - 8.0, w, p.px()), pal.line);
+        y += review_view::draw(st, p, pal, Rect::new(x, y, w, 0.0), &change) + 18.0;
     }
     p.fill(Rect::new(x, y - 8.0, w, p.px()), pal.line);
     p.text(Face::Semibold, 13.0, x, y + 10.0, "Output", pal.text, w);

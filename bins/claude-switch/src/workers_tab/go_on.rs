@@ -56,8 +56,16 @@ pub(super) fn draw(st: &mut AppState, p: &mut Painter, pal: &Palette, at: Rect, 
     p.text(Face::Semibold, 13.0, x, y + 10.0, "Going on from here", pal.text, w);
     y += 26.0;
     y += p.paragraph_wrapped(Face::Ui, 12.0, x, y, w, &hint(last), pal.muted, Wrap::Words) + 10.0;
-    let mut left = x;
-    for (label, t) in [("Copy to continue", Target::WorkerContinue), ("Copy a fresh brief", Target::WorkerFresh)] {
+    let both = [("Copy to continue", Target::WorkerContinue), ("Copy a fresh brief", Target::WorkerFresh)];
+    y += buttons(st, p, pal, Rect::new(x, y, w, 0.0), &both);
+    y - at.y
+}
+
+/// Draws a row of buttons at the top of `at`, wrapped where it is narrow; returns its height.
+pub(super) fn buttons(st: &mut AppState, p: &mut Painter, pal: &Palette, at: Rect, labels: &[(&str, Target)]) -> f32 {
+    let Rect { x, w, .. } = at;
+    let (mut left, mut y) = (x, at.y);
+    for &(label, t) in labels {
         let bw = (p.measure(Face::Ui, 12.0, label) + 28.0).round();
         if left > x && left + bw > x + w {
             (left, y) = (x, y + 34.0);

@@ -654,7 +654,43 @@ fn usage_jobs(dir: &Path) -> PathBuf {
         let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
         std::fs::write(state.join(format!("{id}.jsonl")), text).unwrap();
     }
+    let reply = |id: &str, text: &str| {
+        let path = state.join(format!("{id}.json"));
+        let mut file: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        file["reply"] = json!(text);
+        std::fs::write(path, file.to_string()).unwrap();
+    };
+    reply("job_u1_2-review", REVIEW);
     state
+}
+
+/// The end of an invented review of `job_u1_1`.
+const REVIEW: &str = "Two faults.\n\nREVIEW chg_u1_1\nCOMMIT 5d1e0aa..81c3f7e\nnew | open | Two threads can drop the same tile, and the map then shows a hole | cache.rs:118, seen with two maps open\nnew | open | The oldest tile is kept when the clock is set back | cache.rs:64, no test covers it\nEND REVIEW";
+
+#[test]
+fn the_builders_job_shows_the_reviews_findings_and_copies_the_two_briefs() {
+    let scratch = crate::testing::Scratch::created("cs-workers-reviews");
+    let mut st = AppState::new(crate::state::Source::Demo, Some(true), Default::default());
+    st.workers = WorkersTab::new(usage_jobs(&scratch));
+    st.workers.poll(|| {});
+    settle(&mut st.workers);
+    for id in ["job_u1_1-build-the-cache", "job_u1_2-review"] {
+        st.workers.select(id);
+        st.workers.poll(|| {});
+        settle(&mut st.workers);
+        let job = st.workers.selected_job().unwrap();
+        let change = &st.workers.usage.of(job).expect("read").change;
+        assert_eq!((change.id.as_str(), change.open(), change.reviewed()), ("chg_u1_1", 2, Some("81c3f7e")), "{id}");
+        for (t, title) in [(Target::WorkerReview, "Review brief copied"), (Target::WorkerCheck, "Check brief copied")] {
+            st.workers_activate(t);
+            assert_eq!(st.workers.notice.as_ref().map(|n| n.2), Some(title));
+        }
+    }
+    // Another job of the builder's session is another change until a brief names this one.
+    st.workers.select("job_u1_3-fix-the-findings");
+    st.workers.poll(|| {});
+    settle(&mut st.workers);
+    assert!(st.workers.usage.of(st.workers.selected_job().unwrap()).unwrap().change.is_empty());
 }
 
 #[test]
@@ -694,6 +730,7 @@ fn worker_usage_shots() {
             ("job_u1_4-fix-the-last-test", "reused"),
             ("job_u1_3-fix-the-findings", "middle"),
             ("job_u1_5-other-kind", "no-counts"),
+            ("job_u1_1-build-the-cache", "reviewed"),
         ] {
             st.workers.poll(|| {});
             settle(&mut st.workers);

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use super::branch::{self, Branch};
+use super::reviews::{self, Change};
 use super::usage::{Meter, Tokens, Usage};
 use super::{Job, State};
 use crate::sessions::folder_key;
@@ -86,16 +87,20 @@ pub fn path(roots: &Roots) -> PathBuf {
     roots.config_file().with_file_name("worker-usage.json")
 }
 
-/// Reads the records; none when the file does not exist. A damaged file is an error, so that it is
-/// never written over.
-fn load(path: &Path) -> Result<Records, Refusal> {
+/// Reads one of Switch's own files; `None` when it does not exist. A damaged file is an error, so
+/// that it is never written over.
+pub(super) fn read_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, Refusal> {
     crate::util::regular_target(path)?;
     let bytes = match crate::read_bounded(path, crate::APP_FILE_LIMIT) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Records::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(crate::util::io_refusal("read", path, &e)),
     };
-    let file: File = serde_json::from_slice(&bytes).map_err(|e| crate::util::io_refusal("decode", path, &e))?;
+    serde_json::from_slice(&bytes).map(Some).map_err(|e| crate::util::io_refusal("decode", path, &e))
+}
+
+fn load(path: &Path) -> Result<Records, Refusal> {
+    let Some(file) = read_file::<File>(path)? else { return Ok(Records::new()) };
     if file.version != 1 {
         return Err(Refusal::Io(format!("The structure of {} is not recognized.", path.display())));
     }
@@ -216,6 +221,8 @@ pub struct Facts {
     pub reading: bool,
     /// The job still runs, or waits to.
     pub live: bool,
+    /// The change it made or reviewed, and what the reviews of it found.
+    pub change: Change,
 }
 
 /// Reads and keeps what jobs used. Held by one thread at a time.
@@ -231,11 +238,14 @@ pub struct Book {
     meters: HashMap<Key, Meter>,
     /// Jobs whose branch cannot be known.
     no_branch: HashSet<Key>,
+    reviews: reviews::Store,
 }
 
 impl Book {
     pub fn new(path: Option<PathBuf>) -> Self {
-        Self { path, ..Self::default() }
+        // The findings lie beside the numbers: this file holds nothing of what was said.
+        let reviews = path.as_ref().map(|p| p.with_file_name("worker-reviews.json"));
+        Self { path, reviews: reviews::Store::new(reviews), ..Self::default() }
     }
 
     /// Reads on for at most about `budget`: the selected job first, then its session's jobs, then
@@ -243,6 +253,7 @@ impl Book {
     pub fn refresh(&mut self, jobs: &[Job], selected: &Key, budget: Duration) -> (Option<Facts>, bool) {
         let from = Instant::now();
         self.load();
+        self.reviews.refresh(jobs);
         let by_key: BTreeMap<Key, &Job> = jobs.iter().map(|j| (key(&j.dir, &j.id), j)).collect();
         let mut more = false;
         for (key, job) in &by_key {
@@ -407,6 +418,9 @@ impl Book {
             .as_ref()
             .and_then(|b| b.name.clone())
             .map(|name| (name, Totals::of(self.records.iter().filter(|(k, r)| *k == key || on_branch(job, r)))));
+        let change = self.reviews.change_id(key);
+        let builder = self.records.iter().find(|((_, id), _)| reviews::change_of(id) == change);
+        let builder = builder.and_then(|(_, r)| r.session.as_deref());
         Some(Facts {
             key: key.clone(),
             job: job.clone(),
@@ -416,6 +430,7 @@ impl Book {
             large: if reading { None } else { self.large(job) },
             reading,
             live,
+            change: self.reviews.change(&change, builder),
         })
     }
 

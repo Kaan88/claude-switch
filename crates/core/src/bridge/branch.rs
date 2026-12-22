@@ -86,6 +86,13 @@ pub fn at(folder: &Path, at_s: u64) -> Option<Branch> {
     Some(Branch { repo: crate::sessions::folder_key(&repository.common), name, created_s })
 }
 
+/// The commit `folder`'s checkout is at, by its log of `HEAD`.
+pub fn head_commit(folder: &Path) -> Option<String> {
+    let log = crate::grouping::repository(folder)?.head_log(16 * 1024)?;
+    let sha = log.lines().next_back()?.split(' ').nth(1)?;
+    is_commit(sha).then(|| sha.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,6 +146,8 @@ mod tests {
         let main = at(&dir.0.join("repo"), 2_000).unwrap();
         assert_eq!((main.repo == feat.repo, main.name.as_deref()), (true, Some("main")));
         assert!(!main.same(2_000, &feat, 2_000));
+        assert_eq!(head_commit(&dir.0.join("w/src")).as_deref(), Some(A));
+        assert_eq!(head_commit(&dir.0), None);
         assert_eq!(at(&dir.0, 2_000), None, "no repository");
 
         let earlier = Branch { created_s: Some(10), ..feat.clone() };

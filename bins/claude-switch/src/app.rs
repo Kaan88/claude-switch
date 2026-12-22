@@ -169,7 +169,9 @@ impl AppState {
             | Target::WorkerCancel
             | Target::WorkerCopy
             | Target::WorkerContinue
-            | Target::WorkerFresh => self.workers_activate(t),
+            | Target::WorkerFresh
+            | Target::WorkerReview
+            | Target::WorkerCheck => self.workers_activate(t),
             Target::RestoreTabs => self.begin_tab_restore(now),
             Target::RestoreOpenCode { chat } => self.restore_with_opencode(now, chat),
             Target::DismissTabs => self.dismiss_tab_restore(),

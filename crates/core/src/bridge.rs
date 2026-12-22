@@ -24,6 +24,7 @@ pub mod folders;
 pub mod ledger;
 pub mod log;
 pub mod process;
+pub mod reviews;
 pub mod usage;
 
 use std::collections::HashMap;
@@ -178,6 +179,8 @@ pub struct Job {
     pub saved_ms: u64,
     /// The job's event stream: `<id>.jsonl` beside the state, never a path the file names.
     pub log: PathBuf,
+    /// The list of findings its reply ends with, when it reviewed a change.
+    pub review: Option<std::sync::Arc<reviews::Review>>,
 }
 
 impl Job {
@@ -222,8 +225,10 @@ impl Job {
         let ms = |key: &str| v.get(key).and_then(Value::as_u64).filter(|&t| t > 0);
         let pid = |key: &str| v.get(key).and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok()).filter(|&p| p > 0);
         let text = |key: &str| str_field(&v, key).map(|s| plain(s, 200)).filter(|s| !s.is_empty());
+        let state = State::parse(str_field(&v, "status").unwrap_or(""));
         Some(Self {
             id: id.to_owned(),
+            review: reviews::in_reply(str_field(&v, "reply"), &state),
             label: text("label"),
             worker: text("worker"),
             model: text("model"),
@@ -232,7 +237,7 @@ impl Job {
             directory: str_field(&v, "directory").map(|s| PathBuf::from(plain(s, MAX_PATH))).unwrap_or_default(),
             session: text("session"),
             dir: dir.to_path_buf(),
-            state: State::parse(str_field(&v, "status").unwrap_or("")),
+            state,
             owner_gone: false,
             started_ms: ms("started").unwrap_or(saved_ms),
             running_ms: ms("running"),
