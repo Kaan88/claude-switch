@@ -2890,7 +2890,6 @@ fn cause_d_old_config_with_mixed_rules_disables_uncertain_without_deleting_or_to
 
     let tab_id = st.open_native_session_sync(&folder_a, id_a.into(), Some("test-model".into())).unwrap();
     st.set_native_mode(tab_id, NativeMode::Ask);
-    st.set_native_mode(tab_id, NativeMode::Ask);
 
     // 1. ALL 5 rules are STILL present (NONE deleted!).
     assert_eq!(st.config.native_agent.rules.len(), 5, "no legacy rule may be deleted");
@@ -3568,7 +3567,6 @@ fn step4_blocker7_legacy_rule_without_folder_id_asks_once_and_stores_identity_on
 
     let tab_id = st.open_native_session_sync(&proj, id.into(), Some("test-model".into())).unwrap();
     st.set_native_mode(tab_id, NativeMode::Ask);
-    st.set_native_mode(tab_id, NativeMode::Ask);
     let native = st.tabs.get(tab_id).unwrap().native.clone().unwrap();
     let before = st.native_rules(&proj, &native);
     assert!(
@@ -3783,7 +3781,6 @@ fn r4_b1_worker_reopened_session_shares_rules_revokes_grant_and_releases_waiting
 
     // 2. Reopen through the real worker path (`open_native_session_sync` -> `start_native_open_job`).
     let tab_id = st.open_native_session_sync(&project, id.into(), Some("test-model".into())).unwrap();
-    st.set_native_mode(tab_id, NativeMode::Ask);
     st.set_native_mode(tab_id, NativeMode::Ask);
     let session = st.native_session(tab_id).expect("live session");
     assert!(
@@ -5206,4 +5203,189 @@ fn r6_point3_closed_placeholder_drops_held_result_second_open_never_focuses_clos
     assert_eq!(held_drafts[0].text.full, "Second distinct draft");
     let opened_id = opened.id;
     st.close_tab_now(opened_id);
+}
+
+/// A conversation whose last command still waits for the user, as Switch left it in `mode`, and
+/// what the window that comes next finds. Gives the saved row, without a mode when `old`.
+fn left_waiting(
+    name: &str,
+    mode: NativeMode,
+    old: bool,
+) -> (crate::testing::Scratch, AppState, PathBuf, claude_switch_agent::fake::FakeModel, String) {
+    use claude_switch_agent::fake::{self, Call, FakeModel, Tokens};
+    let (scratch, roots, mut st) = real_app(name);
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[
+                Call("old1", "Write", serde_json::json!({"file_path": "ran.txt", "content": "ran"})),
+                Call("old2", "Bash", serde_json::json!({"command": "echo ran > command.txt"})),
+            ],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Went on."], &[], Tokens::default()),
+    ]);
+    st.config.native_agent.endpoints.push(config::Endpoint {
+        name: "GW".into(),
+        base_url: format!("{}/v1", model.url),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "test-model".into(), ..Default::default() }],
+        ..Default::default()
+    });
+    let tab = st.open_native_agent_tab(&project, None, None).unwrap();
+    st.set_native_mode(tab, NativeMode::Ask);
+    let ready = Instant::now() + Duration::from_secs(20);
+    while st.native_session(tab).is_none() {
+        assert!(Instant::now() < ready);
+        settle_window(&mut st, Duration::from_millis(20));
+    }
+    let session = st.native_session(tab).unwrap();
+    session.send("Go");
+    while !session.is_asking() {
+        assert!(Instant::now() < ready);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(session);
+    st.set_native_mode(tab, mode);
+    let id = st.tabs.get(tab).unwrap().native.as_ref().unwrap().session.clone();
+    let mut row = crate::resume_tabs::saved_text(&st.tabs);
+    st.close_tab_now(tab);
+    if old {
+        row = row.replace(&format!(r#""mode":"{}""#, mode.name()), r#""older":true"#);
+        assert!(row.contains("older"), "{row}");
+        assert!(st.marks.set_native_mode(&id, serde_json::Value::Null));
+    }
+    st.save_marks();
+    config::save(&roots, &st.config).unwrap();
+    // The next start of Switch.
+    let mut next = AppState::new(Source::Real(roots), Some(false), Default::default());
+    next.config.show_opencode_sessions = false;
+    rescan(&mut next);
+    (scratch, next, project, model, row)
+}
+
+/// What the window does by itself for `time`.
+fn settle_window(st: &mut AppState, time: Duration) {
+    let end = Instant::now() + time;
+    while Instant::now() < end {
+        st.drain_opencode_chats(Instant::now());
+        st.check_native_points(Instant::now());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Draws the tab's pane, as the window does for the tab on show.
+fn show_pane(st: &mut AppState, tab: u64) {
+    let pal = *st.pal();
+    let scheme = crate::termtheme::scheme("auto", &pal);
+    let ctx = crate::opencode_chat_tab::DrawCtx {
+        now: Instant::now(),
+        mouse: (-1., -1.),
+        focused: true,
+        usage_open: false,
+        motion: false,
+        blink: None,
+        diff: crate::view::look::Diff::from_ansi(&scheme.ansi),
+        scheme,
+        reading: Default::default(),
+        high_contrast: false,
+    };
+    let (mut bmp, mut gfx) = (Bitmap::new(900, 700), Gfx::new());
+    let mut painter = Painter::new(&mut bmp, &mut gfx, 1.);
+    let pane = st.tabs.get_mut(tab).unwrap().opencode_chat.as_mut().unwrap();
+    pane.draw(&mut painter, &pal, Rect::new(0., 0., 900., 700.), ctx);
+}
+
+fn assert_nothing_ran(project: &Path, model: &claude_switch_agent::fake::FakeModel, when: &str) {
+    assert!(!project.join("ran.txt").exists() && !project.join("command.txt").exists(), "a call ran {when}");
+    assert_eq!(model.model_requests().len(), 1, "a request was sent {when}");
+}
+
+/// Calls that waited when Switch ended wait again, although the tab comes back in Open: through the
+/// opening, in a hidden tab, once it is shown, and when something about another tab changes.
+#[test]
+fn a_waiting_call_that_came_back_in_open_waits_for_the_user() {
+    for from_list in [false, true] {
+        let (_scratch, mut st, project, model, row) = left_waiting("cs-open-came-back", NativeMode::Ask, true);
+        let id = crate::resume_tabs::native_rows(&row)[0].2.session.clone();
+        if from_list {
+            st.open_native_session_sync(&project, id.clone(), Some("test-model".into())).unwrap();
+        } else {
+            crate::resume_tabs::restore_native_rows(&mut st, &row);
+        }
+        let tab = st.native_tab_of(&id).expect("the tab is back").id;
+        assert_eq!(st.tabs.get(tab).unwrap().native.as_ref().unwrap().mode, NativeMode::Open);
+        let session = st.native_session(tab).unwrap();
+        settle_window(&mut st, Duration::from_millis(400));
+        assert_nothing_ran(&project, &model, "in the hidden tab");
+        assert_eq!(session.answer_by("old1"), Some(claude_switch_agent::AnswerBy::OnceShown));
+
+        show_pane(&mut st, tab);
+        settle_window(&mut st, Duration::from_millis(300));
+        assert!(matches!(session.answer_by("old1"), Some(claude_switch_agent::AnswerBy::At(_))), "its time runs");
+        // A rule saved elsewhere, or Open picked where it is Open already.
+        st.sync_native_rules(crate::native_chat_tab::RulesFrom::Settings);
+        st.set_native_mode(tab, NativeMode::Open);
+        settle_window(&mut st, Duration::from_millis(300));
+        assert_nothing_ran(&project, &model, "in the tab on show");
+        assert!(session.is_asking());
+
+        if from_list {
+            // Nobody comes: declined, not run.
+            assert_eq!(session.expire_asks(Instant::now() + claude_switch_agent::ANSWER_WITHIN), 2);
+        } else {
+            // The user's own change of mode allows them.
+            st.set_native_mode(tab, NativeMode::Ask);
+            settle_window(&mut st, Duration::from_millis(100));
+            assert_nothing_ran(&project, &model, "in Ask");
+            st.set_native_mode(tab, NativeMode::Open);
+        }
+        let end = Instant::now() + Duration::from_secs(30);
+        while model.model_requests().len() < 2 || session.is_running() {
+            assert!(Instant::now() < end, "the turn did not go on");
+            settle_window(&mut st, Duration::from_millis(20));
+        }
+        for file in ["ran.txt", "command.txt"] {
+            assert_eq!(project.join(file).exists(), !from_list, "{file}");
+        }
+        drop(session);
+        st.close_tab_now(tab);
+    }
+}
+
+/// The mode is kept with the session: opened from the list, handed over or moved, a chat never
+/// comes out more open than the user left it.
+#[test]
+fn a_native_session_keeps_its_mode_without_its_tab() {
+    for mode in [NativeMode::Ask, NativeMode::Edits, NativeMode::Open] {
+        let (scratch, mut st, project, _model, row) = left_waiting("cs-mode-kept", mode, false);
+        let id = crate::resume_tabs::native_rows(&row)[0].2.session.clone();
+        let mode_of = |st: &AppState, tab: u64| st.tabs.get(tab).unwrap().native.as_ref().unwrap().mode;
+        let tab = st.open_native_session_sync(&project, id.clone(), Some("test-model".into())).unwrap();
+        assert_eq!(mode_of(&st, tab), mode, "opened from the list");
+        assert_eq!(st.config.native_agent.open_notice, None, "a known mode needs no notice");
+
+        // A handover from the open tab, and from the closed one.
+        let source = st.sessions[st.by_id[&id]].clone();
+        for open in [true, false] {
+            if !open {
+                st.close_tab_now(tab);
+            }
+            let target = Some(("GW".to_owned(), "test-model".to_owned()));
+            let next = st.continue_in_native_target(&source, "Go on.", target, None, None).unwrap();
+            assert_eq!(mode_of(&st, next), mode, "handed over, open: {open}");
+            st.close_tab_now(next);
+        }
+
+        // Another folder: what was for the first one stays there.
+        let other = scratch.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        st.move_closed_native_session(Instant::now(), &id, &other);
+        st.drain_native_open_jobs();
+        let moved = st.native_tab_of(&id).expect("moved").id;
+        assert_eq!(mode_of(&st, moved), mode.in_another_folder());
+        st.close_tab_now(moved);
+    }
 }

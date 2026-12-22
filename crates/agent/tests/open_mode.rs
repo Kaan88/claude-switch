@@ -14,6 +14,13 @@ use claude_switch_agent::{Answer, Config, Event, Format, Secret, Session};
 use oi_kit_provider_types::conversation::Conversation;
 use serde_json::{Value, json};
 
+/// One test at a time: a server or a git that one starts can inherit the output pipe of a command
+/// another has just started, which then seems not to end.
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn open_rules() -> Rules {
     let mut rules = Rules::default();
     rules.open = true;
@@ -21,6 +28,29 @@ fn open_rules() -> Rules {
 }
 
 fn session(model: &FakeModel, cwd: &Path, rules: Rules) -> (Session, mpsc::Receiver<()>) {
+    session_with(model, cwd, rules, |_| {})
+}
+
+type Opened = (Session, mpsc::Receiver<()>);
+
+fn session_with(model: &FakeModel, cwd: &Path, rules: Rules, set: impl FnOnce(&mut Config)) -> Opened {
+    let (config, wake, rx) = config(model, cwd, rules, set);
+    (Session::open("s", config, Conversation::empty(), wake).unwrap(), rx)
+}
+
+fn open_file(model: &FakeModel, cwd: &Path, file: &Path, set: impl FnOnce(&mut Config)) -> Opened {
+    let (config, wake, rx) = config(model, cwd, Rules::default(), set);
+    (Session::open_file("s", config, file, wake).unwrap(), rx)
+}
+
+type Wake = Arc<dyn Fn() + Send + Sync>;
+
+fn config(
+    model: &FakeModel,
+    cwd: &Path,
+    rules: Rules,
+    set: impl FnOnce(&mut Config),
+) -> (Config, Wake, mpsc::Receiver<()>) {
     let (tx, rx) = mpsc::channel();
     let tx = std::sync::Mutex::new(tx);
     let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
@@ -32,7 +62,8 @@ fn session(model: &FakeModel, cwd: &Path, rules: Rules) -> (Session, mpsc::Recei
     let wake = Arc::new(move || {
         let _ = tx.lock().unwrap().send(());
     });
-    (Session::open("s", config, Conversation::empty(), wake).unwrap(), rx)
+    set(&mut config);
+    (config, wake, rx)
 }
 
 fn settle(s: &Session, wake: &mpsc::Receiver<()>) -> Vec<Event> {
@@ -88,6 +119,7 @@ fn result<'a>(events: &'a [Event], call: &str) -> (&'a str, bool) {
 
 #[test]
 fn open_asks_only_for_file_tools_on_env_files_and_private_places() {
+    let _alone = alone();
     let dir = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     let own = home.path().join("switch");
@@ -144,6 +176,7 @@ fn open_asks_only_for_file_tools_on_env_files_and_private_places() {
 
 #[test]
 fn open_runs_a_whole_turn_unasked_and_past_the_checks_at_launch() {
+    let _alone = alone();
     let dir = tempfile::tempdir().unwrap();
     let elsewhere = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join(".git")).unwrap();
@@ -173,6 +206,7 @@ fn open_runs_a_whole_turn_unasked_and_past_the_checks_at_launch() {
 /// Calls of one reply were let through in Open, and the tab leaves it before they start.
 #[test]
 fn leaving_open_holds_for_calls_that_have_not_started() {
+    let _alone = alone();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(".env"), "A=1").unwrap();
     let model = FakeModel::start(vec![
@@ -202,6 +236,7 @@ fn leaving_open_holds_for_calls_that_have_not_started() {
 /// Cards that wait when the tab goes over to Open settle by the rule; the question stays.
 #[test]
 fn going_open_settles_the_cards_it_allows() {
+    let _alone = alone();
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("build")).unwrap();
     let question = json!({"questions": [{"question": "Which?", "header": "Q", "multiSelect": false,
@@ -236,6 +271,7 @@ fn going_open_settles_the_cards_it_allows() {
 
 #[test]
 fn a_subagent_runs_by_its_tabs_mode_as_it_is_now() {
+    let _alone = alone();
     let dir = tempfile::tempdir().unwrap();
     let model = FakeModel::start(vec![
         calls(&[Call("t1", "Task", json!({"description": "Do", "prompt": "Do it"}))]),
@@ -250,4 +286,112 @@ fn a_subagent_runs_by_its_tabs_mode_as_it_is_now() {
     assert!(dir.path().join("child.txt").exists());
     let child = s.child(&s.children()[0].id).unwrap();
     assert!(Arc::ptr_eq(child.rules(), s.rules()), "a later change reaches it too");
+}
+
+/// Switch's settings folder holds its keys: refused at once, in every mode, and also where the user
+/// said yes on a card that came from before.
+#[test]
+fn no_file_tool_touches_the_settings_folder() {
+    let _alone = alone();
+    let dir = tempfile::tempdir().unwrap();
+    let own = tempfile::tempdir().unwrap();
+    let keys = own.path().join("keys.txt");
+    std::fs::write(&keys, "KEY=1").unwrap();
+    let path = keys.to_str().unwrap();
+    for rules in [Rules::default(), open_rules()] {
+        let model = FakeModel::start(vec![
+            calls(&[
+                Call("r", "Read", json!({"file_path": path})),
+                Call("g", "Grep", json!({"pattern": "KEY", "path": own.path().to_str().unwrap()})),
+                Call("l", "Glob", json!({"pattern": "*", "path": own.path().to_str().unwrap()})),
+                Call("w", "Write", json!({"file_path": path, "content": "x"})),
+                Call("e", "Edit", json!({"file_path": path, "old_string": "1", "new_string": "2"})),
+            ]),
+            says("Done."),
+        ]);
+        let (s, wake) = session_with(&model, dir.path(), rules, |c| c.private_folders = vec![own.path().to_owned()]);
+        s.send("go");
+        let events = settle(&s, &wake);
+        assert!(asks(&events).is_empty(), "{events:?}");
+        for call in ["r", "g", "l", "w", "e"] {
+            let (text, failed) = result(&events, call);
+            assert!(failed && text.contains("settings folder"), "{call}: {text}");
+        }
+    }
+    // The card came up where the folder was not known as Switch's own.
+    let model = FakeModel::start(vec![
+        calls(&[Call(
+            "w",
+            "Write",
+            json!({"file_path": own.path().join("new.txt").to_str().unwrap(), "content": "x"}),
+        )]),
+        says("Done."),
+    ]);
+    let file = dir.path().join("s.jsonl");
+    let at = |c: &mut Config| c.load_instructions = false;
+    let (s, wake) = open_file(&model, dir.path(), &file, at);
+    s.send("go");
+    assert_eq!(asks(&settle(&s, &wake)), ["w"]);
+    s.close();
+    drop(s);
+    let (s, wake) = open_file(&model, dir.path(), &file, |c| c.private_folders = vec![own.path().to_owned()]);
+    assert_eq!(asks(&settle(&s, &wake)), ["w"]);
+    s.answer("w", Answer::Once);
+    let events = settle(&s, &wake);
+    assert!(result(&events, "w").1);
+    assert_eq!(std::fs::read_to_string(&keys).unwrap(), "KEY=1");
+    assert!(!own.path().join("new.txt").exists());
+}
+
+/// The everyday case: a subagent works in a git worktree beside the chat's folder. It writes, edits,
+/// runs commands and commits, and nothing asks.
+#[test]
+fn a_subagent_works_and_commits_in_a_worktree_outside_the_folder() {
+    let _alone = alone();
+    let root = tempfile::tempdir().unwrap();
+    let (repo, tree) = (root.path().join("repo"), root.path().join("tree"));
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |at: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "core.autocrlf=false"])
+            .args(args)
+            .current_dir(at)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["add", "a.txt"]);
+    git(&repo, &["commit", "-qm", "First"]);
+    git(&repo, &["worktree", "add", "-q", tree.to_str().unwrap()]);
+    let at = |name: &str| tree.join(name).to_str().unwrap().to_owned();
+    let run = |command: &str| bash(&format!("cd '{}'; {command}", tree.to_str().unwrap()));
+    let model = FakeModel::start(vec![
+        calls(&[Call("t1", "Task", json!({"description": "Do", "prompt": "Do it"}))]),
+        calls(&[
+            Call("c1", "Read", json!({"file_path": at("a.txt")})),
+            Call("c2", "Edit", json!({"file_path": at("a.txt"), "old_string": "one", "new_string": "two"})),
+            Call("c3", "Write", json!({"file_path": at("b.txt"), "content": "new\n"})),
+        ]),
+        calls(&[Call("c4", "Bash", run("git status --short; git add a.txt b.txt"))]),
+        calls(&[Call("c5", "Bash", run("git -c user.name=T -c user.email=t@example.com commit -qm 'Second'"))]),
+        says("Committed."),
+        says("Done."),
+    ]);
+    let (s, wake) = session(&model, &repo, open_rules());
+    s.send("go");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut events = Vec::new();
+    while !events.iter().any(|e| matches!(e, Event::Idle(_))) {
+        assert!(Instant::now() < deadline, "{events:?}");
+        assert!(s.children().iter().all(|c| c.asks.is_empty()), "a card: {:?}", s.children());
+        let _ = wake.recv_timeout(Duration::from_millis(20));
+        events.extend(s.drain());
+    }
+    assert!(asks(&events).is_empty() && !result(&events, "t1").1, "{events:?}");
+    assert_eq!(git(&tree, &["log", "--format=%s"]), "Second\nFirst\n");
+    assert_eq!(git(&tree, &["show", "HEAD:a.txt"]), "two\n");
+    assert_eq!(git(&tree, &["status", "--short"]), "");
 }

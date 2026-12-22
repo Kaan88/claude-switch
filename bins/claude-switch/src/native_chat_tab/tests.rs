@@ -651,7 +651,6 @@ fn tab_with_unsaved_result_then(replies: Vec<fake::Reply>) -> (AppState, u64, Pa
     let provider = crate::opencode_chat::new_session_id();
     let (mut st, id, path) = tab_with_endpoint("flush", Endpoint { name: provider.clone(), ..endpoint(&model.url) });
     st.set_native_mode(id, NativeMode::Ask);
-    st.set_native_mode(id, NativeMode::Ask);
     let session = st.native_session(id).unwrap();
     session.send("Run the command.");
     wait(&mut st, "the permission request", |_| session.is_asking());
@@ -782,7 +781,6 @@ fn a_summary_after_a_changed_key_gets_the_outside_evidence_only() {
     // SAFETY: only this test's endpoint reads this variable.
     unsafe { std::env::set_var(VAR, "first-fixture-key") };
     let (mut st, id, _path) = tab_with_endpoint("changed-key", on);
-    st.set_native_mode(id, NativeMode::Ask);
     st.set_native_mode(id, NativeMode::Ask);
     let session = st.native_session(id).unwrap();
     session.send("Run the command.");
@@ -1017,7 +1015,6 @@ fn a_question_marks_the_tab_and_its_seen_mark_is_kept_over_a_restart() {
     )]);
     let (mut st, id, _) = tab_with_history("asks", &model);
     st.set_native_mode(id, NativeMode::Ask);
-    st.set_native_mode(id, NativeMode::Ask);
     // A turn that stops at a question, written to the tab's history file.
     {
         let s = live_session(&st, id);
@@ -1173,6 +1170,9 @@ fn saved_tabs_from_before_the_modes_open_in_open_and_say_so_once() {
     let old = saved.replace(r#""mode":"edits""#, r#""older":true"#);
     assert_ne!(old, saved);
     st.close_tab_now(id);
+    // A Switch from before the modes kept none with the session either.
+    let session = crate::resume_tabs::native_rows(&saved)[0].2.session.clone();
+    assert!(st.marks.set_native_mode(&session, serde_json::Value::Null));
 
     let restore = |st: &mut AppState, text: &str| {
         crate::resume_tabs::restore_native_rows(st, text);
@@ -1182,10 +1182,25 @@ fn saved_tabs_from_before_the_modes_open_in_open_and_say_so_once() {
     };
     let (id, mode) = restore(&mut st, &old);
     assert_eq!(mode, NativeMode::Open);
-    let said = st.info.take().expect("the notice").message().to_string();
+    let said = st.info.as_ref().expect("the notice").message().to_string();
     assert!(said.contains("deletes and force pushes") && said.contains("pick Ask"), "{said}");
+    // Told means closed by the user: a launch that clears it or another message brings it back.
+    let shown = |st: &AppState| st.info.as_ref().is_some_and(|bar| bar.title() == mode::OPEN_NOTICE_TITLE);
+    st.info = None;
+    st.check_native_points(Instant::now());
+    assert!(shown(&st));
+    st.error("Something else", "failed".into());
+    st.check_native_points(Instant::now());
+    assert!(!shown(&st));
+    st.close_info();
+    st.check_native_points(Instant::now());
+    assert!(shown(&st), "closing the other message is not closing this one");
+    // Kept in Settings, so it is said again after a restart.
+    assert_eq!(st.config.native_agent.open_notice, Some(true));
+    st.close_info();
     st.check_native_points(Instant::now());
     assert!(st.info.is_none(), "said once");
+    assert_eq!(st.config.native_agent.open_notice, Some(false));
     st.set_native_mode(id, NativeMode::Ask);
     let saved = crate::resume_tabs::saved_text(&st.tabs);
     st.close_tab_now(id);
@@ -1217,7 +1232,7 @@ fn native_mode_shots() {
             menu.draw(&mut mdshared_ui::gfx::Painter::new(&mut bmp, &mut gfx, 1.), &pal, width, 900.);
             bmp.write_png(&dir.join(format!("native-mode-menu-{theme}-{size}.png"))).unwrap();
             st.menu = None;
-            st.native_open_notice = true;
+            st.config.native_agent.open_notice = Some(true);
             st.say_open_mode();
             let bmp = settled_at(&mut st, Instant::now(), size_of);
             bmp.write_png(&dir.join(format!("native-mode-notice-{theme}-{size}.png"))).unwrap();
@@ -1236,7 +1251,6 @@ fn native_switch_resumes_the_waiting_call_and_covers_the_next_call() {
         fake::anthropic_turn(&["Done."], &[], Tokens::default()),
     ]);
     let (mut st, id, _) = tab_with_history("live-rules", &model);
-    st.set_native_mode(id, NativeMode::Ask);
     st.set_native_mode(id, NativeMode::Ask);
     let session = live_session(&st, id);
     std::fs::create_dir_all(session.cwd().join("sub")).unwrap();
@@ -1267,8 +1281,6 @@ fn always_is_kept_for_the_folder_and_reaches_its_other_tabs() {
     let b = st.open_native_agent_tab(&dir, None, None).unwrap();
     st.set_native_mode(a, NativeMode::Ask);
     st.set_native_mode(b, NativeMode::Ask);
-    st.set_native_mode(a, NativeMode::Ask);
-    st.set_native_mode(b, NativeMode::Ask);
     assert_ne!(a, b);
     let build = serde_json::json!({"command": "cargo build --release"});
     let allows = |st: &AppState, id: u64, name: &str, input: &serde_json::Value| {
@@ -1296,7 +1308,6 @@ fn always_is_kept_for_the_folder_and_reaches_its_other_tabs() {
     let elsewhere = folder("always-elsewhere");
     let c = st.open_native_agent_tab(&elsewhere, None, None).unwrap();
     st.set_native_mode(c, NativeMode::Ask);
-    st.set_native_mode(c, NativeMode::Ask);
     assert!(!st.native_lives[&c].rules.read().unwrap().allows(&elsewhere, Shell::here(), "Bash", &build));
 
     let tool = "mcp__browse__click";
@@ -1320,7 +1331,7 @@ fn always_is_kept_for_the_folder_and_reaches_its_other_tabs() {
 
     // A rule removed in Settings leaves the open tabs at once.
     st.config.native_agent.rules.clear();
-    st.sync_native_rules();
+    st.sync_native_rules(RulesFrom::Settings);
     assert!(!allows(&st, b, "Bash", &build));
     assert!(allows(&st, a, "Write", &edit), "the switch stays");
 
@@ -1335,7 +1346,7 @@ fn always_is_kept_for_the_folder_and_reaches_its_other_tabs() {
         finish_auto_check(&mut st);
         st.toggle_native_network(b);
         assert!(allows(&st, b, "Bash", &anything) && !allows(&st, a, "Bash", &anything));
-        st.sync_native_rules();
+        st.sync_native_rules(RulesFrom::Settings);
         assert!(allows(&st, b, "Bash", &anything), "a Settings change keeps auto mode");
         assert!(st.native_lives[&b].rules.read().unwrap().auto_network);
         let text = crate::resume_tabs::saved_text(&st.tabs);
@@ -3229,7 +3240,6 @@ fn a_worker_keeps_its_bridge_through_the_window_handover() {
         });
         let id = st.open_native_agent_tab(&dir, None, None).unwrap();
         st.set_native_mode(id, NativeMode::Ask);
-        st.set_native_mode(id, NativeMode::Ask);
         opened(&mut st, id);
         let old = st.native_session(id).unwrap();
         old.send("Start.");
@@ -3443,7 +3453,7 @@ fn outside_sandbox_rules_save_separately_sync_across_tabs_and_remove_cleanly() {
 
     // Removing the rule in Settings revokes it across open tabs at once.
     st.config.native_agent.outside_sandbox_rules.clear();
-    st.sync_native_rules();
+    st.sync_native_rules(RulesFrom::Settings);
     assert!(!st.native_lives[&b].rules.read().unwrap().allows(&dir, Shell::here(), "Bash", &win_ci));
 }
 

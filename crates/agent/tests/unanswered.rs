@@ -271,3 +271,55 @@ fn the_timer_settles_a_card_by_itself() {
     let events = until(&s, &wake, idle);
     assert!(was_unanswered(result(&events, "b1").0).is_some());
 }
+
+/// While a subagent's card is up, the parent keeps what ended in the background for later. With the
+/// last card gone it hears at once, not only when the subagent ends.
+#[test]
+fn a_childs_last_card_going_lets_the_parent_hear_its_news() {
+    for expire in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (release, gate) = mpsc::channel();
+        let gate = std::sync::Mutex::new(Some(gate));
+        let model = FakeModel::start_dynamic(move |request| {
+            let body = request.json();
+            let text = body["messages"].to_string();
+            if body["system"].to_string().contains("You are a subagent") {
+                return match text.contains("tool_result") {
+                    false => calls(&[Call("c1", "Read", json!({"file_path": ".env"}))]),
+                    true => fake::Reply::Gate(gate.lock().unwrap().take().unwrap(), Box::new(says("Child done."))),
+                };
+            }
+            if text.contains("news-of-it") && text.contains("Waiting.") {
+                return says("Heard.");
+            }
+            if text.contains("tool_result") {
+                return says("Waiting.");
+            }
+            let slow = if cfg!(windows) { "Start-Sleep 1; 'news-' + 'of-it'" } else { "sleep 1; echo news-''of-it" };
+            calls(&[
+                Call("t1", "Task", json!({"description": "Do", "prompt": "Do it", "run_in_background": true})),
+                Call("b1", "Bash", json!({"command": slow, "run_in_background": true})),
+            ])
+        });
+        let (s, wake) = open_with(&model, dir.path(), |c| {
+            c.wake = true;
+            c.rules.write().unwrap().open = true;
+        });
+        s.send("go");
+        until(&s, &wake, idle);
+        until(&s, &wake, |_| s.shells().iter().any(|x| !x.is_call && x.ended.is_some()));
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(!s.drain().iter().any(|e| matches!(e, Event::Woke)), "the card holds it");
+        let id = s.children()[0].id.clone();
+        if expire {
+            assert_eq!(s.child(&id).unwrap().expire_asks(later()), 1);
+        } else {
+            assert!(s.answer_child_card(&id, "c1", None, Answer::Reject));
+        }
+        until(&s, &wake, |e| e.iter().any(|e| matches!(e, Event::Text { text, .. } if text.contains("Heard"))));
+        assert_eq!(s.children()[0].state, ChildState::Running, "it is still at work");
+        release.send(()).unwrap();
+        until(&s, &wake, |_| s.children()[0].state == ChildState::Done);
+        s.close();
+    }
+}

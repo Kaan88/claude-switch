@@ -1141,12 +1141,7 @@ fn native_of(row: &Value, files: &pictures::Files) -> Option<Entry> {
     let text = |key: &str| row[key].as_str().filter(|s| !s.is_empty() && s.len() <= 256).map(str::to_owned);
     let unresolved = row["unresolved"] == true;
     let saved_mode = row["mode"].as_str();
-    let mode = match saved_mode.map_or(NativeMode::NEW_TAB, NativeMode::from_name) {
-        // Windows requires a fresh choice in this run, even for a row
-        // saved by a different installation that supported a sandbox.
-        NativeMode::Sandbox if cfg!(windows) => NativeMode::Ask,
-        mode => mode,
-    };
+    let mode = saved_mode.map_or(NativeMode::NEW_TAB, NativeMode::saved);
     let native = if unresolved {
         crate::native_chat_tab::NativeTab {
             scheduled: None,
@@ -2975,9 +2970,8 @@ impl AppState {
         }
         let (draft, unsent) =
             item.opencode_chat.as_ref().map(|chat| (chat.draft.clone(), chat.unsent.clone())).unwrap_or_default();
-        match self.restore_native_via_resolver(item.clone(), native, draft, unsent) {
-            Ok(_) => self.native_open_notice |= item.native_upgraded,
-            Err(reason) => self.restore_native_failed(&item, &reason, false),
+        if let Err(reason) = self.restore_native_via_resolver(item.clone(), native, draft, unsent) {
+            self.restore_native_failed(&item, &reason, false);
         }
     }
 

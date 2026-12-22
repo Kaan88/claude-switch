@@ -456,6 +456,9 @@ pub struct NativeAgent {
     pub mcp: Vec<McpServer>,
     /// OpenCode's servers were read into `mcp` once; they are not read again.
     pub mcp_imported: bool,
+    /// The notice that native tabs went over to Open: `Some(true)` while it is still to be told,
+    /// `Some(false)` once the user closed it.
+    pub open_notice: Option<bool>,
     pub mcp_allowed: Vec<AllowedMcp>,
     /// This computer's opaque id for ChatGPT sign-in (never an email or a user id); made at the
     /// first sign-in and kept, so OpenAI sees one installation.
@@ -778,6 +781,7 @@ impl NativeAgent {
             auto_writable,
             mcp,
             mcp_imported: v["mcpImported"] == true,
+            open_notice: v["openNotice"].as_bool(),
             mcp_allowed,
             chatgpt_host_id,
             search,
@@ -948,7 +952,7 @@ impl NativeAgent {
         json!({
             "endpoints": endpoints, "rules": rules, "outsideSandboxRules": outside_rules,
             "autoWritable": self.auto_writable, "mcp": mcp,
-            "mcpImported": self.mcp_imported, "mcpAllowed": allowed, "chatgptHostId": self.chatgpt_host_id,
+            "mcpImported": self.mcp_imported, "openNotice": self.open_notice, "mcpAllowed": allowed, "chatgptHostId": self.chatgpt_host_id,
             "search": search, "searchDefault": self.search_default, "goalReviewer": self.goal_reviewer,
         })
     }

@@ -135,15 +135,18 @@ skills, and the tools of the tab's MCP servers.
   - **Open** (the default): everything runs without asking, in any folder and without a sandbox.
     That includes deletes, force pushes, `.git` and other protected files, WebFetch, WebSearch and
     MCP tools. Only the file tools still ask: Read, Grep, Write and Edit for `.env` files (not
-    `.env.example`), and these with Glob for credential and private folders. Read never opens
-    Switch's own settings folder, which holds its keys. Commands are not checked for any of this.
+    `.env.example`), and these with Glob for credential and private folders. In every mode, no file tool touches
+    Switch's own settings folder, which holds its keys; only its AGENTS.md and skills are open to
+    reading and to edits you approve. Commands are not checked for any of this.
   - **Ask**: Write, Edit, Bash, WebFetch, WebSearch and every MCP tool ask before they run, unless
     a saved rule covers the call.
   - **Edits**: as Ask, but Write and Edit run without asking inside the tab's folder.
   - **Sandbox**: auto mode, below, with network access as its option.
 
-  Native tabs saved before there were modes move to Open, which the window says once. A mode you
-  pick afterwards is kept with the tab. Moving a tab to another folder, or finding another folder
+  Native tabs saved before there were modes move to Open, which the window says until you close
+  the message. A mode you pick is kept with the conversation: opened again from the list, copied or
+  handed over to a new native session, it stays. A call that waited when Switch closed waits again, in Open too, until you
+  answer it or change the mode or a rule so that it is allowed. Moving a tab to another folder, or finding another folder
   at its path, sets Edits and Sandbox back to Ask. The headless agent has no modes and works as before.
 - **Unanswered cards.** A permission nobody answers for five minutes is declined, and the model is
   told that nobody was there, to take a safer route that needs no permission, and to say at the end

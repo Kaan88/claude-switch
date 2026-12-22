@@ -31,6 +31,9 @@ pub struct Policy {
     /// Where a call a rule allowed is noted (not commands, which have `bash`), so it is checked
     /// again before it runs: the rules may have changed meanwhile, or a path's links.
     pub folder_calls: Arc<Mutex<HashSet<String>>>,
+    /// The tools' own context, which knows Switch's settings folder: a file tool on it is refused
+    /// here, without a card. Where nobody answers, the call is declined as any other that asks.
+    pub(crate) own: Option<Arc<crate::tools::Context>>,
     /// Cached one-line ask reason per waiting call id, reused by the window without re-analyzing.
     pub reasons: Arc<Mutex<HashMap<String, String>>>,
     /// Nobody is there to ask: what would ask is declined here, in the same step, with this reason,
@@ -80,6 +83,13 @@ impl ToolApproval<Loaded> for Policy {
         }
         let mut decisions = Vec::with_capacity(requests.len());
         for r in requests {
+            if self.unattended.is_none()
+                && let (Some(cx), Ok(call)) = (&self.own, &r.tool_call)
+                && let Some(reason) = cx.refuses_own_folder(&call.name, call.arguments.as_ref())
+            {
+                decisions.push(ApprovalDecision::Deny { reason });
+                continue;
+            }
             let decision = match &r.tool_call {
                 Ok(call) if self.quiet.iter().any(|q| *q == call.name) => ApprovalDecision::Allow,
                 Ok(call) if matches!(call.name.as_ref(), "Read" | "Grep" | "Glob") => {
@@ -240,6 +250,7 @@ mod tests {
                 rules: rules.clone(),
                 bash: Arc::default(),
                 folder_calls: Arc::default(),
+                own: None,
                 reasons: Arc::default(),
                 servers: Vec::new(),
                 quiet: Vec::new(),

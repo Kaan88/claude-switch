@@ -371,6 +371,10 @@ struct State {
     /// When a card gives up waiting (`Config::answer_within`), by call. A card reopened from the
     /// file has none until it is shown.
     deadlines: HashMap<String, std::time::Instant>,
+    /// Of `asking`, the cards that came back with the conversation. What the rules allow anyway
+    /// does not release one: only the user does, or a rule the user changes since
+    /// ([`Session::rules_changed_by_user`]), or its time running out.
+    recovered: std::collections::HashSet<String>,
     /// Which timer watches `deadlines`: an older one ends by itself.
     answer_timer: u64,
     /// Background work that ends starts no turn until the user does something: after Stop, after a
@@ -1031,6 +1035,7 @@ impl Session {
         }
         state.asking = asks.iter().map(|a| a.id.clone()).collect();
         state.deadlines.clear();
+        state.recovered = state.asking.iter().cloned().collect();
         let cx = self.inner.tools.context();
         let mut records = std::mem::take(&mut *file.work.lock().unwrap());
         let known = records.len();
@@ -1273,7 +1278,12 @@ impl Session {
         if !asks.is_empty() && file.is_some() {
             events.uncounted.store(file.as_ref().map_or(0, |h| h.uncounted()), Ordering::Relaxed);
         }
-        let state = State { asking: asks.iter().map(|a| a.id.clone()).collect(), quiet: true, ..State::default() };
+        let state = State {
+            asking: asks.iter().map(|a| a.id.clone()).collect(),
+            recovered: asks.iter().map(|a| a.id.clone()).collect(),
+            quiet: true,
+            ..State::default()
+        };
         // Where nobody answers they stay unrun: the next message closes them.
         if config.unattended.is_none() {
             events.push(asks.into_iter().map(|a| Event::Ask { id: a.id, name: a.name, input: a.input }));
@@ -1312,6 +1322,14 @@ impl Session {
             calls,
             caller,
         });
+        if let Some(s) = &inner.subagents {
+            let this = Arc::downgrade(&inner);
+            s.set_settled(Arc::new(move || {
+                if let Some(inner) = this.upgrade() {
+                    inner.wake_soon();
+                }
+            }));
+        }
         if !inner.config.child {
             let this = Arc::downgrade(&inner);
             inner.tools.context().shells.set_notify(Arc::new(move || {
@@ -1790,6 +1808,7 @@ impl Session {
             queue: _,             // dropped: no turn is running / empty at rest
             asking,               // waited for: checked below
             deadlines: _,         // dropped: no call is asking
+            recovered: _,         // dropped: no call is asking
             answer_timer: _,      // dropped: the old session's timer ends when it closes
             quiet,                // carried: copied to replacement after adopt_running
             handing_over: _,      // waited for: window waits while live.writing()
@@ -2221,10 +2240,40 @@ impl Session {
         self.finish_card(id, self.bash_approval_label(id), Answer::Once, By::Rule, || {})
     }
 
+    /// Whether the waiting call `id` came back with the conversation.
+    pub fn is_recovered(&self, id: &str) -> bool {
+        self.inner.state.lock().unwrap().recovered.contains(id)
+    }
+
+    /// The user changed the mode or a rule, which were `before`: cards that came back with the
+    /// conversation and that only the change allows are released as any other
+    /// ([`Self::allow_pending_by_rule`]). One the rules allowed all along still waits.
+    pub fn rules_changed_by_user(&self, before: &crate::rules::Rules) {
+        let mut state = self.inner.state.lock().unwrap();
+        if state.recovered.is_empty() {
+            return;
+        }
+        let config = &self.inner.config;
+        let now = config.rules.read().unwrap().clone();
+        let servers: Vec<(&str, String)> =
+            config.mcp_servers.iter().map(|s| (s.name.as_str(), s.fingerprint())).collect();
+        for call in crate::approval::pending(&self.inner.store.snapshot()) {
+            let allows = |rules: &crate::rules::Rules| {
+                rules.allows_call(&config.cwd, &call.name, &call.input, servers.iter().map(|(s, fp)| (*s, fp.as_str())))
+            };
+            if state.recovered.contains(&call.id) && allows(&now) && !allows(before) {
+                state.recovered.remove(&call.id);
+            }
+        }
+    }
+
     fn finish_card(&self, id: &str, policy: Option<&str>, answer: Answer, by: By, on_answer: impl FnOnce()) -> bool {
         let by_rule = by == By::Rule;
         let mut state = self.inner.state.lock().unwrap();
         let Some(at) = state.asking.iter().position(|a| a == id) else { return false };
+        if by_rule && state.recovered.contains(id) {
+            return false;
+        }
         // The user may have come back to the card, or answered it, a moment before.
         if let By::Nobody(now) = by
             && state.deadlines.get(id).is_none_or(|due| *due > now)
@@ -3449,6 +3498,7 @@ impl Inner {
             servers: self.config.mcp_servers.iter().map(|s| (s.name.clone(), s.fingerprint())).collect(),
             bash: self.bash_approvals().clone(),
             folder_calls: self.tools.cx.folder_calls(),
+            own: Some(self.tools.cx.clone()),
             reasons: self.ask_reasons.clone(),
             unattended: self.config.unattended.clone(),
             declined: {
@@ -3575,6 +3625,7 @@ impl Inner {
                         return Some(End::Stopped);
                     }
                     state.asking = asks.iter().map(|a| a.id.clone()).collect();
+                    state.recovered.clear();
                     state.deadlines = self.deadlines(&state.asking, std::time::Instant::now());
                     state.running = false;
                     state.cancel = None;

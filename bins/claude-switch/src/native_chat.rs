@@ -511,6 +511,9 @@ struct Inner {
     ask_policy: std::collections::HashMap<(String, String), String>,
     /// Short one-line safety reason why a call still asks, keyed by `(session, call_id)`.
     ask_reason: std::collections::HashMap<(String, String), String>,
+    /// The rules as they were before the user's last click on a card changed them, until the next
+    /// drain looks at the cards that came back with the conversation.
+    rules_before: Mutex<Option<claude_switch_agent::rules::Rules>>,
     /// Last `LiveRules::version()` reflected in waiting cards' cached ask reasons.
     rules_version: u64,
     ask_revision: u64,
@@ -691,6 +694,7 @@ impl NativePort {
             ask_command_kinds: Default::default(),
             ask_policy: Default::default(),
             ask_reason: Default::default(),
+            rules_before: Mutex::default(),
             rules_version,
             ask_revision: 0,
             pictures: BTreeMap::new(),
@@ -1000,6 +1004,7 @@ impl Inner {
         if ask.save.is_empty() {
             return;
         }
+        *self.rules_before.lock().unwrap() = Some(self.session.rules().read().unwrap().clone());
         if outside {
             let mut saved = Vec::new();
             {
@@ -1093,6 +1098,7 @@ impl Inner {
     /// the live session rules immediately and records into `meter.session_only` so Settings syncs
     /// keep it for the rest of this session without persisting it to disk.
     fn for_session_non_bash(&self, ask: PermissionAsk) {
+        *self.rules_before.lock().unwrap() = Some(self.session.rules().read().unwrap().clone());
         let mut rules = self.session.rules().write().unwrap();
         let grant = match ask.native_scope {
             Some(NativeScope::WebFetch { domain }) => {
@@ -1138,6 +1144,15 @@ impl Inner {
                     form.subagent = subagent;
                     self.status.asks.push(Ask::Form(form));
                     self.forms.insert(key, questions);
+                    self.status_changed = true;
+                }
+                // One that came back with the conversation starts no turn by itself.
+                Err(e) if session == self.session.id() && self.session.is_recovered(&id) => {
+                    let mut form = form_ask(key.clone(), &[]);
+                    form.title = "The agent's questions could not be shown".into();
+                    form.description = e;
+                    self.status.asks.push(Ask::Form(form));
+                    self.forms.insert(key, Vec::new());
                     self.status_changed = true;
                 }
                 // Questions the form cannot show go back to the model as an error.
@@ -2239,6 +2254,9 @@ impl Inner {
         self.finish_picture_wait();
         for (e, loss) in self.session.drain_turns() {
             self.turn_event(e, loss);
+        }
+        if let Some(before) = self.rules_before.lock().unwrap().take() {
+            self.session.rules_changed_by_user(&before);
         }
         if !self.status.asks.is_empty() && self.meter.rules_changed.swap(false, std::sync::atomic::Ordering::AcqRel) {
             let keys: Vec<_> = self

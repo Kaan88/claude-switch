@@ -184,6 +184,8 @@ pub struct Subagents {
     place: tokio::sync::Notify,
     children: Mutex<Vec<Arc<Child>>>,
     notify: Mutex<Option<Notify>>,
+    /// Told when a child's last card went: the parent's automatic work waited for it.
+    settled: OnceLock<Notify>,
     /// Takes a child's events that belong in the parent's own stream.
     relay: OnceLock<Relay>,
     /// The agent files of the folder and the user, read when the session opens.
@@ -223,6 +225,7 @@ impl Subagents {
             place: tokio::sync::Notify::new(),
             children: Mutex::default(),
             notify: Mutex::default(),
+            settled: OnceLock::new(),
             relay: OnceLock::new(),
             agents,
         }
@@ -234,6 +237,26 @@ impl Subagents {
 
     pub(crate) fn set_notify(&self, notify: Notify) {
         *self.notify.lock().unwrap() = Some(notify);
+    }
+
+    pub(crate) fn set_settled(&self, settled: Notify) {
+        let _ = self.settled.set(settled);
+    }
+
+    /// Takes the card of `call` away; with the last one the child works on, and the parent hears.
+    fn card_gone(&self, child: &Child, call: &str) {
+        let last = {
+            let mut run = child.run.lock().unwrap();
+            let before = run.asks.len();
+            run.asks.retain(|a| a.id != call);
+            if run.asks.is_empty() && run.state == ChildState::Asking {
+                run.state = ChildState::Running;
+            }
+            before > 0 && run.asks.is_empty()
+        };
+        if last && let Some(settled) = self.settled.get() {
+            settled();
+        }
     }
 
     pub(crate) fn set_relay(&self, relay: Relay) {
@@ -322,13 +345,7 @@ impl Subagents {
         if !answer(session) {
             return false;
         }
-        {
-            let mut run = c.run.lock().unwrap();
-            run.asks.retain(|a| a.id != call);
-            if run.asks.is_empty() && run.state == ChildState::Asking {
-                run.state = ChildState::Running;
-            }
-        }
+        self.card_gone(&c, call);
         self.changed();
         true
     }
@@ -640,13 +657,7 @@ impl Subagents {
                         changed = true;
                     }
                     // Settled without this side: nobody answered the card in time.
-                    Event::ToolResult { id, .. } => {
-                        let mut run = child.run.lock().unwrap();
-                        run.asks.retain(|a| a.id != id);
-                        if run.asks.is_empty() && run.state == ChildState::Asking {
-                            run.state = ChildState::Running;
-                        }
-                    }
+                    Event::ToolResult { id, .. } => self.card_gone(child, &id),
                     Event::Idle(e) => end = Some(e),
                     Event::Declined { id, name, input, .. } => {
                         if let Some(relay) = self.relay.get() {

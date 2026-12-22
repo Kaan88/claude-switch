@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 
 use super::{AppState, Dialog, Row, native_instructions, native_providers};
-use crate::native_chat_tab::NativeMode;
+use crate::native_chat_tab::{NativeMode, RulesFrom};
 use claude_switch_core::config::{
     COLD_CHOICES, Endpoint, NativeFormat, NativeMcpServer, NativeRuleKind, SearchKind, SearchProvider, valid_env,
 };
@@ -1188,7 +1188,7 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
             }
             st.config.native_agent.rules.remove(i);
             save(st);
-            st.sync_native_rules();
+            st.sync_native_rules(RulesFrom::Settings);
         }
         (id, None) if (OUTSIDE_RULE..OUTSIDE_RULE + SHOWN_OUTSIDE_RULES as u32).contains(&id) => {
             let i = (id - OUTSIDE_RULE) as usize;
@@ -1197,7 +1197,7 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
             }
             st.config.native_agent.outside_sandbox_rules.remove(i);
             save(st);
-            st.sync_native_rules();
+            st.sync_native_rules(RulesFrom::Settings);
         }
         (id, value) => {
             let Some((slot, part)) = part(id) else { return };

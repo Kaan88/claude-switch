@@ -273,6 +273,20 @@ impl Context {
         [real.as_path(), canon.as_path(), path].iter().any(|p| barred(&self.private, &self.readable, p))
     }
 
+    /// Why a file tool may not touch Switch's settings folder, which holds its keys, whatever the
+    /// mode or the user's answer; `None` for every other call.
+    pub(crate) fn refuses_own_folder(&self, name: &str, input: Option<&JsonObject>) -> Option<String> {
+        let raw = match name {
+            "Read" | "Write" | "Edit" => string(input?, "file_path")?,
+            "Grep" | "Glob" => input.and_then(|i| string(i, "path")).unwrap_or("."),
+            _ => return None,
+        };
+        let path = self.resolve(raw);
+        self.is_settings_private(&path).then(|| {
+            format!("{} is in Claude Switch's settings folder, which holds its keys; no tool touches it.", shown(&path))
+        })
+    }
+
     /// Returns the short label when `path` (or a `~`-expanded form) falls in a default private
     /// location (`~/.ssh`, `~/.aws`, `~/.gnupg`, browser profiles), excluding `self.readable`.
     pub fn private_location_label(&self, path: &Path) -> Option<&'static str> {
@@ -685,6 +699,12 @@ impl ToolProvider<Loaded> for Tools {
         emit: &Emitter,
     ) -> std::result::Result<CallToolResult, ErrorData> {
         let by_rule = call.name != bash::NAME && self.cx.take_rule_call(request_id);
+        // Also a call approved on a card, as one from an older Switch.
+        if !self.cx.unattended
+            && let Some(why) = self.cx.refuses_own_folder(&call.name, call.arguments.as_ref())
+        {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(why)]));
+        }
         let writes = matches!(call.name.as_ref(), "Write" | "Edit");
         if by_rule
             && !writes

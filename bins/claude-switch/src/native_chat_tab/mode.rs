@@ -1,11 +1,13 @@
 //! A native tab's permission mode: one per tab, in its menu and its saved row, and inherited by its
 //! subagents (they share its rules), its worktree tabs and its forks.
 
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use mdshared_ui::menu::Item;
+use serde_json::json;
 
-use super::{NATIVE_ASK, NATIVE_EDITS, NATIVE_NOTE_OPEN_1, NATIVE_NOTE_OPEN_2, NATIVE_OPEN};
+use super::{NATIVE_ASK, NATIVE_EDITS, NATIVE_NOTE_OPEN_1, NATIVE_NOTE_OPEN_2, NATIVE_OPEN, NativeTab, RulesFrom};
 use crate::state::AppState;
 
 /// Any `match` on it is meant to be whole: a mode in which a model reviews commands comes later.
@@ -43,6 +45,15 @@ impl NativeMode {
             "open" => NativeMode::Open,
             "sandbox" => NativeMode::Sandbox,
             _ => NativeMode::Ask,
+        }
+    }
+
+    /// The mode a saved name opens in. Windows requires a fresh choice of the sandbox in each run,
+    /// even for one saved by a different installation that supported it.
+    pub fn saved(name: &str) -> NativeMode {
+        match NativeMode::from_name(name) {
+            NativeMode::Sandbox if cfg!(windows) => NativeMode::Ask,
+            mode => mode,
         }
     }
 
@@ -86,17 +97,120 @@ impl AppState {
         }
         native.mode = mode;
         native.network = false;
-        self.sync_native_rules();
+        self.sync_native_rules(RulesFrom::Tab(id));
+        self.remember_native_modes();
         self.autosave_soon(Instant::now());
     }
 
-    /// Says once that saved tabs went over to Open, when no other message is up.
+    /// Keeps the mode of every open native tab with its session, for when it is opened again
+    /// without its tab's row. Written with the marks soon after.
+    pub(crate) fn remember_native_modes(&mut self) {
+        for tab in &self.tabs.list {
+            let (Some(native), Some(folder)) = (&tab.native, tab.folder.as_ref().and_then(|f| f.to_str())) else {
+                continue;
+            };
+            let mode = json!({
+                "mode": native.mode.name(), "network": native.network,
+                "folder": folder, "folderId": tab.native_folder_id,
+            });
+            if self.marks.native_mode(&native.session) != Some(&mode)
+                && self.marks.set_native_mode(&native.session, mode)
+                && !self.marks_read_only
+            {
+                self.marks_flush_at.get_or_insert_with(Instant::now);
+            }
+        }
+    }
+
+    /// The mode kept with a session, and the folder it was chosen for.
+    pub(super) fn remembered_native_mode(&self, session: &str) -> Option<Remembered> {
+        let saved = self.marks.native_mode(session)?;
+        let mode = NativeMode::saved(saved["mode"].as_str()?);
+        Some(Remembered {
+            mode,
+            network: mode == NativeMode::Sandbox && saved["network"] == true,
+            folder: saved["folder"].as_str().map(PathBuf::from),
+            folder_id: saved["folderId"].as_str().map(str::to_owned),
+        })
+    }
+
+    /// The mode and network a native session goes on with in a new session in `folder`: its tab's,
+    /// else the one kept with it.
+    pub(super) fn native_mode_from(&self, session: &str, folder: &Path) -> Option<(NativeMode, bool)> {
+        let kept = match self.native_tab_of(session) {
+            Some(tab) => {
+                let native = tab.native.as_ref()?;
+                Remembered {
+                    mode: native.mode,
+                    network: native.network,
+                    folder: tab.folder.clone(),
+                    folder_id: tab.native_folder_id.clone(),
+                }
+            }
+            None => self.remembered_native_mode(session)?,
+        };
+        let same = kept.folder.as_deref() == Some(folder)
+            && (self.source.is_demo() || kept.folder_id == claude_switch_core::config::permission_folder_key(folder));
+        Some(if same { (kept.mode, kept.network) } else { (kept.mode.in_another_folder(), false) })
+    }
+
+    /// The mode a saved session opens in, with whether it is known: its tab's row says it, else
+    /// what was kept with the session, else it is Open and the window says what that means.
+    pub(super) fn opening_mode(
+        &self,
+        session: &str,
+        template: Option<&NativeTab>,
+        entry: Option<&crate::resume_tabs::Entry>,
+    ) -> Opening {
+        let row = entry.is_none_or(|e| !e.native_upgraded);
+        if let Some(n) = template.or_else(|| entry?.native.as_ref()).filter(|_| row) {
+            return Opening { mode: n.mode, network: n.network, known: true, kept: None };
+        }
+        match self.remembered_native_mode(session) {
+            Some(kept) => Opening { mode: kept.mode, network: kept.network, known: true, kept: Some(kept) },
+            None => Opening { mode: NativeMode::NEW_TAB, network: false, known: false, kept: None },
+        }
+    }
+
+    /// A session of unknown mode opened in Open: the window is to say so, unless it has.
+    pub(super) fn owe_open_notice(&mut self) {
+        if self.config.native_agent.open_notice.is_none() {
+            self.config.native_agent.open_notice = Some(true);
+            self.save_config();
+        }
+    }
+
+    /// Says that saved tabs went over to Open, when no other message is up. Another message may
+    /// take its place, or Switch may quit: it comes back until the user closes it.
     pub(crate) fn say_open_mode(&mut self) {
-        if self.native_open_notice && self.info.is_none() {
-            self.native_open_notice = false;
+        if self.config.native_agent.open_notice == Some(true) && self.info.is_none() {
             self.note(OPEN_NOTICE_TITLE, OPEN_NOTICE.into());
         }
     }
+
+    /// The user closes the message on show.
+    pub(crate) fn close_info(&mut self) {
+        if self.info.as_ref().is_some_and(|bar| bar.title() == OPEN_NOTICE_TITLE) {
+            self.config.native_agent.open_notice = Some(false);
+            self.save_config();
+        }
+        self.info = None;
+    }
+}
+
+pub(super) struct Remembered {
+    pub mode: NativeMode,
+    pub network: bool,
+    pub folder: Option<PathBuf>,
+    pub folder_id: Option<String>,
+}
+
+pub(super) struct Opening {
+    pub mode: NativeMode,
+    pub network: bool,
+    pub known: bool,
+    /// Where the mode comes from what was kept with the session.
+    pub kept: Option<Remembered>,
 }
 
 /// The modes' rows in a tab's menu; Sandbox's own follow them.

@@ -208,6 +208,17 @@ impl Live {
     }
 }
 
+/// What changed the rules a sync hands out.
+#[derive(Clone, Copy)]
+pub(crate) enum RulesFrom {
+    /// A tab opened: nothing the user changed.
+    Opening,
+    /// The user changed this tab's mode or network.
+    Tab(u64),
+    /// The user saved or removed a rule or a folder.
+    Settings,
+}
+
 /// A native tab's pane with the parts the window keeps of it.
 type NativeParts = (Box<dyn ChatPane>, Live);
 
@@ -578,7 +589,7 @@ impl AppState {
         }
         self.config.native_agent.auto_writable.push(text);
         self.save_config();
-        self.sync_native_rules();
+        self.sync_native_rules(RulesFrom::Settings);
         true
     }
 
@@ -587,12 +598,14 @@ impl AppState {
         if index < self.config.native_agent.auto_writable.len() {
             self.config.native_agent.auto_writable.remove(index);
             self.save_config();
-            self.sync_native_rules();
+            self.sync_native_rules(RulesFrom::Settings);
         }
     }
 
-    /// Gives every open native tab its rules again, after Settings or a tab's switch changed.
-    pub(crate) fn sync_native_rules(&mut self) {
+    /// Gives every open native tab its rules again, after `from` changed them. Cards that came back
+    /// with a conversation are released only by what the user changed, and only where that is what
+    /// allows them (`Session::rules_changed_by_user`).
+    pub(crate) fn sync_native_rules(&mut self, from: RulesFrom) {
         let mut disabled_per_folder: Vec<(PathBuf, Vec<String>)> = Vec::new();
         for (id, live) in &self.native_lives {
             let Some(tab) = self.tabs.get(*id) else { continue };
@@ -602,7 +615,16 @@ impl AppState {
                 disabled_per_folder.push((folder.clone(), uncertain));
             }
             Self::apply_session_only_rules(&mut rules, live.session_all_tools, &live.session_only_rules);
-            *live.rules.write().unwrap() = rules;
+            let before = std::mem::replace(&mut *live.rules.write().unwrap(), rules);
+            let by_user = match from {
+                RulesFrom::Opening => false,
+                RulesFrom::Tab(changed) => changed == *id,
+                // The sandbox turning out to be there is no choice made for this tab.
+                RulesFrom::Settings => before.auto == live.rules.read().unwrap().auto,
+            };
+            if by_user && let Some(session) = live.meter.session() {
+                session.rules_changed_by_user(&before);
+            }
             live.meter.rules_changed.store(true, Ordering::Release);
         }
         for (folder, uncertain) in disabled_per_folder {
@@ -768,7 +790,7 @@ impl AppState {
         }
         if added {
             self.save_config();
-            self.sync_native_rules();
+            self.sync_native_rules(RulesFrom::Settings);
         }
         if session_only_notice {
             self.note(
@@ -1325,7 +1347,7 @@ impl AppState {
             return;
         }
         native.network = !native.network;
-        self.sync_native_rules();
+        self.sync_native_rules(RulesFrom::Tab(id));
         self.opencode_chat_wake()();
         self.autosave_soon(Instant::now());
     }
@@ -1345,7 +1367,7 @@ impl AppState {
             if rules.len() != before {
                 self.save_config();
             }
-            self.sync_native_rules();
+            self.sync_native_rules(RulesFrom::Settings);
             return;
         }
         // Turning ON: require a real filesystem folder identity to persist; otherwise grant for
@@ -1354,7 +1376,7 @@ impl AppState {
             if let Some(live) = self.native_lives.get_mut(&id) {
                 live.session_all_tools = true;
             }
-            self.sync_native_rules();
+            self.sync_native_rules(RulesFrom::Settings);
             self.note(
                 "Allowed for this session only",
                 "Could not read a stable filesystem identity for this folder, so All tools applies only to this session and was not saved to Settings."
@@ -1373,7 +1395,7 @@ impl AppState {
             disabled: false,
         });
         self.save_config();
-        self.sync_native_rules();
+        self.sync_native_rules(RulesFrom::Settings);
     }
 
     /// "New native agent tab…": the folder picker, or Settings › Native agent when no endpoint
@@ -1513,17 +1535,17 @@ impl AppState {
             None => default_model(self).ok_or("No endpoint of Settings › Native agent has a model read.")?,
         };
         let new_id = crate::opencode_chat::new_session_id();
-        let preset = NativeTab {
-            scheduled: None,
-            session: new_id.clone(),
-            endpoint,
-            model,
-            mode: NativeMode::NEW_TAB,
-            effort: None,
-            network: false,
-        };
         let effective_cwd = self.effective_native_folder(&session.id, &session.cwd);
+        // From a native session the chat goes on in its mode; anything else starts a new tab.
+        let kept = session.is_native().then(|| self.native_mode_from(&session.id, &effective_cwd));
+        let (mode, network) = kept.flatten().unwrap_or((NativeMode::NEW_TAB, false));
+        let unknown = matches!(kept, Some(None));
+        let preset =
+            NativeTab { scheduled: None, session: new_id.clone(), endpoint, model, mode, effort: None, network };
         let id = self.open_native_agent_tab(&effective_cwd, Some(preset), Some(text.into()))?;
+        if unknown {
+            self.owe_open_notice();
+        }
         if let crate::source::Source::Real(roots) = &self.source {
             let roots = roots.clone();
             if self.marks_read_only {
@@ -2655,6 +2677,15 @@ impl AppState {
             }
         }
 
+        let opening = self.opening_mode(&session_id, template.as_ref(), restore_entry.as_deref());
+        // A mode kept with the session goes by the folder kept with it.
+        let (saved_grant_folder, saved_grant_folder_id) = match opening.kept {
+            Some(kept) => (kept.folder, kept.folder_id),
+            None => (saved_grant_folder, saved_grant_folder_id),
+        };
+        let (mode, network, known) = (opening.mode, opening.network, opening.known);
+        let template = template.map(|t| NativeTab { mode, network, ..t });
+
         // Demo mode has no disk files; resolve immediately in-memory.
         let crate::source::Source::Real(roots) = &self.source else {
             let demo_meta = self.by_id.get(&session_id).map(|&i| {
@@ -2685,9 +2716,9 @@ impl AppState {
                         session: session_id,
                         endpoint: r.endpoint.clone(),
                         model: r.model.clone(),
-                        mode: NativeMode::NEW_TAB,
+                        mode,
                         effort: None,
-                        network: false,
+                        network,
                     });
                     if !r.keep_folder_grants {
                         nat.mode = nat.mode.in_another_folder();
@@ -2705,6 +2736,9 @@ impl AppState {
                         require_writer,
                         allow_unwritten,
                     )?;
+                    if !known {
+                        self.owe_open_notice();
+                    }
                     self.tabs.get_mut(id).unwrap().attention.restore_requests(native_requests);
                     if restore_active {
                         self.restore.active = Some(id);
@@ -2851,9 +2885,9 @@ impl AppState {
                 session: worker_session_id.clone(),
                 endpoint: resolved.endpoint.clone(),
                 model: resolved.model.clone(),
-                mode: NativeMode::NEW_TAB,
+                mode,
                 effort: None,
-                network: false,
+                network,
             });
             if !resolved.keep_folder_grants {
                 nat.mode = nat.mode.in_another_folder();
@@ -3192,14 +3226,16 @@ impl AppState {
                     return;
                 }
                 self.note_disabled_uncertain_rules(&resolved.folder, uncertain_rules);
+                let opening = self.opening_mode(&session_id, template.as_ref(), restore_entry.as_deref());
+                let known = opening.known;
                 let mut native = template.unwrap_or(NativeTab {
                     scheduled: None,
                     session: session_id.clone(),
                     endpoint: resolved.endpoint.clone(),
                     model: resolved.model.clone(),
-                    mode: NativeMode::NEW_TAB,
+                    mode: opening.mode,
                     effort: None,
-                    network: false,
+                    network: opening.network,
                 });
                 if !resolved.keep_folder_grants {
                     native.mode = native.mode.in_another_folder();
@@ -3314,7 +3350,11 @@ impl AppState {
                 self.native_lives.insert(tab_id, live);
                 // B1: reapply current Settings and tab rules immediately upon publishing so any
                 // rule/switch change made while the worker was opening takes effect at once.
-                self.sync_native_rules();
+                self.sync_native_rules(RulesFrom::Opening);
+                if !known {
+                    self.owe_open_notice();
+                }
+                self.remember_native_modes();
                 if restore_active {
                     self.restore.active = Some(tab_id);
                 }
@@ -3686,6 +3726,9 @@ impl AppState {
                 copy_session.title = done.copy_title.clone();
                 copy_session.grouping.parent = Some(done.source.id.clone());
                 let _ = self.marks.set_parent(&done.new_id, &done.source.id);
+                if let Some(mode) = self.marks.native_mode(&done.source.id).cloned() {
+                    self.marks.set_native_mode(&done.new_id, mode);
+                }
                 self.marks.rename(&done.new_id, &done.target, &done.copy_title);
                 self.save_marks();
                 self.sessions.insert(0, copy_session);
@@ -5113,6 +5156,7 @@ impl AppState {
                 }
             }
         }
+        self.remember_native_modes();
         self.say_open_mode();
         self.settle_native_handover_sends();
         let mut ready_handovers = Vec::new();
