@@ -638,6 +638,11 @@ impl AppState {
 
     /// A key press while a terminal tab is shown and nothing is over it.
     pub fn term_key(&mut self, now: Instant, k: &KeyPress) {
+        if let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut())
+            && pane.chat.drops_held_key(k.repeat)
+        {
+            return;
+        }
         let Some(tab) = self.tabs.shown() else { return };
         let id = tab.id;
         let pane = tab.focused_pane();

@@ -5,6 +5,7 @@ use crate::tabs::NewTab;
 use crate::term::Term;
 use crate::view::chat::{Gate, QUIET, Reason};
 use claude_switch_core::transcript::{AgentEnd, EndSource, Item, QuestionOption};
+use mdshared_ui::host::KeyPress;
 
 const AT: u64 = 100;
 const FINISHED: (AgentEnd, EndSource) = (AgentEnd::Finished, EndSource::Sidecar);
@@ -2819,6 +2820,27 @@ fn open_terminal_on_a_card_gives_the_terminal_the_keyboard() {
         chat.question_failed("The question changed.");
         assert!(chat.drawer == Drawer::Manual && !chat.drawer_focus);
     }
+}
+
+#[test]
+fn enter_held_on_open_terminal_answers_nothing_there() {
+    let mut f = Fixture::new(vec![question(false)]);
+    f.sync();
+    f.app.usage.demo_echo = true;
+    let now = Instant::now() + Duration::from_secs(5);
+    f.chat().question.focus_target = Some(Hit::Open);
+    assert!(key(f.tab(), now, &KeyName::Enter, Mods::default(), None));
+    assert!(!f.app.chat_takes_input(), "the terminal has the keyboard");
+    let mut enter = KeyPress { name: Some(KeyName::Enter), mods: Mods::default(), text: None, repeat: true };
+    f.app.term_key(now, &enter);
+    f.app.term_key(now, &enter);
+    assert!(f.app.usage.demo_keys.is_empty(), "the held key goes nowhere");
+    enter.repeat = false;
+    f.app.term_key(now, &enter);
+    assert_eq!(f.app.usage.demo_keys, b"\r", "pressed again, it is the terminal's");
+    enter.repeat = true;
+    f.app.term_key(now, &enter);
+    assert_eq!(f.app.usage.demo_keys, b"\r\r", "and so is its repeat");
 }
 
 #[test]
