@@ -444,8 +444,9 @@ async fn prepare_with_deadline(
     match waited {
         Ok(Ok(Ok(cmd))) => Ok(cmd),
         Ok(Ok(Err(refusal))) => Err(PrepareError::Refusal(refusal)),
-        Ok(Err(join_err)) => Err(PrepareError::Refusal(crate::sandbox::SandboxRefusal::Preparation {
-            reason: format!("Sandbox preparation worker failed: {join_err}"),
+        // Without the panic's own words, which can hold the command.
+        Ok(Err(_)) => Err(PrepareError::Refusal(crate::sandbox::SandboxRefusal::Preparation {
+            reason: "Sandbox preparation worker failed".into(),
         })),
         Err(_) => Err(PrepareError::TimedOut),
     }

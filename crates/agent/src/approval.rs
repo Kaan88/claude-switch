@@ -2,7 +2,7 @@
 //! call (`crate::rules`); reads run unasked (docs/NATIVE-AGENT-PLAN.md, section 5).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -11,6 +11,7 @@ use oi_kit_provider_types::conversation::Conversation;
 use oi_kit_provider_types::conversation::message::{ActionRequiredData, MessageContent, ToolRequest};
 
 use crate::command_safety::Shell;
+use crate::panics::{Held as _, Mutex};
 use crate::store::Loaded;
 use crate::tools::{ASKING, bash};
 
@@ -27,7 +28,7 @@ pub struct Policy {
     pub quiet: Vec<String>,
     /// `(server_name, server_fingerprint)` pairs of MCP servers configured for this session (B20).
     pub servers: Vec<(String, String)>,
-    pub(crate) bash: Arc<Mutex<crate::bash_approval::Approvals>>,
+    pub(crate) bash: Arc<std::sync::Mutex<crate::bash_approval::Approvals>>,
     /// Where a call a rule allowed is noted (not commands, which have `bash`), so it is checked
     /// again before it runs: the rules may have changed meanwhile, or a path's links.
     pub folder_calls: Arc<Mutex<HashSet<String>>>,
@@ -45,7 +46,7 @@ pub struct Policy {
 impl Policy {
     fn ask(&self, id: &str, name: &str, input: serde_json::Value) -> ApprovalDecision {
         let Some(unattended) = &self.unattended else {
-            let mut approvals = self.bash.lock().unwrap();
+            let mut approvals = self.bash.held();
             if approvals.unanswered.contains(&crate::bash_approval::unanswered_key(name, &input)) {
                 approvals.waiting.remove(id);
                 return ApprovalDecision::Deny { reason: crate::session::UNANSWERED_AGAIN.to_owned() };
@@ -78,6 +79,9 @@ impl ToolApproval<Loaded> for Policy {
         _conversation: &Conversation,
         requests: &[&ToolRequest],
     ) -> Result<Vec<ApprovalDecision>> {
+        if let Some(cx) = &self.own {
+            crate::panics::point(cx.session_id(), "approval");
+        }
         if self.refuse {
             return Ok(requests.iter().map(|_| ApprovalDecision::Deny { reason: REFUSED.to_owned() }).collect());
         }
@@ -134,7 +138,7 @@ impl ToolApproval<Loaded> for Policy {
                                 continue;
                             }
                         };
-                        let mut approvals = self.bash.lock().unwrap();
+                        let mut approvals = self.bash.held();
                         approvals.ready.remove(&r.id);
                         approvals.waiting.remove(&r.id);
                         if scope.is_outside_in_auto() && approvals.declined_outside.contains(&scope.key()) {

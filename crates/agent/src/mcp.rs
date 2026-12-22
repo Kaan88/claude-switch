@@ -9,8 +9,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use oi_kit_agent::action_required_manager::ActionRequiredManager;
@@ -21,6 +21,7 @@ use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
+use crate::panics::Mutex;
 use crate::tools::bash::{Pipes, tree::Tree};
 use crate::tools::shells::{CALL_MOVED_LIMIT, MOVED, Shells, WILL_HEAR};
 
@@ -434,7 +435,7 @@ impl Mcp {
                         &format!("{call_id}-wait"),
                         None,
                     );
-                    let answer = async move { crate::news::answer_text(&answer.await) };
+                    let answer = told(async move { crate::news::answer_text(&answer.await) });
                     let id = shells.add_call(call_id, (server, RESULT.into(), wait), connection, cancel, |_| answer);
                     result.content.push(ContentBlock::text(format!(
                         "In this session you need not wait for the job with `result`: that {MOVED}{id}. {WILL_HEAR}"
@@ -449,23 +450,25 @@ impl Mcp {
                 // one that answered in time does.
                 let after = (jobs && tool == "run").then(|| (client, self.cwd.clone(), call_id.to_owned()));
                 let ledger = Arc::downgrade(shells);
-                let id = shells.add_call(call_id, (server, tool, input), connection, cancel, move |work| async move {
-                    let (text, is_error) = crate::news::answer_text(&answer.await);
-                    let Some((client, cwd, call_id)) = after else { return (text, is_error) };
-                    let Some(job) = (!is_error).then(|| crate::news::started_job(&text)).flatten() else {
-                        return (text, is_error);
-                    };
-                    let wait = serde_json::json!({"job": job});
-                    work.set_waiting(&ledger, RESULT, wait.clone());
-                    let (answer, _token) = start_call(
-                        client,
-                        RESULT.into(),
-                        wait.as_object().cloned(),
-                        &format!("{call_id}-wait"),
-                        work.cancel_token(),
-                        &cwd,
-                    );
-                    crate::news::answer_text(&answer.await)
+                let id = shells.add_call(call_id, (server, tool, input), connection, cancel, move |work| {
+                    told(async move {
+                        let (text, is_error) = crate::news::answer_text(&answer.await);
+                        let Some((client, cwd, call_id)) = after else { return (text, is_error) };
+                        let Some(job) = (!is_error).then(|| crate::news::started_job(&text)).flatten() else {
+                            return (text, is_error);
+                        };
+                        let wait = serde_json::json!({"job": job});
+                        work.set_waiting(&ledger, RESULT, wait.clone());
+                        let (answer, _token) = start_call(
+                            client,
+                            RESULT.into(),
+                            wait.as_object().cloned(),
+                            &format!("{call_id}-wait"),
+                            work.cancel_token(),
+                            &cwd,
+                        );
+                        crate::news::answer_text(&answer.await)
+                    })
                 });
                 CallToolResult::success(vec![ContentBlock::text(format!(
                     "The server has not answered yet, and the call {MOVED}{id}. It goes on there: do not make it \
@@ -490,6 +493,12 @@ impl Mcp {
     ) -> (futures::future::BoxFuture<'static, CallToolResult>, CancellationToken) {
         start_call(client, tool, arguments, call_id, parent, &self.cwd)
     }
+}
+
+/// The answer of a call that goes on in the background. One that panics ends with an error like any
+/// other, or its work would stay listed as running and the model would wait for it.
+async fn told(answer: impl Future<Output = (String, bool)>) -> (String, bool) {
+    crate::panics::caught(answer).await.unwrap_or_else(|_| (crate::panics::CALL.into(), true))
 }
 
 /// A call under way, and what cancels it: a child of `parent` when background work owns it, so
@@ -520,6 +529,7 @@ fn start_call(
                 }
             },
         };
+        crate::panics::point(&client.session, "call");
         match result {
             Ok(mut result) => {
                 embedded_pictures(&mut result);
