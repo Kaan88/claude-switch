@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use claude_switch_core::Account;
 use claude_switch_core::agents_list::{self, Status};
-use mdshared_ui::job::Job;
+use mdshared_app::job::Job;
 
 /// How long Chat waits with its guess for the answer.
 const HOLD: Duration = Duration::from_secs(2);
