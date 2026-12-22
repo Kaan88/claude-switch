@@ -16,6 +16,7 @@ impl AppState {
             own_commands: self.config.chat.commands.clone(),
             pins: self.win_file.chat_pins.clone(),
             mode: tab.native.as_ref().map_or(NativeMode::NEW_TAB, |n| n.mode),
+            all_tools: self.native_all_tools(tab),
             sandbox_available: !matches!(
                 claude_switch_agent::sandbox::cached_availability(),
                 claude_switch_agent::sandbox::Availability::Unavailable(_)

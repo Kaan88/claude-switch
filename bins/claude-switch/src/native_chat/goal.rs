@@ -378,8 +378,8 @@ impl Goal {
                 }
                 self.baseline_ids.extend(ids.intersection(&bg.running_ids).cloned());
                 // Every waited dependency finished or was waited for long enough, and no permitted
-                // wake turn owns continuation: release the wait once and mark this answer's WAITING signal consumed so it never
-                // re-enters Waiting::Signal and hangs forever.
+                // wake turn owns continuation: release the wait once and mark this answer's WAITING
+                // signal consumed so it never re-enters Waiting::Signal and hangs forever.
                 self.consumed_waiting_version = Some(*answer_version);
                 self.waiting = None;
                 self.due = true;
@@ -636,6 +636,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A goal that waits with no work of its own running, for a server from before it: when that
+    /// ends and no turn may tell the model, the goal goes on to its review.
+    #[test]
+    fn waiting_goal_goes_on_when_older_work_ends_without_a_wake() {
+        use claude_switch_agent::fake::{self, FakeModel, Tokens};
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(&["Waiting.\n\nGOAL STATUS: WAITING - the server"], &[], Tokens::default()),
+            fake::anthropic_turn(&[r#"{"verdict":"met","reason":"done","changed":true}"#], &[], Tokens::default()),
+        ]);
+        let mut config = claude_switch_agent::Config::new(
+            claude_switch_agent::Format::Anthropic,
+            &model.url,
+            claude_switch_agent::Secret::new("k"),
+            "claude-sonnet-4-5",
+        );
+        config.system_prompt = "Test.".into();
+        let wake: Wake = std::sync::Arc::new(|| {});
+        let session = Session::open("goal-older-work", config.clone(), Default::default(), wake.clone()).unwrap();
+        let mut goal = Goal::start("Ship it", 3, config);
+        assert!(goal.advance(&session, wake.clone(), &BackgroundWork::default()));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while session.is_running() || model.model_requests().is_empty() {
+            assert!(Instant::now() < deadline, "waiting for round 1");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        session.drain();
+        goal.ended(true, session.version());
+        goal.advance(&session, wake.clone(), &BackgroundWork::default());
+        assert!(matches!(goal.waiting, Some(Waiting::Signal { .. })));
+        let news = BackgroundWork { unwoken_news: true, ..Default::default() };
+        while goal.active {
+            assert!(Instant::now() < deadline, "waiting for the review");
+            goal.advance(&session, wake.clone(), &news);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(goal.note, "Met");
+    }
+
     #[test]
     fn late_idle_event_for_already_reviewed_version_keeps_in_flight_review() {
         use claude_switch_agent::fake::{self, FakeModel, Tokens};
@@ -674,6 +712,8 @@ mod tests {
         goal.ended(true, session.version());
         assert!(!goal.advance(&session, wake.clone(), &bg));
         assert!(matches!(goal.waiting, Some(Waiting::Signal { .. })));
+        assert!(!goal.advance(&session, wake.clone(), &bg), "nothing happened yet");
+        assert!(goal.waiting.is_some());
 
         // Round 2 finishes; simulate advance() running BEFORE Event::Idle(End::Done) is drained.
         session.send("Worker finished.");

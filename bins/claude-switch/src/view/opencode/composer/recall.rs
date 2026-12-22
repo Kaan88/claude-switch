@@ -11,6 +11,7 @@ use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::theme::Palette;
 
 use super::Composer;
+use crate::fieldmouse::with_gfx;
 use crate::opencode_chat::types::{DraftText, PromptText};
 use crate::view::Wake;
 use crate::view::chat::popups::{HEADER, Kind, Plan, ROW, rank_prompts};
@@ -28,6 +29,18 @@ pub(super) struct SavedDraft {
     attached_files: Vec<PathBuf>,
     deferred_returns: Vec<PromptText>,
     durable: Arc<DraftText>,
+}
+
+/// Drafts kept for Ctrl+Z, and for Ctrl+Y after it.
+const KEPT_DRAFTS: usize = 4;
+
+fn keep(drafts: &mut Vec<SavedDraft>, draft: SavedDraft) {
+    if draft.durable.has_content() || !draft.pictures.is_empty() {
+        if drafts.len() == KEPT_DRAFTS {
+            drafts.remove(0);
+        }
+        drafts.push(draft);
+    }
 }
 
 impl SavedDraft {
@@ -49,11 +62,20 @@ struct Browsing {
 pub(super) struct PromptRecall {
     browsing: Option<Browsing>,
     loading: Option<(u64, u64)>,
+    /// Drafts whose recalled prompt was edited or sent. Ctrl+Z brings the newest back once the
+    /// box has nothing else to undo.
+    aside: Vec<SavedDraft>,
+    /// What stood in the box when Ctrl+Z brought a draft back, for Ctrl+Y until the next edit.
+    undone: Vec<SavedDraft>,
 }
 
 impl PromptRecall {
+    /// The text now in the box is the draft. The one set aside for it is kept for Ctrl+Z.
     pub fn end(&mut self) {
-        self.browsing = None;
+        self.undone.clear();
+        if let Some(b) = self.browsing.take() {
+            keep(&mut self.aside, b.saved);
+        }
         self.loading = None;
     }
 
@@ -246,16 +268,7 @@ impl Composer {
         caret_at_start: bool,
     ) {
         if self.recall.browsing.is_none() {
-            let durable = self.saved_draft().clone();
-            let saved = SavedDraft {
-                text: self.editor.text().to_owned(),
-                caret: self.editor.caret().0,
-                cards: std::mem::take(&mut self.cards),
-                pictures: std::mem::take(&mut self.pictures),
-                attached_files: std::mem::take(&mut self.attached_files),
-                deferred_returns: std::mem::take(&mut self.deferred_returns),
-                durable,
-            };
+            let saved = self.take_draft();
             self.recall.browsing = Some(Browsing { generation, shown, saved });
         } else {
             self.deferred_returns.clear();
@@ -274,7 +287,88 @@ impl Composer {
         self.cards.invalidate();
     }
 
-    /// Restores the exact live draft moved aside by [`enter_reversible_draft`].
+    /// Moves the draft out of the box. The editor keeps its text, which the caller replaces.
+    fn take_draft(&mut self) -> SavedDraft {
+        let durable = self.saved_draft().clone();
+        SavedDraft {
+            text: self.editor.text().to_owned(),
+            caret: self.editor.caret().0,
+            cards: std::mem::take(&mut self.cards),
+            pictures: std::mem::take(&mut self.pictures),
+            attached_files: std::mem::take(&mut self.attached_files),
+            deferred_returns: std::mem::take(&mut self.deferred_returns),
+            durable,
+        }
+    }
+
+    /// Puts the draft back that a recalled prompt set aside, for text that belongs with it.
+    pub(super) fn cancel_recall(&mut self) {
+        self.recall.cancel_load();
+        if let Some(b) = self.recall.browsing.take() {
+            self.restore_saved_draft(b.saved);
+        }
+    }
+
+    /// Ctrl+Z, Ctrl+Y and Ctrl+Shift+Z, as [`undo_recall`](Self::undo_recall) takes them.
+    pub(super) fn undo_recall_key(&mut self, name: &KeyName, mods: Mods) -> bool {
+        match name {
+            _ if !mods.ctrl || mods.alt => false,
+            KeyName::Char('z' | 'Z') => self.undo_recall(!mods.shift),
+            KeyName::Char('y' | 'Y') if !mods.shift => self.undo_recall(false),
+            _ => false,
+        }
+    }
+
+    /// Whether Undo and Redo go to a draft that a recalled prompt set aside: the editor has no
+    /// step of its own left.
+    pub(super) fn undoes_recall(&self) -> (bool, bool) {
+        let back = self.recall.active() || !self.recall.aside.is_empty();
+        let forth = !self.recall.undone.is_empty();
+        (self.native && back && !self.editor.can_undo(), self.native && forth && !self.editor.can_redo())
+    }
+
+    /// A recalled prompt took the place of a draft: Undo brings that draft back whole, with its
+    /// cards, files and pictures, and Redo what stood in the box then.
+    pub(super) fn undo_recall(&mut self, back: bool) -> bool {
+        let (undoes, redoes) = self.undoes_recall();
+        if !(if back { undoes } else { redoes }) {
+            return false;
+        }
+        if back && self.recall.active() {
+            self.cancel_recall();
+            return true;
+        }
+        let from = if back { &mut self.recall.aside } else { &mut self.recall.undone };
+        let Some(saved) = from.pop() else { return false };
+        let now = self.take_draft();
+        keep(if back { &mut self.recall.undone } else { &mut self.recall.aside }, now);
+        self.restore_saved_draft(saved);
+        true
+    }
+
+    /// Whether the caret stands on the first and on the last line as they are drawn: a long
+    /// paragraph has several. A line that is not in view counts as another one.
+    fn caret_lines(&mut self) -> (bool, bool) {
+        let (caret, anchor) = self.editor.caret();
+        let text = self.editor.text();
+        let first = caret == anchor && !text[..caret].contains('\n');
+        let last = caret == anchor && !text[caret..].contains('\n');
+        let Some(area) = self.area.filter(|_| first || last) else { return (first, last) };
+        let len = text.len();
+        with_gfx(|gfx| {
+            let Some(line) = self.editor.caret_line_box(gfx, area) else { return (first, last) };
+            let shown = self.editor.visible_range(gfx, area);
+            let [before, after] = [0..caret, caret..len].map(|range| self.editor.range_rects(gfx, area, range));
+            let half = line.h / 2.0;
+            (
+                first && shown.start == 0 && before.iter().all(|r| r.y > line.y - half),
+                last && shown.end == len && after.iter().all(|r| r.y < line.y + half),
+            )
+        })
+    }
+
+    /// Restores the exact live draft moved aside by [`enter_reversible_draft`], and keeps what came
+    /// back meanwhile.
     fn restore_saved_draft(&mut self, saved: SavedDraft) {
         self.limit_notice = None;
         self.slash.close();
@@ -282,7 +376,7 @@ impl Composer {
         self.cards = saved.cards;
         self.pictures = saved.pictures;
         self.attached_files = saved.attached_files;
-        self.deferred_returns = saved.deferred_returns;
+        self.deferred_returns.splice(0..0, saved.deferred_returns);
         self.editor.set_text(&saved.text);
         self.editor.set_caret(saved.caret.min(self.editor.text().len()));
         self.cards.invalidate();
@@ -339,10 +433,10 @@ impl Composer {
         if let Some(saved) = self.recall.reset_if_changed(model) {
             self.restore_saved_draft(saved);
         }
-        let (caret, anchor) = self.editor.caret();
-        let text = self.editor.text();
-        let on_first_line = caret == anchor && !text[..caret].contains('\n');
-        let on_last_line = caret == anchor && !text[caret..].contains('\n');
+        let (on_first_line, on_last_line) = match name {
+            KeyName::Up | KeyName::Down => self.caret_lines(),
+            _ => (false, false),
+        };
         match name {
             KeyName::Escape => {
                 let was_loading = self.recall.loading.take().is_some();

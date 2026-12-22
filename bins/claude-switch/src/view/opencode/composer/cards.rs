@@ -147,6 +147,11 @@ impl Cards {
         draft
     }
 
+    /// The editor's `text` with the cards' own text in place of their glyphs, and nothing else.
+    pub(super) fn expand_line(&self, text: &str) -> String {
+        self.current.expand(text, 0..text.len()).prompt.full
+    }
+
     pub(super) fn invalidate(&mut self) {
         self.expanded.take();
     }
@@ -411,6 +416,8 @@ impl Composer {
         if text.is_empty() {
             return false;
         }
+        // It belongs with the user's draft, not with an old prompt shown in its place.
+        self.cancel_recall();
         if self.hidden {
             self.deferred_returns.push(text.clone());
             self.cards.expanded.take();

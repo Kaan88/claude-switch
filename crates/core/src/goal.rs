@@ -81,12 +81,21 @@ const LEGACY_WAITING: &str =
 /// The longest reason kept from a BLOCKED status line.
 const REASON_CHARS: usize = 200;
 
+fn one_line(text: &str) -> String {
+    let words: Vec<&str> =
+        text.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect();
+    words.join(" ")
+}
+
+/// Whether [`clean`] would cut `text`.
+pub fn too_long(text: &str) -> bool {
+    one_line(text).chars().count() > MAX_CHARS
+}
+
 /// The goal as it is kept: one line, without control characters, at most [`MAX_CHARS`]. `None`
 /// when nothing is left.
 pub fn clean(text: &str) -> Option<String> {
-    let words: Vec<&str> =
-        text.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect();
-    let line = words.join(" ");
+    let line = one_line(text);
     let line: String = line.chars().take(MAX_CHARS).collect();
     let line = line.trim_end().to_owned();
     (!line.is_empty()).then_some(line)

@@ -2123,6 +2123,46 @@ fn the_picker_moves_the_tab_to_another_model_and_effort_once_idle() {
     assert_eq!(agent_config_at(&endpoint(&model.url), String::new(), "sonnet", Some("bogus")).effort, None);
 }
 
+/// A pasted card is one glyph in the editor. The side question gets its text.
+#[test]
+fn a_side_question_takes_the_text_of_pasted_cards() {
+    use mdshared_ui::host::KeyPress;
+    use mdshared_ui::keys::{KeyName, Mods};
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Side answer"], &[], Tokens::default())]);
+    let (mut st, id, _) = tab_with_history("side-card", &model);
+    let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
+    let now = Instant::now();
+    let log = (0..12).map(|i| format!("LOG_LINE_{i}")).collect::<Vec<_>>().join("\n");
+    pane.paste(now, &log, None);
+    let key = |name, mods| KeyPress { name: Some(name), mods, text: None, repeat: false };
+    pane.key(now, &key(KeyName::Home, Mods { ctrl: true, ..Default::default() }));
+    pane.text(now, "/btw what does this mean: ");
+    pane.key(now, &key(KeyName::Enter, Mods::default()));
+    wait(&mut st, "the side request", |_| !model.model_requests().is_empty());
+    let sent = model.model_requests()[0].json().to_string();
+    assert!(sent.contains("LOG_LINE_0") && sent.contains("LOG_LINE_11") && !sent.contains('📄'), "{sent}");
+}
+
+/// The Enter that opened the goal dialog from `/goal` is still held: it must not start the paused
+/// goal again.
+#[test]
+fn a_held_enter_does_not_start_the_goal_it_opened_the_dialog_for() {
+    use crate::native_chat::goal::Goal;
+    use mdshared_ui::keys::KeyName;
+    let model =
+        FakeModel::start(vec![fake::anthropic_turn(&["Done.\n\nGOAL STATUS: BLOCKED - you"], &[], Tokens::default())]);
+    let (mut st, id, _) = tab_with_endpoint("goal-held-enter", endpoint(&model.url));
+    *st.native_lives[&id].meter.goal.lock().unwrap() = Some(Goal::restored("Ship it"));
+    assert!(st.goal_dialog(id));
+    let enter = |st: &mut AppState, repeat| {
+        crate::dialogs::key_press(st, Instant::now(), &KeyName::Enter, Default::default(), None, repeat);
+    };
+    enter(&mut st, true);
+    assert!(st.dialog.is_some() && !st.native_goal_active(id));
+    enter(&mut st, false);
+    assert!(st.dialog.is_none() && st.native_goal_active(id), "a fresh Enter starts it");
+}
+
 #[test]
 fn a_side_question_survives_a_native_tab_model_switch() {
     use crate::opencode_chat::types::ModelRef;

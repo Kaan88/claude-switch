@@ -41,6 +41,7 @@ use crate::opencode_chat::types::{
 };
 use crate::view::{look, pasted};
 use cards::Cards;
+use claude_switch_core::goal;
 
 use super::slash::{SlashDispatch, SlashMenu, SlashOutcome, SlashResolution};
 
@@ -70,18 +71,37 @@ const MENU_CUT: u32 = 2;
 const MENU_PASTE: u32 = 3;
 const MENU_PASTE_PLAIN: u32 = 4;
 const MENU_GOAL: u32 = 5;
+const MENU_UNDO: u32 = 6;
+const MENU_REDO: u32 = 7;
 
-fn editor_context_menu(native: bool, has_goal: bool) -> ContextMenu {
+/// What the box's menu depends on in a native tab.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct NativeMenu {
+    has_goal: bool,
+    /// Undo and Redo go to a draft that a recalled prompt set aside.
+    recall: (bool, bool),
+}
+
+fn editor_context_menu(native: Option<NativeMenu>) -> ContextMenu {
     let mut sections =
         vec![ContextSection::new().item(Item::new(MENU_PASTE_PLAIN, "Paste as plain text").hint("Ctrl+Shift+V"))];
-    if native {
+    if let Some(NativeMenu { has_goal, .. }) = native {
         sections
             .push(ContextSection::new().item(Item::new(MENU_GOAL, if has_goal { "Edit goal…" } else { "Set goal…" })));
     }
-    ContextMenu::new(Vec::new(), sections)
-        .report_edit(MenuAction::Copy, MENU_COPY, None)
-        .report_edit(MenuAction::Cut, MENU_CUT, None)
-        .report_edit(MenuAction::Paste, MENU_PASTE, None)
+    let mut menu = ContextMenu::new(Vec::new(), sections);
+    let (undo, redo) = native.unwrap_or_default().recall;
+    if undo {
+        menu = menu.report_edit(MenuAction::Undo, MENU_UNDO, Some(true));
+    }
+    if redo {
+        menu = menu.report_edit(MenuAction::Redo, MENU_REDO, Some(true));
+    }
+    menu.report_edit(MenuAction::Copy, MENU_COPY, None).report_edit(MenuAction::Cut, MENU_CUT, None).report_edit(
+        MenuAction::Paste,
+        MENU_PASTE,
+        None,
+    )
 }
 
 /// InfoBar action IDs for state banners inside the composer.
@@ -277,7 +297,7 @@ pub(super) struct Composer {
     recall: PromptRecall,
     history: HistoryPopup,
     dismissed_next_prompt: Option<String>,
-    context_menu_goal: Option<bool>,
+    context_menu: Option<NativeMenu>,
     limit_notice: Option<String>,
     caret: Option<Rect>,
     scale: f32,
@@ -296,7 +316,7 @@ impl Composer {
             .tab_key(TabKey::MoveFocus)
             .labels(EditLabels::ENGLISH)
             .undo_labels("Undo", "Redo");
-        editor.set_context_menu(Some(editor_context_menu(false, false)));
+        editor.set_context_menu(Some(editor_context_menu(None)));
         let cards = Cards::restore(&mut editor, &draft);
         let mut pictures: Vec<_> = draft.prompt.pictures.iter().map(pictures::Chip::restored).collect();
         if draft.prompt.unavailable {
@@ -328,7 +348,7 @@ impl Composer {
             recall: PromptRecall::default(),
             history: HistoryPopup::default(),
             dismissed_next_prompt: None,
-            context_menu_goal: None,
+            context_menu: None,
             limit_notice: None,
             caret: None,
             scale: 1.0,
@@ -361,10 +381,11 @@ impl Composer {
     }
 
     fn sync_context_menu(&mut self, status: &Status) {
-        let want = self.native.then_some(status.native_goal.is_some());
-        if self.context_menu_goal != want {
-            self.context_menu_goal = want;
-            self.editor.set_context_menu(Some(editor_context_menu(self.native, want.unwrap_or(false))));
+        let recall = self.undoes_recall();
+        let want = self.native.then_some(NativeMenu { has_goal: status.native_goal.is_some(), recall });
+        if self.context_menu != want {
+            self.context_menu = want;
+            self.editor.set_context_menu(Some(editor_context_menu(want)));
         }
     }
 
@@ -530,6 +551,16 @@ impl Composer {
     pub(super) fn enable_files(&mut self, folder: std::path::PathBuf, private: Vec<std::path::PathBuf>) {
         self.files.root = Some(folder);
         self.files.private = private;
+    }
+
+    /// The new pane's folder for `@`: the tab may have moved to another one.
+    pub(super) fn follow_folder(&mut self, new: &Composer) {
+        if new.files.root.is_some() && (&new.files.root, &new.files.private) != (&self.files.root, &self.files.private)
+        {
+            self.files.close();
+            self.files.root = new.files.root.clone();
+            self.files.private = new.files.private.clone();
+        }
     }
 
     pub(super) fn collect_files(&mut self) -> bool {
@@ -782,8 +813,10 @@ impl Composer {
             self.hide();
             return;
         }
-        for returned in std::mem::take(&mut self.deferred_returns) {
-            self.put_back(&returned);
+        while !self.deferred_returns.is_empty() {
+            for returned in std::mem::take(&mut self.deferred_returns) {
+                self.put_back(&returned);
+            }
         }
 
         let box_clip = p.clip(Rect::new(
@@ -1881,6 +1914,11 @@ impl Composer {
                 if !self.slash.is_open() && !self.files.is_open() && self.recall_key(model, name, mods) {
                     return ComposerAction::Redraw;
                 }
+                // Holding Ctrl+Z stops at the recalled prompt, whose own steps Ctrl+Y still has.
+                if !repeat && self.undo_recall_key(name, mods) {
+                    self.sync_completions();
+                    return ComposerAction::Redraw;
+                }
                 if *name == KeyName::Tab
                     && mods.none()
                     && !self.slash.is_open()
@@ -2144,6 +2182,11 @@ impl Composer {
             }
             Outcome::AppMenu(MENU_PASTE) => self.paste_clipboard(false),
             Outcome::AppMenu(MENU_PASTE_PLAIN) => self.paste_clipboard(true),
+            Outcome::AppMenu(id @ (MENU_UNDO | MENU_REDO)) => {
+                self.undo_recall(id == MENU_UNDO);
+                self.sync_completions();
+                ComposerAction::Redraw
+            }
             Outcome::AppMenu(MENU_GOAL) => ComposerAction::OpenGoal { text: None, from_editor: false },
             Outcome::Edited => {
                 self.limit_notice = None;
@@ -2374,6 +2417,15 @@ impl Composer {
         self.dispatch_slash_inner(dispatch, status, outgoing_count, from_editor)
     }
 
+    /// The `/command` line in the box and its argument, with the text of pasted cards (one glyph
+    /// each in the editor) and without the attached files' paths.
+    fn command_line(&self) -> (String, String) {
+        let line = self.cards.expand_line(self.editor.text());
+        let line = line.trim_end();
+        let args = line.find(char::is_whitespace).map_or("", |at| line[at..].trim());
+        (line.to_owned(), args.to_owned())
+    }
+
     fn dispatch_slash_inner(
         &mut self,
         dispatch: SlashDispatch,
@@ -2417,7 +2469,15 @@ impl Composer {
             }
             SlashDispatch::Goal(arg) => {
                 self.slash.close();
-                ComposerAction::OpenGoal { text: arg, from_editor }
+                let text = arg.map(|arg| if from_editor { self.command_line().1 } else { arg });
+                if text.as_deref().is_some_and(goal::too_long) {
+                    self.set_notice(format!(
+                        "A goal has at most {} characters. Shorten it, or send the text as a message and set a short goal.",
+                        goal::MAX_CHARS
+                    ));
+                    return ComposerAction::Redraw;
+                }
+                ComposerAction::OpenGoal { text, from_editor }
             }
             SlashDispatch::Permissions(None) => {
                 if from_editor {
@@ -2532,6 +2592,7 @@ impl Composer {
                     if !matches!(status.link, LinkState::Ready { .. }) {
                         return ComposerAction::Taken;
                     }
+                    let (raw, text) = if from_editor { self.command_line() } else { (raw, text) };
                     let cleanup = if from_editor { DraftCleanup::CommandTextOnly } else { DraftCleanup::Keep };
                     return ComposerAction::RunSlash { name, text, raw, prompt: None, cleanup };
                 }

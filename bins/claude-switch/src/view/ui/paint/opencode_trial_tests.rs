@@ -1281,18 +1281,14 @@ fn compact_shows_delivered_task_notifications() {
         },
     };
 
-    // OpenCode / Claude Code compact (`compact_task_notifications == false`) keeps TaskNotification
-    // grouped under `Class::Notice` just as before this branch.
+    // OpenCode compact (`compact_task_notifications == false`) draws nothing for it: the finished
+    // subagent has a row of its own.
     let mut oc_model = Model::in_memory();
     oc_model.compact = Some(Default::default());
     oc_model.set_items([(id, item.clone())]);
     let mut oc_ui = new_chat_ui(&DARK);
     draw_ui(&mut oc_ui, &mut oc_model, &DARK, 860., 600., 1.);
-    assert!(
-        oc_ui.rows.iter().all(|r| r.title != "Task notification"),
-        "non-native compact must keep TaskNotification collapsed in Notice group: {:?}",
-        oc_ui.rows.iter().map(|r| &r.title).collect::<Vec<_>>()
-    );
+    assert!(oc_ui.rows.is_empty(), "{:?}", oc_ui.rows.iter().map(|r| &r.title).collect::<Vec<_>>());
 
     // Native compact (`compact_task_notifications == true`) renders delivered task notifications visibly.
     let mut model = Model::in_memory();

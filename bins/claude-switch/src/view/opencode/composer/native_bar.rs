@@ -21,9 +21,12 @@ use super::{
 
 const NATIVE_MODEL_MAX_W: f32 = 140.0;
 
-/// The Mode button: the first word of the mode's row in the menu it opens.
-fn mode_label(mode: NativeMode) -> &'static str {
-    match mode {
+/// The Mode button: the first word of the mode's row in the menu it opens. A rule that allows all
+/// tools leaves nothing for the two asking modes to ask about.
+fn mode_label(prefs: &NativeComposerPrefs) -> &'static str {
+    match prefs.mode {
+        NativeMode::Ask if prefs.all_tools => "Ask · all allowed ▾",
+        NativeMode::Edits if prefs.all_tools => "Edits · all allowed ▾",
         NativeMode::Ask => "Ask ▾",
         NativeMode::Edits => "Edits ▾",
         NativeMode::Open => "Open ▾",
@@ -38,6 +41,8 @@ pub struct NativeComposerPrefs {
     pub own_commands: Vec<String>,
     pub pins: Vec<String>,
     pub mode: NativeMode,
+    /// A rule from before the modes, or one held for this session, allows every tool.
+    pub all_tools: bool,
     pub sandbox_available: bool,
     pub prompt_suggestions: bool,
 }
@@ -49,6 +54,7 @@ impl Default for NativeComposerPrefs {
             own_commands: Vec::new(),
             pins: Vec::new(),
             mode: NativeMode::NEW_TAB,
+            all_tools: false,
             sandbox_available: !matches!(
                 claude_switch_agent::sandbox::cached_availability(),
                 claude_switch_agent::sandbox::Availability::Unavailable(_)
@@ -186,7 +192,7 @@ pub(super) fn build_overflow_cascade(
             }
             OverflowItem::Mode => MarkedNode::new(Item::new(
                 PickerChoice::Overflow(item.clone()),
-                format!("Mode: {}", mode_label(prefs.mode).trim_end_matches(" ▾")),
+                format!("Mode: {}", mode_label(prefs).trim_end_matches(" ▾")),
             )),
             OverflowItem::Handover => MarkedNode::new(Item::new(PickerChoice::Overflow(item.clone()), HANDOVER_LABEL)),
             OverflowItem::Compact => MarkedNode::new(Item::new(PickerChoice::Overflow(item.clone()), COMPACT_LABEL)),
@@ -209,7 +215,7 @@ pub(super) fn build_overflow_cascade(
 impl Composer {
     #[cfg(test)]
     pub(in crate::view::opencode) fn mode_button_text(&self) -> &'static str {
-        mode_label(self.native_prefs.mode)
+        mode_label(&self.native_prefs)
     }
 
     fn plan_native_chips(&self, p: &mut Painter, status: &Status) -> Vec<PlannedChip> {
@@ -252,7 +258,7 @@ impl Composer {
                     }
                 }
                 Control::Mode => {
-                    let label = mode_label(self.native_prefs.mode).to_owned();
+                    let label = mode_label(&self.native_prefs).to_owned();
                     let width = (p.measure(Face::Semibold, PILL_FONT, &label) + 16.0).ceil().max(52.0);
                     PlannedChip {
                         label,

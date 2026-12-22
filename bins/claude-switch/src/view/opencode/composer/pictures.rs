@@ -319,11 +319,13 @@ impl Composer {
     }
 
     pub(in crate::view::opencode) fn attach_files(&mut self, files: &[PathBuf]) {
+        let mut left_out = 0;
+        let mut why = "";
         for path in files {
             if self.native {
                 // Keep all filesystem metadata/open/header sniffing off the UI thread.
                 if crate::view::attach::paths(std::slice::from_ref(path)).is_empty() {
-                    self.set_notice("A file path could not be attached.");
+                    (left_out, why) = (left_out + 1, "A file path could not be attached.");
                     continue;
                 }
                 if self.attached_files.contains(path)
@@ -339,7 +341,7 @@ impl Composer {
                         charge: None,
                         state: State::Classifying(path.clone(), task),
                     }),
-                    Err(error) => self.set_notice(error),
+                    Err(error) => (left_out, why) = (left_out + 1, error),
                 }
                 continue;
             }
@@ -368,6 +370,12 @@ impl Composer {
                     break;
                 }
             }
+        }
+        // Said once all are through: attaching the next file clears the notice.
+        match left_out {
+            0 => {}
+            1 => self.set_notice(format!("One file was left out. {why}")),
+            n => self.set_notice(format!("{n} files were left out. {why}")),
         }
     }
 

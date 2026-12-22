@@ -4447,22 +4447,26 @@ impl AppState {
         items
     }
 
-    /// The rows of the tab's one permission mode, for the tab's menu and the composer's Mode button.
-    pub(crate) fn native_mode_menu_items(&self, id: u64) -> Vec<mdshared_ui::menu::Item<u32>> {
-        use mdshared_ui::menu::Item;
-        let tab = self.tabs.get(id);
-        let native = tab.and_then(|t| t.native.as_ref());
-        let folder = tab.and_then(|t| t.folder.as_deref());
-        let auto_on = native.is_some_and(|n| n.mode == NativeMode::Sandbox);
-        // A folder rule from before the modes: shown while it holds, to be switched off.
-        let all_tools = self.native_lives.get(&id).is_some_and(|l| l.session_all_tools)
-            || folder.is_some_and(|f| {
+    /// Whether a rule allows every tool in this tab: one for its folder from before the modes, shown
+    /// while it holds so that it can be switched off, or one held for the session.
+    pub(crate) fn native_all_tools(&self, tab: &crate::tabs::Tab) -> bool {
+        self.native_lives.get(&tab.id).is_some_and(|l| l.session_all_tools)
+            || tab.folder.as_deref().is_some_and(|f| {
                 self.config
                     .native_agent
                     .rules
                     .iter()
                     .any(|r| !r.disabled && r.kind == NativeRuleKind::AllTools && r.pattern == "*" && r.holds_in(f))
-            });
+            })
+    }
+
+    /// The rows of the tab's one permission mode, for the tab's menu and the composer's Mode button.
+    pub(crate) fn native_mode_menu_items(&self, id: u64) -> Vec<mdshared_ui::menu::Item<u32>> {
+        use mdshared_ui::menu::Item;
+        let tab = self.tabs.get(id);
+        let native = tab.and_then(|t| t.native.as_ref());
+        let auto_on = native.is_some_and(|n| n.mode == NativeMode::Sandbox);
+        let all_tools = tab.is_some_and(|t| self.native_all_tools(t));
         let mut items = mode::rows(native.map(|n| n.mode));
         items.extend(auto_menu(
             claude_switch_agent::sandbox::cached_availability(),

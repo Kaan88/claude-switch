@@ -462,7 +462,7 @@ pub struct Model {
     /// True when items are pushed in memory instead of read from a Claude transcript file.
     pub(super) compact: Option<std::sync::Arc<Vec<crate::opencode_chat::panels::Child>>>,
     /// Only native tabs promote delivered `TaskNotification` notices into top-level compact rows;
-    /// OpenCode and Claude Code keep them grouped in `Class::Notice`.
+    /// OpenCode, whose finished subagents have a row of their own, shows nothing for them.
     pub(super) compact_task_notifications: bool,
     in_memory: bool,
     pub(super) streaming: BTreeSet<ItemId>,

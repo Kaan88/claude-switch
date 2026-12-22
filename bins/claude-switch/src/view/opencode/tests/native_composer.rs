@@ -103,6 +103,7 @@ fn native_composer_shows_configured_slots_in_order_without_terminal_reserve() {
         own_commands: vec!["/review".into(), String::new(), String::new()],
         pins: Vec::new(),
         mode: NativeMode::Edits,
+        all_tools: false,
         sandbox_available: false,
         prompt_suggestions: false,
     };
@@ -601,6 +602,239 @@ fn native_composer_up_down_recalls_prompts_and_preserves_draft() {
     assert_eq!(pane.composer.text(), "second prompt");
     pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
     assert_eq!(pane.composer.text(), "my unfinished draft");
+}
+
+/// A tab whose history holds `prompts`, oldest first, drawn once.
+fn pane_with_prompts(prompts: &[&str]) -> (OpenCodePane, FakePort) {
+    let mut status = native_status();
+    status.session = Some("sess-drafts".into());
+    let (mut pane, port) = make_native_pane(status);
+    port.push(Update::Items {
+        reset: true,
+        upsert: prompts.iter().zip(1..).map(|(text, i)| prompt_item(10 * i, text, false)).collect(),
+        remove: Vec::new(),
+        message_ids: Default::default(),
+    });
+    pane.drain();
+    draw_at(&mut pane, 700, 640, true);
+    (pane, port)
+}
+
+fn press(pane: &mut OpenCodePane, name: KeyName, mods: Mods) {
+    pane.key(Some(&name), mods, None, false, Instant::now());
+    draw_at(pane, 700, 640, true);
+}
+
+fn ctrl() -> Mods {
+    Mods { ctrl: true, ..Mods::default() }
+}
+
+/// Up and Down move between the lines a long paragraph wraps to. Only the first and the last of
+/// them lead to another prompt.
+#[test]
+fn up_and_down_in_a_wrapped_paragraph_move_the_caret_and_keep_the_draft() {
+    let long = "words that wrap over a few lines ".repeat(8);
+    let (mut pane, _) = pane_with_prompts(&["older", &long]);
+    let draft = "my own long paragraph without a break ".repeat(8);
+    pane.text(&draft, Instant::now());
+    draw_at(&mut pane, 700, 640, true);
+    let mut steps = 0;
+    loop {
+        press(&mut pane, KeyName::Up, Mods::default());
+        if pane.composer.text() != draft {
+            break;
+        }
+        steps += 1;
+        assert!(steps < 20, "Up on the first line shows the last prompt");
+    }
+    assert!(steps >= 2, "{steps} steps through a paragraph of several lines");
+    assert_eq!(pane.composer.text(), long);
+    // The caret is at the start of the recalled prompt, which wraps too.
+    press(&mut pane, KeyName::Down, Mods::default());
+    assert_eq!(pane.composer.text(), long, "Down goes to the prompt's own next line");
+    press(&mut pane, KeyName::End, ctrl());
+    press(&mut pane, KeyName::Down, Mods::default());
+    assert_eq!(pane.composer.text(), draft);
+}
+
+/// Editing or sending a recalled prompt takes the draft's place. Ctrl+Z brings the draft back with
+/// everything that was in it.
+#[test]
+fn ctrl_z_brings_back_the_draft_after_a_recalled_prompt_was_edited_or_sent() {
+    use crate::opencode_chat_tab::ChatPane;
+    let file = std::env::temp_dir().join(format!("cs-set-aside-{}.txt", std::process::id()));
+    std::fs::write(&file, "notes").unwrap();
+    let (mut pane, port) = pane_with_prompts(&["old prompt"]);
+    pane.text("keep me ", Instant::now());
+    let _ = pane.paste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl", None, Instant::now());
+    let picture = claude_switch_core::transcript::Picture::inline("image/png", vec![1, 2, 3]);
+    pane.composer
+        .put_back(&crate::opencode_chat::types::PromptText { pictures: vec![picture].into(), ..Default::default() });
+    pane.composer.attach_files(std::slice::from_ref(&file));
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while ChatPane::unsaved_pictures(&pane) {
+        pane.composer.collect_pictures();
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let draft = pane.composer.prompt();
+    assert!(draft.full.contains("keep me") && draft.full.contains("cs-set-aside"));
+    assert_eq!((draft.pastes.len(), draft.pictures.len()), (1, 1));
+
+    // Edited: Ctrl+Z takes the edit back first, then the recalled prompt.
+    press(&mut pane, KeyName::Up, Mods::default());
+    pane.text("!", Instant::now());
+    assert_eq!(pane.composer.text(), "!old prompt");
+    press(&mut pane, KeyName::Char('z'), ctrl());
+    assert_eq!(pane.composer.text(), "old prompt");
+    press(&mut pane, KeyName::Char('z'), ctrl());
+    assert_eq!(pane.composer.prompt(), draft);
+    press(&mut pane, KeyName::Char('y'), ctrl());
+    assert_eq!(pane.composer.text(), "old prompt");
+    press(&mut pane, KeyName::Char('z'), ctrl());
+    assert_eq!(pane.composer.prompt(), draft);
+
+    // The same from the box's own menu, whose first row is Undo.
+    press(&mut pane, KeyName::Char('y'), ctrl());
+    assert_eq!(pane.composer.text(), "old prompt");
+    press(&mut pane, KeyName::F(10), Mods { shift: true, ..Mods::default() });
+    press(&mut pane, KeyName::Down, Mods::default());
+    press(&mut pane, KeyName::Enter, Mods::default());
+    assert_eq!(pane.composer.prompt(), draft);
+
+    // Sent.
+    press(&mut pane, KeyName::Home, ctrl());
+    press(&mut pane, KeyName::Up, Mods::default());
+    assert_eq!(pane.composer.text(), "old prompt");
+    press(&mut pane, KeyName::Enter, Mods::default());
+    assert_eq!(pane.composer.text(), "");
+    drop(port);
+    press(&mut pane, KeyName::Char('z'), ctrl());
+    assert_eq!(pane.composer.prompt(), draft);
+    let _ = std::fs::remove_file(&file);
+}
+
+/// A queued message that is taken back, or refused, belongs with the user's draft, not with the old
+/// prompt that is shown in its place.
+#[test]
+fn a_message_that_comes_back_during_recall_joins_the_draft() {
+    let returned = || Update::PutBack { id: "m1".into(), text: "came back".into() };
+    for hidden in [false, true] {
+        let (mut pane, port) = pane_with_prompts(&["old prompt"]);
+        pane.text("my draft", Instant::now());
+        press(&mut pane, KeyName::Up, Mods::default());
+        assert_eq!(pane.composer.text(), "old prompt");
+        if hidden {
+            pane.composer.hide();
+        }
+        port.push(returned());
+        pane.drain();
+        let saved = crate::opencode_chat_tab::ChatPane::draft(&pane).unwrap();
+        assert_eq!(saved.prompt.full, "my draft\n\ncame back", "hidden={hidden}");
+        draw_at(&mut pane, 700, 640, true);
+        assert_eq!(pane.composer.text(), "my draft\n\ncame back", "hidden={hidden}");
+    }
+}
+
+/// A pasted card is one glyph in the editor. A goal gets its text, and one that is too long stays
+/// in the box.
+#[test]
+fn goal_command_takes_the_text_of_pasted_cards() {
+    let (mut pane, _) = pane_with_prompts(&[]);
+    let lines = (0..12).map(|i| format!("step {i}")).collect::<Vec<_>>();
+    let _ = pane.paste(&lines.join("\n"), None, Instant::now());
+    press(&mut pane, KeyName::Home, ctrl());
+    pane.text("/goal finish ", Instant::now());
+    let event = pane.key(Some(&KeyName::Enter), Mods::default(), None, false, Instant::now());
+    let Some(PaneEvent::OpenGoal { text: Some(text), from_editor: true }) = event else { panic!("{event:?}") };
+    assert_eq!(text, format!("finish {}", lines.join("\n")));
+
+    pane.composer.clear_draft();
+    let long = (0..90).map(|i| format!("step {i}")).collect::<Vec<_>>().join("\n");
+    let _ = pane.paste(&long, None, Instant::now());
+    press(&mut pane, KeyName::Home, ctrl());
+    pane.text("/goal ", Instant::now());
+    let event = pane.key(Some(&KeyName::Enter), Mods::default(), None, false, Instant::now());
+    assert!(!matches!(event, Some(PaneEvent::OpenGoal { .. })), "{event:?}");
+    assert!(pane.composer.limit_notice().unwrap().contains("at most 400 characters"));
+    assert_eq!(pane.composer.text(), format!("/goal {long}"));
+}
+
+/// The box moves along when the tab goes to another folder, and `@` must list the new one.
+#[test]
+fn at_lists_the_new_folder_after_the_tab_moved() {
+    use crate::opencode_chat_tab::ChatPane;
+    let root = std::env::temp_dir().join(format!("cs-at-moved-{}", std::process::id()));
+    let pane_in = |name: &str| {
+        let folder = root.join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(format!("{name}-file.txt")), "x").unwrap();
+        let port = FakePort::new();
+        port.push_status(native_status());
+        let mut pane = OpenCodePane::new(Box::new(port), folder, String::new());
+        pane.set_native();
+        pane.enable_files(Vec::new());
+        pane.drain();
+        pane
+    };
+    let (mut old, mut new) = (pane_in("before"), pane_in("after"));
+    let state = ChatPane::take_ui_state(&mut old).unwrap();
+    ChatPane::restore_ui_state(&mut new, state, true);
+    draw_at(&mut new, 700, 640, true);
+    new.text("@file", Instant::now());
+    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+    while new.composer.files_loading() {
+        new.composer.collect_files();
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    press(&mut new, KeyName::Enter, Mods::default());
+    assert_eq!(new.composer.text(), "@after-file.txt ");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// An all-tools rule from before the modes holds in every mode: "Ask" alone would be untrue.
+#[test]
+fn the_mode_button_says_when_a_rule_allows_everything() {
+    use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel};
+    let mut st = crate::state::AppState::new(crate::source::Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![Endpoint {
+        name: "Test".into(),
+        format: NativeFormat::Anthropic,
+        base_url: "http://127.0.0.1:1".into(),
+        models: vec![NativeModel {
+            id: "sonnet".into(),
+            context_window: Some(200_000),
+            manual_window: false,
+            efforts: Vec::new(),
+            default_effort: None,
+        }],
+        ..Default::default()
+    }];
+    let id = st.open_native_agent_tab(&PathBuf::from("C:\\work\\demo"), None, None).unwrap();
+    let (mut pane, _) = make_native_pane(native_status());
+    let mut label = |st: &crate::state::AppState| {
+        pane.composer.native_prefs = st.native_composer_prefs(st.tabs.get(id).unwrap());
+        pane.composer.mode_button_text()
+    };
+    st.set_native_mode(id, NativeMode::Ask);
+    assert_eq!(label(&st), "Ask ▾");
+    st.toggle_native_all_tools(id);
+    assert_eq!(label(&st), "Ask · all allowed ▾");
+    st.set_native_mode(id, NativeMode::Open);
+    assert_eq!(label(&st), "Open ▾");
+}
+
+/// The next file that is taken must not clear the word about those that were not.
+#[test]
+fn files_left_out_of_a_batch_are_said_after_the_batch() {
+    let file = std::env::temp_dir().join(format!("cs-batch-{}.txt", std::process::id()));
+    std::fs::write(&file, "x").unwrap();
+    let (mut pane, _) = pane_with_prompts(&[]);
+    pane.composer.attach_files(&["bad\"one".into(), "bad\"two".into(), file.clone()]);
+    let notice = pane.composer.limit_notice().expect("files were left out");
+    assert!(notice.starts_with("2 files were left out."), "{notice}");
+    let _ = std::fs::remove_file(&file);
 }
 
 #[test]

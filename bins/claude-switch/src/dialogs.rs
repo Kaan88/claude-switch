@@ -1394,6 +1394,17 @@ fn accounts_changed(st: &mut AppState, now: Instant) {
     st.refresh(now);
 }
 
+/// As [`key`], for a key that may be held. The Enter that opened the colour picker, or the goal
+/// dialog with the paused goal in it, must not go on to answer it.
+pub fn key_press(st: &mut AppState, now: Instant, k: &KeyName, mods: Mods, text: Option<&str>, repeat: bool) -> bool {
+    let held = match &st.dialog {
+        Some(Dialog::Settings(s)) if s.colour_open() => matches!(k, KeyName::Enter | KeyName::Escape),
+        Some(Dialog::Name { then: NameFor::Goal(_), .. }) => matches!(k, KeyName::Enter),
+        _ => false,
+    };
+    (repeat && held) || key(st, now, k, mods, text)
+}
+
 /// A key while a dialog is open. True when it was used.
 pub fn key(st: &mut AppState, now: Instant, k: &KeyName, mods: Mods, text: Option<&str>) -> bool {
     let Some(mut dialog) = st.dialog.take() else { return false };

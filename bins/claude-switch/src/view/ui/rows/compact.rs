@@ -8,6 +8,8 @@ enum Class {
     Notice,
     Agent,
     Message,
+    /// Not shown: OpenCode reports a finished subagent on its own row.
+    Hidden,
 }
 fn class(item: &Item, show_task_notifications: bool) -> Class {
     match &item.kind {
@@ -16,7 +18,13 @@ fn class(item: &Item, show_task_notifications: bool) -> Class {
         | ItemKind::Notice { kind: NoticeKind::Thought, .. }
         | ItemKind::Assistant { thought: true, .. } => Class::Activity,
         ItemKind::Notice { kind: NoticeKind::ApiError | NoticeKind::Interrupted, .. } => Class::Message,
-        ItemKind::Notice { kind: NoticeKind::TaskNotification, .. } if show_task_notifications => Class::Message,
+        ItemKind::Notice { kind: NoticeKind::TaskNotification, .. } => {
+            if show_task_notifications {
+                Class::Message
+            } else {
+                Class::Hidden
+            }
+        }
         ItemKind::Notice { .. } => Class::Notice,
         _ => Class::Message,
     }
@@ -59,6 +67,7 @@ impl Rows<'_> {
                         row.message_time = None;
                     }
                 }
+                Class::Hidden => continue,
                 Class::Agent => {
                     let ItemKind::Tool { subagent, summary, state, .. } = &item.kind else { unreachable!() };
                     let agent = children.iter().find(|c| Some(&c.id) == subagent.as_ref());

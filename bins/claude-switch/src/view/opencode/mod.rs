@@ -3928,6 +3928,7 @@ impl ChatPane for OpenCodePane {
             if wake.is_some() {
                 state.composer.wake = wake;
             }
+            state.composer.follow_folder(&self.composer);
             self.composer = state.composer;
         }
         self.panel.restore_state(state.panel);
