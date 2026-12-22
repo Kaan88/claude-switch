@@ -161,6 +161,37 @@ fn plain_http_is_sent_on_with_its_own_host_line_and_nothing_after_the_request() 
 }
 
 #[test]
+fn a_redirect_is_handed_back_and_leads_to_no_other_site() {
+    let rig = public();
+    for (location, next) in [
+        ("http://evil.test/", "GET http://evil.test/ HTTP/1.1\r\n{key}\r\n"),
+        ("https://evil.test/", "CONNECT evil.test:443 HTTP/1.1\r\n{key}\r\n"),
+        ("http://169.254.169.254/", "GET http://169.254.169.254/ HTTP/1.1\r\n{key}\r\n"),
+        ("http://crates.io:8080/", "GET http://crates.io:8080/ HTTP/1.1\r\n{key}\r\n"),
+    ] {
+        let (lookups, reached) = (rig.lookups.load(Ordering::SeqCst), rig.reached.held().len());
+        let mut client = rig.connect();
+        client.write_all(format!("GET http://crates.io/ HTTP/1.1\r\n{}\r\n", rig.key()).as_bytes()).unwrap();
+        let (mut server, _) = rig.server.accept().unwrap();
+        server.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let mut start = [0u8; 14];
+        server.read_exact(&mut start).unwrap();
+        assert_eq!(&start, b"GET / HTTP/1.1");
+        let redirect = format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n");
+        server.write_all(redirect.as_bytes()).unwrap();
+        // On the connection that is open already, the next request goes nowhere.
+        let _ = client.write_all(next.replace("{key}", &rig.key()).as_bytes());
+        assert!(!all(&mut server).contains("evil.test"), "{location}");
+        drop(server);
+        assert_eq!(all(&mut client), redirect, "the proxy follows nothing by itself");
+        let (status, answer) = rig.ask(next);
+        assert_eq!(status, 403, "{location}: {answer}");
+        assert_eq!(rig.lookups.load(Ordering::SeqCst), lookups + 1, "{location}");
+        assert_eq!(rig.reached.held().len(), reached + 1, "{location}");
+    }
+}
+
+#[test]
 fn other_sites_addresses_and_ports_are_refused_before_any_lookup() {
     let rig = public();
     for target in [
@@ -282,6 +313,7 @@ fn a_site_at_a_local_or_special_address_is_refused() {
         "10.0.0.1",
         "100.64.0.1",
         "169.254.169.254",
+        "168.63.129.16",
         "172.31.255.255",
         "192.0.0.8",
         "192.168.1.1",

@@ -71,10 +71,12 @@ fn sites() {
         );
     }
 
-    // Another site is refused by the proxy, and Switch knows which one it was.
+    // Another site is refused by the proxy, and Switch knows which one it was. The variables Switch was
+    // started with do not lead past it.
+    let inherited = [("NO_PROXY", "*"), ("HTTPS_PROXY", "http://127.0.0.1:1")];
     let other = "curl.exe -q -sS --ssl-no-revoke --max-time 30 -o NUL https://example.com/";
-    let (control, _) = run(None, other);
-    let (inside, blocked) = run(Some(&limited), other);
+    let (control, _) = run_ps_in(cwd, None, &inherited, other, LIMIT);
+    let (inside, blocked) = run_ps_in(cwd, Some(&limited), &inherited, other, LIMIT);
     let ok = control.healthy() && inside.completed_probe() && !inside.healthy() && blocked == ["example.com"];
     report(
         "other_site",

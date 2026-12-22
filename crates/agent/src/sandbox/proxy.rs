@@ -713,13 +713,15 @@ fn is_public(ip: IpAddr) -> bool {
     }
 }
 
-/// IANA's special-purpose registry, with multicast and reserved space.
+/// IANA's special-purpose registry, with multicast and reserved space, and the one address by which
+/// Azure's machines reach their host, which looks like any other.
 fn is_public_v4(ip: Ipv4Addr) -> bool {
     let special = matches!(
         ip.octets(),
         [0 | 10 | 127, ..]
             | [100, 64..=127, ..]
             | [169, 254, ..]
+            | [168, 63, 129, 16]
             | [172, 16..=31, ..]
             | [192, 0, 0 | 2, _]
             | [192, 88, 99, _]
