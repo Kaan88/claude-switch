@@ -102,8 +102,8 @@ impl Inner {
                     session.expire_asks(Instant::now())
                 });
                 // Nobody would settle these cards any more.
-                if expired.is_err() {
-                    session.inner.abandon_if(None, |state| !state.running && !state.closed);
+                if let Err(fault) = expired {
+                    session.inner.abandon_if(None, &fault, |state| !state.running && !state.closed);
                 }
             }
         });
