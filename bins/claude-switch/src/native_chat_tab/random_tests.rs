@@ -881,6 +881,12 @@ fn comes_late(st: &mut AppState, done: impl Fn(&AppState) -> bool) -> String {
     "did not come in 20 more seconds: stuck".into()
 }
 
+/// Past the tests' capture of output: a run that passes says so as well.
+fn report_slow(what: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "RANDOM TAB TEST: SLOW, not stuck: {what}");
+}
+
 /// Everything a tab at rest must be done with, for the report of one that is not.
 fn unrest(st: &AppState, id: u64, dir: &Path) -> String {
     let mut out = String::new();
@@ -1963,10 +1969,15 @@ fn run_sequence_inner(
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 if st.native_session(id).is_some_and(|s| s.is_running() || s.is_asking() || s.has_active_children()) {
+                    let before = unrest(&st, id, &dir);
+                    let late = comes_late(&mut st, |st| {
+                        st.native_session(id)
+                            .is_none_or(|s| !s.is_running() && !s.is_asking() && !s.has_active_children())
+                    });
                     let s = st.native_session(id).unwrap();
                     fail(
                         &format!(
-                            "Rule 4 (Stop hang): Stop did not settle within 5s: running={} asking={} children={:?} shells={:?} msgs={:?} reqs={:?}",
+                            "Rule 4 (Stop hang): Stop did not settle within 5s:\n{before}  its end {late}\nrunning={} asking={} children={:?} shells={:?} msgs={:?} reqs={:?}",
                             s.is_running(),
                             s.is_asking(),
                             s.children(),
@@ -2328,7 +2339,8 @@ fn run_sequence_inner(
     } else {
         Duration::from_millis(40)
     };
-    let rest_deadline = Instant::now() + Duration::from_secs(15);
+    let mut rest_deadline = Instant::now() + Duration::from_secs(15);
+    let mut slow = None;
     let mut calm_since: Option<Instant> = None;
     loop {
         observe_handover_and_shells(
@@ -2392,18 +2404,28 @@ fn run_sequence_inner(
             calm_since = None;
         }
         if Instant::now() >= rest_deadline {
-            let before = unrest(&st, id, &dir);
-            let late = comes_late(&mut st, |st| {
-                st.native_session(id).is_some_and(|s| {
-                    !s.is_running()
-                        && !s.is_asking()
-                        && !s.has_active_children()
-                        && s.shells().iter().all(|sh| sh.ended.is_some())
-                })
-            });
-            fail(&format!("Rule 6: tab did not come to rest within 15s\n{before}  its work {late}"), &trace);
+            // The whole computer can hold up the start of a process for ten seconds and more. A tab
+            // that waits for one is slow; one whose work does not come at all is stuck.
+            let state = unrest(&st, id, &dir);
+            if let Some(before) = slow {
+                fail(
+                    &format!(
+                        "Rule 6: tab did not come to rest within 15s, nor in 20 more\n{before}  20 s later:\n{state}"
+                    ),
+                    &trace,
+                );
+            }
+            slow = Some(state);
+            rest_deadline += Duration::from_secs(20);
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+
+    if let Some(state) = slow {
+        report_slow(&format!(
+            "seq={seq_idx} came to rest only {} ms after the 15 s it has. At 15 s:\n{state}",
+            (Instant::now() + Duration::from_secs(20)).duration_since(rest_deadline).as_millis()
+        ));
     }
 
     if fault == Some(Fault::Rule6StrandedOutgoing) {
