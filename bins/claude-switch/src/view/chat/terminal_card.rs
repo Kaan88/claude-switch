@@ -253,7 +253,9 @@ pub(super) fn starts(screen: &Screen, r: usize) -> bool {
 /// The row's text from column `col` on.
 fn from_column(screen: &Screen, r: usize, col: usize) -> String {
     screen.line(r).map_or_else(String::new, |line| {
-        line.cells().iter().skip(col).filter(|c| !c.is_spacer()).map(|c| c.ch).collect()
+        let mut text = String::new();
+        (col..line.len()).for_each(|col| crate::term::push_char(&mut text, line, col));
+        text
     })
 }
 
@@ -285,13 +287,14 @@ pub(super) fn encode(screen: &Screen, rows: Range<usize>) -> (String, usize, usi
         let end = if line.cell(end).is_spacer() { end + 1 } else { end };
         widest = widest.max(end);
         let mut pen: Option<(Color, Color, Attrs)> = None;
-        for cell in line.cells().iter().take(end).filter(|c| !c.is_spacer()) {
+        for (col, cell) in line.cells().iter().enumerate().take(end).filter(|(_, c)| !c.is_spacer()) {
             let look = (cell.fg, cell.bg, cell.attrs);
             if pen != Some(look) {
                 out.push_str(&sgr(look));
                 pen = Some(look);
             }
             out.push(if cell.ch.is_control() { ' ' } else { cell.ch });
+            out.push_str(line.marks(col));
         }
         if pen.is_some() {
             out.push_str("\u{1b}[0m");

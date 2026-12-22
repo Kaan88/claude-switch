@@ -674,7 +674,7 @@ dependencies = [
 [[package]]
 name = "mdshared-pty"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=1641f1e35dbfbe541d337f03bdef5a869335a8a6#1641f1e35dbfbe541d337f03bdef5a869335a8a6"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=513492aaa64672eb0429ff8030a52a5cf3ddb918#513492aaa64672eb0429ff8030a52a5cf3ddb918"
 dependencies = [
  "libc",
  "windows-sys 0.59.0",
@@ -683,7 +683,10 @@ dependencies = [
 [[package]]
 name = "mdshared-term"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=1641f1e35dbfbe541d337f03bdef5a869335a8a6#1641f1e35dbfbe541d337f03bdef5a869335a8a6"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=513492aaa64672eb0429ff8030a52a5cf3ddb918#513492aaa64672eb0429ff8030a52a5cf3ddb918"
+dependencies = [
+ "unicode-width",
+]
 
 [[package]]
 name = "memchr"

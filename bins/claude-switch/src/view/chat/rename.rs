@@ -374,9 +374,10 @@ fn checkable(line: &str, cols: usize) -> bool {
 /// the character before it (a name in decomposed form), a zero-width space or joiner, a
 /// variation selector (the emoji form of `❤️`), an emoji skin tone, a flag's half or a tag.
 /// Claude Code and the terminal can then disagree on the cells, and the line never reads back.
+/// The terminal keeps such marks with their character, but drops some of what is invisible, and
+/// Windows' console counts a skin tone or a joined emoji wider than the terminal does.
 /// Scripts whose letters take such marks as a rule (Hebrew and Arabic points, the Indic and
-/// Southeast Asian scripts) are refused as a whole: their marks are not all in the terminal's
-/// table of zero-width characters.
+/// Southeast Asian scripts) are refused as a whole: some of their marks take a cell of their own.
 fn cell_by_cell(c: char) -> bool {
     const REFUSED: &[(u32, u32)] = &[
         (0x0300, 0x036F),   // combining diacritical marks
@@ -1234,6 +1235,25 @@ mod tests {
             let mut f = live();
             f.tab().cli_rename = Some(CliRename::new("s-1", name));
             assert!(tick(&mut f, SECOND), "{name}");
+        }
+    }
+
+    /// Every character a name may have takes its own cells and reads back, whatever stands
+    /// before it.
+    #[test]
+    fn every_character_a_name_may_have_reads_back_from_the_terminal() {
+        let accepted: Vec<char> = ('\0'..=char::MAX).filter(|c| cell_by_cell(*c)).collect();
+        assert!(accepted.len() > 100_000);
+        for part in accepted.chunks(60) {
+            let name = format!("x{}x", part.iter().collect::<String>());
+            let mut screen = mdshared_term::Screen::new(130, 1, 0);
+            screen.feed(name.as_bytes());
+            assert_eq!(screen.row_text(0), name, "{}", name.escape_unicode());
+            let cells: usize = name.chars().map(|c| usize::from(mdshared_term::char_width(c))).sum();
+            assert_eq!((screen.cursor().col, mdshared_term::str_width(&name)), (cells, cells));
+        }
+        for refused in ['\u{301}', '\u{200b}', '\u{200d}', '\u{fe0f}', '\u{1f3fd}', '\u{ad}', '\u{61c}', '\u{202e}'] {
+            assert!(!cell_by_cell(refused), "{}", refused.escape_unicode());
         }
     }
 

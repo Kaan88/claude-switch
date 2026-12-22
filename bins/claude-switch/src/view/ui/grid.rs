@@ -15,10 +15,11 @@
 use std::ops::Range;
 
 use claude_switch_core::transcript::escape_len;
-use mdshared_term::{Attrs, Color, Screen, char_width};
+use mdshared_term::{Attrs, Color, Screen, str_width};
 use mdshared_ui::gfx::{Painter, Rect};
 use mdshared_ui::termview::{self, CellFont, Metrics, Scheme, View};
 use mdshared_ui::theme::Palette;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// The size of the output's text, as the conversation's other mono text.
 pub(in crate::view) const FONT_SIZE: f32 = 12.0;
@@ -131,9 +132,10 @@ fn room(rows: usize, cols: usize) -> usize {
     rows * cols.saturating_sub(1).max(1)
 }
 
-/// The cells a character takes; a tab its widest step.
-fn cells_of(c: char) -> usize {
-    if c == '\t' { TAB } else { usize::from(char_width(c)) }
+/// The cells a character with all that joins it takes at most. A `U+FE0F` that starts a piece of
+/// text (a colour code stands before it) can still widen the character in front of that code.
+fn cells_of(character: &str) -> usize {
+    str_width(character) + usize::from(character.starts_with('\u{fe0f}'))
 }
 
 /// The line's pieces up to `room` cells, how many cells they take, and whether that is all of it.
@@ -144,12 +146,13 @@ fn cut<'a>(line: &[Piece<'a>], room: usize) -> (Vec<Piece<'a>>, usize, bool) {
         match piece {
             Piece::Text(t) => {
                 let mut end = t.len();
-                for (i, c) in t.char_indices() {
-                    if cells + cells_of(c) > room {
+                for (i, character) in t.grapheme_indices(true) {
+                    let more = cells_of(character);
+                    if cells + more > room {
                         end = i;
                         break;
                     }
-                    cells += cells_of(c);
+                    cells += more;
                 }
                 out.push(Piece::Text(&t[..end]));
                 if end < t.len() {
@@ -330,8 +333,9 @@ fn is_blank(c: &mdshared_term::Cell) -> bool {
     c.ch == ' ' && c.bg == Color::Default && !c.attrs.contains(Attrs::INVERSE)
 }
 
+/// Nothing on the row: no text (a mark on a space is some) and no background.
 fn blank(screen: &Screen, row: usize) -> bool {
-    screen.line(row).is_none_or(|line| line.cells().iter().all(is_blank))
+    screen.line(row).is_none_or(|line| line.cells().iter().all(is_blank) && line.text().is_empty())
 }
 
 /// The plain text of the first `used` rows, and where each column starts in it.
@@ -348,7 +352,7 @@ fn plain(screen: &Screen, used: usize) -> (String, Vec<Row>) {
                 bounds.push(bounds.last().copied().unwrap_or(text.len()));
             } else {
                 bounds.push(text.len());
-                text.push(cell.ch);
+                crate::term::push_char(&mut text, line, col);
             }
         }
         // A row the output ended keeps no blanks at its end; a wrapped row is all text.

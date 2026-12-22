@@ -396,3 +396,39 @@ fn a_pattern_past_the_size_limits_is_refused_quickly_as_too_large() {
     f.update(&s, 1, 3);
     assert_eq!(f.count(), "1 of 1");
 }
+
+#[test]
+fn what_joins_a_character_is_found_and_marks_the_whole_character() {
+    let s = screen(30, 2, format!("{} end", crate::term::JOINED).as_bytes());
+    for (query, from, to) in [
+        ("e\u{301}", 3, 3),
+        ("\u{301}", 3, 3),
+        ("CAFE\u{301} \u{1f44d}", 0, 6),
+        ("\u{1f44d}\u{1f3fd}", 5, 6),
+        ("\u{1f3fd}", 5, 6),
+        ("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", 8, 9),
+        ("\u{1f469}", 8, 9),
+        ("\u{2764}\u{fe0f}", 11, 12),
+        ("\u{2764}", 11, 12),
+        ("\u{fe0f} end", 11, 16),
+        // What stands after them is marked where it is.
+        ("end", 14, 16),
+    ] {
+        assert_eq!(spans(&search(&s, query, false)), [((0, from), (0, to))], "{}", query.escape_unicode());
+    }
+    let re = Options { regex: true, ..Options::default() };
+    assert_eq!(found(&s, r"caf\w+", re), [((0, 0), (0, 3))]);
+    // Across a wrap, and two matches inside one character are one.
+    assert_eq!(spans(&search(&screen(4, 3, "abce\u{301}f".as_bytes()), "e\u{301}f", false)), [((0, 3), (1, 0))]);
+    let women = screen(20, 1, "\u{1f469}\u{200d}\u{1f469}\u{200d}\u{1f467} \u{1f469}".as_bytes());
+    assert_eq!(spans(&search(&women, "\u{1f469}", false)), [((0, 0), (0, 1)), ((0, 3), (0, 4))]);
+}
+
+#[test]
+fn an_accent_does_not_end_a_word() {
+    let word = Options { whole_word: true, ..Options::default() };
+    let s = screen(30, 1, "cafe\u{301} cafe caf\u{e9}".as_bytes());
+    assert_eq!(found(&s, "cafe", word), [((0, 5), (0, 8))]);
+    assert_eq!(found(&s, "cafe\u{301}", word), [((0, 0), (0, 3))]);
+    assert_eq!(found(&s, "cafe", Options { regex: true, ..word }), [((0, 5), (0, 8))], "as a pattern does");
+}

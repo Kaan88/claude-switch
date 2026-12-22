@@ -183,9 +183,12 @@ fn close_dropped(entries: &mut Entries, model: &Model) {
 }
 
 /// Text compared without its spacing: the transcript keeps a message's lines, the screen and a
-/// paste may not.
+/// paste may not. Its accents are composed, as Claude Code saves them (2.1.355: `e` and `U+0301`
+/// typed are `é` in the transcript).
 fn squash(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    use unicode_normalization::UnicodeNormalization;
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_ascii() { text } else { text.nfc().collect() }
 }
 
 /// The transcript's prompt is this message: its text (after any attached paths), or a picture
@@ -514,3 +517,9 @@ impl AppState {
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn a_message_is_its_transcripts_prompt_with_the_accents_composed() {
+    assert!(same_as("caf\u{e9} \u{1f44d}\u{1f3fd}", 0, "cafe\u{301} \u{1f44d}\u{1f3fd}", false));
+    assert!(!same_as("cafe", 0, "cafe\u{301}", false));
+}

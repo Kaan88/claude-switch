@@ -638,24 +638,22 @@ impl Ui {
     }
 }
 
+/// The word at `at`, in whole characters: an accent or a skin tone goes with what it joins.
 fn word(text: &str, at: usize) -> (usize, usize) {
-    let class = |c: char| {
-        if c.is_whitespace() {
-            0
-        } else if c.is_alphanumeric() || c == '_' {
-            1
-        } else {
-            2
-        }
+    use unicode_segmentation::UnicodeSegmentation;
+    let class = |character: &str| match character.chars().next() {
+        Some(c) if c.is_whitespace() => 0,
+        Some(c) if c.is_alphanumeric() || c == '_' => 1,
+        _ => 2,
     };
     let mut left = at.min(text.len());
     if left == text.len() {
-        left = text.char_indices().next_back().map_or(0, |(i, _)| i);
+        left = text.grapheme_indices(true).next_back().map_or(0, |(i, _)| i);
     }
-    let Some(c) = text[left..].chars().next() else { return (0, 0) };
-    let k = class(c);
-    let right = left + text[left..].chars().take_while(|&x| class(x) == k).map(char::len_utf8).sum::<usize>();
-    left -= text[..left].chars().rev().take_while(|&x| class(x) == k).map(char::len_utf8).sum::<usize>();
+    let Some(first) = text[left..].graphemes(true).next() else { return (0, 0) };
+    let k = class(first);
+    let right = left + text[left..].graphemes(true).take_while(|x| class(x) == k).map(str::len).sum::<usize>();
+    left -= text[..left].graphemes(true).rev().take_while(|x| class(x) == k).map(str::len).sum::<usize>();
     (left, right)
 }
 
@@ -1546,5 +1544,19 @@ mod tests {
         ui.wheel(ui.body.cx(), ui.body.cy(), -10_000.0);
         ui.draw(&mut p, pal, area, &mut model, (-1.0, -1.0), Instant::now(), false);
         assert!(ui.follow.active() && ui.covered == 0.0);
+    }
+
+    #[test]
+    fn a_double_click_takes_an_accent_with_its_letter() {
+        let text = "un cafe\u{301}s \u{1f44d}\u{1f3fd} ok";
+        let word_of = |at: usize| {
+            let (a, b) = word(text, at);
+            &text[a..b]
+        };
+        assert_eq!(word_of(3), "cafe\u{301}s");
+        assert_eq!(word_of(text.find('s').unwrap()), "cafe\u{301}s");
+        assert_eq!(word_of(text.find('\u{1f44d}').unwrap()), "\u{1f44d}\u{1f3fd}");
+        assert_eq!((word_of(0), word_of(text.len())), ("un", "ok"));
+        assert_eq!(word("", 0), (0, 0));
     }
 }

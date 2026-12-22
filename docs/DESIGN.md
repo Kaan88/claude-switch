@@ -4353,6 +4353,10 @@ ideographic), or with a part without spaces wider than a row, which Claude Code 
 with nothing dropped. The tab then says to type `/rename` in the terminal instead. Any other
 input of several rows does not read back as the line, except its first rows exactly as last read
 there.
+A message is compared less strictly than a name (`as_drawn`): Claude Code composes accents and draws
+only the first part of a joined emoji or a flag with anything after it, though it sends the whole
+(2.1.355), so what only joins a character is left out on both sides. It also draws Arabic from right
+to left and drops a letter behind a joiner in Hindi: such a message still waits for Press Enter.
 It checks for an eligible echo before expiring the wait, so a late tick can still enter it.
 A working line, blocking interaction, or pending tool still vetoes Enter. Switch follows the
 line until the input is empty at rest. Changing layouts, scrolling or cancelling a draft

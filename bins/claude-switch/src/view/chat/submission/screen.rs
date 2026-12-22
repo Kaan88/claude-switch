@@ -226,7 +226,15 @@ pub(in crate::view::chat) fn prompt(screen: &Screen) -> Option<String> {
     // Faint placeholders, including the queue hint, are not part of a single-row echo.
     // A no-break space counts as blank above (the empty input is drawn with one) but is kept in the
     // text, so a draft containing one still reads back exactly; `trim` drops it at the ends.
-    let text: String = content.iter().filter(|c| !c.is_spacer()).map(|c| if faint(c) { ' ' } else { c.ch }).collect();
+    // What joined a character (an accent, a skin tone) is kept too, as the user typed it.
+    let mut text = String::new();
+    for (col, c) in content.iter().enumerate().filter(|(_, c)| !c.is_spacer()) {
+        if faint(c) {
+            text.push(' ');
+        } else {
+            crate::term::push_char(&mut text, line, glyph + 1 + col);
+        }
+    }
     Some(text.trim().to_owned())
 }
 
@@ -436,11 +444,53 @@ fn input_rows(screen: &Screen) -> Option<Vec<String>> {
     Some(rows)
 }
 
+/// A message as compared with what Claude Code shows of it. Claude Code composes accents (`e` and
+/// `U+0301` become `é`), and of an emoji with anything after it draws only the first part: `👍🏽 x`
+/// shows as `👍 x`, a family as its first member, a keycap as its digit, a flag as its first half.
+/// Where that part takes one cell (`☝`), a blank is left beside it. What it sends is whole
+/// (2.1.355). So accents are composed here, and what only joins the character before it is left
+/// out: marks without a cell, a skin tone, the emoji after a zero-width joiner, the halves of flags
+/// after the first (the halves of two cut flags look like one flag); and blanks after a symbol of
+/// one cell. Only for messages: a rename and a command must read back exactly.
+fn as_drawn(text: &str) -> std::borrow::Cow<'_, str> {
+    use unicode_normalization::UnicodeNormalization;
+    if text.is_ascii() {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len());
+    let flag = |c: char| matches!(c, '\u{1f1e6}'..='\u{1f1ff}');
+    let mut joiner = false;
+    for c in text.nfc() {
+        let joins = std::mem::replace(&mut joiner, c == '\u{200d}');
+        let last = out.chars().next_back();
+        let after_symbol = last.is_some_and(|last| !last.is_ascii());
+        let after_narrow = last.is_some_and(|last| {
+            matches!(last, '\u{2600}'..='\u{27bf}' | '\u{1f000}'..='\u{1faff}')
+                && !flag(last)
+                && mdshared_term::char_width(last) == 1
+        });
+        let part = mdshared_term::char_width(c) == 0
+            || flag(c) && last.is_some_and(flag)
+            || after_narrow && c == ' '
+            || after_symbol && matches!(c, '\u{1f3fb}'..='\u{1f3ff}')
+            || after_symbol && joins && !c.is_ascii() && !c.is_alphanumeric();
+        if !part {
+            out.push(c);
+        }
+    }
+    out.into()
+}
+
+/// The input shows `expected`, a message of a single line, on one row or wrapped over several.
+pub(in crate::view::chat) fn shows_line(screen: &Screen, expected: &str) -> bool {
+    prompt(screen).is_some_and(|shown| as_drawn(&shown) == as_drawn(expected)) || shows_wrapped(screen, expected)
+}
+
 /// The input shows `expected`, a single line too long for one row: its rows from the mark to the
 /// cursor read it, wrapping aside.
 pub(in crate::view::chat) fn shows_wrapped(screen: &Screen, expected: &str) -> bool {
     let Some(rows) = input_rows(screen) else { return false };
-    rows.len() > 1 && !expected.trim().is_empty() && rows_match(&rows.join("\n"), expected)
+    rows.len() > 1 && !expected.trim().is_empty() && rows_match(&as_drawn(&rows.join("\n")), &as_drawn(expected))
 }
 
 /// The input read as Claude Code lays out a single line of text: one row as `prompt` reads it,
@@ -467,8 +517,9 @@ pub(in crate::view::chat) fn line_rows(screen: &Screen) -> Option<Vec<String>> {
     let cols = screen.cols();
     let (mut parts, mut widths, mut firsts) = (Vec::new(), Vec::new(), Vec::new());
     for row in start..=end {
-        let cells = screen.line(row)?.cells();
-        let text: String = cells.iter().filter(|cell| !cell.is_spacer()).map(|cell| cell.ch).collect();
+        let line = screen.line(row)?;
+        let cells = line.cells();
+        let text = line.text();
         let text = text.trim_end();
         if row == end && text.trim().is_empty() {
             parts.push(String::new());
@@ -650,6 +701,7 @@ pub(super) fn shows_picture_input(screen: &Screen, ids: &[u32], caption: &str, a
 
 fn shows_text(shown: &str, expected: &str, allow_paste_marker: bool) -> bool {
     // Compare the visible rendering separately from the bytes written to the terminal.
+    let (shown, expected) = (&*as_drawn(shown), &*as_drawn(expected));
     let rendered;
     let expected = if expected.contains('\r') {
         rendered = expected.replace("\r\n", "\n").replace('\r', "\n");

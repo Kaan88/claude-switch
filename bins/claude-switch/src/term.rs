@@ -81,6 +81,23 @@ pub struct Pumped {
     pub cursor_moved: bool,
 }
 
+/// Text whose characters are more than one `char`: an accent of its own, a thumb with a skin tone,
+/// a family of three and a heart in its emoji form. They take the columns 3, 5 and 6, 8 and 9,
+/// 11 and 12.
+#[cfg(test)]
+pub const JOINED: &str = "cafe\u{301} \u{1f44d}\u{1f3fd} \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} \u{2764}\u{fe0f}";
+
+/// Appends the character that starts in column `col` of `line`, whole: its `char` and what joined
+/// it (an accent, a skin tone, `U+FE0F`, the next emoji of a family). Nothing for the second cell
+/// of a wide character.
+pub fn push_char(out: &mut String, line: &mdshared_term::Line, col: usize) {
+    let cell = line.cell(col);
+    if !cell.is_spacer() {
+        out.push(cell.ch);
+        out.push_str(line.marks(col));
+    }
+}
+
 /// What a cursor's blink restarts on: where the cursor is (its absolute line, so output that
 /// scrolls under a cursor parked on the last row counts), how it looks, which screen it is on,
 /// and the cell it covers. A program that repaints elsewhere and puts the cursor back where it

@@ -525,3 +525,72 @@ fn a_json_tabs_model_chip_follows_a_model_reply_before_and_after_the_first_messa
     assert!(chat.observe_stream_model(Some(&(2, "Set model to `sonnet (claude-sonnet-5-5)`".into()))));
     assert_eq!(chat.chip_model(&info), Some("claude-sonnet-5-5"));
 }
+
+/// What was typed is compared with what the input shows: a lost accent would leave a message
+/// waiting for an echo that is there.
+#[test]
+fn the_input_reads_back_with_accents_and_joined_emoji() {
+    let joined = crate::term::JOINED;
+    let rule = "─".repeat(60);
+    let shown = |text: &str| {
+        let mut screen = mdshared_term::Screen::new(60, 4, 0);
+        screen.feed(format!("{rule}\r\n\r\n{rule}\x1b[2;1H❯\u{a0}{text}").as_bytes());
+        screen
+    };
+    for text in [joined, "e\u{301}", "\u{1f44d}\u{1f3fd}", "\u{2764}\u{fe0f} x"] {
+        let screen = shown(text);
+        assert_eq!(prompt(&screen).as_deref(), Some(text), "{}", text.escape_unicode());
+        assert!(screen::shows_lines(&screen, text) && screen::rename_echo(&screen, text));
+    }
+    assert!(!screen::rename_echo(&shown(joined), &joined.replace('\u{301}', "")));
+    // A command with a mark on its last letter is not the command.
+    assert!(screen::exact_command(&shown("/clear"), "/clear"));
+    assert!(!screen::exact_command(&shown("/clear\u{301}"), "/clear"));
+    // A dim hint is no input, its marks neither.
+    assert_eq!(prompt(&shown(&format!("\x1b[2m{joined}\x1b[0m"))).as_deref(), Some(""));
+    // Over two rows, as Claude Code breaks a long line.
+    let line = format!("{joined} and some more words that go on up to the end {joined} so it is long");
+    let (first, second) = line.split_at(line.find(" the end").unwrap());
+    let mut screen = mdshared_term::Screen::new(60, 5, 0);
+    screen.feed(format!("{rule}\r\n❯\u{a0}{first}\r\n\r\n{rule}\x1b[3;1H  {}", second.trim_start()).as_bytes());
+    assert_eq!(screen::line_rows(&screen), Some(vec![first.to_owned(), second.trim_start().to_owned()]));
+    assert!(screen::rename_echo(&screen, &line) && screen::shows_wrapped(&screen, &line));
+}
+
+/// Claude Code composes accents, and draws only the first part of an emoji with anything after it.
+/// The message is there all the same: Enter must not wait for the rest of it.
+#[test]
+fn a_message_reads_back_as_claude_code_draws_it() {
+    let rule = "─".repeat(60);
+    let shown = |text: &str| {
+        let mut screen = mdshared_term::Screen::new(60, 4, 0);
+        screen.feed(format!("{rule}\r\n\r\n{rule}\x1b[2;1H❯\u{a0}{text}").as_bytes());
+        screen
+    };
+    for (typed, drawn) in [
+        ("\u{1f44d}\u{1f3fd} x", "\u{1f44d} x"),
+        ("good work \u{1f44d}\u{1f3fd} thanks", "good work \u{1f44d} thanks"),
+        ("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} x", "\u{1f468} x"),
+        ("\u{1f937}\u{200d}\u{2642}\u{fe0f} x", "\u{1f937} x"),
+        ("1\u{fe0f}\u{20e3} x", "1\u{fe0f} x"),
+        ("a n\u{303} b", "a \u{f1} b"),
+        ("x \u{1f1f9}\u{1f1f7}\u{1f1ec}\u{1f1e7} y", "x \u{1f1f9}\u{1f1ec} y"),
+        ("\u{261d}\u{1f3fd} x", "\u{261d}  x"),
+    ] {
+        let screen = shown(drawn);
+        assert!(screen::shows_line(&screen, typed), "{}", typed.escape_unicode());
+        assert!(screen::shows_lines(&screen, typed), "{}", typed.escape_unicode());
+        assert!(!screen::rename_echo(&screen, typed), "a rename reads back exactly");
+    }
+    for (typed, other) in [
+        ("\u{1f44d}\u{1f3fd} x", "\u{1f44e} x"),
+        ("cafe\u{301} x", "cafe x"),
+        ("1\u{fe0f}\u{20e3} x", "2\u{fe0f} x"),
+        ("\u{1f1f9}\u{1f1f7} x", "\u{1f1ec} x"),
+        ("\u{915}\u{94d}\u{200d}\u{937} x", "\u{915}\u{94d}\u{200d}\u{92f} x"),
+        ("\u{1f44d}\u{1f3fd} x", "\u{1f44d}"),
+    ] {
+        let screen = shown(other);
+        assert!(!screen::shows_line(&screen, typed) && !screen::shows_lines(&screen, typed), "{typed} is not {other}");
+    }
+}

@@ -295,3 +295,15 @@ fn the_rows_are_painted_in_the_terminal_themes_colours() {
     let targets: Vec<_> = hits.iter().map(|(_, t)| *t).collect();
     assert_eq!(targets, [Target::Chat(Control::Screen(Hit::Dismiss)), Target::Chat(Control::Screen(Hit::Answer))]);
 }
+
+#[test]
+fn accents_and_joined_emoji_reach_the_card() {
+    let joined = crate::term::JOINED;
+    let t = term(40, 2, &format!("\u{1b}[31m{joined}\u{1b}[0m| end"));
+    let (text, rows, widest) = encode(&t.screen, 0..1);
+    assert_eq!((rows, widest), (1, 18));
+    let mut copy = mdshared_term::Screen::new(40, 2, 0);
+    copy.feed(text.as_bytes());
+    assert_eq!(copy.row_text(0), format!("{joined}| end"));
+    assert_eq!(copy.line(0), t.screen.line(0), "the same characters in the same cells and colours");
+}

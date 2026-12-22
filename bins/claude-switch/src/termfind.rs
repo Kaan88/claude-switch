@@ -90,8 +90,16 @@ pub enum Matcher {
 /// The reason kept for a pattern refused by a size limit; shown as "Pattern too large".
 const TOO_LARGE: &str = "too large";
 
+/// A letter, a digit, `_`, or what joins the character before it (a combining accent), which never
+/// ends a word: whole word "cafe" is not in "cafe\u{301}", as it is not in "caf\u{e9}".
 fn is_word(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+    c.is_alphanumeric() || c == '_' || joins(c)
+}
+
+/// `c` belongs to the character before it: a combining mark, a joiner, a skin tone.
+fn joins(c: char) -> bool {
+    use unicode_segmentation::UnicodeSegmentation;
+    !c.is_ascii() && String::from_iter(['a', c]).graphemes(true).count() == 1
 }
 
 fn fold(c: char, match_case: bool) -> char {
@@ -136,9 +144,10 @@ impl Matcher {
                 let mut i = 0;
                 while i + n <= text.len() {
                     let here = text[i..i + n].iter().zip(needle).all(|(c, m)| fold(*c, *match_case) == *m);
-                    let bounded = !whole_word
-                        || (i == 0 || !is_word(text[i - 1])) && text.get(i + n).is_none_or(|c| !is_word(*c));
-                    if here && bounded {
+                    let bounded = || {
+                        !whole_word || (i == 0 || !is_word(text[i - 1])) && text.get(i + n).is_none_or(|c| !is_word(*c))
+                    };
+                    if here && bounded() {
                         out.push((i, i + n - 1));
                         i += n;
                     } else {
@@ -306,6 +315,7 @@ fn search_from(screen: &Screen, from: u64, matcher: Option<&Matcher>) -> Vec<Hit
     let mut found = Vec::new();
     let (mut line, end) = (from.max(screen.first_line()), screen.end_line());
     // One logical line: its characters and, for each, its first cell and the column of its last.
+    // What joined a character (an accent, a skin tone) has the cells of that character.
     let mut text: Vec<char> = Vec::new();
     let mut cells: Vec<(Point, usize)> = Vec::new();
     while line < end {
@@ -320,8 +330,11 @@ fn search_from(screen: &Screen, from: u64, matcher: Option<&Matcher>) -> Vec<Hit
                 if cell.is_spacer() {
                     continue;
                 }
-                text.push(cell.ch);
-                cells.push((Point::new(line, col), col + usize::from(cell.width.max(1)) - 1));
+                let place = (Point::new(line, col), col + usize::from(cell.width.max(1)) - 1);
+                for c in std::iter::once(cell.ch).chain(l.marks(col).chars()) {
+                    text.push(c);
+                    cells.push(place);
+                }
             }
             line += 1;
             if !l.wrapped() {
@@ -335,8 +348,13 @@ fn search_from(screen: &Screen, from: u64, matcher: Option<&Matcher>) -> Vec<Hit
         found.clear();
         matcher.find(&text, &mut found);
         for &(first, last) in &found {
+            let start = cells[first].0;
+            // Two matches can share a character (the two women of one family emoji): one mark.
+            if out.last().is_some_and(|hit: &Hit| hit.end >= start) {
+                continue;
+            }
             let (end, end_col) = cells[last];
-            out.push(Hit { start: cells[first].0, end: Point::new(end.line, end_col) });
+            out.push(Hit { start, end: Point::new(end.line, end_col) });
         }
     }
     out

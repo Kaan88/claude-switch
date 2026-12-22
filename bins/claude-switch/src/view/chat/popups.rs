@@ -251,7 +251,8 @@ pub(super) fn next_prompt(screen: &Screen) -> Option<String> {
         return None;
     }
     let cursor = screen.cursor();
-    let cells = screen.line(cursor.row)?.cells();
+    let line = screen.line(cursor.row)?;
+    let cells = line.cells();
     let glyph = cells.iter().position(|c| super::submission::screen::prompt_mark(c.ch))?;
     let start = glyph + 2;
     // Claude Code 2.1.332 draws a no-break space after the mark.
@@ -260,7 +261,8 @@ pub(super) fn next_prompt(screen: &Screen) -> Option<String> {
     }
     let rest = cells.get(start..)?;
     let run = rest.iter().take_while(|c| faint(c) || c.is_spacer()).count();
-    let text: String = rest[..run].iter().filter(|c| !c.is_spacer()).map(|c| c.ch).collect();
+    let mut text = String::new();
+    (start..start + run).for_each(|col| crate::term::push_char(&mut text, line, col));
     let after = &rest[run..];
     // Only blanks or the box's border may follow the suggestion.
     if !after.iter().all(|c| c.ch == ' ' || c.is_spacer() || matches!(c.ch, '│' | '┃' | '║' | '┆' | '┊')) {
@@ -543,6 +545,8 @@ mod tests {
         assert_eq!(next_prompt(&row("\x1b[2mrefactor <filepath>\x1b[22m")), None);
         assert_eq!(next_prompt(&row("\x1b[2mType a message…\x1b[22m")), None);
         assert_eq!(next_prompt(&row("")), None);
+        let joined = crate::term::JOINED;
+        assert_eq!(next_prompt(&row(&format!("\x1b[2m{joined}\x1b[22m"))).as_deref(), Some(joined));
         let mut moved = row("\x1b[2mrun the tests again\x1b[22m");
         moved.feed(b"\x1b[1;6H");
         assert_eq!(next_prompt(&moved), None, "the caret must sit where typing starts");
