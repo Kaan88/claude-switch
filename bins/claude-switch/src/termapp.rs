@@ -367,8 +367,11 @@ impl AppState {
 
     /// Shows a tab ([`SESSIONS`] for the list).
     pub fn show_tab(&mut self, id: u64) {
-        let before = self.tabs.active;
+        let (before, shown) = (self.tabs.active, self.tabs.shown_id());
         if self.tabs.activate(id) {
+            if self.tabs.shown_id() != shown {
+                self.tab_pointer_lost(before);
+            }
             self.report_switch(before);
             self.see_shown();
             if !self.terminal_shown() {
@@ -379,8 +382,11 @@ impl AppState {
     }
 
     pub fn step_tab(&mut self, forward: bool) {
-        let before = self.tabs.active;
+        let (before, shown) = (self.tabs.active, self.tabs.shown_id());
         self.tabs.step(forward);
+        if self.tabs.shown_id() != shown {
+            self.tab_pointer_lost(before);
+        }
         self.report_switch(before);
         self.see_shown();
         if !self.terminal_shown() {

@@ -1192,15 +1192,16 @@ impl AppState {
     /// selection in hand ends where it got to, and a divider that moved is kept as a release
     /// keeps it.
     pub fn session_pointer_lost(&mut self) {
-        if let Some(reader) = &mut self.details_reader {
-            reader.pointer_lost();
-        }
         self.tab_pointer_lost(self.tabs.active);
     }
 
-    /// What the mouse holds in tab `id` ends where it got to, as the tab leaves the front with the
-    /// button down (Ctrl+Tab): the release goes to the tab shown then, or to none.
+    /// What the mouse holds in tab `id` (`None` for Sessions and Workers) ends where it got to, as
+    /// the tab leaves the front with the button down (Ctrl+Tab): the release goes to the tab shown
+    /// then, or to none.
     pub(crate) fn tab_pointer_lost(&mut self, id: Option<u64>) {
+        if let Some(reader) = &mut self.details_reader {
+            reader.pointer_lost();
+        }
         // A card's field and the find bar have the same name in every tab: the drag would go on in
         // the next one's.
         self.field_mouse.cancel();
