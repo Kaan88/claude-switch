@@ -1,3 +1,4 @@
+pub mod alive;
 pub mod base;
 pub mod cache_semantics;
 pub mod canonical;
