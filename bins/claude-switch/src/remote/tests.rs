@@ -104,7 +104,7 @@ async fn only_the_named_addresses_may_read() {
         token("key-a", KEY_A, &claims)
     };
     for email in ["me@example.test", "ME@EXAMPLE.TEST", "second@example.test"] {
-        assert_eq!(access.expires(&with(json!(email))).await, Some(exp), "{email}");
+        assert_eq!(access.check(&with(json!(email))).await, Ok(exp), "{email}");
     }
     for email in [
         json!("other@example.test"),
@@ -116,13 +116,13 @@ async fn only_the_named_addresses_may_read() {
         json!(["me@example.test"]),
         json!({"email": "me@example.test"}),
     ] {
-        assert!(access.expires(&with(email.clone())).await.is_none(), "{email}");
+        assert!(access.check(&with(email.clone())).await == Err(auth::Denied::Refused), "{email}");
     }
     // A service token names a client instead of a person.
     let mut service = claims(&endpoint, exp);
     service.as_object_mut().unwrap().remove("email");
     service["common_name"] = json!("me@example.test");
-    assert!(access.expires(&token("key-a", KEY_A, &service)).await.is_none());
+    assert!(access.check(&token("key-a", KEY_A, &service)).await == Err(auth::Denied::Refused));
 }
 
 #[tokio::test]
@@ -131,8 +131,8 @@ async fn verifies_access_assertions_and_rotates_keys() {
     let access = Access::fixture(&endpoint, &[JWK_A, JWK_B]);
     let now = unix_now();
     let good = claims(&endpoint, now + 120);
-    assert_eq!(access.expires(&token("key-a", KEY_A, &good)).await, Some(now + 120));
-    assert!(access.expires(&token("key-a", KEY_B, &good)).await.is_none());
+    assert_eq!(access.check(&token("key-a", KEY_A, &good)).await, Ok(now + 120));
+    assert!(access.check(&token("key-a", KEY_B, &good)).await == Err(auth::Denied::Refused));
     for (field, value) in [
         ("iss", json!("https://other.cloudflareaccess.com")),
         ("iss", json!([endpoint.issuer])),
@@ -144,23 +144,56 @@ async fn verifies_access_assertions_and_rotates_keys() {
     ] {
         let mut invalid = good.clone();
         invalid[field] = value;
-        assert!(access.expires(&token("key-a", KEY_A, &invalid)).await.is_none(), "{field}");
+        assert!(access.check(&token("key-a", KEY_A, &invalid)).await == Err(auth::Denied::Refused), "{field}");
     }
     // Signed in a moment ago, on a PC whose clock runs behind Cloudflare's.
     let mut early = good.clone();
     early["nbf"] = json!(now + 30);
-    assert_eq!(access.expires(&token("key-a", KEY_A, &early)).await, Some(now + 120));
+    assert_eq!(access.check(&token("key-a", KEY_A, &early)).await, Ok(now + 120));
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let none = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","kid":"key-a"}"#);
     let body = URL_SAFE_NO_PAD.encode(good.to_string());
-    assert!(access.expires(&format!("{none}.{body}.")).await.is_none());
+    assert!(access.check(&format!("{none}.{body}.")).await == Err(auth::Denied::Refused));
     let mut header = Header::new(Algorithm::HS256);
     header.kid = Some("key-a".into());
     let hs256 = encode(&header, &good, &EncodingKey::from_secret(b"synthetic test-only HS256 key").unwrap()).unwrap();
-    assert!(access.expires(&hs256).await.is_none());
+    assert!(access.check(&hs256).await == Err(auth::Denied::Refused));
     access.allow_refresh().await;
-    assert_eq!(access.expires(&token("key-b", KEY_B, &good)).await, Some(now + 120));
-    assert!(access.expires(&token("key-a", KEY_A, &good)).await.is_none());
+    assert_eq!(access.check(&token("key-b", KEY_B, &good)).await, Ok(now + 120));
+    assert!(access.check(&token("key-a", KEY_A, &good)).await == Err(auth::Denied::Refused));
+}
+
+/// Nobody can say whose token it is while Cloudflare's keys cannot be fetched. The page would
+/// take a refusal for an ended sign-in and clear the chat.
+#[tokio::test]
+async fn missing_keys_are_a_passing_fault_and_still_let_nobody_in() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let endpoint = Endpoint::read(&settings(addr.port())).unwrap();
+    let (stop, shutdown) = oneshot::channel();
+    let input = Arc::new(ArrayQueue::new(1));
+    let access = Access::fixture(&endpoint, &[]);
+    let task =
+        tokio::spawn(http::serve(listener, endpoint.host.clone(), access, "test-server".into(), input, shutdown));
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let get = |bearer: String| {
+        client
+            .get(format!("http://{addr}/tabs"))
+            .header("Host", &endpoint.host)
+            .header("Cf-Access-Jwt-Assertion", bearer)
+            .send()
+    };
+    let bearer = token("key-a", KEY_A, &claims(&endpoint, unix_now() + 60));
+    // The second request comes before the keys are asked for again.
+    for _ in 0..2 {
+        let response = get(bearer.clone()).await.unwrap();
+        assert_eq!(response.status(), 503);
+        assert!(response.bytes().await.unwrap().is_empty());
+    }
+    assert_eq!(get("nonsense".into()).await.unwrap().status(), 403);
+    drop(stop);
+    task.await.unwrap();
 }
 
 #[tokio::test]

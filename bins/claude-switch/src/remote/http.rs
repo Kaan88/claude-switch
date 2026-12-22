@@ -16,7 +16,7 @@ use tokio::sync::{Semaphore, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior};
 
-use super::auth::{Access, unix_now};
+use super::auth::{Access, Denied, unix_now};
 use super::events::Events;
 use super::snapshot::{self, Revision, Tab};
 
@@ -159,8 +159,10 @@ impl Site {
         let Some(assertion) = single_header(request.headers(), "cf-access-jwt-assertion") else {
             return refused();
         };
-        let Some(expires) = self.access.expires(assertion).await else {
-            return refused();
+        let expires = match self.access.check(assertion).await {
+            Ok(expires) => expires,
+            Err(Denied::Refused) => return refused(),
+            Err(Denied::NoKeys) => return empty(StatusCode::SERVICE_UNAVAILABLE),
         };
         if request.method() != Method::GET {
             let mut wrong = empty(StatusCode::METHOD_NOT_ALLOWED);
@@ -209,7 +211,8 @@ impl Site {
             (Arc::clone(&view.tabs), view.generations.get(&id).copied())
         };
         let Some(generation) = generation else { return empty(StatusCode::NOT_FOUND) };
-        let Ok(permit) = Arc::clone(&self.history_reads).try_acquire_owned() else {
+        // A second phone waits its turn; an error would tell it that the connection is broken.
+        let Ok(permit) = Arc::clone(&self.history_reads).acquire_owned().await else {
             return empty(StatusCode::SERVICE_UNAVAILABLE);
         };
         let generation_tag = format!("{}:{generation}", self.identity);
@@ -295,4 +298,42 @@ fn response(status: StatusCode, mime: &'static str, body: Body) -> Response<Body
         .header("referrer-policy", "no-referrer")
         .body(body)
         .expect("static response headers")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote::{Endpoint, Remote};
+
+    fn site(tabs: Vec<Tab>) -> Arc<Site> {
+        let endpoint = Endpoint::read(&Remote {
+            hostname: "switch.example.test".into(),
+            team_domain: "team.cloudflareaccess.com".into(),
+            audience: "switch-app".into(),
+            emails: "me@example.test".into(),
+            ..Remote::default()
+        })
+        .unwrap();
+        let mut view = View::new("server".into());
+        view.refresh(Some(tabs));
+        Arc::new(Site {
+            access: Access::fixture(&endpoint, &[]),
+            host: endpoint.host,
+            identity: "server".into(),
+            view: Arc::new(Mutex::new(view)),
+            changed: watch::channel(()).0,
+            history_reads: Arc::new(Semaphore::new(2)),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_reader_waits_for_its_turn_instead_of_getting_an_error() {
+        let site = site(vec![Tab::sample(1)]);
+        let busy = Arc::clone(&site.history_reads).acquire_many_owned(2).await.unwrap();
+        let waiting = Arc::clone(&site);
+        let mut read = tokio::spawn(async move { waiting.transcript(1, None).await.status() });
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut read).await.is_err(), "it waits");
+        drop(busy);
+        assert_eq!(read.await.unwrap(), StatusCode::OK);
+    }
 }

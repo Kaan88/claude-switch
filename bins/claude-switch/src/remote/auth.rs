@@ -27,10 +27,21 @@ pub(super) struct Access {
     fixtures: Option<std::sync::Mutex<std::collections::VecDeque<&'static [u8]>>>,
 }
 
+/// Why a request may not read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Denied {
+    /// The token is missing something or belongs to someone else.
+    Refused,
+    /// Cloudflare's keys could not be fetched, so nobody can tell yet. The sign-in may be fine.
+    NoKeys,
+}
+
 #[derive(Default)]
 struct Keys {
     loaded: Option<Instant>,
     attempted: Option<Instant>,
+    /// The last attempt brought no keys.
+    failed: bool,
     by_id: HashMap<String, DecodingKey>,
 }
 
@@ -85,29 +96,34 @@ impl Access {
         })
     }
 
-    pub(super) async fn expires(&self, value: &str) -> Option<u64> {
+    /// When the sign-in in `value` ends, if it may read.
+    pub(super) async fn check(&self, value: &str) -> Result<u64, Denied> {
         if value.len() > MAX_ASSERTION {
-            return None;
+            return Err(Denied::Refused);
         }
-        let header = decode_header(value).ok()?;
-        let kid = header.kid?;
+        let header = decode_header(value).map_err(|_| Denied::Refused)?;
+        let kid = header.kid.ok_or(Denied::Refused)?;
         if header.alg != Algorithm::RS256 || kid.is_empty() || kid.len() > 128 {
-            return None;
+            return Err(Denied::Refused);
         }
         let mut cache = self.cache.lock().await;
         if cache.refresh_due(&kid) {
             cache.attempted = Some(Instant::now());
-            if let Some(keys) = self.fetch_keys().await {
+            let keys = self.fetch_keys().await;
+            cache.failed = keys.is_none();
+            if let Some(keys) = keys {
                 cache.install(keys);
             }
         }
-        let key = cache.key(&kid)?;
-        let claims = decode::<Claims>(value, key, &self.validation).ok()?.claims;
+        let missing = if cache.failed { Denied::NoKeys } else { Denied::Refused };
+        let key = cache.key(&kid).ok_or(missing)?;
+        let claims = decode::<Claims>(value, key, &self.validation).map_err(|_| Denied::Refused)?.claims;
         let now = unix_now();
         // The Access policy may let in more people than the user meant to: a token proves who
         // signed in, and only the addresses named in Settings may read.
         let reader = self.readers.iter().any(|reader| reader.eq_ignore_ascii_case(&claims.email));
-        (reader && claims.exp > now && claims.nbf <= now + CLOCK_BEHIND && claims.iss == self.issuer).then_some(claims.exp)
+        let valid = claims.exp > now && claims.nbf <= now + CLOCK_BEHIND && claims.iss == self.issuer;
+        if reader && valid { Ok(claims.exp) } else { Err(Denied::Refused) }
     }
 
     #[cfg(test)]

@@ -96,6 +96,22 @@ impl Tab {
         })
     }
 
+    /// An opening tab, before it has a session.
+    #[cfg(test)]
+    pub(super) fn sample(id: u64) -> Self {
+        Self {
+            id,
+            title: format!("Tab {id}"),
+            folder: "folder".into(),
+            model: "model".into(),
+            state: "Running",
+            activity: String::new(),
+            notice: None,
+            cards: Vec::new(),
+            parent: None,
+        }
+    }
+
     pub(super) fn version(&self) -> Option<Revision> {
         self.parent.as_ref().map(|parent| Revision {
             history: parent.session.version(),
@@ -453,17 +469,7 @@ mod tests {
         let session = Arc::new(Session::open("remote-mask", config, Default::default(), Arc::new(|| {})).unwrap());
         session.protect_key(&secret);
 
-        let mut tab = Tab {
-            id: 1,
-            title: "fixture-secret-12345".into(),
-            folder: "folder".into(),
-            model: "model".into(),
-            state: "Running",
-            activity: String::new(),
-            notice: None,
-            cards: Vec::new(),
-            parent: None,
-        };
+        let mut tab = Tab { title: "fixture-secret-12345".into(), ..Tab::sample(1) };
         tab.parent = Some(Parent::new(
             Arc::clone(&session),
             &[("m".into(), "hello fixture-sec".into(), false)],
