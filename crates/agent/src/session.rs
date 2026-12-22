@@ -3863,11 +3863,15 @@ mod tests {
             assert!(Instant::now() < until);
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(s.shown().iter().any(|shown| matches!(
-            &shown.kind,
-            crate::shown::ShownKind::Tool { id, result: Some((text, false)), .. }
-                if id == "command" && text.contains("completed-tool")
-        )));
+        assert!(
+            s.shown().iter().any(|shown| matches!(
+                &shown.kind,
+                crate::shown::ShownKind::Tool { id, result: Some((text, false)), .. }
+                    if id == "command" && text.contains("completed-tool")
+            )),
+            "{:?}",
+            s.shown()
+        );
         std::fs::copy(&path, &copied).unwrap();
         let torn = std::fs::read(&path).unwrap();
         assert!(!torn.ends_with(b"\n"));

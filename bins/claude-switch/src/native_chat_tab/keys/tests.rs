@@ -756,7 +756,13 @@ fn discovering_a_key_on_reopen_or_switch_rewrites_the_saved_goal() {
             wait(&mut f, "reopened", |f| f.ready(f.id));
         }
         let marks = Marks::load(&f.roots).unwrap();
-        assert_eq!(marks.goal(&tab.session), Some("Check [key removed]"));
+        assert_eq!(
+            marks.goal(&tab.session),
+            Some("Check [key removed]"),
+            "here {:?}, said {:?}",
+            f.st.marks.goal(&tab.session),
+            f.st.info.as_ref().map(|bar| bar.message().to_owned())
+        );
     }
 }
 

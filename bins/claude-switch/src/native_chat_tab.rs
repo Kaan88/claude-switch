@@ -209,13 +209,14 @@ impl Live {
 }
 
 /// What changed the rules a sync hands out.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RulesFrom {
     /// A tab opened: nothing the user changed.
     Opening,
-    /// The user changed this tab's mode or network.
+    /// The user changed the mode, the network or a rule in this tab.
     Tab(u64),
-    /// The user saved or removed a rule or a folder.
+    /// Settings changed: on its page, in another window, or by Always on a card, whose own tab the
+    /// port has already told.
     Settings,
 }
 
@@ -608,8 +609,9 @@ impl AppState {
     }
 
     /// Gives every open native tab its rules again, after `from` changed them. Cards that came back
-    /// with a conversation are released only by what the user changed, and only where that is what
-    /// allows them (`Session::rules_changed_by_user`).
+    /// with a conversation are released only in the tab the user changed them in, and only where
+    /// that is what allows them (`Session::rules_changed_by_user`): another tab may be out of sight.
+    /// Every other waiting card settles in all of them.
     pub(crate) fn sync_native_rules(&mut self, from: RulesFrom) {
         let mut disabled_per_folder: Vec<(PathBuf, Vec<String>)> = Vec::new();
         for (id, live) in &self.native_lives {
@@ -621,13 +623,9 @@ impl AppState {
             }
             Self::apply_session_only_rules(&mut rules, live.session_all_tools, &live.session_only_rules);
             let before = std::mem::replace(&mut *live.rules.write().unwrap(), rules);
-            let by_user = match from {
-                RulesFrom::Opening => false,
-                RulesFrom::Tab(changed) => changed == *id,
-                // The sandbox turning out to be there is no choice made for this tab.
-                RulesFrom::Settings => before.auto == live.rules.read().unwrap().auto,
-            };
-            if by_user && let Some(session) = live.meter.session() {
+            if from == RulesFrom::Tab(*id)
+                && let Some(session) = live.meter.session()
+            {
                 session.rules_changed_by_user(&before);
             }
             live.meter.rules_changed.store(true, Ordering::Release);
@@ -1365,7 +1363,7 @@ impl AppState {
             if rules.len() != before {
                 self.save_config();
             }
-            self.sync_native_rules(RulesFrom::Settings);
+            self.sync_native_rules(RulesFrom::Tab(id));
             return;
         }
         // Turning ON: require a real filesystem folder identity to persist; otherwise grant for
@@ -1374,7 +1372,7 @@ impl AppState {
             if let Some(live) = self.native_lives.get_mut(&id) {
                 live.session_all_tools = true;
             }
-            self.sync_native_rules(RulesFrom::Settings);
+            self.sync_native_rules(RulesFrom::Tab(id));
             self.note(
                 "Allowed for this session only",
                 "Could not read a stable filesystem identity for this folder, so All tools applies only to this session and was not saved to Settings."
@@ -1393,7 +1391,7 @@ impl AppState {
             disabled: false,
         });
         self.save_config();
-        self.sync_native_rules(RulesFrom::Settings);
+        self.sync_native_rules(RulesFrom::Tab(id));
     }
 
     /// "New native agent tab…": the folder picker, or Settings › Native agent when no endpoint
