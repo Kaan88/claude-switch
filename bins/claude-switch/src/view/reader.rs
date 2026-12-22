@@ -390,13 +390,16 @@ mod tests {
             assert_ne!(selected(&mut app), held, "the drag follows the pointer");
             app.session_move(back, y);
 
+            // There and back the same way: the other way back would let go of it too.
             if stepped {
                 app.command(Instant::now(), NEXT_TAB, None);
+                assert!(app.tabs.workers_shown());
+                app.command(Instant::now(), PREV_TAB, None);
             } else {
                 app.show_tab(crate::tabs::WORKERS);
+                assert!(app.tabs.workers_shown());
+                app.show_tab(crate::tabs::SESSIONS);
             }
-            assert!(app.tabs.workers_shown());
-            app.command(Instant::now(), PREV_TAB, None);
             assert!(!app.tabs.workers_shown());
             app.session_move(to, y);
             assert_eq!(selected(&mut app), held, "stepped {stepped}: no button is down, the selection is kept");
