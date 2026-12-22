@@ -8,6 +8,8 @@ pub(crate) mod worktree;
 
 mod goals;
 mod limits;
+pub(crate) mod mode;
+pub use mode::NativeMode;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -206,6 +208,18 @@ impl Live {
     }
 }
 
+/// What changed the rules a sync hands out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RulesFrom {
+    /// A tab opened: nothing the user changed.
+    Opening,
+    /// The user changed the mode, the network or a rule in this tab.
+    Tab(u64),
+    /// Settings changed: on its page, in another window, or by Always on a card, whose own tab the
+    /// port has already told.
+    Settings,
+}
+
 /// A native tab's pane with the parts the window keeps of it.
 type NativeParts = (Box<dyn ChatPane>, Live);
 
@@ -220,13 +234,11 @@ pub struct NativeTab {
     /// The endpoint's name in Settings › Native agent.
     pub endpoint: String,
     pub model: String,
-    /// Write and Edit run without asking anywhere inside the tab's folder (decision E3).
-    pub edits: bool,
-    /// The effort level picked in the model picker (`low` ... `max`); `None`: high.
+    /// What runs without asking.
+    pub mode: NativeMode,
+    /// The effort level picked in the model picker (`low` ... `max`); `None`: provider default.
     pub effort: Option<String>,
-    /// Auto mode (decision E11): commands run unasked in the sandbox.
-    pub auto: bool,
-    /// The network is on in auto mode's sandbox.
+    /// The network is on in Sandbox mode's sandbox.
     pub network: bool,
 }
 
@@ -356,9 +368,12 @@ pub(crate) fn agent_config_at(
     c.subagent_models = e.models.iter().map(|m| m.id.clone()).filter(|m| m != model).collect();
     c.subagent_windows =
         e.models.iter().filter(|m| m.id != model).filter_map(|m| Some((m.id.clone(), m.context_window?))).collect();
-    if let Some(effort) = effort.and_then(claude_switch_agent::Effort::from_wire) {
-        c.effort = effort;
-    }
+    c.effort = effort.and_then(claude_switch_agent::Effort::from_wire);
+    c.default_efforts = e
+        .models
+        .iter()
+        .filter_map(|m| Some((m.id.clone(), claude_switch_agent::Effort::from_wire(m.default_effort.as_deref()?)?)))
+        .collect();
     c
 }
 
@@ -386,8 +401,11 @@ impl AppState {
         private_folders: &[PathBuf],
     ) -> (claude_switch_agent::rules::Rules, Vec<String>) {
         let (commands, paths) = native_agent.rules_for(folder);
-        let (mut rules, mut uncertain) =
-            claude_switch_agent::rules::Rules::new_checked_with_kind(&commands, &paths, native.edits);
+        let (mut rules, mut uncertain) = claude_switch_agent::rules::Rules::new_checked_with_kind(
+            &commands,
+            &paths,
+            native.mode == NativeMode::Edits,
+        );
         for prefix in native_agent.outside_sandbox_rules_for(folder) {
             rules.add_outside_command(&prefix);
         }
@@ -404,6 +422,18 @@ impl AppState {
                 uncertain.push(r.pattern.clone());
             }
         }
+        rules.private = private_folders.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        rules.readable = private_folders
+            .iter()
+            .flat_map(|d| [Some(d.clone()), std::fs::canonicalize(d).ok()])
+            .flatten()
+            .flat_map(|d| {
+                [
+                    d.join(claude_switch_agent::instructions::OWN_FILE),
+                    d.join(claude_switch_agent::instructions::OWN_SKILLS),
+                ]
+            })
+            .collect();
         for r in native_agent.rules.iter().filter(|r| !r.disabled && r.folder.is_some() && r.holds_in(folder)) {
             match r.kind {
                 // Only load MCP grants bound to a server fingerprint; unbound legacy grants
@@ -420,10 +450,18 @@ impl AppState {
                 }
                 NativeRuleKind::Shell => rules.shell |= r.pattern == "*",
                 NativeRuleKind::AllTools => rules.all_tools |= r.pattern == "*",
+                NativeRuleKind::WebDomain => {
+                    rules.add_web_domain(&r.pattern);
+                }
+                NativeRuleKind::WebSearch => rules.web_search |= r.pattern == "*",
+                NativeRuleKind::WriteFolder => {
+                    rules.add_allowed_folder(Path::new(&r.pattern));
+                }
                 _ => {}
             }
         }
-        rules.auto = native.auto
+        rules.open = native.mode == NativeMode::Open;
+        rules.auto = native.mode == NativeMode::Sandbox
             && matches!(
                 claude_switch_agent::sandbox::cached_availability(),
                 claude_switch_agent::sandbox::Availability::Ready
@@ -433,18 +471,6 @@ impl AppState {
             .auto_writable
             .iter()
             .filter_map(|p| claude_switch_agent::sandbox::validate_extra_writable_folder(Path::new(p)).ok())
-            .collect();
-        rules.private = private_folders.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-        rules.readable = private_folders
-            .iter()
-            .flat_map(|d| [Some(d.clone()), std::fs::canonicalize(d).ok()])
-            .flatten()
-            .flat_map(|d| {
-                [
-                    d.join(claude_switch_agent::instructions::OWN_FILE),
-                    d.join(claude_switch_agent::instructions::OWN_SKILLS),
-                ]
-            })
             .collect();
         (rules, uncertain)
     }
@@ -533,6 +559,13 @@ impl AppState {
                         rules.mcp_servers.push((r.pattern.clone(), fp.clone()));
                     }
                 }
+                NativeRuleKind::WebDomain => {
+                    rules.add_web_domain(&r.pattern);
+                }
+                NativeRuleKind::WebSearch => rules.web_search |= r.pattern == "*",
+                NativeRuleKind::WriteFolder => {
+                    rules.add_allowed_folder(Path::new(&r.pattern));
+                }
             }
         }
     }
@@ -563,7 +596,7 @@ impl AppState {
         }
         self.config.native_agent.auto_writable.push(text);
         self.save_config();
-        self.sync_native_rules();
+        self.sync_native_rules(RulesFrom::Settings);
         true
     }
 
@@ -572,12 +605,15 @@ impl AppState {
         if index < self.config.native_agent.auto_writable.len() {
             self.config.native_agent.auto_writable.remove(index);
             self.save_config();
-            self.sync_native_rules();
+            self.sync_native_rules(RulesFrom::Settings);
         }
     }
 
-    /// Gives every open native tab its rules again, after Settings or a tab's switch changed.
-    pub(crate) fn sync_native_rules(&mut self) {
+    /// Gives every open native tab its rules again, after `from` changed them. Cards that came back
+    /// with a conversation are released only in the tab the user changed them in, and only where
+    /// that is what allows them (`Session::rules_changed_by_user`): another tab may be out of sight.
+    /// Every other waiting card settles in all of them.
+    pub(crate) fn sync_native_rules(&mut self, from: RulesFrom) {
         let mut disabled_per_folder: Vec<(PathBuf, Vec<String>)> = Vec::new();
         for (id, live) in &self.native_lives {
             let Some(tab) = self.tabs.get(*id) else { continue };
@@ -587,7 +623,12 @@ impl AppState {
                 disabled_per_folder.push((folder.clone(), uncertain));
             }
             Self::apply_session_only_rules(&mut rules, live.session_all_tools, &live.session_only_rules);
-            *live.rules.write().unwrap() = rules;
+            let before = std::mem::replace(&mut *live.rules.write().unwrap(), rules);
+            if from == RulesFrom::Tab(*id)
+                && let Some(session) = live.meter.session()
+            {
+                session.rules_changed_by_user(&before);
+            }
             live.meter.rules_changed.store(true, Ordering::Release);
         }
         for (folder, uncertain) in disabled_per_folder {
@@ -603,20 +644,69 @@ impl AppState {
     fn keep_native_always(&mut self) {
         let mut added = false;
         let mut session_only_notice = false;
-        let mut pending: Vec<(u64, PathBuf, Vec<crate::native_chat::PendingRule>, Vec<String>)> = Vec::new();
+        struct PendingGrants {
+            tab_id: u64,
+            folder: PathBuf,
+            saved: Vec<crate::native_chat::PendingRule>,
+            session_only: Vec<crate::native_chat::PendingRule>,
+            saved_outside: Vec<String>,
+        }
+        let mut pending: Vec<PendingGrants> = Vec::new();
         for (id, live) in &self.native_lives {
             let saved = std::mem::take(&mut *live.meter.always.lock().unwrap());
+            let session_only = std::mem::take(&mut *live.meter.session_only.lock().unwrap());
             let saved_outside = std::mem::take(&mut *live.meter.always_outside.lock().unwrap());
-            if saved.is_empty() && saved_outside.is_empty() {
+            if saved.is_empty() && session_only.is_empty() && saved_outside.is_empty() {
                 continue;
             }
             let Some(folder) = self.tabs.get(*id).and_then(|t| t.folder.clone()) else {
                 continue;
             };
-            pending.push((*id, folder, saved, saved_outside));
+            pending.push(PendingGrants { tab_id: *id, folder, saved, session_only, saved_outside });
         }
-        for (tab_id, folder, saved, saved_outside) in pending {
+        let private_folders = self.native_private_folders();
+        let env = claude_switch_agent::path_policy::EnvView::process();
+        for PendingGrants { tab_id, folder, saved, session_only, saved_outside } in pending {
             let Some(folder_str) = folder.to_str() else { continue };
+            if !session_only.is_empty()
+                && let Some(live) = self.native_lives.get_mut(&tab_id)
+            {
+                for (kind, patterns, fingerprint) in session_only {
+                    for (pattern, match_kind) in patterns {
+                        let pattern = match kind {
+                            NativeRuleKind::WebDomain => {
+                                let Some(norm) = claude_switch_agent::rules::normalize_web_domain(&pattern) else {
+                                    continue;
+                                };
+                                norm
+                            }
+                            NativeRuleKind::WriteFolder => {
+                                let Some(valid) = claude_switch_agent::path_policy::validate_write_folder(
+                                    Path::new(&pattern),
+                                    &private_folders,
+                                    &env,
+                                ) else {
+                                    continue;
+                                };
+                                valid.to_string_lossy().into_owned()
+                            }
+                            _ => pattern,
+                        };
+                        let session_rule = NativeRule {
+                            folder: Some(folder_str.to_owned()),
+                            folder_id: None,
+                            kind,
+                            pattern,
+                            match_kind,
+                            fingerprint: fingerprint.clone(),
+                            disabled: false,
+                        };
+                        if !live.session_only_rules.contains(&session_rule) {
+                            live.session_only_rules.push(session_rule);
+                        }
+                    }
+                }
+            }
             let folder_id = claude_switch_core::config::permission_folder_key(&folder);
             for (kind, patterns, fingerprint) in saved {
                 for (pattern, match_kind) in patterns {
@@ -625,6 +715,25 @@ impl AppState {
                     {
                         continue;
                     }
+                    let pattern = match kind {
+                        NativeRuleKind::WebDomain => {
+                            let Some(norm) = claude_switch_agent::rules::normalize_web_domain(&pattern) else {
+                                continue;
+                            };
+                            norm
+                        }
+                        NativeRuleKind::WriteFolder => {
+                            let Some(valid) = claude_switch_agent::path_policy::validate_write_folder(
+                                Path::new(&pattern),
+                                &private_folders,
+                                &env,
+                            ) else {
+                                continue;
+                            };
+                            valid.to_string_lossy().into_owned()
+                        }
+                        _ => pattern,
+                    };
                     if matches!(kind, NativeRuleKind::McpServer | NativeRuleKind::McpTool)
                         && fingerprint.as_deref().is_none_or(str::is_empty)
                     {
@@ -685,7 +794,7 @@ impl AppState {
         }
         if added {
             self.save_config();
-            self.sync_native_rules();
+            self.sync_native_rules(RulesFrom::Settings);
         }
         if session_only_notice {
             self.note(
@@ -701,16 +810,21 @@ impl AppState {
     pub(crate) fn native_models(&self) -> Vec<crate::native_chat::ModelLookupEntry> {
         let mut out = Vec::new();
         for e in &self.config.native_agent.endpoints {
-            let plain = agent_config_at(e, String::new(), "", None);
+            let mut plain = agent_config_at(e, String::new(), "", None);
+            let catalogue = plain.catalogue().to_owned();
+            let custom = plain.provider.is_none();
             for m in &e.models {
+                plain.model.clone_from(&m.id);
+                let default_variant = plain.default_effort().map(|effort| effort.wire().to_owned());
                 out.push((
-                    plain.catalogue().to_owned(),
-                    plain.provider.is_none(),
+                    catalogue.clone(),
+                    custom,
                     crate::opencode_chat::types::ModelInfo {
                         provider: e.name.clone(),
                         id: m.id.clone(),
                         name: m.picker_label(),
                         variants: m.efforts.clone(),
+                        default_variant,
                         images: m.gateway.as_ref().map(|g| g.1),
                         hidden_alias: m.gateway_alias() && e.models.iter().any(|other| !other.gateway_alias()),
                     },
@@ -1175,23 +1289,10 @@ impl AppState {
         }
     }
 
-    /// The tab's auto mode: commands run unasked in the sandbox (decision E11).
+    /// Sandbox mode: commands run unasked in the sandbox (decision E11).
     /// Both the one-time availability check and the project folder preflight run on a worker
     /// thread tied to `(tab_id, folder, generation)` so the window never blocks (B7).
-    pub(crate) fn toggle_native_auto(&mut self, id: u64) {
-        let already_on = self.tabs.get(id).and_then(|t| t.native.as_ref()).is_some_and(|n| n.auto);
-        if already_on {
-            self.native_page.auto_check_generation = self.native_page.auto_check_generation.wrapping_add(1);
-            self.native_page.auto_check = None;
-            if let Some(native) = self.tabs.get_mut(id).and_then(|t| t.native.as_mut()) {
-                native.auto = false;
-                native.network = false;
-            }
-            self.sync_native_rules();
-            self.opencode_chat_wake()();
-            self.autosave_soon(Instant::now());
-            return;
-        }
+    fn check_native_sandbox(&mut self, id: u64) {
         if let claude_switch_agent::sandbox::Availability::Unavailable(why) =
             claude_switch_agent::sandbox::cached_availability()
         {
@@ -1236,15 +1337,15 @@ impl AppState {
         }
     }
 
-    /// Whether auto mode's sandbox lets commands use the network.
+    /// Whether Sandbox mode lets commands use the network.
     pub(crate) fn toggle_native_network(&mut self, id: u64) {
         let Some(native) = self.tabs.get_mut(id).and_then(|t| t.native.as_mut()) else { return };
-        if !native.auto {
+        if native.mode != NativeMode::Sandbox {
             native.network = false;
             return;
         }
         native.network = !native.network;
-        self.sync_native_rules();
+        self.sync_native_rules(RulesFrom::Tab(id));
         self.opencode_chat_wake()();
         self.autosave_soon(Instant::now());
     }
@@ -1264,7 +1365,7 @@ impl AppState {
             if rules.len() != before {
                 self.save_config();
             }
-            self.sync_native_rules();
+            self.sync_native_rules(RulesFrom::Tab(id));
             return;
         }
         // Turning ON: require a real filesystem folder identity to persist; otherwise grant for
@@ -1273,7 +1374,7 @@ impl AppState {
             if let Some(live) = self.native_lives.get_mut(&id) {
                 live.session_all_tools = true;
             }
-            self.sync_native_rules();
+            self.sync_native_rules(RulesFrom::Tab(id));
             self.note(
                 "Allowed for this session only",
                 "Could not read a stable filesystem identity for this folder, so All tools applies only to this session and was not saved to Settings."
@@ -1292,15 +1393,7 @@ impl AppState {
             disabled: false,
         });
         self.save_config();
-        self.sync_native_rules();
-    }
-
-    /// The tab's switch for edits inside its folder.
-    pub(crate) fn toggle_native_edits(&mut self, id: u64) {
-        let Some(native) = self.tabs.get_mut(id).and_then(|t| t.native.as_mut()) else { return };
-        native.edits = !native.edits;
-        self.sync_native_rules();
-        self.autosave_soon(Instant::now());
+        self.sync_native_rules(RulesFrom::Tab(id));
     }
 
     /// "New native agent tab…": the folder picker, or Settings › Native agent when no endpoint
@@ -1389,9 +1482,8 @@ impl AppState {
                     session: crate::opencode_chat::new_session_id(),
                     endpoint,
                     model,
-                    edits: false,
+                    mode: NativeMode::NEW_TAB,
                     effort: None,
-                    auto: false,
                     network: false,
                 }
             }
@@ -1441,18 +1533,17 @@ impl AppState {
             None => default_model(self).ok_or("No endpoint of Settings › Native agent has a model read.")?,
         };
         let new_id = crate::opencode_chat::new_session_id();
-        let preset = NativeTab {
-            scheduled: None,
-            session: new_id.clone(),
-            endpoint,
-            model,
-            edits: false,
-            effort: None,
-            auto: false,
-            network: false,
-        };
         let effective_cwd = self.effective_native_folder(&session.id, &session.cwd);
+        // From a native session the chat goes on in its mode; anything else starts a new tab.
+        let kept = session.is_native().then(|| self.native_mode_from(&session.id, &effective_cwd));
+        let (mode, network) = kept.flatten().unwrap_or((NativeMode::NEW_TAB, false));
+        let unknown = matches!(kept, Some(None));
+        let preset =
+            NativeTab { scheduled: None, session: new_id.clone(), endpoint, model, mode, effort: None, network };
         let id = self.open_native_agent_tab(&effective_cwd, Some(preset), Some(text.into()))?;
+        if unknown {
+            self.owe_open_notice();
+        }
         if let crate::source::Source::Real(roots) = &self.source {
             let roots = roots.clone();
             if self.marks_read_only {
@@ -2584,6 +2675,15 @@ impl AppState {
             }
         }
 
+        let opening = self.opening_mode(&session_id, template.as_ref(), restore_entry.as_deref());
+        // A mode kept with the session goes by the folder kept with it.
+        let (saved_grant_folder, saved_grant_folder_id) = match opening.kept {
+            Some(kept) => (kept.folder, kept.folder_id),
+            None => (saved_grant_folder, saved_grant_folder_id),
+        };
+        let (mode, network, known) = (opening.mode, opening.network, opening.known);
+        let template = template.map(|t| NativeTab { mode, network, ..t });
+
         // Demo mode has no disk files; resolve immediately in-memory.
         let crate::source::Source::Real(roots) = &self.source else {
             let demo_meta = self.by_id.get(&session_id).map(|&i| {
@@ -2614,14 +2714,12 @@ impl AppState {
                         session: session_id,
                         endpoint: r.endpoint.clone(),
                         model: r.model.clone(),
-                        edits: false,
+                        mode,
                         effort: None,
-                        auto: false,
-                        network: false,
+                        network,
                     });
                     if !r.keep_folder_grants {
-                        nat.edits = false;
-                        nat.auto = false;
+                        nat.mode = nat.mode.in_another_folder();
                         nat.network = false;
                     }
                     nat.endpoint = r.endpoint;
@@ -2636,6 +2734,9 @@ impl AppState {
                         require_writer,
                         allow_unwritten,
                     )?;
+                    if !known {
+                        self.owe_open_notice();
+                    }
                     self.tabs.get_mut(id).unwrap().attention.restore_requests(native_requests);
                     if restore_active {
                         self.restore.active = Some(id);
@@ -2650,8 +2751,7 @@ impl AppState {
                     if let Some(t) = tpl.as_mut()
                         && !keep_folder_grants
                     {
-                        t.edits = false;
-                        t.auto = false;
+                        t.mode = t.mode.in_another_folder();
                         t.network = false;
                     }
                     let title = self
@@ -2783,14 +2883,12 @@ impl AppState {
                 session: worker_session_id.clone(),
                 endpoint: resolved.endpoint.clone(),
                 model: resolved.model.clone(),
-                edits: false,
+                mode,
                 effort: None,
-                auto: false,
-                network: false,
+                network,
             });
             if !resolved.keep_folder_grants {
-                nat.edits = false;
-                nat.auto = false;
+                nat.mode = nat.mode.in_another_folder();
                 nat.network = false;
             }
             nat.endpoint = resolved.endpoint.clone();
@@ -2814,6 +2912,7 @@ impl AppState {
             let (built_rules, uncertain_rules) =
                 Self::build_native_rules_from(&native_agent_cfg, &resolved.folder, &nat, &private_folders);
             config.rules = built_rules.shared();
+            config.answer_within = Some(claude_switch_agent::ANSWER_WITHIN);
             config.shell_env_remove = env_remove;
             config.private_folders = private_folders.clone();
             config.claude_home = Some(roots.home.clone());
@@ -3125,19 +3224,19 @@ impl AppState {
                     return;
                 }
                 self.note_disabled_uncertain_rules(&resolved.folder, uncertain_rules);
+                let opening = self.opening_mode(&session_id, template.as_ref(), restore_entry.as_deref());
+                let known = opening.known;
                 let mut native = template.unwrap_or(NativeTab {
                     scheduled: None,
                     session: session_id.clone(),
                     endpoint: resolved.endpoint.clone(),
                     model: resolved.model.clone(),
-                    edits: false,
+                    mode: opening.mode,
                     effort: None,
-                    auto: false,
-                    network: false,
+                    network: opening.network,
                 });
                 if !resolved.keep_folder_grants {
-                    native.edits = false;
-                    native.auto = false;
+                    native.mode = native.mode.in_another_folder();
                     native.network = false;
                 }
                 native.endpoint = resolved.endpoint.clone();
@@ -3249,7 +3348,11 @@ impl AppState {
                 self.native_lives.insert(tab_id, live);
                 // B1: reapply current Settings and tab rules immediately upon publishing so any
                 // rule/switch change made while the worker was opening takes effect at once.
-                self.sync_native_rules();
+                self.sync_native_rules(RulesFrom::Opening);
+                if !known {
+                    self.owe_open_notice();
+                }
+                self.remember_native_modes();
                 if restore_active {
                     self.restore.active = Some(tab_id);
                 }
@@ -3268,8 +3371,7 @@ impl AppState {
                 if let Some(t) = tpl.as_mut()
                     && !keep_folder_grants
                 {
-                    t.edits = false;
-                    t.auto = false;
+                    t.mode = t.mode.in_another_folder();
                     t.network = false;
                 }
                 let title = self
@@ -3622,6 +3724,9 @@ impl AppState {
                 copy_session.title = done.copy_title.clone();
                 copy_session.grouping.parent = Some(done.source.id.clone());
                 let _ = self.marks.set_parent(&done.new_id, &done.source.id);
+                if let Some(mode) = self.marks.native_mode(&done.source.id).cloned() {
+                    self.marks.set_native_mode(&done.new_id, mode);
+                }
                 self.marks.rename(&done.new_id, &done.target, &done.copy_title);
                 self.save_marks();
                 self.sessions.insert(0, copy_session);
@@ -3751,7 +3856,8 @@ impl AppState {
     /// native goal ring state onto each tab for the tab strip.
     fn mask_native_goals(&mut self) {
         let mut save = false;
-        for (&id, live) in &mut self.native_lives {
+        let mut masked_at = Vec::new();
+        for (&id, live) in &self.native_lives {
             let ring = live.meter.goal.lock().unwrap().as_ref().map(|g| g.active);
             if let Some(tab) = self.tabs.get_mut(id) {
                 tab.native_goal_ring = ring;
@@ -3761,7 +3867,7 @@ impl AppState {
             if live.goal_revision == Some(revision) {
                 continue;
             }
-            live.goal_revision = Some(revision);
+            masked_at.push((id, revision));
             if let Some(text) = self.marks.goal(session.id())
                 && let std::borrow::Cow::Owned(masked) = session.masked(text)
             {
@@ -3769,7 +3875,20 @@ impl AppState {
             }
         }
         if save && !self.marks_read_only {
+            // A save already under way does not have the masked text: it must not count as this one.
+            self.drain_marks();
+            self.marks_hold_key = true;
+            self.marks_retries = crate::session_marks::MARKS_RETRIES + 1;
             self.save_marks();
+        }
+        // Until the masked text is on disk the goals are looked at again: a save refused because
+        // another window wrote the same goal brings that window's text back into these marks.
+        if !self.marks_hold_key {
+            for (id, revision) in masked_at {
+                if let Some(live) = self.native_lives.get_mut(&id) {
+                    live.goal_revision = Some(revision);
+                }
+            }
         }
     }
 
@@ -3885,6 +4004,7 @@ impl AppState {
         }
         let (built_rules, uncertain_rules) = self.native_rules_checked(folder, native);
         config.rules = built_rules.shared();
+        config.answer_within = Some(claude_switch_agent::ANSWER_WITHIN);
         self.note_disabled_uncertain_rules(folder, uncertain_rules);
         config.shell_env_remove = self.native_env_remove();
         config.private_folders = self.native_private_folders();
@@ -4131,45 +4251,44 @@ impl AppState {
             first.separator_before = true;
         }
         items.extend(goal);
-        let auto_on = native.is_some_and(|n| n.auto);
-        items.extend([
+        let auto_on = native.is_some_and(|n| n.mode == NativeMode::Sandbox);
+        // A folder rule from before the modes: shown while it holds, to be switched off.
+        let all_tools = self.native_lives.get(&id).is_some_and(|l| l.session_all_tools)
+            || folder.is_some_and(|f| {
+                self.config
+                    .native_agent
+                    .rules
+                    .iter()
+                    .any(|r| !r.disabled && r.kind == NativeRuleKind::AllTools && r.pattern == "*" && r.holds_in(f))
+            });
+        items.push(
             Item::new(NATIVE_WORKTREE, "New native tab in a worktree…")
                 .enabled(ready && self.tab_folder(id).is_some())
                 .sep(),
-            Item::new(NATIVE_EDITS, "Allow edits in this folder without asking")
-                .enabled(ready)
-                .checked(native.is_some_and(|n| n.edits))
-                .sep(),
-            Item::new(NATIVE_ALL_TOOLS, "Allow all tools in this folder without asking")
-                .enabled(ready && folder.and_then(Path::to_str).is_some())
-                .checked(
-                    self.native_lives.get(&id).is_some_and(|l| l.session_all_tools)
-                        || folder.is_some_and(|f| {
-                            self.config.native_agent.rules.iter().any(|r| {
-                                !r.disabled && r.kind == NativeRuleKind::AllTools && r.pattern == "*" && r.holds_in(f)
-                            })
-                        }),
-                ),
-        ]);
-        if auto_on {
-            items.push(
-                Item::new(NATIVE_NOTE_ALL_TOOLS_1, "While auto mode is on, commands still run inside the sandbox.")
-                    .enabled(false),
-            );
-        } else {
-            items.extend([
-                Item::new(NATIVE_NOTE_ALL_TOOLS_1, "Commands run with your rights and without a sandbox.")
-                    .enabled(false),
-                Item::new(NATIVE_NOTE_ALL_TOOLS_2, "The check of the command text is a help, not a wall.")
-                    .enabled(false),
-            ]);
-        }
+        );
+        items.extend(mode::rows(native.map(|n| n.mode)));
         items.extend(auto_menu(
             claude_switch_agent::sandbox::cached_availability(),
             self.native_page.auto_check.is_some(),
             auto_on,
             native.is_some_and(|n| n.network),
         ));
+        if all_tools {
+            items.push(Item::new(NATIVE_ALL_TOOLS, "Saved rule: allow all tools in this folder").checked(true).sep());
+            items.extend(
+                if auto_on {
+                    vec!["While auto mode is on, commands still run inside the sandbox."]
+                } else {
+                    vec![
+                        "Commands run with your rights and without a sandbox.",
+                        "The check of the command text is a help, not a wall.",
+                    ]
+                }
+                .into_iter()
+                .zip([NATIVE_NOTE_ALL_TOOLS_1, NATIVE_NOTE_ALL_TOOLS_2])
+                .map(|(text, id)| Item::new(id, text).enabled(false)),
+            );
+        }
         items.extend([
             Item::new(crate::tabcontrols::RENAME, "Rename tab…").sep(),
             Item::new(crate::tabcontrols::CLOSE, "Close").text_hint("ends its turn"),
@@ -4287,7 +4406,7 @@ impl AppState {
         }
 
         // Clear folder-specific tab permissions so folder A's grants NEVER travel to folder B (B9).
-        let next_native = NativeTab { edits: false, auto: false, network: false, ..native.clone() };
+        let next_native = NativeTab { mode: native.mode.in_another_folder(), network: false, ..native.clone() };
         let origin = self.marks.native_origin(&native.session).unwrap_or(&old_folder).to_owned();
         // Read draft/unsent/handover NON-DESTRUCTIVELY while the old pane stays live.
         let (draft, unsent, handover) = {
@@ -4944,6 +5063,7 @@ impl AppState {
             let _ = self.marks.set_handover_from(&dest_id, &old_title);
             let _ = self.marks.set_parent(&dest_id, &old_session_id);
             let _ = self.marks.set_handed_over_to(&old_session_id, &dest_id);
+            self.marks_retries = crate::session_marks::MARKS_RETRIES + 1;
             self.save_marks();
         }
         self.compact.pending_native_handovers.insert(
@@ -5049,6 +5169,8 @@ impl AppState {
                 }
             }
         }
+        self.remember_native_modes();
+        self.say_open_mode();
         self.settle_native_handover_sends();
         let mut ready_handovers = Vec::new();
         for (id, live) in &self.native_lives {
@@ -5263,8 +5385,10 @@ pub(crate) const NATIVE_HANDOVER: u32 = 100_030;
 /// "Compact this conversation" in a native tab's menu.
 pub(crate) const NATIVE_COMPACT: u32 = 100_032;
 pub(crate) const NATIVE_ALL_TOOLS: u32 = 100_039;
-/// The tab's switch: Write and Edit run without asking anywhere inside its folder.
+/// The tab's modes ([`NativeMode`]); `NATIVE_AUTO` is Sandbox.
 pub(crate) const NATIVE_EDITS: u32 = 100_031;
+pub(crate) const NATIVE_ASK: u32 = 100_042;
+pub(crate) const NATIVE_OPEN: u32 = 100_043;
 pub(crate) const NATIVE_AUTO: u32 = 100_033;
 pub(crate) const NATIVE_NETWORK: u32 = 100_034;
 pub(crate) const NATIVE_WORKTREE: u32 = 100_035;
@@ -5278,6 +5402,8 @@ const NATIVE_NOTE_AUTO_2: u32 = 100_053;
 const NATIVE_NOTE_AUTO_3: u32 = 100_054;
 const NATIVE_NOTE_AUTO_4: u32 = 100_055;
 const NATIVE_NOTE_NETWORK: u32 = 100_056;
+const NATIVE_NOTE_OPEN_1: u32 = 100_057;
+const NATIVE_NOTE_OPEN_2: u32 = 100_058;
 
 fn auto_menu(
     availability: claude_switch_agent::sandbox::Availability,
@@ -5288,13 +5414,12 @@ fn auto_menu(
     use claude_switch_agent::sandbox::Availability;
     use mdshared_ui::menu::Item;
     if checking {
-        return vec![Item::new(NATIVE_AUTO, "Checking auto mode…").enabled(false).sep()];
+        return vec![Item::new(NATIVE_AUTO, "Checking auto mode…").enabled(false)];
     }
     if let Availability::Unavailable(reason) = availability {
-        return vec![Item::new(NATIVE_AUTO, reason).enabled(false).sep()];
+        return vec![Item::new(NATIVE_AUTO, reason).enabled(false)];
     }
-    let mut items =
-        vec![Item::new(NATIVE_AUTO, "Auto mode runs sandboxed commands without asking").checked(auto).sep()];
+    let mut items = vec![Item::new(NATIVE_AUTO, "Sandbox: commands run sandboxed without asking").checked(auto)];
     if cfg!(windows) {
         items.extend([
             Item::new(

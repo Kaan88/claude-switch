@@ -184,6 +184,7 @@ fn a_waiting_permission_disables_it_and_its_tip_says_why() {
         message: None,
         native_scope: None,
         for_session: false,
+        covers: Default::default(),
         incomplete: false,
     })];
     let (pane, _) = pane_with(st, now);

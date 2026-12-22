@@ -221,6 +221,17 @@ fn openai_and_anthropic_themselves() {
     let r = turn("openai", &server, config(&server, "openai", &[], "gpt-6.1-sol"), Some((50, 4)));
     assert_eq!(asked(&r[0]), "https://api.openai.com/v1/responses");
     assert_eq!(r[0].header("authorization"), Some(bearer().as_str()));
+    assert_eq!(r[0].json()["store"], json!(false));
+    assert!(
+        r[0].json().get("reasoning").and_then(|v| v.get("effort")).is_none(),
+        "OpenAI default must not force an effort: {}",
+        r[0].json()
+    );
+
+    let server = FakeModel::start(responses_replies());
+    let mut explicit = config(&server, "openai", &[], "gpt-6.1-sol");
+    explicit.effort = Some(claude_switch_agent::Effort::High);
+    let r = turn("openai-explicit", &server, explicit, Some((50, 4)));
     assert_eq!((&r[0].json()["store"], &r[0].json()["reasoning"]["effort"]), (&json!(false), &json!("high")));
 
     let server = FakeModel::start(anthropic_replies());
@@ -228,6 +239,10 @@ fn openai_and_anthropic_themselves() {
     assert_eq!(asked(&r[0]), "https://api.anthropic.com/v1/messages");
     assert_eq!(r[0].header("x-api-key"), Some(KEY));
     assert_eq!(r[0].json()["max_tokens"], 32_000, "the catalogue's, at most what the gateway is asked for");
+    // Default: thinking stays on and no effort is named.
+    let body = r[0].json();
+    assert_eq!(body["thinking"]["type"], "adaptive", "{body}");
+    assert!(body.get("output_config").is_none(), "{body}");
 }
 
 #[test]
@@ -379,7 +394,7 @@ fn openrouter() {
     assert_eq!(r[0].header("authorization"), Some(bearer().as_str()));
     let body = r[0].json();
     assert!(body.to_string().contains("cache_control"), "a Claude model's cache goes by marks: {body}");
-    assert_eq!(body["reasoning"]["effort"], "high");
+    assert!(body.get("reasoning").and_then(|v| v.get("effort")).is_none(), "Default names no effort: {body}");
     assert!(body.get("user").is_none() && body.get("session_id").is_none(), "{body}");
 }
 

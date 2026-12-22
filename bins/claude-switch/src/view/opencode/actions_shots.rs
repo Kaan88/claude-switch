@@ -86,6 +86,7 @@ fn base_status() -> Status {
             id: "claude-sonnet-4".into(),
             name: "Claude Sonnet 4".into(),
             variants: vec!["low".into(), "high".into()],
+            default_variant: None,
         }],
         commands: vec![
             CommandInfo { name: "init".into(), description: "Create or update AGENTS.md for this repository".into() },

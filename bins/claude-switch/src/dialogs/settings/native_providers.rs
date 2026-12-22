@@ -390,7 +390,14 @@ fn model(l: Listed, old: &[NativeModel]) -> NativeModel {
     let previous = old.iter().find(|m| m.id == l.id);
     let manual_window = previous.is_some_and(|m| m.manual_window);
     let kept = previous.filter(|m| m.manual_window || !l.live_window).and_then(|m| m.context_window);
-    NativeModel { context_window: kept.or(l.window), manual_window, id: l.id, efforts: l.efforts, gateway: l.gateway }
+    NativeModel {
+        context_window: kept.or(l.window),
+        manual_window,
+        id: l.id,
+        efforts: l.efforts,
+        gateway: l.gateway,
+        default_effort: l.default_effort,
+    }
 }
 
 /// An endpoint's models after a read: the ones the user named first, then the provider's. Windows
@@ -439,6 +446,7 @@ fn use_typed(e: &mut Endpoint, text: &str) {
             live_window: false,
             efforts: m.efforts.clone(),
             gateway: m.gateway.clone(),
+            default_effort: m.default_effort.clone(),
         })
         .collect();
     e.models = merged(e, rest);
@@ -557,8 +565,14 @@ mod tests {
         let names = |m: &[NativeModel]| m.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
         assert_eq!(names(&e.models), ["mine", "gpt-5"]);
         assert!(e.models[1].context_window.is_some(), "the catalogue knows it");
-        let live =
-            |id: &str| Listed { id: id.into(), window: None, live_window: false, efforts: Vec::new(), gateway: None };
+        let live = |id: &str| Listed {
+            id: id.into(),
+            window: None,
+            live_window: false,
+            efforts: Vec::new(),
+            gateway: None,
+            default_effort: None,
+        };
         assert_eq!(names(&merged(e, vec![live("Phi-4"), live("mine")])), ["mine", "gpt-5", "Phi-4"]);
         st.config.native_agent.endpoints[0].models = merged(e, vec![live("Phi-4")]);
         text(&mut st, id(0, TYPED), "other");
@@ -588,6 +602,7 @@ mod tests {
                 live_window: true,
                 efforts: vec!["low".into()],
                 gateway: None,
+                default_effort: None,
             }]
         };
         let e = &mut st.config.native_agent.endpoints[0];

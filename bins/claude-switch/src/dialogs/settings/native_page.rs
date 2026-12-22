@@ -18,6 +18,7 @@
 use std::collections::HashMap;
 
 use super::{AppState, Dialog, Row, native_instructions, native_providers};
+use crate::native_chat_tab::{NativeMode, RulesFrom};
 use claude_switch_core::config::{
     COLD_CHOICES, Endpoint, NativeFormat, NativeMcpServer, NativeRuleKind, SearchKind, SearchProvider, valid_env,
 };
@@ -921,7 +922,7 @@ fn sign_out(st: &mut AppState, name: &str) {
 fn active_native_tab(st: &AppState) -> Option<(u64, bool, bool)> {
     let id = st.tabs.active?;
     let native = st.tabs.get(id)?.native.as_ref()?;
-    Some((id, native.auto, native.network))
+    Some((id, native.mode == NativeMode::Sandbox, native.network))
 }
 
 fn auto_mode_rows(st: &AppState, auto_offered: bool) -> Vec<Row> {
@@ -1036,6 +1037,9 @@ fn rule_rows(st: &AppState, auto_offered: bool) -> Vec<Row> {
                 NativeRuleKind::Shell => "All shell commands".into(),
                 NativeRuleKind::AllTools => "All tools".into(),
                 NativeRuleKind::Path => format!("Edits of {}", r.pattern),
+                NativeRuleKind::WebDomain => format!("Fetch from {}", r.pattern),
+                NativeRuleKind::WebSearch => "Web search".into(),
+                NativeRuleKind::WriteFolder => format!("Edits in {}", r.pattern),
             };
             let what = if r.disabled { format!("{base_what} (disabled)") } else { base_what };
             let place = match &r.folder {
@@ -1072,7 +1076,13 @@ fn outside_rule_rows_for(outside: &[claude_switch_core::config::NativeOutsideRul
         return rows;
     }
     for (i, r) in outside.iter().enumerate().take(SHOWN_OUTSIDE_RULES) {
-        let what = format!("Commands starting with {} (outside sandbox)", r.pattern);
+        // `git push` gets no prefix any more: a rule saved by an earlier version does nothing.
+        let used = claude_switch_agent::rules::Rules::default().add_outside_command(&r.pattern);
+        let what = if used {
+            format!("Commands starting with {} (outside sandbox)", r.pattern)
+        } else {
+            format!("Commands starting with {} (no longer used)", r.pattern)
+        };
         let place = match &r.folder {
             Some(f) => format!("In {f}"),
             None => "In every folder".to_owned(),
@@ -1122,8 +1132,8 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
             save(st);
         }
         (AUTO_TAB, Some(Value::Bool(_))) => {
-            if let Some((id, _, _)) = active_native_tab(st) {
-                st.toggle_native_auto(id);
+            if let Some((id, on, _)) = active_native_tab(st) {
+                st.set_native_mode(id, if on { NativeMode::Ask } else { NativeMode::Sandbox });
             }
         }
         (AUTO_TAB, None) => {
@@ -1184,7 +1194,7 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
             }
             st.config.native_agent.rules.remove(i);
             save(st);
-            st.sync_native_rules();
+            st.sync_native_rules(RulesFrom::Settings);
         }
         (id, None) if (OUTSIDE_RULE..OUTSIDE_RULE + SHOWN_OUTSIDE_RULES as u32).contains(&id) => {
             let i = (id - OUTSIDE_RULE) as usize;
@@ -1193,7 +1203,7 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
             }
             st.config.native_agent.outside_sandbox_rules.remove(i);
             save(st);
-            st.sync_native_rules();
+            st.sync_native_rules(RulesFrom::Settings);
         }
         (id, value) => {
             let Some((slot, part)) = part(id) else { return };
@@ -1433,11 +1443,12 @@ pub(super) fn start(st: &mut AppState, i: usize, models: bool) {
             Ok(config) => config,
             Err(why) => return if models { Done::Models(Err(why)) } else { Done::Test(Err(why)) },
         };
-        config.effort = claude_switch_agent::Effort::Low;
         if models {
+            config.effort = Some(claude_switch_agent::Effort::Low);
             let named = e.provider.as_ref().map_or(&[][..], |p| p.typed.as_slice());
             Done::Models(claude_switch_agent::probe::models_named(&config, named))
         } else {
+            // At "Default", as a new tab sends it: an endpoint that refuses that request shows here.
             Done::Test(claude_switch_agent::probe::test(&config))
         }
     });
@@ -1491,13 +1502,8 @@ fn take_auto_check_job(st: &mut AppState) -> bool {
     }
     match result {
         Some(Ok(())) => {
-            if let Some(id) = req.tab_id
-                && let Some(native) = st.tabs.get_mut(id).and_then(|t| t.native.as_mut())
-            {
-                native.auto = true;
-                st.sync_native_rules();
-                st.opencode_chat_wake()();
-                st.autosave_soon(Instant::now());
+            if let Some(id) = req.tab_id {
+                st.put_native_mode(id, NativeMode::Sandbox);
             }
         }
         Some(Err(AutoCheckError::Folder(why))) => {
@@ -1700,6 +1706,7 @@ mod tests {
                 live_window: true,
                 efforts: Vec::new(),
                 gateway: None,
+                default_effort: None,
             }]))
         })
         .unwrap();
@@ -1842,6 +1849,7 @@ mod tests {
                 manual_window: true,
                 efforts: Vec::new(),
                 gateway: None,
+                default_effort: None,
             }],
             cold_minutes: None,
             provider: None,
@@ -2114,6 +2122,7 @@ mod tests {
             manual_window: false,
             efforts: Vec::new(),
             gateway: None,
+            default_effort: None,
         }];
         apply(&mut st, id(0, MODEL), Some(Value::Text("1,000,000".into())));
         st.check_native_points(st.native_window_edit_deadline().unwrap());
@@ -2185,6 +2194,7 @@ mod tests {
                 manual_window: true,
                 efforts: Vec::new(),
                 gateway: None,
+                default_effort: None,
             }],
             "typed wins"
         );

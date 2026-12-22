@@ -110,9 +110,8 @@ fn fixture_with(
         session: format!("ses_keys_{}", name.replace('-', "_")),
         endpoint: a_name.clone(),
         model: "sonnet".into(),
-        edits: false,
+        mode: crate::native_chat_tab::NativeMode::Ask,
         effort: None,
-        auto: false,
         network: false,
     };
     let id = st.open_native_agent_tab(&dir, Some(tab), None).unwrap();
@@ -309,9 +308,8 @@ fn every_caller_of_a_tabs_key_gets_the_key_of_the_endpoint_it_is_on() {
                 session: "ses_keys_replacement".into(),
                 endpoint: f.a_name.clone(),
                 model: "sonnet".into(),
-                edits: false,
+                mode: crate::native_chat_tab::NativeMode::Ask,
                 effort: None,
-                auto: false,
                 network: false,
             };
             let new = f.st.open_native_agent_tab(&f.dir, Some(tab), None).unwrap();
@@ -752,8 +750,63 @@ fn discovering_a_key_on_reopen_or_switch_rewrites_the_saved_goal() {
             wait(&mut f, "reopened", |f| f.ready(f.id));
         }
         let marks = Marks::load(&f.roots).unwrap();
-        assert_eq!(marks.goal(&tab.session), Some("Check [key removed]"));
+        assert_eq!(
+            marks.goal(&tab.session),
+            Some("Check [key removed]"),
+            "here {:?}, said {:?}",
+            f.st.marks.goal(&tab.session),
+            f.st.info.as_ref().map(|bar| bar.message().to_owned())
+        );
     }
+}
+
+/// A goal that names a key used from now on, whose masked text cannot be saved at first: another
+/// window holds the lock. The save is tried again for as long as it fails.
+#[test]
+fn a_goals_key_leaves_the_disk_once_a_refused_save_goes_through() {
+    use claude_switch_core::marks::Marks;
+    let mut f = fixture("goal-refused", ".", ".");
+    let session = f.st.tabs.get(f.id).unwrap().native.clone().unwrap().session;
+    f.st.marks.set_native_goal(&session, &format!("Check {KA2}"));
+    assert!(f.st.save_marks());
+    let roots = f.roots.clone();
+    let saved = || Marks::load(&roots).unwrap().goal(&session).unwrap().to_owned();
+    let lock = roots.config_file().with_file_name("marks.json.lock");
+    let other = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock).unwrap();
+    other.lock().unwrap();
+    apply(&mut f, Change::ReplacedKey);
+    assert!(saved().contains(KA2), "the save was refused");
+    for n in 0..crate::session_marks::MARKS_RETRIES + 3 {
+        assert!(f.st.marks_flush_at.is_some(), "try {n} is followed by another");
+        f.st.check_native_points(Instant::now());
+        f.st.save_marks_soon();
+        f.st.drain_marks();
+        assert!(saved().contains(KA2));
+    }
+    drop(other);
+    // The timer's save.
+    assert!(f.st.marks_flush_at.is_some());
+    f.st.save_marks_soon();
+    f.st.drain_marks();
+    assert_eq!(saved(), "Check [key removed]");
+    assert!(f.st.marks_flush_at.is_none());
+}
+
+/// Another window wrote the same goal meanwhile: the refused save takes that window's text, with
+/// the key in it, into this one's marks, and the next look masks it there.
+#[test]
+fn a_goals_key_brought_back_by_another_window_is_masked_again() {
+    use claude_switch_core::marks::Marks;
+    let mut f = fixture("goal-conflict", ".", ".");
+    let session = f.st.tabs.get(f.id).unwrap().native.clone().unwrap().session;
+    f.st.marks.set_native_goal(&session, &format!("Check {KA2}"));
+    assert!(f.st.save_marks());
+    let mut other = Marks::load(&f.roots).unwrap();
+    other.set_native_goal(&session, &format!("Check {KA2} twice"));
+    other.save(&f.roots).unwrap();
+    apply(&mut f, Change::ReplacedKey);
+    f.st.check_native_points(Instant::now());
+    assert_eq!(Marks::load(&f.roots).unwrap().goal(&session), Some("Check [key removed] twice"));
 }
 
 #[test]
@@ -1493,11 +1546,11 @@ fn running_background_shell_survives_model_switch_and_mcp_restart() {
     let cmd = |trigger: &str| {
         if cfg!(windows) {
             format!(
-                "Write-Output ('SHELL_LIVE_' + 'START'); while (!(Test-Path '{trigger}')) {{ Start-Sleep -Milliseconds 50 }}; Write-Output ('SHELL_LIVE_' + 'DONE'); exit 0"
+                "Write-Output ('SHELL_LIVE_' + 'START'); Set-Content -Path '{trigger}.up' -Value 1; while (!(Test-Path '{trigger}')) {{ Start-Sleep -Milliseconds 50 }}; Write-Output ('SHELL_LIVE_' + 'DONE'); exit 0"
             )
         } else {
             format!(
-                "printf 'SHELL_LIVE_%s\\n' START; while [ ! -e '{trigger}' ]; do sleep 0.05; done; printf 'SHELL_LIVE_%s\\n' DONE; exit 0"
+                "printf 'SHELL_LIVE_%s\\n' START; touch '{trigger}.up'; while [ ! -e '{trigger}' ]; do sleep 0.05; done; printf 'SHELL_LIVE_%s\\n' DONE; exit 0"
             )
         }
     };
@@ -1555,7 +1608,9 @@ fn running_background_shell_survives_model_switch_and_mcp_restart() {
         };
         let b = f.b_name.clone();
         f.say(id, "Start background shell");
-        // Approve the Bash tool call once it asks.
+        // Approve the Bash tool call once it asks. The command says when it has written its first
+        // line: on a loaded computer it is listed well before.
+        let up = f.dir.join(format!("{trigger}.up"));
         wait(&mut f, "bash started and foreground turn ended", |f| {
             let s = f.st.native_session(id).unwrap();
             if let Some(status) =
@@ -1567,7 +1622,7 @@ fn running_background_shell_survives_model_switch_and_mcp_restart() {
                     }
                 }
             }
-            !s.is_running() && s.shells().iter().any(|sh| sh.id == "bash_1" && sh.ended.is_none())
+            up.exists() && !s.is_running() && s.shells().iter().any(|sh| sh.id == "bash_1" && sh.ended.is_none())
         });
         f.turn_ends(id);
         wait(&mut f, "title settled", |f| f.st.native_session(id).is_some_and(|s| s.title().is_some()));
@@ -1850,8 +1905,6 @@ fn handover_waits_for_running_subagent_and_includes_its_result() {
                 fake::Reply::Gate(child_gate, Box::new(say("SUBAGENT_FINAL_RESULT_42"))),
                 say(r#"{"goal":"Handover summary text"}"#),
                 say("Continued in new session."),
-                say("New title"),
-                say("Extra"),
             ],
             "cancel" => vec![
                 start_child,
@@ -1860,8 +1913,6 @@ fn handover_waits_for_running_subagent_and_includes_its_result() {
                 say("Started child."),
                 fake::Reply::Gate(child_gate, Box::new(say("SUBAGENT_CANCEL_RESULT"))),
                 say("Parent heard child after cancel."),
-                say("Title"),
-                say("Extra"),
             ],
             "stop" => vec![
                 start_child,
@@ -1871,8 +1922,6 @@ fn handover_waits_for_running_subagent_and_includes_its_result() {
                 fake::Reply::Gate(child_gate, Box::new(say("NEVER_REACHED"))),
                 say(r#"{"goal":"Handover after stop"}"#),
                 say("Continued after stop."),
-                say("New title"),
-                say("Extra"),
             ],
             _ => {
                 let high = Tokens { input: 250_000, ..Tokens::default() };
@@ -1891,7 +1940,17 @@ fn handover_waits_for_running_subagent_and_includes_its_result() {
                 ]
             }
         };
-        let mut f = fixture_with(&format!("handover-subagent-{mode}"), a_replies, script("B"), &|_, _| {});
+        let mut f = fixture_with(&format!("handover-subagent-{mode}"), Vec::new(), script("B"), &|_, _| {});
+        // The tab asks for its title beside the turns, at no fixed place among them: it is
+        // answered apart, or it takes the reply meant for the child or the summary.
+        let in_order = std::sync::Mutex::new(std::collections::VecDeque::from(a_replies));
+        f.a.set_handler(move |request| {
+            if request.json()["system"].to_string().contains("You name chat sessions") {
+                return fake::anthropic_turn(&["New title"], &[], Tokens::default());
+            }
+            let next = in_order.lock().unwrap().pop_front();
+            next.unwrap_or_else(|| fake::anthropic_turn(&["Extra"], &[], Tokens::default()))
+        });
         let id = f.id;
         let old_session_id = f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session.clone();
         f.say(id, "Start background helper");

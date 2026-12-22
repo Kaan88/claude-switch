@@ -31,14 +31,7 @@ impl AppState {
         let from = self.tabs.get(tab).ok_or("The source tab was closed.")?;
         let folder = from.folder.clone().ok_or("The tab has no working folder.")?;
         let old = from.native.clone().ok_or("The source is not a native tab.")?;
-        let native = NativeTab {
-            scheduled: None,
-            session: crate::opencode_chat::new_session_id(),
-            edits: false,
-            auto: false,
-            network: false,
-            ..old
-        };
+        let native = NativeTab { scheduled: None, session: crate::opencode_chat::new_session_id(), ..old };
         if self.source.is_demo() {
             let worktree = folder.join(".claude").join("worktrees").join(name);
             self.finish_native_worktree(CreatedWorktree { path: worktree, has_submodules: false }, native);
@@ -123,6 +116,7 @@ fn native_worktree_shots() {
                     manual_window: false,
                     efforts: Vec::new(),
                     gateway: None,
+                    default_effort: None,
                 }],
             }];
             let checkout = tempfile::tempdir().unwrap();
@@ -134,8 +128,7 @@ fn native_worktree_shots() {
                     endpoint: "Fixture".into(),
                     model: "fixture".into(),
                     effort: None,
-                    edits: false,
-                    auto: false,
+                    mode: super::NativeMode::NEW_TAB,
                     network: false,
                 },
             );

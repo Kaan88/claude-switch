@@ -55,7 +55,8 @@ fn a_model_the_catalogue_knows_gets_its_window() {
             window: None,
             live_window: false,
             efforts: Vec::new(),
-            gateway: None
+            gateway: None,
+            default_effort: None
         }
     );
     let known = models.iter().find(|m| m.id == "claude-opus-4-5").unwrap();
@@ -86,12 +87,20 @@ fn a_window_the_endpoint_gives_wins() {
             window: Some(1_000_000),
             live_window: true,
             efforts: Vec::new(),
-            gateway: None
+            gateway: None,
+            default_effort: None
         }
     );
     assert_eq!(
         models[1],
-        Listed { id: "gpt-6".into(), window: Some(400_000), live_window: true, efforts: Vec::new(), gateway: None }
+        Listed {
+            id: "gpt-6".into(),
+            window: Some(400_000),
+            live_window: true,
+            efforts: Vec::new(),
+            gateway: None,
+            default_effort: None
+        }
     );
 }
 
@@ -118,6 +127,58 @@ fn effort_levels_are_read_from_the_models_capabilities() {
     );
     let models = probe::models(&config(Format::Anthropic, &model.url)).unwrap();
     assert_eq!(models[0].efforts, ["low", "max"]);
+}
+
+#[test]
+fn an_advertised_default_effort_is_read_and_none_stays_none() {
+    let model = FakeModel::start(vec![]);
+    model.set_models(
+        200,
+        json!({"data": [{"id": "a", "default_effort": "high"}, {"id": "b", "default_effort": null}, {"id": "c"},
+            {"id": "d", "default_effort": "bogus"}]}),
+    );
+    let models = probe::models(&config(Format::Anthropic, &model.url)).unwrap();
+    let defaults: Vec<_> = models.iter().map(|m| m.default_effort.as_deref()).collect();
+    assert_eq!(defaults, [Some("high"), None, None, None]);
+}
+
+/// What Settings > Test sends is what a tab on Default sends, by the model's name.
+#[test]
+fn a_default_request_asks_for_what_each_model_takes() {
+    let sent = |format: Format, name: &str| {
+        let turn = match format {
+            Format::Anthropic => fake::anthropic_turn(&["OK"], &[], Tokens::default()),
+            _ => fake::openai_turn(&["OK"], &[], None),
+        };
+        let model = FakeModel::start(vec![turn]);
+        let mut c = config(format, &model.url);
+        c.model = name.into();
+        probe::test(&c).unwrap();
+        model.model_requests()[0].json()
+    };
+    // Known and adaptive: thinking as the model takes it, its text kept, no effort.
+    for name in ["claude-opus-4-8", "claude-sonnet-5-5"] {
+        let body = sent(Format::Anthropic, name);
+        assert_eq!(
+            (&body["thinking"]["type"], &body["thinking"]["display"]),
+            (&json!("adaptive"), &json!("summarized"))
+        );
+        assert!(body.get("output_config").is_none(), "{name}: {body}");
+    }
+    // The gateway's own names: thinking asked for, or the gateway thinks not at all.
+    for name in ["sonnet[1m]", "opus"] {
+        let body = sent(Format::Anthropic, name);
+        assert_eq!(body["thinking"], json!({"type": "adaptive", "display": "summarized"}), "{name}");
+        assert!(body.get("output_config").is_none(), "{name}: {body}");
+    }
+    // Models that refuse adaptive thinking, and names of no Claude model: neither field.
+    for name in ["claude-opus-4-5", "claude-haiku-4-5", "claude-sonnet-4-5", "my-local-model"] {
+        let body = sent(Format::Anthropic, name);
+        assert!(body.get("thinking").is_none() && body.get("output_config").is_none(), "{name}: {body}");
+    }
+    // Claude over Chat Completions is sent a level; another model is not.
+    assert_eq!(sent(Format::OpenAi, "sonnet")["reasoning_effort"], "high");
+    assert!(sent(Format::OpenAi, "gpt-6.2-sol").get("reasoning_effort").is_none());
 }
 
 #[test]

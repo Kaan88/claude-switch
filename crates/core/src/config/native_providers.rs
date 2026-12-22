@@ -154,6 +154,7 @@ mod tests {
                 manual_window: true,
                 efforts: vec!["low".into()],
                 gateway: None,
+                default_effort: None,
             }],
             provider: Some(Provider {
                 id: "groq".into(),

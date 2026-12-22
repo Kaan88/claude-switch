@@ -2994,6 +2994,8 @@ impl Chat {
             Command::StartServer => {
                 effects.push(Effect::StartServer);
             }
+            // Its server's cards wait for ever.
+            Command::AsksShown | Command::KeepAsks => {}
             Command::RefreshDiff => {
                 if self.connected && self.session.is_some() {
                     let actions = PanelActions { fetch_diff: true, ..PanelActions::default() };
@@ -3696,6 +3698,7 @@ impl Chat {
             models: self.models.clone(),
             commands: self.actions.commands.clone(),
             native_limit: None,
+            ask_deadlines: Vec::new(),
             native_goal: None,
             native_switch_waiting: false,
             native_handover_waiting: false,
