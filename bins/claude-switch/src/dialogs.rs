@@ -36,8 +36,8 @@ pub(crate) use settings::{
 };
 #[cfg(test)]
 pub(crate) use settings::{
-    close_settings, native_settings_read_models, native_settings_take_job, native_settings_test_endpoint,
-    native_settings_typed_models, native_settings_url, open_native_settings,
+    close_settings, native_settings_key_env, native_settings_read_models, native_settings_take_job,
+    native_settings_test_endpoint, native_settings_typed_models, native_settings_url, open_native_settings,
 };
 
 pub const OK: u32 = 1;

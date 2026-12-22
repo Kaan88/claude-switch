@@ -926,6 +926,31 @@ mod tests {
     }
 
     #[test]
+    fn a_variable_named_after_the_address_changed_is_not_sent_by_itself() {
+        let old = FakeModel::start(Vec::new());
+        let edited = FakeModel::start(Vec::new());
+        edited.set_models(200, serde_json::json!({"data": [{"id": "from-edited"}]}));
+        let name = unique_name("env-later");
+        let ep = gateway(&name, &old.url, vec![NativeModel { id: "old".into(), ..NativeModel::default() }]);
+        let (mut st, roots, _scratch) = real_app("env-later", vec![ep]);
+        // The address first, without a variable; the variable after it.
+        crate::dialogs::native_settings_url(&mut st, 0, &edited.url);
+        crate::dialogs::native_settings_key_env(&mut st, 0, &existing_env_var());
+        st.drain_config();
+        assert_eq!(claude_switch_core::config::load(&roots).native_agent.endpoints, st.config.native_agent.endpoints);
+        let mut restarted = AppState::new(Source::Real(roots), None, Default::default());
+        for st in [&mut st, &mut restarted] {
+            st.refresh_native_models_on_start();
+            st.refresh_stale_native_models(Instant::now());
+            assert_eq!(st.native_model_refresh.in_flight(), 0);
+        }
+        assert!(edited.requests().is_empty(), "the variable's key went to an address nobody read by hand");
+        crate::dialogs::native_settings_read_models(&mut st, 0);
+        wait_native_page_job(&mut st);
+        assert!(!st.config.native_agent.endpoints[0].env_origin_unverified);
+    }
+
+    #[test]
     fn generation_bump_drops_inflight_refresh_after_key_change_and_invalidates_freshness() {
         let server = GatedModelsServer::start(serde_json::json!({"data": [{"id": "account-a-model"}]}));
         let name = unique_name("gen-key");

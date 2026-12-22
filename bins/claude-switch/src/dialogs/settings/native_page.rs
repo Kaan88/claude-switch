@@ -1292,10 +1292,12 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
             let t = t.trim();
             let var = (!t.is_empty()).then(|| t.to_owned());
             if var.as_deref().is_none_or(valid_env) {
-                if var.is_none() {
-                    st.config.native_agent.endpoints[i].env_origin_unverified = false;
+                let e = &mut st.config.native_agent.endpoints[i];
+                // Another variable is another key: this address has not been given it by hand yet.
+                if var != e.key_env {
+                    e.env_origin_unverified = var.is_some();
                 }
-                st.config.native_agent.endpoints[i].key_env = var;
+                e.key_env = var;
                 st.bump_native_endpoint_generation(&name);
                 save(st);
             }
@@ -1537,6 +1539,13 @@ pub(super) fn test_set_url(st: &mut AppState, i: usize, url: &str) {
 }
 
 #[cfg(test)]
+pub(super) fn test_set_key_env(st: &mut AppState, i: usize, name: &str) {
+    sync_endpoint_rows(st);
+    let slot = st.native_page.endpoint_slots[&st.config.native_agent.endpoints[i].name];
+    apply(st, id(slot, KEY_ENV), Some(Value::Text(name.to_owned())));
+}
+
+#[cfg(test)]
 pub(super) fn test_set_typed_models(st: &mut AppState, i: usize, text: &str) {
     sync_endpoint_rows(st);
     let slot = st.native_page.endpoint_slots[&st.config.native_agent.endpoints[i].name];
@@ -1601,7 +1610,8 @@ fn take_endpoint_job(st: &mut AppState) -> bool {
             if let Some(e) = st.config.native_agent.endpoints.iter_mut().find(|e| e.name == name) {
                 let found = read.models.len();
                 e.models = native_providers::merged(e, read.models);
-                e.env_origin_unverified = false;
+                // The list came from the built-in catalogue when the address did not answer.
+                e.env_origin_unverified &= read.fallback;
                 let n = e.models.len();
                 let updated = e.clone();
                 if !read.fallback {

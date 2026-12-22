@@ -69,6 +69,11 @@ pub(crate) fn native_settings_url(st: &mut AppState, i: usize, url: &str) {
 }
 
 #[cfg(test)]
+pub(crate) fn native_settings_key_env(st: &mut AppState, i: usize, name: &str) {
+    native_page::test_set_key_env(st, i, name);
+}
+
+#[cfg(test)]
 pub(crate) fn native_settings_typed_models(st: &mut AppState, i: usize, text: &str) {
     native_page::test_set_typed_models(st, i, text);
 }
