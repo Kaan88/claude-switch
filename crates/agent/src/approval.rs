@@ -28,7 +28,8 @@ pub struct Policy {
     /// `(server_name, server_fingerprint)` pairs of MCP servers configured for this session (B20).
     pub servers: Vec<(String, String)>,
     pub(crate) bash: Arc<Mutex<crate::bash_approval::Approvals>>,
-    /// Where a Write or Edit a rule allowed is noted, so its path is checked again before it writes.
+    /// Where a call a rule allowed is noted (not commands, which have `bash`), so it is checked
+    /// again before it runs: the rules may have changed meanwhile, or a path's links.
     pub folder_calls: Arc<Mutex<HashSet<String>>>,
     /// Cached one-line ask reason per waiting call id, reused by the window without re-analyzing.
     pub reasons: Arc<Mutex<HashMap<String, String>>>,
@@ -40,7 +41,14 @@ pub struct Policy {
 
 impl Policy {
     fn ask(&self, id: &str, name: &str, input: serde_json::Value) -> ApprovalDecision {
-        let Some(unattended) = &self.unattended else { return ApprovalDecision::Ask { prompt: None } };
+        let Some(unattended) = &self.unattended else {
+            let mut approvals = self.bash.lock().unwrap();
+            if approvals.unanswered.contains(&crate::bash_approval::unanswered_key(name, &input)) {
+                approvals.waiting.remove(id);
+                return ApprovalDecision::Deny { reason: crate::session::UNANSWERED_AGAIN.to_owned() };
+            }
+            return ApprovalDecision::Ask { prompt: None };
+        };
         let reason = (unattended.0)(name, &input);
         (self.declined)(Pending { id: id.to_owned(), name: name.to_owned(), input });
         ApprovalDecision::Deny { reason }
@@ -145,9 +153,7 @@ impl ToolApproval<Loaded> for Policy {
                         }
                     }
                     if allowed {
-                        if call.name == "Write" || call.name == "Edit" {
-                            self.folder_calls.lock().unwrap().insert(r.id.clone());
-                        }
+                        self.folder_calls.lock().unwrap().insert(r.id.clone());
                         self.set_reason(&r.id, None);
                         ApprovalDecision::Allow
                     } else {

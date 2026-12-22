@@ -237,6 +237,9 @@ pub struct Config {
     /// These tools, by name, are not offered (the headless binary's `--disallowedTools`, and the
     /// question form, which nobody answers there).
     pub tools_without: Vec<String>,
+    /// How long a card waits for the user before the model is told that nobody answered
+    /// ([`crate::Session::asks_shown`]); `None` waits for ever.
+    pub answer_within: Option<std::time::Duration>,
     /// Set where nobody answers (the headless binary): what would ask is declined at once.
     pub unattended: Option<Unattended>,
     /// No tool runs: every call is refused before anything happens and none asks, while the tools
@@ -324,6 +327,7 @@ impl Config {
             wake: true,
             tools_only: None,
             tools_without: Vec::new(),
+            answer_within: None,
             unattended: None,
             refuse_tools: false,
             request_guard: None,

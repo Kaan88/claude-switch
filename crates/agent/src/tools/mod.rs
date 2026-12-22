@@ -71,6 +71,8 @@ pub struct Context {
     child: bool,
     pub(crate) bash_approvals: Option<Arc<Mutex<crate::bash_approval::Approvals>>>,
     pub(crate) bash_rules: Option<crate::rules::SharedRules>,
+    /// The session's MCP servers and their fingerprints, as the approval step has them.
+    pub(crate) servers: Vec<(String, String)>,
     /// Write and Edit calls a rule let run unasked, by call id: checked again just before they
     /// write, since a link made after the decision could lead out of the folder.
     folder_calls: Arc<Mutex<std::collections::HashSet<String>>>,
@@ -156,6 +158,7 @@ impl Context {
             child: false,
             bash_approvals: None,
             bash_rules: None,
+            servers: Vec::new(),
             folder_calls: Arc::default(),
             approved_reads: Arc::default(),
             private: Vec::new(),
@@ -347,8 +350,22 @@ impl Context {
     }
 
     /// Removes and returns whether `request_id` was authorized by a rule (rather than explicit user approval).
-    pub(crate) fn take_rule_write(&self, request_id: &str) -> bool {
+    pub(crate) fn take_rule_call(&self, request_id: &str) -> bool {
         self.folder_calls.lock().unwrap().remove(request_id)
+    }
+
+    /// Whether the rules, as they are now, still let a call run that they allowed before: the tab
+    /// may have left Open mode, or a rule may be gone, while the call waited for its turn.
+    fn recheck_rule_call(&self, name: &str, input: Option<&JsonObject>) -> std::result::Result<(), String> {
+        let Some(rules) = self.bash_rules.as_ref().map(|rules| rules.read().unwrap().clone()) else { return Ok(()) };
+        let input = Value::Object(input.cloned().unwrap_or_default());
+        let servers = self.servers.iter().map(|(s, fp)| (s.as_str(), fp.as_str()));
+        if rules.allows_call(&self.cwd, name, &input, servers) {
+            return Ok(());
+        }
+        Err("Settings changed before this call started and it now needs the user's approval; make the call again to \
+             ask for it."
+            .into())
     }
 
     /// Revalidates a rule-authorized Write or Edit target right at the actual filesystem boundary,
@@ -357,15 +374,22 @@ impl Context {
         if !rule_authorized {
             return Ok(String::new());
         }
-        let (allowed_folders, allow_temp) = self
-            .bash_rules
-            .as_ref()
-            .map(|r| {
-                let g = r.read().unwrap();
-                (g.allowed_folders.clone(), g.all_tools || g.auto)
-            })
-            .unwrap_or_default();
+        let rules = self.bash_rules.as_ref().map(|r| r.read().unwrap().clone()).unwrap_or_default();
         let env = crate::path_policy::EnvView::process();
+        if rules.open {
+            let input = serde_json::json!({"file_path": raw_path});
+            return match rules.ask_reason_with_env(
+                &self.cwd,
+                crate::command_safety::Shell::here(),
+                "Write",
+                &input,
+                &env,
+            ) {
+                Some(why) => Err(format!("{raw_path} was not written without the user's approval: {why}")),
+                None => Ok(String::new()),
+            };
+        }
+        let (allowed_folders, allow_temp) = (rules.allowed_folders, rules.all_tools || rules.auto);
         let expanded = crate::path_policy::resolve_tool_path(&self.cwd, raw_path, &env);
         let expanded_str = expanded.to_string_lossy();
         if crate::path_policy::match_private_str(&self.cwd, &expanded_str, &self.private, &[], &env).is_some() {
@@ -660,6 +684,14 @@ impl ToolProvider<Loaded> for Tools {
         call: CallToolRequestParams,
         emit: &Emitter,
     ) -> std::result::Result<CallToolResult, ErrorData> {
+        let by_rule = call.name != bash::NAME && self.cx.take_rule_call(request_id);
+        let writes = matches!(call.name.as_ref(), "Write" | "Edit");
+        if by_rule
+            && !writes
+            && let Err(why) = self.cx.recheck_rule_call(&call.name, call.arguments.as_ref())
+        {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(why)]));
+        }
         if call.name == recall::NAME && self.definitions.iter().any(|t| t.name == recall::NAME) {
             use oi_kit_agent::machine::MachineSession as _;
             let input = call.arguments.unwrap_or_default();
@@ -720,7 +752,7 @@ impl ToolProvider<Loaded> for Tools {
                 },
             );
         }
-        if call.name == "Write" || call.name == "Edit" {
+        if writes {
             // The prompt whose turn this is: undo files the change under it.
             use oi_kit_agent::machine::MachineSession as _;
             self.cx.set_anchor(last_prompt(session.conversation()));
@@ -730,11 +762,15 @@ impl ToolProvider<Loaded> for Tools {
         };
         let cx = self.cx.clone();
         let input = call.arguments.unwrap_or_default();
-        let rule_write = (call.name == "Write" || call.name == "Edit") && cx.take_rule_write(request_id);
+        let rule_write = by_rule && writes;
         if rule_write {
             let raw = string(&input, "file_path").unwrap_or_default();
             let resolved = cx.resolve(raw);
-            if let Err(why) = cx.check_write_boundary(true, raw, &resolved) {
+            // Where the path leads first: its message says more than a changed setting's.
+            if let Err(why) = cx
+                .check_write_boundary(true, raw, &resolved)
+                .and_then(|_| cx.recheck_rule_call(&call.name, Some(&input)))
+            {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(why)]));
             }
         }

@@ -114,6 +114,10 @@ pub struct Rules {
     /// unasked inside the folder. A dangerous command, and one asked to run outside the sandbox,
     /// still ask.
     pub auto: bool,
+    /// Open mode: every tool runs unasked, anywhere and never in the sandbox. Only the file tools
+    /// still ask, for `.env` files and private locations ([`Rules::open_reason`]). The window sets
+    /// it for a tab; never together with `auto`, and off by default (the headless binary).
+    pub open: bool,
     /// The network is on inside the sandbox.
     pub auto_network: bool,
     /// Extra folders (such as build caches) that auto mode may also write to.
@@ -964,6 +968,9 @@ impl Rules {
         env: &EnvView,
         project_ready: bool,
     ) -> Option<String> {
+        if self.open {
+            return self.open_reason(cwd, name, input, env);
+        }
         let extra_private: Vec<PathBuf> = self.private.iter().filter(|p| !p.is_empty()).map(PathBuf::from).collect();
 
         match name {
@@ -1231,6 +1238,29 @@ impl Rules {
         }
     }
 
+    /// What Open mode still asks about: a file tool on a `.env` file or in a private location.
+    /// Commands are not looked at.
+    fn open_reason(&self, cwd: &Path, name: &str, input: &Value, env: &EnvView) -> Option<String> {
+        let writes = matches!(name, "Write" | "Edit");
+        let raw = match name {
+            bash::NAME => return input["command"].as_str().is_none().then(|| "Command is missing.".into()),
+            "Write" | "Edit" => match input["file_path"].as_str() {
+                Some(path) => path,
+                None => return Some("File path is missing.".into()),
+            },
+            "Read" => input["file_path"].as_str()?,
+            "Grep" | "Glob" => input["path"].as_str().unwrap_or("."),
+            _ => return None,
+        };
+        let extra_private: Vec<PathBuf> = self.private.iter().filter(|p| !p.is_empty()).map(PathBuf::from).collect();
+        let readable: &[PathBuf] = if writes { &[] } else { &self.readable };
+        if let Some(label) = PrivateMatcher::new(&extra_private, readable, env).match_str(cwd, raw, env) {
+            return Some(format!("Touches a private location ({label})."));
+        }
+        let dotenv = name != "Glob" && path_policy::is_dotenv_path(cwd, &path_policy::resolve_tool_path(cwd, raw, env));
+        dotenv.then(|| if writes { "Writes a .env file.".into() } else { "Reads a .env file.".into() })
+    }
+
     /// Whether a call that would ask may run without asking.
     pub fn allows(&self, cwd: &Path, shell: Shell, name: &str, input: &Value) -> bool {
         self.allows_with_env(cwd, shell, name, input, &EnvView::process())
@@ -1254,6 +1284,10 @@ impl Rules {
         project_ready: bool,
         env: &EnvView,
     ) -> bool {
+        if self.open {
+            // A question is for the user in every mode.
+            return name != crate::tools::question::NAME && reason.is_none();
+        }
         match name {
             bash::NAME => {
                 let Some(script) = input["command"].as_str() else { return false };

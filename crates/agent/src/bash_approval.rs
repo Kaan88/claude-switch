@@ -152,8 +152,20 @@ pub(crate) struct Approvals {
     pub remembered_outside_prefixes: Vec<(Vec<String>, Scope)>,
     /// Commands the user already declined to run outside the sandbox in the current turn.
     pub declined_outside: HashSet<(PathBuf, String)>,
+    /// Calls nobody answered in the current turn ([`unanswered_key`]): not asked about again.
+    pub unanswered: HashSet<(String, String)>,
     /// Sandboxed commands whose refusal was already reported in the current turn.
     pub seen_refusals: HashSet<(PathBuf, String)>,
+}
+
+/// What makes a call the same as one nobody answered: a command's text, whether in or out of the
+/// sandbox, else the whole input.
+pub(crate) fn unanswered_key(name: &str, input: &Value) -> (String, String) {
+    let what = match input["command"].as_str() {
+        Some(command) if name == bash::NAME => command.to_owned(),
+        _ => input.to_string(),
+    };
+    (name.to_owned(), what)
 }
 
 pub(crate) enum Ready {
@@ -206,6 +218,7 @@ impl Approvals {
     /// Clears per-turn duplicate refusal tracking when a new user turn begins.
     pub fn clear_turn_refusals(&mut self) {
         self.declined_outside.clear();
+        self.unanswered.clear();
         self.seen_refusals.clear();
     }
 

@@ -34,6 +34,8 @@ mod autonomy;
 pub use autonomy::AdmittedCall;
 pub use autonomy::Review;
 pub(crate) use autonomy::{Caller, Calls, RESERVED};
+pub(crate) use unanswered::UNANSWERED_AGAIN;
+pub use unanswered::{ANSWER_WITHIN, AnswerBy, was_unanswered};
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 pub type KeyLoader = Arc<dyn Fn() -> Result<crate::Secret, String> + Send + Sync>;
@@ -366,6 +368,11 @@ struct State {
     queue: VecDeque<Submission>,
     /// Calls waiting for the user's answer; the turn goes on when every one is answered.
     asking: Vec<String>,
+    /// When a card gives up waiting (`Config::answer_within`), by call. A card reopened from the
+    /// file has none until it is shown.
+    deadlines: HashMap<String, std::time::Instant>,
+    /// Which timer watches `deadlines`: an older one ends by itself.
+    answer_timer: u64,
     /// Background work that ends starts no turn until the user does something: after Stop, after a
     /// failed turn and in a session just opened. The news waits for the next message.
     quiet: bool,
@@ -488,6 +495,18 @@ pub enum Answer {
     Reply(String),
     /// Not run, with this text as the call's error result (questions closed unanswered).
     Error(String),
+    /// Nobody answered in time: declined, or for a question left to the model. Never the user's words.
+    Unanswered,
+}
+
+/// Who settles a card.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum By {
+    User,
+    /// A rule that changed since it asked.
+    Rule,
+    /// Its time ran out, as seen at this moment.
+    Nobody(std::time::Instant),
 }
 
 /// What the model reads for a call the user turned down with words of their own.
@@ -1011,6 +1030,7 @@ impl Session {
             self.inner.events.uncounted.store(file.uncounted(), Ordering::Relaxed);
         }
         state.asking = asks.iter().map(|a| a.id.clone()).collect();
+        state.deadlines.clear();
         let cx = self.inner.tools.context();
         let mut records = std::mem::take(&mut *file.work.lock().unwrap());
         let known = records.len();
@@ -1147,6 +1167,7 @@ impl Session {
             .with_wake(config.wake)
             .with_unattended(config.unattended.is_some());
         cx.bash_rules = Some(config.rules.clone());
+        cx.servers = config.mcp_servers.iter().map(|s| (s.name.clone(), s.fingerprint())).collect();
         let command_output = config.command_output.get_or_insert_with(Default::default);
         command_output.include(&used.lock().unwrap());
         command_output.remember_key(&config.api_key);
@@ -1768,6 +1789,8 @@ impl Session {
             idle_summary: _,      // waited for: window waits while live.writing()
             queue: _,             // dropped: no turn is running / empty at rest
             asking,               // waited for: checked below
+            deadlines: _,         // dropped: no call is asking
+            answer_timer: _,      // dropped: the old session's timer ends when it closes
             quiet,                // carried: copied to replacement after adopt_running
             handing_over: _,      // waited for: window waits while live.writing()
             closed: _,            // dropped: old session is marked closed once open succeeds
@@ -2189,25 +2212,25 @@ impl Session {
 
     /// Answers the card only if its displayed policy still matches the pending decision.
     pub fn answer_card(&self, id: &str, policy: Option<&str>, answer: Answer, on_answer: impl FnOnce()) -> bool {
-        self.finish_card(id, policy, answer, false, on_answer)
+        self.finish_card(id, policy, answer, By::User, on_answer)
     }
 
     /// A rule changed while the approval step was paused. Recheck the original
     /// request under the same state lock as a click, never the displayed text.
     pub fn allow_pending_by_rule(&self, id: &str) -> bool {
-        self.finish_card(id, self.bash_approval_label(id), Answer::Once, true, || {})
+        self.finish_card(id, self.bash_approval_label(id), Answer::Once, By::Rule, || {})
     }
 
-    fn finish_card(
-        &self,
-        id: &str,
-        policy: Option<&str>,
-        answer: Answer,
-        by_rule: bool,
-        on_answer: impl FnOnce(),
-    ) -> bool {
+    fn finish_card(&self, id: &str, policy: Option<&str>, answer: Answer, by: By, on_answer: impl FnOnce()) -> bool {
+        let by_rule = by == By::Rule;
         let mut state = self.inner.state.lock().unwrap();
         let Some(at) = state.asking.iter().position(|a| a == id) else { return false };
+        // The user may have come back to the card, or answered it, a moment before.
+        if let By::Nobody(now) = by
+            && state.deadlines.get(id).is_none_or(|due| *due > now)
+        {
+            return false;
+        }
         let scope = {
             let config = &self.inner.config;
             let rules = config.rules.read().unwrap();
@@ -2234,13 +2257,18 @@ impl Session {
                 if call.name == crate::tools::bash::NAME && policy.is_none() {
                     return false;
                 }
-                if matches!(call.name.as_str(), "Write" | "Edit") {
+                if call.name != crate::tools::bash::NAME {
                     self.inner.tools.cx.folder_calls().lock().unwrap().insert(id.into());
+                } else if rules.open
+                    && let Ok(scope) = crate::bash_approval::Scope::new_at(&config.cwd, &rules, rev, &call.input)
+                {
+                    // A card from sandbox mode kept its sandbox; Open never uses it.
+                    self.inner.bash_approvals().lock().unwrap().waiting.insert(id.into(), scope);
                 }
             }
             let mut approvals = self.inner.bash_approvals().lock().unwrap();
             let scope = approvals.waiting.get(id);
-            if scope.map(crate::bash_approval::Scope::label) != policy
+            if (by == By::User && scope.map(crate::bash_approval::Scope::label) != policy)
                 || (answer == Answer::ForSession && (self.inner.config.unattended.is_some() || scope.is_none()))
             {
                 return false;
@@ -2255,12 +2283,16 @@ impl Session {
         } else {
             None
         };
+        let unanswered = (answer == Answer::Unanswered)
+            .then(|| crate::approval::pending(&self.inner.store.snapshot()).into_iter().find(|a| a.id == id))
+            .flatten();
         state.asking.remove(at);
+        state.deadlines.remove(id);
         self.inner.ask_reasons.lock().unwrap().remove(id);
-        state.answered |= !matches!(answer, Answer::Once | Answer::ForSession | Answer::Reject);
+        state.answered |= !matches!(answer, Answer::Once | Answer::ForSession | Answer::Reject | Answer::Unanswered);
         let permission = match answer {
             Answer::Once | Answer::ForSession => Permission::AllowOnce,
-            Answer::Reject | Answer::RejectWith(_) | Answer::Error(_) => Permission::DenyOnce,
+            Answer::Reject | Answer::RejectWith(_) | Answer::Error(_) | Answer::Unanswered => Permission::DenyOnce,
             Answer::Reply(_) => Permission::AllowOnce,
         };
         let mut saved = self.inner.store.append(confirmation_response_message(id, permission));
@@ -2270,6 +2302,9 @@ impl Session {
             Answer::RejectWith(reason) => Some(CallToolResult::error(vec![ContentBlock::text(declined_with(reason))])),
             Answer::Reply(text) => Some(CallToolResult::success(vec![ContentBlock::text(text.clone())])),
             Answer::Error(text) => Some(CallToolResult::error(vec![ContentBlock::text(text.clone())])),
+            Answer::Unanswered => {
+                Some(unanswered::result(unanswered.as_ref().is_some_and(|c| c.name == crate::tools::question::NAME)))
+            }
             _ => None,
         };
         if let (Ok(()), Some(result)) = (&saved, result)
@@ -2310,6 +2345,10 @@ impl Session {
             && scope.is_outside_in_auto()
         {
             self.inner.bash_approvals().lock().unwrap().declined_outside.insert(scope.key());
+        }
+        if let Some(call) = unanswered.filter(|c| c.name != crate::tools::question::NAME) {
+            let key = crate::bash_approval::unanswered_key(&call.name, &call.input);
+            self.inner.bash_approvals().lock().unwrap().unanswered.insert(key);
         }
         on_answer();
         if !state.asking.is_empty() {
@@ -2633,11 +2672,8 @@ impl Session {
         let mut prefix = Conversation::new_unvalidated(history.messages().iter().take(at).cloned());
         crate::history::mark_fork_prefix(&mut prefix);
         let mut config = self.inner.config.clone();
-        let mut rules = self.inner.config.rules.read().ok()?.clone();
-        rules.folder_edits = false;
-        rules.auto = false;
-        rules.auto_network = false;
-        config.rules = rules.shared();
+        // The fork inherits the tab's mode, but not later changes to it.
+        config.rules = self.inner.config.rules.read().ok()?.clone().shared();
         config.shared_mcp = None;
         config.calls = None;
         config.capture_scope = None;
@@ -3539,6 +3575,7 @@ impl Inner {
                         return Some(End::Stopped);
                     }
                     state.asking = asks.iter().map(|a| a.id.clone()).collect();
+                    state.deadlines = self.deadlines(&state.asking, std::time::Instant::now());
                     state.running = false;
                     state.cancel = None;
                     self.turn_done.notify_all();
@@ -3550,6 +3587,7 @@ impl Inner {
                         input: a.input,
                     }));
                     drop(state);
+                    self.watch_answers();
                     self.events.wake();
                     return None;
                 }
@@ -3996,6 +4034,7 @@ mod tests {
 
 mod keys;
 mod reload;
+mod unanswered;
 
 #[cfg(test)]
 mod tab_tests {

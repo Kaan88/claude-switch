@@ -639,6 +639,14 @@ impl Subagents {
                         run.state = ChildState::Asking;
                         changed = true;
                     }
+                    // Settled without this side: nobody answered the card in time.
+                    Event::ToolResult { id, .. } => {
+                        let mut run = child.run.lock().unwrap();
+                        run.asks.retain(|a| a.id != id);
+                        if run.asks.is_empty() && run.state == ChildState::Asking {
+                            run.state = ChildState::Running;
+                        }
+                    }
                     Event::Idle(e) => end = Some(e),
                     Event::Declined { id, name, input, .. } => {
                         if let Some(relay) = self.relay.get() {
