@@ -1652,8 +1652,11 @@ fn leave_hints(
             auto.told = Some((session.to_owned(), stage));
         }
     }
-    // With a summary ready to go, a turn past the hard limit is stopped although the note is in.
-    let ready = auto.landing.is_of(session) && auto.landing.finished.is_some();
+    // With the summary and the note in, a turn past the hard limit is stopped: nothing is missing.
+    // One that still writes the note is not.
+    let ready = auto.landing.is_of(session)
+        && auto.landing.finished.is_some()
+        && matches!(&auto.note, Some(Note::Ready { session: of, .. }) if of.eq_ignore_ascii_case(session));
     let noted = !ready && auto.note.as_ref().is_some_and(|n| n.session().eq_ignore_ascii_case(session));
     if sample.ended || !automatic {
         withdraw(dir, session, Hint::Force);
@@ -4173,6 +4176,16 @@ mod tests {
         tab.auto.note = Some(Note::Asked { session: S.into(), from: 0, at: Instant::now() });
         assert_eq!(hint(tab, &at(S, 440_000, false), Decision::Force { percent: 44 }, true), None);
         assert!(!waiting(&dir, S, Hint::Force));
+        // Nor once its summary was written ahead. With both in, a turn that runs on is stopped.
+        std::fs::write(dir.join("s.jsonl"), "{}\n").unwrap();
+        let finished = compact::Finished::new(S, &dir.join("s.jsonl"), 3, "## Goal".into(), None).unwrap();
+        tab.auto.landing.of(S).finished = Some(finished);
+        assert_eq!(hint(tab, &at(S, 441_000, false), Decision::Force { percent: 44 }, true), None);
+        tab.auto.note = Some(Note::Ready { session: S.into(), note: Some("Next: merge.".into()), elapsed: None });
+        let said = hint(tab, &at(S, 442_000, false), Decision::Force { percent: 44 }, true).unwrap();
+        assert!(said.contains("then hands over") && waiting(&dir, S, Hint::Force), "{said}");
+        hint(tab, &at(S, 443_000, true), Decision::AskNote { percent: 44 }, true);
+        tab.auto.landing = Landing::default();
         // A force no tool call took is taken back once the turn ended: it stops no later turn.
         tab.auto.note = None;
         assert!(hint(tab, &at(S, 445_000, false), Decision::Force { percent: 44 }, true).is_some());
