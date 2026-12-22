@@ -1201,6 +1201,9 @@ impl AppState {
     /// What the mouse holds in tab `id` ends where it got to, as the tab leaves the front with the
     /// button down (Ctrl+Tab): the release goes to the tab shown then, or to none.
     pub(crate) fn tab_pointer_lost(&mut self, id: Option<u64>) {
+        // A card's field and the find bar have the same name in every tab: the drag would go on in
+        // the next one's.
+        self.field_mouse.cancel();
         if self.session_view.splitter.release() {
             self.save_window();
         }

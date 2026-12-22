@@ -335,6 +335,10 @@ fn a_drag_in_the_answer_field_ends_when_the_tab_is_switched_from_the_keyboard() 
     assert_eq!(f.app.field_mouse.held(), Some(FieldId::Question));
     f.app.show_tab(other);
     assert_eq!(f.app.field_mouse.held(), None, "else it goes on in the next tab's field");
+    f.app.show_tab(first);
+    assert!(f.app.field_press(frame.x + 8.0, frame.cy(), Mods::default(), now));
+    f.app.close_tab(first);
+    assert_eq!(f.app.field_mouse.held(), None, "nor after the tab was closed");
 }
 
 #[test]

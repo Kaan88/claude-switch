@@ -335,9 +335,6 @@ impl AppState {
         }
         self.clear_session_text_focus();
         let at = Instant::now();
-        // A card's field and the find bar have the same name in every tab: the drag would go on in
-        // the next one's.
-        self.field_mouse.cancel();
         self.tab_pointer_lost(before);
         if let Some(tab) = before.and_then(|id| self.tabs.get_mut(id)) {
             if let Some(pane) = &mut tab.pane {
