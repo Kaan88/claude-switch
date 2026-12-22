@@ -17,29 +17,67 @@ pub(crate) const CALL: &str = "The tool stopped because of an internal fault in 
 /// What a side request (a review, a side question) that a fault ended says.
 pub(crate) const SIDE: &str = "The request ended because of an internal fault in Switch.";
 
+thread_local! {
+    /// Where this thread's newest panic was, for [`Panicked`].
+    static PLACE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Makes a panic of this process say where it was and not what it says: the words go to stderr
-/// otherwise, which a terminal or a log keeps. Call it first in `main`.
+/// otherwise, which a terminal or a log keeps. Call it first in `main`. The place is also in what
+/// the chat says of the fault: the Windows app has no stderr.
 pub fn hide_words() {
     std::panic::set_hook(Box::new(|info| {
         use std::io::Write as _;
         let thread = std::thread::current();
-        let place = info.location().map_or_else(String::new, |at| format!(" at {}:{}", at.file(), at.line()));
-        let _ = writeln!(std::io::stderr(), "thread '{}' panicked{place}", thread.name().unwrap_or("unnamed"));
+        let place = info.location().map(|at| place(at.file(), at.line()));
+        let at = place.as_ref().map_or_else(String::new, |place| format!(" at {place}"));
+        let _ = PLACE.try_with(|kept| kept.replace(place));
+        let _ = writeln!(std::io::stderr(), "thread '{}' panicked{at}", thread.name().unwrap_or("unnamed"));
     }));
 }
 
-/// The work panicked.
-#[derive(Debug)]
-pub(crate) struct Panicked;
+/// The source file from its crate on: what comes before is a folder of the computer that built it.
+fn place(file: &str, line: u32) -> String {
+    let parts: Vec<&str> = file.split(['/', '\\']).collect();
+    let from =
+        parts.iter().rposition(|part| *part == "src" || *part == "tests").map_or(parts.len() - 1, |at| at.max(1) - 1);
+    format!("{}:{line}", parts[from..].join("/"))
+}
+
+/// The work panicked, at `place` where [`hide_words`] is on.
+#[derive(Debug, Default)]
+pub(crate) struct Panicked {
+    place: Option<String>,
+}
+
+impl Panicked {
+    fn here() -> Self {
+        Self { place: PLACE.try_with(|kept| kept.take()).ok().flatten() }
+    }
+
+    /// `text` ([`TURN`], [`CALL`]) with the place after it.
+    pub(crate) fn told(&self, text: &str) -> String {
+        match &self.place {
+            Some(place) => format!("{text} (Fault at {place}.)"),
+            None => text.to_owned(),
+        }
+    }
+
+    /// Goes on with a panic that was caught on another thread, as one of this thread.
+    pub(crate) fn again(self) -> ! {
+        let _ = PLACE.try_with(|kept| kept.replace(self.place));
+        std::panic::resume_unwind(Box::new("a fault on another thread"))
+    }
+}
 
 /// Runs `work` to its end or its panic. What it borrowed must be sound without it: the locks of
 /// this module are, as each change made under one is whole or is checked again when read.
 pub(crate) async fn caught<T>(work: impl Future<Output = T>) -> Result<T, Panicked> {
-    AssertUnwindSafe(work).catch_unwind().await.map_err(|_| Panicked)
+    AssertUnwindSafe(work).catch_unwind().await.map_err(|_| Panicked::here())
 }
 
 pub(crate) fn caught_now<T>(work: impl FnOnce() -> T) -> Result<T, Panicked> {
-    catch_unwind(AssertUnwindSafe(work)).map_err(|_| Panicked)
+    catch_unwind(AssertUnwindSafe(work)).map_err(|_| Panicked::here())
 }
 
 /// `std::sync::Mutex` that a panic does not poison: the next holder takes the value as it is.

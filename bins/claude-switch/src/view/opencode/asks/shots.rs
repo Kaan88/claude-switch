@@ -368,15 +368,33 @@ fn command_scope_asks() -> Vec<(&'static str, Ask)> {
         })
     };
     let long = "some-very-long-build-tool-name subcommand";
+    let two = vec!["git add".to_owned(), "git commit".to_owned()];
+    let of_subagent = |ask: Ask| match ask {
+        Ask::Permission(card) => Ask::Permission(PermissionAsk { subagent: Some("Fix the parser".into()), ..card }),
+        form => form,
+    };
+    let folder = "D:\\work\\feature-x";
+    let worktree = Ask::Permission(PermissionAsk {
+        key: AskKey { session: "s1".into(), id: "w".into(), revision: 1 },
+        subagent: None,
+        native_scope: Some(NativeScope::OutsideFolder { folder: folder.into(), display: "worktree feature-x".into() }),
+        action: "edit".into(),
+        resources: vec![format!("{folder}\\crates\\agent\\src\\rules.rs")],
+        save: vec![folder.into()],
+        for_session: true,
+        covers: Covers::default(),
+        message: Some("Writes outside the working folder.".into()),
+        incomplete: false,
+    });
     vec![
         (
             "Outside: prefix",
             ask(
                 "a",
                 "cargo test -p core",
-                Some(NativeScope::OutsideShell { prefix: "cargo test".into() }),
+                Some(NativeScope::OutsideShell { prefixes: vec!["cargo test".into()] }),
                 &["cargo test"],
-                SessionCommand::OutsidePrefix("cargo test".into()),
+                SessionCommand::OutsidePrefixes(vec!["cargo test".into()]),
                 &[false],
             ),
         ),
@@ -385,9 +403,9 @@ fn command_scope_asks() -> Vec<(&'static str, Ask)> {
             ask(
                 "b",
                 "some-very-long-build-tool-name subcommand --release",
-                Some(NativeScope::OutsideShell { prefix: long.into() }),
+                Some(NativeScope::OutsideShell { prefixes: vec![long.into()] }),
                 &[long],
-                SessionCommand::OutsidePrefix(long.into()),
+                SessionCommand::OutsidePrefixes(vec![long.into()]),
                 &[false],
             ),
         ),
@@ -395,6 +413,18 @@ fn command_scope_asks() -> Vec<(&'static str, Ask)> {
             "Outside: git push",
             ask("c", "git push origin feat", None, &[], SessionCommand::Exact { outside: true }, &[]),
         ),
+        (
+            "Subagent, outside: a script of two commands",
+            of_subagent(ask(
+                "e",
+                "cd D:/work/feature-x; git add src/lib.rs; git commit -m 'Read the file once'",
+                Some(NativeScope::OutsideShell { prefixes: two.clone() }),
+                &["git add", "git commit"],
+                SessionCommand::OutsidePrefixes(two),
+                &[false, false],
+            )),
+        ),
+        ("Subagent: a worktree", of_subagent(worktree)),
         (
             "Sandbox: exact and prefix",
             ask(

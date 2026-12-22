@@ -379,7 +379,14 @@ pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: 
         use crate::opencode_chat::types::{NativeScope, SessionCommand};
         let mut desc = String::new();
         let session_label = match (&perm.native_scope, &perm.covers.session) {
-            (Some(NativeScope::OutsideFolder { display, .. }), _) => {
+            (Some(NativeScope::OutsideFolder { folder, display }), _) => {
+                // More than the file's own folder: the whole of it is named.
+                if display.starts_with("worktree ") || display.starts_with("repository ") {
+                    let (scope, complete) =
+                        scope_text("Everything in:", std::slice::from_ref(folder), &[], text_w, scale);
+                    scope_complete = complete;
+                    desc = scope;
+                }
                 format!("Allow edits in {} for this session", escape_visible(display))
             }
             (Some(NativeScope::WebSearch), _) => "Allow web search for this session".into(),
@@ -397,17 +404,30 @@ pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: 
             (_, Some(SessionCommand::Exact { outside: true })) => {
                 "Allow this exact command outside the sandbox for this session".into()
             }
-            (_, Some(SessionCommand::OutsidePrefix(prefix))) if prefix.len() <= 24 => {
-                format!("Allow commands starting with {} outside the sandbox for this session", escape_visible(prefix))
-            }
-            (_, Some(SessionCommand::OutsidePrefix(prefix))) => {
-                let (scope, complete) = scope_text("Starting with:", std::slice::from_ref(prefix), &[], text_w, scale);
-                scope_complete = complete;
-                desc = scope;
-                "Allow commands starting with this, outside the sandbox, for this session".into()
-            }
+            (_, Some(SessionCommand::OutsidePrefixes(prefixes))) => match prefixes.as_slice() {
+                [prefix] if prefix.len() <= 24 => {
+                    format!(
+                        "Allow commands starting with {} outside the sandbox for this session",
+                        escape_visible(prefix)
+                    )
+                }
+                _ => {
+                    let (scope, complete) = scope_text("Starting with:", prefixes, &[], text_w, scale);
+                    scope_complete = complete;
+                    desc = scope;
+                    let these = if prefixes.len() == 1 { "this" } else { "these" };
+                    format!("Allow commands starting with {these}, outside the sandbox, for this session")
+                }
+            },
             _ => "Allow for this session".into(),
         };
+        // A subagent's card: the approval is the whole chat's.
+        if perm.subagent.as_deref().is_some_and(|s| !s.is_empty()) {
+            if !desc.is_empty() {
+                desc.push('\n');
+            }
+            desc.push_str("For the chat and all its subagents.");
+        }
         push(&mut rows, Hit::AllowForSession, FocusTarget::AllowForSession, session_label, desc);
     }
     if let Some(native) = &perm.native_scope {
@@ -433,18 +453,23 @@ pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: 
                     String::new(),
                 );
             }
-            NativeScope::OutsideShell { prefix } => {
-                let (label, mut desc, complete) = if prefix.len() <= 24 {
-                    (
+            NativeScope::OutsideShell { prefixes } => {
+                let (label, mut desc, complete) = match prefixes.as_slice() {
+                    [prefix] if prefix.len() <= 24 => (
                         format!("Always allow commands starting with {} outside the sandbox", escape_visible(prefix)),
-                        "For this project".into(),
+                        "For this project. ".to_owned(),
                         true,
-                    )
-                } else {
-                    let (scope, complete) = save_scope_text(&perm.save, text_w, scale);
-                    ("Always allow commands starting with this, outside the sandbox".into(), scope, complete)
+                    ),
+                    _ => {
+                        let (scope, complete) = save_scope_text(&perm.save, text_w, scale);
+                        let these = if prefixes.len() == 1 { "this" } else { "these" };
+                        (
+                            format!("Always allow commands starting with {these}, outside the sandbox"),
+                            format!("{scope}\n"),
+                            complete,
+                        )
+                    }
                 };
-                desc.push_str(if prefix.len() <= 24 { ". " } else { "\n" });
                 desc.push_str("Also scripts whose every command starts with an allowed prefix.");
                 scope_complete &= complete;
                 push(&mut rows, Hit::AlwaysAllow, FocusTarget::AlwaysAllow, label, desc);

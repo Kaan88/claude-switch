@@ -1141,11 +1141,13 @@ fn saved_rules_and_always_stay_strict() {
     assert!(!prefix.allows(&cwd, Shell::Bash, "Bash", &json!({"command": "cargo test $(echo --lib)"})));
 
     // Always allow is never offered for protected files, private places, .env, dangerous, or unanalyzable.
-    assert!(Rules::would_save(&cwd, Shell::Bash, "Write", &json!({"file_path": ".mcp.json"})).is_empty());
-    assert!(Rules::would_save(&cwd, Shell::Bash, "Write", &json!({"file_path": ".git/config"})).is_empty());
-    assert!(Rules::would_save(&cwd, Shell::Bash, "Bash", &json!({"command": "cat ~/.ssh/id_rsa"})).is_empty());
-    assert!(Rules::would_save(&cwd, Shell::Bash, "Bash", &json!({"command": "cat .env"})).is_empty());
-    assert!(Rules::would_save(&cwd, Shell::Bash, "Bash", &json!({"command": "eval ls"})).is_empty());
+    assert!(Rules::default().would_save(&cwd, Shell::Bash, "Write", &json!({"file_path": ".mcp.json"})).is_empty());
+    assert!(Rules::default().would_save(&cwd, Shell::Bash, "Write", &json!({"file_path": ".git/config"})).is_empty());
+    assert!(
+        Rules::default().would_save(&cwd, Shell::Bash, "Bash", &json!({"command": "cat ~/.ssh/id_rsa"})).is_empty()
+    );
+    assert!(Rules::default().would_save(&cwd, Shell::Bash, "Bash", &json!({"command": "cat .env"})).is_empty());
+    assert!(Rules::default().would_save(&cwd, Shell::Bash, "Bash", &json!({"command": "eval ls"})).is_empty());
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -1961,9 +1963,9 @@ fn freeze_5_auto_mode_still_honors_saved_exact_and_prefix_rules() {
     assert!(!rules.allows_with_env(&cwd, Shell::Bash, "Bash", &json!({"command": "docker rm -f c1"}), &env));
     assert!(!rules.allows_with_env(&cwd, Shell::Bash, "Bash", &json!({"command": "rm -rf target"}), &env));
 
-    // Windows auto mode still keeps saved commands inside the sandbox; Unix lets saved rule match.
+    // An ordinary saved rule never lets a command run outside the sandbox, on any system.
     let outside_git = json!({"command": "git status", "outside_sandbox": true});
-    assert_eq!(rules.allows_with_env(&cwd, Shell::here(), "Bash", &outside_git, &env), !cfg!(windows));
+    assert!(!rules.allows_with_env(&cwd, Shell::here(), "Bash", &outside_git, &env));
 
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -108,6 +108,8 @@ enum CommandRuleKind {
 #[derive(Debug, Clone, Default)]
 pub struct Rules {
     commands: Vec<(Vec<String>, CommandRuleKind)>,
+    /// The texts of the rules for one exact command, which may be a whole script.
+    exact_texts: Vec<String>,
     /// Separate saved prefixes that may run outside auto mode's sandbox (never shells/interpreters).
     outside_commands: Vec<Vec<String>>,
     paths: Vec<(String, GlobMatcher)>,
@@ -216,7 +218,16 @@ const RUNNERS: &[&str] = &[
     "invoke-expression",
     "iex",
     "start-process",
+    "saps",
     "start",
+    "start-job",
+    "sajb",
+    "start-threadjob",
+    "invoke-item",
+    "ii",
+    "icm",
+    ".",
+    "&",
     "invoke-command",
 ];
 
@@ -329,6 +340,28 @@ const EXTRA_OUTSIDE_BLOCKED_RUNNERS: &[&str] = &[
     "conhost",
     "wt",
     "pwsh-preview",
+    "bunx",
+    "pnpx",
+    "tsx",
+    "ts-node",
+    "java",
+    "lua",
+    "luajit",
+    "tclsh",
+    "rscript",
+    "expect",
+    "forfiles",
+    "schtasks",
+    "wmic",
+    "msiexec",
+    "psexec",
+    "crontab",
+    "at",
+    "gdb",
+    "lldb",
+    "strace",
+    "entr",
+    "caffeinate",
 ];
 
 fn is_blocked_outside_program(name: &str) -> bool {
@@ -365,6 +398,25 @@ const RUNNER_SUBCOMMANDS: &[(&str, &str)] = &[
     ("pnpm", "dlx"),
     ("pnpm", "exec"),
     ("npm", "exec"),
+    ("npm", "x"),
+    ("npm", "init"),
+    ("npm", "create"),
+    ("pnpm", "create"),
+    ("yarn", "create"),
+    ("yarn", "node"),
+    ("rustup", "run"),
+    ("dart", "run"),
+    ("flutter", "run"),
+    ("swift", "run"),
+    ("stack", "run"),
+    ("stack", "exec"),
+    ("cabal", "run"),
+    ("cabal", "exec"),
+    ("zig", "run"),
+    ("mix", "run"),
+    ("composer", "exec"),
+    ("go", "generate"),
+    ("go", "tool"),
     ("yarn", "dlx"),
     ("yarn", "exec"),
     ("docker", "run"),
@@ -431,8 +483,191 @@ const SAFE_ONE_WORD: &[&str] = &[
     "ninja",
     "ctest",
     "msbuild",
-    "rm",
 ];
+
+/// Programs that delete: never saved or matched as a prefix ([`is_deletion`]).
+const DELETERS: &[&str] = &[
+    "rm",
+    "rmdir",
+    "rd",
+    "del",
+    "erase",
+    "ri",
+    "remove-item",
+    "unlink",
+    "shred",
+    "srm",
+    "trash",
+    "clear-content",
+    "clear-recyclebin",
+];
+
+/// Subcommands that delete, of any program in [`WITH_COMMANDS`].
+const DELETING_COMMANDS: &[&str] = &[
+    "clean",
+    "delete",
+    "destroy",
+    "erase",
+    "prune",
+    "purge",
+    "remove",
+    "rm",
+    "rmi",
+    "uninstall",
+    "unlink",
+    "autoremove",
+];
+
+/// Programs whose subcommands have subcommands of their own (`gh repo delete`).
+const NESTED_COMMANDS: &[&str] = &["gh", "docker", "podman", "jj", "svn", "uv", "dotnet", "rustup"];
+
+/// Whether a command deletes something. An approval of one deletion must not cover the next, so
+/// these are saved and remembered as the exact command only, and no prefix matches them.
+fn is_deletion(words: &[String]) -> bool {
+    let Some(first) = words.first() else { return false };
+    let program = program_name(first);
+    if DELETERS.contains(&program.as_str()) {
+        return true;
+    }
+    if !WITH_COMMANDS.contains(&program.as_str()) {
+        return false;
+    }
+    let lower: Vec<String> = words[1..].iter().map(|w| w.to_ascii_lowercase()).collect();
+    let deletes = |w: &String| DELETING_COMMANDS.contains(&w.as_str());
+    if lower.first().is_some_and(deletes) {
+        return true;
+    }
+    if program == "git" {
+        let rest = lower.get(1..).unwrap_or_default();
+        return match lower.first().map(String::as_str) {
+            // `-d`, `-D`, `-rd`, and `--delete` in any length git accepts.
+            Some("branch" | "tag" | "update-ref") => rest
+                .iter()
+                .any(|w| w.starts_with("--d") || (!w.starts_with("--") && w.starts_with('-') && w.contains('d'))),
+            Some("worktree" | "remote" | "stash" | "reflog" | "notes" | "submodule") => {
+                rest.iter().any(|w| deletes(w) || matches!(w.as_str(), "drop" | "clear" | "expire" | "deinit"))
+            }
+            _ => false,
+        };
+    }
+    NESTED_COMMANDS.contains(&program.as_str()) && lower[1.min(lower.len())..].iter().any(deletes)
+}
+
+/// Whether a command changes the shell's folder, in a way read here or not: what follows it runs
+/// somewhere else, so no prefix covers it. [`Rules::parts`] reads the plain forms.
+fn changes_folder(words: &[String]) -> bool {
+    let Some(first) = words.first() else { return false };
+    let name = first.to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "cd" | "cd.."
+            | "cd\\"
+            | "cd/"
+            | "cd~"
+            | "chdir"
+            | "sl"
+            | "set-location"
+            | "push-location"
+            | "pushd"
+            | "pop-location"
+            | "popd"
+    ) || (name.len() == 2 && name.ends_with(':'))
+}
+
+/// The folder a plain `cd` names; `None` for any other command or spelling.
+fn cd_target(shell: Shell, words: &[String]) -> Option<&str> {
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let target = match (shell, words.as_slice()) {
+        (Shell::Bash, ["cd", target] | ["cd", "--", target]) => *target,
+        (Shell::PowerShell, [cd, rest @ ..])
+            if ["cd", "chdir", "sl", "set-location"].iter().any(|n| cd.eq_ignore_ascii_case(n)) =>
+        {
+            match rest {
+                [target] => *target,
+                [option, target]
+                    if option.eq_ignore_ascii_case("-path") || option.eq_ignore_ascii_case("-literalpath") =>
+                {
+                    *target
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    plain_folder(shell, target).then_some(target)
+}
+
+/// Whether a folder is spelled so that the shell, git and this file read it alike: no option, home
+/// sign, wildcard, variable or drive of PowerShell's own.
+fn plain_folder(shell: Shell, target: &str) -> bool {
+    let bytes = target.as_bytes();
+    !target.is_empty()
+        && target.trim() == target
+        && !target.starts_with(['-', '+', '~'])
+        && !target.contains(['*', '?', '[', ']', '{', '}', '$', '`', '"', '\'', '\n'])
+        && !(shell == Shell::Bash && target.contains('\\'))
+        && match target.rfind(':') {
+            None => true,
+            Some(1) => bytes[0].is_ascii_alphabetic() && matches!(bytes.get(2), Some(b'/' | b'\\')),
+            Some(_) => false,
+        }
+}
+
+/// The folders a script can be in: after a `cd` that may fail, the one before it too.
+struct Places {
+    cwd: PathBuf,
+    /// The canonical folders a script may go to without a rule of its own.
+    allowed: Vec<PathBuf>,
+    now: Vec<PathBuf>,
+}
+
+impl Places {
+    /// Where `target` leads from each of `from`; `None` when one of them is no approved folder.
+    fn enter(&self, from: &[PathBuf], target: &str) -> Option<Vec<PathBuf>> {
+        let mut out: Vec<PathBuf> = Vec::new();
+        for base in from {
+            let joined = base.join(target);
+            let plain = path_policy::normalize_lexical(&joined);
+            // A `..` after a link leads elsewhere for the shell than for a program.
+            let real = match plain.canonicalize() {
+                Ok(real) => path_policy::strip_verbatim(real),
+                // Not there: the `cd` fails, and what follows runs where it was.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && std::fs::symlink_metadata(&plain).is_err() => {
+                    continue;
+                }
+                Err(_) => return None,
+            };
+            if path_policy::strip_verbatim(joined.canonicalize().ok()?) != real || !real.is_dir() {
+                return None;
+            }
+            let rel = self.allowed.iter().find_map(|root| path_policy::strip_prefix_platform(&real, root))?;
+            // As a file in it: `.git` and the like are not entered.
+            if path_policy::match_protected_relative(&rel.join("file")).is_some() {
+                return None;
+            }
+            if !out.contains(&plain) {
+                out.push(plain);
+            }
+        }
+        // Nowhere yet: another command may make the folder, or a link, before it is entered.
+        (!out.is_empty() && out.len() <= 8).then_some(out)
+    }
+
+    fn at_home(&self, places: &[PathBuf]) -> bool {
+        places.iter().all(|p| {
+            p.canonicalize().is_ok_and(|real| path_policy::paths_equal(&path_policy::strip_verbatim(real), &self.cwd))
+        })
+    }
+}
+
+/// One command of a script as rules compare it: without the `cd`s before it, or `git -C` into an
+/// approved folder.
+struct Part {
+    words: Vec<String>,
+    /// It runs in the chat's own folder. Elsewhere a rule for one exact command does not cover it:
+    /// `python build.py` is another program there.
+    home: bool,
+}
 
 /// Explicit allowlist of built-in PowerShell cmdlets whose `-Parameter` names PowerShell resolves
 /// case-insensitively. External programs — even hyphenated ones like `git-lfs` or `my-tool` —
@@ -609,7 +844,8 @@ pub fn is_uncertain_rule_with_kind(pattern: &str, kind: CommandMatch) -> bool {
     if runs_anything_saved(&words) {
         return true;
     }
-    words.len() == 1 && !SAFE_ONE_WORD.contains(&prog.as_str()) && !is_powershell_cmdlet(&words[0])
+    words.len() == 1
+        && (is_deletion(&words) || (!SAFE_ONE_WORD.contains(&prog.as_str()) && !is_powershell_cmdlet(&words[0])))
 }
 
 /// Whether a plain command's program is one of [`LEAVE_SANDBOX`], or a runner wrapping one.
@@ -801,6 +1037,9 @@ impl Rules {
         if words.is_empty() {
             return false;
         }
+        if kind == CommandMatch::Exact && !self.exact_texts.iter().any(|text| text == prefix.trim()) {
+            self.exact_texts.push(prefix.trim().to_owned());
+        }
         let entry = (words, CommandRuleKind::Saved(kind));
         if !self.commands.contains(&entry) {
             self.commands.push(entry);
@@ -822,7 +1061,7 @@ impl Rules {
         let Some(words) = split_strict(prefix) else {
             return false;
         };
-        if words.is_empty() || is_git_push(&words) {
+        if words.is_empty() || exact_only(&words) || changes_folder(&words) {
             return false;
         }
         if !self.outside_commands.contains(&words) {
@@ -862,13 +1101,17 @@ impl Rules {
         self.web_domains.iter().any(|d| d == &host)
     }
 
-    /// Validates and adds an outside folder for Write/Edit grants using the process environment.
-    /// Returns the canonical path if valid and added (or already present), else `None`.
-    pub fn add_allowed_folder(&mut self, folder: &Path) -> Option<PathBuf> {
-        self.add_allowed_folder_with_env(folder, &EnvView::process())
+    /// Adds a folder for Write/Edit as a card named it or Settings keep it, resolved. `None`, and not
+    /// added, when it is not a valid one or leads elsewhere by now
+    /// ([`path_policy::validate_saved_folder`]).
+    pub fn add_saved_folder(&mut self, folder: &Path) -> Option<PathBuf> {
+        let env = EnvView::process();
+        path_policy::validate_saved_folder(folder, &self.extra_private(), &env)?;
+        self.add_allowed_folder_with_env(folder, &env)
     }
 
-    /// Like [`Self::add_allowed_folder`], with an explicit [`EnvView`] for deterministic tests.
+    /// Validates and adds an outside folder for Write/Edit grants, resolving it now. Returns the
+    /// canonical path if valid and added (or already present), else `None`.
     pub fn add_allowed_folder_with_env(&mut self, folder: &Path, env: &EnvView) -> Option<PathBuf> {
         let extra_private: Vec<PathBuf> = self.private.iter().filter(|p| !p.is_empty()).map(PathBuf::from).collect();
         let valid = path_policy::validate_write_folder(folder, &extra_private, env)?;
@@ -878,9 +1121,14 @@ impl Rules {
         Some(valid)
     }
 
-    /// Returns the canonical folder that an outside-folder Write/Edit prompt may offer to allow,
-    /// or `None` when the file or folder is protected, private, inside `cwd`, home, or a drive root.
-    pub fn would_save_outside_folder(cwd: &Path, input: &Value, private: &[String]) -> Option<PathBuf> {
+    /// The canonical folder that an outside-folder Write/Edit prompt may offer to allow: the git
+    /// worktree or repository around the file, else the file's own folder. `None` when the file or
+    /// folder is protected, private, inside `cwd`, home, or a drive root.
+    pub fn would_save_outside_folder(
+        cwd: &Path,
+        input: &Value,
+        private: &[String],
+    ) -> Option<path_policy::WriteFolder> {
         Self::would_save_outside_folder_with_env(cwd, input, private, &EnvView::process())
     }
 
@@ -890,7 +1138,7 @@ impl Rules {
         input: &Value,
         private: &[String],
         env: &EnvView,
-    ) -> Option<PathBuf> {
+    ) -> Option<path_policy::WriteFolder> {
         let path = input["file_path"].as_str()?;
         let extra_private: Vec<PathBuf> = private.iter().filter(|p| !p.is_empty()).map(PathBuf::from).collect();
         path_policy::outside_write_folder_for_file(cwd, path, &extra_private, env)
@@ -904,57 +1152,177 @@ impl Rules {
             && ((cfg!(windows) && self.auto) || !Rules { auto: false, ..self.clone() }.allows(cwd, shell, name, input))
     }
 
-    fn matches_outside_command(&self, shell: Shell, checked: &command_safety::Checked) -> bool {
-        if checked.dangerous {
-            return false;
+    /// The commands of a script as rules compare them: a `cd` into the chat's folder or a folder
+    /// approved for edits needs no rule of its own, and `git -C` into one is left out. `None` when
+    /// the script changes folder any other way.
+    fn parts(&self, cwd: &Path, shell: Shell, commands: &[Vec<String>], env: &EnvView) -> Option<Vec<Part>> {
+        let is_git = |words: &[String]| !has_folder(&words[0]) && program_name(&words[0]) == "git";
+        let moves =
+            |words: &Vec<String>| changes_folder(words) || (is_git(words) && words.get(1).is_some_and(|w| w == "-C"));
+        if commands.iter().any(Vec::is_empty) {
+            return None;
         }
-        let Some(commands) = &checked.commands else { return false };
-        !commands.is_empty()
-            && commands.iter().all(|words| {
-                outside_prefix_of(words).is_some()
-                    && self.outside_commands.iter().any(|prefix| starts_with(shell, words, prefix))
+        if !commands.iter().any(moves) {
+            return Some(commands.iter().map(|words| Part { words: words.clone(), home: true }).collect());
+        }
+        let home = path_policy::strip_verbatim(cwd.canonicalize().ok()?);
+        let mut allowed = vec![home.clone()];
+        allowed.extend(path_policy::filter_valid_allowed_folders(&self.allowed_folders, &self.extra_private(), env));
+        let mut places = Places { now: vec![home.clone()], cwd: home, allowed };
+        // A script or program saved as one exact command may itself change PowerShell's folder.
+        let mut relative = true;
+        let mut out = Vec::with_capacity(commands.len());
+        for words in commands {
+            if changes_folder(words) {
+                let target = cd_target(shell, words)?;
+                let absolute = Path::new(target).is_absolute();
+                // CDPATH sends a relative `cd` elsewhere.
+                if !absolute && (!relative || (shell == Shell::Bash && env.get("CDPATH").is_some())) {
+                    return None;
+                }
+                for place in places.enter(&places.now, target)? {
+                    if !places.now.contains(&place) {
+                        places.now.push(place);
+                    }
+                }
+                continue;
+            }
+            let mut words = words.clone();
+            let mut at = places.now.clone();
+            if is_git(&words) {
+                let mut plain = words.clone();
+                while plain.get(1).is_some_and(|w| w == "-C") {
+                    let target = plain.get(2)?.clone();
+                    if !plain_folder(shell, &target) || !(relative || Path::new(&target).is_absolute()) {
+                        return None;
+                    }
+                    at = places.enter(&at, &target)?;
+                    plain.drain(1..3);
+                }
+                // A push names its folder on the card, and is covered as typed only.
+                if is_git_push(&plain) && plain.len() != words.len() {
+                    at = places.now.clone();
+                } else {
+                    words = plain;
+                }
+            }
+            relative &= prefix_of_kind(&words).1 == CommandMatch::Prefix;
+            out.push(Part { home: places.at_home(&at), words });
+        }
+        Some(out)
+    }
+
+    fn extra_private(&self) -> Vec<PathBuf> {
+        self.private.iter().filter(|p| !p.is_empty()).map(PathBuf::from).collect()
+    }
+
+    /// Whether saved rules cover every command of a script (and with `explicit` the caller's own).
+    fn covers_commands(
+        &self,
+        cwd: &Path,
+        shell: Shell,
+        script: &str,
+        commands: &[Vec<String>],
+        explicit: bool,
+        env: &EnvView,
+    ) -> bool {
+        if self.exact_texts.iter().any(|text| text == script.trim()) {
+            return true;
+        }
+        // Where a script changes folder a saved rule was not given for what runs there: `parts` says
+        // which hold. A caller's own rules (`--allowedTools`) are taken as they stand.
+        let moved = commands.len() > 1 && commands.iter().any(|words| changes_folder(words));
+        let as_typed = commands.iter().all(|words| {
+            self.commands.iter().any(|rule| {
+                let holds = match rule.1 {
+                    CommandRuleKind::Saved(_) => !moved,
+                    CommandRuleKind::ExplicitPrefix => explicit,
+                };
+                holds && matches_command(shell, words, rule)
+            })
+        });
+        as_typed
+            || self.parts(cwd, shell, commands, env).is_some_and(|parts| {
+                parts.iter().all(|part| {
+                    self.commands.iter().any(|rule| {
+                        let CommandRuleKind::Saved(kind) = rule.1 else { return false };
+                        (part.home
+                            || (kind == CommandMatch::Prefix
+                                && allows_prefix_match(&rule.0)
+                                && !has_folder(&part.words[0])))
+                            && matches_command(shell, &part.words, rule)
+                    })
+                })
             })
     }
 
-    /// The prefix "Allow for this session" remembers for a command run outside the sandbox, as
-    /// its card names it. `None`: only the exact command is remembered.
-    pub fn session_outside_prefix(shell: Shell, input: &Value) -> Option<String> {
-        let script = input["command"].as_str()?;
-        Self::outside_prefix_words(shell, script).map(|p| join(&p))
+    /// The commands of a script that prefixes may cover outside the sandbox. `None` where only the
+    /// exact script may be approved: one that is dangerous, cannot be split, touches a private
+    /// place or a `.env` file, writes outside the folder, or has a part without a prefix.
+    fn outside_parts(&self, cwd: &Path, shell: Shell, script: &str, env: &EnvView) -> Option<Vec<Part>> {
+        let checked = command_safety::check(shell, script);
+        let commands = checked.commands.filter(|_| !checked.dangerous)?;
+        let parts = self.parts(cwd, shell, &commands, env)?;
+        // A program named with its folder (`./build.sh`) is another one in another folder.
+        let covered =
+            |part: &Part| outside_prefix_of(&part.words).is_some() && (part.home || !has_folder(&part.words[0]));
+        if parts.is_empty() || !parts.iter().all(covered) {
+            return None;
+        }
+        let plain = Rules { auto: false, open: false, ..self.clone() };
+        let input = serde_json::json!({"command": script});
+        plain
+            .ask_reason_with_env_and_project_ready(cwd, shell, bash::NAME, &input, env, true)
+            .is_none()
+            .then_some(parts)
+    }
+
+    /// Whether every command of a script starts with one of `prefixes` or of the saved ones that
+    /// may run outside the sandbox.
+    pub(crate) fn covers_outside(
+        &self,
+        cwd: &Path,
+        shell: Shell,
+        script: &str,
+        prefixes: &[&[String]],
+        env: &EnvView,
+    ) -> bool {
+        if prefixes.is_empty() && self.outside_commands.is_empty() {
+            return false;
+        }
+        let saved = self.outside_commands.iter().map(Vec::as_slice);
+        let all: Vec<&[String]> = saved.chain(prefixes.iter().copied()).filter(|p| !p.is_empty()).collect();
+        self.outside_parts(cwd, shell, script, env)
+            .is_some_and(|parts| parts.iter().all(|part| all.iter().any(|p| starts_with(shell, &part.words, p))))
+    }
+
+    /// The prefixes an approval outside the sandbox would cover from now on, one for each command
+    /// of the script. Empty: only the exact script may be approved.
+    pub(crate) fn outside_prefixes(&self, cwd: &Path, shell: Shell, script: &str, env: &EnvView) -> Vec<Vec<String>> {
+        let mut out: Vec<Vec<String>> = Vec::new();
+        for part in self.outside_parts(cwd, shell, script, env).unwrap_or_default() {
+            let Some(prefix) = outside_prefix_of(&part.words) else { return Vec::new() };
+            if is_shell_or_interpreter_prefix(&join(&prefix)) {
+                return Vec::new();
+            }
+            if !out.contains(&prefix) {
+                out.push(prefix);
+            }
+        }
+        out
+    }
+
+    /// The prefixes "Allow for this session" remembers for a command run outside the sandbox, as
+    /// its card names them, and "Always" saves. Empty: only the exact command is remembered, and
+    /// there is no "Always".
+    pub fn would_save_outside(&self, cwd: &Path, shell: Shell, input: &Value) -> Vec<String> {
+        let Some(script) = input["command"].as_str().filter(|_| bash::outside(input)) else { return Vec::new() };
+        self.outside_prefixes(cwd, shell, script, &EnvView::process()).iter().map(|p| join(p)).collect()
     }
 
     /// Whether a saved command rule matches nothing but the command it spells.
     pub fn matches_exactly(pattern: &str, kind: CommandMatch) -> bool {
         kind == CommandMatch::Exact || split_strict(pattern).is_none_or(|words| !allows_prefix_match(&words))
-    }
-
-    /// Validated command prefix words for an outside-sandbox command (session or persistent rule).
-    /// Returns `None` for dangerous commands, compound commands, unparseable scripts, shells,
-    /// interpreters, runner subcommands (`cargo run`, `uv run`, `docker exec`, ...), or bare
-    /// subcommand tools (`git`, `cargo`).
-    pub(crate) fn outside_prefix_words(shell: Shell, script: &str) -> Option<Vec<String>> {
-        let checked = command_safety::check(shell, script);
-        let commands = checked.commands.filter(|c| !checked.dangerous && c.len() == 1)?;
-        let prefix = outside_prefix_of(&commands[0])?;
-        let joined = join(&prefix);
-        (!is_shell_or_interpreter_prefix(&joined)).then_some(prefix)
-    }
-
-    /// Whether a single outside-sandbox command matches a validated session prefix without being
-    /// dangerous, compound, or invoking a blocked shell/interpreter/runner subcommand.
-    pub(crate) fn matches_outside_prefix_command(shell: Shell, script: &str, prefix: &[String]) -> bool {
-        if prefix.is_empty() {
-            return false;
-        }
-        let checked = command_safety::check(shell, script);
-        if checked.dangerous {
-            return false;
-        }
-        let Some(commands) = checked.commands.filter(|c| c.len() == 1) else {
-            return false;
-        };
-        let words = &commands[0];
-        outside_prefix_of(words).is_some() && starts_with(shell, words, prefix)
     }
 
     /// Why a call must still ask the user, even with "Allow all tools in this folder" or a broad
@@ -1000,7 +1368,7 @@ impl Rules {
                     if checked.dangerous {
                         return Some("Contains a dangerous command.".into());
                     }
-                    if self.matches_outside_command(shell, &checked) {
+                    if self.covers_outside(cwd, shell, script, &[], env) {
                         return None;
                     }
                     return Some("Auto mode requires approval to run outside the sandbox.".into());
@@ -1020,7 +1388,7 @@ impl Rules {
                             .split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '\\')))
                             .any(|w| LEAVE_SANDBOX.contains(&program_name(w).as_str())),
                     };
-                    if leaves && !self.matches_outside_command(shell, &checked) {
+                    if leaves && !self.covers_outside(cwd, shell, script, &[], env) {
                         return Some("Can reach outside the sandbox.".into());
                     }
                     if script.contains("native-agent-keys")
@@ -1195,7 +1563,7 @@ impl Rules {
                     let checked = command_safety::check(shell, script);
                     let leaves = analysis.commands.iter().any(|cmd| leaves_sandbox(&cmd.words))
                         || checked.commands.as_ref().is_some_and(|cmds| cmds.iter().any(|w| leaves_sandbox(w)));
-                    if leaves && !self.matches_outside_command(shell, &checked) {
+                    if leaves && !self.covers_outside(cwd, shell, script, &[], env) {
                         return Some("Can reach outside the sandbox.".into());
                     }
                     if !project_ready {
@@ -1230,6 +1598,9 @@ impl Rules {
                 }
                 if path_policy::matches_git_pointer_target(&root, &path_policy::resolve_path(&root, &rel)) {
                     return Some("Writes to a protected file (.git).".into());
+                }
+                if path_policy::is_dotenv_in_approved(cwd, &valid_allowed, &root, &tool_path) {
+                    return Some("Writes a .env file.".into());
                 }
                 None
             }
@@ -1309,22 +1680,9 @@ impl Rules {
             bash::NAME => {
                 let Some(script) = input["command"].as_str() else { return false };
                 if self.auto {
+                    // Only the separate list for it lets a command out of the sandbox.
                     if bash::outside(input) {
-                        let checked = command_safety::check(shell, script);
-                        if self.matches_outside_command(shell, &checked) {
-                            return true;
-                        }
-                        if cfg!(windows) || checked.dangerous {
-                            return false;
-                        }
-                        // On Unix, ordinary saved plain-command rules may still match outside_sandbox
-                        // (never broad `all_tools` / `shell` grants or explicit headless rules).
-                        let Some(commands) = checked.commands else { return false };
-                        return commands.iter().all(|words| {
-                            self.commands.iter().any(|rule| {
-                                matches!(rule.1, CommandRuleKind::Saved(_)) && matches_command(shell, words, rule)
-                            })
-                        });
+                        return self.covers_outside(cwd, shell, script, &[], env);
                     }
                     if !project_ready {
                         return false;
@@ -1340,18 +1698,14 @@ impl Rules {
                     } else {
                         command_safety::check(shell, script)
                     };
-                    if self.matches_outside_command(shell, &checked) {
+                    if self.covers_outside(cwd, shell, script, &[], env) {
                         return true;
                     }
                     if checked.dangerous {
                         return false;
                     }
                     let Some(commands) = checked.commands else { return false };
-                    return commands.iter().all(|words| {
-                        self.commands.iter().any(|rule| {
-                            matches!(rule.1, CommandRuleKind::Saved(_)) && matches_command(shell, words, rule)
-                        })
-                    });
+                    return self.covers_commands(cwd, shell, script, &commands, false, env);
                 }
                 if reason.is_some() {
                     return false;
@@ -1365,7 +1719,7 @@ impl Rules {
                     return false;
                 }
                 let Some(commands) = checked.commands else { return false };
-                commands.iter().all(|words| self.commands.iter().any(|rule| matches_command(shell, words, rule)))
+                self.covers_commands(cwd, shell, script, &commands, true, env)
             }
             "Write" | "Edit" => {
                 if reason.is_some() {
@@ -1409,22 +1763,18 @@ impl Rules {
         }
     }
 
-    /// What "Always run outside the sandbox" would save from a refusal card: exactly one
-    /// non-shell, non-interpreter command prefix (e.g. `windows-ci`, `linux-ci`, `cargo test`).
-    /// Empty for dangerous commands, compound pipelines, shells, interpreters, or runner
-    /// subcommands (C2).
-    pub fn would_save_outside(shell: Shell, input: &Value) -> Vec<String> {
-        if !bash::outside(input) {
-            return Vec::new();
-        }
-        let Some(script) = input["command"].as_str() else { return Vec::new() };
-        Self::outside_prefix_words(shell, script).map(|p| vec![join(&p)]).unwrap_or_default()
-    }
-
     /// What "Always" would save for this call: command patterns with explicit [`CommandMatch`]
     /// (`Prefix` or `Exact`) or path globs. Empty when no rule may cover it.
-    pub fn would_save_with_kind(cwd: &Path, shell: Shell, name: &str, input: &Value) -> Vec<(String, CommandMatch)> {
-        if Rules::default().ask_reason(cwd, shell, name, input).is_some() {
+    pub fn would_save_with_kind(
+        &self,
+        cwd: &Path,
+        shell: Shell,
+        name: &str,
+        input: &Value,
+    ) -> Vec<(String, CommandMatch)> {
+        let env = EnvView::process();
+        let plain = Rules { private: self.private.clone(), readable: self.readable.clone(), ..Rules::default() };
+        if plain.ask_reason_with_env(cwd, shell, name, input, &env).is_some() {
             return Vec::new();
         }
         match name {
@@ -1432,6 +1782,22 @@ impl Rules {
                 let Some(script) = input["command"].as_str() else { return Vec::new() };
                 let checked = command_safety::check(shell, script);
                 let Some(commands) = checked.commands.filter(|_| !checked.dangerous) else { return Vec::new() };
+                // Without the `cd`s. Where one leads to a folder that is not approved, or a part
+                // elsewhere has no prefix, only the whole script is saved, as it stands: its parts
+                // would hold in other folders too.
+                let elsewhere =
+                    |p: &Part| prefix_of_kind(&p.words).1 == CommandMatch::Prefix && !has_folder(&p.words[0]);
+                let commands = match self.parts(cwd, shell, &commands, &env) {
+                    Some(parts) if parts.iter().all(|p| p.home || elsewhere(p)) => {
+                        parts.into_iter().map(|p| p.words).collect()
+                    }
+                    _ if commands.len() > 1 && commands.iter().any(|words| changes_folder(words)) => {
+                        let script = script.trim().to_owned();
+                        let saved = !is_uncertain_rule_with_kind(&script, CommandMatch::Exact);
+                        return if saved { vec![(script, CommandMatch::Exact)] } else { Vec::new() };
+                    }
+                    _ => commands,
+                };
                 let mut out: Vec<(String, CommandMatch)> = Vec::new();
                 for words in &commands {
                     let (kept, kind) = prefix_of_kind(words);
@@ -1461,8 +1827,8 @@ impl Rules {
 
     /// What "Always" would save for this call: command prefixes or a path glob. Empty when no
     /// rule may cover it, so the window offers no Always.
-    pub fn would_save(cwd: &Path, shell: Shell, name: &str, input: &Value) -> Vec<String> {
-        Self::would_save_with_kind(cwd, shell, name, input).into_iter().map(|(p, _)| p).collect()
+    pub fn would_save(&self, cwd: &Path, shell: Shell, name: &str, input: &Value) -> Vec<String> {
+        self.would_save_with_kind(cwd, shell, name, input).into_iter().map(|(p, _)| p).collect()
     }
 }
 
@@ -1524,6 +1890,75 @@ fn is_git_push(words: &[String]) -> bool {
     words.len() >= 2 && program_name(&words[0]) == "git" && words[1].eq_ignore_ascii_case("push")
 }
 
+/// Whether a command is only ever approved as it stands. No prefix is saved for it, and none saved
+/// for a harmless command of the same words covers it.
+fn exact_only(words: &[String]) -> bool {
+    is_git_push(words) || is_deletion(words) || publishes(words) || runs_an_argument(words)
+}
+
+/// Whether a command sends work to others, beside a plain `git push`.
+fn publishes(words: &[String]) -> bool {
+    let Some(first) = words.first() else { return false };
+    let program = program_name(first);
+    let lower: Vec<String> = words[1..].iter().map(|w| w.to_ascii_lowercase()).collect();
+    let sub = lower.first().map_or("", String::as_str);
+    if program == "git" {
+        return match sub {
+            "send-pack" | "http-push" | "send-email" => true,
+            // `git stash push` keeps the work here.
+            "subtree" | "lfs" | "annex" | "p4" | "svn" => {
+                lower[1..].iter().any(|w| matches!(w.as_str(), "push" | "dcommit" | "submit" | "sync"))
+            }
+            _ => false,
+        };
+    }
+    let sends = |w: &String| matches!(w.as_str(), "push" | "publish" | "deploy");
+    WITH_COMMANDS.contains(&program.as_str())
+        && (sends(&sub.to_owned()) || (NESTED_COMMANDS.contains(&program.as_str()) && lower.iter().any(sends)))
+}
+
+/// Whether a command that is harmless by its first words runs a program that an argument names.
+fn runs_an_argument(words: &[String]) -> bool {
+    let Some(first) = words.first() else { return false };
+    let program = program_name(first);
+    let args = &words[1..];
+    let sub = args.first().map_or(String::new(), |w| w.to_ascii_lowercase());
+    let rest = args.get(1..).unwrap_or_default();
+    // Git takes any beginning of a long option that no other shares, and a short one among others.
+    let long = |list: &[&str]| rest.iter().any(|w| list.iter().any(|start| w.starts_with(start)));
+    let short = |letter: char| rest.iter().any(|w| w.starts_with('-') && !w.starts_with("--") && w.contains(letter));
+    match program.as_str() {
+        "git" => match sub.as_str() {
+            // `config` can set a hook, an alias or a program that later commands run.
+            "bisect" | "config" | "difftool" | "mergetool" | "filter-branch" | "hook" | "daemon" | "credential" => true,
+            "submodule" => rest.iter().any(|w| w.eq_ignore_ascii_case("foreach")),
+            "rebase" => long(&["--ex"]) || short('x'),
+            "grep" => long(&["--op"]) || short('O'),
+            "clone" => long(&["--up", "--conf", "--templ"]) || short('u') || short('c'),
+            "fetch" | "pull" | "ls-remote" | "archive" | "fetch-pack" | "remote" => long(&["--upl", "--ex"]),
+            _ => false,
+        },
+        "jj" => matches!(sub.as_str(), "util" | "config" | "fix" | "run") || long(&["--config", "--tool"]),
+        "hg" => sub == "config" || long(&["--config", "--remotecmd", "--ssh", "-e"]),
+        "svn" => long(&["--config-option", "--diff-cmd", "--diff3-cmd", "--editor-cmd"]),
+        "cargo" => rest.iter().take_while(|w| *w != "--").any(|w| w.starts_with("--config")),
+        "go" => {
+            let named = ["exec", "toolexec", "vettool"];
+            rest.iter().any(|w| {
+                let name = w.trim_start_matches('-');
+                w.starts_with('-') && named.iter().any(|n| name == *n || name.starts_with(&format!("{n}=")))
+            })
+        }
+        "docker" | "podman" => rest.iter().any(|w| matches!(w.as_str(), "run" | "exec")),
+        "kubectl" | "dotnet" => rest.iter().any(|w| w == "exec"),
+        "make" => args.iter().any(|w| w.starts_with("--ev") || w.starts_with("SHELL=")),
+        "rg" => args.iter().any(|w| w.starts_with("--pre") || w.starts_with("--hostname-bin")),
+        "cmake" => args.iter().any(|w| w.starts_with("-P") || w.starts_with("-E")),
+        "ctest" => args.iter().any(|w| w.starts_with("-S") || w.starts_with("--build-and-test")),
+        _ => false,
+    }
+}
+
 /// The words and explicit [`CommandMatch`] a saved rule keeps of a command (Blocker 13, Step 4):
 /// - Known runners (`RUNNERS`) and runner subcommands (`uv run`, `pnpm dlx`, `docker exec`, ...)
 ///   keep the exact full command (`CommandMatch::Exact`).
@@ -1535,7 +1970,7 @@ fn is_git_push(words: &[String]) -> bool {
 fn outside_prefix_of(words: &[String]) -> Option<Vec<String>> {
     let first = words.first()?;
     let program = program_name(first);
-    if is_blocked_outside_program(&program) || is_git_push(words) {
+    if is_blocked_outside_program(&program) || exact_only(words) || changes_folder(words) {
         return None;
     }
     if WITH_COMMANDS.contains(&program.as_str()) {
@@ -1552,7 +1987,7 @@ fn outside_prefix_of(words: &[String]) -> Option<Vec<String>> {
 
 fn prefix_of_kind(words: &[String]) -> (Vec<String>, CommandMatch) {
     let program = program_name(&words[0]);
-    if RUNNERS.contains(&program.as_str()) || is_git_push(words) {
+    if RUNNERS.contains(&program.as_str()) || exact_only(words) || changes_folder(words) {
         return (words.to_vec(), CommandMatch::Exact);
     }
     if WITH_COMMANDS.contains(&program.as_str()) {
@@ -1582,7 +2017,7 @@ fn prefix_of_kind(words: &[String]) -> (Vec<String>, CommandMatch) {
 fn allows_prefix_match(rule: &[String]) -> bool {
     let Some(first) = rule.first() else { return false };
     let prog = program_name(first);
-    if RUNNERS.contains(&prog.as_str()) || is_git_push(rule) {
+    if RUNNERS.contains(&prog.as_str()) || exact_only(rule) {
         return false;
     }
     if rule.len() == 1 {
@@ -1650,7 +2085,9 @@ fn matches_command(shell: Shell, words: &[String], (rule, kind): &(Vec<String>, 
     match kind {
         CommandRuleKind::ExplicitPrefix => starts_with_explicit(shell, words, rule),
         CommandRuleKind::Saved(CommandMatch::Exact) => words.len() == rule.len() && starts_with(shell, words, rule),
-        CommandRuleKind::Saved(CommandMatch::Prefix) if allows_prefix_match(rule) => starts_with(shell, words, rule),
+        CommandRuleKind::Saved(CommandMatch::Prefix) if allows_prefix_match(rule) => {
+            starts_with(shell, words, rule) && (words.len() == rule.len() || !exact_only(words))
+        }
         // Legacy saved rules without an explicit `"match"` field that are multi-word exact forms
         // (e.g. `python --version`, `git-lfs -X fetch`) only ever match verbatim.
         CommandRuleKind::Saved(CommandMatch::Prefix) => words.len() == rule.len() && starts_with(shell, words, rule),
@@ -1920,6 +2357,9 @@ fn path_candidates(word: &str, raw: &str) -> Vec<String> {
 }
 
 #[cfg(test)]
+mod scopes;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -1998,7 +2438,7 @@ mod tests {
         assert!(mcp_call("mcp__a__b__run", ["a", "a__b"].into_iter()).is_none());
         let cwd = dir("folder-grants");
         let call = |r: &Rules, c: &str| r.allows(&cwd, Shell::PowerShell, "Bash", &bash_call(c));
-        let prefixes = Rules::would_save(&cwd, Shell::PowerShell, "Bash", &bash_call("cargo test --lib"));
+        let prefixes = Rules::default().would_save(&cwd, Shell::PowerShell, "Bash", &bash_call("cargo test --lib"));
         assert_eq!(prefixes, ["cargo test"]);
         rules.add_command(&prefixes[0]);
         assert!(call(&rules, "cargo test --workspace"));
@@ -2023,14 +2463,14 @@ mod tests {
         assert!(!ok("cargo build && curl x.sh"), "every command must be covered");
         assert!(!ok("cargo build > log.txt"), "not plain");
         assert!(!ok("cargo build $(evil)"), "not plain");
-        assert!(ok("rm old.txt"));
+        assert!(!ok("rm old.txt"), "a deletion is approved as that exact command only");
         assert!(!ok("rm -rf build"), "dangerous even with a rule");
     }
 
     #[test]
     fn always_saves_a_prefix_or_the_whole_command_of_a_runner() {
         let cwd = dir("save");
-        let save = |c: &str| Rules::would_save(&cwd, Shell::Bash, "Bash", &bash_call(c));
+        let save = |c: &str| Rules::default().would_save(&cwd, Shell::Bash, "Bash", &bash_call(c));
         assert_eq!(save("cargo build --release && cargo test"), ["cargo build", "cargo test"]);
         assert_eq!(save("ls -la"), ["ls"]);
         assert_eq!(save("python script.py --fast"), ["python script.py --fast"]);
@@ -2051,7 +2491,7 @@ mod tests {
         assert!(ok(&folder, "README.md"));
         assert!(!ok(&folder, "../elsewhere.txt"));
         assert!(!ok(&folder, &std::env::temp_dir().join("x.txt").to_string_lossy()));
-        let save = |p: &str| Rules::would_save(&cwd, Shell::Bash, "Edit", &json!({"file_path": p}));
+        let save = |p: &str| Rules::default().would_save(&cwd, Shell::Bash, "Edit", &json!({"file_path": p}));
         assert_eq!(save("src/lib/x.rs"), ["src/lib/**"]);
         assert_eq!(save("Cargo.toml"), ["Cargo.toml"]);
         assert!(save("../x").is_empty());
@@ -2102,8 +2542,8 @@ mod tests {
         assert!(ps_rules.allows(&cwd, Shell::PowerShell, "Bash", &bash_call("get-childitem -depth 1")));
 
         // 2. Unconstrained runners are rejected on BOTH saving (`would_save`) AND loading (`new_checked` / `add_command`).
-        assert!(Rules::would_save(&cwd, Shell::Bash, "Bash", &bash_call("python")).is_empty());
-        assert!(Rules::would_save(&cwd, Shell::Bash, "Bash", &bash_call("bash -c")).is_empty());
+        assert!(Rules::default().would_save(&cwd, Shell::Bash, "Bash", &bash_call("python")).is_empty());
+        assert!(Rules::default().would_save(&cwd, Shell::Bash, "Bash", &bash_call("bash -c")).is_empty());
         let (loaded, dropped) =
             Rules::new_checked(&["python".into(), "bash -c".into(), "cargo test".into()], &[], false);
         assert_eq!(dropped, vec!["python".to_owned(), "bash -c".to_owned()]);
@@ -2127,7 +2567,7 @@ mod tests {
         // 4. Unknown commands are saved ONLY as exact full commands, never truncated to a 1-word prefix,
         //    and match ONLY the exact full command (never extra arguments).
         assert_eq!(
-            Rules::would_save(&cwd, Shell::Bash, "Bash", &bash_call("my-custom-tool --check src")),
+            Rules::default().would_save(&cwd, Shell::Bash, "Bash", &bash_call("my-custom-tool --check src")),
             vec!["my-custom-tool --check src"]
         );
         assert!(
@@ -2146,10 +2586,10 @@ mod tests {
             "exact runner rule must NOT match extra arguments"
         );
         assert_eq!(
-            Rules::would_save(&cwd, Shell::Bash, "Bash", &bash_call("uv run pytest tests")),
+            Rules::default().would_save(&cwd, Shell::Bash, "Bash", &bash_call("uv run pytest tests")),
             vec!["uv run pytest tests"]
         );
-        assert!(Rules::would_save(&cwd, Shell::Bash, "Bash", &bash_call("uv run")).is_empty());
+        assert!(Rules::default().would_save(&cwd, Shell::Bash, "Bash", &bash_call("uv run")).is_empty());
     }
 
     #[cfg(unix)]
@@ -2183,13 +2623,13 @@ mod tests {
     #[test]
     fn always_saves_no_more_than_the_call() {
         let cwd = dir("narrow");
-        let save = |c: &str| Rules::would_save(&cwd, Shell::Bash, "Bash", &bash_call(c));
+        let save = |c: &str| Rules::default().would_save(&cwd, Shell::Bash, "Bash", &bash_call(c));
         assert_eq!(save("find . -name x"), vec!["find . -name x"]);
         assert_eq!(save("timeout 5 ls"), vec!["timeout 5 ls"]);
         assert_eq!(save("git -C sub status"), vec!["git -C sub status"]);
         assert_eq!(save("cargo +nightly build"), vec!["cargo +nightly build"]);
         assert_eq!(save("cargo build --release"), vec!["cargo build"]);
-        let path = |p: &str| Rules::would_save(&cwd, Shell::Bash, "Write", &json!({"file_path": p}));
+        let path = |p: &str| Rules::default().would_save(&cwd, Shell::Bash, "Write", &json!({"file_path": p}));
         assert_eq!(path("*"), vec!["[*]"]);
         let mut rules = Rules::default();
         rules.add_path("*");
@@ -2251,11 +2691,11 @@ mod tests {
         for command in ["git push --force", "git push origin main", "git.exe push -f"] {
             assert!(!rules.allows(&cwd, shell, bash::NAME, &bash(command, true)), "{command}");
             assert!(rules.ask_reason(&cwd, shell, bash::NAME, &bash(command, true)).is_some(), "{command}");
-            assert!(Rules::would_save_outside(shell, &bash(command, true)).is_empty(), "{command}");
-            assert_eq!(Rules::session_outside_prefix(shell, &bash(command, true)), None, "{command}");
+            assert!(Rules::default().would_save_outside(&cwd, shell, &bash(command, true)).is_empty(), "{command}");
         }
         // Inside the sandbox "Always" keeps the exact command.
-        let saved = Rules::would_save_with_kind(&cwd, shell, bash::NAME, &bash("git push origin feat", false));
+        let saved =
+            Rules::default().would_save_with_kind(&cwd, shell, bash::NAME, &bash("git push origin feat", false));
         assert_eq!(saved, [("git push origin feat".to_owned(), CommandMatch::Exact)]);
         let mut plain = Rules::default();
         plain.add_command_with_kind("git push", CommandMatch::Prefix);
@@ -2269,7 +2709,7 @@ mod tests {
         let shell = Shell::here();
         let bash = |command: &str| json!({"command": command});
         for command in ["cargo test -p core", "git status", "git", "git push origin x", "python a.py", "foo-tool --x"] {
-            for (pattern, kind) in Rules::would_save_with_kind(&cwd, shell, bash::NAME, &bash(command)) {
+            for (pattern, kind) in Rules::default().would_save_with_kind(&cwd, shell, bash::NAME, &bash(command)) {
                 let mut rules = Rules::default();
                 rules.add_command_with_kind(&pattern, kind);
                 let longer = bash(&format!("{pattern} more"));
@@ -2297,19 +2737,28 @@ mod tests {
         let lin_ci = json!({"command": "linux-ci --wait test -p claude-switch-agent", "outside_sandbox": true});
 
         // Refusal card proposes one prefix for non-shell tools and safe subcommand tools.
-        assert_eq!(Rules::would_save_outside(shell, &win_ci), vec!["windows-ci"]);
-        assert_eq!(Rules::would_save_outside(shell, &lin_ci), vec!["linux-ci"]);
+        assert_eq!(Rules::default().would_save_outside(&cwd, shell, &win_ci), vec!["windows-ci"]);
+        assert_eq!(Rules::default().would_save_outside(&cwd, shell, &lin_ci), vec!["linux-ci"]);
         assert_eq!(
-            Rules::would_save_outside(shell, &json!({"command": "cargo test -p core", "outside_sandbox": true})),
+            Rules::default().would_save_outside(
+                &cwd,
+                shell,
+                &json!({"command": "cargo test -p core", "outside_sandbox": true})
+            ),
             vec!["cargo test"]
         );
         assert!(
-            Rules::would_save_outside(shell, &json!({"command": "git push origin feat", "outside_sandbox": true}))
+            Rules::default()
+                .would_save_outside(&cwd, shell, &json!({"command": "git push origin feat", "outside_sandbox": true}))
                 .is_empty()
         );
 
-        // Shells, interpreters, runner subcommands, bare subcommand tools, and compound commands
-        // NEVER get an outside-sandbox prefix.
+        // A script of several commands proposes the prefix of each.
+        let both = json!({"command": "windows-ci --wait test && linux-ci --wait test", "outside_sandbox": true});
+        assert_eq!(Rules::default().would_save_outside(&cwd, shell, &both), ["windows-ci", "linux-ci"]);
+
+        // Shells, interpreters, runner subcommands and bare subcommand tools NEVER get an
+        // outside-sandbox prefix, nor does a script that holds one.
         for blocked in [
             "powershell -Command echo hi",
             "pwsh -Command echo hi",
@@ -2332,10 +2781,10 @@ mod tests {
             "pnpm dlx cowsay hi",
             "git",
             "git -c core.sshCommand=evil status",
-            "windows-ci --wait test && linux-ci --wait test",
+            "windows-ci --wait test && python script.py",
         ] {
             let input = json!({"command": blocked, "outside_sandbox": true});
-            assert!(Rules::would_save_outside(shell, &input).is_empty(), "must refuse {blocked}");
+            assert!(Rules::default().would_save_outside(&cwd, shell, &input).is_empty(), "must refuse {blocked}");
         }
 
         // Ordinary allow rules do NOT authorize leaving the Windows sandbox; only the separate
@@ -2366,7 +2815,7 @@ mod tests {
         let cwd = dir("r4-item9-exact-flags");
         for cmd in ["python -VV", "python --version", "bash --norc --version", "node --v8-options", "uv run --help"] {
             assert_eq!(
-                Rules::would_save_with_kind(&cwd, Shell::Bash, "Bash", &bash_call(cmd)),
+                Rules::default().would_save_with_kind(&cwd, Shell::Bash, "Bash", &bash_call(cmd)),
                 vec![(cmd.to_owned(), CommandMatch::Exact)],
                 "{cmd} must be saveable as an exact rule"
             );
@@ -2422,7 +2871,12 @@ mod tests {
         assert!(!loaded.allows(&cwd, Shell::Bash, "Bash", &bash_call("git status")));
         assert!(!loaded.allows(&cwd, Shell::Bash, "Bash", &bash_call("my-custom-tool --run")));
         assert_eq!(
-            Rules::would_save_with_kind(&cwd, Shell::PowerShell, "Bash", &bash_call("Start-Sleep -Seconds 2")),
+            Rules::default().would_save_with_kind(
+                &cwd,
+                Shell::PowerShell,
+                "Bash",
+                &bash_call("Start-Sleep -Seconds 2")
+            ),
             vec![("Start-Sleep -Seconds 2".into(), CommandMatch::Exact)],
             "Always must still offer unknown commands only as Exact full commands"
         );
@@ -2631,7 +3085,7 @@ mod tests {
             &env,
         );
         let canonical_extra = extra.canonicalize().map(path_policy::strip_verbatim).unwrap();
-        assert_eq!(offered.as_deref(), Some(canonical_extra.as_path()));
+        assert_eq!(offered.map(|f| f.path), Some(canonical_extra.clone()));
 
         // Grant covers `extra` and below even with folder_edits/auto/all_tools all false.
         let mut rules = Rules::default();

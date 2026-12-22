@@ -97,6 +97,7 @@ pub(crate) fn plan(primary: &SearchProvider, more: &[SearchProvider]) -> Plan {
         research: brave.map(|b| (b, searxng)),
     }
 }
+
 pub struct WebSearch {
     pub provider: SearchProvider,
     /// Answers when `provider` fails or finds nothing.

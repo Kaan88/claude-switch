@@ -236,6 +236,8 @@ pub struct Config {
     pub mcp_servers: Vec<crate::mcp::ServerSpec>,
     /// One counter shared by this session and all its subagents.
     pub(crate) calls: Option<std::sync::Arc<crate::session::Calls>>,
+    /// What the user allowed for this session, one for the chat and all its subagents.
+    pub(crate) session_approvals: Option<crate::bash_approval::SessionApprovals>,
     /// A subagent's: its parent's servers, shared.
     pub(crate) shared_mcp: Option<std::sync::Arc<crate::mcp::Mcp>>,
     /// A subagent's: its parent's background-work ledger, parent Task call id, and the Task
@@ -317,6 +319,7 @@ impl Config {
             own_folder: None,
             mcp_servers: Vec::new(),
             calls: None,
+            session_approvals: None,
             shared_mcp: None,
             child_shells: None,
             capture_scope: None,
