@@ -110,9 +110,8 @@ fn fixture_with(
         session: format!("ses_keys_{}", name.replace('-', "_")),
         endpoint: a_name.clone(),
         model: "sonnet".into(),
-        edits: false,
+        mode: crate::native_chat_tab::NativeMode::Ask,
         effort: None,
-        auto: false,
         network: false,
     };
     let id = st.open_native_agent_tab(&dir, Some(tab), None).unwrap();
@@ -309,9 +308,8 @@ fn every_caller_of_a_tabs_key_gets_the_key_of_the_endpoint_it_is_on() {
                 session: "ses_keys_replacement".into(),
                 endpoint: f.a_name.clone(),
                 model: "sonnet".into(),
-                edits: false,
+                mode: crate::native_chat_tab::NativeMode::Ask,
                 effort: None,
-                auto: false,
                 network: false,
             };
             let new = f.st.open_native_agent_tab(&f.dir, Some(tab), None).unwrap();

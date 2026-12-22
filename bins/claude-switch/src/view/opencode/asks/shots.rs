@@ -423,6 +423,23 @@ fn opencode_asks_shots() {
                 ],
             );
             grid.write_png(&dir.join(format!("other-cards-{theme_name}-{size_name}.png"))).unwrap();
+
+            // 4. Cards that give up when nobody answers (native agent).
+            let timed = |ask: Ask| {
+                let mut asks = Asks { test_clock: Some(t0), native: true, ..Default::default() };
+                let (session, id) = (ask.session().to_owned(), ask.id().to_owned());
+                asks.set(&[ask]);
+                asks.set_deadlines(&[AskDeadline { session, id, at: Some(t0 + claude_switch_agent::ANSWER_WITHIN) }]);
+                render_asks_card(&mut asks, pal, card_w)
+            };
+            let grid = compose_grid(
+                pal,
+                &[
+                    ("Permission nobody answers", timed(permission_no_save_long_cmd())),
+                    ("Question nobody answers", timed(question_rich_form())),
+                ],
+            );
+            grid.write_png(&dir.join(format!("timed-cards-{theme_name}-{size_name}.png"))).unwrap();
         }
     }
     eprintln!("Wrote OpenCode ask card comparison pictures to: {}", dir.display());

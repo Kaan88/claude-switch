@@ -1,5 +1,6 @@
 //! Regression tests for native session and tab parity with Claude Code sessions and tabs.
 
+use crate::native_chat_tab::NativeMode;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1713,8 +1714,7 @@ fn b9_moving_native_tab_clears_folder_edits_auto_and_network_grants() {
     // Enable folder-specific grants on the tab while in dir_a.
     {
         let native = st.tabs.get_mut(tab_id).unwrap().native.as_mut().unwrap();
-        native.edits = true;
-        native.auto = true;
+        native.mode = NativeMode::Edits;
         native.network = true;
     }
 
@@ -1722,8 +1722,10 @@ fn b9_moving_native_tab_clears_folder_edits_auto_and_network_grants() {
     let tab = st.tabs.get(tab_id).unwrap();
     assert_eq!(tab.folder.as_deref(), Some(dir_b.as_path()));
     let moved_native = tab.native.as_ref().unwrap();
-    assert!(!moved_native.edits, "folder edits grant must NOT travel to dir_b");
-    assert!(!moved_native.auto, "auto sandbox grant must NOT travel to dir_b");
+    assert_eq!(moved_native.mode, NativeMode::Ask, "folder edits grant must NOT travel to dir_b");
+    assert_eq!(NativeMode::Sandbox.in_another_folder(), NativeMode::Ask, "auto sandbox grant must NOT travel");
+    // What is not about the folder does.
+    assert_eq!(NativeMode::Open.in_another_folder(), NativeMode::Open);
     assert!(!moved_native.network, "network grant must NOT travel to dir_b");
     st.close_tab_now(tab_id);
 }
@@ -2775,7 +2777,7 @@ fn cause_c_blocker10_blocker12_restore_old_saved_tab_after_move_and_url_path_cas
     rescan(&mut st);
 
     let tab_id = st.open_native_session_sync(&dir_a, id.into(), Some("test-model".into())).unwrap();
-    st.tabs.get_mut(tab_id).unwrap().native.as_mut().unwrap().edits = true;
+    st.tabs.get_mut(tab_id).unwrap().native.as_mut().unwrap().mode = NativeMode::Edits;
     let saved_tabs = crate::resume_tabs::saved_text(&st.tabs);
     st.close_tab_now(tab_id);
 
@@ -2789,8 +2791,11 @@ fn cause_c_blocker10_blocker12_restore_old_saved_tab_after_move_and_url_path_cas
     let restored_tab = st.native_tab_of(id).expect("restored native tab");
     assert_eq!(restored_tab.folder.as_deref(), Some(dir_b.as_path()), "restored tab must open in moved folder B");
     let restored_native = restored_tab.native.as_ref().unwrap();
-    assert!(!restored_native.edits, "Blocker 10: edits grant from folder A must NOT travel into folder B on restore");
-    assert!(!restored_native.auto);
+    assert_eq!(
+        restored_native.mode,
+        NativeMode::Ask,
+        "Blocker 10: edits grant from folder A must NOT travel into folder B on restore"
+    );
     assert!(!restored_native.network);
     let restored_id = restored_tab.id;
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -2884,6 +2889,8 @@ fn cause_d_old_config_with_mixed_rules_disables_uncertain_without_deleting_or_to
     rescan(&mut st);
 
     let tab_id = st.open_native_session_sync(&folder_a, id_a.into(), Some("test-model".into())).unwrap();
+    st.set_native_mode(tab_id, NativeMode::Ask);
+    st.set_native_mode(tab_id, NativeMode::Ask);
 
     // 1. ALL 5 rules are STILL present (NONE deleted!).
     assert_eq!(st.config.native_agent.rules.len(), 5, "no legacy rule may be deleted");
@@ -3486,7 +3493,7 @@ fn step4_blocker7_replaced_directory_at_same_path_invalidates_rules_tab_grants_a
     assert_eq!(waiting.len(), 1);
     let fp = waiting[0].fingerprint();
     assert!(st.config.native_agent.allow_mcp(&proj, "srv", &fp));
-    st.tabs.get_mut(tab_id).unwrap().native.as_mut().unwrap().edits = true;
+    st.tabs.get_mut(tab_id).unwrap().native.as_mut().unwrap().mode = NativeMode::Edits;
     let saved_tabs = crate::resume_tabs::saved_text(&st.tabs);
     assert!(saved_tabs.contains("\"folderId\""), "saved tab must persist folderId: {saved_tabs}");
     st.close_tab_now(tab_id);
@@ -3516,7 +3523,11 @@ fn step4_blocker7_replaced_directory_at_same_path_invalidates_rules_tab_grants_a
     // 3. Restoring the saved tab MUST drop `edits = true` because `folderId` no longer matches!
     crate::resume_tabs::restore_native_rows(&mut st, &saved_tabs);
     let restored = st.native_tab_of(id).expect("tab restored");
-    assert!(!restored.native.as_ref().unwrap().edits, "saved tab edits grant must NOT follow reused path");
+    assert_eq!(
+        restored.native.as_ref().unwrap().mode,
+        NativeMode::Ask,
+        "saved tab edits grant must NOT follow reused path"
+    );
     let rules = st.native_rules(&proj, restored.native.as_ref().unwrap());
     assert!(!rules.all_tools);
     assert!(!rules.allows(&proj, Shell::Bash, "Bash", &serde_json::json!({"command": "cargo test --lib"})));
@@ -3556,6 +3567,8 @@ fn step4_blocker7_legacy_rule_without_folder_id_asks_once_and_stores_identity_on
     rescan(&mut st);
 
     let tab_id = st.open_native_session_sync(&proj, id.into(), Some("test-model".into())).unwrap();
+    st.set_native_mode(tab_id, NativeMode::Ask);
+    st.set_native_mode(tab_id, NativeMode::Ask);
     let native = st.tabs.get(tab_id).unwrap().native.clone().unwrap();
     let before = st.native_rules(&proj, &native);
     assert!(
@@ -3770,6 +3783,8 @@ fn r4_b1_worker_reopened_session_shares_rules_revokes_grant_and_releases_waiting
 
     // 2. Reopen through the real worker path (`open_native_session_sync` -> `start_native_open_job`).
     let tab_id = st.open_native_session_sync(&project, id.into(), Some("test-model".into())).unwrap();
+    st.set_native_mode(tab_id, NativeMode::Ask);
+    st.set_native_mode(tab_id, NativeMode::Ask);
     let session = st.native_session(tab_id).expect("live session");
     assert!(
         Arc::ptr_eq(&st.native_live_rules(tab_id).unwrap(), session.rules()),

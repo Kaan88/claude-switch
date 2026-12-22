@@ -18,6 +18,7 @@
 use std::collections::HashMap;
 
 use super::{AppState, Dialog, Row, native_instructions, native_providers};
+use crate::native_chat_tab::NativeMode;
 use claude_switch_core::config::{
     COLD_CHOICES, Endpoint, NativeFormat, NativeMcpServer, NativeRuleKind, SearchKind, SearchProvider, valid_env,
 };
@@ -921,7 +922,7 @@ fn sign_out(st: &mut AppState, name: &str) {
 fn active_native_tab(st: &AppState) -> Option<(u64, bool, bool)> {
     let id = st.tabs.active?;
     let native = st.tabs.get(id)?.native.as_ref()?;
-    Some((id, native.auto, native.network))
+    Some((id, native.mode == NativeMode::Sandbox, native.network))
 }
 
 fn auto_mode_rows(st: &AppState, auto_offered: bool) -> Vec<Row> {
@@ -1125,8 +1126,8 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
             save(st);
         }
         (AUTO_TAB, Some(Value::Bool(_))) => {
-            if let Some((id, _, _)) = active_native_tab(st) {
-                st.toggle_native_auto(id);
+            if let Some((id, on, _)) = active_native_tab(st) {
+                st.set_native_mode(id, if on { NativeMode::Ask } else { NativeMode::Sandbox });
             }
         }
         (AUTO_TAB, None) => {
@@ -1494,13 +1495,8 @@ fn take_auto_check_job(st: &mut AppState) -> bool {
     }
     match result {
         Some(Ok(())) => {
-            if let Some(id) = req.tab_id
-                && let Some(native) = st.tabs.get_mut(id).and_then(|t| t.native.as_mut())
-            {
-                native.auto = true;
-                st.sync_native_rules();
-                st.opencode_chat_wake()();
-                st.autosave_soon(Instant::now());
+            if let Some(id) = req.tab_id {
+                st.put_native_mode(id, NativeMode::Sandbox);
             }
         }
         Some(Err(AutoCheckError::Folder(why))) => {

@@ -28,6 +28,8 @@ pub enum DenialKind {
     Rule,
     /// Auto mode's classifier blocked it.
     AutoMode,
+    /// Nobody answered in time (the native agent's own cards; no transcript of Claude Code has it).
+    Unanswered,
     /// A kind Claude Code names that Switch does not know.
     Other,
 }

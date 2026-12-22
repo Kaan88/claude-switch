@@ -427,6 +427,8 @@ pub struct AppState {
     pub mcp_servers: crate::dialogs::McpRead,
     /// Settings › Native agent: typed keys not saved yet, saved-key flags, the running read or test.
     pub native_page: crate::dialogs::NativeRead,
+    /// Saved native tabs went over to Open and the window has not said so yet.
+    pub(crate) native_open_notice: bool,
     /// The open native agent tabs' meters and handovers (`native_chat_tab`).
     pub(crate) native_lives: crate::native_chat_tab::Lives,
     #[cfg(test)]
@@ -657,6 +659,7 @@ impl AppState {
             cc_status: Default::default(),
             mcp_servers: Default::default(),
             native_page: Default::default(),
+            native_open_notice: false,
             native_lives: Default::default(),
             #[cfg(test)]
             test_gather_delay: None,

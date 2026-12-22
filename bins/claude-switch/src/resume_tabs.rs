@@ -11,6 +11,7 @@ use mdshared_app::job::Job;
 use serde_json::{Value, json};
 
 use crate::dialogs::{Dialog, Pending};
+use crate::native_chat_tab::NativeMode;
 use crate::opencode_chat::types::{DraftText, PromptText, SessionTarget};
 use crate::source::Source;
 use crate::state::AppState;
@@ -223,6 +224,8 @@ pub(crate) struct Entry {
     pub(crate) native_history_file: Option<PathBuf>,
     /// Filesystem folder identity (`permission_folder_key`) stored alongside `cwd` for saved grants.
     pub(crate) native_folder_id: Option<String>,
+    /// A native row from before the modes: it opens in Open, which the window then says once.
+    pub(crate) native_upgraded: bool,
 }
 
 type RestoreTarget = (String, String);
@@ -612,6 +615,7 @@ impl Entry {
             native_has_history: None,
             native_history_file: None,
             native_folder_id: None,
+            native_upgraded: false,
         }
     }
 
@@ -659,9 +663,8 @@ impl Entry {
             session,
             endpoint: String::new(),
             model: String::new(),
-            edits: false,
+            mode: NativeMode::NEW_TAB,
             effort: None,
-            auto: false,
             network: false,
         });
         let mut entry = Self::native(cwd.clone(), false, native, Default::default(), 0);
@@ -1117,6 +1120,7 @@ fn decode_with(text: &str, files: &pictures::Files) -> VecDeque<Entry> {
                     native_has_history: None,
                     native_history_file: None,
                     native_folder_id: None,
+                    native_upgraded: false,
                 },
             )
         })();
@@ -1136,14 +1140,20 @@ fn native_of(row: &Value, files: &pictures::Files) -> Option<Entry> {
     let session = row["session"].as_str().filter(|s| crate::native_chat_tab::valid_native_session_id(s))?;
     let text = |key: &str| row[key].as_str().filter(|s| !s.is_empty() && s.len() <= 256).map(str::to_owned);
     let unresolved = row["unresolved"] == true;
+    let saved_mode = row["mode"].as_str();
+    let mode = match saved_mode.map_or(NativeMode::NEW_TAB, NativeMode::from_name) {
+        // Windows requires a fresh choice in this run, even for a row
+        // saved by a different installation that supported a sandbox.
+        NativeMode::Sandbox if cfg!(windows) => NativeMode::Ask,
+        mode => mode,
+    };
     let native = if unresolved {
         crate::native_chat_tab::NativeTab {
             scheduled: None,
             session: session.to_owned(),
             endpoint: text("endpoint").unwrap_or_default(),
             model: text("model").unwrap_or_default(),
-            edits: false,
-            auto: false,
+            mode,
             network: false,
             effort: None,
         }
@@ -1153,11 +1163,8 @@ fn native_of(row: &Value, files: &pictures::Files) -> Option<Entry> {
             session: session.to_owned(),
             endpoint: text("endpoint")?,
             model: text("model")?,
-            edits: row["edits"] == true,
-            // Windows requires a fresh choice in this run, even for a row
-            // saved by a different installation that supported a sandbox.
-            auto: !cfg!(windows) && row["auto"] == true,
-            network: !cfg!(windows) && row["network"] == true,
+            mode,
+            network: mode == NativeMode::Sandbox && row["network"] == true,
             effort: row["effort"]
                 .as_str()
                 .filter(|e| claude_switch_core::config::NATIVE_EFFORTS.contains(e))
@@ -1168,6 +1175,7 @@ fn native_of(row: &Value, files: &pictures::Files) -> Option<Entry> {
         return None;
     }
     let mut entry = Entry::native(cwd, active, native, read_requests(row), offered_of(row));
+    entry.native_upgraded = saved_mode.is_none();
     entry.native_has_history = row["hasHistory"].as_bool().or_else(|| unresolved.then_some(true));
     entry.native_history_file = row["historyFile"].as_str().map(PathBuf::from).filter(|p| p.is_absolute());
     entry.native_folder_id = row["folderId"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
@@ -1218,14 +1226,19 @@ fn encode_with(rows: impl IntoIterator<Item = Entry>, files: &mut pictures::File
                             "model": native.model,
                         })
                     };
+                    // One not opened yet stays as it was, so that what Open changes is still said.
+                    if !row.native_upgraded {
+                        obj["mode"] = json!(native.mode.name());
+                    }
                     if !unresolved {
                         if let Some(s) = &native.scheduled {
                             obj["continueAt"] = json!(s);
                         }
-                        if native.edits {
+                        // As a Switch from before the modes reads them; it asks in Open.
+                        if native.mode == NativeMode::Edits {
                             obj["edits"] = json!(true);
                         }
-                        if !cfg!(windows) && native.auto {
+                        if !cfg!(windows) && native.mode == NativeMode::Sandbox {
                             obj["auto"] = json!(true);
                         }
                         if !cfg!(windows) && native.network {
@@ -1400,6 +1413,7 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             native_has_history: None,
             native_history_file: None,
             native_folder_id: None,
+            native_upgraded: false,
         })
     };
     // The exit's save keeps only verified sessions, with one exception: a tab whose session is
@@ -2093,6 +2107,7 @@ impl AppState {
                     native_has_history: None,
                     native_history_file: None,
                     native_folder_id: None,
+                    native_upgraded: false,
                 })
                 .collect();
         } else if !self.autosave.unread
@@ -2960,8 +2975,9 @@ impl AppState {
         }
         let (draft, unsent) =
             item.opencode_chat.as_ref().map(|chat| (chat.draft.clone(), chat.unsent.clone())).unwrap_or_default();
-        if let Err(reason) = self.restore_native_via_resolver(item.clone(), native, draft, unsent) {
-            self.restore_native_failed(&item, &reason, false);
+        match self.restore_native_via_resolver(item.clone(), native, draft, unsent) {
+            Ok(_) => self.native_open_notice |= item.native_upgraded,
+            Err(reason) => self.restore_native_failed(&item, &reason, false),
         }
     }
 
@@ -3686,10 +3702,46 @@ mod tests {
     fn restoring_a_native_tab_requires_fresh_windows_consent() {
         let row = serde_json::json!({
             "folder": r"C:\project", "active": true, "session": A, "endpoint": "test",
-            "model": "model", "auto": true, "network": true, "edits": true
+            "model": "model", "mode": "sandbox", "auto": true, "network": true
         });
         let tab = native_of(&row, &pictures::Files::new()).unwrap().native.unwrap();
-        assert!(tab.edits && !tab.auto && !tab.network);
+        assert!(tab.mode == NativeMode::Ask && !tab.network);
+    }
+
+    /// A row from before the modes opens in Open and stays as it was until then; one with a mode
+    /// keeps it, and an older Switch reads what it can of it.
+    #[test]
+    fn a_saved_native_tab_moves_to_open_once_and_keeps_a_mode_chosen_since() {
+        let folder = crate::testing::native("C:/project");
+        let row = |extra: Value| {
+            let mut row = json!({"kind": "native", "folder": folder, "active": true, "session": A,
+                "endpoint": "test", "model": "model"});
+            row.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            row
+        };
+        let read = |row: &Value| native_of(row, &pictures::Files::new()).unwrap();
+        let written = |entry: Entry| serde_json::from_str::<Vec<Value>>(&encode([entry])).unwrap().remove(0);
+        for old in [json!({}), json!({"edits": true}), json!({"auto": true, "network": true})] {
+            let entry = read(&row(old));
+            assert!(entry.native_upgraded);
+            let native = entry.native.clone().unwrap();
+            assert!(native.mode == NativeMode::Open && !native.network);
+            let again = written(entry);
+            assert!(again.get("mode").is_none(), "not opened yet: still to be said, {again}");
+            assert!(read(&again).native_upgraded);
+        }
+        for (mode, legacy) in [(NativeMode::Ask, None), (NativeMode::Edits, Some("edits")), (NativeMode::Open, None)] {
+            let entry = read(&row(json!({"mode": mode.name()})));
+            assert!(!entry.native_upgraded);
+            assert_eq!(entry.native.as_ref().unwrap().mode, mode);
+            let again = written(entry);
+            assert_eq!(again["mode"], mode.name());
+            for key in ["edits", "auto"] {
+                assert_eq!(again.get(key).is_some(), legacy == Some(key), "{again}");
+            }
+        }
+        let newer = read(&row(json!({"mode": "reviewed"})));
+        assert!(newer.native.unwrap().mode == NativeMode::Ask && !newer.native_upgraded, "a mode unknown here asks");
     }
 
     #[test]
@@ -3744,6 +3796,7 @@ mod tests {
             native_has_history: None,
             native_history_file: None,
             native_folder_id: None,
+            native_upgraded: false,
         };
         // Through the file and back, as an older build's row without panes too.
         let text = encode([entry.clone()]);
@@ -3802,6 +3855,7 @@ mod tests {
             native_has_history: None,
             native_history_file: None,
             native_folder_id: None,
+            native_upgraded: false,
         };
         app.restore.pending = [entry.clone()].into();
         assert!(!app.restore_tabs_if_always(Instant::now()), "Never reopens nothing by itself");
@@ -3872,6 +3926,7 @@ mod tests {
             native_has_history: None,
             native_history_file: None,
             native_folder_id: None,
+            native_upgraded: false,
         };
         std::fs::write(&file, encode([original.clone()])).unwrap();
         app.restore.load_snapshot(&file).unwrap();
@@ -3920,6 +3975,7 @@ mod tests {
             native_has_history: None,
             native_history_file: None,
             native_folder_id: None,
+            native_upgraded: false,
         };
         let invalid = Entry { id: "--bogus".into(), ..entry.clone() };
         let text = encode([entry.clone(), invalid, entry.clone()]);
@@ -3966,6 +4022,7 @@ mod tests {
             native_has_history: None,
             native_history_file: None,
             native_folder_id: None,
+            native_upgraded: false,
         };
         let text = encode(rows.iter().cloned().chain([claude.clone()]));
         assert!(!text.contains("--prompt") && !text.contains("Goal"), "the prompt is not saved: {text}");
@@ -4148,6 +4205,7 @@ mod tests {
             native_has_history: None,
             native_history_file: None,
             native_folder_id: None,
+            native_upgraded: false,
         };
         std::fs::write(&file, encode([saved.clone()])).unwrap();
         let open = |second: bool| {
@@ -4214,6 +4272,7 @@ mod tests {
             native_has_history: None,
             native_history_file: None,
             native_folder_id: None,
+            native_upgraded: false,
         };
         std::fs::write(&file, encode([first.clone()])).unwrap();
         let open = |tab: bool| {
@@ -4346,6 +4405,7 @@ mod tests {
             native_has_history: None,
             native_history_file: None,
             native_folder_id: None,
+            native_upgraded: false,
         }
     }
 

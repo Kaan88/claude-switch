@@ -59,6 +59,7 @@ fn open_budget_on(
     });
     let mut config = Config::new(format, format!("{}/v1", model.url), Secret::new("k"), id);
     config.max_turns = limit;
+    config.answer_within = Some(claude_switch_agent::ANSWER_WITHIN);
     config.claude_home = None;
     config.cwd = cwd.to_path_buf();
     config.system_prompt = "Test.".into();
@@ -1385,6 +1386,86 @@ fn a_stale_bash_card_cannot_save_a_rule_or_approve_the_command() {
     pane.until("answered", |p| p.status.asks.is_empty() && p.status.run == RunState::Idle);
 }
 
+/// The card says when it gives up, the user's touch starts it again, and once nobody answered the
+/// card is gone, the turn runs on and the conversation says why the call did not run.
+#[test]
+fn a_card_nobody_answers_goes_and_the_conversation_says_so() {
+    let dir = tempfile_dir("unanswered-card");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[
+                Call("b1", "Bash", json!({"command": "echo sample"})),
+                Call("w1", "Write", json!({"file_path": "a.txt", "content": "a"})),
+            ],
+            Tokens::default(),
+        ),
+        answer("Went on without them."),
+    ]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "msg-1", "Echo");
+    pane.until("asked", |p| p.status.asks.len() == 2 && p.status.ask_deadlines.len() == 2);
+    let before = pane.status.ask_deadlines.clone();
+    assert!(before.iter().all(|d| d.at.is_some()), "they came up in an open tab: {before:?}");
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(pane.port.send(Command::KeepAsks));
+    pane.until("kept", |p| p.status.ask_deadlines.iter().zip(&before).all(|(new, old)| new.at > old.at));
+    let session = pane.port.inner.lock().unwrap().session.clone();
+    assert_eq!(session.expire_asks(Instant::now() + claude_switch_agent::ANSWER_WITHIN), 2);
+    pane.until("done", |p| {
+        p.status.run == RunState::Idle
+            && p.kinds().iter().any(|k| matches!(k, ItemKind::Assistant { markdown, .. } if markdown.contains("Went")))
+    });
+    assert!(pane.status.asks.is_empty() && pane.status.ask_deadlines.is_empty());
+    let denied = pane
+        .kinds()
+        .iter()
+        .filter(|k| {
+            matches!(k, ItemKind::Tool { denial: Some(d), state: ToolState::Failed, .. }
+                if d.kind == claude_switch_core::transcript::DenialKind::Unanswered)
+        })
+        .count();
+    assert_eq!(denied, 2);
+    assert!(!dir.join("a.txt").exists());
+}
+
+/// Going over to Open settles the waiting cards, a subagent's too, and leaves the ones it asks for.
+#[test]
+fn open_mode_settles_waiting_cards_of_the_tab_and_its_subagents() {
+    let dir = tempfile_dir("open-settles");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("t1", "Task", json!({"description": "Do", "prompt": "Do it"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&[], &[Call("c1", "Bash", json!({"command": "rm -rf gone"}))], Tokens::default()),
+        answer("Child done."),
+        fake::anthropic_turn(
+            &[],
+            &[Call("e1", "Write", json!({"file_path": ".env", "content": "A=1"}))],
+            Tokens::default(),
+        ),
+        answer("Done."),
+    ]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "msg-1", "Go");
+    pane.until("the subagent asked", |p| p.status.asks.len() == 1);
+    {
+        let inner = pane.port.inner.lock().unwrap();
+        inner.session.rules().write().unwrap().open = true;
+        inner.meter.rules_changed.store(true, std::sync::atomic::Ordering::Release);
+    }
+    pane.until(
+        "the .env card",
+        |p| matches!(&p.status.asks[..], [Ask::Permission(card)] if card.key.id == "e1" && card.subagent.is_none()),
+    );
+    let Ask::Permission(card) = pane.status.asks[0].clone() else { panic!() };
+    assert_eq!(card.message.as_deref(), Some("Writes a .env file."));
+    assert!(pane.port.send(Command::Permission { key: card.key, decision: Decision::Reject, message: None }));
+    pane.until("done", |p| p.status.asks.is_empty() && p.status.run == RunState::Idle);
+}
+
 #[test]
 fn a_dangerous_command_offers_no_always() {
     let dir = tempfile_dir("no-always");
@@ -2257,9 +2338,8 @@ fn limit_tab() -> crate::native_chat_tab::NativeTab {
         session: "ses_test".into(),
         endpoint: "test".into(),
         model: "sonnet".into(),
-        auto: false,
         network: false,
-        edits: false,
+        mode: crate::native_chat_tab::NativeMode::Ask,
         effort: None,
         scheduled: None,
     }

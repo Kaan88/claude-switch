@@ -288,9 +288,8 @@ fn a_native_row_reopens_a_history_without_submission_ids() {
         session: "ses_native_saved".into(),
         endpoint: "Claude".into(),
         model: "sonnet".into(),
-        edits: false,
+        mode: NativeMode::Ask,
         effort: None,
-        auto: false,
         network: false,
     };
     let id = st.open_native_agent_tab(&dir, Some(saved.clone()), None).unwrap();
@@ -313,9 +312,8 @@ fn a_row_whose_endpoint_is_gone_says_so() {
         session: "ses_x".into(),
         endpoint: "Removed".into(),
         model: "m".into(),
-        edits: false,
+        mode: NativeMode::Ask,
         effort: None,
-        auto: false,
         network: false,
     };
     let why = st.open_native_agent_tab(&dir, Some(saved), None).unwrap_err();
@@ -652,6 +650,8 @@ fn tab_with_unsaved_result_then(replies: Vec<fake::Reply>) -> (AppState, u64, Pa
     );
     let provider = crate::opencode_chat::new_session_id();
     let (mut st, id, path) = tab_with_endpoint("flush", Endpoint { name: provider.clone(), ..endpoint(&model.url) });
+    st.set_native_mode(id, NativeMode::Ask);
+    st.set_native_mode(id, NativeMode::Ask);
     let session = st.native_session(id).unwrap();
     session.send("Run the command.");
     wait(&mut st, "the permission request", |_| session.is_asking());
@@ -782,6 +782,8 @@ fn a_summary_after_a_changed_key_gets_the_outside_evidence_only() {
     // SAFETY: only this test's endpoint reads this variable.
     unsafe { std::env::set_var(VAR, "first-fixture-key") };
     let (mut st, id, _path) = tab_with_endpoint("changed-key", on);
+    st.set_native_mode(id, NativeMode::Ask);
+    st.set_native_mode(id, NativeMode::Ask);
     let session = st.native_session(id).unwrap();
     session.send("Run the command.");
     // Polled here and drained, not through the pane: a pane that handles the turn's end would
@@ -1014,6 +1016,8 @@ fn a_question_marks_the_tab_and_its_seen_mark_is_kept_over_a_restart() {
         Tokens::default(),
     )]);
     let (mut st, id, _) = tab_with_history("asks", &model);
+    st.set_native_mode(id, NativeMode::Ask);
+    st.set_native_mode(id, NativeMode::Ask);
     // A turn that stops at a question, written to the tab's history file.
     {
         let s = live_session(&st, id);
@@ -1061,8 +1065,11 @@ fn all_tools_menu_starts_off_and_explains_unsandboxed_rights() {
     let dir = folder("all-tools-menu");
     let id = st.open_native_agent_tab(&dir, None, None).unwrap();
     let items = st.native_tab_menu_items(id);
-    let switch = items.iter().find(|i| i.id == NATIVE_ALL_TOOLS).expect("all-tools menu switch");
-    assert!(!switch.checked, "Allow all tools switch must start off by default");
+    assert!(items.iter().all(|i| i.id != NATIVE_ALL_TOOLS), "the modes took the switch's place");
+    // A rule saved before the modes holds until it is switched off here.
+    st.toggle_native_all_tools(id);
+    let items = st.native_tab_menu_items(id);
+    assert!(items.iter().any(|i| i.id == NATIVE_ALL_TOOLS && i.checked));
     let text = items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>().join(" ");
     assert!(text.contains("with your rights and without a sandbox"), "missing rights/sandbox warning: {text}");
     assert!(text.contains("a help, not a wall"), "missing command-check disclaimer: {text}");
@@ -1089,6 +1096,9 @@ fn auto_mode_menu_updates_all_tools_wording_and_uses_unique_note_ids() {
         assert!(move_rows[0].enabled && move_rows[0].label.contains("another folder"));
     };
 
+    st.set_native_mode(id, NativeMode::Ask);
+    st.toggle_native_all_tools(id);
+
     // With auto mode off, the "without a sandbox" note is shown and every ID is unique.
     let off_items = st.native_tab_menu_items(id);
     assert_unique_ids(&off_items);
@@ -1096,7 +1106,7 @@ fn auto_mode_menu_updates_all_tools_wording_and_uses_unique_note_ids() {
     assert!(off_text.contains("without a sandbox"), "expected unsandboxed note while auto mode is off: {off_text}");
 
     // With auto mode on, the "without a sandbox" explanation must not appear, and every ID stays unique.
-    st.toggle_native_auto(id);
+    st.set_native_mode(id, NativeMode::Sandbox);
     finish_auto_check(&mut st);
     let on_items = st.native_tab_menu_items(id);
     assert_unique_ids(&on_items);
@@ -1111,6 +1121,110 @@ fn auto_mode_menu_updates_all_tools_wording_and_uses_unique_note_ids() {
     );
 }
 
+/// One mode at a time, Open to begin with; the choice is in the tab's row and goes along to its
+/// worktree tabs.
+#[test]
+fn a_native_tab_has_one_mode_and_keeps_it() {
+    let model = FakeModel::start(Vec::new());
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    let dir = folder("one-mode");
+    let id = st.open_native_agent_tab(&dir, None, None).unwrap();
+    let mode = |st: &AppState, id: u64| st.tabs.get(id).unwrap().native.as_ref().unwrap().mode;
+    let checked = |st: &AppState| -> Vec<u32> {
+        st.native_tab_menu_items(id).iter().filter(|i| i.checked).map(|i| i.id).collect()
+    };
+    assert_eq!((mode(&st, id), checked(&st)), (NativeMode::Open, vec![NATIVE_OPEN]));
+    let text = st.native_tab_menu_items(id).iter().map(|i| i.label.clone()).collect::<Vec<_>>().join(" ");
+    assert!(text.contains("Deletes and force pushes too") && !text.contains("Reviewed"), "{text}");
+    let live = |st: &AppState| {
+        let rules = st.native_lives[&id].rules.read().unwrap().clone();
+        (rules.open, rules.folder_edits, rules.auto)
+    };
+    assert_eq!(live(&st), (true, false, false));
+    for (item, to, rules) in [
+        (NATIVE_ASK, NativeMode::Ask, (false, false, false)),
+        (NATIVE_EDITS, NativeMode::Edits, (false, true, false)),
+        (NATIVE_OPEN, NativeMode::Open, (true, false, false)),
+        (NATIVE_ASK, NativeMode::Ask, (false, false, false)),
+    ] {
+        st.tab_menu_chosen(Instant::now(), id, item);
+        assert_eq!((mode(&st, id), checked(&st), live(&st)), (to, vec![item], rules));
+    }
+    let text = crate::resume_tabs::saved_text(&st.tabs);
+    assert_eq!(crate::resume_tabs::native_rows(&text)[0].2.mode, NativeMode::Ask, "{text}");
+
+    std::fs::create_dir_all(dir.join(".claude/worktrees/w1")).unwrap();
+    st.start_native_worktree(id, "w1").unwrap();
+    let worktree = st.tabs.active.unwrap();
+    assert!(worktree != id && mode(&st, worktree) == NativeMode::Ask);
+}
+
+/// Saved tabs from before the modes: the window says once that they run unasked now.
+#[test]
+fn saved_tabs_from_before_the_modes_open_in_open_and_say_so_once() {
+    let model = FakeModel::start(Vec::new());
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    let dir = folder("mode-upgrade");
+    let id = st.open_native_agent_tab(&dir, None, None).unwrap();
+    st.set_native_mode(id, NativeMode::Edits);
+    let saved = crate::resume_tabs::saved_text(&st.tabs);
+    let old = saved.replace(r#""mode":"edits""#, r#""older":true"#);
+    assert_ne!(old, saved);
+    st.close_tab_now(id);
+
+    let restore = |st: &mut AppState, text: &str| {
+        crate::resume_tabs::restore_native_rows(st, text);
+        st.check_native_points(Instant::now());
+        let tab = st.tabs.list.iter().find(|t| t.native.is_some()).expect("restored");
+        (tab.id, tab.native.as_ref().unwrap().mode)
+    };
+    let (id, mode) = restore(&mut st, &old);
+    assert_eq!(mode, NativeMode::Open);
+    let said = st.info.take().expect("the notice").message().to_string();
+    assert!(said.contains("deletes and force pushes") && said.contains("pick Ask"), "{said}");
+    st.check_native_points(Instant::now());
+    assert!(st.info.is_none(), "said once");
+    st.set_native_mode(id, NativeMode::Ask);
+    let saved = crate::resume_tabs::saved_text(&st.tabs);
+    st.close_tab_now(id);
+    let (_, mode) = restore(&mut st, &saved);
+    assert_eq!(mode, NativeMode::Ask, "the user's choice stays");
+    assert!(st.info.is_none());
+}
+
+#[test]
+#[ignore = "writes offscreen pictures of a native tab's mode menu and the notice"]
+fn native_mode_shots() {
+    use crate::view::chat::readme_shots::{Size, settled_at, window};
+    let dir = std::env::var_os("OC_PANELS_SHOTS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("claude-switch-opencode-panels-shots"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let project = folder("mode-shots");
+    for (theme, dark) in [("dark", true), ("light", false)] {
+        for (size, width) in [("wide", 1280.), ("narrow", 640.)] {
+            let mut st = window(dark);
+            st.config.native_agent.endpoints = vec![endpoint("http://127.0.0.1:9")];
+            let id = st.open_native_agent_tab(&project, None, None).unwrap();
+            let size_of = Size { w: width, h: 900., scale: 1. };
+            st.tab_menu(id, mdshared_ui::gfx::Rect::new(300., 40., 30., 30.));
+            let mut bmp = settled_at(&mut st, Instant::now(), size_of);
+            let pal = *st.pal();
+            let mut gfx = mdshared_ui::gfx::Gfx::new();
+            let (_, menu) = st.menu.as_mut().unwrap();
+            menu.draw(&mut mdshared_ui::gfx::Painter::new(&mut bmp, &mut gfx, 1.), &pal, width, 900.);
+            bmp.write_png(&dir.join(format!("native-mode-menu-{theme}-{size}.png"))).unwrap();
+            st.menu = None;
+            st.native_open_notice = true;
+            st.say_open_mode();
+            let bmp = settled_at(&mut st, Instant::now(), size_of);
+            bmp.write_png(&dir.join(format!("native-mode-notice-{theme}-{size}.png"))).unwrap();
+        }
+    }
+}
+
 #[test]
 fn native_switch_resumes_the_waiting_call_and_covers_the_next_call() {
     let call = |id, command: &str| {
@@ -1122,6 +1236,8 @@ fn native_switch_resumes_the_waiting_call_and_covers_the_next_call() {
         fake::anthropic_turn(&["Done."], &[], Tokens::default()),
     ]);
     let (mut st, id, _) = tab_with_history("live-rules", &model);
+    st.set_native_mode(id, NativeMode::Ask);
+    st.set_native_mode(id, NativeMode::Ask);
     let session = live_session(&st, id);
     std::fs::create_dir_all(session.cwd().join("sub")).unwrap();
     session.send("Run the two commands");
@@ -1149,6 +1265,10 @@ fn always_is_kept_for_the_folder_and_reaches_its_other_tabs() {
     let dir = folder("always");
     let a = st.open_native_agent_tab(&dir, None, None).unwrap();
     let b = st.open_native_agent_tab(&dir, None, None).unwrap();
+    st.set_native_mode(a, NativeMode::Ask);
+    st.set_native_mode(b, NativeMode::Ask);
+    st.set_native_mode(a, NativeMode::Ask);
+    st.set_native_mode(b, NativeMode::Ask);
     assert_ne!(a, b);
     let build = serde_json::json!({"command": "cargo build --release"});
     let allows = |st: &AppState, id: u64, name: &str, input: &serde_json::Value| {
@@ -1175,6 +1295,8 @@ fn always_is_kept_for_the_folder_and_reaches_its_other_tabs() {
     assert!(allows(&st, b, "Bash", &build), "the other tab in the folder has it");
     let elsewhere = folder("always-elsewhere");
     let c = st.open_native_agent_tab(&elsewhere, None, None).unwrap();
+    st.set_native_mode(c, NativeMode::Ask);
+    st.set_native_mode(c, NativeMode::Ask);
     assert!(!st.native_lives[&c].rules.read().unwrap().allows(&elsewhere, Shell::here(), "Bash", &build));
 
     let tool = "mcp__browse__click";
@@ -1190,11 +1312,11 @@ fn always_is_kept_for_the_folder_and_reaches_its_other_tabs() {
 
     // The tab's switch: edits inside the folder, this tab only, kept with its row.
     let edit = serde_json::json!({"file_path": "notes.md"});
-    st.toggle_native_edits(a);
+    st.set_native_mode(a, NativeMode::Edits);
     assert!(allows(&st, a, "Write", &edit) && !allows(&st, b, "Write", &edit));
     let text = crate::resume_tabs::saved_text(&st.tabs);
     assert!(text.contains(r#""edits":true"#), "{text}");
-    assert!(crate::resume_tabs::native_rows(&text).iter().any(|(_, _, n)| n.edits));
+    assert!(crate::resume_tabs::native_rows(&text).iter().any(|(_, _, n)| n.mode == NativeMode::Edits));
 
     // A rule removed in Settings leaves the open tabs at once.
     st.config.native_agent.rules.clear();
@@ -1209,7 +1331,7 @@ fn always_is_kept_for_the_folder_and_reaches_its_other_tabs() {
         );
         let anything = serde_json::json!({"command": "make test"});
         assert!(!allows(&st, b, "Bash", &anything));
-        st.toggle_native_auto(b);
+        st.set_native_mode(b, NativeMode::Sandbox);
         finish_auto_check(&mut st);
         st.toggle_native_network(b);
         assert!(allows(&st, b, "Bash", &anything) && !allows(&st, a, "Bash", &anything));
@@ -1219,10 +1341,10 @@ fn always_is_kept_for_the_folder_and_reaches_its_other_tabs() {
         let text = crate::resume_tabs::saved_text(&st.tabs);
         let rows = crate::resume_tabs::native_rows(&text);
         if cfg!(windows) {
-            assert!(rows.iter().all(|(_, _, n)| !n.auto && !n.network));
+            assert!(rows.iter().all(|(_, _, n)| n.mode != NativeMode::Sandbox && !n.network));
         } else {
             assert!(text.contains(r#""auto":true"#) && text.contains(r#""network":true"#), "{text}");
-            assert!(rows.iter().any(|(_, _, n)| n.auto && n.network));
+            assert!(rows.iter().any(|(_, _, n)| n.mode == NativeMode::Sandbox && n.network));
         }
     }
 }
@@ -1336,8 +1458,7 @@ fn held_open_with(fake: FakeModel, fail_first: bool, handover: bool, restore: Op
         endpoint: endpoint.name.clone(),
         model: "sonnet".into(),
         effort: None,
-        edits: false,
-        auto: false,
+        mode: NativeMode::Ask,
         network: false,
     };
     let model = ModelRef { provider: native.endpoint.clone(), id: native.model.clone(), variant: None };
@@ -1671,8 +1792,7 @@ fn restored_held_messages_survive_model_pick_while_reopened_tab_connects() {
         endpoint: ep.name.clone(),
         model: "sonnet".into(),
         effort: None,
-        edits: false,
-        auto: false,
+        mode: NativeMode::Ask,
         network: false,
     };
     let restored =
@@ -1784,8 +1904,7 @@ fn a_model_picked_while_a_handover_tab_opens_takes_its_first_message_with_its_ow
         endpoint: a_name.clone(),
         model: "sonnet".into(),
         effort: None,
-        edits: false,
-        auto: false,
+        mode: NativeMode::Ask,
         network: false,
     };
     let model = ModelRef { provider: a_name.clone(), id: "sonnet".into(), variant: None };
@@ -2106,9 +2225,8 @@ fn the_sessions_picker_opens_a_saved_session_or_a_new_one_in_a_tab_of_its_own() 
     let (mut st, id, _file) = tab_with_history("picker", &model);
     let native = st.tabs.get(id).unwrap().native.clone().unwrap();
     let folder = st.tabs.get(id).unwrap().folder.clone().unwrap();
-    st.toggle_native_edits(id);
-    let edits = st.tabs.get(id).unwrap().native.as_ref().unwrap().edits;
-    assert!(edits);
+    st.set_native_mode(id, NativeMode::Edits);
+    assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().mode, NativeMode::Edits);
 
     // New session: same endpoint, model and switch, its own id and tab.
     let before = st.tabs.list.len();
@@ -2116,7 +2234,7 @@ fn the_sessions_picker_opens_a_saved_session_or_a_new_one_in_a_tab_of_its_own() 
     assert_eq!(st.tabs.list.len(), before + 1);
     let fresh = st.tabs.list.last().unwrap().native.clone().unwrap();
     assert_ne!(fresh.session, native.session);
-    assert_eq!((fresh.endpoint.as_str(), fresh.model.as_str(), fresh.edits), ("Claude", "sonnet", true));
+    assert_eq!((fresh.endpoint.as_str(), fresh.model.as_str(), fresh.mode), ("Claude", "sonnet", NativeMode::Edits));
 
     // A saved one: a session written in the folder earlier opens in its tab.
     let roots = match &st.source {
@@ -2386,9 +2504,8 @@ fn a_tab_reads_the_global_file_chosen_in_settings_and_tells_of_a_long_one_once()
         session: session.into(),
         endpoint: "Claude".into(),
         model: "sonnet".into(),
-        edits: false,
+        mode: NativeMode::Ask,
         effort: None,
-        auto: false,
         network: false,
     };
     // How often the session's file says the notice about Claude's file was shown.
@@ -3111,6 +3228,8 @@ fn a_worker_keeps_its_bridge_through_the_window_handover() {
             ..Default::default()
         });
         let id = st.open_native_agent_tab(&dir, None, None).unwrap();
+        st.set_native_mode(id, NativeMode::Ask);
+        st.set_native_mode(id, NativeMode::Ask);
         opened(&mut st, id);
         let old = st.native_session(id).unwrap();
         old.send("Start.");
@@ -3216,16 +3335,16 @@ fn disabling_auto_mode_resets_network_permission_and_demo_fork_shares_rules() {
     let id = st.open_native_agent_tab(&dir, None, None).unwrap();
 
     // F08: turning auto off must also turn network off, and re-enabling auto starts with network off.
-    st.toggle_native_auto(id);
+    st.set_native_mode(id, NativeMode::Sandbox);
     finish_auto_check(&mut st);
     st.toggle_native_network(id);
-    assert!(st.tabs.get(id).unwrap().native.as_ref().unwrap().auto);
+    assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().mode, NativeMode::Sandbox);
     assert!(st.tabs.get(id).unwrap().native.as_ref().unwrap().network);
     assert!(st.native_lives[&id].rules.read().unwrap().auto_network);
 
-    st.toggle_native_auto(id);
+    st.set_native_mode(id, NativeMode::Ask);
     let native = st.tabs.get(id).unwrap().native.as_ref().unwrap();
-    assert!(!native.auto && !native.network, "disabling auto must reset network");
+    assert!(native.mode == NativeMode::Ask && !native.network, "disabling auto must reset network");
     assert!(!st.native_lives[&id].rules.read().unwrap().auto_network);
 
     // Network cannot be toggled on while auto mode is off.
@@ -3233,9 +3352,9 @@ fn disabling_auto_mode_resets_network_permission_and_demo_fork_shares_rules() {
     assert!(!st.tabs.get(id).unwrap().native.as_ref().unwrap().network);
 
     // Re-enabling auto starts with network off.
-    st.toggle_native_auto(id);
+    st.set_native_mode(id, NativeMode::Sandbox);
     finish_auto_check(&mut st);
-    assert!(st.tabs.get(id).unwrap().native.as_ref().unwrap().auto);
+    assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().mode, NativeMode::Sandbox);
     assert!(!st.tabs.get(id).unwrap().native.as_ref().unwrap().network);
 
     // F09: demo fork shares the exact same LiveRules Arc with its installed session.
@@ -3252,7 +3371,7 @@ fn disabling_auto_mode_resets_network_permission_and_demo_fork_shares_rules() {
         Arc::ptr_eq(&st.native_lives[&forked_id].rules, forked_session.rules()),
         "demo fork Live.rules must point to the installed session's rules"
     );
-    st.toggle_native_edits(forked_id);
+    st.set_native_mode(forked_id, NativeMode::Edits);
     assert!(forked_session.rules().read().unwrap().folder_edits);
 }
 
@@ -3303,9 +3422,9 @@ fn outside_sandbox_rules_save_separately_sync_across_tabs_and_remove_cleanly() {
     let dir = folder("outside-rules-tab");
     let a = st.open_native_agent_tab(&dir, None, None).unwrap();
     let b = st.open_native_agent_tab(&dir, None, None).unwrap();
-    st.toggle_native_auto(a);
+    st.set_native_mode(a, NativeMode::Sandbox);
     finish_auto_check(&mut st);
-    st.toggle_native_auto(b);
+    st.set_native_mode(b, NativeMode::Sandbox);
     finish_auto_check(&mut st);
 
     let win_ci = serde_json::json!({"command": "windows-ci --wait test", "outside_sandbox": true});
@@ -3354,23 +3473,28 @@ fn auto_mode_folder_preflight_runs_on_worker_and_discards_stale_folder_result() 
     let id = st.open_native_agent_tab(&dir1, None, None).unwrap();
 
     // Toggling auto ON starts a worker job rather than flipping synchronously on the UI thread.
-    st.toggle_native_auto(id);
+    st.set_native_mode(id, NativeMode::Sandbox);
     assert!(st.native_page.auto_check.is_some(), "auto_check must run asynchronously on a worker (B7)");
-    assert!(!st.tabs.get(id).unwrap().native.as_ref().unwrap().auto, "must not flip before worker finishes");
+    assert_ne!(
+        st.tabs.get(id).unwrap().native.as_ref().unwrap().mode,
+        NativeMode::Sandbox,
+        "must not flip before worker finishes"
+    );
 
     // Mutate the tab's folder while the worker is in flight -> stale result must be discarded!
     st.tabs.get_mut(id).unwrap().folder = Some(dir2.clone());
     finish_auto_check(&mut st);
-    assert!(
-        !st.tabs.get(id).unwrap().native.as_ref().unwrap().auto,
+    assert_ne!(
+        st.tabs.get(id).unwrap().native.as_ref().unwrap().mode,
+        NativeMode::Sandbox,
         "stale preflight result for old folder must not enable auto mode on new folder (B7)"
     );
 
     // Re-toggling on the current folder enables auto mode once the worker finishes.
-    st.toggle_native_auto(id);
+    st.set_native_mode(id, NativeMode::Sandbox);
     assert!(st.native_page.auto_check.is_some());
     finish_auto_check(&mut st);
-    assert!(st.tabs.get(id).unwrap().native.as_ref().unwrap().auto);
+    assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().mode, NativeMode::Sandbox);
 }
 
 #[test]

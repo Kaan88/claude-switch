@@ -620,6 +620,14 @@ impl Ask {
     }
 }
 
+/// When a card settles itself for want of an answer; `None` until the tab is first shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AskDeadline {
+    pub session: String,
+    pub id: String,
+    pub at: Option<std::time::Instant>,
+}
+
 /// One root session in the current project, with the server's millisecond timestamp.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionSummary {
@@ -701,6 +709,8 @@ pub struct Status {
     pub(crate) native_switch_waiting: bool,
     /// A requested handover is waiting for running subagents to finish.
     pub(crate) native_handover_waiting: bool,
+    /// The cards that give up when nobody answers (native agent).
+    pub(crate) ask_deadlines: Vec<AskDeadline>,
     /// Unfinished answer and reasoning parts in the visible transcript.
     pub streaming: Vec<ItemId>,
     pub link: LinkState,
@@ -883,6 +893,11 @@ pub enum Command {
     StartServer,
     /// Explicitly refresh the latest-turn diff list.
     RefreshDiff,
+    /// The tab with its cards is on screen: ones that came back with the conversation start their
+    /// time (native agent).
+    AsksShown,
+    /// The user is at a card (types, picks, scrolls): every card starts its time again (native agent).
+    KeepAsks,
     /// Explicitly refresh the MCP server roster.
     RefreshMcp,
     /// Explicitly refresh the Magic Context sidebar snapshot.

@@ -920,9 +920,8 @@ fn run_sequence_inner(
         session: format!("ses_rand_{seq_idx}_{}", rng.next_u64() & 0xffff),
         endpoint: pool.a_name.clone(),
         model: "sonnet".into(),
-        edits: false,
+        mode: crate::native_chat_tab::NativeMode::Ask,
         effort: None,
-        auto: false,
         network: false,
     };
     let mut id = st.open_native_agent_tab(&dir, Some(initial_tab), None).unwrap();

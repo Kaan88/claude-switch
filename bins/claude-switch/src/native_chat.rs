@@ -22,9 +22,10 @@ use crate::opencode_chat::panels::{
     McpServer, McpStatus, Shell, TodoItem, TodoStatus,
 };
 use crate::opencode_chat::types::{
-    Activity, Ask, AskKey, Choice, Command, CommandInfo, Decision, Field, FieldKind, FormAsk, LinkState, ModelInfo,
-    ModelRef, NativeScope, Outgoing, PermissionAsk, Port, PromptText, RevertBusy, RevertFile, RevertInfo, RunState,
-    SendState, SessionCheck, SessionList, SessionSummary, SessionTarget, Status, Step, StepKind, Unsent, Update,
+    Activity, Ask, AskDeadline, AskKey, Choice, Command, CommandInfo, Decision, Field, FieldKind, FormAsk, LinkState,
+    ModelInfo, ModelRef, NativeScope, Outgoing, PermissionAsk, Port, PromptText, RevertBusy, RevertFile, RevertInfo,
+    RunState, SendState, SessionCheck, SessionList, SessionSummary, SessionTarget, Status, Step, StepKind, Unsent,
+    Update,
 };
 use claude_switch_agent::commands::CustomCommand;
 use claude_switch_agent::subagents::ChildState as SubState;
@@ -1357,6 +1358,8 @@ impl Inner {
     }
 
     fn remove_answered(&mut self, session: &str, id: &str) {
+        // The user is here: the cards behind this one come up with their whole time.
+        self.asking_sessions(|s| s.keep_asks(std::time::Instant::now()));
         let n = self.status.answers.processed;
         self.status.answers.succeeded.push_back(n);
         while self.status.answers.succeeded.len() > 64 {
@@ -1691,6 +1694,8 @@ impl Inner {
                 }
             }
             Command::RefreshDiff => self.turn_diff(),
+            Command::AsksShown => self.asking_sessions(|s| s.asks_shown(std::time::Instant::now())),
+            Command::KeepAsks => self.asking_sessions(|s| s.keep_asks(std::time::Instant::now())),
             // Nothing to retry, start or refresh.
             _ => {}
         }
@@ -1793,6 +1798,10 @@ impl Inner {
                 self.forms.retain(|k, _| k.session != parent || k.id != id);
                 if self.status.asks.len() != before_asks || self.forms.len() != before_forms {
                     self.status_changed = true;
+                    // Settled without this side (nobody answered in time): the turn goes on.
+                    if self.session.is_running() && !self.session.is_asking() {
+                        self.start_turn();
+                    }
                 }
             }
             Event::Taken(id) => {
@@ -2110,6 +2119,46 @@ impl Inner {
         }
     }
 
+    /// Runs `f` on each session that has a card up: the tab's and its subagents'.
+    fn asking_sessions(&self, f: impl Fn(&Session)) {
+        let ids: std::collections::BTreeSet<_> = self.status.asks.iter().map(Ask::session).collect();
+        for id in ids {
+            if id == self.session.id() {
+                f(&self.session);
+            } else if let Some(child) = self.session.child(id) {
+                f(&child);
+            }
+        }
+    }
+
+    /// When each card gives up, for the card to say.
+    fn refresh_ask_deadlines(&mut self) {
+        let deadlines: Vec<AskDeadline> = self
+            .status
+            .asks
+            .iter()
+            .filter_map(|ask| {
+                let by = if ask.session() == self.session.id() {
+                    self.session.answer_by(ask.id())
+                } else {
+                    self.session.child(ask.session())?.answer_by(ask.id())
+                }?;
+                Some(AskDeadline {
+                    session: ask.session().to_owned(),
+                    id: ask.id().to_owned(),
+                    at: match by {
+                        claude_switch_agent::AnswerBy::At(at) => Some(at),
+                        claude_switch_agent::AnswerBy::OnceShown => None,
+                    },
+                })
+            })
+            .collect();
+        if self.status.ask_deadlines != deadlines {
+            self.status.ask_deadlines = deadlines;
+            self.status_changed = true;
+        }
+    }
+
     fn drain(&mut self) -> Vec<Update> {
         let revision = self.session.mask_revision();
         if revision != self.mask_revision {
@@ -2213,6 +2262,7 @@ impl Inner {
             }
         }
         self.refresh_bash_asks();
+        self.refresh_ask_deadlines();
         let writer = std::mem::take(&mut *self.meter.writer.lock().unwrap());
         if writer != Default::default() {
             let ctx = &mut self.status.panels.context;
@@ -3020,7 +3070,19 @@ fn item(s: &Shown, running: bool) -> Item {
                 pictures: Vec::new(),
                 subagent: None,
                 card,
-                denial: None,
+                denial: result
+                    .as_ref()
+                    .filter(|(_, failed)| *failed)
+                    .and_then(|(text, _)| claude_switch_agent::was_unanswered(text))
+                    .map(|question| {
+                        let reason = if question { "The agent chose by itself." } else { "The call was not made." };
+                        Box::new(claude_switch_core::transcript::Denial {
+                            kind: claude_switch_core::transcript::DenialKind::Unanswered,
+                            before_run: Some(true),
+                            reason: reason.into(),
+                            rule_source: None,
+                        })
+                    }),
             }
         }
     };

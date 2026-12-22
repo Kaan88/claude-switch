@@ -8,6 +8,8 @@ pub(crate) mod worktree;
 
 mod goals;
 mod limits;
+pub(crate) mod mode;
+pub use mode::NativeMode;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -220,13 +222,11 @@ pub struct NativeTab {
     /// The endpoint's name in Settings › Native agent.
     pub endpoint: String,
     pub model: String,
-    /// Write and Edit run without asking anywhere inside the tab's folder (decision E3).
-    pub edits: bool,
+    /// What runs without asking.
+    pub mode: NativeMode,
     /// The effort level picked in the model picker (`low` ... `max`); `None`: provider default.
     pub effort: Option<String>,
-    /// Auto mode (decision E11): commands run unasked in the sandbox.
-    pub auto: bool,
-    /// The network is on in auto mode's sandbox.
+    /// The network is on in Sandbox mode's sandbox.
     pub network: bool,
 }
 
@@ -383,8 +383,11 @@ impl AppState {
         private_folders: &[PathBuf],
     ) -> (claude_switch_agent::rules::Rules, Vec<String>) {
         let (commands, paths) = native_agent.rules_for(folder);
-        let (mut rules, mut uncertain) =
-            claude_switch_agent::rules::Rules::new_checked_with_kind(&commands, &paths, native.edits);
+        let (mut rules, mut uncertain) = claude_switch_agent::rules::Rules::new_checked_with_kind(
+            &commands,
+            &paths,
+            native.mode == NativeMode::Edits,
+        );
         for prefix in native_agent.outside_sandbox_rules_for(folder) {
             rules.add_outside_command(&prefix);
         }
@@ -439,7 +442,8 @@ impl AppState {
                 _ => {}
             }
         }
-        rules.auto = native.auto
+        rules.open = native.mode == NativeMode::Open;
+        rules.auto = native.mode == NativeMode::Sandbox
             && matches!(
                 claude_switch_agent::sandbox::cached_availability(),
                 claude_switch_agent::sandbox::Availability::Ready
@@ -1265,23 +1269,10 @@ impl AppState {
         }
     }
 
-    /// The tab's auto mode: commands run unasked in the sandbox (decision E11).
+    /// Sandbox mode: commands run unasked in the sandbox (decision E11).
     /// Both the one-time availability check and the project folder preflight run on a worker
     /// thread tied to `(tab_id, folder, generation)` so the window never blocks (B7).
-    pub(crate) fn toggle_native_auto(&mut self, id: u64) {
-        let already_on = self.tabs.get(id).and_then(|t| t.native.as_ref()).is_some_and(|n| n.auto);
-        if already_on {
-            self.native_page.auto_check_generation = self.native_page.auto_check_generation.wrapping_add(1);
-            self.native_page.auto_check = None;
-            if let Some(native) = self.tabs.get_mut(id).and_then(|t| t.native.as_mut()) {
-                native.auto = false;
-                native.network = false;
-            }
-            self.sync_native_rules();
-            self.opencode_chat_wake()();
-            self.autosave_soon(Instant::now());
-            return;
-        }
+    fn check_native_sandbox(&mut self, id: u64) {
         if let claude_switch_agent::sandbox::Availability::Unavailable(why) =
             claude_switch_agent::sandbox::cached_availability()
         {
@@ -1326,10 +1317,10 @@ impl AppState {
         }
     }
 
-    /// Whether auto mode's sandbox lets commands use the network.
+    /// Whether Sandbox mode lets commands use the network.
     pub(crate) fn toggle_native_network(&mut self, id: u64) {
         let Some(native) = self.tabs.get_mut(id).and_then(|t| t.native.as_mut()) else { return };
-        if !native.auto {
+        if native.mode != NativeMode::Sandbox {
             native.network = false;
             return;
         }
@@ -1383,14 +1374,6 @@ impl AppState {
         });
         self.save_config();
         self.sync_native_rules();
-    }
-
-    /// The tab's switch for edits inside its folder.
-    pub(crate) fn toggle_native_edits(&mut self, id: u64) {
-        let Some(native) = self.tabs.get_mut(id).and_then(|t| t.native.as_mut()) else { return };
-        native.edits = !native.edits;
-        self.sync_native_rules();
-        self.autosave_soon(Instant::now());
     }
 
     /// "New native agent tab…": the folder picker, or Settings › Native agent when no endpoint
@@ -1479,9 +1462,8 @@ impl AppState {
                     session: crate::opencode_chat::new_session_id(),
                     endpoint,
                     model,
-                    edits: false,
+                    mode: NativeMode::NEW_TAB,
                     effort: None,
-                    auto: false,
                     network: false,
                 }
             }
@@ -1536,9 +1518,8 @@ impl AppState {
             session: new_id.clone(),
             endpoint,
             model,
-            edits: false,
+            mode: NativeMode::NEW_TAB,
             effort: None,
-            auto: false,
             network: false,
         };
         let effective_cwd = self.effective_native_folder(&session.id, &session.cwd);
@@ -2704,14 +2685,12 @@ impl AppState {
                         session: session_id,
                         endpoint: r.endpoint.clone(),
                         model: r.model.clone(),
-                        edits: false,
+                        mode: NativeMode::NEW_TAB,
                         effort: None,
-                        auto: false,
                         network: false,
                     });
                     if !r.keep_folder_grants {
-                        nat.edits = false;
-                        nat.auto = false;
+                        nat.mode = nat.mode.in_another_folder();
                         nat.network = false;
                     }
                     nat.endpoint = r.endpoint;
@@ -2740,8 +2719,7 @@ impl AppState {
                     if let Some(t) = tpl.as_mut()
                         && !keep_folder_grants
                     {
-                        t.edits = false;
-                        t.auto = false;
+                        t.mode = t.mode.in_another_folder();
                         t.network = false;
                     }
                     let title = self
@@ -2873,14 +2851,12 @@ impl AppState {
                 session: worker_session_id.clone(),
                 endpoint: resolved.endpoint.clone(),
                 model: resolved.model.clone(),
-                edits: false,
+                mode: NativeMode::NEW_TAB,
                 effort: None,
-                auto: false,
                 network: false,
             });
             if !resolved.keep_folder_grants {
-                nat.edits = false;
-                nat.auto = false;
+                nat.mode = nat.mode.in_another_folder();
                 nat.network = false;
             }
             nat.endpoint = resolved.endpoint.clone();
@@ -2904,6 +2880,7 @@ impl AppState {
             let (built_rules, uncertain_rules) =
                 Self::build_native_rules_from(&native_agent_cfg, &resolved.folder, &nat, &private_folders);
             config.rules = built_rules.shared();
+            config.answer_within = Some(claude_switch_agent::ANSWER_WITHIN);
             config.shell_env_remove = env_remove;
             config.private_folders = private_folders.clone();
             config.claude_home = Some(roots.home.clone());
@@ -3220,14 +3197,12 @@ impl AppState {
                     session: session_id.clone(),
                     endpoint: resolved.endpoint.clone(),
                     model: resolved.model.clone(),
-                    edits: false,
+                    mode: NativeMode::NEW_TAB,
                     effort: None,
-                    auto: false,
                     network: false,
                 });
                 if !resolved.keep_folder_grants {
-                    native.edits = false;
-                    native.auto = false;
+                    native.mode = native.mode.in_another_folder();
                     native.network = false;
                 }
                 native.endpoint = resolved.endpoint.clone();
@@ -3358,8 +3333,7 @@ impl AppState {
                 if let Some(t) = tpl.as_mut()
                     && !keep_folder_grants
                 {
-                    t.edits = false;
-                    t.auto = false;
+                    t.mode = t.mode.in_another_folder();
                     t.network = false;
                 }
                 let title = self
@@ -3975,6 +3949,7 @@ impl AppState {
         }
         let (built_rules, uncertain_rules) = self.native_rules_checked(folder, native);
         config.rules = built_rules.shared();
+        config.answer_within = Some(claude_switch_agent::ANSWER_WITHIN);
         self.note_disabled_uncertain_rules(folder, uncertain_rules);
         config.shell_env_remove = self.native_env_remove();
         config.private_folders = self.native_private_folders();
@@ -4221,45 +4196,44 @@ impl AppState {
             first.separator_before = true;
         }
         items.extend(goal);
-        let auto_on = native.is_some_and(|n| n.auto);
-        items.extend([
+        let auto_on = native.is_some_and(|n| n.mode == NativeMode::Sandbox);
+        // A folder rule from before the modes: shown while it holds, to be switched off.
+        let all_tools = self.native_lives.get(&id).is_some_and(|l| l.session_all_tools)
+            || folder.is_some_and(|f| {
+                self.config
+                    .native_agent
+                    .rules
+                    .iter()
+                    .any(|r| !r.disabled && r.kind == NativeRuleKind::AllTools && r.pattern == "*" && r.holds_in(f))
+            });
+        items.push(
             Item::new(NATIVE_WORKTREE, "New native tab in a worktree…")
                 .enabled(ready && self.tab_folder(id).is_some())
                 .sep(),
-            Item::new(NATIVE_EDITS, "Allow edits in this folder without asking")
-                .enabled(ready)
-                .checked(native.is_some_and(|n| n.edits))
-                .sep(),
-            Item::new(NATIVE_ALL_TOOLS, "Allow all tools in this folder without asking")
-                .enabled(ready && folder.and_then(Path::to_str).is_some())
-                .checked(
-                    self.native_lives.get(&id).is_some_and(|l| l.session_all_tools)
-                        || folder.is_some_and(|f| {
-                            self.config.native_agent.rules.iter().any(|r| {
-                                !r.disabled && r.kind == NativeRuleKind::AllTools && r.pattern == "*" && r.holds_in(f)
-                            })
-                        }),
-                ),
-        ]);
-        if auto_on {
-            items.push(
-                Item::new(NATIVE_NOTE_ALL_TOOLS_1, "While auto mode is on, commands still run inside the sandbox.")
-                    .enabled(false),
-            );
-        } else {
-            items.extend([
-                Item::new(NATIVE_NOTE_ALL_TOOLS_1, "Commands run with your rights and without a sandbox.")
-                    .enabled(false),
-                Item::new(NATIVE_NOTE_ALL_TOOLS_2, "The check of the command text is a help, not a wall.")
-                    .enabled(false),
-            ]);
-        }
+        );
+        items.extend(mode::rows(native.map(|n| n.mode)));
         items.extend(auto_menu(
             claude_switch_agent::sandbox::cached_availability(),
             self.native_page.auto_check.is_some(),
             auto_on,
             native.is_some_and(|n| n.network),
         ));
+        if all_tools {
+            items.push(Item::new(NATIVE_ALL_TOOLS, "Saved rule: allow all tools in this folder").checked(true).sep());
+            items.extend(
+                if auto_on {
+                    vec!["While auto mode is on, commands still run inside the sandbox."]
+                } else {
+                    vec![
+                        "Commands run with your rights and without a sandbox.",
+                        "The check of the command text is a help, not a wall.",
+                    ]
+                }
+                .into_iter()
+                .zip([NATIVE_NOTE_ALL_TOOLS_1, NATIVE_NOTE_ALL_TOOLS_2])
+                .map(|(text, id)| Item::new(id, text).enabled(false)),
+            );
+        }
         items.extend([
             Item::new(crate::tabcontrols::RENAME, "Rename tab…").sep(),
             Item::new(crate::tabcontrols::CLOSE, "Close").text_hint("ends its turn"),
@@ -4377,7 +4351,7 @@ impl AppState {
         }
 
         // Clear folder-specific tab permissions so folder A's grants NEVER travel to folder B (B9).
-        let next_native = NativeTab { edits: false, auto: false, network: false, ..native.clone() };
+        let next_native = NativeTab { mode: native.mode.in_another_folder(), network: false, ..native.clone() };
         let origin = self.marks.native_origin(&native.session).unwrap_or(&old_folder).to_owned();
         // Read draft/unsent/handover NON-DESTRUCTIVELY while the old pane stays live.
         let (draft, unsent, handover) = {
@@ -5139,6 +5113,7 @@ impl AppState {
                 }
             }
         }
+        self.say_open_mode();
         self.settle_native_handover_sends();
         let mut ready_handovers = Vec::new();
         for (id, live) in &self.native_lives {
@@ -5353,8 +5328,10 @@ pub(crate) const NATIVE_HANDOVER: u32 = 100_030;
 /// "Compact this conversation" in a native tab's menu.
 pub(crate) const NATIVE_COMPACT: u32 = 100_032;
 pub(crate) const NATIVE_ALL_TOOLS: u32 = 100_039;
-/// The tab's switch: Write and Edit run without asking anywhere inside its folder.
+/// The tab's modes ([`NativeMode`]); `NATIVE_AUTO` is Sandbox.
 pub(crate) const NATIVE_EDITS: u32 = 100_031;
+pub(crate) const NATIVE_ASK: u32 = 100_042;
+pub(crate) const NATIVE_OPEN: u32 = 100_043;
 pub(crate) const NATIVE_AUTO: u32 = 100_033;
 pub(crate) const NATIVE_NETWORK: u32 = 100_034;
 pub(crate) const NATIVE_WORKTREE: u32 = 100_035;
@@ -5368,6 +5345,8 @@ const NATIVE_NOTE_AUTO_2: u32 = 100_053;
 const NATIVE_NOTE_AUTO_3: u32 = 100_054;
 const NATIVE_NOTE_AUTO_4: u32 = 100_055;
 const NATIVE_NOTE_NETWORK: u32 = 100_056;
+const NATIVE_NOTE_OPEN_1: u32 = 100_057;
+const NATIVE_NOTE_OPEN_2: u32 = 100_058;
 
 fn auto_menu(
     availability: claude_switch_agent::sandbox::Availability,
@@ -5378,13 +5357,12 @@ fn auto_menu(
     use claude_switch_agent::sandbox::Availability;
     use mdshared_ui::menu::Item;
     if checking {
-        return vec![Item::new(NATIVE_AUTO, "Checking auto mode…").enabled(false).sep()];
+        return vec![Item::new(NATIVE_AUTO, "Checking auto mode…").enabled(false)];
     }
     if let Availability::Unavailable(reason) = availability {
-        return vec![Item::new(NATIVE_AUTO, reason).enabled(false).sep()];
+        return vec![Item::new(NATIVE_AUTO, reason).enabled(false)];
     }
-    let mut items =
-        vec![Item::new(NATIVE_AUTO, "Auto mode runs sandboxed commands without asking").checked(auto).sep()];
+    let mut items = vec![Item::new(NATIVE_AUTO, "Sandbox: commands run sandboxed without asking").checked(auto)];
     if cfg!(windows) {
         items.extend([
             Item::new(

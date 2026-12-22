@@ -95,6 +95,38 @@ fn sample_permission(id: &str, save: Vec<&str>) -> Ask {
     })
 }
 
+/// The quiet line under a card that gives up, and what the agent hears of the user's touch.
+#[test]
+fn a_card_says_when_it_gives_up_and_a_touch_starts_it_again() {
+    let now = Instant::now();
+    let due = |id: &str, at| AskDeadline { session: "ses_1".into(), id: id.into(), at };
+    let mut asks = Asks { test_clock: Some(now), ..Default::default() };
+    asks.set(&[sample_permission("p1", vec![])]);
+    assert_eq!((asks.status_line(), asks.time_command(now)), (None, None), "OpenCode's own cards wait");
+    asks.set_deadlines(&[due("p1", None)]);
+    assert_eq!(asks.status_line(), None);
+    assert_eq!(asks.time_command(now), Some(Command::AsksShown));
+
+    let at = now + claude_switch_agent::ANSWER_WITHIN;
+    asks.set_deadlines(&[due("p1", Some(at))]);
+    assert_eq!(asks.status_line(), Some(("Declined in 5 min if nobody answers".into(), false)));
+    asks.key(&key_char('x'), now);
+    assert_eq!(asks.time_command(now), None, "just started");
+    let minute = Duration::from_secs(60);
+    asks.test_clock = Some(now + 2 * minute);
+    assert_eq!(asks.time_command(now + 2 * minute), None, "nobody touched it");
+    asks.key(&key_char('x'), now + 2 * minute);
+    assert_eq!(asks.time_command(now + 2 * minute), Some(Command::KeepAsks));
+    assert_eq!(asks.time_command(now + 2 * minute), None, "told once");
+    assert_eq!(asks.status_line().unwrap().0, "Declined in 3 min if nobody answers");
+    asks.test_clock = Some(at - Duration::from_secs(1));
+    assert_eq!(asks.status_line().unwrap().0, "Declined in under a minute if nobody answers");
+
+    asks.set(&[sample_form("f1")]);
+    asks.set_deadlines(&[due("f1", Some(at))]);
+    assert_eq!(asks.status_line().unwrap().0, "The agent decides in under a minute if nobody answers");
+}
+
 fn sample_form(id: &str) -> Ask {
     Ask::Form(FormAsk {
         key: ask_key(id),
