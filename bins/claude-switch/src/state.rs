@@ -271,6 +271,8 @@ pub struct AppState {
     pub config_damaged: bool,
     /// A save of the settings under way on the writer thread (`save_config`).
     pub(crate) config_job: Option<recovery::ConfigJob>,
+    /// The settings file as `follow_native_settings` last read it.
+    config_seen: Option<crate::auto_handover::Stamp>,
     pub desktop_job: Option<mdshared_app::job::Job<Result<String, String>>>,
     pub(crate) desktop_approval: Option<crate::actions::DesktopApproval>,
     pub desktop_folder_open: Option<(std::path::PathBuf, String, claude_switch_core::App, bool)>,
@@ -433,6 +435,8 @@ pub struct AppState {
     pub native_page: crate::dialogs::NativeRead,
     /// The open native agent tabs' meters and handovers (`native_chat_tab`).
     pub(crate) native_lives: crate::native_chat_tab::Lives,
+    /// Per-endpoint background model refresh timestamps and in-flight jobs.
+    pub(crate) native_model_refresh: crate::native_chat_tab::model_refresh::State,
     #[cfg(test)]
     pub(crate) test_gather_delay: Option<std::time::Duration>,
     pub(crate) native_forks: crate::native_chat_tab::fork::Jobs,
@@ -556,6 +560,7 @@ impl AppState {
             config,
             config_damaged,
             config_job: None,
+            config_seen: None,
             desktop_job: None,
             desktop_approval: None,
             desktop_folder_open: None,
@@ -664,6 +669,7 @@ impl AppState {
             native_page: Default::default(),
             native_lives: Default::default(),
             remote: Default::default(),
+            native_model_refresh: Default::default(),
             #[cfg(test)]
             test_gather_delay: None,
             native_forks: Default::default(),

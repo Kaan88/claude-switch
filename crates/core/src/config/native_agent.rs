@@ -98,6 +98,9 @@ pub struct Endpoint {
     pub base_url: String,
     /// An environment variable that holds the key, instead of the credential store.
     pub key_env: Option<String>,
+    /// True when an env-key endpoint's origin changed and the user has not yet read models or
+    /// tested it by hand at the new origin; suppresses automatic background refresh across restarts.
+    pub env_origin_unverified: bool,
     /// Signed in with ChatGPT (roadmap M4 A9): the tokens are in the credential store under
     /// [`chatgpt_secret`], in place of a key, and the format is Responses.
     pub chatgpt: bool,
@@ -110,7 +113,33 @@ pub struct Endpoint {
     pub provider: Option<super::Provider>,
 }
 
+/// The model a gateway's id with an effort at its end stands for (`claude-opus-5-5-high`).
+pub fn effort_base(id: &str) -> Option<&str> {
+    ["-low", "-medium", "-high", "-xhigh"].iter().find_map(|end| id.strip_suffix(end)).filter(|base| !base.is_empty())
+}
+
 impl Endpoint {
+    /// The context window saved for `model`; an id with an effort at its end that has none of its
+    /// own has that of the model it stands for. `None`: not known, and nothing is guessed.
+    pub fn window_of(&self, model: &str) -> Option<u64> {
+        let saved = |id: &str| self.models.iter().find(|m| m.id == id).and_then(|m| m.context_window);
+        saved(model).or_else(|| saved(effort_base(model)?))
+    }
+
+    /// The windows of its models other than `model` that are known ([`Self::window_of`]).
+    pub fn other_windows(&self, model: &str) -> std::collections::HashMap<String, u64> {
+        self.models
+            .iter()
+            .filter(|m| m.id != model)
+            .filter_map(|m| Some((m.id.clone(), self.window_of(&m.id)?)))
+            .collect()
+    }
+
+    /// The effort levels of its models that name some, by id.
+    pub fn efforts(&self) -> std::collections::HashMap<String, Vec<String>> {
+        self.models.iter().filter(|m| !m.efforts.is_empty()).map(|m| (m.id.clone(), m.efforts.clone())).collect()
+    }
+
     /// Whether `self` and `other` are the same endpoint for a tab that opened on one of them: the
     /// name, the address, the format, the sign-in, the key's variable and the provider with what
     /// the user typed for it are equal. Its models and its cold wait may have changed. A tab's
@@ -649,6 +678,7 @@ impl NativeAgent {
                 _ => Format::OpenAi,
             };
             let key_env = e["keyEnv"].as_str().map(str::trim).filter(|s| valid_env(s)).map(str::to_owned);
+            let env_origin_unverified = e["envOriginUnverified"] == true && key_env.is_some();
             let chatgpt = e["chatgpt"] == true;
             let format = if chatgpt { Format::Responses } else { format };
             let cold_minutes = read_cold_minutes(&e["coldMinutes"]).or(old_cold);
@@ -657,6 +687,7 @@ impl NativeAgent {
                 format,
                 base_url: base_url.to_owned(),
                 key_env,
+                env_origin_unverified,
                 chatgpt,
                 models: read_models(&e["models"]),
                 cold_minutes,
@@ -884,7 +915,7 @@ impl NativeAgent {
             .iter()
             .filter(|e| e.provider.is_none())
             .map(|e| {
-                json!({
+                let mut row = json!({
                     "name": e.name,
                     "format": e.format.name(),
                     "baseUrl": e.base_url,
@@ -892,7 +923,11 @@ impl NativeAgent {
                     "chatgpt": e.chatgpt,
                     "coldMinutes": e.cold_minutes,
                     "models": models_json(&e.models),
-                })
+                });
+                if e.env_origin_unverified && e.key_env.is_some() {
+                    row["envOriginUnverified"] = json!(true);
+                }
+                row
             })
             .collect();
         let rules: Vec<Value> = self
@@ -994,6 +1029,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_model_with_an_effort_in_its_id_has_its_models_window() {
+        let model = |id: &str, context_window| Model { id: id.into(), context_window, ..Model::default() };
+        let e = Endpoint {
+            models: vec![
+                model("opus", Some(200_000)),
+                model("opus-high", None),
+                model("opus-xhigh", Some(90_000)),
+                model("sonnet", None),
+                model("sonnet-low", None),
+                model("large-max", None),
+            ],
+            ..Endpoint::default()
+        };
+        assert_eq!(e.window_of("opus-high"), Some(200_000));
+        assert_eq!(e.window_of("opus-xhigh"), Some(90_000), "its own comes first");
+        assert_eq!(e.window_of("opus-medium"), Some(200_000), "also when it is not listed");
+        for unknown in ["sonnet", "sonnet-low", "large-max", "opus-4", "-high", ""] {
+            assert_eq!(e.window_of(unknown), None, "{unknown}: nothing is guessed");
+        }
+        assert_eq!(e.other_windows("opus").len(), 2);
+    }
+
+    #[test]
     fn a_history_path_is_per_folder_and_safe() {
         let roots = crate::Roots { home: "/h".into(), appdata: "/a".into() };
         let one = native_history(&roots, std::path::Path::new("/work/My App"), "ses_1");
@@ -1025,6 +1083,7 @@ mod tests {
                     format: Format::Anthropic,
                     base_url: "http://gw:8080".into(),
                     key_env: None,
+                    env_origin_unverified: false,
                     chatgpt: false,
                     models: vec![Model {
                         id: "sonnet[1m]".into(),
@@ -1041,6 +1100,7 @@ mod tests {
                     format: Format::OpenAi,
                     base_url: "http://gw:8080/v1".into(),
                     key_env: Some("GATEWAY_KEY".into()),
+                    env_origin_unverified: false,
                     chatgpt: false,
                     models: vec![Model {
                         id: "gpt-6.2-sol".into(),
@@ -1057,6 +1117,7 @@ mod tests {
                     format: Format::Responses,
                     base_url: "https://api.openai.com/v1".into(),
                     key_env: None,
+                    env_origin_unverified: false,
                     chatgpt: true,
                     models: Vec::new(),
                     cold_minutes: Some(12),

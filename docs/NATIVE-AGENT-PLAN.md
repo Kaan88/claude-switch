@@ -1,4 +1,8 @@
-> **Plan (2026-12-19); N0 to N8 done and N9's tools built (its numbers are the owner's), see the outcomes in section 6.** By Fable, for the owner's aim of replacing OpenCode inside
+> **History: the plan of the first milestone (2026-12-19). All of it is merged (N0 to N9, #147 to #156); only the
+> memory numbers of section 7 are missing, for the owner's PC.** Native tabs have since outgrown it: more tools than the
+> six, Open mode instead of a card for every call, compaction and many providers. What they do today is in
+> [NATIVE-AGENT.md](NATIVE-AGENT.md), what is left in [NATIVE-AGENT-ROADMAP.md](NATIVE-AGENT-ROADMAP.md).
+> The outcomes of each item are in section 6. By Fable, for the owner's aim of replacing OpenCode inside
 > Switch with a native Rust agent, mainly to cut memory. It covers the **first milestone** only.
 > Read against Switch 0.1.29, Goose `d7dcf763` (oi-kit `0.1.0-alpha.17`) and Codex `84bae7cb`, both
 > of 2026-12-18. The estimate and research behind the route are in the owner's project files
@@ -178,15 +182,15 @@ place:
 
 | Dependency | Why | Pin |
 |---|---|---|
-| `oi-kit-agent`, `oi-kit-providers`, `oi-kit-provider-types` | loop, approval, provider | Exact version from crates.io (`=0.1.0-alpha.N`), all three the same. See decision D1. |
+| `oi-kit-agent`, `oi-kit-providers`, `oi-kit-provider-types` | loop, approval, provider | Exact version from crates.io (`=0.1.0-alpha.N`), all three the same. See decision D1. `oi-kit-provider-types` and `oi-kit-providers` are copies in `vendor/` with small patches (`SWITCH-PATCH.md` in each). |
 | `tokio`, `reqwest`, `rmcp`, `futures`, `async-trait` | oi-kit needs them; `crates/agent` names only what it uses itself | Caret versions, held by `Cargo.lock` (`--locked` on CI) |
 | `ignore`, `globset`, `grep-regex` + `grep-searcher` | Grep and Glob in process, honouring `.gitignore` (MIT/Unlicense) | Caret versions |
 | Codex `seek_sequence.rs`, `text_file.rs`, parts of `powershell.rs` | Edit matching, line endings, finding PowerShell | **Copied** into `crates/agent/src/tools/codex/` at commit `84bae7cb` |
 
 - **Pinning oi-kit.** It is an alpha: any release may break the API. Use `=` versions so that
   `cargo update` cannot move it. Moving the pin is its own branch: read the three crates'
-  `CHANGELOG.md` between the pins, run the recorded-stream tests, and add a line to
-  `docs/FABLE-REVIEW.md` on what was read. If a needed fix is only on Goose's `main`, pin a git
+  `CHANGELOG.md` between the pins, run the recorded-stream tests, and say in the
+  pull request what was read. If a needed fix is only on Goose's `main`, pin a git
   revision instead and add it to `$reviewedGit`; go back to a release when one has it.
 - **Why copy from Codex and not depend on it.** The two crates are not published and drag in
   `codex-exec-server` and `codex-protocol`. What we want is about 400 lines in three files with no
@@ -356,7 +360,8 @@ about 19 to 22; two wire formats add about 2 to 3 days).
   call to a tool the agent lacks, the turn limit, and the tool list the same text on every request
   of a turn. A 409 from the gateway (a follow-up naming another run's calls) ends the turn with
   its words, but only after oi-kit's three tries: oi-kit 0.1.0-alpha.16 tries every 4xx answer
-  but a refused key or a full context again and has no setting against it (about 7 s lost).
+  but a refused key or a full context again and has no setting against it (about 7 s lost). Since
+  2026-12-22 the vendored copies follow `x-should-retry: false`, so it ends at once.
 
 ### N4. Write, Edit, Bash and asking first (3 to 4 days)
 

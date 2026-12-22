@@ -47,7 +47,7 @@ pub use native_agent::{
     AllowedMcp, BROWSE_READING, COLD_CHOICES, CommandMatch as NativeCommandMatch, EFFORTS as NATIVE_EFFORTS, Endpoint,
     Format as NativeFormat, McpServer as NativeMcpServer, Model as NativeModel, NativeAgent,
     OutsideRule as NativeOutsideRule, Rule as NativeRule, RuleKind as NativeRuleKind, SearchKind, SearchProvider,
-    browse_plain, browse_server, chatgpt_secret, find_browse, is_browse, native_history, opencode_mcp,
+    browse_plain, browse_server, chatgpt_secret, effort_base, find_browse, is_browse, native_history, opencode_mcp,
     permission_folder_key, project_mcp, search_secret, valid_env,
 };
 pub use native_instructions::{
@@ -422,9 +422,8 @@ pub fn save_changes(roots: &Roots, baseline: &Config, edited: &Config) -> Result
         if matches!(key.as_str(), "showUsage" | "compact") || before[key] == *value {
             continue;
         }
-        // Groups whose raw object may hold keys from a newer version: merge field by field.
-        let raw_group = matches!(key.as_str(), "appearance" | "chat");
-        let depth = if raw_group { 2 } else { 1 };
+        let depth = merge_depth(key);
+        let raw_group = depth == 2;
         let m = crate::merge::three_way(before.get(key), Some(value), current.get(key), depth);
         conflicts.extend(m.conflicts.into_iter().map(|p| [key.clone()].into_iter().chain(p).collect::<Vec<_>>()));
         if let Some(v) = m.value {
@@ -439,10 +438,7 @@ pub fn save_changes(roots: &Roots, baseline: &Config, edited: &Config) -> Result
         }
     }
     if let Some(first) = conflicts.first() {
-        return Err(Refusal::Invalid(format!(
-            "Another Claude Switch window changed the setting “{}” at the same time. That window's value is kept and this window now shows the current settings; change it again if you still want to.",
-            first.join(" › ")
-        )));
+        return Err(both_changed(first));
     }
     // Always written: a file without it counts as seen, so a setting saved before the welcome
     // opened would skip it (review L1). Once seen, in either, it stays seen.
@@ -453,19 +449,59 @@ pub fn save_changes(roots: &Roots, baseline: &Config, edited: &Config) -> Result
     Ok(parse(roots, merged, false))
 }
 
-/// After a failed save: the settings as the file has them, with this window's edits made since
-/// `sent` (what that save was handed) carried over, field by field. The failed save's own change
-/// is not carried: it shows as not saved, as before. The carried edits are saved with the next.
-pub fn carry_edits(roots: &Roots, file: &Config, sent: &Config, now: &Config) -> Config {
-    let before = config_value(sent);
-    let after = config_value(now);
+fn both_changed(field: &[String]) -> Refusal {
+    Refusal::Invalid(format!(
+        "Another Claude Switch window changed the setting “{}” at the same time. That window's value is kept and this window now shows the current settings; change it again if you still want to.",
+        field.join(" › ")
+    ))
+}
+
+/// How deep two windows' changes to a setting are merged: groups whose raw object may hold keys
+/// from a newer version go one level further.
+fn merge_depth(key: &str) -> usize {
+    if matches!(key, "appearance" | "chat") { 2 } else { 1 }
+}
+
+/// After a save: the settings as the file has them (`file`), with this window's edits made since
+/// `sent` (what that save was handed) carried over, field by field as [`save_changes`] merges them.
+/// `last` is what the file held of this window's settings: `sent` after a save that worked, the
+/// baseline it was made against after one that failed, whose own change is not carried and shows
+/// as not saved. An edit to a field another window changed since `last` is dropped and named in
+/// the refusal. The carried edits are saved with the next save.
+pub fn carry_edits(
+    roots: &Roots,
+    file: &Config,
+    last: &Config,
+    sent: &Config,
+    now: &Config,
+) -> (Config, Option<Refusal>) {
+    let (last, sent, now) = (config_value(last), config_value(sent), config_value(now));
     let mut merged = config_value(file);
-    for (key, value) in after.as_object().expect("settings object") {
-        if before[key] != *value {
-            merged[key] = value.clone();
+    let mut refused = None;
+    for (key, value) in now.as_object().expect("settings object") {
+        if sent[key] == *value {
+            continue;
         }
+        // These two are written at once and never by `save_changes`.
+        if matches!(key.as_str(), "showUsage" | "compact") {
+            merged[key] = value.clone();
+            continue;
+        }
+        let depth = merge_depth(key);
+        // `last` with only the later edits: a field changed both by a failed save and after it
+        // has the later value.
+        let edited = crate::merge::three_way(sent.get(key), last.get(key), Some(value), depth).value;
+        let m = crate::merge::three_way(last.get(key), edited.as_ref(), merged.get(key), depth);
+        if refused.is_none() {
+            refused = m
+                .conflicts
+                .into_iter()
+                .next()
+                .map(|p| both_changed(&[key.clone()].into_iter().chain(p).collect::<Vec<_>>()));
+        }
+        merged[key] = m.value.unwrap_or(Value::Null);
     }
-    parse(roots, merged, false)
+    (parse(roots, merged, false), refused)
 }
 
 /// What an older file only implied is written into it the first time it is written under the
@@ -652,11 +688,42 @@ mod tests {
         sent.show_archived = !file.show_archived;
         let mut now = sent.clone();
         now.embedded_terminal = !file.embedded_terminal;
-        let kept = carry_edits(&roots, &file, &sent, &now);
+        let (kept, refused) = carry_edits(&roots, &file, &file, &sent, &now);
+        assert!(refused.is_none());
         assert_eq!(kept.embedded_terminal, now.embedded_terminal, "the later edit is kept");
         assert_eq!(kept.show_archived, file.show_archived, "the failed change shows as not saved");
         // Nothing changed meanwhile: the file's settings.
-        assert_eq!(carry_edits(&roots, &file, &sent, &sent), file);
+        assert_eq!(carry_edits(&roots, &file, &file, &sent, &sent).0, file);
+        // The same field changed again while the failing save ran: the later value is kept.
+        sent.build_folders = vec!["C:/first".into()];
+        now.build_folders = vec!["C:/second".into()];
+        let (kept, refused) = carry_edits(&roots, &file, &file, &sent, &now);
+        assert!(refused.is_none());
+        assert_eq!(kept.build_folders, now.build_folders);
+    }
+
+    #[test]
+    fn edits_carried_over_a_save_keep_what_another_window_changed() {
+        let t = TempDir::new("carry-edits-other-window");
+        let roots = t.roots();
+        let mut sent = load(&roots);
+        sent.native_agent.endpoints = vec![Endpoint { name: "Old".into(), ..Endpoint::default() }];
+        // The other window removed the endpoint; the file has that after this window's save.
+        let mut file = sent.clone();
+        file.native_agent.endpoints.clear();
+        // Another field of the same group, changed here meanwhile: both changes stay.
+        let mut now = sent.clone();
+        now.native_agent.mcp_imported = true;
+        let (kept, refused) = carry_edits(&roots, &file, &sent, &sent, &now);
+        assert!(refused.is_none());
+        assert!(kept.native_agent.mcp_imported);
+        assert!(kept.native_agent.endpoints.is_empty(), "the other window's change is not undone");
+        // The same field changed in both: the other window's value stays, and it is said.
+        now.native_agent.endpoints[0].base_url = "https://example.com".into();
+        let (kept, refused) = carry_edits(&roots, &file, &sent, &sent, &now);
+        assert!(refused.unwrap().to_string().contains("nativeAgent › endpoints"));
+        assert!(kept.native_agent.mcp_imported);
+        assert!(kept.native_agent.endpoints.is_empty());
     }
 
     #[test]

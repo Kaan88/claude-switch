@@ -84,13 +84,23 @@ pub(super) async fn inventory(config: &Config, preset: &Preset) -> Result<serde_
 /// The client of `choice` for `config`'s model; `session` is the conversation's id, for the
 /// providers that take one.
 pub(crate) fn build(config: &Config, choice: &Choice, session: Option<&str>) -> Result<Client> {
+    build_inner(config, choice, session, false)
+}
+
+/// Like [`build`], configured for model-list probing so static catalogue fallbacks inside oi-kit
+/// can be distinguished from live inventory responses.
+pub(crate) fn build_for_models(config: &Config, choice: &Choice) -> Result<Client> {
+    build_inner(config, choice, None, true)
+}
+
+fn build_inner(config: &Config, choice: &Choice, session: Option<&str>, detect_fallback: bool) -> Result<Client> {
     let preset = super::find(&choice.id)
         .ok_or_else(|| anyhow!("This version of Claude Switch does not know the provider {}.", choice.id))?;
     let address = preset.address(&choice.values).map_err(|why| anyhow!(why))?;
     if preset.key == Key::Needed && config.api_key.is_empty() {
         bail!("No API key is saved for {}.", preset.name);
     }
-    let inner = connect(config, preset, choice, &address, session)?;
+    let inner = connect(config, preset, choice, &address, session, detect_fallback)?;
     let model = model(config, preset);
     // Named by its connection, whatever client it has: signed reasoning stays with that one.
     let named = Arc::new(crate::provider::Identified::new(
@@ -167,6 +177,7 @@ fn connect(
     choice: &Choice,
     address: &str,
     session: Option<&str>,
+    detect_fallback: bool,
 ) -> Result<Arc<dyn Provider>> {
     let key = config.api_key.expose().to_owned();
     // What every client made here has: the session's guard asks before every request, as for an
@@ -183,6 +194,11 @@ fn connect(
         d.base_url = address.to_owned();
         d.env_vars = None;
         d.timeout_seconds = d.timeout_seconds.or(Some(READ_TIMEOUT.as_secs()));
+        if detect_fallback && d.dynamic_models != Some(false) && !d.models.is_empty() {
+            let mut sentinel = d.models[0].clone();
+            sentinel.name = super::models::FALLBACK_SENTINEL.to_owned();
+            d.models = vec![sentinel];
+        }
         if let Some(stream) = preset.fields.iter().find(|f| f.switch) {
             d.supports_streaming = Some(preset.value(&choice.values, stream) == "true");
         }

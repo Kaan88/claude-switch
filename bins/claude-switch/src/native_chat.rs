@@ -55,7 +55,10 @@ const NOT_SAVED: &str = "Not saved: what the model wrote is still on screen; cop
 pub enum CompactionOutcome {
     Applied,
     Discarded,
-    Failed,
+    /// `refused`: by the service, for good.
+    Failed {
+        refused: bool,
+    },
 }
 pub const ENDPOINT_CHANGED: &str =
     "This tab's endpoint changed. Choose a model again or restore the endpoint in Settings.";
@@ -552,6 +555,10 @@ struct Inner {
     viewing: Option<String>,
     /// The subagent and its conversation's version the items were built from.
     child_built: Option<(String, u64)>,
+    /// How long the turn's model call waits for a busy gateway.
+    busy: Option<Duration>,
+    /// The notice a failed turn left: the next answer takes it away.
+    failure_notice: Option<String>,
     /// An undo asked for while a turn ran: staged once the turn is over.
     pending_undo: Option<(String, bool)>,
     mask_revision: usize,
@@ -567,28 +574,71 @@ struct Inner {
     wake: Wake,
 }
 
-impl NativePort {
-    /// A port over `session`. The first drain gives the whole conversation and the status.
-    /// The models the picker offers; without it, only the tab's own.
-    pub fn with_models(self, mut models: Vec<ModelLookupEntry>) -> NativePort {
-        {
-            let mut inner = self.inner.lock().unwrap();
-            // A resumed or manually named model may be absent from the endpoint's saved list.
-            for model in &inner.status.models {
-                if !models.iter().any(|(_, _, m)| m.provider == model.provider && m.id == model.id) {
-                    models.push((
-                        inner.session.catalogue().into(),
-                        inner.session.uses_custom_endpoint(),
-                        model.clone(),
-                    ));
-                }
+/// Applies `models` and `note` from the live config onto `status`, preserving cached picture
+/// support per `(provider, id)` and keeping the tab's current model selected (marked unlisted) if
+/// it disappeared from its endpoint's list. Returns `true` when anything in `status` changed.
+pub(crate) fn apply_models_to_status(status: &mut Status, models: &[ModelLookupEntry], note: Option<String>) -> bool {
+    let mut next: Vec<ModelInfo> = models
+        .iter()
+        .map(|(_, _, info)| {
+            let mut m = info.clone();
+            if m.images.is_none()
+                && let Some(prev) = status.models.iter().find(|old| old.provider == m.provider && old.id == m.id)
+            {
+                m.images = prev.images;
             }
-            inner.status.models = models.iter().map(|(_, _, m)| m.clone()).collect();
-            let wake = self.wake.clone();
+            m
+        })
+        .collect();
+    let mut unlisted = false;
+    if let Some(cur) = &status.model
+        && !next.iter().any(|m| m.provider == cur.provider && m.id == cur.id)
+    {
+        unlisted = true;
+        let images =
+            status.models.iter().find(|old| old.provider == cur.provider && old.id == cur.id).and_then(|m| m.images);
+        next.push(ModelInfo {
+            provider: cur.provider.clone(),
+            id: cur.id.clone(),
+            name: cur.id.clone(),
+            variants: Vec::new(),
+            default_variant: None,
+            images,
+        });
+    }
+    if status.models == next && status.native_model_unlisted == unlisted && status.native_models_note == note {
+        return false;
+    }
+    status.models = next;
+    status.native_model_unlisted = unlisted;
+    status.native_models_note = note;
+    true
+}
+
+impl NativePort {
+    fn apply_models(inner: &mut Inner, wake: &Wake, models: Vec<ModelLookupEntry>, note: Option<String>) -> bool {
+        let changed = apply_models_to_status(&mut inner.status, &models, note);
+        let mut lookup: Vec<ModelLookupEntry> = Vec::new();
+        for info in &inner.status.models {
+            if info.images.is_some() {
+                continue;
+            }
+            if let Some((catalogue, custom, _)) =
+                models.iter().find(|(_, _, m)| m.provider == info.provider && m.id == info.id)
+            {
+                lookup.push((catalogue.clone(), *custom, info.clone()));
+            } else {
+                lookup.push((inner.session.catalogue().into(), inner.session.uses_custom_endpoint(), info.clone()));
+            }
+        }
+        if lookup.is_empty() {
+            inner.model_lookup = None;
+        } else if changed || inner.model_lookup.is_none() {
+            let wake = wake.clone();
             inner.model_lookup = ModelLookup::start(
                 move || wake(),
                 move |_, _| {
-                    models
+                    lookup
                         .into_iter()
                         .map(|(catalogue, custom, mut model)| {
                             model.images = claude_switch_agent::probe::picture_support(&catalogue, &model.id, custom);
@@ -598,6 +648,20 @@ impl NativePort {
                 },
             )
             .ok();
+        }
+        changed
+    }
+
+    /// The models the picker offers; without it, only the tab's own.
+    #[cfg(test)]
+    pub fn with_models(self, models: Vec<ModelLookupEntry>) -> NativePort {
+        self.with_models_and_note(models, None)
+    }
+
+    pub fn with_models_and_note(self, models: Vec<ModelLookupEntry>, note: Option<String>) -> NativePort {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            Self::apply_models(&mut inner, &self.wake, models, note);
             inner.status_changed = true;
         }
         self
@@ -732,6 +796,8 @@ impl NativePort {
             mcp_waiting: Vec::new(),
             viewing: None,
             child_built: None,
+            busy: None,
+            failure_notice: None,
             custom: Vec::new(),
             home,
             page: PAGE_PROMPTS,
@@ -761,6 +827,32 @@ impl Port for NativePort {
 
     fn native_endpoint(&self, pending: bool) -> Option<claude_switch_core::config::Endpoint> {
         self.inner.lock().unwrap().meter.submission_endpoint(pending)
+    }
+
+    fn update_native_models(&self, models: Vec<ModelLookupEntry>, note: Option<String>) {
+        let mut inner = self.inner.lock().unwrap();
+        if Self::apply_models(&mut inner, &self.wake, models, note) {
+            inner.status_changed = true;
+            drop(inner);
+            (self.wake)();
+        }
+    }
+
+    fn update_native_context_window(&self, window: Option<u64>) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.context_window == window && inner.status.panels.context.limit == window {
+            return;
+        }
+        inner.context_window = window;
+        let ctx = &mut inner.status.panels.context;
+        ctx.limit = window;
+        ctx.percent = ctx
+            .tokens
+            .zip(window.filter(|w| *w > 0))
+            .map(|(tokens, w)| ((100 * tokens) as f64 / w as f64).round() as u32);
+        inner.status_changed = true;
+        drop(inner);
+        (self.wake)();
     }
 
     fn send(&self, command: Command) -> bool {
@@ -1400,6 +1492,7 @@ impl Inner {
             self.status.panels.children = Arc::new(rows);
             self.status_changed = true;
         }
+        self.say_busy();
         // Asks of children that no longer wait go; new ones come.
         let own = self.session.id().to_owned();
         let waiting: Vec<(String, String)> =
@@ -1869,7 +1962,42 @@ impl Inner {
         self.turn_event(e, loss);
     }
 
+    /// The model answered: what the last failure said no longer holds.
+    fn answers_again(&mut self) {
+        if let Some(said) = self.failure_notice.take()
+            && self.status.notice.as_ref() == Some(&said)
+        {
+            self.status.notice = None;
+            self.status_changed = true;
+        }
+        let mut limit = self.meter.limit.lock().unwrap();
+        if limit.waiting() {
+            limit.clear();
+        }
+    }
+
+    /// The line about a busy gateway, for the turn's own call or else a subagent's.
+    fn say_busy(&mut self) {
+        let child = || self.session.children().iter().filter_map(|c| c.busy).min();
+        let line = match self.busy {
+            Some(wait) => Some(format!("The gateway is busy. Trying again in {} s.", wait.as_secs().max(1))),
+            None => child()
+                .map(|wait| format!("The gateway is busy. A subagent tries again in {} s.", wait.as_secs().max(1))),
+        };
+        if self.status.native_busy != line {
+            self.status.native_busy = line;
+            self.status_changed = true;
+        }
+    }
+
     fn turn_event(&mut self, e: Event, loss: Option<claude_switch_agent::session::TurnLoss>) {
+        if matches!(e, Event::Text { .. } | Event::Reasoning { .. } | Event::ToolCall { .. } | Event::Idle(End::Done)) {
+            self.answers_again();
+        }
+        if let Event::Busy(_) | Event::Idle(_) = e {
+            self.busy = if let Event::Busy(wait) = e { wait } else { None };
+            self.say_busy();
+        }
         match e {
             Event::Text { message, text } => self.stream(message, text, false),
             Event::Reasoning { message, text } => self.stream(message, text, true),
@@ -1896,6 +2024,13 @@ impl Inner {
                 self.status_changed = true;
             }
             Event::Calling | Event::Retry(_) | Event::Declined { .. } => {}
+            Event::Warning(text) => {
+                self.take_instruction_notices();
+                let mut notices = self.meter.notices.lock().unwrap();
+                notices.instructions.get_or_insert_default().push(Notice::new(text));
+                drop(notices);
+                self.notices_changed = true;
+            }
             Event::Usage(u) | Event::OtherUsage(u) => {
                 let context = &mut self.status.panels.context;
                 if matches!(e, Event::Usage(_)) {
@@ -1952,6 +2087,7 @@ impl Inner {
             Event::Shells => self.shells(),
             Event::Woke => self.start_turn(),
             Event::Mcp => self.mcp_panel(),
+            Event::Busy(_) => {}
             Event::Title(title) => {
                 self.status.title = Some(self.session.mask_text(&title));
                 self.status_changed = true;
@@ -2024,6 +2160,8 @@ impl Inner {
                 };
                 if let Some(reason) = &reason {
                     self.notice(reason);
+                    // A full conversation stays full until it is compacted.
+                    self.failure_notice = self.status.notice.clone().filter(|_| reason != CONTEXT_FULL);
                 }
                 if !unsaved.is_empty() {
                     let pieces = unsaved;
@@ -2085,6 +2223,11 @@ impl Inner {
                 }
                 self.session.compact_written(&summary, basis)
             }
+            // Ended by Stop or by a message sent meanwhile: nothing failed.
+            Err(why) if quiet && why.ends_with(": Stopped.") => return CompactionOutcome::Discarded,
+            Err(why) if why.ends_with(": Stopped.") => {
+                Err("The conversation was not compacted: it moved on while the summary was written.".into())
+            }
             Err(why) => Err(why),
         };
         match applied {
@@ -2109,7 +2252,7 @@ impl Inner {
                 } else {
                     self.notice(&why);
                 }
-                CompactionOutcome::Failed
+                CompactionOutcome::Failed { refused: why.contains(claude_switch_agent::compaction::REFUSED) }
             }
         }
     }
@@ -2304,15 +2447,23 @@ impl Inner {
             self.status_changed = true;
         }
         if self.built.is_none() {
-            self.meter.notices.lock().unwrap().instructions.get_or_insert_with(|| {
-                self.session.take_instruction_notes().iter().map(|n| Notice::new(n.text())).collect()
-            });
+            self.take_instruction_notices();
         }
-        if let Some(models) = self.model_lookup.as_ref().and_then(ModelLookup::finished) {
+        if let Some(resolved) = self.model_lookup.as_ref().and_then(ModelLookup::finished) {
             self.model_lookup = None;
-            if let Some(models) = models {
-                self.status.models = models;
-                self.status_changed = true;
+            if let Some(resolved) = resolved {
+                let mut any = false;
+                for info in &mut self.status.models {
+                    if let Some(found) = resolved.iter().find(|r| r.provider == info.provider && r.id == info.id)
+                        && info.images != found.images
+                    {
+                        info.images = found.images;
+                        any = true;
+                    }
+                }
+                if any {
+                    self.status_changed = true;
+                }
             }
         }
         // Only a successful writer transfer gives a new pane these IDs.
@@ -2646,6 +2797,13 @@ impl Inner {
         }
         self.meter.notices.lock().unwrap().mcp = lines.into_iter().map(Notice::new).collect();
         self.notices_changed = true;
+    }
+
+    /// What was cut or left out of the instruction files, read once for the tab.
+    fn take_instruction_notices(&self) {
+        self.meter.notices.lock().unwrap().instructions.get_or_insert_with(|| {
+            self.session.take_instruction_notes().iter().map(|n| Notice::new(n.text())).collect()
+        });
     }
 
     /// Reads the custom commands again; the slash menu offers them.

@@ -1,15 +1,24 @@
 # claude-switch: design
 
-A small Windows desktop app that knows the owner's Claude accounts, lists every Claude Code session on
+A small desktop app that knows the owner's Claude accounts, lists every Claude Code session on
 this computer with its working folder, and opens one with a click: in the Claude Code CLI or in the Claude
 desktop app, as the chosen account. A session can be carried to the other app or the other account.
+It is made for Windows first; Linux and macOS builds exist too, and what differs there is in
+`LINUX-PORT.md` and `MACOS-PORT.md`. Besides Claude Code it opens OpenCode tabs (`OPENCODE-CHAT.md`)
+and native tabs, Switch's own agent (`NATIVE-AGENT.md`).
 
 Built with the owner's toolkit (`markdown-shared-rs`: `mdshared-ui` with the `host` window loop,
-`mdshared-app`, `mdshared-term`, `mdshared-pty`). Two crates:
+`mdshared-app`, `mdshared-term`, `mdshared-pty`). The crates:
 
 - `crates/core` (`claude_switch_core`): everything that is not a window. Plain data and functions, tested
-  against temporary folders. No toolkit dependency. `serde_json` is its one dependency.
+  against temporary folders. No toolkit dependency.
+- `crates/claude-cli` (`claude-cli-compat`): the readers of Claude Code's terminal screens and
+  transcript conventions, shared with the Workers bridge. No process, account or network access.
+- `crates/stream`: Claude Code's JSON mode over pipes (`JSON-MODE.md`).
+- `crates/opencode` (`opencode-cli`): the OpenCode CLI client shared with other GUI clients.
+- `crates/agent`: the native agent (`NATIVE-AGENT.md`).
 - `bins/claude-switch`: the window.
+- `bins/claude-switch-headless`: the native agent without a window (`NATIVE-AGENT-HEADLESS.md`).
 
 The window's command line is read by `cli_args`. An unknown option, a stray word or a missing or
 unreadable value is refused with a short usage text and exit code 2, so a typo such as `--dmeo`
@@ -115,38 +124,13 @@ program ends, and so is any record whose process may still be alive or cannot be
   That launch does not use the account's CLI, so its CLI sign-in is not required (only the desktop
   app's own sign-in in that window, which Switch cannot see).
 - **Desktop toast notifications and second instances** (read from desktop app 19.9903.1.0,
-  `AppxManifest.xml` and `app.asar`, 2026-12-14): Switch's own notices only watch Switch's
-  terminal/JSON tabs and `notice_clicked` (`bins/claude-switch/src/attention.rs`) never starts
-  Claude Desktop; a toast from a Desktop session is posted by Claude Desktop itself via Electron's
-  `Notification` (`index.chunk-CuEwp1H5.js`). Every instance of the packaged app unconditionally
-  calls `app.setAppUserModelId("Claude_pzs8sxrjxfjjc!Claude")` regardless of `--user-data-dir`,
-  `AppxManifest.xml` registers only `Claude` (and `ClaudeDirect` for unvirtualized default-profile
-  handoff) with no COM toast activator, and Electron's Windows toast XML carries no
-  `--user-data-dir` or profile identifier. For the **first account**, Switch launches
-  `claude-desktop.exe` (`Claude_pzs8sxrjxfjjc!Claude`) with no `--user-data-dir` (or via
-  `claude --desktop --resume <id>` → `claude://resume?session=<id>` → `Claude_pzs8sxrjxfjjc!Claude`
-  with no `--user-data-dir`), which uses the same default `userData`
-  (`%LOCALAPPDATA%\Claude-Data\Claude_pzs8sxrjxfjjc`, excluded from MSIX write virtualization in
-  `AppxManifest.xml`, or `%APPDATA%\Claude`) and the same Chromium single-instance lock as a Windows
-  toast activation, so clicking a toast reaches the running instance and exits. For a **further
-  account**, Switch must pass `--user-data-dir=<desktop_dir>` so its profile stays separate from the
-  first account's; `index.pre.js` keeps that folder (`chosen: true`) and acquires
-  `app.requestSingleInstanceLock()` on `<desktop_dir>`, not on the default profile. When Windows
-  activates a toast from that further-account instance (for example after the banner times out into
-  Notification Center, where `nZa` removes it from `activeNotifications` on `close` with
-  `reason: "timedOut"`), Windows starts `Claude_pzs8sxrjxfjjc!Claude` with no `--user-data-dir`.
-  That new process locks the default profile instead of `<desktop_dir>`, succeeds because the first
-  account is not running there, and opens a second Claude Desktop window. That second window can
-  show the **same session** when the default profile is signed in to the same Claude.ai login (its
-  cloud/remote sessions and last-viewed session match) or lists the session from the shared
-  `%USERPROFILE%\.claude\projects` transcript folder while the first process's in-process click
-  handler also brings the original window to it. **What Switch can and cannot do:** Switch is not on
-  the toast-activation path, cannot override the MSIX package's AppUserModelID (Claude Desktop
-  resets it to `${packageFamilyName}!Claude` on startup and MSIX only permits manifest-declared
-  AUMIDs; `CLAUDE_USER_DATA_DIR` is also ignored in signed builds), and cannot give a further
-  account the default `userData` without breaking per-account separation. Fixing this requires
-  Claude Desktop itself (for example routing toast activations by profile or supporting multi-account
-  profiles within one `userData` / single-instance lock).
+  2026-12-14, not run): a toast of a Claude Desktop session is posted by Claude Desktop itself.
+  Clicking it from Notification Center can open a second Desktop window when the session belongs to a
+  **further account**: Windows starts the package without `--user-data-dir`, so the new process takes
+  the default profile. The first account is not affected. Switch cannot fix this: it is not on the
+  toast's path, cannot change the package's AppUserModelID, and must keep the accounts' profiles
+  apart. It needs a change in Claude Desktop. The whole investigation:
+  [DESIGN-HISTORY.md](DESIGN-HISTORY.md#claude-desktops-notifications-and-second-windows).
 - The same session open in two places at once loses messages. Never start a session that is running.
 - Continuing a copy under another account starts with a cold prompt cache. The first request
   re-reads the whole conversation at full price.
@@ -435,10 +419,14 @@ A reservation left by an interrupted process blocks for 60 seconds.
 Child CLI programs (including naming and debug shells) and Desktop use one environment rule:
 remove `ANTHROPIC_*`, `CLAUDE_*`, and `CLAUDECODE`, case-insensitively. This includes API/OAuth
 tokens, provider flags, base URLs, session/account IDs and the parent's `CLAUDE_CONFIG_DIR`.
+On Linux the AppImage runtime's own variables (`APPIMAGE`, `APPDIR`, `ARGV0`, `OWD`) go too.
 The Claude variables Switch sets back are `CLAUDE_CONFIG_DIR` for a secondary CLI account, and
 for a session of one whose `projects` is a link to the first account's also
 `CLAUDE_CODE_REMOTE_MEMORY_DIR` (see "Memory without asking");
-primary and direct Desktop launches receive neither. `--shell` and `--type` are debug-build
+primary and direct Desktop launches receive neither. A session Switch starts can also get
+`CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP` (**Keep background commands running**, on by default),
+`CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN` (the classic renderer), and in JSON mode the variables for
+file checkpointing and prompt suggestions. `--shell` and `--type` are debug-build
 switches; delayed input belongs only to the tab that switch opened.
 
 Desktop resume runs out of sight on a worker. The window shows pending until the CLI returns (or,
@@ -476,8 +464,11 @@ now the call is queued, the preview closes and the handover is marked opened (as
 Offering a refused handover again after a restart is deferred (TODO.md).
 
 **New session.** The toolbar button asks for a folder and account first. It starts with the selected
-session's folder (or home when none is selected) and the current account. Start or Enter checks that
-the folder exists; Cancel or Escape closes the dialog without starting anything. While Settings ›
+session's folder (or home when none is selected) and the current account. Start or Enter checks on a
+worker that the folder exists; for a missing one typed as a full path under an existing folder it
+offers to create it, and the next Start does. A relative path resolves against the folder the picker
+shows. Cancel or Escape closes the dialog without starting anything. New OpenCode, Codex and native
+agent tabs use the same dialog with the folder only. While Settings ›
 Chat talks to Claude Code through the terminal, the footer's left holds **Open in JSON mode** (for
 this opening only), a tick box off each time the dialog opens; see "Open in JSON mode, once".
 
@@ -672,7 +663,7 @@ one draw clipped to their individual squares. That draw preserves other animatio
 including the terminal cursor row. An overlay covering the strip pauses the timer until the
 strip is clear. Reduced motion holds a lit sphere or a full
 six-lobed star, distinct from the thin idle star; background work holds a smaller one, and a sphere
-lit half as much.
+lit half as much. A native tab shows Scout, the native agent's own animated icon (`scout_icon.rs`).
 
 - **The first tab** is "Sessions": the list and the details, always there, never closed.
 - **A terminal tab** holds the program in a pseudo-terminal (`mdshared-pty`, ConPTY), its screen with
@@ -752,6 +743,10 @@ whether a later first message keeps that id could only be seen with a model requ
 relied on.
 A folder that is gone is listed in the "Tabs not reopened" notice.
 
+**Native tabs.** **New native agent tab…** (marked experimental) in the same menu and the palette
+opens Switch's own agent in a folder, with no Claude account; see [Native agent](NATIVE-AGENT.md).
+Its row in `terminal-tabs.json` is `"kind": "native"`.
+
 **Codex tabs.** The palette's **New Codex tab…** opens the same folder-only picker ("New Codex tab",
 `NewSession::folder_only` with `FolderOnly::Codex`) and starts the owner's normal Codex CLI there
 (`codex_open.rs`): `codex_program` (native `codex` on the path, or the native binary of an npm
@@ -780,7 +775,10 @@ tabs that way could attach both to the same session or the wrong one. Codex keep
 
 **Find in a terminal.** Ctrl+Shift+F while the terminal has the keyboard (Windows Terminal's key;
 Ctrl+F stays the program's), "Find in terminal" in the palette or "Find…" in the tab's menu opens a
-bar at the top right of the terminal shown; in Chat it opens the terminal drawer and sits over it.
+bar at the top right of the terminal shown, the drawer's in Chat while the drawer has the keyboard.
+Elsewhere in Chat all three (and Command+F on a Mac) open the same bar over the conversation instead
+(`view/ui/find.rs`): it searches the loaded rows as they are shown, marks the matches and scrolls the
+current one into view, and Escape gives the keyboard back to where it was.
 Each terminal keeps its own bar (`Term::find`, `termfind.rs`). The search reads every line the screen
 keeps, from the oldest scrollback line to the bottom row (`Screen::first_line`..`end_line`,
 `line_at`), joins rows a wrap continued into one line, and matches characters case-insensitively
@@ -938,7 +936,8 @@ restart of Switch opens it running.
 
 It wakes when it is shown, or when something of Switch's is to go to it (a goal resumed from the
 tab's menu, a rename or a handover set for it): the session is resumed in the same tab by the
-launch that reopens a session (`prepare_resume`, the launch reservation, `relaunch_tab`), with a new
+launch that reopens a session (`prepare_resume_mode`, the launch reservation, then
+`relaunch_terminal_tab`, or `try_relaunch_stream_tab` for a JSON tab), with a new
 pane as a reopened tab gets; the message box's draft and the Chat layout are carried over. The new
 Claude Code is sent nothing before its prompt is idle, as for any reopened tab (a message sent
 meanwhile waits in the gate). A wake that fails leaves the tab asleep with its pane and draft and is
@@ -965,7 +964,10 @@ the session changed or the item is missing. OpenCode resolves its server message
 the new pane's local offsets. Both readers request up to ten earlier pages if needed,
 one at a time. Explicit transcript navigation cancels restoration, including while a
 history request is in flight.
-Sleeping asks Claude Code to leave first: `/exit` is typed at its idle prompt, Enter a second
+A JSON tab sleeps by the same rules plus its own (`sleep_hold`: a background task of its process, a
+Stop not yet answered): its stdin is closed and the process followed until it has gone, and the
+permission mode it had is given to the wake (`Asleep::carry`). In a terminal tab,
+sleeping asks Claude Code to leave first: `/exit` is typed at its idle prompt, Enter a second
 later, and the program is dropped when it has gone or 8 seconds after the Enter (closing the tab's
 own TerminateProcess ending only as the fallback), so its SessionEnd hook and its saves run. Both
 keys go through the gate's write and checks, read just before each (verification V3-N1): `/exit`
@@ -1264,7 +1266,10 @@ Shift+click can cross messages; dragging past the top or bottom scrolls. A doubl
 word, a triple click the message; a drag after either goes on by whole words or whole rows, from
 the first one in either direction (the message box's drag after a double click goes by words too). Ctrl+C copies the selection, the rows' parts joined by a blank
 line (in Chat, where keys go to the message box, when the box has no selection of its own); Ctrl+A selects the whole loaded conversation. The right-click menu has Copy and Select all,
-and over a message Copy message (its Markdown source). Selection Copy stays plain text. Each
+and over a message Copy message (its Markdown source). Selection Copy stays plain text. **Quote
+reply** (`view/quote.rs`) adds the selected text, as Copy gives it, to the end of the message box as
+a Markdown quote with the caret on a line below it, as one undo step; it is greyed where the box
+cannot take it (a card in its place, a locked draft, a shell line). Each
 top-level code block of an answer has a **Copy** button for its code alone.
 In Chat a small, muted time sits under each prompt and answer with a valid transcript timestamp. It uses
 the local clock: hour and minute today, with the date on other days. Where there are buttons, the
@@ -1497,21 +1502,31 @@ for the user's Enter have a stationary indicator.
 **Hand over** reads a full sequential snapshot through the existing JSONL decoder with no
 subagent files. A local reducer collects prompts and timestamps, the latest known task list,
 Write/Edit paths, the last 15 shell calls, and six recent turns. A prompt is capped at 4,000 Unicode
-characters with a marker. User image blocks become `[picture]`. Only assistant text and fixed tool
-category names cross the OpenCode request boundary; the optional focus is data for emphasis only.
-Tool arguments, paths and commands are not copied out of tool records. The assistant's own prose
+characters with a marker. User image blocks become `[picture]`.
+
+Who writes the summary (`core::helpers::Writer`): **Claude (Haiku, on the session's account)** by
+default, through `naming::ask_claude_observed`'s isolation, with no question asked. An OpenCode
+model or an endpoint of the native agent is a choice of the user's and needs consent for that
+provider or endpoint. An automatic handover whose OpenCode writer fails goes on with Claude and
+says so (`helpers::handover_order`).
+
+To a writer outside (`Handover::make_consented`) only assistant text and fixed tool
+category names are sent; the optional focus is data for emphasis only.
+Tool arguments, paths, commands and the text of failed tool calls are not. A writer without that
+limit also gets the failed calls' text (at most 800 characters each, the first line and the last
+eight). The assistant's own prose
 and the focus may still contain sensitive text; review the provider choice accordingly.
 Raw prompts, transcription metadata, and the full task list are assembled locally. System/meta
 records, embedded reminders, sidechains, tool results, image bytes, and thinking are not sent.
 
 Every serialized request, including a merge, is capped at 60,000 characters. The worker emits
 parts one at a time, prefers turn boundaries and splits oversized turns. Adjacent summaries
-merge in bounded stages. Model replies supply only seven Markdown
-fields (goal, where it stands, in flight and promised, decisions, standing instructions, open
-items, not verified); the application renders the headings and all local evidence independently.
+merge in bounded stages. Model replies supply only eight Markdown
+fields (goal, where it stands, in flight and promised, decisions, standing instructions, errors and
+fixes, open items, not verified); the application renders the headings and all local evidence independently.
 Switch skips leading reasoning blocks and reads complete JSON objects with a summary key,
 including inside a code fence, surrounding prose, or one enclosing object. The object with the
-most of the seven keys is the answer, the later one on a tie: an illustrative object before the
+most of the eight keys is the answer, the later one on a tie: an illustrative object before the
 answer loses to it, and an object quoted after it with fewer keys (a config's `{"instructions":
 …}`, say) never replaces it. Missing, invalid and
 placeholder values such as `Unknown.` and `n/a` become `unknown`. A readable part or merge can be
@@ -1526,10 +1541,10 @@ dropped. Neither failure renders an answer, previews or saves a handover, opens 
 or sends `/clear`. The finished handover has line breaks as LF and no other control characters
 (verbatim prompts and commands can carry them): the first message's own check and the Chat
 gate's paste refuse those, and a refusal after `/clear` would leave the session cleared. A final summary with just one usable field gets a coverage notice (no specific
-field is required). The fixed prompt asks for at most 800 characters
-a field; a longer one is cut at the last line break before 1,500 characters and ends with a
+field is required). The fixed prompt asks for at most 700 characters
+a field (eight fields at 700 keep a merge of two summaries within one request); a longer one is cut at the last line break before 1,500 characters and ends with a
 visible `[cut]`. That marker does not make an otherwise empty field usable. The prompt tells the
-summarizer that it sees assistant text and tool categories only,
+summarizer what it sees (assistant text, tool categories and the text of failed calls),
 that the user's prompts are appended verbatim afterwards, and never to infer that a permission
 was given or a rule lifted; it defines "instructions" as the user's rules still in force (no
 tasks or next steps), and "in flight" as jobs, workers and reviews still running or unread with
@@ -1550,8 +1565,8 @@ makes it the user's own, which replaces the picked one. An empty focus file (the
 focus) counts as none. A transcript over 2 GiB (it is read as a stream; only prompts and answers are kept), or a record over 48 MiB,
 fails the handover rather than silently dropping a possible user turn.
 
-Native OpenCode V2 is discovered on `PATH`. `opencode models` is cached in memory, with manual
-refresh. Each request uses an empty temp working folder, disables project and Claude Code config
+With an OpenCode writer: native OpenCode V2 is discovered on `PATH`. `opencode models` is cached in
+memory, with manual refresh. Each request uses an empty temp working folder, disables project and Claude Code config
 discovery, and defines a text-only agent in a process-local OpenCode configuration override. The app uses
 `opencode run --standalone --archived --agent cs-handover-text-only --model <provider/model>
 --title "Claude Switch handover" --format json --log-level none`, with UTF-8 input on stdin. The agent
@@ -1559,14 +1574,18 @@ has a one-step budget and denies tools; additional policies deny tools, MCP, ski
 search. The CLI has no no-persistence flag; the run is archived, not deleted. OpenCode's installed
 configuration and provider retention policies still apply. The worker kills and reaps its active
 process on Cancel or after 120 seconds per request. Provider consent and the selected model are in
-`config.json`. A CLI invocation without prior provider consent refuses before reading the transcript.
-Both routes recheck persisted consent before sending each part or merge.
+`config.json`. A CLI invocation with an OpenCode writer and without prior consent for its provider
+refuses before reading the transcript. Both routes recheck persisted consent before sending each part or merge.
 
 The preview is editable, with characters and approximate tokens (characters / 4). Its text wraps at word
 boundaries (a word is cut only when it alone is longer than a row); End, Up/Down and a click past a
-row's end stay on that row. The review card is up to 760 px wide. Its footer has Back, Cancel, In
-OpenCode and Open in CLI (or Continue here) on the right and Copy and Save as… in a group on the left,
-which folds into **More ▾** (a menu with both) when the card is too narrow for the two groups. Any
+row's end stay on that row. The review card is up to 760 px wide (880 px with **Open in… ▾**). Its
+footer has Back, Cancel, In OpenCode and Open in CLI (or Continue here) on the right and Copy, Save
+as… and **Open in… ▾** in a group on the left, which folds into **More ▾** when the card is too
+narrow for the two groups. **Open in… ▾** lists only what is there (`elsewhere_actions`): **In Claude
+Desktop**, **In Codex CLI**, **In ChatGPT app** and **In native agent** (with a choice of model when
+several are set up; the note is the new native tab's first message, see [Native agent](NATIVE-AGENT.md)).
+For Claude Desktop the note is copied to the clipboard and the app opened as the chosen account. Any
 dialog's footer narrows its buttons toward their labels' width rather than run past the card. Previewing or
 canceling does not save a handover. Only an explicit Save As or Open writes the edited text.
 Local Markdown files live in `handover/<session-id>-<time>.md` beside config; the newest 20
@@ -1597,10 +1616,12 @@ failed spawn rolls both back); suggestions do not read it, as two sessions may s
 **Settings → Handovers** holds, in order: **Where it continues** (**This tab, fresh session**, the
 default, **This tab, same session**, or **A new tab**; `compact.continueIn` stays `"thisTab"` or
 `"newTab"` for backward compatibility with older builds, paired with `compact.compactInPlace`),
-**Summary written by**, **Default focus text**, **New chat starts as** (new tabs only: a session
+**Summary written by**, the three focus texts, **New chat starts as** (new tabs only: a session
 continued in place keeps its process and agent), then **Hand over automatically**, **Hand over at**
-(token steps from 150K to 1M, percentages 25–70 %, or **Just before Claude Code would compact**)
-and, read only, **Claude Code's own compaction**. **Default focus text**, **Focus for
+(token steps from 150K to 1M, percentages 25–70 %, or **Just before Claude Code would compact**),
+read only, **Claude Code's own compaction**, then **Automatic handover moment**, **Offer a handover
+after a long idle**, **Idle handover from**, **Remove a handed-over session once its successor is
+done** and **OpenCode provider consents** (**Forget consents**). **Default focus text**, **Focus for
 coordination** and **Focus for non-code work** are the three picked focus texts (see above); each
 is built in until edited, saved as typed (`compact.focus`, at most 4,000 characters, control
 characters dropped), and its **Reset**, an emptied box, or the built-in text itself go back to the
@@ -1632,9 +1653,10 @@ choice, not a text box: **None (plain Claude)** first, then the agents every acc
 `agents/` and its user-scope plugins (read when the page opens, local files only), each labelled
 with the accounts that have it when the accounts differ. A saved name that no account has is shown
 as “(missing)” until another is chosen. Saving goes through the handover settings lock and leaves
-provider consent alone. **Summary written by** names the OpenCode model (`compact.model`), with
-the models this window last listed. The two are separate settings: one is a Claude Code agent,
-the other the OpenCode model that writes the summary. **None** adds no flag. A configured name is
+provider consent alone. **Summary written by** offers Claude (Haiku) first and then the OpenCode
+models this window last listed; choosing one is the yes to OpenCode (`helpers.handover`, with the
+model in `compact.model`) and is tested with one short call. The two are separate settings: one is
+a Claude Code agent, the other who writes the summary. **None** adds no flag. A configured name is
 preselected but passed only if the target account and launch folder's catalog has it: the dialog
 and `compact --open` read that catalog before launching (the dialog even when its picker was
 never opened) and otherwise start plain Claude with a notice, instead of a launch that Claude
@@ -1895,39 +1917,35 @@ Dismiss): Claude Code reads the variable only when it starts, so only a new proc
 watched. It is the composer's last notice, shown only at rest with nothing queued, staged or
 running, so a send's status and its Cancel, Send now and Stop never wait behind it; with the
 setting Off it is taken back, and said again once the setting is on. JSON tabs get it the same way
-(a stream tab started before the setting is as unwatched). The toolkit tab of 2026-12-01 (session `eb8eeca8`) was one: resumed at 22:58, before the
-evening's first automatic handover at 23:06, and never restarted, it was compacted by Claude Code at
-its own point (367,490 of a 400,000-token window) while the other tabs were handed over at 40%. A
-tab started with compaction off
+(a stream tab started before the setting is as unwatched). A tab started with compaction off
 stays watched for as long as it runs, whatever the setting is later: switching to Off then makes
 it ask first, since nothing else keeps its context in bounds. Sign-in tabs never get it.
 
 A worker reads each watched tab's verified transcript tail (512 KiB, at most every 5 seconds and
 only when the file changed) for the last request's context size (input plus cache tokens, as the
 Chat view's context chip), the model and whether the turn has ended with no tool pending. The
-threshold, the hard point, is **Roll over at (of context)**: either a set percentage (40–90 %; a hand-edited
-value from 40 to 95 is kept) of **the model's whole context window** (owner, 2026-12-01, "make it
-simple"), or, by default, where Claude Code would have compacted, as far as Switch can read it.
+threshold, the hard point, is **Hand over at** (below): a token count, a percentage of **the model's
+whole context window** (owner, 2026-12-01, "make it simple"), or where Claude Code would have
+compacted, as far as Switch can read it.
 The whole context window is 1M for `[1m]` models and, per the model docs, Fable, Sonnet 5+, Haiku
 5.5+ and Opus 4.7+ (unless `CLAUDE_CODE_DISABLE_1M_CONTEXT` is enabled and the context has not
 passed 200K), 200K otherwise, and 1M once the context is past 200K or when a compaction window
 above 200K is configured for the model (Claude Code can compact there only with a long context,
 and a transcript can omit `[1m]`); the compaction window's size is not the scale
-(`auto_handover::model_window`). Until 0.1.11 the percentage counted
-from that compaction window, so the owner's 40 % with a 400K `autoCompactWindow` for Opus 5.5 came
-at 160K, said nowhere; it now comes at 400K, and a window started with a percentage saved by an
-older version is told so once (`compact.auto.scaleTold`; the number itself is kept); a percentage
-chosen in Settings since is on the new scale and marks itself told. The page shows
+(`auto_handover::model_window`). The percentage counts from the
+whole window because a point counted from the compaction window came far earlier than the number
+said. A window started with a percentage saved by 0.1.11 or older, which counted that way, is told
+so once (`compact.auto.scaleTold`; the number itself is kept); a percentage chosen in Settings since
+is on the new scale and marks itself told
+([history](DESIGN-HISTORY.md#the-scales-of-automatic-handover)). The page shows
 where the point lands for a 1M and a 200K model ("Opus 5.5 400K · Sonnet 4.6
 80K"), and the start log and the notices name it the same way ("40% of Opus 5.5's 1M = 400K").
 
 **Hand over at** (`compact.auto.by` with `compact.auto.tokens` or `compact.auto.percent`; owner,
 2026-12-07) is a token count by default, 250K, capped at 95 % of a smaller model's window; a
 percentage of the model's whole context (25 to 95 %; lower would hand over a 200K model at a fresh session's size) or Claude Code's own point can be chosen
-instead. An older file's valid percentage is kept; one out of range (an older build dropped the
-owner's 25 % and fell back to Claude Code's point, 380K of a 400K compaction window) is the
-default. Nothing starts before the point: the soft point of 0.1.12 (**Earlier, when quiet,
-from**) is gone, as it started handovers from 200K while subagents still ran. A handover that
+instead. An older file's valid percentage is kept; one out of range is the default. Nothing starts before the point: there is no earlier soft point, as one
+started handovers while subagents still ran. A handover that
 started for a session and was dropped or stopped is not started or offered again until the
 context has grown (`TabAuto::regrow`), so the same session does not hand over three times in
 eight minutes. The start log names the setting that decided ("set 250K of Opus 5.5's 1M").
@@ -1979,13 +1997,13 @@ to Switch.
 
 Once past the threshold and after the turn has ended, **Ask first** opens the handover dialog for
 that tab (same account preselected) with a notice, never over another dialog or menu (it asks
-again at the next poll). **Automatic** makes the handover with the configured summarizer
+again at the next poll). **Automatic** makes the handover with the configured writer
 (**Summary written by**) and the focus from the transcript or, without one, the picked focus, keeps it like any opened handover, and
 continues in the same Claude Code process by default. With **A new tab** it opens the chat beside
 the old tab in the same account, with the Settings default agent if that account and folder have
-it. It needs that provider's consent already recorded; otherwise it
-asks first and says so. Either way it happens once per session in a tab. If an automatic
-handover fails (OpenCode missing, the summary failing, the handover not opening or not
+it. An OpenCode writer needs that provider's consent already recorded; without it, or when it fails,
+Claude writes instead and the notice says why. Either way it happens once per session in a tab. If an
+automatic handover fails (the summary failing with every writer, the handover not opening or not
 continuing in place), the notice says why and that tab is watched again, asking with the dialog
 from then on instead of trying by itself. Before an automatic summary that would continue in
 place is paid for, Switch checks what only that tab shows and would hold its `/clear` (review
@@ -2182,7 +2200,7 @@ Where the band has no room (in practice a 200K window: Opus up to 4.6, Sonnet 4.
 5.5, or a tab with `CLAUDE_CODE_DISABLE_1M_CONTEXT` or a small configured window) the agent mode
 does not run (owner, 2026-12-01): that tab uses the fixed rule, with no ask, note, hints or forced
 stop, and says so once per tab, also across a sleeping tab's wake ("Automatic handover: this model's context
-is too small for the agent to choose the moment; this tab rolls over at the fixed point"). It is decided per sample from the same window
+is too small for the agent to choose the moment; this tab hands over at the fixed point"). It is decided per sample from the same window
 computation the trigger uses, so a model change counts at the next sample; a tab launched with the
 hooks that is now on a small window keeps them, silent (its hints are taken back). The setting's
 line says the agent mode needs a 1M-context model.
@@ -2196,8 +2214,7 @@ inside the window, once per session. The text above it is the agent's **handover
 8,000 characters (at a line break where one is near) so the whole handover stays one inline
 paste. A marker inside the window brings the handover forward; below the window it says nothing.
 
-At the threshold without a marker, and only where the handover runs by itself (Automatic, with
-the summary model's consent; Ask first opens the dialog at once as before), Switch asks the
+At the threshold without a marker, and only where the handover runs by itself (Automatic; Ask first opens the dialog at once as before), Switch asks the
 agent once for its note: one message, sent like a goal's reminder (the composer's own send,
 `echo_first`) once the session rests. For a new tab, sending also waits for open jobs.
 The message asks for progress, remaining work, the next step, and each running job's purpose
@@ -2294,7 +2311,7 @@ Decided after the rollover-with-running-work review (2026-12-04). Whether the ro
 in place is one answer (`auto_handover::rollover_in_place`: the setting, and whether the tab can
 continue in place) for the hook's line and ask, the composer's ask and its card; only the
 standing rule given at launch cannot follow a later change. While a new process's ask waits for
-open jobs, its card reads "Waiting for background work", not "Waiting for the agent's rollover
+open jobs, its card reads "Waiting for background work", not "Waiting for the agent’s handover
 note"; while Switch only scans the transcript the card reads "Checking for background work", and
 when the wait pauses with open work it names that work. A turn that runs meanwhile (a job's
 report starts one) leaves the wait and its two-minute pause clock running instead of starting
@@ -2332,7 +2349,8 @@ not held by `rollover::Chain`), its context is at or above the threshold, and th
 since `usage_ms` is at least the TTL, Switch shows a non-modal InfoBar at the top of the tab
 (in both Chat and terminal views): e.g. "This tab has been idle for 3 h and holds 240K tokens: the
 next message rewrites all of it to the cache. Hand over to a fresh session instead?" with **Hand
-over** and **Continue here**. In Chat, pressing Send for an ordinary message (not a slash command
+over** and **Continue here**. Where the tab continues in the same session, the bar offers to compact
+it in place instead (`rollover::idle_compact_offer_text`). In Chat, pressing Send for an ordinary message (not a slash command
 or shell command) while the offer is active holds the draft in the box so the user can choose
 before paying the rewrite.
 
@@ -2523,7 +2541,8 @@ back after every turn, fires in `/btw` side chats too, and is cleared when Switc
 over (a new session; reason `resume_swap`). Switch keeps its own goal instead (decided
 2026-11-29). It never types `/goal`, sets no hook and writes nothing outside its own state; the
 only thing Claude Code sees is an ordinary message. The rules are in `crates/core/src/goal.rs`
-(no window, no files), the window's side in `view/chat/goal.rs`.
+(no window, no files), the window's side in `view/chat/goal.rs`. A native tab's goal is another thing,
+checked by a reviewer of its own: see [Native agent](NATIVE-AGENT.md).
 
 **What it is.** One line of text (white space folded, control characters dropped, at most 400
 characters) for one session. It is set from the tab's menu (**Set goal…**), from the message
@@ -2677,8 +2696,9 @@ and the agent's own files are asked first: one the list shows running is held as
 subagent (above, with its pause), one that ended is over, and only an agent neither says
 anything about is held from the transcript. The terminal's list does not show a workflow, and
 cannot always be read. While an ordinary reminder is held for background tasks, its line says
-“waiting for background tasks to report · nudge at 05:20” (for shells and subagents “waiting for
-background work to report”), with the local time the next nudge is due. A notice that an agent is waiting on its own work is
+“waiting for background tasks to report · reminder at 05:20” (for shells and subagents “waiting for
+background work to report”), with the local time the next nudge is due. (The code and this text call
+these messages nudges; the window's words are "reminder" everywhere.) A notice that an agent is waiting on its own work is
 not its completion, even if the envelope says `completed`. Monitors and scheduled wake-ups hold
 neither ordinary reminders nor handovers. A monitor may never end. A reminder answered
 WAITING follows the timed-check rule below.
@@ -2717,9 +2737,9 @@ after 20 minutes again; after an ordinary reminder answered so, the first comes 
 nudge goes through the same gate as the timed check and makes the goal run again. If the work
 reports first (its notification usually wakes the goal), the ordinary rules apply: the timed check
 after the WAITING answer, or the ordinary reminder. If the work reports before a nudge went, the
-ordinary reminder goes instead. Settings › Chat › Nudge a waiting goal after only switches these
+ordinary reminder goes instead. Settings › Chat › Remind a waiting goal after only switches these
 nudges off: with **Off** (owner, 2026-12-03: no nudges) the goal holds silently while the work
-runs, never paused, its line “waiting for background work to report · nudges off”; turned on
+runs, never paused, its line “waiting for background work to report · reminders off”; turned on
 again, the wait already run counts. A nudge staged when Off is chosen gets no Enter. The pauses this
 replaced (`Paused::Agents`, `Paused::Mcp`) were never kept on disk (a goal read back is paused
 as restored), so no goal can come back in either.
@@ -2742,7 +2762,9 @@ Switch clears the box and withdraws its paste with Ctrl+U when the same session'
 visible, at rest and still shows the exact reminder or the same marker seen during echo.
 A failed paste write is withdrawn by exact text only. If a delivery interrupted the echo and
 the input clears, the goal stays active and the unsent reminder does not count; the usual gate
-decides when it can try again. Other send failures or an input it could not safely clear pause
+decides when it can try again. A reminder taken back off a clear input (a card, an agent's view or
+new work came between paste and Enter) goes again after 15 seconds; after five in a row with none
+entered the goal pauses (`WITHDRAWN_WAIT`, `WITHDRAWN_MAX`). Other send failures or an input it could not safely clear pause
 the goal with a notice.
 
 The offsets the goal keeps (where it was set, edited or resumed, where the last reminder went)
@@ -2789,8 +2811,7 @@ input. A goal on a terminal whose Claude Code process exited pauses.
   only fault is a non-blocking error must not keep a goal from ever being met). This holds for the
   reminder's turn, the handover's first turn and a reminder's turn read past a delivery alike.
   Claude Code 2.1.332 records `/model` and `/effort` typed at rest as a prompt of their own, so
-  the newest prompt is then the command and not the reminder (typed in the two seconds a status
-  waits for the screen, this used to cost the status). The reminder's turn is still the one
+  the newest prompt is then the command and not the reminder. The reminder's turn is still the one
   read, up to its own end, when that end is on record before the first such command, no prompt
   of any kind sits inside the turn, no delivery came after the reminder, and nothing follows the
   end but such commands, their output and the records above. A command that started a turn of
@@ -2799,7 +2820,7 @@ input. A goal on a terminal whose Claude Code process exited pauses.
   output sit inside the turn, which goes on to its own end. The turn read is then still the
   reminder's, up to that end, when every prompt inside it is such a command with its output
   right after its record, no delivery came after the reminder, and nothing follows the end but
-  commands typed at rest and the records above (until 2026-12-01 this cost one reminder). A
+  commands typed at rest and the records above. A
   command inside the turn with no output on record, or a message typed into it, still means no
   status. A Stop hook's stop is found the same way when only such commands follow it.
   And a status is taken only once the CLI's screen has rested, with no turn, card, output or
@@ -2836,7 +2857,7 @@ input. A goal on a terminal whose Claude Code process exited pauses.
   being carried. Switch then reads the reminder's turn up to its own end and nothing later, only
   when all of these hold: that end, before the delivery, is on record (not guessed or
   remembered), and the delivery meant is the first one after the reminder, however many came
-  before the read (until 2026-12-01 a second one cost one reminder); the reminder is the newest
+  before the read; the reminder is the newest
   one recorded for the goal's current text; Switch
   entered a reminder at or before it since the goal was set, edited or resumed; no other prompt
   sits inside that turn; and nothing follows its end before the delivery (a Stop hook continuing
@@ -2864,9 +2885,9 @@ input. A goal on a terminal whose Claude Code process exited pauses.
   turn gives no status; its end sets where the user's messages count from, and the first
   reminder goes.
 
-  Four rounds of reading GOAL
-  MET, GOAL BLOCKED and GOAL WAITING out of free prose each opened new holes (restatements,
-  lists, negations, conditionals), so the protocol itself is now strict and the reader small:
+  The protocol is strict and the reader small, because reading the goal's state out of free prose
+  kept failing on restatements, lists, negations and conditionals
+  ([history](DESIGN-HISTORY.md#how-a-goals-status-was-read)):
 
   - Only the last non-empty line is read, and only if it is outside a code block (fenced, or
     indented by four spaces or a tab) and not a block quote. A fence closes only on a line of
@@ -2893,14 +2914,14 @@ input. A goal on a terminal whose Claude Code process exited pauses.
   never start a turn, so Switch can also ask Claude to check on it. A WAITING reason's first
   whole-number English duration sets the first delay, with five minutes added. For example,
   “CI on batch PR #210, about 40 minutes” at 04:14 makes the nudge due at 04:59. Without a
-  duration, Settings › Chat › **Nudge a waiting goal after** supplies the delay (1–240 minutes,
+  duration, Settings › Chat › **Remind a waiting goal after** supplies the delay (1–240 minutes,
   default 30, or Off). Switch saves this for all accounts in `config.json` under
   `chat.goalWaitMinutes`, with 0 for Off. Off turns off every nudge, also one whose WAITING
-  reason names a duration and the nudges about background work (its help: “Off: no nudges at all”).
-  The goal line reads “Claude is waiting · nudge at 04:59” in local time, or “Claude is
-  waiting · nudges off”. A time not today carries its weekday within the coming week (“nudge at
+  reason names a duration and the nudges about background work (its help: “Off: never reminded”).
+  The goal line reads “Claude is waiting · reminder at 04:59” in local time, or “Claude is
+  waiting · reminders off”. A time not today carries its weekday within the coming week (“reminder at
   Sat 04:19”), else its date (“Dec 12 04:19”). Once due, while a draft, a dialog, a minimized
-  window or another gate hold holds it, the line says “Claude is waiting · nudge due, held:
+  window or another gate hold holds it, the line says “Claude is waiting · reminder due, held:
   <hold>” rather than a time already past. The due time and the “It is now” time come from the
   wall clock read at that moment, not from an `Instant` counted since WAITING (which stops in
   sleep and does not follow a stepped clock). A reason’s duration is read from “40 minutes”,
@@ -2910,7 +2931,7 @@ input. A goal on a terminal whose Claude Code process exited pauses.
 
   A shell, subagent, MCP task, workflow or background agent holds the check for as long as it
   remains open; meanwhile the nudges about background work go on by their schedule (above), and
-  the line reads “Claude is waiting · nudge at” their time. If it finishes without waking Claude,
+  the line reads “Claude is waiting · reminder at” their time. If it finishes without waking Claude,
   an overdue check goes at the next quiet opportunity. A running monitor changes the line to “Claude is waiting · 1 monitor running”
   (or “2 monitors running”), unless a shell or other open work also holds the check: then the
   background line shows. Monitors are counted from the root conversation whatever is selected (a
@@ -3216,8 +3237,11 @@ but a polling tick no longer redraws the window unless visible state changes.
 ## Settings pages
 
 The category list at left selects one page at right: Appearance, Terminal, Sessions, Chat,
-Claude Code (with its sub-pages Advanced, Status and Updates, indented under it), Usage, Handovers, OpenCode, or
-Notification area. A sub-page's name is "Parent › Name" in the code and its title; the rail shows
+Claude Code (with its sub-pages Advanced, Status and Updates, indented under it), Usage, Handovers, OpenCode,
+Native agent, Workers, or Notification area (`PAGES` in `dialogs/settings.rs`). Native agent is described in
+[Native agent](NATIVE-AGENT.md). Workers (`workers_page.rs`) lists the bridge's workers from `workers.json`,
+read only: what runs each, whose bill it is, its model and effort, and a **Test** that runs
+`node workers.mjs test <name>` when pressed. A sub-page's name is "Parent › Name" in the code and its title; the rail shows
 "Name", indented. Only the current page scrolls. Up and Down change
 categories when the list has focus, Tab enters the page, and Escape dismisses a popup before
 closing Settings. Each window remembers the last page while it runs; category selection is not saved.
@@ -3585,9 +3609,9 @@ A publisher that fails to upload its own reservation removes its own `starter` b
 If a **local** publish was forcibly terminated after its reservation was uploaded, confirm it has stopped and rename its pending
 asset to `claude-code-ok.recover-<numeric asset ID>.txt` before running the withdrawals workflow.
 
-Rejected: a tag per version (a list needs the API, rate-limited without credentials), a
-file committed to a branch (the check would need write access to the code), a fixed release of
-its own (then not beside `hub.txt`). For the owner's Forgejo a workflow there mirrors the update files
+A release asset needs no credentials and no write access to the code, and stands beside `hub.txt`;
+the options rejected for it are in
+[DESIGN-HISTORY.md](DESIGN-HISTORY.md#where-the-list-of-checked-claude-code-versions-is-published). For the owner's Forgejo a workflow there mirrors the update files
 (`tools/forgejo-mirror/`); this repository does not push there.
 
 ### At the start (`switch_update.rs`, `cc_update.rs`)
@@ -3601,12 +3625,15 @@ check is on by default.
 Settings › Claude Code › Updates and About can check on demand.
 
 Switch reads `<base>/claude-switch-update.txt` over HTTPS with a five-second limit. The release
-publishes this toolkit manifest beside Hub's `hub.txt`. It names the version, the tagged Windows
-executable URL, its SHA-256 and its size. Only newer versions qualify. A stable build accepts
-stable updates. The manifest can come from the Forgejo mirror. The asset must be named
-`claude-switch.exe` and its URL must match
-`https://github.com/Kaan88/claude-switch/releases/download/v{version}/claude-switch.exe`
-exactly, using the version in the manifest. A mismatch fails the check.
+publishes this toolkit manifest beside Hub's `hub.txt`. It names the version and, for each platform,
+the tagged asset's URL, its SHA-256 and its size. Only newer versions qualify. A stable build accepts
+stable updates. The manifest can come from the Forgejo mirror. Each platform takes one asset (`ASSET`
+in `switch_update.rs`): `claude-switch.exe` on Windows, `claude-switch-x86_64.AppImage` on Linux,
+`claude-switch-macos-aarch64.zip` or `-x86_64.zip` on macOS (the whole `.app` is swapped there), at
+most 128 MiB. Its URL must match
+`https://github.com/Kaan88/claude-switch/releases/download/v{version}/<asset>`
+exactly, using the version in the manifest. A mismatch fails the check. The file names below are
+Windows'.
 
 Once the app check returns, the executable downloads in the background and Claude Code's check
 can start. The toolkit keeps the download in memory under the size limit, checks its exact size
@@ -3908,6 +3935,8 @@ calendar headings: Today, Yesterday, This week (Monday onward), Earlier this mon
 It uses the current local offset for the comparison; historical daylight-saving transitions
 are not resolved separately. See [Session organization](#session-organization) for the alternate modes.
 Only the visible rows and sticky heading are drawn. Mode and Show hidden are config preferences.
+Sessions of the native agent are in the same list, search, quick switcher and details, with a "Native"
+badge; see [Native agent](NATIVE-AGENT.md), "Sessions list, details, handover, and Scout icon".
 
 Rows show the latest `last-prompt` record (`lastPrompt`) or real user message found in the
 bounded transcript tail, including a human message delivered from Claude Code's queue.
@@ -4528,7 +4557,9 @@ The transcript goes first: if it does not move, nothing does. A folder that then
 reported as a partial deletion with its path and reason, never silently. The desktop app's records
 (`claude-code-sessions/…/local_*.json`) are not touched; when the session has one, the
 confirmation says the desktop app may still list it. Switch checks that each path is gone
-afterwards.
+afterwards. A native session's history file goes the same way with what belongs to it (its undo
+data, subagent records and the like, `core::delete`), from Switch's own `native` folder; **Open a
+copy, then delete the original** is not offered for it.
 
 Afterwards the session's own entry in `marks.json` (name, topic, pin, hide, archive, seen time,
 handover links) is removed under the marks lock through the marks' merge, so another window's
@@ -4579,7 +4610,8 @@ Switch's periodic scan and running poll run a background cleanup off the window 
 (`claude_switch_core::handed_over`, `bins/claude-switch/src/handed_over_cleanup.rs`). Cleanup does
 not run while `config.json` is damaged (and rechecks the saved setting under the delete lock),
 while saved tabs are unread, or before a complete scan has finished (persisted across activity
-polls). It protects running tabs, sleeping tabs, deferred JSON/stream tabs (`waiting_to_resume`
+polls). A handover with a native session on either side never deletes the original: Switch offers to
+archive it once the new session has answered (`handover_archive_ready`). It protects running tabs, sleeping tabs, deferred JSON/stream tabs (`waiting_to_resume`
 and their resume IDs), and pending restore requests. For each session marked `handedOverTo`, once
 its successor has a started transcript (no pending launch pin, and at least one dated conversation
 turn) and either:
@@ -5187,9 +5219,9 @@ rang, an unreadable question or permission prompt is shown with the drawer close
 refused because the screen cannot be read (the check, prompt, input, menu and full-screen
 refusals, while the gate is not Ready), and the drawer is closed and no question card shows the
 prompt, a card above the message box shows the part of the live screen that matters, with the
-cause as its title. Its rows: from the last row within the bottom 14 rows with text whose column 0
+cause as its title. Its rows: from the last row within the bottom 16 rows with text whose column 0
 is Claude Code's bullet (`●`, or `⏺` on renderers that use it) down to the screen's last row with
-text; without such a row, those 14 rows. A running call's bullet blinks, so its row also counts
+text; without such a row, those 16 rows. A running call's bullet blinks, so its row also counts
 while the bullet is off: columns 0 and 1 blank, `Name(` from column 2, and under it the call's
 `⎿` row or the working line (a 2.1.332 recording caught it off). They are read from the screen's cells each tick (colours
 and attributes re-encoded as SGR) and laid out with the same grid renderer as command output,
@@ -5264,8 +5296,9 @@ under a new session's box (clicks of the user's) leave it.
 **Attachments and slash commands.** A slash command run from the message box takes the attached
 files after it as argument text: `/cmd <args> <paths>`, a path with spaces in quotes, as a plain
 message puts them in front. A pasted picture is first saved as a PNG file in `claude-switch-pictures`
-under the temporary folder (files over a day old are removed at the next start) and passed by that
-path. Claude Code's own commands whose argument is not free text (`/rename`, `/model`, `/add-dir`, `/resume`, `/clear` and the rest of
+under the temporary folder (on Linux in `$XDG_RUNTIME_DIR` when set; elsewhere off Windows the name
+ends in the user's id, and the folder is that user's alone; files over a day old are removed at the
+next start) and passed by that path. Claude Code's own commands whose argument is not free text (`/rename`, `/model`, `/add-dir`, `/resume`, `/clear` and the rest of
 `CLI_COMMANDS`) refuse attachments, because the extra text would change what they do: "This command
 takes no attachments: /name would use them as its argument." Skills, plugin and custom commands
 take them, and so do the built-ins that take free text for the model: `/btw`, `/goal`, `/plan`, `/compact`, `/init`, `/recap`, `/insights`, `/bug`, `/feedback` and `/ultraplan`. A shell line (`!`) still has none, and plain messages and the `@` file list are unchanged.
@@ -5455,6 +5488,14 @@ second deadline; a mismatch, timeout or a question still open eight seconds afte
 why, and opens the drawer. While the card can answer, sends are refused with "Answer Claude's question
 above" and the drawer does not open by itself; the working line reads "Waiting for your answer".
 
+**Keys and a new card's first moment.** A card that takes the composer's place ignores clicks and
+keys for its first half second (`ARM_DELAY`; "Just appeared — wait a moment."), so that a click or
+Enter meant for what was there before answers nothing; the list of blocked calls has its own rule
+(below). Tab, Shift+Tab and the arrows walk its controls, and Enter or Space acts only on a control
+the user has walked to; Enter before that only says so. Several quick clicks on a multi-select read
+from the screen are written one after the other: at most 16 wait, five seconds each
+(`QUEUE_LIMIT`, `QUEUE_WAIT`); one that cannot go is said, not guessed.
+
 **Previews** (2026-11-28, `question/preview.rs`). An option of a question may carry a `preview`
 (monospace text: a mock-up, code, a layout); the terminal shows the highlighted option's preview in
 a box right of the choices. Chat reads previews only from the call's input in the transcript
@@ -5487,7 +5528,7 @@ has no number: the menu reader passes that rule when only that row is under it a
 as the menu's last entry, walked to like any other (one Down below the last option). While it is
 current the last option keeps its own `❯` in the same colours and weight; that row shows a `❯`
 only while current, so its mark wins (recorded, fixture `preview_chat`). So a card for such a question has no field
-(a form's page turns with Back and Next of its own), and a typed answer for it stops before any
+(the other questions of a form keep theirs), and a typed answer for it stops before any
 key. Notes (`n`) are left to the terminal. Whether the transcript holds the call while the
 question waits differs from run to run (two tries of the same recording: once it did, once not):
 Chat shows the card built from the call, with its previews, whenever the call is there, and the
@@ -5495,20 +5536,19 @@ question card read from the screen (choices, "Chat about this", no preview) othe
 `asked` key accepts either.
 
 **Forms.** Several questions, or a multi-select one, are a form (decided 2026-11-27: it was the main
-reason to open the terminal). With the call in the transcript, the card shows one question at a time under a row of tabs, as the
-terminal's form has them (2026-11-28): each question's header (or "Question n" without one), then
-Submit. A tab turns the card's page; an answered question's tab has a tick, the shown one is
-filled, and the one the terminal's form shows now has a dot (the same reading as before every key:
-`form_question` for each question, the review for Submit; no dot when the screen shows none of
-them). A click picks a choice (single choice) or ticks a box (multi-select), and the field holds
-that question's "Type something" text; Back and Next turn the page, and Enter in the field turns
-to the next question. After the last question comes the Submit step, in the card: "Review your
-answers", each question with the answer the card holds (labels in option order, then the text, as
-the terminal's review writes them; "Not answered yet" in the warning colour), Back and **Submit
-answers** (Enter there submits too). Nothing reaches the terminal before Submit, and nothing is
+reason to open the terminal). With the call in the transcript, the card shows all its questions at
+once, one under the other (first it paged through them under a row of tabs, with a review step of its
+own). Each has its header, its choices (round marks for a single choice, tick boxes for a
+multi-select), its own preview pane when its options have previews, and otherwise its own field for
+the "Type something" text. **Submit answers** stands in the card's foot, which stays in view while
+the questions scroll. Enter in a field goes to the next field and never submits; Ctrl+Enter submits
+from anywhere in the card. Nothing reaches the terminal before Submit, and nothing is
 picked for the user. Submit first checks the card: every question answered, a single choice by one choice
 or one text, texts short, without control characters and not starting with a digit; otherwise it
-shows the question and says why. Then Chat drives the CLI's form one key at a time, each written only
+marks every question still open, scrolls to the first one at fault and says why. When the questions
+of a waiting card change (the screen's reading replaced by the call's), picks and texts are kept only
+where the question and its labels match exactly; any other has to be answered again before Submit
+(`Picks::fit`). Then Chat drives the CLI's form one key at a time, each written only
 while the screen shows exactly what the key before should have led to, with a two second deadline
 per key. A form question is read only as its own screen: right under the rule, the tab row ("←  ☐
 Size  ☐ Speed  ✔ Submit  →") naming the form's headers in order, then that question's text and
@@ -5527,14 +5567,17 @@ answers" and "2. Cancel" as the last rows drawn. Enter goes on "Submit answers" 
 reads the question and the answer the card holds; any difference, a box that did not change, text
 that did not appear, the wrong question, or text the user had already typed in the terminal stops
 the run before the next key, says why and leaves the rest to the terminal. "Chat about this" and
-Esc act on the form question the screen shows. Recorded from Claude Code 2.1.332 (the `ask_*`,
+Esc act on the form question the screen shows. From Claude Code 2.1.340 on the form has no "Chat about
+this" (nor has the card then), its tab row starts with "Ask", the free-text row reads "Type
+something else", and the review may name a question by its header; the readers take both drawings
+(`form_question`, fixtures `ask340_*`). Recorded from Claude Code 2.1.332 (the `ask_*`,
 `form_*` and `multi_*` fixtures): a lone single-choice question has no tab row and no review; a lone
 multi-select question has both. A call whose input cannot be read stays terminal-only.
 
 Without the call, Chat reads the form's tab bar and options from the terminal. It shows the tab
 labels, ticks and current page, but the tabs do not navigate: other pages' questions aren't on
 screen yet. Choosing a single answer advances the terminal's form; multi-select choices tick
-on that page, and **Next** or **Review answers** advances. Chat uses the same arrow and Enter
+on that page, and **Next** or **Submit** advances. Chat uses the same arrow and Enter
 keys, and waits for a fresh screen with the same form and choice under the highlight before
 Enter after a move. A click drawn for an old page does not answer a new one. At Submit the
 screen card lists the terminal review's question-and-answer pairs, one per tab; **Submit answers**
@@ -5552,12 +5595,14 @@ the screen shows a permission prompt (a "Do you want to …" or "Would you like 
 the "Esc to cancel" footer), the card shows
 the call as the transcript records it (command, file and diff lines, MCP server and tool), the
 prompt's own rows above the question (warnings and countdowns included), the question and the
-screen's choices, exactly as written. Clicks are answered only if the prompt names that call: the
+screen's choices, exactly as written. A command or file text longer than eight lines scrolls in a box
+of its own with **Show all**, and a subagent's request has a "Subagent: <name>" badge under the head.
+Clicks are answered only if the prompt names that call: the
 whole command as whole rows of the prompt (whitespace and wrapping aside), the file's full path or
 its path from the session folder, the MCP server and tool, or the fetched address or host, each as
 a whole word, never a part of a longer word or path. A choice moves the highlight with arrow keys and Enter follows once the screen shows the
 highlight there with the same choices; nothing is pre-selected and nothing is answered without a
-click. A decline with text uses the prompt's Tab comment field when the footer offers "Tab to
+click, or a key on a choice the user has walked to. A decline with text uses the prompt's Tab comment field when the footer offers "Tab to
 amend" (Tab; the text only once the screen shows the field open on that row, the choice followed by
 ":", since on a menu row digits pick choices; then Enter once the text is visible), or its "No, and tell Claude …" choice,
 whose text then goes to the composer. Shift+Tab is never sent at a prompt. The same deadlines and
@@ -5587,8 +5632,8 @@ cannot say what such a prompt is for, and the card is built from the screen alon
 for and by whom, the tip, the description, the command or the file's content between its dashed
 rules, wrapped at the card's width), the question, the choices as buttons, Esc, and Open terminal.
 The top rule is the full-width solid rule the CLI draws over a prompt; a row of the prompt itself
-cannot be one, since each starts after a column of margin. The card may take up to 85 % of the
-conversation's height; a longer prompt scrolls (wheel, or the "n more" button), and its choices
+cannot be one, since each starts after a column of margin. The card may take up to 86 % of Chat's
+height (other cards 72 %); a longer prompt scrolls (wheel, or the "n more" button), and its choices
 take a click only once every row has been in view. A choice also needs the card to have shown that
 prompt for half a second, so that a second click meant for one prompt cannot answer the next one,
 which Claude Code draws in the same place at once. Every key (the arrows, then Enter once the
@@ -6019,6 +6064,11 @@ full message (all keeping original line endings on Windows), and Find searches i
 without copying them. Up in the box brings a message with cards back as text; the text a rewind puts
 back is Claude Code's own (not seen with cards yet).
 
+**Motion** (`view/ui/motion.rs`). A new message, an appended part of the answer and a new card fade
+in and rise a few pixels, following the newest output glides, and wheel notches glide on the window's
+frame clock; the working mark pulses. All of it stops with reduced motion, in a window without the
+focus or minimized, and in a hidden tab, and a settled chat keeps no timer for it.
+
 **Local data.** File chips use the existing path quoting. Ctrl+V prefers clipboard text and pastes
 the picture when the clipboard holds only a picture. Use **Attach… → Paste picture** (or the new
 session's "Paste a picture") to choose the picture explicitly. Each paste keeps
@@ -6039,6 +6089,10 @@ If something cannot be backed up, no key goes until the user explicitly
 chooses **Send anyway (some of your clipboard cannot be put back)**. This does not override the send
 gate and never carries over to a queued or later send. Switch restores every format it could save,
 including empty global-memory formats; if none could be saved, it clears its temporary image.
+All of this about the clipboard is Windows. On Linux and macOS a picture is saved as a private PNG
+file in the pictures folder ("Attachments and slash commands") and its path alone is pasted, which
+Claude Code takes as `[Image #n]`; the clipboard is not touched, and the marker, caption and Enter
+follow as below.
 Another bounded worker prepares the first picture for the handoff, then prepares just the next
 one while Claude Code reads the current picture. PNGs decode into the final Windows DIB block
 with room left for its header from the start (up to 8192 pixels on either side and 96 MiB of
@@ -6266,14 +6320,16 @@ view share the Shells and Outputs Details rendering.
 Context now uses
 reported input and cache tokens; no limit or percentage is guessed. The toolkit’s TextField
 is single-line; the composer wraps the app’s multiline editor at words, displays hyphens only in
-overlong words, and uses the toolkit context menu for Undo, Redo, Cut, Copy, Paste and Select all.
+overlong words, and has its own menu with Undo, Redo, Cut, Copy, Paste, Paste as plain text, Select
+all and Set goal…
 The composer has undo (Ctrl+Z) and redo (Ctrl+Y, Ctrl+Shift+Z) in `view/chat/undo.rs`, recorded
 inside the composer's editor, so every way the draft changes is covered. Typing is one step per
 word or after a one-second pause, a run of Backspace or Delete is one step, and a paste, a cut, a
 completion, a recalled prompt (and leaving it) or a filled chip is a step of its own. A step brings
 back the text with its caret and selection. At most 100 steps are kept; sending a message clears
-them. Neither the toolkit's single-line `TextField` (search box, dialog fields, Settings) nor the
-handover dialog's editor has undo.
+them. Single-line fields (search box, dialog fields, Settings, the cards' answer fields) have the
+toolkit's own undo and redo with the same keys (`fieldmouse::undoable`); the handover dialog's
+multiline editor has none.
 Caret keys follow a Windows text box. Shift extends the selection. Ctrl+Left and Ctrl+Right go to
 the start of the previous or next word, where a run of punctuation is a word of its own and a line
 break a stop. Ctrl+Backspace and Ctrl+Delete remove a word, one undo step each. Home and End go to
@@ -6413,13 +6469,14 @@ switcher and rename boxes, the handover's new session name) takes the mouse thro
 `textfield::Pointer`: a click places the caret, a drag or Shift+click selects, a double click takes
 a word, a triple click everything, and a drag past either end scrolls the text. Each field records
 its text rectangle as drawn (`FieldHit`) every frame; a press in the box's padding goes to the
-nearest end. One drag is held at a time (`fieldmouse.rs`). A right click opens the toolkit's Cut,
-Copy, Paste, Select all (`TextField::context_menu`), drawn above a dialog; outside the selection it
-first moves the caret. Settings text rows, the hex box of a colour row included, use the
+nearest end. One drag is held at a time (`fieldmouse.rs`). A right click opens the toolkit's Undo,
+Redo, Cut, Copy, Paste, Select all (`TextField::edit_menu`), drawn above a dialog; outside the
+selection it first moves the caret. Settings text rows, the hex box of a colour row included, use the
 toolkit's own mouse editing (`Form::pointer_press`/`pointer_motion`/`pointer_release`, edge scrolling
-through `text_scroll_deadline`) and its menu built from the real selection (`Form::context_menu`,
-`apply_context_action`); the app only holds the drag and draws the menu. Secret rows refuse Cut
-and Copy but take Paste; Settings has none today. An open dropdown or colour picker takes the pointer, so no
+through `text_scroll_deadline`) and its menu built from the real selection (`Form::edit_menu`,
+`apply_edit_action`); the app only holds the drag and draws the menu. The Menu key and Shift+F10
+open the same menu at the row. Secret rows (the native agent's and search providers' keys) refuse
+Cut, Copy, Undo and Redo but take Paste. An open dropdown or colour picker takes the pointer, so no
 text row under it gets the I-beam or the menu (`pointer_cursor_at`). A field under the picture overlay
 or the usage popup gets neither the menu nor the I-beam. The
 I-beam shows only over a field that takes the mouse now, the composer, the handover editor and
@@ -6625,5 +6682,6 @@ screen; F8 reopens the passive preview for testing without launching Claude.
 A verified live CLI identity can establish the owner of a new or copied session. Missing evidence
 means **Unknown**, not Main. Windows rejects a running record whose last write predates the live
 process's creation. The writer resolves a redirected profile above the app directory but refuses
-redirects at or below the app directory. Settings, marks and saved tabs have an 8 MiB read limit;
+redirects at or below the app directory. Settings, marks and saved tabs have an 8 MiB read limit
+(larger saved tabs go to a side file, up to 128 MiB: see "Chat over the terminal");
 oversized settings must be moved aside manually rather than reset without an exact backup.

@@ -4,18 +4,25 @@ use std::sync::{Arc, Mutex, atomic::Ordering};
 
 use mdshared_app::job::Job;
 
-use crate::native_chat::{Meter, NativePort, Wake};
+use crate::native_chat::{Meter, ModelLookupEntry, NativePort, Wake};
 use crate::opencode_chat::types::{Command, LinkState, ModelInfo, ModelRef, Port, SideJob, Status, Unsent, Update};
 
 /// Opens the session; kept for Try again after the opening failed.
 type Open = Arc<dyn Fn() -> Result<NativePort, String> + Send + Sync>;
+
+struct PreparingModels {
+    shown: Vec<ModelInfo>,
+    note: Option<String>,
+    pending: Option<(Vec<ModelLookupEntry>, Option<String>)>,
+    pending_window: Option<Option<u64>>,
+}
 
 pub(super) struct Preparing {
     wake: Wake,
     open: Open,
     meter: Arc<Meter>,
     model: ModelRef,
-    models: Vec<ModelInfo>,
+    models: Mutex<PreparingModels>,
     unsent: Vec<Unsent>,
     state: Mutex<State>,
 }
@@ -34,12 +41,21 @@ impl Preparing {
         meter: Arc<Meter>,
         model: ModelRef,
         models: Vec<ModelInfo>,
+        note: Option<String>,
         unsent: Vec<Unsent>,
         open: impl Fn() -> Result<NativePort, String> + Send + Sync + 'static,
     ) -> std::io::Result<Preparing> {
         let open: Open = Arc::new(open);
         let job = Self::job(wake.clone(), open.clone())?;
-        Ok(Preparing { wake, open, meter, model, models, unsent, state: Mutex::new(State::Opening(job, true)) })
+        Ok(Preparing {
+            wake,
+            open,
+            meter,
+            model,
+            models: Mutex::new(PreparingModels { shown: models, note, pending: None, pending_window: None }),
+            unsent,
+            state: Mutex::new(State::Opening(job, true)),
+        })
     }
 
     fn job(wake: Wake, open: Open) -> std::io::Result<Job<Result<NativePort, String>>> {
@@ -47,10 +63,25 @@ impl Preparing {
     }
 
     fn status(&self, link: LinkState) -> Update {
+        let slot = self.models.lock().unwrap();
+        let unlisted = !slot.shown.iter().any(|m| m.provider == self.model.provider && m.id == self.model.id);
+        let mut shown = slot.shown.clone();
+        if unlisted {
+            shown.push(ModelInfo {
+                provider: self.model.provider.clone(),
+                id: self.model.id.clone(),
+                name: self.model.id.clone(),
+                variants: Vec::new(),
+                default_variant: None,
+                images: None,
+            });
+        }
         Update::Status(Box::new(Status {
             link,
             model: Some(self.model.clone()),
-            models: self.models.clone(),
+            models: shown,
+            native_model_unlisted: unlisted,
+            native_models_note: slot.note.clone(),
             ..Status::default()
         }))
     }
@@ -66,6 +97,25 @@ impl Port for Preparing {
 
     fn native_endpoint(&self, pending: bool) -> Option<claude_switch_core::config::Endpoint> {
         self.meter.submission_endpoint(pending)
+    }
+
+    fn update_native_models(&self, models: Vec<ModelLookupEntry>, note: Option<String>) {
+        if let State::Ready(port) = &*self.state.lock().unwrap() {
+            port.update_native_models(models, note);
+            return;
+        }
+        let mut slot = self.models.lock().unwrap();
+        slot.shown = models.iter().map(|(_, _, m)| m.clone()).collect();
+        slot.note = note.clone();
+        slot.pending = Some((models, note));
+    }
+
+    fn update_native_context_window(&self, window: Option<u64>) {
+        if let State::Ready(port) = &*self.state.lock().unwrap() {
+            port.update_native_context_window(window);
+            return;
+        }
+        self.models.lock().unwrap().pending_window = Some(window);
     }
 
     fn send(&self, command: Command) -> bool {
@@ -119,6 +169,16 @@ impl Port for Preparing {
                 if let Some(result) = job.finished() {
                     match result.unwrap_or_else(|| Err("The startup job stopped early.".into())) {
                         Ok(port) => {
+                            let (pending_models, pending_window) = {
+                                let mut slot = self.models.lock().unwrap();
+                                (slot.pending.take(), slot.pending_window.take())
+                            };
+                            if let Some((models, note)) = pending_models {
+                                port.update_native_models(models, note);
+                            }
+                            if let Some(window) = pending_window {
+                                port.update_native_context_window(window);
+                            }
                             self.meter.opened_for_switch.store(true, Ordering::Relaxed);
                             *state = State::Ready(Box::new(port));
                         }
@@ -180,6 +240,7 @@ mod tests {
             Arc::new(Meter::default()),
             ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None },
             Vec::new(),
+            None,
             Vec::new(),
             open,
         )
