@@ -812,7 +812,9 @@ impl Tools {
             }
         }
         if call.name == "BashOutput" {
-            let result = shells::BashOutput::read(&cx, &input, request_id, &mut session.reads());
+            // It may wait for a busy capture or the output cache.
+            let result =
+                shells::off_runtime(|| shells::BashOutput::read(&cx, &input, request_id, &mut session.reads()));
             return Ok(match result {
                 Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
                 Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),

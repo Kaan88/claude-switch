@@ -1552,11 +1552,11 @@ fn running_background_shell_survives_model_switch_and_mcp_restart() {
     let cmd = |trigger: &str| {
         if cfg!(windows) {
             format!(
-                "Write-Output ('SHELL_LIVE_' + 'START'); while (!(Test-Path '{trigger}')) {{ Start-Sleep -Milliseconds 50 }}; Write-Output ('SHELL_LIVE_' + 'DONE'); exit 0"
+                "Write-Output ('SHELL_LIVE_' + 'START'); Set-Content -Path '{trigger}.up' -Value 1; while (!(Test-Path '{trigger}')) {{ Start-Sleep -Milliseconds 50 }}; Write-Output ('SHELL_LIVE_' + 'DONE'); exit 0"
             )
         } else {
             format!(
-                "printf 'SHELL_LIVE_%s\\n' START; while [ ! -e '{trigger}' ]; do sleep 0.05; done; printf 'SHELL_LIVE_%s\\n' DONE; exit 0"
+                "printf 'SHELL_LIVE_%s\\n' START; touch '{trigger}.up'; while [ ! -e '{trigger}' ]; do sleep 0.05; done; printf 'SHELL_LIVE_%s\\n' DONE; exit 0"
             )
         }
     };
@@ -1614,7 +1614,9 @@ fn running_background_shell_survives_model_switch_and_mcp_restart() {
         };
         let b = f.b_name.clone();
         f.say(id, "Start background shell");
-        // Approve the Bash tool call once it asks.
+        // Approve the Bash tool call once it asks. The command says when it has written its first
+        // line: on a loaded computer it is listed well before.
+        let up = f.dir.join(format!("{trigger}.up"));
         wait(&mut f, "bash started and foreground turn ended", |f| {
             let s = f.st.native_session(id).unwrap();
             if let Some(status) =
@@ -1626,7 +1628,7 @@ fn running_background_shell_survives_model_switch_and_mcp_restart() {
                     }
                 }
             }
-            !s.is_running() && s.shells().iter().any(|sh| sh.id == "bash_1" && sh.ended.is_none())
+            up.exists() && !s.is_running() && s.shells().iter().any(|sh| sh.id == "bash_1" && sh.ended.is_none())
         });
         f.turn_ends(id);
         wait(&mut f, "title settled", |f| f.st.native_session(id).is_some_and(|s| s.title().is_some()));
@@ -1909,8 +1911,6 @@ fn handover_waits_for_running_subagent_and_includes_its_result() {
                 fake::Reply::Gate(child_gate, Box::new(say("SUBAGENT_FINAL_RESULT_42"))),
                 say(r#"{"goal":"Handover summary text"}"#),
                 say("Continued in new session."),
-                say("New title"),
-                say("Extra"),
             ],
             "cancel" => vec![
                 start_child,
@@ -1919,8 +1919,6 @@ fn handover_waits_for_running_subagent_and_includes_its_result() {
                 say("Started child."),
                 fake::Reply::Gate(child_gate, Box::new(say("SUBAGENT_CANCEL_RESULT"))),
                 say("Parent heard child after cancel."),
-                say("Title"),
-                say("Extra"),
             ],
             "stop" => vec![
                 start_child,
@@ -1930,8 +1928,6 @@ fn handover_waits_for_running_subagent_and_includes_its_result() {
                 fake::Reply::Gate(child_gate, Box::new(say("NEVER_REACHED"))),
                 say(r#"{"goal":"Handover after stop"}"#),
                 say("Continued after stop."),
-                say("New title"),
-                say("Extra"),
             ],
             _ => {
                 let high = Tokens { input: 250_000, ..Tokens::default() };
@@ -1950,7 +1946,17 @@ fn handover_waits_for_running_subagent_and_includes_its_result() {
                 ]
             }
         };
-        let mut f = fixture_with(&format!("handover-subagent-{mode}"), a_replies, script("B"), &|_, _| {});
+        let mut f = fixture_with(&format!("handover-subagent-{mode}"), Vec::new(), script("B"), &|_, _| {});
+        // The tab asks for its title beside the turns, at no fixed place among them: it is
+        // answered apart, or it takes the reply meant for the child or the summary.
+        let in_order = std::sync::Mutex::new(std::collections::VecDeque::from(a_replies));
+        f.a.set_handler(move |request| {
+            if request.json()["system"].to_string().contains("You name chat sessions") {
+                return fake::anthropic_turn(&["New title"], &[], Tokens::default());
+            }
+            let next = in_order.lock().unwrap().pop_front();
+            next.unwrap_or_else(|| fake::anthropic_turn(&["Extra"], &[], Tokens::default()))
+        });
         let id = f.id;
         let old_session_id = f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session.clone();
         f.say(id, "Start background helper");

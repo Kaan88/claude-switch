@@ -382,6 +382,16 @@ pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: 
             (Some(NativeScope::OutsideFolder { display, .. }), _) => {
                 format!("Allow edits in {} for this session", escape_visible(display))
             }
+            (Some(NativeScope::WebSearch), _) => "Allow web search for this session".into(),
+            (Some(NativeScope::WebFetch { domain }), _) if domain.len() <= 32 => {
+                format!("Allow {} for this session", escape_visible(domain))
+            }
+            (Some(NativeScope::WebFetch { domain }), _) => {
+                let (scope, complete) = scope_text("Domain:", std::slice::from_ref(domain), &[], text_w, scale);
+                scope_complete = complete;
+                desc = scope;
+                "Allow this domain for this session".into()
+            }
             (_, Some(SessionCommand::Exact { outside: false })) => "Allow this exact command for this session".into(),
             (_, Some(SessionCommand::Exact { outside: true })) => {
                 "Allow this exact command outside the sandbox for this session".into()

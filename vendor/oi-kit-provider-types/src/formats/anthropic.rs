@@ -2081,7 +2081,8 @@ mod tests {
             },
         )?;
 
-        assert_eq!(payload["thinking"]["type"], "enabled");
+        // Claude Switch: with no effort such a model thinks adaptively, its default.
+        assert_eq!(payload["thinking"]["type"], "adaptive");
 
         Ok(())
     }
@@ -2573,7 +2574,8 @@ mod tests {
 
         assert_eq!(payload["thinking"]["type"], "adaptive");
         assert!(payload.get("temperature").is_none());
-        assert_eq!(payload["output_config"]["effort"], "high");
+        // Claude Switch: with no effort chosen, none is named.
+        assert!(payload.get("output_config").is_none());
 
         Ok(())
     }
