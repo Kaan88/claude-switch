@@ -10,8 +10,12 @@ use oi_kit_providers::openrouter::OPENROUTER_KNOWN_MODELS;
 
 use super::{Family, Key, Preset, find};
 use crate::Config;
-use crate::probe::Listed;
+use crate::probe::{Listed, ModelRead};
 use crate::provider::Client;
+
+/// Sentinel model name placed in a probe client's declarative definition so oi-kit's internal
+/// 404 fallback to static models can be detected without an extra request.
+pub(super) const FALLBACK_SENTINEL: &str = "__cs_static_fallback_sentinel__";
 
 /// The models asked for their window one by one, at most.
 const ASKED: usize = 64;
@@ -108,7 +112,7 @@ pub(crate) async fn list(
     preset: &Preset,
     config: &Config,
     named: &[String],
-) -> Result<Vec<Listed>, ProviderError> {
+) -> Result<ModelRead, ProviderError> {
     let own_server = preset.family == Family::OpenAi && preset.key != Key::Needed;
     let raw_inventory = (preset.family == Family::OpenRouter || own_server)
         && preset.definition.as_ref().is_none_or(|d| d.dynamic_models != Some(false));
@@ -117,7 +121,7 @@ pub(crate) async fn list(
         .as_ref()
         .and_then(|body| body.as_ref().ok())
         .and_then(|body| body["data"].as_array().or_else(|| own_server.then(|| body.as_array()).flatten()));
-    let names = match if let Some(models) = models {
+    let (names, fallback) = match if let Some(models) = models {
         // Use the same inventory for both recommendations and windows. Recommendation rules
         // adapted from oi-kit (Apache-2.0), Provider::fetch_recommended_models and OpenRouter.
         let mut names: Vec<_> = models
@@ -153,13 +157,17 @@ pub(crate) async fn list(
     } else {
         client.provider.fetch_recommended_models(false).await
     } {
+        Ok(names) if names.iter().any(|n| n == FALLBACK_SENTINEL) => match &preset.definition {
+            Some(d) if !d.models.is_empty() => (d.models.iter().map(|m| m.name.clone()).collect(), true),
+            _ => (Vec::new(), true),
+        },
         // oi-kit falls back to the definition's list on a 404 only; some servers answer an
         // unknown path with another refusal.
         Err(ProviderError::RequestFailed(why)) => match &preset.definition {
-            Some(d) if !d.models.is_empty() => d.models.iter().map(|m| m.name.clone()).collect(),
+            Some(d) if !d.models.is_empty() => (d.models.iter().map(|m| m.name.clone()).collect(), true),
             _ => return Err(ProviderError::RequestFailed(why)),
         },
-        other => other?,
+        other => (other?, false),
     };
     let mut out: Vec<Listed> = Vec::new();
     for id in names {
@@ -230,5 +238,5 @@ pub(crate) async fn list(
             }
         }
     }
-    Ok(out)
+    Ok(ModelRead { models: out, fallback })
 }

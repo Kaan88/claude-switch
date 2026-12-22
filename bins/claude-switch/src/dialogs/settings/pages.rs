@@ -149,7 +149,7 @@ impl Settings {
         }
     }
 
-    pub(in super::super) fn category(&self) -> &'static str {
+    pub(crate) fn category(&self) -> &'static str {
         pages()[self.index].0
     }
 
@@ -1381,6 +1381,7 @@ mod tests {
                     format: NativeFormat::Anthropic,
                     base_url: "http://gateway.lan:8080".into(),
                     key_env: None,
+                    env_origin_unverified: false,
                     chatgpt: false,
                     models: vec![model("sonnet[1m]", Some(1_000_000)), model("opus", None)],
                     cold_minutes: None,
@@ -1391,6 +1392,7 @@ mod tests {
                     format: NativeFormat::OpenAi,
                     base_url: "http://gateway.lan:8080/v1".into(),
                     key_env: Some("GATEWAY_KEY".into()),
+                    env_origin_unverified: false,
                     chatgpt: false,
                     models: vec![model("gpt-6.2-sol", None)],
                     cold_minutes: Some(55),

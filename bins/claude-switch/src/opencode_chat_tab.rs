@@ -58,6 +58,7 @@ pub enum HostAction {
     Checkpoint,
     ChoosePictures,
     NativeAction(u32),
+    NativeModelPickerOpened,
     ReviewWork,
     /// Open another native chat in the source folder. None requests a fresh tab.
     OpenSession(Option<crate::opencode_chat::types::SessionTarget>),
@@ -121,6 +122,20 @@ pub trait ChatPane {
     #[cfg(test)]
     fn pick_native_model(&mut self, _model: crate::opencode_chat::types::ModelRef) {
         unreachable!()
+    }
+    #[cfg(test)]
+    fn model_picker_rows(&self) -> Option<Vec<(String, bool)>> {
+        None
+    }
+    fn sync_native_models(
+        &mut self,
+        _models: Vec<crate::native_chat::ModelLookupEntry>,
+        _note: Option<String>,
+    ) -> bool {
+        false
+    }
+    fn sync_native_context_window(&mut self, _window: Option<u64>) -> bool {
+        false
     }
     fn native_compaction(
         &mut self,
@@ -1275,6 +1290,7 @@ impl AppState {
     /// Drains background updates for every OpenCode chat tab, including hidden ones.
     pub fn opencode_chat_woke(&mut self, cx: &mut Cx<'_, Msg>) {
         let now = cx.now();
+        self.follow_native_settings();
         let (shown_changed, strip_changed) = self.drain_opencode_chats(now);
         let open_changed = self.take_native_open_jobs(now);
         if self.tabs.list.iter().any(|tab| tab.is_opencode_chat() && tab.attention.pending_signal()) {
@@ -1442,6 +1458,11 @@ impl AppState {
                 }
                 HostAction::NativeAction(item) if !matches!(item, 3..=5) => self.goal_chosen(tab_id, item),
                 HostAction::NativeAction(item) => self.choose_native_limit(tab_id, item, now),
+                HostAction::NativeModelPickerOpened => {
+                    self.apply_pending_native_model_refreshes();
+                    self.sync_native_tab_models(tab_id);
+                    self.refresh_stale_native_models(now);
+                }
                 HostAction::ReviewWork => {
                     if self.tabs.get(tab_id).is_some_and(|tab| tab.can_review_work()) {
                         self.review_opencode_work(tab_id);
