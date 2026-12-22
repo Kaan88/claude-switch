@@ -1,5 +1,5 @@
-//! Timings of what the window did on every frame before 2026-12-01 (docs/TODO.md, "CPU and
-//! memory"). Not run by default: `cargo test -p claude-switch -- --ignored perf_ --nocapture`.
+//! Timings of what the window did on every frame before 2026-12-01 (the TODO list of that
+//! day). Not run by default: `cargo test -p claude-switch -- --ignored perf_ --nocapture`.
 //! Debug builds, so the numbers compare with each other, not with a release build.
 use std::time::{Duration, Instant};
 

@@ -574,28 +574,71 @@ struct Inner {
     wake: Wake,
 }
 
-impl NativePort {
-    /// A port over `session`. The first drain gives the whole conversation and the status.
-    /// The models the picker offers; without it, only the tab's own.
-    pub fn with_models(self, mut models: Vec<ModelLookupEntry>) -> NativePort {
-        {
-            let mut inner = self.inner.lock().unwrap();
-            // A resumed or manually named model may be absent from the endpoint's saved list.
-            for model in &inner.status.models {
-                if !models.iter().any(|(_, _, m)| m.provider == model.provider && m.id == model.id) {
-                    models.push((
-                        inner.session.catalogue().into(),
-                        inner.session.uses_custom_endpoint(),
-                        model.clone(),
-                    ));
-                }
+/// Applies `models` and `note` from the live config onto `status`, preserving cached picture
+/// support per `(provider, id)` and keeping the tab's current model selected (marked unlisted) if
+/// it disappeared from its endpoint's list. Returns `true` when anything in `status` changed.
+pub(crate) fn apply_models_to_status(status: &mut Status, models: &[ModelLookupEntry], note: Option<String>) -> bool {
+    let mut next: Vec<ModelInfo> = models
+        .iter()
+        .map(|(_, _, info)| {
+            let mut m = info.clone();
+            if m.images.is_none()
+                && let Some(prev) = status.models.iter().find(|old| old.provider == m.provider && old.id == m.id)
+            {
+                m.images = prev.images;
             }
-            inner.status.models = models.iter().map(|(_, _, m)| m.clone()).collect();
-            let wake = self.wake.clone();
+            m
+        })
+        .collect();
+    let mut unlisted = false;
+    if let Some(cur) = &status.model
+        && !next.iter().any(|m| m.provider == cur.provider && m.id == cur.id)
+    {
+        unlisted = true;
+        let images =
+            status.models.iter().find(|old| old.provider == cur.provider && old.id == cur.id).and_then(|m| m.images);
+        next.push(ModelInfo {
+            provider: cur.provider.clone(),
+            id: cur.id.clone(),
+            name: cur.id.clone(),
+            variants: Vec::new(),
+            default_variant: None,
+            images,
+        });
+    }
+    if status.models == next && status.native_model_unlisted == unlisted && status.native_models_note == note {
+        return false;
+    }
+    status.models = next;
+    status.native_model_unlisted = unlisted;
+    status.native_models_note = note;
+    true
+}
+
+impl NativePort {
+    fn apply_models(inner: &mut Inner, wake: &Wake, models: Vec<ModelLookupEntry>, note: Option<String>) -> bool {
+        let changed = apply_models_to_status(&mut inner.status, &models, note);
+        let mut lookup: Vec<ModelLookupEntry> = Vec::new();
+        for info in &inner.status.models {
+            if info.images.is_some() {
+                continue;
+            }
+            if let Some((catalogue, custom, _)) =
+                models.iter().find(|(_, _, m)| m.provider == info.provider && m.id == info.id)
+            {
+                lookup.push((catalogue.clone(), *custom, info.clone()));
+            } else {
+                lookup.push((inner.session.catalogue().into(), inner.session.uses_custom_endpoint(), info.clone()));
+            }
+        }
+        if lookup.is_empty() {
+            inner.model_lookup = None;
+        } else if changed || inner.model_lookup.is_none() {
+            let wake = wake.clone();
             inner.model_lookup = ModelLookup::start(
                 move || wake(),
                 move |_, _| {
-                    models
+                    lookup
                         .into_iter()
                         .map(|(catalogue, custom, mut model)| {
                             model.images = claude_switch_agent::probe::picture_support(&catalogue, &model.id, custom);
@@ -605,6 +648,20 @@ impl NativePort {
                 },
             )
             .ok();
+        }
+        changed
+    }
+
+    /// The models the picker offers; without it, only the tab's own.
+    #[cfg(test)]
+    pub fn with_models(self, models: Vec<ModelLookupEntry>) -> NativePort {
+        self.with_models_and_note(models, None)
+    }
+
+    pub fn with_models_and_note(self, models: Vec<ModelLookupEntry>, note: Option<String>) -> NativePort {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            Self::apply_models(&mut inner, &self.wake, models, note);
             inner.status_changed = true;
         }
         self
@@ -760,6 +817,32 @@ impl NativePort {
 impl Port for NativePort {
     fn native_endpoint(&self, pending: bool) -> Option<claude_switch_core::config::Endpoint> {
         self.inner.lock().unwrap().meter.submission_endpoint(pending)
+    }
+
+    fn update_native_models(&self, models: Vec<ModelLookupEntry>, note: Option<String>) {
+        let mut inner = self.inner.lock().unwrap();
+        if Self::apply_models(&mut inner, &self.wake, models, note) {
+            inner.status_changed = true;
+            drop(inner);
+            (self.wake)();
+        }
+    }
+
+    fn update_native_context_window(&self, window: Option<u64>) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.context_window == window && inner.status.panels.context.limit == window {
+            return;
+        }
+        inner.context_window = window;
+        let ctx = &mut inner.status.panels.context;
+        ctx.limit = window;
+        ctx.percent = ctx
+            .tokens
+            .zip(window.filter(|w| *w > 0))
+            .map(|(tokens, w)| ((100 * tokens) as f64 / w as f64).round() as u32);
+        inner.status_changed = true;
+        drop(inner);
+        (self.wake)();
     }
 
     fn send(&self, command: Command) -> bool {
@@ -1931,6 +2014,13 @@ impl Inner {
                 self.status_changed = true;
             }
             Event::Calling | Event::Retry(_) | Event::Declined { .. } => {}
+            Event::Warning(text) => {
+                self.take_instruction_notices();
+                let mut notices = self.meter.notices.lock().unwrap();
+                notices.instructions.get_or_insert_default().push(Notice::new(text));
+                drop(notices);
+                self.notices_changed = true;
+            }
             Event::Usage(u) | Event::OtherUsage(u) => {
                 let context = &mut self.status.panels.context;
                 if matches!(e, Event::Usage(_)) {
@@ -2347,15 +2437,23 @@ impl Inner {
             self.status_changed = true;
         }
         if self.built.is_none() {
-            self.meter.notices.lock().unwrap().instructions.get_or_insert_with(|| {
-                self.session.take_instruction_notes().iter().map(|n| Notice::new(n.text())).collect()
-            });
+            self.take_instruction_notices();
         }
-        if let Some(models) = self.model_lookup.as_ref().and_then(ModelLookup::finished) {
+        if let Some(resolved) = self.model_lookup.as_ref().and_then(ModelLookup::finished) {
             self.model_lookup = None;
-            if let Some(models) = models {
-                self.status.models = models;
-                self.status_changed = true;
+            if let Some(resolved) = resolved {
+                let mut any = false;
+                for info in &mut self.status.models {
+                    if let Some(found) = resolved.iter().find(|r| r.provider == info.provider && r.id == info.id)
+                        && info.images != found.images
+                    {
+                        info.images = found.images;
+                        any = true;
+                    }
+                }
+                if any {
+                    self.status_changed = true;
+                }
             }
         }
         // Only a successful writer transfer gives a new pane these IDs.
@@ -2689,6 +2787,13 @@ impl Inner {
         }
         self.meter.notices.lock().unwrap().mcp = lines.into_iter().map(Notice::new).collect();
         self.notices_changed = true;
+    }
+
+    /// What was cut or left out of the instruction files, read once for the tab.
+    fn take_instruction_notices(&self) {
+        self.meter.notices.lock().unwrap().instructions.get_or_insert_with(|| {
+            self.session.take_instruction_notes().iter().map(|n| Notice::new(n.text())).collect()
+        });
     }
 
     /// Reads the custom commands again; the slash menu offers them.

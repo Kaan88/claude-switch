@@ -28,8 +28,8 @@ The job's folder is the folder it is started in. Then, on stdin:
 {"type":"user","uuid":"1b0e…","message":{"role":"user","content":"Fix the failing test."}}
 ```
 
-`content` is text or a list of `text` blocks. A message with a picture is refused when the
-selected model does not support pictures. Other fields are ignored.
+`content` is text or a list of `text` and `image` blocks (pictures as base64). A message with a
+picture is refused when the selected model does not support pictures. Other fields are ignored.
 
 - A line that comes while a turn runs **steers** it: the model reads it between two steps. One that
   comes too late for that starts the next turn.
@@ -45,7 +45,7 @@ A flag, or a value, that is not listed here is an error.
 | Flag | |
 |---|---|
 | `--model ID` | Required, as the endpoint names it |
-| `--effort` | `low`, `medium`, `high` (default), `xhigh`, `max` |
+| `--effort` | `low`, `medium`, `high`, `xhigh` or `max`; without it, the provider's own default |
 | `--api-format` | `anthropic`, `openai` (Chat Completions) or `responses` |
 | `--base-url URL` | With or without `/v1` |
 | `--api-key-env NAME` | The variable that holds the key |
@@ -55,6 +55,8 @@ A flag, or a value, that is not listed here is an error.
 | `--resume ID` | Go on with a session (`session_id` of any event) |
 | `--session-dir DIR` | Where sessions are kept |
 | `--append-system-prompt TEXT` | Added at the end of the system prompt |
+| `--no-instructions` | Leaves out the global and project instruction files and the project memory |
+| `--no-settings` | Leaves out user settings, global instructions, project memory, and the user's skills and agent files. Not with `--endpoint` |
 | `--permission-mode` | `dontAsk` (default), `acceptEdits`, `auto`; see below |
 | `--sandbox-network` | With `auto`: commands may use the network |
 | `--allowedTools RULE…` | See below. `--allowed-tools` too |
@@ -85,17 +87,18 @@ safest way there.
 
 `--endpoint` reads Claude Switch's settings and credential store through `claude-switch-core`, with no
 window code. An endpoint signed in with ChatGPT is refused: renewing its tokens replaces the saved
-ones, which would sign the window out. The saved key is read for the endpoint's own address, as a
+ones, which would sign the window out. So is a provider picked from the list in Settings: give its
+address with `--base-url` instead. The saved key is read for the endpoint's own address, as a
 window's tab reads it: one saved for another address, or before addresses were bound, is refused with
 what to do, and nothing is sent. A subagent on another model of the endpoint runs in that model's
 saved context window.
 
 ## Instructions and skills
 
-Jobs use the same global and project instruction files and skill folders as native tabs.
+Jobs use the same global and project instruction files, project memory and skill folders as native tabs.
 Job instructions and `--append-system-prompt` follow the assembled session prompt.
-Use `--no-instructions` to omit global and project instruction files, or `--no-settings`
-to skip user settings, global instructions and user skills. With `--no-settings`,
+Use `--no-instructions` to omit the instruction files and project memory, or `--no-settings`
+to skip user settings, global instructions, project memory and user skills. With `--no-settings`,
 give the endpoint directly with `--api-format` and `--base-url`.
 
 ## What may run
@@ -111,6 +114,9 @@ and `.claude/` are never allowed by a rule.
 | `acceptEdits` | Also Write and Edit inside the folder |
 | `auto` | Also commands, in the sandbox. An error at the start where there is no sandbox (Windows, for now) |
 
+These modes are the program's own. The window's Open mode, which runs most calls unasked, does not
+exist here.
+
 Rules for `--allowedTools`, apart by spaces or commas:
 
 | Rule | Allows |
@@ -119,7 +125,7 @@ Rules for `--allowedTools`, apart by spaces or commas:
 | `Edit`, `Edit(docs/**)` | Write and Edit in the folder, or of matching files in it |
 | `WebFetch` | Fetching any page |
 | `mcp__server`, `mcp__server__tool` | An MCP server's tools, or one of them |
-| `Read`, `Grep`, `Glob`, `TodoWrite`, `BashOutput`, `KillShell`, `Task`, `Skill` | Nothing new: they always run |
+| `Read`, `Grep`, `Glob`, `TodoWrite`, `BashOutput`, `KillShell`, `Task`, `Skill`, `SessionHistory` | Nothing new: they always run |
 
 There is **no way to allow every command** (decision E3): `Bash`, `Bash(*)` and programs that run
 whatever they are given (`Bash(python:*)`, `Bash(bash -c:*)`) are errors. Mind that a rule allows
@@ -127,8 +133,8 @@ whatever follows: `Bash(git diff:*)` also allows `git diff --output=FILE`, which
 
 AskUserQuestion is not offered. WebSearch is not either, since it needs a search provider.
 
-Skills and agent files are read from `~/.claude` and the project's `.claude`, as in the window. A
-project's `.mcp.json` is never started.
+Skills and agent files come from the same folders as in the window (`NATIVE-AGENT.md`, "Skills" and
+"Subagents"). A project's `.mcp.json` is never started.
 
 ## Events
 
@@ -143,6 +149,7 @@ there when the job starts; the events are as they would be without it.
 | `assistant` | One whole block in `message.content`: `text`, `thinking` or `tool_use` |
 | `user` | One `tool_result`: `tool_use_id`, `content` (text), `is_error` |
 | `system` / `api_retry` | A model call failed and is tried again: `attempt`, `max_retries`, `error` |
+| `system` / `warning` | Something to put right while the job goes on, in `message`: a context window that is not known and too small as assumed |
 | `system` / `background_tasks_changed` | The background commands that run now: `tasks` of `task_id`, `task_type` (`local_bash`), `description` |
 | `result` | A turn is over |
 

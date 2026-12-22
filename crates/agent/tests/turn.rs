@@ -248,6 +248,28 @@ fn a_conversation_too_long_is_told_apart() {
     assert_eq!(model.model_requests().len(), 1, "a too-long conversation is not retried");
 }
 
+/// The gateway finds out only after the answer's stream has begun.
+#[test]
+fn a_conversation_too_long_is_told_apart_in_a_stream_too() {
+    let message = "prompt is too long: the conversation is longer than the model's context window";
+    let error =
+        |code: Option<&str>| serde_json::json!({"type": "invalid_request_error", "message": message, "code": code});
+    for (format, event) in [
+        (
+            Format::Anthropic,
+            format!("event: error\ndata: {}\n\n", serde_json::json!({"type": "error", "error": error(None)})),
+        ),
+        (Format::OpenAi, format!("data: {}\n\n", serde_json::json!({"error": error(Some("context_length_exceeded"))}))),
+    ] {
+        let model = FakeModel::start(vec![Reply::Sse(vec![(std::time::Duration::ZERO, event)])]);
+        let (session, wake) = open(format, &model);
+        session.send("hi");
+        let events = until_idle(&session, &wake);
+        assert!(matches!(end(&events), End::Failed { kind: Failure::ContextFull, .. }), "{format:?}: {events:?}");
+        assert_eq!(model.model_requests().len(), 1);
+    }
+}
+
 #[test]
 fn a_cut_stream_fails_the_turn_and_keeps_the_history_well_formed() {
     let Reply::Sse(mut chunks) = fake::anthropic_turn(&["partial answer ", "more"], &[], Tokens::default()) else {

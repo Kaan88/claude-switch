@@ -1,5 +1,12 @@
 # What to borrow from OpenCode, and the memory work
 
+> **Research of 2026-12-20, kept as reference; state on 2026-12-22.** Built and merged: waking when background work
+> ends (#168), the cached system prompt (#175), recent messages kept when compacting (#174), full command output in a
+> file, commands without pagers and prompts, pictures and PDFs in Read, MCP servers that reconnect (#173), and the
+> feature candidates (`NATIVE-AGENT-ROADMAP.md`). Of the memory list: the harness and A (#178), command output and Read
+> of D (#173), and opening a session off the window's thread, from G (#184). C was tried and taken out. The rest is
+> open. File and line references are those of the day.
+
 Three research passes on 2026-12-20, from docs, releases, issues and source only: neither app was run. Sizes in MB are
 estimates calculated from the code until a table here says measured. "Missing in Switch" comes from reading ours at
 `8fdfb3c6`.
@@ -20,18 +27,18 @@ below start at `https://github.com/anomalyco/opencode/blob/c3a0e3dea/` (the thir
 
 | What | Where in OpenCode | For Switch | Size |
 |---|---|---|---|
-| Waking the agent when background work ends | `packages/core/src/tool/plugin/shell.ts` 44-51, 249-300; `packages/core/src/shell/result.ts`; PR #63699 | **In the first version, being built.** A `<background-result>` message enters the session and resumes it, unless the model already has the result; the tool text says not to poll | medium |
-| Long command output in a file | `packages/core/src/tool-output.ts` (307 lines, TypeScript), the local part of `packages/core/src/shell/capture.ts` | Port `keepEnds` and `cutNote` in place of `middle_cut`: straight to disk, the model gets start and end (50 KiB or 2,000 lines) and the path; kept 7 days. Not in Switch's settings folder, which our Read refuses. Item D below | small to medium |
+| Waking the agent when background work ends | `packages/core/src/tool/plugin/shell.ts` 44-51, 249-300; `packages/core/src/shell/result.ts`; PR #63699 | **Built (#168).** A `<background-result>` message enters the session and resumes it, unless the model already has the result; the tool text says not to poll | medium |
+| Long command output in a file | `packages/core/src/tool-output.ts` (307 lines, TypeScript), the local part of `packages/core/src/shell/capture.ts` | **Built (#173).** Port `keepEnds` and `cutNote` in place of `middle_cut`: straight to disk, the model gets start and end (50 KiB or 2,000 lines) and the path; kept 7 days. Not in Switch's settings folder, which our Read refuses. Item D below | small to medium |
 | Giving freed memory back on Windows | `apps/desktop/src/lib.rs` 100-230; when, `apps/desktop/src/shell/maintenance.rs` 74-125, `memory_reclaim.rs` | `HeapOptimizeResources`, then `HeapCompact`, on a background thread. Their rule: a 90 s cooldown; only when private commit exceeds live by 48 MiB, or live dropped by 4 MiB (maintenance) or 16 MiB (active); a full rest after 10 s without a redraw, a pass every 5 minutes because streaming starves the rest. Skip their 608-line scheduler. Item L | small |
 | Segment heap | https://github.com/anomalyco/opencode-rune/pull/2685 | One line in the manifest. Their gains are over mimalloc, which we do not use; against the normal heap 6 to 9 MB at rest in two suites, almost nothing in others, higher peaks. They also left mimalloc for the system heap on Windows and macOS, because it pinned memory (`apps/desktop/src/main.rs` 7-36, `lib.rs` 5-37): a reason to add no allocator. Try, expect little | small |
 | Smaller picture limits for hidden tabs | `crates/session-view/src/images/budget.rs`, `cache.rs` 21-105 | Decode at display size (320 to 720 pt times the scale); 12 MiB of decoded pixels active and 1 MiB after a tab switch; an evicted picture keeps its encoded bytes, so handles stay valid. Item J | small |
 | Finished subagent transcripts nobody opened | `apps/desktop/src/shell/tab_hibernate.rs` 1-27 | Dropped after 30 s and read again on a click: item I's design | small |
 | Packing old messages of idle tabs | `crates/opencode-kit/src/model/cold_chunks.rs` | Idea only: tied to their types. Our history is on disk, so unloading and rereading is simpler | medium |
 | System prompt eligible for caching | PR #64542 | ChatGPT sign-in uses a leading developer message and cache routing. The owner measured 99.9% cached reads with the Codex-style additions. | small |
-| Shell settings for unattended use | release 2.6.4 | Turn off pagers, editors and git password prompts for commands | small |
-| Read takes pictures and PDFs | docs, tools | Ours refuses binary files | small to medium |
-| Recent messages kept word for word when compacting | docs, compaction | About 15,000 tokens; ours hides everything behind the summary. Touches decision E2: the owner's choice | small to medium |
-| Dropped MCP servers reconnect on the next call | release 2.4.5 | No reconnect seen in `crates/agent/src/mcp.rs` | medium |
+| Shell settings for unattended use | release 2.6.4 | **Built (#173).** Turn off pagers, editors and git password prompts for commands | small |
+| Read takes pictures and PDFs | docs, tools | **Built (#173).** Ours refused binary files | small to medium |
+| Recent messages kept word for word when compacting | docs, compaction | **Built (#174).** About 15,000 tokens; ours hid everything behind the summary | small to medium |
+| Dropped MCP servers reconnect on the next call | release 2.4.5 | **Built (#173)** | medium |
 | Joining streamed pieces before the UI drains | `crates/opencode-kit/src/client/hub/coalesce.rs` 10, 118-160, 332 | Design, about 370 lines tied to their event type: text and reasoning pieces of one message are appended, tool progress replaces the last one, only the newest 64 entries are scanned, never across another kind of event. Ours is a few lines (item C) | small |
 | An appended-only part is measured only at its new end | `crates/opencode-kit/src/model/transcript/append_proof.rs` 25, 38-46; `crates/session-view/src/timeline/row_height/text_scan/live.rs` 11-16 | Design, for the pane's layout at every streamed piece | small |
 | Settled strings compressed | `crates/opencode-kit/src/model/tool/cold_str.rs` 1-28, 300 | Tool payloads and reasoning of 512 B or more, zstd level -1 once final, kept only under 7/8 of the size. Near-portable code (the best candidate for copied code); zstd is in our build through oi-kit | small |
@@ -43,13 +50,13 @@ below start at `https://github.com/anomalyco/opencode/blob/c3a0e3dea/` (the thir
 | Their release profile | their workspace `Cargo.toml` | Fat LTO, one codegen unit (25 to 60 minutes a build) and PGO; ours is `opt-level = 2` without LTO. Thin LTO is worth one timed trial, not more | nothing |
 
 Feature candidates (goals, continuing a subagent, `/btw`, going on after a usage limit, diff comments, `@` files, forks,
-worktree tabs) are in `NATIVE-AGENT-ROADMAP.md`, "Candidates from OpenCode, for later".
+worktree tabs) are built; see `NATIVE-AGENT-ROADMAP.md`, "Candidates from OpenCode".
 
 Skipped, with the reason: automations (large, spend usage unattended; look again after the wake-up), cache warming (costs
-requests; the gateway keeps its process warm), background compaction (parked; OpenCode now has it on by default), git
+requests; the gateway keeps its process warm), background compaction (parked then, built since; OpenCode has it on by default), git
 snapshots for undo (E1; miss ignored files), nested subagents, Code Mode, plugins and language servers, a built-in
 browser, image and video generation, dictation, web and phone access, sharing. OpenCode now allows almost everything
-without asking; ours stays stricter on purpose. It made background the only way for subagents and its users want the
+without asking; so do native tabs since Open mode became their default (2026-12-22). It made background the only way for subagents and its users want the
 blocking way back (#64073): keep blocking as our default.
 
 ## Memory and work in native tabs, in order
@@ -66,9 +73,9 @@ saving for very long sessions and the riskiest: late, with its own review.
 | B | `Store::read(\|c\| ...)`: `shown()` and the id lookups under the lock, no snapshot | C: one full copy less per build, per Write or Edit, per answered ask | small; low | `A/store.rs`, `A/session.rs` 340, 376, 604, 714, `A/tools/mod.rs` 397 | the same three rewrite `session.rs` and `tools/mod.rs`: on top of them |
 | H | `turn_diff` on a worker; `Status` without the patches inside it (`Arc` for the diff, models and sessions) | C: no file reads or diffs on the window's thread; a status clone from MBs to bytes | small to medium; low | `B/native_chat.rs` 914, 1099-1135; `B/opencode_chat/types.rs` 654; `panels.rs` | pane-tools, goals |
 | E | Wait for a shell's end without polling (`WaitForSingleObject` on the process handle, a blocking `wait` on Unix); a ring buffer for its output | C: 50 wake-ups a second per running shell to 0; no megabyte moves | small to medium; medium, ending the tree while another thread waits | `A/tools/bash.rs` 245-258, 326-339; `shells.rs` 140-146 | as D |
-| D | Command output to a file; `Read` streaming by lines; `Grep` stopping at its limit | C: a 2 GB peak to under 10 MB for 1 GB of output; Read from 128 MB to the lines asked | medium; medium | `A/tools/bash.rs`, `shells.rs`, `read.rs` 55-62, `grep.rs` 90-107 | **hard**: the three above (`bash.rs` +260, `shells.rs` +486) and windows-sandbox. Read and Grep alone collide only with global-instructions (4 lines in `grep.rs`) and could go first |
+| D | **Command output and Read done (#173).** Command output to a file; `Read` streaming by lines; `Grep` stopping at its limit | C: a 2 GB peak to under 10 MB for 1 GB of output; Read from 128 MB to the lines asked | medium; medium | `A/tools/bash.rs`, `shells.rs`, `read.rs` 55-62, `grep.rs` 90-107 | **hard**: the three above (`bash.rs` +260, `shells.rs` +486) and windows-sandbox. Read and Grep alone collide only with global-instructions (4 lines in `grep.rs`) and could go first |
 | I | Finished subagents' sessions dropped 30 s after they end if nobody opened them, read again on a click | G: one conversation and one HTTP client per finished child | small to medium; low | `A/subagents.rs`, `B/native_chat.rs` 1138-1180 | the same three (`subagents.rs`) |
-| G | Sessions opened off the window's thread; a restored tab only when it is first shown | C: startup stops growing with the number of native tabs; G: tens to hundreds of ms per large session | medium; medium: asks, attention marks and background news of a tab not opened yet | `B/native_chat_tab.rs` 553-624, `B/resume_tabs.rs` 2631, `A/session.rs` 233-330 | all-providers, goals, cold-wait and windows-sandbox (all edit `native_chat_tab.rs`); the wake-up branch's orphans work needs every session at start: settle with it |
+| G | **First half done (#184).** Sessions opened off the window's thread; a restored tab only when it is first shown | C: startup stops growing with the number of native tabs; G: tens to hundreds of ms per large session | medium; medium: asks, attention marks and background news of a tab not opened yet | `B/native_chat_tab.rs` 553-624, `B/resume_tabs.rs` 2631, `A/session.rs` 233-330 | all-providers, goals, cold-wait and windows-sandbox (all edit `native_chat_tab.rs`); the wake-up branch's orphans work needs every session at start: settle with it |
 | K | Pictures downscaled on send to what the model reads; MCP results capped | C: every per-step copy inside oi-kit (five to seven) shrinks with it | small to medium; low to medium (quality) | the composer's send path, `A/tools/mod.rs` 373, `A/mcp.rs` | the same three (`mcp.rs`) |
 | J | Hidden tabs drop row bodies and decoded pictures on `tab_left` after a delay; the port's picture cache gets a limit | G: MBs per hidden tab with a long transcript | medium; medium: scroll position and the unread line on return | `B/view/opencode/mod.rs` 3449, `B/view/ui.rs`, `B/view/model.rs` 1032, `B/native_chat.rs` 1261 | pane-tools |
 | F | Compaction and undo as a small record (ids and the summary), not a whole-conversation line; the messages the model no longer reads archived out of the live `Conversation`, read from the file by pages | C: the store, the snapshots and the per-step copies stop growing past one context; the file stops growing quadratically | large: a format change that must still read old files; high | `A/compaction.rs`, `history.rs`, `store.rs`, `shown.rs`, `B/native_chat.rs` | the same three (`history.rs`, `shown.rs`, `session.rs`); prompt-cache (`history.rs`) |
@@ -275,6 +282,4 @@ is tried again.
 - The uncommitted work in the worktrees beyond their committed diffs against `main`; the collisions above are judged
   from those. Whether the all-providers work in progress already patches oi-kit for the catalogue.
 - The app's older 5 s poll and its cost at rest. macOS and Linux behaviour of every item (read for Windows first).
-- Least certain as "missing in Switch": MCP reconnect, the `@` picker.
-- Whether ChatGPT sign-in accepts a developer message from Switch, and whether it is cached.
 - Whether the server detaches the same way in the installed 2.6.5 (read in the source only). Rune's fonts and GPU buffers.
