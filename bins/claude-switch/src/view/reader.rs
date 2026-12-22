@@ -353,7 +353,7 @@ mod tests {
     }
 
     #[test]
-    fn a_selection_ends_when_the_tab_is_stepped_from_sessions_to_workers() {
+    fn a_selection_ends_when_sessions_gives_way_to_workers() {
         use crate::actions::{NEXT_TAB, PREV_TAB};
         let mut app = crate::state::AppState::new(crate::source::Source::Demo, Some(false), Default::default());
         app.apply_scan(crate::demo::scan(&app.config));
@@ -381,20 +381,27 @@ mod tests {
                 selected(&mut app).is_some()
             })
             .expect("text to select");
-        app.session_move(back, y);
-        let held = selected(&mut app);
-        assert!(held.is_some());
-        app.session_move(to, y);
-        assert_ne!(selected(&mut app), held, "the drag follows the pointer");
-        app.session_move(back, y);
+        for stepped in [true, false] {
+            assert!(app.session_press(area.w, Mods::default(), from, y, 1));
+            app.session_move(back, y);
+            let held = selected(&mut app);
+            assert!(held.is_some());
+            app.session_move(to, y);
+            assert_ne!(selected(&mut app), held, "the drag follows the pointer");
+            app.session_move(back, y);
 
-        app.command(Instant::now(), NEXT_TAB, None);
-        assert!(app.tabs.workers_shown());
-        app.command(Instant::now(), PREV_TAB, None);
-        assert!(!app.tabs.workers_shown());
-        app.session_move(to, y);
-        assert_eq!(selected(&mut app), held, "no button is down any more, and the selection is kept");
-        assert!(!app.shown_reader().unwrap().pressed);
+            if stepped {
+                app.command(Instant::now(), NEXT_TAB, None);
+            } else {
+                app.show_tab(crate::tabs::WORKERS);
+            }
+            assert!(app.tabs.workers_shown());
+            app.command(Instant::now(), PREV_TAB, None);
+            assert!(!app.tabs.workers_shown());
+            app.session_move(to, y);
+            assert_eq!(selected(&mut app), held, "stepped {stepped}: no button is down, the selection is kept");
+            assert!(!app.shown_reader().unwrap().pressed);
+        }
     }
 
     #[test]
