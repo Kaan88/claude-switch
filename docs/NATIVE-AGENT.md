@@ -207,6 +207,8 @@ skills, and the tools of the tab's MCP servers.
 - **Long command output** shows the start and end, up to 50 KiB or 2,000 lines. Read can open the user-only
   cache log for seven days. At 200 MB per command, the log keeps the first and latest output
   and reports dropped bytes. Shell logs and background archives share one 2 GB user cache.
+  Every Switch process shares that cache: when it stays busy for two seconds, the command runs and
+  answers without a saved log.
   Cleanup protects command logs until their result can read the output.
   Saving stops if less than 5 GB of disk space would remain. The model still sees a bounded preview.
   Read, Grep and Glob can access a

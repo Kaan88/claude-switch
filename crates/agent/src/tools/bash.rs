@@ -209,13 +209,14 @@ pub(crate) async fn run_in_step(
     let in_time = tokio::time::timeout(remaining, shell.wait()).await.is_ok();
     if !in_time && cx.wake {
         end_on_drop.0 = None;
-        return Ok(cx.shells.take_over(&shell, timeout, super::shells::MOVED_LIMIT, step, cancel));
+        let moved = super::shells::MOVED_LIMIT;
+        return Ok(super::shells::off_runtime(|| cx.shells.take_over(&shell, timeout, moved, step, cancel)));
     }
     if !in_time {
         shell.kill();
         shell.wait().await;
     }
-    let text = shell.output();
+    let text = super::shells::off_runtime(|| shell.output());
     match shell.ending() {
         Some(Ending::Failed(e)) if !in_time => Err(format!(
             "{text}\n\nThe command did not finish in {} seconds and could not be cleanly ended: {e}",
