@@ -2322,18 +2322,18 @@ fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<Resolv
 
     // Unwritten new draft (or empty 0-turn metadata-only file / demo): explicit endpoint allowed.
     if let Some(explicit) = input.explicit_endpoint {
-        if let Some(e) = endpoints.iter().find(|e| e.name == explicit) {
-            if let Some(m) = chosen_model(e, false) {
-                return Ok(ResolvedNativeOpen {
-                    file: exact_file,
-                    stamp,
-                    folder,
-                    endpoint: e.name.clone(),
-                    model: m,
-                    keep_folder_grants,
-                    history: loaded_history,
-                });
-            }
+        if let Some(e) = endpoints.iter().find(|e| e.name == explicit)
+            && let Some(m) = chosen_model(e, false)
+        {
+            return Ok(ResolvedNativeOpen {
+                file: exact_file,
+                stamp,
+                folder,
+                endpoint: e.name.clone(),
+                model: m,
+                keep_folder_grants,
+                history: loaded_history,
+            });
         }
         return Err(ask(
             format!("Endpoint \u{201c}{explicit}\u{201d} is no longer configured. Choose an endpoint:"),
