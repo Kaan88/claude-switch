@@ -84,7 +84,13 @@ pub struct Shells {
     /// Tests: a new command's leftover processes outlive the drain.
     #[cfg(test)]
     outlived: Mutex<bool>,
+    /// Tests: runs for each command while a Stop marks it.
+    #[cfg(test)]
+    pub(crate) pausing: Mutex<Option<Pausing>>,
 }
+
+#[cfg(test)]
+type Pausing = Box<dyn Fn(&Arc<Background>) + Send>;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Delivery {
@@ -1501,11 +1507,20 @@ impl Shells {
         let list = self.list.held();
         let resume_at = self.users() + 1;
         self.stop_epoch.fetch_add(1, Ordering::AcqRel);
-        list.iter()
-            .filter(|b| b.ending().is_none())
-            .filter(|b| b.resume_at.swap(resume_at, Ordering::AcqRel) != resume_at || b.capture.is_some())
-            .cloned()
-            .collect()
+        let mark = |b: &&Arc<Background>| {
+            // Held over both: a command that ends now has ended before Stop, or saves its end with
+            // the mark.
+            let end = b.end.held();
+            if end.is_some() {
+                return false;
+            }
+            #[cfg(test)]
+            if let Some(run) = self.pausing.held().as_ref() {
+                run(b);
+            }
+            b.resume_at.swap(resume_at, Ordering::AcqRel) != resume_at || b.capture.is_some()
+        };
+        list.iter().filter(mark).cloned().collect()
     }
 
     /// Saves the work a Stop paused. What ended since saved its own end, and a sealed ledger was
@@ -2065,7 +2080,8 @@ impl Shells {
     /// lookup. Never start a second request in the gap before it completes.
     pub(crate) fn answer_of(&self, server: &str, input: &Value, request: &str, scan: &mut Scan) -> Option<String> {
         use crate::news::ALREADY;
-        let list = self.list.held();
+        // Not held while output is read from the disk: Stop needs the list.
+        let list = self.list.held().clone();
         let mut answered = Vec::new();
         let mut waiting = Vec::new();
         let mut unknown = Vec::new();
@@ -2591,6 +2607,31 @@ mod tests {
         let (text, lost, _, _) = out.page(out.at, KEEP + SLACK, &Redactor::default(), true);
         assert!(text.ends_with("THE END\n") && lost == 0, "{lost}");
         assert_eq!(out.page(0, 1000, &Redactor::default(), true).0.as_bytes(), &line.repeat(16)[..1000]);
+    }
+
+    /// A result read slowly from the disk does not hold up Stop.
+    #[test]
+    fn stop_does_not_wait_for_an_answer_that_is_being_read() {
+        let shells = Arc::new(Shells::default());
+        let b = shells.fixture(true);
+        b.collect(b"REPORT");
+        b.finish(Ending::Exit(0), &Arc::downgrade(&shells));
+        std::thread::scope(|scope| {
+            let reading = b.out.lock().unwrap();
+            let answer = scope.spawn(|| shells.answer_of("w", &json!({"job": "job_1"}), "look", &mut Scan::default()));
+            std::thread::sleep(Duration::from_millis(200));
+            let (done, stopped) = std::sync::mpsc::channel();
+            let stopping = shells.clone();
+            scope.spawn(move || {
+                stopping.pause_running();
+                let _ = done.send(());
+            });
+            let stopped = stopped.recv_timeout(Duration::from_secs(2));
+            assert!(!answer.is_finished());
+            drop(reading);
+            assert!(stopped.is_ok(), "Stop waited for the read");
+            assert!(answer.join().unwrap().unwrap().contains("REPORT"));
+        });
     }
 
     #[test]

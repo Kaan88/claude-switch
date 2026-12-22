@@ -1664,3 +1664,33 @@ fn stop_cancels_the_turn_before_it_waits_for_the_disk() {
     };
     assert!(record.lines().any(paused), "what ran at Stop is held for the user: {record}");
 }
+
+/// A command that ends just as Stop marks it: its end is saved with the mark, so a chat opened again
+/// does not tell of it before the user's next message.
+#[test]
+fn a_command_that_ends_while_stop_marks_it_waits_for_the_user_after_a_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = FakeModel::start(vec![]);
+    let config = settings(&model, dir.path());
+    let s = opened("stop", &config);
+    let b = pending_command(&s);
+    let shells = Arc::downgrade(&s.inner.tools.context().shells);
+    *s.inner.tools.context().shells.pausing.lock().unwrap() = Some(Box::new(move |b| {
+        let (shells, ending) = (shells.upgrade().unwrap(), b.clone());
+        std::thread::spawn(move || finish(&shells, &ending));
+        b.wait_ended_within(Duration::from_millis(500));
+    }));
+    s.stop();
+    assert!(b.wait_ended());
+    drop(b);
+    drop(s);
+    let saved = std::fs::read_to_string(dir.path().join("stop.jsonl")).unwrap();
+    let rows = saved.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok());
+    let last = rows.rev().find(|row| row["op"] == "work").unwrap()["item"].clone();
+    assert!(last["end"].is_array() && last["resume"].as_u64() > Some(0), "{last}");
+    let s = opened("stop", &config);
+    assert!(!s.inner.has_news(), "told without the user");
+    let told = s.conversation().messages().iter().any(|m| m.as_concat_text().contains("REPORT_END"));
+    assert!(!told, "told without the user");
+    assert!(s.inner.take_news(false, Delivery::User).unwrap().as_concat_text().contains("REPORT_END"));
+}
