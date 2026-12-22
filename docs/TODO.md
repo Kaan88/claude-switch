@@ -1024,7 +1024,7 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
   post in read-only jobs.
 - **Raise Switch's toolkit pin** (2026-12-06, `feat/toolkit-adopt`): pinned to `010ac7e`;
   `$reviewedGit` and THIRD-PARTY-NOTICES updated; `updater::Guarded` adopted and the `.lck` added
-  to the uninstall list. The rows taken are in `docs/toolkit-suggestions-2026-12.md`.
+  to the uninstall list.
   Raised again to `6aef65e` (2026-12-08): the window host's Linux shadow and rounded corners
   (`host-shadow`, `client-margin`, the winit and softbuffer forks under `[patch.crates-io]`, both
   added to `$reviewedGit`). Nothing deprecated since `010ac7e`; the new opt-ins (settings
@@ -1703,7 +1703,7 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
   frame pixel for pixel in both themes, and an emptied box and a new row are drawn whole. Not seen
   in the running app with real Claude tabs (the demo's Chat tab only, through the bench).
 
-- Toolkit adoption, second batch (2026-12-01, branch `toolkit/adopt-mid`): the details facts use `propgrid` and the composer notice uses `InfoBar` with `action_with` kinds (`docs/toolkit-suggestions-2026-12.md`). Left: selecting and copying values in the details grid (the grid is built each frame; its selection state would have to live in `AppState`), and the InfoBar's pressed look is not wired. Seen only in picture tests (`notice`, `notice-wake`, `notice-unsaved`, the details shot).
+- Toolkit adoption, second batch (2026-12-01, branch `toolkit/adopt-mid`): the details facts use `propgrid` and the composer notice uses `InfoBar` with `action_with` kinds. Left: selecting and copying values in the details grid (the grid is built each frame; its selection state would have to live in `AppState`), and the InfoBar's pressed look is not wired. Seen only in picture tests (`notice`, `notice-wake`, `notice-unsaved`, the details shot).
 
 - The Sessions details show the conversation with the shared view, read-only, in a region that
   scrolls on its own (2026-11-28, branch `feature/workers-tab`; DESIGN.md, "Session organization").
