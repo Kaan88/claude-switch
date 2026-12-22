@@ -44,7 +44,36 @@ fn control_rects(r: Rect) -> (Rect, Rect, Rect) {
 }
 
 pub fn now_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(fixed) = FIXED_NOW.get() {
+        return fixed;
+    }
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+#[cfg(test)]
+thread_local! {
+    static FIXED_NOW: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// For tests: [`now_ms`] stands still on this thread as long as this lives, so that two pictures of
+/// the window show the same ages.
+#[cfg(test)]
+pub(crate) struct FixedNow(());
+
+#[cfg(test)]
+impl FixedNow {
+    pub(crate) fn start() -> Self {
+        FIXED_NOW.set(Some(now_ms()));
+        Self(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for FixedNow {
+    fn drop(&mut self) {
+        FIXED_NOW.set(None);
+    }
 }
 
 /// "just now", "5 min ago", "3 h ago", "2 days ago", then the date, in local time.

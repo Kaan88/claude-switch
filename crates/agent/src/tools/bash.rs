@@ -796,7 +796,14 @@ pub(crate) mod tree {
                 let rc = unsafe { libc::killpg(self.pgid, libc::SIGKILL) };
                 let pg_err = if rc != 0 {
                     let err = std::io::Error::last_os_error();
-                    (err.raw_os_error() != Some(libc::ESRCH)).then(|| err.to_string())
+                    let over = match err.raw_os_error() {
+                        Some(libc::ESRCH) => true,
+                        // macOS: nothing in the group can be signalled. The process, which is not
+                        // reaped yet, ended by itself a moment before.
+                        Some(libc::EPERM) => self.exited().is_ok_and(|exited| exited),
+                        _ => false,
+                    };
+                    (!over).then(|| err.to_string())
                 } else {
                     None
                 };
@@ -978,6 +985,17 @@ pub(crate) mod tree {
             assert_eq!(tree.drain_end(Duration::from_secs(2)), EndResult::Ended);
             assert_eq!(tree.drain_end(Duration::from_secs(2)), EndResult::Ended);
             assert_eq!(tree.drain_calls.load(Ordering::Relaxed), 1);
+        }
+
+        /// macOS refuses to signal a group in which only ended processes are left.
+        #[test]
+        fn ending_a_tree_that_just_ended_is_no_failure() {
+            let tree = sh("exit 0");
+            while !tree.exited().unwrap() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(tree.request_end(), Ok(()));
+            assert_eq!(tree.drain_end(Duration::from_secs(2)), EndResult::Ended);
         }
 
         /// B1: simultaneous natural exit (`wait`) and Stop (`request_end` + `drain_end`)
