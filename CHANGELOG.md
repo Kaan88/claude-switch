@@ -3,6 +3,8 @@
 ## Unreleased
 
 - Settings › Remote can show your native tabs on your phone, read-only, through your own Cloudflare Access sign-in: the open tabs, and each chat live with its earlier messages. It is off by default, listens only on this PC, and answers only the email addresses you name there. Setup: [docs/REMOTE.md](docs/REMOTE.md).
+- Saving or refreshing a ChatGPT sign-in in one Switch process and changing a key in another now take turns. Windows could show the older state of its key store for up to about a tenth of a second meanwhile, and a request made just then went out without its key or with the one before; on Linux one process could undo the other's change, and on macOS two could mix up the pieces of a sign-in.
+- On Windows, a removed API key that Credential Manager shows again right afterwards is removed again, and is not used until that succeeds. A key whose removal failed keeps its Remove button, and saving or removing a key waits for another window that is doing the same instead of failing.
 - On macOS, a background command of a native tab that ends just as you stop it or close its tab is no longer recorded as failed with "Operation not permitted".
 - The native agent can set a subagent's effort (`effort` in the Task tool), one of the levels its model lists. Left out, the subagent uses its agent file's effort or the tab's, as before.
 - A subagent on a model whose context window is not known is refused at once when the instructions and tools alone are too large for the 64,000 tokens assumed. It used to fail after two summaries. A native tab on such a model shows a note instead. Both say where to set the window.
