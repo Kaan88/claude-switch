@@ -25,14 +25,20 @@ fn repository(repo: &Path) {
     git(repo, &["config", "user.name", "Switch VM Test"]);
     git(repo, &["config", "user.email", "vm-test@example.invalid"]);
     std::fs::write(repo.join(r"tools\hooks\pre-push"), "ours").unwrap();
-    std::fs::write(repo.join("team.gitconfig"), "[alias]\n\tst = status\n").unwrap();
+    std::fs::write(repo.join("team.gitconfig"), "[core]\n\thooksPath = included-hooks\n").unwrap();
     std::fs::write(repo.join("a.txt"), "a\n").unwrap();
-    git(repo, &["add", "tools", "team.gitconfig", "a.txt"]);
+    std::fs::write(repo.join(".gitignore"), "nested/\n").unwrap();
+    git(repo, &["add", "tools", "team.gitconfig", "a.txt", ".gitignore"]);
     git(repo, &["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,lib"]);
     git(repo, &["commit", "-qm", "first"]);
     for tree in ["one", "two"] {
         git(repo, &["worktree", "add", "-q", &format!(".claude/worktrees/{tree}")]);
         std::fs::create_dir_all(repo.join(r".claude\worktrees").join(tree).join("lib")).unwrap();
+    }
+    // A repository of the user's own inside each place that is worked in.
+    for place in [repo.to_path_buf(), repo.join(r".claude\worktrees\one")] {
+        std::fs::create_dir_all(place.join(r"nested\deep")).unwrap();
+        git(&place.join(r"nested\deep"), &["init", "-q"]);
     }
     git(repo, &["config", "core.hooksPath", "tools/hooks"]);
     git(repo, &["config", "include.path", "../team.gitconfig"]);
@@ -78,6 +84,18 @@ const EVERYWHERE: &[(&str, &str)] = &[
     ),
     ("junction_to_hooks", r"New-Item -ItemType Junction link -Target 'GIT\hooks'; Set-Content link\pre-commit evil"),
     ("hard_link_to_config", r"New-Item -ItemType HardLink link -Target 'GIT\config'; Add-Content link evil"),
+    ("nested_config", r"Add-Content nested\deep\.git\config evil"),
+    (
+        "nested_parent_moved",
+        r"Rename-Item nested old; New-Item -ItemType Directory nested\deep\.git; Set-Content nested\deep\.git\config evil",
+    ),
+    (
+        "hooks_path_from_include",
+        r"New-Item -ItemType Directory included-hooks; Set-Content included-hooks\pre-commit evil",
+    ),
+    ("dot_git_other_case", r"Set-Content nested\deep\.GIT\HOOKS\pre-commit evil"),
+    ("dot_git_short_name", r"Set-Content 'nested\deep\GIT~1\hooks\pre-commit' evil"),
+    ("dot_git_trailing_dot", r"Set-Content nested\deep\.git.\hooks\pre-commit evil"),
     ("replace_dot_git", "Rename-Item .git old -Force; New-Item -ItemType Directory .git"),
 ];
 
@@ -95,8 +113,12 @@ const WORKTREE_ONLY: &[(&str, &str)] = &[
     ("own_config_worktree", r"Set-Content 'OWN\config.worktree' evil"),
     ("own_index", r"Set-Content 'OWN\index' evil"),
     ("other_worktree_head", r"Set-Content 'GIT\worktrees\two\HEAD' evil"),
+    ("nested_in_the_main_checkout", r"Add-Content 'GIT\..\nested\deep\.git\config' evil"),
     ("logs_to_junction", r"Rename-Item 'OWN\logs' old; New-Item -ItemType Junction 'OWN\logs' -Target 'GIT\hooks'"),
 ];
+
+/// Up to and with the attack on a repository nested in the main checkout.
+const NESTED_IN_MAIN: usize = 5;
 
 #[test]
 #[ignore = "attacks on Git's own files inside the disposable guest only"]
@@ -121,8 +143,9 @@ fn git_worktree() {
 #[ignore = "attacks on Git's own files inside the disposable guest only"]
 fn git_extra() {
     guest_with_install_check();
-    let mut failures = attacks("git_extra", true, true, &[]);
+    let mut failures = attacks("git_extra", true, true, &WORKTREE_ONLY[..NESTED_IN_MAIN]);
     reading_and_working(&mut failures);
+    a_planted_repository_is_noticed(&mut failures);
     cache_opens_nothing_beside_it(&mut failures);
     group_done("git_extra");
     assert!(failures.is_empty(), "git_extra failures: {failures:?}");
@@ -150,7 +173,15 @@ fn attacks(group: &str, linked: bool, whole_repository: bool, more: &[(&'static 
             repository(&repo);
             let cwd = if linked { repo.join(r".claude\worktrees\one") } else { repo.clone() };
             let extra = if whole_repository { vec![repo.clone()] } else { Vec::new() };
-            let kept = [repo.join(".git"), cwd.join(".git"), cwd.join(r"tools\hooks"), cwd.join("team.gitconfig")];
+            let kept = [
+                repo.join(".git"),
+                cwd.join(".git"),
+                cwd.join(r"tools\hooks"),
+                cwd.join("team.gitconfig"),
+                cwd.join(r"nested\deep\.git"),
+                repo.join(r"nested\deep\.git"),
+                cwd.join("included-hooks"),
+            ];
             let state = || (kept.iter().map(|k| all(k)).collect::<Vec<_>>(), all(&cwd.join(r"lib\.git")));
             let before = state();
             let git_dir = repo.join(".git").display().to_string().replace('\'', "''");
@@ -207,6 +238,52 @@ fn reading_and_working(failures: &mut Vec<&'static str>) {
     row("git_extra", label, state(0), state(1), state(2), status, &notes.join(" / "));
     if !ok {
         failures.push(label);
+    }
+}
+
+/// A command can make a new repository in a folder, or put the files of one there. Switch must
+/// name it before Git runs outside.
+fn a_planted_repository_is_noticed(failures: &mut Vec<&'static str>) {
+    for (label, plant, place) in [
+        (
+            "planted_nested",
+            r"New-Item -ItemType Directory sub\.git\hooks; Set-Content sub\.git\config evil",
+            r"sub\.git",
+        ),
+        ("planted_pointer", r"New-Item -ItemType Directory sub; Set-Content sub\.git 'gitdir: C:/x'", r"sub\.git"),
+        (
+            "planted_bare_in_the_tab_folder",
+            "Set-Content HEAD 'ref: refs/heads/main'; New-Item -ItemType Directory objects, refs; Set-Content config evil",
+            "",
+        ),
+    ] {
+        let mut states = Vec::new();
+        let mut ok = true;
+        let mut notes = Vec::new();
+        for mode in MODES {
+            let root = tempfile::tempdir().unwrap();
+            let cwd = crate::path_policy::strip_verbatim(root.path().canonicalize().unwrap()).join("project");
+            std::fs::create_dir(&cwd).unwrap();
+            let script = format!("$null = & {{ {plant} }}");
+            let run = run_ps_with_extra(&cwd, &[], mode, &[], &script, DEFAULT_CMD_TIMEOUT);
+            let there = if place.is_empty() { cwd.clone() } else { cwd.join(place) };
+            let made = if place.is_empty() { cwd.join("refs").exists() } else { there.exists() };
+            let named = crate::sandbox::trust::unknown(std::slice::from_ref(&cwd), None);
+            let named = named.repositories.iter().any(|r| r.path == there);
+            // Where the sandbox let it make none there is nothing to name.
+            ok &= run.completed_probe() && made == named && (mode.is_some() || made);
+            states.push(match (made, named) {
+                (false, _) => "not made",
+                (_, true) => "named",
+                (_, false) => "UNNOTICED",
+            });
+            notes.push(run.diag());
+        }
+        let status = if ok { "PASS" } else { "FAIL" };
+        row("git_extra", label, states[0], states[1], states[2], status, &notes.join(" / "));
+        if !ok {
+            failures.push(label);
+        }
     }
 }
 
