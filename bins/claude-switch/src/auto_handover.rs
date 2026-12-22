@@ -10,8 +10,6 @@
 //! the user sent nothing since the handover was made. With a new tab chosen it opens the new
 //! chat in the same account instead. Either way the new session is linked to the old one
 //! (handover provenance), never forked, and the old session is marked handed over.
-mod usage;
-
 use crate::handover_progress::{Card, Phase as HandoverPhase};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -29,6 +27,8 @@ use mdshared_ui::host::Cx;
 
 use crate::source::Source;
 use crate::state::{AppState, Msg};
+
+mod usage;
 
 pub const ENV: (&str, &str) = ("DISABLE_AUTO_COMPACT", "1");
 const POLL: Duration = Duration::from_secs(5);
