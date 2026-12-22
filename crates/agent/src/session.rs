@@ -31,9 +31,9 @@ use crate::store::{Loaded, Observer, Store};
 use crate::tools::{Context, Tools};
 
 mod autonomy;
-#[cfg(any(test, feature = "fake"))]
-pub use autonomy::AdmittedCall;
 pub use autonomy::Review;
+#[cfg(any(test, feature = "fake"))]
+pub use autonomy::{AdmittedCall, WAITS_FOR_USER};
 pub(crate) use autonomy::{Caller, Calls, RESERVED};
 pub(crate) use unanswered::UNANSWERED_AGAIN;
 pub use unanswered::{ANSWER_WITHIN, AnswerBy, was_unanswered};

@@ -1,5 +1,5 @@
-//! One bounded run of a native goal. A review belongs to one goal and one
-//! conversation version. Dropping it (pause, edit, Stop) discards late replies.
+//! One bounded run of a native goal. A review and a wait belong to one goal and one answer of the
+//! model, never to a conversation version, which a summary changes. Dropping it (pause, edit, Stop) discards late replies.
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
@@ -66,7 +66,7 @@ fn evidence(text: &str, max: usize) -> String {
 }
 
 /// How long `GOAL STATUS: WAITING` holds a goal for work that still runs, as in Claude Code tabs.
-/// Then one review follows and that work counts as there before: a server never ends.
+/// Then one review follows: a server never ends.
 pub(crate) const HOLD: Duration = BACKGROUND_NUDGE_FIRST;
 
 /// Snapshot of background work relevant to an active native goal.
@@ -84,13 +84,21 @@ struct BackgroundWork {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Waiting {
     /// Quiet while specific tracked goal work IDs run (or a permitted wake turn is about to deliver
-    /// their result). Remembers the conversation version of the answer that started the wait so
-    /// completion releases it once without re-parsing an old `GOAL STATUS: WAITING` line. Work that
-    /// still runs holds it `until` then ([`HOLD`]), `None` once that time is over.
-    Work { reason: Option<String>, ids: BTreeSet<String>, answer_version: u64, until: Option<Instant> },
+    /// their result). Remembers the answer that started the wait so completion releases it once
+    /// without re-parsing an old `GOAL STATUS: WAITING` line. Work that still runs holds it `until`
+    /// then ([`HOLD`]), `None` once that time is over.
+    Work { reason: Option<String>, ids: BTreeSet<String>, answer: Answered, until: Option<Instant> },
     /// Quiet because the model ended its reply with `GOAL STATUS: WAITING - <reason>` with no
     /// tracked work running; wakes when a new turn finishes.
-    Signal { reason: String, answer_version: u64 },
+    Signal { reason: String, answer: Answered },
+}
+
+/// Which answer of the model this is. A summary, a notice about background work and a move to
+/// another model keep it. `turn` is the message it answers: some providers give every answer one id.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Answered {
+    turn: Option<String>,
+    id: Option<String>,
 }
 
 pub(crate) struct Goal {
@@ -105,30 +113,60 @@ pub(crate) struct Goal {
     needs_budget: bool,
     next: Option<String>,
     reviewer: Option<Config>,
-    review: Option<(u64, Job<Option<Verdict>>)>,
-    /// Conversation version whose review was already started or completed (prevents duplicate
-    /// review calls across a model switch).
-    reviewed_version: Option<u64>,
-    /// Long-running background shell IDs that do not hold this goal: those already running before
-    /// it started, and those it has waited for long enough.
+    review: Option<(Answered, Job<Option<Verdict>>)>,
+    /// The answer whose review was already started or completed (prevents duplicate review calls).
+    reviewed: Option<Answered>,
+    /// Background work from before this goal, which never holds it.
     baseline_ids: BTreeSet<String>,
-    /// Conversation version whose `GOAL STATUS: WAITING` line was already consumed when its waited
-    /// work finished without a wake turn.
-    consumed_waiting_version: Option<u64>,
+    /// Work it has waited for long enough. Only an answer that says so waits for it again.
+    waited_ids: BTreeSet<String>,
+    /// The answer whose wait is over: its `GOAL STATUS: WAITING` line is no new wait.
+    consumed: Option<Answered>,
+    /// The last answer at that conversation version, so that a goal at rest does not read the
+    /// whole conversation again each time.
+    seen: Option<(u64, Answered, Option<Signal>)>,
     waiting: Option<Waiting>,
     due: bool,
 }
 
-fn last_answer_signal(session: &Session) -> Option<Signal> {
+fn last_answer(session: &Session) -> (Answered, Option<Signal>) {
+    let mut answered = Answered::default();
+    let mut signal = None;
+    let mut found = false;
     for s in session.shown().into_iter().rev() {
         match s.kind {
-            ShownKind::Prompt(_) => break,
-            ShownKind::Answer(text) => return claude_switch_core::goal::signal(&text),
+            ShownKind::Prompt(_) => {
+                answered.turn = s.message_id;
+                break;
+            }
+            ShownKind::Background(_) if found => {
+                answered.turn = s.message_id;
+                break;
+            }
+            ShownKind::Answer(text) if !found => {
+                found = true;
+                answered.id = s.message_id;
+                signal = claude_switch_core::goal::signal(&text);
+            }
             _ => {}
         }
     }
-    None
+    (answered, signal)
 }
+
+/// Shells and subagents that work now.
+fn running_work(session: &Session) -> BTreeSet<String> {
+    use claude_switch_agent::subagents::ChildState::{Asking, Running, Waiting};
+    let shells = session.shells().into_iter().filter(|s| s.ended.is_none()).map(|s| format!("shell:{}", s.id));
+    let children = session
+        .children()
+        .into_iter()
+        .filter(|c| matches!(c.state, Waiting | Running | Asking))
+        .map(|c| format!("{CHILD}{}", c.id));
+    shells.chain(children).collect()
+}
+
+const CHILD: &str = "child:";
 
 impl Goal {
     pub fn restored(text: &str) -> Self {
@@ -145,9 +183,11 @@ impl Goal {
             next: None,
             reviewer: None,
             review: None,
-            reviewed_version: None,
+            reviewed: None,
             baseline_ids: BTreeSet::new(),
-            consumed_waiting_version: None,
+            waited_ids: BTreeSet::new(),
+            consumed: None,
+            seen: None,
             waiting: None,
             due: false,
         }
@@ -166,11 +206,10 @@ impl Goal {
         }
     }
 
-    /// Records background shells already running when this goal starts so unrelated long-running
-    /// servers do not hold the goal from reviewing.
-    pub fn with_baseline_shells(mut self, session: &Session) -> Self {
-        self.baseline_ids =
-            session.shells().into_iter().filter(|s| s.ended.is_none()).map(|s| format!("shell:{}", s.id)).collect();
+    /// Records the shells and subagents that already run when this goal starts, so that unrelated
+    /// work does not hold it.
+    pub fn with_baseline(mut self, session: &Session) -> Self {
+        self.baseline_ids = running_work(session);
         self
     }
 
@@ -194,33 +233,25 @@ impl Goal {
         &self.note
     }
 
-    pub fn switched(&mut self, reviewer: Option<Config>, new_version: Option<u64>) {
+    /// The same conversation goes on in another session, whose versions start again.
+    pub fn switched(&mut self, reviewer: Option<Config>) {
+        self.seen = None;
         if !self.active {
             return;
         }
         if let Some(config) = reviewer {
             self.reviewer = Some(config);
         }
-        // Reopening the same conversation on another model creates a fresh Session whose version
-        // starts at 0 even though the conversation did not change. Rebind tracked versions so any
-        // valid in-flight review or consumed wait transfers cleanly without duplicating a review.
-        if let Some(version) = new_version {
-            if let Some((ver, _)) = &mut self.review {
-                *ver = version;
-            }
-            if self.reviewed_version.is_some() {
-                self.reviewed_version = Some(version);
-            }
-            if self.consumed_waiting_version.is_some() {
-                self.consumed_waiting_version = Some(version);
-            }
-            match &mut self.waiting {
-                Some(Waiting::Work { answer_version, .. }) | Some(Waiting::Signal { answer_version, .. }) => {
-                    *answer_version = version;
-                }
-                None => {}
-            }
+    }
+
+    fn answer(&mut self, session: &Session) -> (Answered, Option<Signal>) {
+        let version = session.version();
+        if self.seen.as_ref().is_none_or(|s| s.0 != version) {
+            let (answered, signal) = last_answer(session);
+            self.seen = Some((version, answered, signal));
         }
+        let (_, answered, signal) = self.seen.as_ref().unwrap();
+        (answered.clone(), signal.clone())
     }
 
     pub fn pause(&mut self, note: &str) {
@@ -234,18 +265,23 @@ impl Goal {
         self.due = false;
     }
 
-    pub fn ended(&mut self, success: bool, version: u64) {
+    pub fn ended(&mut self, success: bool, session: &Session) {
         if !self.active {
             return;
         }
-        // A Waiting::Signal goal can wake and start reviewing `version` after `state.running`
+        // A Waiting::Signal goal can wake and start reviewing the answer after `state.running`
         // clears but before `Event::Idle(End::Done)` is drained. Do not drop that in-flight
-        // review: `reviewed_version == Some(version)` would otherwise suppress re-checking and
-        // leave the goal stuck active forever.
-        if success && self.reviewed_version == Some(version) {
+        // review, nor the round it asked for.
+        if success
+            && (self.review.is_some() || self.next.is_some())
+            && self.reviewed.is_some()
+            && Some(self.answer(session).0) == self.reviewed
+        {
             self.waiting = None;
             return;
         }
+        // Also a turn that ended without an answer gets its review.
+        self.reviewed = None;
         self.review = None;
         self.waiting = None;
         if !success {
@@ -270,11 +306,6 @@ impl Goal {
             Some(Waiting::Work { until, .. }) => until.take_if(|at| *at <= now).is_some(),
             _ => false,
         }
-    }
-
-    /// Whether the model has not been told the goal yet.
-    fn untold(&self) -> bool {
-        self.active && self.round == 0 && self.next.is_some()
     }
 
     pub fn exhausted(&self) -> bool {
@@ -307,14 +338,15 @@ impl Goal {
     }
 
     fn check(&mut self, session: &Session, wake: Wake) {
-        let version = session.version();
-        if self.reviewed_version == Some(version) {
+        let (answered, _) = self.answer(session);
+        if self.reviewed.as_ref() == Some(&answered) {
             self.due = false;
             return;
         }
         let permit = match session.begin_review() {
             Ok(Some(permit)) => permit,
-            Ok(None) => return,
+            // Asked again at the next advance, also when a subagent asked just now.
+            Ok(None) | Err(claude_switch_agent::WAITS_FOR_USER) => return,
             Err(why) => {
                 if session.budget_exhausted() {
                     self.at_limit(session);
@@ -354,12 +386,12 @@ impl Goal {
             },
         )
         .ok()
-        .map(|job| (version, job));
+        .map(|job| (answered.clone(), job));
         self.due = false;
         if self.review.is_none() {
             self.pause("Review failed")
         } else {
-            self.reviewed_version = Some(version);
+            self.reviewed = Some(answered);
             self.repeated = self.previous.as_ref() == Some(&result);
             self.previous = Some(result);
         }
@@ -369,33 +401,33 @@ impl Goal {
         if !self.active {
             return false;
         }
-        // Drop baseline servers once they exit.
         self.baseline_ids.retain(|id| bg.running_ids.contains(id));
-        let version = session.version();
+        self.waited_ids.retain(|id| bg.running_ids.contains(id));
+        let (answered, signal) = self.answer(session);
         let goal_work: BTreeSet<String> =
             bg.running_ids.iter().filter(|id| !self.baseline_ids.contains(*id)).cloned().collect();
 
         match &self.waiting {
-            Some(Waiting::Work { ids, answer_version, until, .. }) => {
+            Some(Waiting::Work { ids, answer, until, .. }) => {
                 let still_running = ids.iter().any(|id| bg.running_ids.contains(id));
                 if (still_running && until.is_some()) || bg.wake_pending {
                     return false;
                 }
-                self.baseline_ids.extend(ids.intersection(&bg.running_ids).cloned());
+                self.waited_ids.extend(ids.intersection(&bg.running_ids).cloned());
                 // Every waited dependency finished or was waited for long enough, and no permitted
                 // wake turn owns continuation: release the wait once and mark this answer's WAITING
                 // signal consumed so it never re-enters Waiting::Signal and hangs forever.
-                self.consumed_waiting_version = Some(*answer_version);
+                self.consumed = Some(answer.clone());
                 self.waiting = None;
                 self.due = true;
             }
-            Some(Waiting::Signal { answer_version, .. }) => {
-                if *answer_version == version {
+            Some(Waiting::Signal { answer, .. }) => {
+                if *answer == answered {
                     if !bg.unwoken_news {
                         return false;
                     }
                     // Work ended since then, and no turn will come to say so.
-                    self.consumed_waiting_version = Some(version);
+                    self.consumed = Some(answered.clone());
                 }
                 self.waiting = None;
                 self.due = true;
@@ -403,24 +435,29 @@ impl Goal {
             None => {}
         }
         if self.due {
-            let signal = last_answer_signal(session);
             if let Some(Signal::Blocked(why)) = signal {
                 self.due = false;
                 self.pause(&format!("Blocked · {why}"));
                 return false;
             }
-            let waiting_consumed = self.consumed_waiting_version == Some(version);
-            // Work that runs holds the goal only when the answer says that it waits: it can be a
-            // server the goal started, which never ends. An explicit MET is never held.
+            let waiting_consumed = self.consumed.as_ref() == Some(&answered);
+            // A shell that runs holds the goal only when the answer says that it waits: it can be a
+            // server the goal started, which never ends. The goal's subagents hold an answer with no
+            // status line too, once. An explicit MET is never held.
             let reason = match &signal {
                 Some(Signal::Waiting(reason)) if !waiting_consumed => Some(reason.clone()),
                 _ => None,
             };
-            if !matches!(signal, Some(Signal::Met)) && (bg.wake_pending || (reason.is_some() && !goal_work.is_empty()))
-            {
-                let ids = if reason.is_some() { goal_work } else { BTreeSet::new() };
+            let ids: BTreeSet<String> = match &signal {
+                Some(Signal::Waiting(_)) if !waiting_consumed => goal_work,
+                None if !waiting_consumed => {
+                    goal_work.difference(&self.waited_ids).filter(|id| id.starts_with(CHILD)).cloned().collect()
+                }
+                _ => BTreeSet::new(),
+            };
+            if !matches!(signal, Some(Signal::Met)) && (bg.wake_pending || !ids.is_empty()) {
                 let until = Some(Instant::now() + HOLD);
-                self.waiting = Some(Waiting::Work { reason, ids, answer_version: version, until });
+                self.waiting = Some(Waiting::Work { reason, ids, answer: answered, until });
                 self.due = false;
                 return false;
             }
@@ -428,17 +465,17 @@ impl Goal {
                 && !waiting_consumed
             {
                 if bg.unwoken_news {
-                    self.consumed_waiting_version = Some(version);
+                    self.consumed = Some(answered.clone());
                 } else {
-                    self.waiting = Some(Waiting::Signal { reason, answer_version: version });
+                    self.waiting = Some(Waiting::Signal { reason, answer: answered });
                     self.due = false;
                     return false;
                 }
             }
             self.check(session, wake);
         }
-        if let Some((review_version, job)) = &self.review {
-            if *review_version != version {
+        if let Some((reviewed, job)) = &self.review {
+            if *reviewed != answered {
                 self.pause("Conversation changed");
                 return false;
             }
@@ -466,6 +503,9 @@ impl Goal {
         if self.next.is_some()
             && let Err(why) = session.automatic()
         {
+            if why == claude_switch_agent::WAITS_FOR_USER {
+                return false;
+            }
             if session.budget_exhausted() {
                 self.at_limit(session);
             } else {
@@ -485,22 +525,11 @@ impl Goal {
 }
 
 impl Inner {
-    /// `children`: subagents work. A goal the model does not know yet does not wait for them.
-    pub(super) fn advance_goal(&mut self, idle: bool, children: bool) {
-        let mut running_ids = BTreeSet::new();
-        for s in self.session.shells() {
-            if s.ended.is_none() {
-                running_ids.insert(format!("shell:{}", s.id));
-            }
-        }
-        for c in self.status.panels.children.iter() {
-            if c.state.active() {
-                running_ids.insert(format!("child:{}", c.id));
-            }
-        }
+    /// `idle`: the parent is at rest. Its subagents may work: they are work the goal can wait for.
+    pub(super) fn advance_goal(&mut self, idle: bool) {
         let wake_pending = self.session.will_wake_for_news();
         let bg = BackgroundWork {
-            running_ids,
+            running_ids: running_work(&self.session),
             wake_pending,
             unwoken_news: self.session.has_pending_news() && !wake_pending,
         };
@@ -509,7 +538,6 @@ impl Inner {
         let line = guard.as_mut().map(|goal| {
             goal.text = self.session.mask_text(&goal.text);
             if idle
-                && (!children || goal.untold())
                 && !self.meter.selection_invalid.load(std::sync::atomic::Ordering::Acquire)
                 && self.status.revert.is_none()
                 && !self.session.is_running()
@@ -591,7 +619,7 @@ mod tests {
         config.system_prompt = "Test.".into();
         let wake: Wake = Arc::new(|| {});
         let session = Session::open("goal-nowake", config.clone(), Default::default(), wake.clone()).unwrap();
-        let mut goal = Goal::start("Finish the build", 3, config).with_baseline_shells(&session);
+        let mut goal = Goal::start("Finish the build", 3, config).with_baseline(&session);
 
         // Kick off round 1.
         let bg0 = BackgroundWork::default();
@@ -607,7 +635,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         session.drain();
-        goal.ended(true, session.version());
+        goal.ended(true, &session);
 
         // Snapshot while the background shell is still running -> enters Waiting::Work.
         let running: BTreeSet<String> =
@@ -669,7 +697,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         session.drain();
-        goal.ended(true, session.version());
+        goal.ended(true, &session);
         goal.advance(&session, wake.clone(), &BackgroundWork::default());
         assert!(matches!(goal.waiting, Some(Waiting::Signal { .. })));
         let news = BackgroundWork { unwoken_news: true, ..Default::default() };
@@ -679,6 +707,138 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(goal.note, "Met");
+    }
+
+    fn say(text: &str) -> claude_switch_agent::fake::Reply {
+        claude_switch_agent::fake::anthropic_turn(&[text], &[], Default::default())
+    }
+
+    const NOT_YET: &str = r#"{"verdict":"not_met","reason":"page missing","changed":true}"#;
+    const DONE: &str = r#"{"verdict":"met","reason":"done","changed":true}"#;
+
+    fn config_for(model: &claude_switch_agent::fake::FakeModel) -> Config {
+        let mut config = Config::new(
+            claude_switch_agent::Format::Anthropic,
+            &model.url,
+            claude_switch_agent::Secret::new("k"),
+            "claude-sonnet-4-5",
+        );
+        config.system_prompt = "Test.".into();
+        config
+    }
+
+    fn quiet() -> Wake {
+        std::sync::Arc::new(|| {})
+    }
+
+    fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Waits for the turn that was just sent and tells the goal, as the pane does.
+    fn turn_ends(goal: &mut Goal, session: &Session) {
+        until("the turn", || !session.is_running());
+        session.drain();
+        goal.ended(true, session);
+    }
+
+    fn running(id: &str) -> BackgroundWork {
+        BackgroundWork { running_ids: BTreeSet::from([id.to_owned()]), ..Default::default() }
+    }
+
+    /// A summary changes the conversation's version and not the answer that waits. The same line
+    /// is no new wait once its work ended without a wake, or its time is over.
+    #[test]
+    fn a_goal_that_waited_goes_on_after_a_compaction() {
+        for ends_by_time in [false, true] {
+            let model = claude_switch_agent::fake::FakeModel::start(vec![
+                say("Launched.\n\nGOAL STATUS: WAITING - the build"),
+                say(DONE),
+            ]);
+            let config = config_for(&model);
+            let session = Session::open("goal-wait-compact", config.clone(), Default::default(), quiet()).unwrap();
+            let mut goal = Goal::start("Finish the build", 3, config);
+            assert!(goal.advance(&session, quiet(), &BackgroundWork::default()));
+            turn_ends(&mut goal, &session);
+            let mut work = running("shell:build");
+            goal.advance(&session, quiet(), &work);
+            let due = goal.hold_until().expect("it waits for the build");
+            session.compact("The build runs.", session.version()).unwrap();
+            if ends_by_time {
+                assert!(goal.end_hold(due));
+            } else {
+                work = BackgroundWork::default();
+            }
+            until(&format!("the review, ends_by_time={ends_by_time}, {:?}", goal.waiting), || {
+                goal.advance(&session, quiet(), &work);
+                !goal.active
+            });
+            assert_eq!(goal.note, "Met");
+            assert_eq!(model.model_requests().len(), 2);
+        }
+    }
+
+    /// A server never ends. Each answer that waits for it holds the goal for a while, and the
+    /// round limit ends the goal.
+    #[test]
+    fn every_wait_for_a_server_ends_and_the_round_limit_holds() {
+        const WAITS: &str = "Server is up.\n\nGOAL STATUS: WAITING - the server";
+        let model =
+            claude_switch_agent::fake::FakeModel::start(vec![say(WAITS), say(NOT_YET), say(WAITS), say(NOT_YET)]);
+        let config = config_for(&model);
+        let session = Session::open("goal-server-twice", config.clone(), Default::default(), quiet()).unwrap();
+        let mut goal = Goal::start("Check the page", 2, config);
+        let work = running("shell:server");
+        assert!(goal.advance(&session, quiet(), &work));
+        for round in 1..=2 {
+            turn_ends(&mut goal, &session);
+            goal.advance(&session, quiet(), &work);
+            let calls = model.model_requests().len();
+            assert_eq!(calls, 2 * round - 1, "no review yet");
+            let due = goal.hold_until().unwrap_or_else(|| panic!("round {round} waits for ever"));
+            assert!(!goal.end_hold(due - Duration::from_secs(1)));
+            assert!(goal.end_hold(due));
+            until("the next round", || goal.advance(&session, quiet(), &work) || !goal.active);
+        }
+        assert_eq!(goal.note, "Round limit reached");
+        assert_eq!(model.model_requests().len(), 4);
+    }
+
+    /// A subagent can ask at any moment, also right before the goal is told. That is no reason to
+    /// give the goal up.
+    #[test]
+    fn a_goal_waits_while_a_subagent_asks_for_permission() {
+        use claude_switch_agent::fake::{Call, FakeModel, anthropic_turn};
+        let model = FakeModel::start_dynamic(|request| {
+            let body = request.json();
+            let messages = body["messages"].as_array().unwrap();
+            let call = |id, name, input| anthropic_turn(&[], &[Call(id, name, input)], Default::default());
+            match (messages[0].to_string().contains("CHILD WORK"), messages.len()) {
+                (true, 1) => call("c1", "Bash", json!({"command": "echo hi"})),
+                (false, 1) => call(
+                    "t1",
+                    "Task",
+                    json!({"description": "work", "prompt": "CHILD WORK", "run_in_background": true}),
+                ),
+                _ => say("Noted."),
+            }
+        });
+        let config = config_for(&model);
+        let session = Session::open("goal-child-asks", config.clone(), Default::default(), quiet()).unwrap();
+        session.send("Start a subagent.");
+        until("the subagent asks", || !session.is_running() && session.children().iter().any(|c| !c.asks.is_empty()));
+        session.drain();
+        let mut goal = Goal::start("Ship it", 3, config);
+        assert!(!goal.advance(&session, quiet(), &BackgroundWork::default()));
+        assert!(goal.active, "paused: {}", goal.note);
+        let child = session.children()[0].clone();
+        session.answer_child(&child.id, &child.asks[0].id, claude_switch_agent::Answer::Once);
+        until("the goal is sent", || goal.advance(&session, quiet(), &BackgroundWork::default()) || !goal.active);
+        assert!(goal.active, "paused: {}", goal.note);
     }
 
     #[test]
@@ -716,7 +876,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         session.drain();
-        goal.ended(true, session.version());
+        goal.ended(true, &session);
         assert!(!goal.advance(&session, wake.clone(), &bg));
         assert!(matches!(goal.waiting, Some(Waiting::Signal { .. })));
         assert!(!goal.advance(&session, wake.clone(), &bg), "nothing happened yet");
@@ -733,7 +893,7 @@ mod tests {
 
         // Now the late Event::Idle(End::Done) for the same version arrives: must NOT drop review!
         session.drain();
-        goal.ended(true, session.version());
+        goal.ended(true, &session);
         assert!(goal.review.is_some(), "late Idle for same version must keep in-flight review");
 
         while goal.active {

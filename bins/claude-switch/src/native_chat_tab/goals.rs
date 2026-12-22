@@ -58,7 +58,7 @@ impl AppState {
         };
         let active_goal = reviewer
             .filter(|_| !session.is_stopped() && session.writer_status().is_ok() && session.request_goal(false))
-            .map(|r| Goal::carried(&text, self.config.chat.goal_nudges, r).with_baseline_shells(&session));
+            .map(|r| Goal::carried(&text, self.config.chat.goal_nudges, r).with_baseline(&session));
         let (goal, ring) = match active_goal {
             Some(g) => (g, true),
             None => (Goal::restored(&text), false),
@@ -119,7 +119,7 @@ impl AppState {
             }
             live.meter.limit.lock().unwrap().clear();
             *live.meter.goal.lock().unwrap() =
-                Some(Goal::start(&text, self.config.chat.goal_nudges, reviewer).with_baseline_shells(&session));
+                Some(Goal::start(&text, self.config.chat.goal_nudges, reviewer).with_baseline(&session));
             if let Some(tab) = self.tabs.get_mut(id) {
                 tab.native_goal_ring = Some(true);
             }

@@ -181,13 +181,16 @@ impl Drop for Review {
     }
 }
 
+/// Why automatic work may not start while this session or a subagent of it asks the user.
+pub const WAITS_FOR_USER: &str = "Waiting for your answer";
+
 impl Inner {
     pub(super) fn admission(&self, state: &State) -> Result<(), &'static str> {
         if state.closed || state.suspended() || state.handing_over {
             return Err("Paused");
         }
         if !state.asking.is_empty() || self.subagents.as_ref().is_some_and(|s| s.asking()) {
-            return Err("Waiting for your answer");
+            return Err(WAITS_FOR_USER);
         }
         if self.undo.staged().is_some() {
             return Err("Undo pending");
@@ -227,6 +230,7 @@ impl Session {
         self.inner.calls.admitted.lock().unwrap().clone()
     }
 
+    /// `Err` says why not. [`WAITS_FOR_USER`] passes by itself.
     pub fn automatic(&self) -> Result<(), &'static str> {
         let state = self.inner.state.lock().unwrap();
         self.inner.admission(&state)

@@ -257,7 +257,6 @@ impl Meter {
             next.selection_invalid.store(invalid, Ordering::Release);
             slot.upgrade()
         };
-        let next_version = next_session.as_ref().map(|s| s.version());
         if let Some(session) = next_session {
             if invalid {
                 session.selection_invalid(true);
@@ -287,7 +286,7 @@ impl Meter {
         match kind {
             ReplaceKind::ModelSwitch { reviewer } => {
                 if let Some(mut g) = goal.lock().unwrap().take() {
-                    g.switched(reviewer.map(|c| *c), next_version);
+                    g.switched(reviewer.map(|c| *c));
                     *next.goal.lock().unwrap() = Some(g);
                 }
                 *next.switch_sends.lock().unwrap() = std::mem::take(&mut *switch_sends.lock().unwrap())
@@ -308,7 +307,7 @@ impl Meter {
             ReplaceKind::McpRestart | ReplaceKind::FolderMove { .. } => {
                 *next.limit.lock().unwrap() = std::mem::take(&mut *limit.lock().unwrap());
                 if let Some(mut g) = goal.lock().unwrap().take() {
-                    g.switched(None, next_version);
+                    g.switched(None);
                     *next.goal.lock().unwrap() = Some(g);
                 }
                 *next.switch_sends.lock().unwrap() = std::mem::take(&mut *switch_sends.lock().unwrap())
@@ -2368,7 +2367,7 @@ impl Inner {
                     if end == End::TurnLimit && goal.active {
                         goal.at_limit(&self.session)
                     } else {
-                        goal.ended(end == End::Done, self.session.version());
+                        goal.ended(end == End::Done, &self.session);
                     }
                 }
                 self.status.run = RunState::Idle;
@@ -2917,7 +2916,6 @@ impl Inner {
         self.advance_limit(idle && !suspended);
         self.advance_goal(
             !suspended && own_idle && self.status.run == RunState::Idle && self.status.native_limit.is_none(),
-            children,
         );
         if !self.meter.prompt_suggestions.load(std::sync::atomic::Ordering::Relaxed) {
             self.meter.suggest_waits.store(false, std::sync::atomic::Ordering::Relaxed);
