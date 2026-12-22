@@ -709,10 +709,6 @@ pub fn blocked_write_folder_roots(extra_private: &[PathBuf], env: &EnvView) -> V
     out
 }
 
-fn has_protected_component(path: &Path) -> bool {
-    path.components().any(|c| matches!(c, Component::Normal(name) if protected_name(name).is_some()))
-}
-
 fn is_drive_or_fs_root(path: &Path) -> bool {
     !path.components().any(|c| matches!(c, Component::Normal(_))) || path.parent().is_none()
 }
@@ -736,7 +732,7 @@ pub fn validate_write_folder(folder: &Path, extra_private: &[PathBuf], env: &Env
     }
     let candidates = [&resolved, &lexical];
     for candidate in candidates {
-        if is_drive_or_fs_root(candidate) || has_protected_component(candidate) {
+        if is_drive_or_fs_root(candidate) || match_protected_relative(candidate).is_some() {
             return None;
         }
     }
@@ -788,7 +784,7 @@ pub fn outside_write_folder_for_file(
     let tool_path = resolve_tool_path(cwd, raw_path, env);
     let lexical = normalize_lexical(&tool_path);
     let resolved_file = resolve_strict_for_write(&tool_path)?;
-    if has_protected_component(&lexical) || has_protected_component(&resolved_file) {
+    if match_protected_relative(&lexical).is_some() || match_protected_relative(&resolved_file).is_some() {
         return None;
     }
     let blocked = blocked_write_folder_roots(extra_private, env);
