@@ -5,7 +5,7 @@ Updated 2026-12-22. Read `DESIGN.md` first. Line numbers under "Open" are those 
 ## State
 
 - **Last release:** 0.1.29 (tag `v0.1.29`, 2026-12-18). `CHANGELOG.md` has every release, and what main holds since then under
-  "Unreleased": above all the native agent tabs (milestones M1 to M5) and the first two permission stages (#187).
+  "Unreleased": above all the native agent tabs (milestones M1 to M5) and the first three permission stages (#187, #188).
 - **Next release:** 0.1.30 is not tagged. "No new release until all work is done", and "all work means all" (owner,
   2026-12-22): everything under "Open" comes first, except what waits for the owner's own trial or decision.
 - **Three kinds of tab:** Claude tabs (the terminal or JSON mode), native tabs (`crates/agent`, `native_chat*`) and OpenCode
@@ -107,6 +107,13 @@ Updated 2026-12-22. Read `DESIGN.md` first. Line numbers under "Open" are those 
 
 - **OpenCode 2.6.6 fails the compatibility check** (issue #181, since 2026-12-20). Find out whether anything breaks for a user.
   OpenCode tabs are only kept working until they are removed.
+
+- **"Open a copy, then delete the original…" does not check that the copy is complete.** Read in the code: `delete.rs`,
+  `copy_written`, looks only for the copy's id and the original's last message, so an original whose copy lacks earlier messages,
+  or its subagent and tool output files, goes to the Recycle Bin. Fixed on `fix/accounts-just-work` (30e8c383), not merged.
+- **A long subagent title leaves only Reject on its permission card** (native and OpenCode tabs). To see it: a subagent with a
+  title wider than the card, or a narrow window, asks for permission. `view/opencode/asks/draw.rs`, `draw_subagent_badge`: the
+  badge counts as read only when the whole title fits on one line. Wrap the title, or count the shortened badge as seen.
 
 ### Asked for by the owner
 
@@ -210,10 +217,9 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
 
 "Do all items related to native tabs now" (owner, 2026-12-20). Milestones M1 to M5 are merged. What is left:
 
-- **Permissions** ("too many prompts", owner). Stages 1 and 2 are merged (#187).
-  - Stage 3, fewer and clearer prompts and a quicker Stop: #188. It is meant to end two complaints of 2026-12-22, to be confirmed
-    by the owner: several questions for one long multi-line command, and "Allow for this session" that covers only the exact
-    text without saying so (`native_chat.rs`, `add_ask`; a subagent's card offers no Always at all).
+- **Permissions** ("too many prompts", owner). Stages 1 to 3 are merged (#187, #188).
+  - Still to be confirmed by the owner: that stage 3 ended his two complaints of 2026-12-22, several questions for one long
+    multi-line command, and "Allow for this session" that did not say what it covers.
   - Stage 4, a better sandbox: branch `feat/better-sandbox`. Auto mode on Windows stays locked until its suite has passed in the
     test VM.
   - Stage 5, Reviewed mode: the sandbox first, and a model decides only about what has to leave it; it starts with a phase that
