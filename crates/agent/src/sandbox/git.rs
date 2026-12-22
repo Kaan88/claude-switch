@@ -90,7 +90,43 @@ fn collect(root: &Path, globals: &[PathBuf], depth: usize, out: &mut Places) {
     };
     add(&mut out.git, dir.clone());
     add(&mut out.git, common.clone());
-    let mut sha256 = false;
+    let (named, sha256) = configs(root, &dir, &common, globals);
+    for hooks in named.hooks {
+        add(&mut out.hooks, hooks);
+    }
+    for config in named.config {
+        add(&mut out.config, config);
+    }
+    let mut links = Vec::new();
+    let shared = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("sharedindex.")));
+    for index in std::iter::once(dir.join("index")).chain(shared) {
+        if let Some(bytes) = read(&index, MAX_INDEX) {
+            links.extend(submodules(&bytes, if sha256 { 32 } else { 20 }));
+        }
+    }
+    for link in links {
+        // Git keeps `..` and absolute names out of the index; so do we.
+        if Path::new(&link).components().all(|c| matches!(c, Component::Normal(_))) {
+            collect(&root.join(link), globals, depth + 1, out);
+        }
+    }
+}
+
+/// The hooks folders and included config files that the repository of the folder `tree` names in its
+/// own config. `dirs`: its own folder and the common one.
+pub(super) fn named_by(tree: &Path, dirs: &[PathBuf]) -> Places {
+    let (Some(dir), Some(common)) = (dirs.first(), dirs.last()) else { return Places::default() };
+    configs(tree, dir, common, &[]).0
+}
+
+/// What the config files name, and whether the repository uses SHA-256.
+fn configs(root: &Path, dir: &Path, common: &Path, globals: &[PathBuf]) -> (Places, bool) {
+    let (mut out, mut sha256) = (Places::default(), false);
     let mut files: Vec<PathBuf> = globals.to_vec();
     files.extend([common.join("config"), dir.join("config.worktree")]);
     // Included files are added while this goes on.
@@ -114,24 +150,7 @@ fn collect(root: &Path, globals: &[PathBuf], depth: usize, out: &mut Places) {
             }
         }
     }
-    let mut links = Vec::new();
-    let shared = std::fs::read_dir(&dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("sharedindex.")));
-    for index in std::iter::once(dir.join("index")).chain(shared) {
-        if let Some(bytes) = read(&index, MAX_INDEX) {
-            links.extend(submodules(&bytes, if sha256 { 32 } else { 20 }));
-        }
-    }
-    for link in links {
-        // Git keeps `..` and absolute names out of the index; so do we.
-        if Path::new(&link).components().all(|c| matches!(c, Component::Normal(_))) {
-            collect(&root.join(link), globals, depth + 1, out);
-        }
-    }
+    (out, sha256)
 }
 
 pub(super) fn read(path: &Path, max: u64) -> Option<Vec<u8>> {
@@ -154,15 +173,17 @@ fn join(base: &Path, value: &str) -> PathBuf {
     crate::path_policy::normalize_lexical(&if path.is_absolute() { path } else { base.join(path) })
 }
 
-/// A config's text without the lines a fetch, a push or a new branch writes, none of which names
-/// a program.
+/// A config's text without the lines a fetch, a push or a new branch writes, also from VS Code
+/// and `gh`, none of which names a program.
 pub(super) fn without_branches(text: &str) -> String {
     let harmless = |key: &str| {
         let (section, name) = key.split_once('.').unwrap_or((key, ""));
         matches!(
             (section, name),
-            ("branch", "remote" | "merge" | "rebase" | "pushremote" | "description")
-                | ("remote", "url" | "pushurl" | "fetch" | "push" | "tagopt" | "prune")
+            (
+                "branch",
+                "remote" | "merge" | "rebase" | "pushremote" | "description" | "vscode-merge-base" | "gh-merge-base"
+            ) | ("remote", "url" | "pushurl" | "fetch" | "push" | "tagopt" | "prune" | "gh-resolved")
                 | ("user", "name" | "email")
         )
     };

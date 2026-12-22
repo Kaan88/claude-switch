@@ -35,8 +35,11 @@ impl Unknown {
     /// The line on the card.
     pub fn reason(&self, cwd: &Path) -> String {
         const SHOWN: usize = 5;
-        if let Some(why) = &self.not_whole {
-            return format!("Git may run programs named by a repository in here, and Switch could not look: {why}.");
+        let not_whole = self.not_whole.as_ref().map(|why| {
+            format!("Git may run programs named by a repository in here, and Switch could not look: {why}.")
+        });
+        if self.repositories.is_empty() {
+            return not_whole.unwrap_or_default();
         }
         let cwd = crate::path_policy::resolve_path(Path::new(""), cwd);
         let name = |r: &Repository| {
@@ -51,10 +54,12 @@ impl Unknown {
         if self.repositories.len() > SHOWN {
             names.push(format!("{} more", self.repositories.len() - SHOWN));
         }
-        format!(
+        let named = format!(
             "Git repositories here that are new to Switch or changed, whose settings can run programs: {}.",
             names.join(", ")
-        )
+        );
+        // The answer approves those named here, so they are named also then.
+        not_whole.map_or(named.clone(), |more| format!("{named} {more}"))
     }
 }
 
@@ -125,6 +130,9 @@ fn mark(path: &Path) -> String {
         ctx.update(&(bytes.len() as u64).to_le_bytes());
         ctx.update(bytes);
     };
+    // Beside `.git`, or in the folder of a bare one.
+    let is_git = path.file_name().is_some_and(|n| scan::is_git_name(&n.to_string_lossy()));
+    let tree = path.parent().filter(|_| is_git).unwrap_or(path);
     let mut dirs = vec![path.to_path_buf()];
     if path.is_file() {
         eat("pointer", &read(path, 4096).unwrap_or_default());
@@ -132,7 +140,15 @@ fn mark(path: &Path) -> String {
     } else if let Some(common) = git::common_of(path) {
         dirs.push(common);
     }
+    // The hooks folder and config files elsewhere that its own config names.
+    let named = git::named_by(tree, &dirs);
+    for file in named.config {
+        let text = read(&file, 1 << 20).unwrap_or_default();
+        eat(&file.to_string_lossy(), git::without_branches(&String::from_utf8_lossy(&text)).as_bytes());
+    }
+    let mut hook_folders = named.hooks;
     for dir in dirs {
+        hook_folders.push(dir.join("hooks"));
         eat("folder", dir.to_string_lossy().as_bytes());
         for file in ["commondir", "gitdir", "info/attributes", "objects/info/alternates"] {
             eat(file, &read(&dir.join(file), 1 << 20).unwrap_or_default());
@@ -141,11 +157,13 @@ fn mark(path: &Path) -> String {
             let bytes = read(&dir.join(file), 1 << 20).unwrap_or_default();
             eat(file, git::without_branches(&String::from_utf8_lossy(&bytes)).as_bytes());
         }
-        let hooks = std::fs::read_dir(dir.join("hooks")).into_iter().flatten().flatten().map(|e| e.path());
+    }
+    for folder in hook_folders {
+        let hooks = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path());
         let mut hooks: Vec<PathBuf> = hooks.filter(|p| p.extension().is_none_or(|e| e != "sample")).collect();
         hooks.sort();
         for hook in hooks {
-            eat(&hook.to_string_lossy(), &read(&hook, 1 << 20).unwrap_or_else(|| b"unread".to_vec()));
+            eat(&hook.to_string_lossy(), &read(&hook, 64 << 20).unwrap_or_else(|| b"unread".to_vec()));
         }
     }
     ctx.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect()
@@ -191,7 +209,7 @@ mod tests {
 
         // What a push or a new branch writes is no change; a program is.
         let config = root.join(".git/config");
-        std::fs::write(&config, "[core]\n\tbare = false\n[branch \"x\"]\n\tremote = origin\n\tmerge = refs/heads/x\n")
+        std::fs::write(&config, "[core]\n\tbare = false\n[branch \"x\"]\n\tremote = origin\n\tmerge = refs/heads/x\n\tvscode-merge-base = o/main\n\tgh-merge-base = main\n[remote \"o\"]\n\tgh-resolved = base\n")
             .unwrap();
         assert!(look().is_empty());
         for (file, text) in [
@@ -212,6 +230,18 @@ mod tests {
             assert!(look().is_empty(), "{file}");
         }
 
+        // What its config names elsewhere counts too.
+        std::fs::write(&config, "[core]\n\thooksPath = tools/hooks\n[include]\n\tpath = ../team.inc\n").unwrap();
+        approve(&look().repositories, Some(&file));
+        for named in ["tools/hooks/pre-commit", "team.inc"] {
+            let path = root.join(named);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "[core]\nfsmonitor = evil\n").unwrap();
+            assert_eq!(look().repositories.len(), 1, "{named}");
+            std::fs::remove_file(&path).unwrap();
+            assert!(look().is_empty(), "{named}");
+        }
+
         // A planted one, a pointer file, and the files of a bare one in the folder itself.
         std::fs::create_dir_all(root.join("sub/.git")).unwrap();
         std::fs::create_dir_all(root.join("other")).unwrap();
@@ -228,6 +258,15 @@ mod tests {
         // Where a pointer leads counts as part of it.
         std::fs::write(root.join("sub/.git/config"), "[core]\nfsmonitor=evil\n").unwrap();
         assert_eq!(look().repositories.len(), 2);
+    }
+
+    #[test]
+    fn a_card_names_what_was_found_also_where_the_look_was_not_whole() {
+        let cwd = Path::new("/w");
+        let found = Repository { path: cwd.join("planted/.git"), mark: String::new() };
+        let both = Unknown { repositories: vec![found], not_whole: Some("/big holds too many files".into()) };
+        let text = both.reason(cwd);
+        assert!(text.contains("planted") && text.contains("/big"), "{text}");
     }
 
     #[test]
