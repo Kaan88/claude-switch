@@ -5243,9 +5243,9 @@ rang, an unreadable question or permission prompt is shown with the drawer close
 refused because the screen cannot be read (the check, prompt, input, menu and full-screen
 refusals, while the gate is not Ready), and the drawer is closed and no question card shows the
 prompt, a card above the message box shows the part of the live screen that matters, with the
-cause as its title. Its rows: from the last row within the bottom 14 rows with text whose column 0
+cause as its title. Its rows: from the last row within the bottom 16 rows with text whose column 0
 is Claude Code's bullet (`●`, or `⏺` on renderers that use it) down to the screen's last row with
-text; without such a row, those 14 rows. A running call's bullet blinks, so its row also counts
+text; without such a row, those 16 rows. A running call's bullet blinks, so its row also counts
 while the bullet is off: columns 0 and 1 blank, `Name(` from column 2, and under it the call's
 `⎿` row or the working line (a 2.1.332 recording caught it off). They are read from the screen's cells each tick (colours
 and attributes re-encoded as SGR) and laid out with the same grid renderer as command output,
@@ -5320,8 +5320,9 @@ under a new session's box (clicks of the user's) leave it.
 **Attachments and slash commands.** A slash command run from the message box takes the attached
 files after it as argument text: `/cmd <args> <paths>`, a path with spaces in quotes, as a plain
 message puts them in front. A pasted picture is first saved as a PNG file in `claude-switch-pictures`
-under the temporary folder (files over a day old are removed at the next start) and passed by that
-path. Claude Code's own commands whose argument is not free text (`/rename`, `/model`, `/add-dir`, `/resume`, `/clear` and the rest of
+under the temporary folder (on Linux in `$XDG_RUNTIME_DIR` when set; elsewhere off Windows the name
+ends in the user's id, and the folder is that user's alone; files over a day old are removed at the
+next start) and passed by that path. Claude Code's own commands whose argument is not free text (`/rename`, `/model`, `/add-dir`, `/resume`, `/clear` and the rest of
 `CLI_COMMANDS`) refuse attachments, because the extra text would change what they do: "This command
 takes no attachments: /name would use them as its argument." Skills, plugin and custom commands
 take them, and so do the built-ins that take free text for the model: `/btw`, `/goal`, `/plan`, `/compact`, `/init`, `/recap`, `/insights`, `/bug`, `/feedback` and `/ultraplan`. A shell line (`!`) still has none, and plain messages and the `@` file list are unchanged.
@@ -5511,6 +5512,14 @@ second deadline; a mismatch, timeout or a question still open eight seconds afte
 why, and opens the drawer. While the card can answer, sends are refused with "Answer Claude's question
 above" and the drawer does not open by itself; the working line reads "Waiting for your answer".
 
+**Keys and a new card's first moment.** A card that takes the composer's place ignores clicks and
+keys for its first half second (`ARM_DELAY`; "Just appeared — wait a moment."), so that a click or
+Enter meant for what was there before answers nothing; the list of blocked calls has its own rule
+(below). Tab, Shift+Tab and the arrows walk its controls, and Enter or Space acts only on a control
+the user has walked to; Enter before that only says so. Several quick clicks on a multi-select read
+from the screen are written one after the other: at most 16 wait, five seconds each
+(`QUEUE_LIMIT`, `QUEUE_WAIT`); one that cannot go is said, not guessed.
+
 **Previews** (2026-11-28, `question/preview.rs`). An option of a question may carry a `preview`
 (monospace text: a mock-up, code, a layout); the terminal shows the highlighted option's preview in
 a box right of the choices. Chat reads previews only from the call's input in the transcript
@@ -5543,7 +5552,7 @@ has no number: the menu reader passes that rule when only that row is under it a
 as the menu's last entry, walked to like any other (one Down below the last option). While it is
 current the last option keeps its own `❯` in the same colours and weight; that row shows a `❯`
 only while current, so its mark wins (recorded, fixture `preview_chat`). So a card for such a question has no field
-(a form's page turns with Back and Next of its own), and a typed answer for it stops before any
+(the other questions of a form keep theirs), and a typed answer for it stops before any
 key. Notes (`n`) are left to the terminal. Whether the transcript holds the call while the
 question waits differs from run to run (two tries of the same recording: once it did, once not):
 Chat shows the card built from the call, with its previews, whenever the call is there, and the
@@ -5551,20 +5560,19 @@ question card read from the screen (choices, "Chat about this", no preview) othe
 `asked` key accepts either.
 
 **Forms.** Several questions, or a multi-select one, are a form (decided 2026-11-27: it was the main
-reason to open the terminal). With the call in the transcript, the card shows one question at a time under a row of tabs, as the
-terminal's form has them (2026-11-28): each question's header (or "Question n" without one), then
-Submit. A tab turns the card's page; an answered question's tab has a tick, the shown one is
-filled, and the one the terminal's form shows now has a dot (the same reading as before every key:
-`form_question` for each question, the review for Submit; no dot when the screen shows none of
-them). A click picks a choice (single choice) or ticks a box (multi-select), and the field holds
-that question's "Type something" text; Back and Next turn the page, and Enter in the field turns
-to the next question. After the last question comes the Submit step, in the card: "Review your
-answers", each question with the answer the card holds (labels in option order, then the text, as
-the terminal's review writes them; "Not answered yet" in the warning colour), Back and **Submit
-answers** (Enter there submits too). Nothing reaches the terminal before Submit, and nothing is
+reason to open the terminal). With the call in the transcript, the card shows all its questions at
+once, one under the other (first it paged through them under a row of tabs, with a review step of its
+own). Each has its header, its choices (round marks for a single choice, tick boxes for a
+multi-select), its own preview pane when its options have previews, and otherwise its own field for
+the "Type something" text. **Submit answers** stands in the card's foot, which stays in view while
+the questions scroll. Enter in a field goes to the next field and never submits; Ctrl+Enter submits
+from anywhere in the card. Nothing reaches the terminal before Submit, and nothing is
 picked for the user. Submit first checks the card: every question answered, a single choice by one choice
 or one text, texts short, without control characters and not starting with a digit; otherwise it
-shows the question and says why. Then Chat drives the CLI's form one key at a time, each written only
+marks every question still open, scrolls to the first one at fault and says why. When the questions
+of a waiting card change (the screen's reading replaced by the call's), picks and texts are kept only
+where the question and its labels match exactly; any other has to be answered again before Submit
+(`Picks::fit`). Then Chat drives the CLI's form one key at a time, each written only
 while the screen shows exactly what the key before should have led to, with a two second deadline
 per key. A form question is read only as its own screen: right under the rule, the tab row ("←  ☐
 Size  ☐ Speed  ✔ Submit  →") naming the form's headers in order, then that question's text and
@@ -5583,14 +5591,17 @@ answers" and "2. Cancel" as the last rows drawn. Enter goes on "Submit answers" 
 reads the question and the answer the card holds; any difference, a box that did not change, text
 that did not appear, the wrong question, or text the user had already typed in the terminal stops
 the run before the next key, says why and leaves the rest to the terminal. "Chat about this" and
-Esc act on the form question the screen shows. Recorded from Claude Code 2.1.332 (the `ask_*`,
+Esc act on the form question the screen shows. From Claude Code 2.1.340 on the form has no "Chat about
+this" (nor has the card then), its tab row starts with "Ask", the free-text row reads "Type
+something else", and the review may name a question by its header; the readers take both drawings
+(`form_question`, fixtures `ask340_*`). Recorded from Claude Code 2.1.332 (the `ask_*`,
 `form_*` and `multi_*` fixtures): a lone single-choice question has no tab row and no review; a lone
 multi-select question has both. A call whose input cannot be read stays terminal-only.
 
 Without the call, Chat reads the form's tab bar and options from the terminal. It shows the tab
 labels, ticks and current page, but the tabs do not navigate: other pages' questions aren't on
 screen yet. Choosing a single answer advances the terminal's form; multi-select choices tick
-on that page, and **Next** or **Review answers** advances. Chat uses the same arrow and Enter
+on that page, and **Next** or **Submit** advances. Chat uses the same arrow and Enter
 keys, and waits for a fresh screen with the same form and choice under the highlight before
 Enter after a move. A click drawn for an old page does not answer a new one. At Submit the
 screen card lists the terminal review's question-and-answer pairs, one per tab; **Submit answers**
@@ -5613,7 +5624,7 @@ whole command as whole rows of the prompt (whitespace and wrapping aside), the f
 its path from the session folder, the MCP server and tool, or the fetched address or host, each as
 a whole word, never a part of a longer word or path. A choice moves the highlight with arrow keys and Enter follows once the screen shows the
 highlight there with the same choices; nothing is pre-selected and nothing is answered without a
-click. A decline with text uses the prompt's Tab comment field when the footer offers "Tab to
+click, or a key on a choice the user has walked to. A decline with text uses the prompt's Tab comment field when the footer offers "Tab to
 amend" (Tab; the text only once the screen shows the field open on that row, the choice followed by
 ":", since on a menu row digits pick choices; then Enter once the text is visible), or its "No, and tell Claude …" choice,
 whose text then goes to the composer. Shift+Tab is never sent at a prompt. The same deadlines and
@@ -5643,8 +5654,8 @@ cannot say what such a prompt is for, and the card is built from the screen alon
 for and by whom, the tip, the description, the command or the file's content between its dashed
 rules, wrapped at the card's width), the question, the choices as buttons, Esc, and Open terminal.
 The top rule is the full-width solid rule the CLI draws over a prompt; a row of the prompt itself
-cannot be one, since each starts after a column of margin. The card may take up to 85 % of the
-conversation's height; a longer prompt scrolls (wheel, or the "n more" button), and its choices
+cannot be one, since each starts after a column of margin. The card may take up to 86 % of Chat's
+height (other cards 72 %); a longer prompt scrolls (wheel, or the "n more" button), and its choices
 take a click only once every row has been in view. A choice also needs the card to have shown that
 prompt for half a second, so that a second click meant for one prompt cannot answer the next one,
 which Claude Code draws in the same place at once. Every key (the arrows, then Enter once the
@@ -6095,6 +6106,10 @@ If something cannot be backed up, no key goes until the user explicitly
 chooses **Send anyway (some of your clipboard cannot be put back)**. This does not override the send
 gate and never carries over to a queued or later send. Switch restores every format it could save,
 including empty global-memory formats; if none could be saved, it clears its temporary image.
+All of this about the clipboard is Windows. On Linux and macOS a picture is saved as a private PNG
+file in the pictures folder ("Attachments and slash commands") and its path alone is pasted, which
+Claude Code takes as `[Image #n]`; the clipboard is not touched, and the marker, caption and Enter
+follow as below.
 Another bounded worker prepares the first picture for the handoff, then prepares just the next
 one while Claude Code reads the current picture. PNGs decode into the final Windows DIB block
 with room left for its header from the start (up to 8192 pixels on either side and 96 MiB of
@@ -6322,14 +6337,16 @@ view share the Shells and Outputs Details rendering.
 Context now uses
 reported input and cache tokens; no limit or percentage is guessed. The toolkit’s TextField
 is single-line; the composer wraps the app’s multiline editor at words, displays hyphens only in
-overlong words, and uses the toolkit context menu for Undo, Redo, Cut, Copy, Paste and Select all.
+overlong words, and has its own menu with Undo, Redo, Cut, Copy, Paste, Paste as plain text, Select
+all and Set goal…
 The composer has undo (Ctrl+Z) and redo (Ctrl+Y, Ctrl+Shift+Z) in `view/chat/undo.rs`, recorded
 inside the composer's editor, so every way the draft changes is covered. Typing is one step per
 word or after a one-second pause, a run of Backspace or Delete is one step, and a paste, a cut, a
 completion, a recalled prompt (and leaving it) or a filled chip is a step of its own. A step brings
 back the text with its caret and selection. At most 100 steps are kept; sending a message clears
-them. Neither the toolkit's single-line `TextField` (search box, dialog fields, Settings) nor the
-handover dialog's editor has undo.
+them. Single-line fields (search box, dialog fields, Settings, the cards' answer fields) have the
+toolkit's own undo and redo with the same keys (`fieldmouse::undoable`); the handover dialog's
+multiline editor has none.
 Caret keys follow a Windows text box. Shift extends the selection. Ctrl+Left and Ctrl+Right go to
 the start of the previous or next word, where a run of punctuation is a word of its own and a line
 break a stop. Ctrl+Backspace and Ctrl+Delete remove a word, one undo step each. Home and End go to
@@ -6469,13 +6486,14 @@ switcher and rename boxes, the handover's new session name) takes the mouse thro
 `textfield::Pointer`: a click places the caret, a drag or Shift+click selects, a double click takes
 a word, a triple click everything, and a drag past either end scrolls the text. Each field records
 its text rectangle as drawn (`FieldHit`) every frame; a press in the box's padding goes to the
-nearest end. One drag is held at a time (`fieldmouse.rs`). A right click opens the toolkit's Cut,
-Copy, Paste, Select all (`TextField::context_menu`), drawn above a dialog; outside the selection it
-first moves the caret. Settings text rows, the hex box of a colour row included, use the
+nearest end. One drag is held at a time (`fieldmouse.rs`). A right click opens the toolkit's Undo,
+Redo, Cut, Copy, Paste, Select all (`TextField::edit_menu`), drawn above a dialog; outside the
+selection it first moves the caret. Settings text rows, the hex box of a colour row included, use the
 toolkit's own mouse editing (`Form::pointer_press`/`pointer_motion`/`pointer_release`, edge scrolling
-through `text_scroll_deadline`) and its menu built from the real selection (`Form::context_menu`,
-`apply_context_action`); the app only holds the drag and draws the menu. Secret rows refuse Cut
-and Copy but take Paste; Settings has none today. An open dropdown or colour picker takes the pointer, so no
+through `text_scroll_deadline`) and its menu built from the real selection (`Form::edit_menu`,
+`apply_edit_action`); the app only holds the drag and draws the menu. The Menu key and Shift+F10
+open the same menu at the row. Secret rows (the native agent's and search providers' keys) refuse
+Cut, Copy, Undo and Redo but take Paste. An open dropdown or colour picker takes the pointer, so no
 text row under it gets the I-beam or the menu (`pointer_cursor_at`). A field under the picture overlay
 or the usage popup gets neither the menu nor the I-beam. The
 I-beam shows only over a field that takes the mouse now, the composer, the handover editor and
@@ -6681,5 +6699,6 @@ screen; F8 reopens the passive preview for testing without launching Claude.
 A verified live CLI identity can establish the owner of a new or copied session. Missing evidence
 means **Unknown**, not Main. Windows rejects a running record whose last write predates the live
 process's creation. The writer resolves a redirected profile above the app directory but refuses
-redirects at or below the app directory. Settings, marks and saved tabs have an 8 MiB read limit;
+redirects at or below the app directory. Settings, marks and saved tabs have an 8 MiB read limit
+(larger saved tabs go to a side file, up to 128 MiB: see "Chat over the terminal");
 oversized settings must be moved aside manually rather than reset without an exact backup.
