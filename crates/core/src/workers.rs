@@ -2,6 +2,8 @@
 //! what runs each one, whose bill it is, its model and the effort its jobs run at. Read only;
 //! Switch never writes that file (`node workers.mjs` and the claude-workers app do).
 
+pub mod advice;
+
 use serde_json::Value;
 
 /// What runs a worker's jobs.

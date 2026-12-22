@@ -25,6 +25,7 @@ use crate::dialogs::{Dialog, Pending};
 use crate::list::now_ms;
 use crate::state::{AppState, Target};
 
+mod go_on;
 mod usage_view;
 
 /// How often the jobs and the shown output are read while the tab shows.
@@ -401,6 +402,7 @@ impl WorkersTab {
         let selected = self.selected_job().cloned();
         let wake = self.wake.clone().map(|wake| move || wake());
         changed |= self.usage.take(&self.all, selected.as_ref(), wake);
+        self.follow_usage();
         if let Some(output) = &mut self.output {
             changed |= output.take();
             // More of the log waits: do not leave it to the next tick of the feed timer.
@@ -423,6 +425,14 @@ impl WorkersTab {
             changed = true;
         }
         changed
+    }
+
+    /// The usage shown is the selected job's.
+    fn follow_usage(&mut self) {
+        if let Some(wake) = self.wake.clone() {
+            let selected = self.selected_job().cloned();
+            self.usage.follow(&self.all, selected.as_ref(), move || wake());
+        }
     }
 
     /// The output shown is the selected job's.
@@ -467,6 +477,7 @@ impl WorkersTab {
             self.selected_dir = dir;
             self.details_scroll = 0.0;
             self.follow_selection();
+            self.follow_usage();
         }
     }
 
@@ -762,6 +773,19 @@ impl AppState {
                 }
             }
             Target::WorkerCancel => self.ask_cancel_worker(),
+            Target::WorkerContinue | Target::WorkerFresh => {
+                let Some(job) = self.workers.selected_job() else { return };
+                let branch = self.workers.usage.of(job).and_then(|f| f.branch.as_ref()).map(|(name, _)| name.as_str());
+                let (text, title) = match t {
+                    Target::WorkerContinue => (go_on::continue_text(job), "Request to continue copied"),
+                    _ => (go_on::fresh_text(job, branch), "Brief copied"),
+                };
+                if !cfg!(test) {
+                    mdshared_ui::platform::set_clipboard_text(&text);
+                }
+                let then = "Fill it in and paste it in the chat that starts your workers. Nothing was started.";
+                self.workers.notice = Some((key(job), Severity::Info, title, then.into()));
+            }
             Target::WorkerCopy => {
                 if let Some(text) = self.worker_output_text() {
                     mdshared_ui::platform::set_clipboard_text(&text);
@@ -1052,7 +1076,12 @@ fn draw_details(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect) {
         y += 32.0 + 22.0;
     }
     p.fill(Rect::new(x, y - 8.0, w, p.px()), pal.line);
-    y += usage_view::draw(p, pal, x, y, w, st.workers.usage.of(&job)) + 18.0;
+    let usage = st.workers.usage.of(&job);
+    y += usage_view::draw(p, pal, x, y, w, usage) + 18.0;
+    if let Some(last) = usage.and_then(|f| f.large) {
+        p.fill(Rect::new(x, y - 8.0, w, p.px()), pal.line);
+        y += go_on::draw(st, p, pal, Rect::new(x, y, w, 0.0), &last) + 18.0;
+    }
     p.fill(Rect::new(x, y - 8.0, w, p.px()), pal.line);
     p.text(Face::Semibold, 13.0, x, y + 10.0, "Output", pal.text, w);
     if st.workers.output.as_ref().is_some_and(|o| o.id == job.id && o.dir == job.dir && !o.entries.is_empty()) {

@@ -18,6 +18,9 @@ use crate::{Refusal, Roots};
 
 /// The records kept: the jobs that started last.
 pub const KEPT: usize = 2_000;
+/// Input of a session's last request from which going on is worth a second thought. The study of
+/// 2026-12-20 set it: a wide mark for a hint, not a limit of any provider.
+pub const LARGE: u64 = 200_000;
 /// How long a run may go on without saving what it read.
 const SAVE_EVERY: Duration = Duration::from_secs(5);
 
@@ -116,9 +119,9 @@ fn save(path: &Path, mine: Records) -> Result<Records, Refusal> {
         let oldest = starts[starts.len() - KEPT];
         all.retain(|_, r| r.started_ms >= oldest);
     }
-    let jobs =
-        all.iter().map(|((dir, id), r)| Line { dir: dir.clone(), id: id.clone(), record: r.clone() }).collect();
-    let bytes = serde_json::to_vec(&File { version: 1, jobs }).map_err(|e| crate::util::io_refusal("encode", path, &e))?;
+    let jobs = all.iter().map(|((dir, id), r)| Line { dir: dir.clone(), id: id.clone(), record: r.clone() }).collect();
+    let bytes =
+        serde_json::to_vec(&File { version: 1, jobs }).map_err(|e| crate::util::io_refusal("encode", path, &e))?;
     crate::util::write_private(path, &bytes)?;
     Ok(all)
 }
@@ -207,6 +210,8 @@ pub struct Facts {
     pub session: Option<Totals>,
     /// The named branch it ran on, and its jobs.
     pub branch: Option<(String, Totals)>,
+    /// The session's last request, when it was a large one that a next job would go on from.
+    pub large: Option<Tokens>,
     /// Streams are still being read: the sums are not whole yet.
     pub reading: bool,
 }
@@ -359,9 +364,11 @@ impl Book {
     /// Its count was final, and the stream is still as long as it was then (or gone).
     fn is_final(&self, key: &Key, job: &Job) -> bool {
         !job.live()
-            && self.records.get(key).and_then(|r| r.counted_to).is_some_and(|to| {
-                std::fs::symlink_metadata(&job.log).map_or(true, |m| m.len() == to)
-            })
+            && self
+                .records
+                .get(key)
+                .and_then(|r| r.counted_to)
+                .is_some_and(|to| std::fs::symlink_metadata(&job.log).map_or(true, |m| m.len() == to))
     }
 
     /// Reads a job's stream on. True while more of it waits.
@@ -392,17 +399,30 @@ impl Book {
             let of: Vec<_> = self.records.iter().filter(|(_, r)| r.session.as_ref() == Some(session)).collect();
             session_totals(&of)
         });
-        let branch = job.branch.as_ref().and_then(|b| b.name.clone()).map(|name| {
-            (name, Totals::of(self.records.iter().filter(|(k, r)| *k == key || on_branch(job, r))))
-        });
+        let branch = job
+            .branch
+            .as_ref()
+            .and_then(|b| b.name.clone())
+            .map(|name| (name, Totals::of(self.records.iter().filter(|(k, r)| *k == key || on_branch(job, r)))));
         Some(Facts {
             key: key.clone(),
             job: job.clone(),
             own: Totals::of(std::iter::once((key, job))),
             session,
             branch,
+            large: if reading { None } else { self.large(job) },
             reading,
         })
+    }
+
+    /// The size a next job of `job`'s session starts from, when that is large: its last request's
+    /// input, never the lifetime count. `None` for a job that still runs, that another job went on
+    /// from, or whose conversation was compacted since (its size is then not known).
+    fn large(&self, job: &Record) -> Option<Tokens> {
+        let session = job.session.as_ref()?;
+        let went_on = |r: &Record| r.session.as_ref() == Some(session) && r.started_ms > job.started_ms;
+        let usage = job.usage.as_ref().filter(|u| job.counted_to.is_some() && !u.compacted)?;
+        usage.last.filter(|last| last.input() >= LARGE && !self.records.values().any(went_on))
     }
 }
 

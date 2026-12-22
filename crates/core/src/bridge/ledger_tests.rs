@@ -164,3 +164,32 @@ fn a_damaged_file_is_not_written_over_and_two_windows_keep_each_others_jobs() {
     assert_eq!(save(&file, one("job_a_2", 2)).unwrap().len(), 2);
     assert_eq!(load(&file).unwrap().len(), 2);
 }
+#[test]
+fn only_the_end_of_a_large_session_is_worth_a_second_thought() {
+    let dir = TempDir::new("ledger-large-session");
+    let state = dir.0.join("state");
+    let large = |id: &str| {
+        Book::new(None).refresh(&read(&state), &key(&state, id), FOREVER).0.unwrap().large.map(|t| t.input())
+    };
+    // A long life of small requests is not a large session.
+    job(&state, "job_a_1", "done", "small", &dir.0, 200);
+    put(&state.join("job_a_1.jsonl"), &stream("t", 90_000_000, &[LARGE - 1; 20]));
+    assert_eq!(large("job_a_1"), None);
+
+    job(&state, "job_a_2", "running", "s1", &dir.0, 300);
+    let log = state.join("job_a_2.jsonl");
+    put(&log, &stream("t", 0, &[1_000, 300_000]));
+    assert_eq!(large("job_a_2"), None, "still running");
+    job(&state, "job_a_2", "done", "s1", &dir.0, 300);
+    assert_eq!(large("job_a_2"), Some(300_000));
+
+    let compacted = json!({"method": "item/completed", "params": {"item": {"type": "contextCompaction"}}});
+    put(&log, &format!("{}{compacted}\n", stream("t", 0, &[1_000, 300_000])));
+    assert_eq!(large("job_a_2"), None, "compacted: the next request is smaller");
+    put(&log, &stream("t", 0, &[1_000, 300_000]));
+    job(&state, "job_a_3", "queued", "s1", &dir.0, 400);
+    assert_eq!(large("job_a_2"), None, "another job goes on already");
+
+    job(&state, "job_a_4", "done", "s4", &dir.0, 500);
+    assert_eq!(large("job_a_4"), None, "no counts, no hint");
+}

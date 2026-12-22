@@ -26,11 +26,7 @@ impl Branch {
     /// Whether jobs that started at `mine_s` and `theirs_s` ran on one and the same named branch.
     pub fn same(&self, mine_s: u64, other: &Self, theirs_s: u64) -> bool {
         let born = self.created_s.max(other.created_s).unwrap_or(0);
-        self.name.is_some()
-            && self.name == other.name
-            && self.repo == other.repo
-            && mine_s >= born
-            && theirs_s >= born
+        self.name.is_some() && self.name == other.name && self.repo == other.repo && mine_s >= born && theirs_s >= born
     }
 }
 
@@ -63,7 +59,8 @@ fn head_at(today: Option<String>, log: &str, at_s: u64) -> Option<Option<String>
         if entry.at_s <= at_s {
             return Some(name);
         }
-        if let Some((from, _)) = entry.message.strip_prefix("checkout: moving from ").and_then(|m| m.split_once(" to ")) {
+        if let Some((from, _)) = entry.message.strip_prefix("checkout: moving from ").and_then(|m| m.split_once(" to "))
+        {
             name = (!is_commit(from)).then(|| renamed.get(from).cloned().unwrap_or_else(|| from.to_owned()));
         } else if let Some((old, new)) =
             entry.message.strip_prefix("Branch: renamed refs/heads/").and_then(|m| m.split_once(" to refs/heads/"))

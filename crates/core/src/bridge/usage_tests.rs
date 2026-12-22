@@ -180,7 +180,9 @@ fn a_very_large_stream_is_read_in_steps_and_skips_a_huge_line() {
     let dir = TempDir::new("usage-large");
     let path = dir.0.join("job_a_1.jsonl");
     let mut text = lines(&[started("a"), codex("a", [100, 0, 10, 0], [100, 0, 10, 0])]);
-    text.push_str(&json!({"method": "item/completed", "params": {"item": {"output": "x".repeat(MAX_LINE + 10)}}}).to_string());
+    text.push_str(
+        &json!({"method": "item/completed", "params": {"item": {"output": "x".repeat(MAX_LINE + 10)}}}).to_string(),
+    );
     text.push('\n');
     let filler = format!("{}\n", json!({"method": "item/agentMessage/delta", "params": {"delta": "y".repeat(2_000)}}));
     while text.len() < 12 * STEP {

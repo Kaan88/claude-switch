@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use claude_switch_core::bridge::Job as BridgeJob;
-use claude_switch_core::bridge::ledger::{self, Book, Facts, Totals};
+use claude_switch_core::bridge::ledger::{self, Book, Facts, Key, Totals};
 use claude_switch_core::bridge::usage::Tokens;
 use mdshared_app::job::Job;
 use mdshared_ui::gfx::{Face, Painter, Rect, Wrap};
@@ -22,8 +22,8 @@ pub(super) struct Reads {
     book: Option<Book>,
     run: Option<Job<(Book, Option<Facts>, bool)>>,
     pub facts: Option<Facts>,
-    /// The last run left more to read: go on at once.
-    behind: bool,
+    /// The job the last run was for.
+    asked: Option<Key>,
     /// Runs in a row that did not come back (a panic), and the polls to let go by.
     failures: u32,
     wait: u32,
@@ -40,7 +40,12 @@ impl Reads {
     }
 
     /// The feed timer's turn.
-    pub fn poll(&mut self, jobs: &std::sync::Arc<Vec<BridgeJob>>, selected: Option<&BridgeJob>, wake: impl Fn() + Send + Sync + 'static) {
+    pub fn poll(
+        &mut self,
+        jobs: &std::sync::Arc<Vec<BridgeJob>>,
+        selected: Option<&BridgeJob>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) {
         if self.wait > 0 {
             self.wait -= 1;
             return;
@@ -48,9 +53,27 @@ impl Reads {
         self.start(jobs, selected, wake);
     }
 
-    fn start(&mut self, jobs: &std::sync::Arc<Vec<BridgeJob>>, selected: Option<&BridgeJob>, wake: impl Fn() + Send + Sync + 'static) {
+    /// Another job was selected: count it now, not at the next tick.
+    pub fn follow(
+        &mut self,
+        jobs: &std::sync::Arc<Vec<BridgeJob>>,
+        selected: Option<&BridgeJob>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) {
+        if self.wait == 0 && selected.is_some_and(|j| self.asked.as_ref() != Some(&ledger::key(&j.dir, &j.id))) {
+            self.start(jobs, selected, wake);
+        }
+    }
+
+    fn start(
+        &mut self,
+        jobs: &std::sync::Arc<Vec<BridgeJob>>,
+        selected: Option<&BridgeJob>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) {
         let Some(selected) = selected.filter(|_| self.run.is_none()) else { return };
         let key = ledger::key(&selected.dir, &selected.id);
+        self.asked = Some(key.clone());
         let jobs = jobs.clone();
         let mut book = self.book.take().unwrap_or_else(|| Book::new(self.path.clone()));
         self.run = Job::start(wake, move |_, _| {
@@ -62,7 +85,12 @@ impl Reads {
 
     /// Takes a finished run and goes on with the next when more waits. True when what is shown
     /// changed.
-    pub fn take(&mut self, jobs: &std::sync::Arc<Vec<BridgeJob>>, selected: Option<&BridgeJob>, wake: Option<impl Fn() + Send + Sync + 'static>) -> bool {
+    pub fn take(
+        &mut self,
+        jobs: &std::sync::Arc<Vec<BridgeJob>>,
+        selected: Option<&BridgeJob>,
+        wake: Option<impl Fn() + Send + Sync + 'static>,
+    ) -> bool {
         let Some(run) = self.run.as_ref().filter(|j| !j.running()) else { return false };
         let result = run.take();
         self.run = None;
@@ -75,10 +103,12 @@ impl Reads {
         (self.book, self.failures) = (Some(book), 0);
         let changed = facts != self.facts;
         self.facts = facts;
-        let shown = selected.map(|j| ledger::key(&j.dir, &j.id));
-        self.behind = more || self.facts.as_ref().map(|f| &f.key) != shown.as_ref();
-        if self.behind && let Some(wake) = wake {
-            self.start(jobs, selected, wake);
+        if let Some(wake) = wake {
+            if more {
+                self.start(jobs, selected, wake);
+            } else {
+                self.follow(jobs, selected, wake);
+            }
         }
         changed
     }
@@ -272,7 +302,8 @@ mod tests {
 
     fn facts() -> Facts {
         let own = Totals { tokens: tokens(70_238, 29_944_511, 34_024), jobs: 1, ..Totals::default() };
-        let session = Totals { tokens: tokens(1_000_000, 450_000_000, 1_217_149), counter: true, jobs: 4, ..own.clone() };
+        let session =
+            Totals { tokens: tokens(1_000_000, 450_000_000, 1_217_149), counter: true, jobs: 4, ..own.clone() };
         let branch = Branch { repo: "r".into(), name: Some("feat/one".into()), created_s: None };
         Facts {
             key: ("d".into(), "job_a_1".into()),
@@ -280,6 +311,7 @@ mod tests {
             own: own.clone(),
             session: Some(session),
             branch: Some(("feat/one".into(), own)),
+            large: None,
             reading: false,
         }
     }

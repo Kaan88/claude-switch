@@ -366,6 +366,34 @@ mod tests {
     }
 
     #[test]
+    fn a_running_jobs_branch_is_written_down_once_before_its_worktree_goes() {
+        let env = TestEnv::new("branch");
+        let repo = env.dir.join("repo");
+        std::fs::create_dir_all(repo.join(".git/logs")).unwrap();
+        std::fs::create_dir_all(&env.roots.appdata).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feat/one\n").unwrap();
+        let log = format!("{} {} T <t@example.com> 100 +0000\tclone: from x\n", "0".repeat(40), "1".repeat(40));
+        std::fs::write(repo.join(".git/logs/HEAD"), log).unwrap();
+        let state = |status: &str| {
+            let file = serde_json::json!({"id": "job_ab_1", "status": status, "started": 200_000, "directory": repo});
+            std::fs::write(env.bridge_dir.join("job_ab_1.json"), file.to_string()).unwrap();
+        };
+        let kept = || std::fs::read_to_string(bridge::ledger::path(&env.roots)).unwrap_or_default();
+        let (mut store, dirs) = (env.store(), std::slice::from_ref(&env.bridge_dir));
+        let tasks = [task("job_ab_1", None), task("job_ab_9", None)];
+        state("queued");
+        store.note_branches(&tasks, dirs);
+        assert_eq!(kept(), "", "not started: asked again later");
+        state("running");
+        store.note_branches(&tasks, dirs);
+        assert!(kept().contains("feat/one"), "{}", kept());
+        let before = kept();
+        std::fs::remove_dir_all(&repo).unwrap();
+        store.note_branches(&tasks, dirs);
+        assert_eq!((kept(), store.noted.len()), (before, 1));
+    }
+
+    #[test]
     fn a_save_blocked_by_another_windows_lock_keeps_both_entries_once_free() {
         let env = TestEnv::new("lock");
         let calls_path = Calls::path(&env.roots);

@@ -42,8 +42,7 @@ fn settle(w: &mut WorkersTab) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         w.take();
-        let reading =
-            w.scan.is_some() || w.output.as_ref().is_some_and(|o| o.reading.is_some()) || w.usage.running();
+        let reading = w.scan.is_some() || w.output.as_ref().is_some_and(|o| o.reading.is_some()) || w.usage.running();
         if !reading && w.scanned {
             return;
         }
@@ -517,7 +516,7 @@ fn copied_output_holds_each_entry_as_the_pane_shows_it() {
 
 #[test]
 fn rows_and_details_show_job_effort_or_runner_default_and_never_unknown() {
-    use claude_switch_core::workers::{self, Defaults};
+    use claude_switch_core::workers;
     use serde_json::json;
 
     let scratch = crate::testing::Scratch::created("cs-workers-effort");
@@ -534,7 +533,7 @@ fn rows_and_details_show_job_effort_or_runner_default_and_never_unknown() {
     crate::workers_page::remember(crate::workers_page::Known {
         installed: true,
         workers: workers::list(&config),
-        defaults: Defaults::default(),
+        ..Default::default()
     });
 
     let parse = |worker: Option<&str>, model: Option<&str>, effort: Option<&str>, effort_default: Option<bool>| {
@@ -618,9 +617,7 @@ fn usage_jobs(dir: &Path) -> PathBuf {
         json!({"method": "thread/tokenUsage/updated", "params": {"turnId": turn,
             "tokenUsage": {"total": usage(total), "last": usage(last)}}})
     };
-    let said = |text: &str| {
-        json!({"method": "item/completed", "params": {"item": {"type": "agentMessage", "id": text, "text": text}}})
-    };
+    let said = |text: &str| json!({"method": "item/completed", "params": {"item": {"type": "agentMessage", "id": text, "text": text}}});
     let grew = |a: [u64; 4], b: [u64; 4]| std::array::from_fn::<u64, 4, _>(|i| b[i] - a[i]);
     let now = now_ms();
     let sums = [[0; 4], [9_400_000, 9_020_000, 61_200, 18_400], [21_700_000, 21_060_000, 118_900, 40_100]];
@@ -675,6 +672,7 @@ fn a_job_of_a_reused_session_shows_its_own_use_beside_the_sessions_and_the_branc
     assert_eq!(cell("Jobs"), ["1", "3", "5"]);
     let gaps = usage_view::gaps(facts).join(" ");
     assert!(gaps.contains("Branch: no count for 1 of 5 jobs"), "{gaps}");
+    assert_eq!(facts.large.map(|t| t.input()), Some(312_400), "the last request, not the 24M of its life");
     // Another job's numbers are never shown under this one's name.
     w.select("job_u1_2-review");
     assert!(w.usage.of(w.selected_job().unwrap()).is_none());
