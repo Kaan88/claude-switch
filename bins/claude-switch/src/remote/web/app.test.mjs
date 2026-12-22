@@ -390,3 +390,15 @@ test("signing in again returns to the chat", async () => {
   await phone.pass(100);
   assert.deepEqual(phone.rows(), ["1", "2"]);
 });
+
+test("a tab closed on the PC says so in the list", async () => {
+  const phone = await reading(5);
+  phone.server.tabs.delete("1");
+  phone.update();
+  await phone.pass(5000);
+  assert.deepEqual([phone.rows(), phone.shown(), phone.history.at], [["2"], [], 0]);
+  assert.match(phone.status(), /closed or handed over/);
+  phone.tap("2");
+  await phone.pass(100);
+  assert.equal(phone.status(), "");
+});

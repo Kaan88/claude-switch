@@ -29,12 +29,20 @@ let list;
 let drawn;
 let pageTag;
 let signedOut = false;
+let problem = "";
+let notice = "";
 let retry;
 let reconnect;
 const positions = new Map();
 /** What each message and tab on the page was built from. */
 const contents = new WeakMap();
 const markup = new Set(["p", "h3", "blockquote", "pre", "ol", "ul", "li", "em", "strong", "s", "code"]);
+
+/** Shows what is wrong now, else why the reader is back in the list. */
+function tell(wrong) {
+  problem = wrong;
+  statusLine.textContent = problem || notice;
+}
 
 function element(tag, text) {
   const node = document.createElement(tag);
@@ -149,10 +157,19 @@ function show(id) {
   earlier.hidden = true;
   earlier.disabled = false;
   title.textContent = id === null ? "Claude Switch" : "Conversation";
+  if (id !== null) notice = "";
+  tell(problem);
   if (id === null && list) renderTabs();
   window.scrollTo(0, 0);
   urgent = true;
   refresh();
+}
+
+/** Back to the list from a chat that is not there any more. */
+function leave(why) {
+  notice = why;
+  show(null);
+  history.back();
 }
 
 function tabNode(tab) {
@@ -245,10 +262,10 @@ async function sync() {
   let failed = false;
   try {
     await readChanges();
-    statusLine.textContent = "";
+    tell("");
   } catch (error) {
     failed = true;
-    statusLine.textContent = error.message;
+    tell(error.message);
     if (!signedOut) retry = setTimeout(refresh, RETRY);
   } finally {
     reading = false;
@@ -267,8 +284,7 @@ async function readChanges() {
   }
   const tab = list.tabs.find(tab => tab.id === opened);
   if (!tab) {
-    show(null);
-    history.back();
+    leave("This tab was closed or handed over on the PC.");
     return;
   }
   title.textContent = tab.title;
@@ -303,7 +319,7 @@ earlier.addEventListener("click", async () => {
     earlier.hidden = cursor === null;
     restore({ ...place, atEnd: false });
   } catch (error) {
-    statusLine.textContent = error.message;
+    tell(error.message);
   } finally {
     if (opened === active) {
       olderPending = false;
@@ -324,7 +340,7 @@ function connect() {
   stream.onopen = refresh;
   stream.onerror = () => {
     if (source !== stream) return;
-    statusLine.textContent = "Reconnecting…";
+    tell("Reconnecting…");
     // The browser gives up after any answer that is not a stream, such as the tunnel's while
     // Switch restarts. Reads would work again then, but nothing would say when to read.
     if (stream.readyState === EventSource.CLOSED) {
