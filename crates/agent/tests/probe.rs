@@ -87,7 +87,8 @@ fn a_chatgpt_sign_ins_list_gives_the_effort_levels() {
     );
     let models = probe::models(&config(Format::Responses, &model.url)).unwrap();
     assert_eq!(models[0].efforts, ["low", "medium", "high", "xhigh", "max"]);
-    assert_eq!(models[0].default_effort.as_deref(), Some("low"));
+    // `default_reasoning_level` is what Codex sends by itself, not what the service does without one.
+    assert_eq!(models[0].default_effort, None);
     assert_eq!((models[1].efforts.len(), models[1].default_effort.as_deref()), (0, None));
 }
 

@@ -108,11 +108,9 @@ pub async fn models_async(config: &Config) -> Result<Vec<Listed>, String> {
             .map(|level| (*level).to_owned())
             .collect();
         // The gateway names the model's own default level, or null when it publishes none.
-        let default_effort = m["default_effort"]
-            .as_str()
-            .or(m["default_reasoning_level"].as_str())
-            .and_then(Effort::from_wire)
-            .map(|effort| effort.wire().to_owned());
+        // A sign-in's `default_reasoning_level` is not that: Codex sends it, and Switch sends nothing.
+        let default_effort =
+            m["default_effort"].as_str().and_then(Effort::from_wire).map(|effort| effort.wire().to_owned());
         out.push(Listed { id: id.to_owned(), window, live_window: given.is_some(), efforts, default_effort });
     }
     Ok(out)
