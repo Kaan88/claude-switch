@@ -79,18 +79,16 @@ impl Rules {
         if command.raw_words.iter().any(|w| w.contains('$') && !w.eq_ignore_ascii_case("-confirm:$false")) {
             return false;
         }
+        // `xargs` adds what it reads to the names, or puts it in for any word of them.
+        let runs = |c: &AnalyzedCommand, program: &str| c.words.first().is_some_and(|w| program_name(w) == program);
+        if all.iter().any(|c| runs(c, "xargs")) {
+            return false;
+        }
         let Some(mut targets) = targets(shell, &command.words) else { return false };
         // `find` puts in what it found, all below the folders it is given.
         if targets.iter().any(|t| t == "{}") {
             targets.retain(|t| t != "{}");
-            let (finds, others): (Vec<_>, Vec<_>) =
-                all.iter().partition(|c| c.words.first().is_some_and(|w| program_name(w) == "find"));
-            // `xargs` writes it too, and puts in whatever it reads. Then it is not known which one this is.
-            let of_find = |c: &AnalyzedCommand| finds.iter().any(|find| runs(find, &c.words));
-            if others.iter().any(|c| c.words.iter().any(|w| w.contains("{}")) && !of_find(c)) {
-                return false;
-            }
-            for find in finds {
+            for find in all.iter().filter(|c| runs(c, "find")) {
                 let folders: Vec<String> =
                     find.words[1..].iter().take_while(|w| !w.starts_with(['-', '(', '!'])).cloned().collect();
                 if folders.is_empty() || find.raw_words.iter().any(|w| w.contains('$')) {
@@ -118,15 +116,6 @@ impl Rules {
                 && crate::sandbox::scan::look(&real).is_ok_and(|f| f.git.is_empty() && f.bare.is_empty())
         })
     }
-}
-
-/// Whether a `find` runs exactly the command `words` on what it found.
-fn runs(find: &AnalyzedCommand, words: &[String]) -> bool {
-    let execs =
-        find.words.iter().enumerate().filter(|(_, w)| matches!(w.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"));
-    execs.map(|(at, _)| &find.words[at + 1..]).any(|run| {
-        run.strip_prefix(words).is_some_and(|rest| rest.first().is_none_or(|end| matches!(end.as_str(), ";" | "+")))
-    })
 }
 
 /// Commands after which a relative path may mean another place: they change the folder, run a
@@ -429,6 +418,11 @@ mod tests {
             bash("find dist -type f | wc -l; ls | xargs -i rm -rf {}"),
             bash("find dist -exec rm -rf {} +; ls | xargs -I{} rm -rf {}"),
             bash("ls | xargs -I{} find dist -exec rm -rf {} +"),
+            bash("ls | xargs -0I {} rm -rf {}"),
+            bash("ls | xargs -I F rm -rf F"),
+            bash("ls | xargs -J F rm -rf F"),
+            bash("ls | xargs rm -rf target"),
+            bash("ls | xargs sh -c 'rm -rf target'"),
             ps("$d = 'target'; Remove-Item -Recurse -Force $d"),
             ps("Remove-Item -Recurse -Force ."),
             ps("Remove-Item -Recurse -Force *"),
