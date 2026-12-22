@@ -296,3 +296,11 @@ fn duplicate_logins_appear_in_the_account_dropdown_and_accounts_dialog() {
         assert!(hits.iter().any(|(_, t)| *t == Target::Dialog(id)), "Sign in button in row {row}");
     }
 }
+
+#[test]
+fn an_accounts_own_instructions_are_a_warning_and_its_other_files_are_not() {
+    for own in [&["CLAUDE.md"][..], &["skills", "rules"]] {
+        assert!(super::conflict_text(own).contains("miss the first account's instructions"), "{own:?}");
+    }
+    assert_eq!(super::conflict_text(&["skills", "agents"]), "skills, agents is this account's own and is left alone.");
+}
