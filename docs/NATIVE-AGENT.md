@@ -221,7 +221,7 @@ skills, and the tools of the tab's MCP servers.
   always ask, as they run outside. A forced delete runs unasked where every path it names is written out
   and lies inside the writable folders. It asks for the project folder itself, a protected file, a folder
   with a repository in it, a path the script does not show, and a relative path after a change of folder,
-  unless `&&` alone joins the commands and the folder is there. Programs that reach past the sandbox
+  unless `&&` alone joins the commands and the folder is there. It also asks where the script uses `xargs`. Programs that reach past the sandbox
   (`docker`, `systemctl`, `osascript`) ask where they are run, not where a text has their name.
 - **What commands cannot change in Sandbox mode**, in the project and in the extra folders:
   - `.git`, the hooks folder that `core.hooksPath` names (in the repository's, an included or your own
