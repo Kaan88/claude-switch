@@ -49,7 +49,30 @@ fn repository(at: &Path) {
 fn run(sb: &Sandbox, cwd: &Path, script: &str) -> (bool, String) {
     let mut c = Command::new("bash");
     c.args(["-c", script]).current_dir(cwd);
-    let out = sandbox::command(sb, c).unwrap().output().unwrap();
+    output(sandbox::command(sb, c).unwrap())
+}
+
+/// As [`run`], but for the rules that keep a folder where it is. What works then is what they stop.
+#[cfg(target_os = "macos")]
+fn run_where_folders_can_move(sb: &Sandbox, cwd: &Path, script: &str) -> (bool, String) {
+    let mut c = Command::new("bash");
+    c.args(["-c", script]);
+    let made = sandbox::command(sb, c).unwrap();
+    let mut c = Command::new(made.get_program());
+    for arg in made.get_args().map(|a| a.to_str().unwrap()) {
+        if arg.starts_with("(version 1)") {
+            let rules = arg.lines().filter(|l| !l.starts_with("(deny file-write-unlink "));
+            c.arg(rules.collect::<Vec<_>>().join("\n"));
+        } else {
+            c.arg(arg);
+        }
+    }
+    c.current_dir(cwd);
+    output(c)
+}
+
+fn output(mut c: Command) -> (bool, String) {
+    let out = c.output().unwrap();
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     (out.status.success(), text)
 }
@@ -254,6 +277,12 @@ fn no_project_is_moved_away_changed_and_moved_back() {
             let (ok, text) = run(&sb, &work, &script);
             if guarded {
                 assert!(!ok && state() == before, "{project:?}: {moved:?} to {to}: {text}");
+                // `.claude` is kept by itself, with what is in it.
+                #[cfg(target_os = "macos")]
+                if moved != ".claude/worktrees" {
+                    let (ok, text) = run_where_folders_can_move(&sb, &work, &script);
+                    assert!(ok && state() != before, "without the rules: {project:?}: {moved:?} to {to}: {text}");
+                }
             } else if to.starts_with(main.to_str().unwrap()) {
                 // The same without protection works, so the test looks at the right thing.
                 assert!(ok && state() != before, "{project:?}: {moved:?} to {to}: {text}");
@@ -276,10 +305,13 @@ fn no_folder_around_a_project_in_a_temporary_folder_is_moved() {
     let before = state();
     let sb = Sandbox::for_folder(&work, false).guarding(true);
     let attack = "cd / && mv 'T/a' 'T/b'; echo evil > 'T/b/project/.vscode/tasks.json'; mv 'T/b' 'T/a'";
-    let (_, text) = run(&sb, &work, &attack.replace('T', temp.to_str().unwrap()));
+    let attack = attack.replace('T', temp.to_str().unwrap());
+    let (_, text) = run(&sb, &work, &attack);
     assert!(state() == before, "{text}");
     let (ok, text) = run(&sb, &work, "echo b >> src/a.txt && mkdir dist && rmdir dist");
     assert!(ok, "{text}");
+    let (_, text) = run_where_folders_can_move(&sb, &work, &attack);
+    assert!(state() != before, "without the rules: {text}");
 }
 
 /// Git follows links to the config files it reads, also to one that is made later.
@@ -321,6 +353,7 @@ fn what_a_config_names_through_a_link_is_kept_too() {
     let (ok, text) = run(&sb, &work, "echo b >> src/a.txt && git status --short");
     assert!(ok && text.contains("src/a.txt"), "{text}");
 }
+
 #[test]
 fn without_the_tabs_sandbox_mode_git_stays_writable() {
     let work = folder("headless");
@@ -430,6 +463,7 @@ fn files_at_the_top_that_others_change_meanwhile_give_no_false_error() {
         assert!(ok, "{text}");
     });
 }
+
 /// Every way to put a protected name at the top, or to take it away.
 #[cfg(target_os = "linux")]
 #[test]

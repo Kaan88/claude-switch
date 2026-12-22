@@ -270,8 +270,9 @@ mod tests {
         let repository = |n: usize| Repository { path: root.join(format!("tree{n}/.git")), mark: String::new() };
         let unknown = Unknown { repositories: (0..20).map(repository).collect(), not_whole: None };
         let why = unknown.reason(&root);
-        assert!((0..20).all(|n| why.contains(&format!("tree{n}"))), "{why}");
+        assert!((0..20).all(|n| why.contains(&format!("tree{n}/"))), "{why}");
     }
+
     #[test]
     fn commands_that_run_git_are_known() {
         let cwd = Path::new(if cfg!(windows) { "C:\\w" } else { "/w" });

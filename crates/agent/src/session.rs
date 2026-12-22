@@ -4261,6 +4261,7 @@ mod tests {
         });
         assert_eq!(s.ask_reason("new").as_deref(), Some("repositories"));
     }
+
     #[test]
     fn model_replacement_keeps_session_command_approvals() {
         let dir = tempfile::tempdir().unwrap();
