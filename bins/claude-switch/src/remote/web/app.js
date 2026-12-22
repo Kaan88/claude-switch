@@ -12,8 +12,9 @@ const signIn = document.querySelector("#signin");
 const RETRY = 2500;
 /** The least time between two reads while a chat streams. */
 const PACE = 1000;
-/** The longest one read may take: a connection lost on the way may never say so. */
-const LIMIT = 30_000;
+/** How long a read may wait for its answer, and then for all of it: a connection lost on the way may never say so. */
+const ANSWER = 30_000;
+const WHOLE = 120_000;
 const INTERRUPTED = "Connection interrupted. Retrying…";
 const ENDED = "Your sign-in has ended.";
 
@@ -212,21 +213,26 @@ function renderTabs() {
 /** What `path` has now with its tag, or null when there is nothing newer than `tag`. */
 async function read(path, tag) {
   const abort = new AbortController();
-  const limit = setTimeout(() => abort.abort(), LIMIT);
+  let limit = setTimeout(() => abort.abort(), ANSWER);
+  const began = () => {
+    clearTimeout(limit);
+    limit = setTimeout(() => abort.abort(), WHOLE);
+  };
   try {
-    return await answer(path, tag, abort.signal);
+    return await answer(path, tag, abort.signal, began);
   } finally {
     clearTimeout(limit);
   }
 }
 
-async function answer(path, tag, signal) {
+async function answer(path, tag, signal, began) {
   // With this header Cloudflare answers 401 when the sign-in has ended. Without it, it sends the
   // request on to its login page, which looks like a broken connection from here.
   const headers = { "X-Requested-With": "XMLHttpRequest" };
   if (tag) headers["If-None-Match"] = tag;
   const options = { cache: "no-store", credentials: "same-origin", redirect: "manual", headers, signal };
   const response = await fetch(path, options).catch(() => { throw new Error(INTERRUPTED); });
+  began();
   if (response.status === 401 || response.status === 403 || response.type === "opaqueredirect") {
     signOut();
     throw new Error(ENDED);

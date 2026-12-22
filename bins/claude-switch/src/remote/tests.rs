@@ -369,8 +369,33 @@ fn off_in_one_window_is_off_in_all_and_a_freed_port_is_taken() {
         assert_eq!((second.config.remote.hostname.as_str(), host(&second)), (typed, before.clone()));
     }
     second.remote_tick(after(CHECK));
-    second.remote_tick(after(CHECK));
     assert_eq!(host(&second), "new.example.test");
+    assert!(second.remote.server.is_some());
+
+    // Nor when a save of something else here brings it in.
+    third.config.remote.hostname = "half".into();
+    third.save_config();
+    second.config.show_usage = !second.config.show_usage;
+    second.save_config();
+    second.drain_config();
+    assert_eq!((second.config.remote.hostname.as_str(), host(&second).as_str()), ("half", "new.example.test"));
+
+    // Nor when Remote is turned on before the texts are filled in.
+    third.config.remote.enabled = false;
+    third.save_config();
+    second.remote_tick(after(CHECK));
+    assert!(second.remote.server.is_none() && !second.config.remote.enabled);
+    third.config.remote.enabled = true;
+    third.config.remote.hostname = "whole.exam".into();
+    third.save_config();
+    second.remote_tick(after(CHECK_OFF));
+    assert!(second.remote.server.is_none() && second.config.remote.enabled);
+    third.config.remote.hostname = "whole.example.test".into();
+    third.save_config();
+    second.remote_tick(after(CHECK));
+    assert!(second.remote.server.is_none(), "it changed since the last read");
+    second.remote_tick(after(CHECK));
+    assert_eq!(host(&second), "whole.example.test");
     assert!(second.remote.server.is_some());
     second.remote.stop();
 

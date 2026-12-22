@@ -270,8 +270,9 @@ impl Parent {
             if label == "Tool" {
                 items.push(Item::new((message, block, 0), label, clipped(&session, &text)));
             } else {
-                // Masked as a whole already, so no cut can fall into a key.
-                push_whole(&mut items, (message, block), label, text);
+                // Whole keys are masked already, so no cut can fall into one. An answer that was
+                // stopped may end inside a key.
+                push_whole(&mut items, (message, block), label, session.mask_ended_text(&text));
             }
         }
         if hidden.is_none() {
@@ -312,7 +313,7 @@ impl Parent {
 fn clipped(session: &Session, text: &str) -> String {
     let most = MAX_TEXT - CUT.len();
     if text.len() <= most {
-        return session.mask_text(text);
+        return session.mask_ended_text(text);
     }
     let mut start = session.mask_stream_text(prefix(text, most));
     start.push_str(CUT);
@@ -645,6 +646,31 @@ mod tests {
         }
         let items = Parent::new(&session, &[], std::iter::empty()).items();
         assert_eq!((items[0].label, items[0].text.as_str()), ("You", "2 pictures"));
+    }
+
+    /// Stop saves what was written so far, and that is what the phone reads from then on.
+    #[test]
+    fn an_answer_that_ends_inside_a_key_does_not_show_the_part() {
+        use claude_switch_agent::fake::{self, FakeModel, Tokens};
+        use claude_switch_agent::{Config, Event, Format, Secret};
+        use std::time::{Duration, Instant};
+
+        let scratch = crate::testing::Scratch::created("remote-stopped");
+        let model = FakeModel::start(vec![fake::anthropic_turn(&["The key is fixture-sec"], &[], Tokens::default())]);
+        let secret = Secret::new("fixture-secret-12345");
+        let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), secret.clone(), "model");
+        config.claude_home = None;
+        config.cwd = scratch.to_path_buf();
+        let session = Arc::new(Session::open("remote-stopped", config, Default::default(), Arc::new(|| {})).unwrap());
+        session.protect_key(&secret);
+        session.send("What is it?");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !session.drain().iter().any(|event| matches!(event, Event::Idle(_))) {
+            assert!(Instant::now() < deadline, "the turn did not end");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let items = Parent::new(&session, &[], std::iter::empty()).items();
+        assert_eq!((items[1].label, items[1].text.as_str()), ("Assistant", "The key is "));
     }
 
     #[test]

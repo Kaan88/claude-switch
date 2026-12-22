@@ -368,13 +368,15 @@ impl Redactor {
     /// For text that will not grow. A few last letters that could begin a key are kept; a part of
     /// a key long enough to be one, left by a turn that was stopped inside it, is not.
     pub(crate) fn ended_text(&self, text: &str) -> String {
-        let held = self.stream_prefix(text);
-        if text.len() - held.len() >= SHORTEST {
-            return held;
+        let part = |key: &[u8]| (SHORTEST..key.len()).rev().find(|&n| text.as_bytes().ends_with(&key[..n]));
+        let held = self.keys.iter().filter_map(|key| part(key.expose().as_bytes())).max().unwrap_or(0);
+        let mut out = text.to_owned();
+        if self.keys.iter().any(|key| text.contains(key.expose())) {
+            // Keeps every byte's place.
+            self.output(&mut out);
         }
-        let mut text = text.to_owned();
-        self.output(&mut text);
-        text
+        out.truncate(text.len() - held);
+        out
     }
 
     /// A persisted preview uses the same byte offsets as its archive.

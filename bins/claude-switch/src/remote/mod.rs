@@ -145,6 +145,8 @@ pub(crate) struct Service {
     pub(crate) error: Option<String>,
     /// When what was typed in Settings is used.
     typed: Option<Instant>,
+    /// Texts another window saved, which may still be typed there: a later read must find the same.
+    unconfirmed: bool,
     /// The next [`CHECK`] or [`CHECK_OFF`].
     check: Option<Instant>,
     /// The saved settings being read, and the ones here when that began.
@@ -157,6 +159,7 @@ impl Service {
         self.requested = None;
         self.error = None;
         self.typed = None;
+        self.unconfirmed = false;
         self.check = None;
         self.saved = None;
     }
@@ -179,6 +182,7 @@ impl Service {
             return;
         }
         self.typed = None;
+        self.unconfirmed = false;
         if self.requested.as_ref() == Some(settings) {
             return;
         }
@@ -220,7 +224,8 @@ impl AppState {
         }
         if self.remote.check.is_some_and(|at| at <= now) {
             let enabled = self.config.remote.enabled;
-            if enabled && self.remote.server.is_none() && self.remote.typed.is_none() {
+            let settled = self.remote.typed.is_none() && !self.remote.unconfirmed;
+            if enabled && settled && self.remote.server.is_none() {
                 self.remote.requested = None;
                 self.configure_remote();
             }
@@ -252,9 +257,6 @@ impl AppState {
     }
 
     /// Takes over what another window saved. An edit made here since the read began wins.
-    ///
-    /// Settings saves every key typed, so a text may be half of one: it is used once the next
-    /// read finds it unchanged. Turning Remote on or off counts at once.
     fn take_saved_remote(&mut self, now: Instant) -> bool {
         let Some((here, ticket)) = self.remote.saved.take() else { return false };
         let saved = match ticket.poll() {
@@ -265,17 +267,32 @@ impl AppState {
             Poll::Done(Some(saved)) => saved,
             Poll::Done(None) | Poll::Lost => return false,
         };
-        if saved == here || self.config.remote != here || !self.remote_is_saved() {
+        if self.config.remote != here || !self.remote_is_saved() {
             return false;
         }
-        let typed = here.enabled && saved.enabled;
-        self.adopt_saved_remote(saved);
-        if typed {
-            self.remote.typed = Some(now + CHECK + TYPED);
-        } else {
-            self.configure_remote();
+        if saved == here {
+            if self.remote.unconfirmed {
+                self.configure_remote();
+            }
+            return false;
         }
+        self.adopt_saved_remote(saved);
+        self.remote_adopted(&here, now);
         true
+    }
+
+    /// The settings came from another window; `before` were the ones here.
+    ///
+    /// Settings saves every key typed, so a text may be half of one: it is used once a later read
+    /// finds it unchanged. Turning Remote on or off counts at once.
+    pub(crate) fn remote_adopted(&mut self, before: &Remote, now: Instant) {
+        let settings = &self.config.remote;
+        if !settings.enabled || *settings == (Remote { enabled: true, ..before.clone() }) {
+            self.configure_remote();
+        } else {
+            self.remote.unconfirmed = true;
+            self.remote.check = Some(now + CHECK);
+        }
     }
 
     pub(crate) fn publish_remote(&self) {

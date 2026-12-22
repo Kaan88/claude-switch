@@ -156,9 +156,9 @@ class Phone {
     };
     const { state, run, tabs } = this.server;
     if (state === "down") return reply(502);
-    if (state === "stuck") {
-      return new Promise((_, fail) => signal?.addEventListener("abort", () => fail(new Error("aborted"))));
-    }
+    const never = () => new Promise((_, fail) => signal?.addEventListener("abort", () => fail(new Error("aborted"))));
+    if (state === "stuck") return never();
+    if (state === "stuck half way") return { ...reply(200), json: never };
     if (state === "signed out") {
       if (headers["X-Requested-With"] === "XMLHttpRequest") return reply(401);
       if (redirect === "manual") return { ...reply(0), type: "opaqueredirect" };
@@ -284,16 +284,18 @@ test("an ended sign-in clears the page and asks for a new one", async () => {
 });
 
 test("a read that never ends is given up", async () => {
-  const phone = await reading(5);
-  phone.server.state = "stuck";
-  phone.update();
-  await phone.pass(5000);
-  phone.server.state = "up";
-  phone.say("1", 3);
-  phone.update();
-  await phone.pass(40_000);
-  assert.deepEqual(phone.shown(), range(1, 8));
-  assert.equal(phone.status(), "");
+  for (const [state, wait] of [["stuck", 40_000], ["stuck half way", 130_000]]) {
+    const phone = await reading(5);
+    phone.server.state = state;
+    phone.update();
+    await phone.pass(5000);
+    phone.server.state = "up";
+    phone.say("1", 3);
+    phone.update();
+    await phone.pass(wait);
+    assert.deepEqual(phone.shown(), range(1, 8), state);
+    assert.equal(phone.status(), "");
+  }
 });
 
 test("notices beside each other all stay when the page moves on", async () => {

@@ -226,8 +226,10 @@ impl AppState {
         // A save can bring in another window's endpoints: the native tabs' waits are judged again.
         crate::dialogs::refresh_native_endpoint_rows(self, &endpoints);
         self.native_endpoints_changed(&endpoints);
-        if self.config.remote != remote || self.config_damaged {
+        if self.config_damaged {
             self.configure_remote();
+        } else if self.config.remote != remote {
+            self.remote_adopted(&remote, Instant::now());
         }
         if self.config_job.is_none() {
             self.apply_pending_native_model_refreshes();
