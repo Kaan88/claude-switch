@@ -4,24 +4,26 @@
 //! before the first request can carry it. A key used before stays out after it is replaced.
 
 use std::sync::{
-    Arc, Mutex, OnceLock, Weak,
+    Arc, OnceLock, Weak,
     atomic::{AtomicBool, Ordering},
 };
+
+use crate::panics::{Held as _, Mutex};
 
 /// Shared by a tab and all its Task sessions, including paused runs.
 #[derive(Default)]
 pub(super) struct Family {
     pub(super) changed: OnceLock<Arc<AtomicBool>>,
     epoch: Mutex<u64>,
-    members: Mutex<Vec<Weak<Mutex<Redactor>>>>,
+    members: Mutex<Vec<Weak<std::sync::Mutex<Redactor>>>>,
 }
 
 impl Family {
-    pub(super) fn join(&self, used: &Arc<Mutex<Redactor>>) {
+    pub(super) fn join(&self, used: &Arc<std::sync::Mutex<Redactor>>) {
         let mut members = self.members.lock().unwrap();
         for member in members.iter().filter_map(Weak::upgrade) {
-            let earlier = member.lock().unwrap().clone();
-            used.lock().unwrap().also(&earlier);
+            let earlier = member.held().clone();
+            used.held().also(&earlier);
         }
         members.push(Arc::downgrade(used));
     }
@@ -29,7 +31,7 @@ impl Family {
     pub(super) fn protect(&self, key: &Secret) {
         self.members.lock().unwrap().retain(|member| {
             if let Some(used) = member.upgrade() {
-                used.lock().unwrap().add(key);
+                used.held().add(key);
                 true
             } else {
                 false
@@ -186,7 +188,7 @@ impl Inner {
 
     /// Everything that keeps the keys used out of what the session writes and shows.
     pub(super) fn redactor(&self) -> Redactor {
-        self.used.lock().unwrap().clone()
+        self.used.held().clone()
     }
 
     /// A replaced key is taken as new: nothing made for the old one is used again.
@@ -215,7 +217,7 @@ impl Inner {
     /// notice checks or other readers of `self.keys`.
     fn load_and_protect_key(&self) -> Result<Secret, String> {
         let key = match &self.key_loader {
-            Some(load) => load()?,
+            Some(load) => crate::runtime::waiting(|| load())?,
             None => self.config.api_key.clone(),
         };
         if !Redactor::can_hide(&key) {

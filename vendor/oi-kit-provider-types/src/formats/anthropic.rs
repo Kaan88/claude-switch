@@ -217,6 +217,11 @@ pub fn thinking_type_for_provider(provider_name: &str, model_config: &ModelConfi
         };
     }
 
+    // Claude Switch: no effort is not "off". An adaptive model thinks by default.
+    if effort.is_none() && mode == Some(ThinkingMode::Adaptive) {
+        return ThinkingType::Adaptive;
+    }
+
     match effort.unwrap_or(ThinkingEffort::Off) {
         ThinkingEffort::Off => ThinkingType::Disabled,
         _ if mode == Some(ThinkingMode::Adaptive) => ThinkingType::Adaptive,
@@ -848,8 +853,11 @@ fn apply_thinking_config(
     match thinking_type_for_provider(provider_name, model_config) {
         ThinkingType::Adaptive => {
             obj.insert("thinking".to_string(), json!({"type": "adaptive"}));
-            let effort = adaptive_effort_wire(provider_name, model_config);
-            obj.insert("output_config".to_string(), json!({"effort": effort}));
+            // Claude Switch: with no effort chosen none is named, so the model's own applies.
+            if model_config.thinking_effort().is_some() {
+                let effort = adaptive_effort_wire(provider_name, model_config);
+                obj.insert("output_config".to_string(), json!({"effort": effort}));
+            }
         }
         ThinkingType::Enabled => {
             let budget_tokens = thinking_budget_tokens(model_config)
@@ -2073,7 +2081,8 @@ mod tests {
             },
         )?;
 
-        assert_eq!(payload["thinking"]["type"], "enabled");
+        // Claude Switch: with no effort such a model thinks adaptively, its default.
+        assert_eq!(payload["thinking"]["type"], "adaptive");
 
         Ok(())
     }
@@ -2565,7 +2574,8 @@ mod tests {
 
         assert_eq!(payload["thinking"]["type"], "adaptive");
         assert!(payload.get("temperature").is_none());
-        assert_eq!(payload["output_config"]["effort"], "high");
+        // Claude Switch: with no effort chosen, none is named.
+        assert!(payload.get("output_config").is_none());
 
         Ok(())
     }

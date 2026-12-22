@@ -663,6 +663,7 @@ fn parse_permission(root: Option<&str>, state: &AsksState, value: &Value) -> Opt
         message,
         native_scope: None,
         for_session: false,
+        covers: Default::default(),
         incomplete,
     })
 }
@@ -837,7 +838,7 @@ pub(super) fn parse_models(body: &Value) -> Vec<ModelInfo> {
                 .as_array()
                 .filter(|a| !a.is_empty() && a.iter().all(Value::is_string))
                 .map(|a| a.iter().any(|t| t == "image"));
-            Some(ModelInfo { provider, id, name, variants, images })
+            Some(ModelInfo { provider, id, name, variants, default_variant: None, images })
         })
         .collect()
 }

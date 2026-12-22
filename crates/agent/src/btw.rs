@@ -62,7 +62,12 @@ impl SideRequest {
         self.cancel.clone()
     }
 
+    /// Its answer, or why there is none; never a panic, which nobody would tell the user of.
     pub fn run(self) -> Result<SideAnswer, String> {
+        crate::panics::caught_now(|| self.ask()).unwrap_or_else(|_| Err(crate::panics::SIDE.into()))
+    }
+
+    fn ask(self) -> Result<SideAnswer, String> {
         crate::runtime::get().block_on(async {
             tokio::select! {
                 biased;

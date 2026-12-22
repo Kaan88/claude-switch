@@ -162,7 +162,7 @@ fn refreshable(endpoint: &Endpoint) -> bool {
 pub(crate) fn read_endpoint_models_checked(source: &Source, endpoint: &Endpoint) -> Result<ModelRead, String> {
     let model = endpoint.models.first().map(|m| m.id.as_str()).unwrap_or_default();
     let mut config = config_for(source, endpoint, model, None)?;
-    config.effort = claude_switch_agent::Effort::Low;
+    config.effort = Some(claude_switch_agent::Effort::Low);
     let named = endpoint.provider.as_ref().map_or(&[][..], |p| p.typed.as_slice());
     claude_switch_agent::probe::models_named_checked(&config, named)
 }
@@ -617,6 +617,7 @@ mod tests {
                     context_window: Some(123_456),
                     manual_window: true,
                     efforts: Vec::new(),
+                    default_effort: None,
                 },
                 NativeModel { id: "removed-model".into(), ..NativeModel::default() },
             ],
@@ -633,12 +634,14 @@ mod tests {
                 context_window: Some(123_456),
                 manual_window: true,
                 efforts: Vec::new(),
+                default_effort: None,
             },
             NativeModel {
                 id: "fresh-model".into(),
                 context_window: Some(250_000),
                 manual_window: false,
                 efforts: vec!["low".into(), "high".into()],
+                default_effort: None,
             },
         ];
         assert_eq!(st.config.native_agent.endpoints[0].models, expected);
@@ -1112,6 +1115,7 @@ mod tests {
                     window: Some(128_000),
                     live_window: false,
                     efforts: Vec::new(),
+                    default_effort: None,
                 }],
                 fallback: true,
             })),

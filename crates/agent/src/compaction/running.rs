@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use claude_switch_core::compact::{Handover, HardPoint, PART_CHARS, Preferences};
+
+use crate::panics::Held as _;
 use oi_kit_agent::inference::InferenceRunner;
 use oi_kit_agent::operation::{
     ConversationEffect, Emitter, Inference, InferenceInput, Operation, OperationResult, applied,
@@ -159,7 +161,7 @@ pub(crate) struct Progress {
     writing: AtomicBool,
     scanned: AtomicU64,
     closed: AtomicBool,
-    pending: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    pending: crate::panics::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl Progress {
@@ -172,6 +174,18 @@ impl Progress {
 
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
+    }
+}
+
+/// Held while a part is written. A writer that panics is not started again.
+struct Writing(Arc<Progress>);
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.scanned.store(u64::MAX, Ordering::Relaxed);
+        }
+        self.0.writing.store(false, Ordering::Release);
     }
 }
 
@@ -208,20 +222,18 @@ impl Running {
 
     /// Every key the session used so far.
     fn redactor(&self) -> Redactor {
-        self.used.lock().unwrap().clone()
+        self.used.held().clone()
     }
 
     fn evidence(data: Handover, config: &Config, used: Arc<std::sync::Mutex<Redactor>>, background: bool) -> Handover {
         let budget = config.summary_budget.clone().expect("running writer");
         let cancel = config.summary_cancel.clone().expect("running writer");
-        data.native(true).with_parts(background, move |s| used.lock().unwrap().text(s).into_owned()).before_request(
-            move || {
-                if cancel.is_cancelled() {
-                    return Err("Stopped.".into());
-                }
-                if background { budget.background_call() } else { Ok(()) }
-            },
-        )
+        data.native(true).with_parts(background, move |s| used.held().text(s).into_owned()).before_request(move || {
+            if cancel.is_cancelled() {
+                return Err("Stopped.".into());
+            }
+            if background { budget.background_call() } else { Ok(()) }
+        })
     }
 
     // Check only after substantial growth. Reading, filtering, consent,
@@ -254,6 +266,7 @@ impl Running {
         let source =
             Snapshot::new(&config, conversation.clone(), Some(capture), self.redactor()).track(self.current.clone());
         let task = tokio::task::spawn_blocking(move || {
+            let _writing = Writing(progress.clone());
             let stopped = || cancel.is_cancelled() || progress.closed.load(Ordering::Acquire) || budget.suspended();
             // Dispatch appends a native-budget record beside this background read.
             // A snapshot that straddles the append is rejected. Read it once more.
@@ -272,7 +285,6 @@ impl Running {
                     progress.scanned.store(if deferred { 0 } else { u64::MAX }, Ordering::Relaxed);
                 }
             }
-            progress.writing.store(false, Ordering::Release);
         });
         *self.progress.pending.lock().unwrap() = Some(task);
     }

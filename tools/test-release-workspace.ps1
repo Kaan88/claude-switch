@@ -15,6 +15,11 @@ if (-not $env:RUSTUP_HOME) { $fixed.RUSTUP_HOME = Join-Path $env:USERPROFILE '.r
 foreach ($key in $paths.Keys) {
     $fixed[$key] = [IO.Directory]::CreateDirectory((Join-Path $profileRoot $paths[$key])).FullName
 }
+# Windows looks its known folders up under USERPROFILE and answers nothing for a missing one; a
+# real profile has both, and auto mode refuses to run without them.
+foreach ($folder in 'AppData/Roaming', 'AppData/Local') {
+    [void][IO.Directory]::CreateDirectory((Join-Path $fixed.USERPROFILE $folder))
+}
 
 Push-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
 try {

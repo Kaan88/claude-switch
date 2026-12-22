@@ -334,6 +334,9 @@ pub struct AppState {
     pub memory_look: Option<Instant>,
     /// Saves left to retry for marks no one will set again (a handover's links); see `save_marks`.
     pub marks_retries: u8,
+    /// `marks.json` may still hold a key that is masked in `marks`: its save is tried again until
+    /// it succeeds, however often it failed.
+    pub(crate) marks_hold_key: bool,
     /// A save of the marks under way on the writer thread (`save_marks_soon`).
     pub(crate) marks_job: Option<crate::session_marks::MarksJob>,
     pub undo_hide: Option<crate::session_marks::UndoHide>,
@@ -600,6 +603,7 @@ impl AppState {
             marks_flush_at: None,
             memory_look: None,
             marks_retries: 0,
+            marks_hold_key: false,
             marks_job: None,
             undo_hide: None,
             search_scope: None,

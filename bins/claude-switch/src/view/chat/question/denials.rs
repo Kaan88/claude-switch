@@ -37,6 +37,7 @@ pub(in crate::view) fn label(kind: DenialKind) -> &'static str {
         DenialKind::User => "✗ you said no",
         DenialKind::Rule => "✗ denied by a rule",
         DenialKind::AutoMode => "✗ blocked by auto mode",
+        DenialKind::Unanswered => "✗ nobody answered",
         DenialKind::Other => "✗ denied",
     }
 }
@@ -66,6 +67,7 @@ pub(in crate::view) fn why(denial: &Denial) -> String {
             None => "A permission rule denies it. It stays denied while that rule stands.".to_owned(),
         },
         DenialKind::AutoMode => format!("Auto mode's classifier blocked it: {}", denial.reason),
+        DenialKind::Unanswered => format!("Nobody answered in time. {}", denial.reason),
         DenialKind::Other => format!("Claude Code denied it: {}", denial.reason),
     }
 }

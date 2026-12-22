@@ -16,6 +16,9 @@ use crate::tabs::Tab;
 pub const MARKS_RETRY: Duration = Duration::from_secs(5);
 /// How many times such a save is tried again before it waits for the next save or the exit.
 pub const MARKS_RETRIES: u8 = 3;
+/// How long the save that takes a key off the disk waits once those tries are used up. It never
+/// gives up; it only gets slower, as each failure is shown.
+const MARKS_KEY_RETRY: Duration = Duration::from_secs(60);
 
 #[cfg(test)]
 mod tests;
@@ -247,9 +250,12 @@ impl AppState {
     fn marks_saved(&mut self, saved: bool) {
         if saved {
             self.marks_retries = 0;
+            self.marks_hold_key = false;
         } else if self.marks_retries > 0 {
             self.marks_retries -= 1;
             self.marks_flush_at = Some(Instant::now() + MARKS_RETRY);
+        } else if self.marks_hold_key {
+            self.marks_flush_at = Some(Instant::now() + MARKS_KEY_RETRY);
         }
     }
 

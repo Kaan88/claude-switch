@@ -8,7 +8,7 @@ use oi_kit_provider_types::conversation::message::Message;
 use oi_kit_providers::anthropic::ANTHROPIC_API_VERSION;
 use serde_json::Value;
 
-use crate::config::{Config, Format};
+use crate::config::{Config, Effort, Format};
 
 /// A model the endpoint lists, with the context window the endpoint gives it (when it says) or
 /// else oi-kit's catalogue (when it knows the id).
@@ -21,6 +21,9 @@ pub struct Listed {
     /// The effort levels it lists as supported (the Models API's `capabilities.effort`), in the
     /// order low to max.
     pub efforts: Vec<String>,
+    /// The level the endpoint reports as the model's own default (`default_effort`), when it
+    /// publishes one. "Default" in the picker then sends no effort and shows this level.
+    pub default_effort: Option<String>,
 }
 
 /// Result of reading an endpoint's model list.
@@ -112,7 +115,10 @@ pub async fn models_async(config: &Config) -> Result<Vec<Listed>, String> {
             .filter(|level| m["capabilities"]["effort"][**level]["supported"] == true)
             .map(|level| (*level).to_owned())
             .collect();
-        out.push(Listed { id: id.to_owned(), window, live_window: given.is_some(), efforts });
+        // The gateway names the model's own default level, or null when it publishes none.
+        let default_effort =
+            m["default_effort"].as_str().and_then(Effort::from_wire).map(|effort| effort.wire().to_owned());
+        out.push(Listed { id: id.to_owned(), window, live_window: given.is_some(), efforts, default_effort });
     }
     Ok(out)
 }

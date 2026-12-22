@@ -102,7 +102,7 @@ pub(crate) fn listed(preset: &Preset, id: String) -> Listed {
     // Ollama runs a model with a window of its own choosing, not the model's largest: left for
     // the user to set (it is then asked for).
     let window = if preset.family == Family::Ollama { None } else { window(preset, &id) };
-    Listed { window, live_window: false, efforts: efforts(preset, &id), id }
+    Listed { window, live_window: false, efforts: efforts(preset, &id), default_effort: None, id }
 }
 
 /// The provider's models, newest first where dates are known: its own list (text models that can

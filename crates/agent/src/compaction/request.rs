@@ -1,5 +1,5 @@
 //! Keep the request after oi-kit's message and tool preparation.
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use oi_kit_provider_types::base::{MessageStream, ModelInfo};
@@ -9,6 +9,7 @@ use oi_kit_provider_types::model::ModelConfig;
 use oi_kit_providers::base::Provider;
 use rmcp::model::Tool;
 
+use crate::panics::{Held as _, Mutex};
 use crate::provider::Client;
 
 #[derive(Clone)]
@@ -34,12 +35,12 @@ struct State {
 pub(crate) struct Capture {
     /// The client each request goes through, and the summary written from what it kept.
     pub client: Arc<Client>,
-    pub(super) used: Arc<Mutex<crate::redact::Redactor>>,
+    pub(super) used: Arc<std::sync::Mutex<crate::redact::Redactor>>,
     state: Mutex<State>,
 }
 
 impl Capture {
-    pub fn new(client: Arc<Client>, used: Arc<Mutex<crate::redact::Redactor>>) -> Self {
+    pub fn new(client: Arc<Client>, used: Arc<std::sync::Mutex<crate::redact::Redactor>>) -> Self {
         Self { client, used, state: Mutex::default() }
     }
 
@@ -76,7 +77,7 @@ impl Provider for Capture {
             let mut state = self.state.lock().unwrap();
             if let Some(boundary) = state.boundary.take() {
                 // Keep only a masked copy. If it cannot be represented, use fallback parts.
-                let redact = self.used.lock().unwrap().clone();
+                let redact = self.used.held().clone();
                 state.last = (|| {
                     Some(Arc::new(Request {
                         boundary,
@@ -98,7 +99,7 @@ impl Provider for Capture {
         }
         // Pinned handovers bypass Reloading. Apply all current masks here
         // for both paths, without replacing the verified client.
-        let keys = self.used.lock().unwrap().clone();
+        let keys = self.used.held().clone();
         if keys.is_empty() {
             return self.client.provider.stream(model, system, messages, tools).await;
         }

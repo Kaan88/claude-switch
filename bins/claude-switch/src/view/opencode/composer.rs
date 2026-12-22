@@ -50,6 +50,7 @@ const STOP_SLOT: f32 = 26.0;
 const PILL_FONT: f32 = 11.5;
 const CHIP_H: f32 = 24.0;
 const MODEL_MAX_W: f32 = 210.0;
+const NATIVE_MODEL_MAX_W: f32 = 280.0;
 const AGENT_MAX_W: f32 = 136.0;
 /// Show a search field in the model menu once there are more than this many models.
 pub(super) const MODEL_SEARCH_THRESHOLD: usize = 8;
@@ -518,7 +519,8 @@ impl Composer {
         let (x, measure) = Self::column_box(area, column);
         let inner_w = (measure - 2.0 * BOX_PAD).max(0.0);
         let (model_label, agent_label) = (model_chip_label(status), agent_chip_label(status));
-        let model_w = chip_width(p, &model_label, MODEL_MAX_W);
+        let model_max_w = if self.native { NATIVE_MODEL_MAX_W } else { MODEL_MAX_W };
+        let model_w = chip_width(p, &model_label, model_max_w);
         let agent_w = chip_width(p, &agent_label, AGENT_MAX_W);
         let cmds_w = pill_width(p, "/ …");
         let compact_w = pill_width(p, "/compact");
@@ -699,20 +701,26 @@ impl Composer {
 
         let model_label = model_chip_label(status);
         let agent_label = agent_chip_label(status);
-        let model_w = chip_width(p, &model_label, MODEL_MAX_W);
+        let model_max_w = if self.native { NATIVE_MODEL_MAX_W } else { MODEL_MAX_W };
+        let model_w = chip_width(p, &model_label, model_max_w);
         let agent_w = chip_width(p, &agent_label, AGENT_MAX_W);
         let term_w = pill_width(p, "Open in terminal");
 
         let attach_w = pill_width(p, "Attach…");
-        let right_reserve =
-            if self.layout.stacked { 0.0 } else { attach_w + 4.0 + term_w + 4.0 + STOP_SLOT + 4.0 + SEND + 1.0 };
+        let right_reserve = if self.layout.stacked {
+            0.0
+        } else if self.native {
+            attach_w + 4.0 + STOP_SLOT + 4.0 + SEND + 1.0
+        } else {
+            attach_w + 4.0 + term_w + 4.0 + STOP_SLOT + 4.0 + SEND + 1.0
+        };
         let left_limit = (r.right() - right_reserve).max(x);
 
         let m_w = model_w.min((left_limit - x).max(0.0));
         if m_w >= 40.0 {
             let chip = Rect::new(x, top, m_w, CHIP_H);
             let picked = self.picker_kind() == Some(PickerKind::Model);
-            self.draw_state_chip(p, pal, chip, &model_label, ToolbarHit::Model, picked);
+            self.draw_model_chip(p, pal, chip, status, &model_label, picked);
             x += m_w + 4.0;
         }
         if self.native {
@@ -779,6 +787,29 @@ impl Composer {
             let term_r = Rect::new(term_x, pill_y, term_w, CHIP_H);
             self.draw_panel_pill(p, pal, term_r, "Open in terminal", ToolbarHit::Terminal);
         }
+    }
+
+    fn draw_model_chip(&mut self, p: &mut Painter, pal: &Palette, r: Rect, status: &Status, label: &str, picked: bool) {
+        if let Some((head, tail)) = model_chip_default_parts(status)
+            && !picked
+        {
+            let hot = self.hover == Some(ToolbarHit::Model);
+            let fill = if hot { pal.hover } else { pal.bar };
+            p.rbox(r, 5.0, fill);
+            let head_w = p.measure(Face::Semibold, PILL_FONT, &head);
+            let tail_w = p.measure(Face::Semibold, PILL_FONT, &tail);
+            let total_w = head_w + tail_w;
+            if total_w <= r.w - 10.0 {
+                let start_x = r.x + (r.w - total_w) / 2.0;
+                p.text(Face::Semibold, PILL_FONT, start_x, r.cy(), &head, pal.text, head_w + 1.0);
+                p.text(Face::Semibold, PILL_FONT, start_x + head_w, r.cy(), &tail, pal.muted, tail_w + 1.0);
+            } else {
+                p.text(Face::Semibold, PILL_FONT, r.x + 6.0, r.cy(), label, pal.text, (r.w - 12.0).max(0.0));
+            }
+            self.hits.push((r, ToolbarHit::Model));
+            return;
+        }
+        self.draw_state_chip(p, pal, r, label, ToolbarHit::Model, picked);
     }
 
     fn draw_state_chip(&mut self, p: &mut Painter, pal: &Palette, r: Rect, label: &str, hit: ToolbarHit, picked: bool) {
@@ -1923,6 +1954,15 @@ impl Composer {
     }
 
     #[cfg(test)]
+    pub(super) fn picker_menu_items(&self, level: usize) -> Vec<(&str, bool)> {
+        self.picker
+            .as_ref()
+            .and_then(|p| p.cascade.menu(level))
+            .map(|menu| menu.items.iter().map(|item| (item.label.as_str(), item.checked)).collect())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
     pub(super) fn picker_query(&self) -> &str {
         self.picker.as_ref().and_then(|p| p.cascade.menu(0)).map_or("", mdshared_ui::menu::Menu::query)
     }
@@ -2243,16 +2283,26 @@ pub(super) fn model_chip_label(status: &Status) -> String {
     let Some(cur) = &status.model else {
         return "Model ▾".into();
     };
-    let base = status
-        .models
-        .iter()
-        .find(|m| m.provider == cur.provider && m.id == cur.id)
-        .map(|m| if m.name.is_empty() { m.id.as_str() } else { m.name.as_str() })
-        .unwrap_or(cur.id.as_str());
+    let info = status.models.iter().find(|m| m.provider == cur.provider && m.id == cur.id);
+    let base = info.map(|m| if m.name.is_empty() { m.id.as_str() } else { m.name.as_str() }).unwrap_or(cur.id.as_str());
     match &cur.variant {
         Some(v) if !v.is_empty() => format!("{base} · {v} ▾"),
-        _ => format!("{base} ▾"),
+        _ => match info.and_then(|m| m.default_variant.as_deref()).filter(|v| !v.is_empty()) {
+            Some(v) => format!("{base} · {v} (default) ▾"),
+            None => format!("{base} ▾"),
+        },
     }
+}
+
+fn model_chip_default_parts(status: &Status) -> Option<(String, String)> {
+    let cur = status.model.as_ref()?;
+    if cur.variant.as_deref().is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    let info = status.models.iter().find(|m| m.provider == cur.provider && m.id == cur.id)?;
+    let default_v = info.default_variant.as_deref().filter(|v| !v.is_empty())?;
+    let base = if info.name.is_empty() { info.id.as_str() } else { info.name.as_str() };
+    Some((base.to_owned(), format!(" · {default_v} (default) ▾")))
 }
 
 pub(super) fn agent_chip_label(status: &Status) -> String {
@@ -2361,8 +2411,12 @@ fn build_model_cascade(status: &Status, anchor: Rect) -> Cascade<PickerChoice> {
                 let cur_variant = status.model.as_ref().filter(|_| is_cur).and_then(|m| m.variant.as_deref());
                 let mut children: Vec<MarkedNode<PickerChoice>> = Vec::with_capacity(info.variants.len() + 1);
                 let default_ref = ModelRef { provider: info.provider.clone(), id: info.id.clone(), variant: None };
+                let default_label = match info.default_variant.as_deref().filter(|v| !v.is_empty()) {
+                    Some(v) => format!("Default ({v})"),
+                    None => "Default".into(),
+                };
                 children.push(MarkedNode::new(
-                    Item::new(PickerChoice::Model(default_ref), "Default").radio(is_cur && cur_variant.is_none()),
+                    Item::new(PickerChoice::Model(default_ref), default_label).radio(is_cur && cur_variant.is_none()),
                 ));
                 for v in &info.variants {
                     let v_ref =
@@ -2374,7 +2428,10 @@ fn build_model_cascade(status: &Status, anchor: Rect) -> Cascade<PickerChoice> {
                 }
                 let parent_label = match cur_variant {
                     Some(v) if !v.is_empty() => format!("{label} ({v})"),
-                    _ => label,
+                    _ => match info.default_variant.as_deref().filter(|v| is_cur && !v.is_empty()) {
+                        Some(v) => format!("{label} ({v}, default)"),
+                        None => label,
+                    },
                 };
                 let item: MarkedItem<PickerChoice> =
                     Item::new(PickerChoice::Empty, parent_label).checked(is_cur).into();

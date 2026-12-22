@@ -37,6 +37,8 @@ pub struct ModelInfo {
     pub id: String,
     pub name: String,
     pub variants: Vec<String>,
+    /// Resolved effort level used when the user selects "Default" (`ModelRef.variant == None`).
+    pub default_variant: Option<String>,
     pub images: Option<bool>,
 }
 
@@ -529,10 +531,31 @@ pub struct AskKey {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NativeScope {
     Shell,
+    OutsideShell { prefix: String },
     Mcp { server: String, tool: String },
+    WebFetch { domain: String },
+    WebSearch,
+    OutsideFolder { folder: String, display: String },
+}
+/// What a command card's choices cover, as the session will match it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Covers {
+    /// "Allow for this session" on a command. `None`: not a command.
+    pub session: Option<SessionCommand>,
+    /// Beside `save`: the entry is matched as that exact command only.
+    pub exact: Vec<bool>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionCommand {
+    Exact {
+        outside: bool,
+    },
+    /// Every command starting with this, outside the sandbox.
+    OutsidePrefix(String),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PermissionAsk {
+    pub covers: Covers,
     pub native_scope: Option<NativeScope>,
     pub key: AskKey,
     pub subagent: Option<String>,
@@ -612,6 +635,14 @@ impl Ask {
     pub fn session(&self) -> &str {
         &self.key().session
     }
+}
+
+/// When a card settles itself for want of an answer; `None` until the tab is first shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AskDeadline {
+    pub session: String,
+    pub id: String,
+    pub at: Option<std::time::Instant>,
 }
 
 /// One root session in the current project, with the server's millisecond timestamp.
@@ -699,6 +730,8 @@ pub struct Status {
     pub(crate) native_model_unlisted: bool,
     /// Small note shown in the model picker when a background refresh failed.
     pub(crate) native_models_note: Option<String>,
+    /// The cards that give up when nobody answers (native agent).
+    pub(crate) ask_deadlines: Vec<AskDeadline>,
     /// Unfinished answer and reasoning parts in the visible transcript.
     pub streaming: Vec<ItemId>,
     pub link: LinkState,
@@ -881,6 +914,11 @@ pub enum Command {
     StartServer,
     /// Explicitly refresh the latest-turn diff list.
     RefreshDiff,
+    /// The tab with its cards is on screen: ones that came back with the conversation start their
+    /// time (native agent).
+    AsksShown,
+    /// The user is at a card (types, picks, scrolls): every card starts its time again (native agent).
+    KeepAsks,
     /// Explicitly refresh the MCP server roster.
     RefreshMcp,
     /// Explicitly refresh the Magic Context sidebar snapshot.
