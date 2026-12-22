@@ -2564,7 +2564,8 @@ back after every turn, fires in `/btw` side chats too, and is cleared when Switc
 over (a new session; reason `resume_swap`). Switch keeps its own goal instead (decided
 2026-11-29). It never types `/goal`, sets no hook and writes nothing outside its own state; the
 only thing Claude Code sees is an ordinary message. The rules are in `crates/core/src/goal.rs`
-(no window, no files), the window's side in `view/chat/goal.rs`.
+(no window, no files), the window's side in `view/chat/goal.rs`. A native tab's goal is another thing,
+checked by a reviewer of its own: see [Native agent](NATIVE-AGENT.md).
 
 **What it is.** One line of text (white space folded, control characters dropped, at most 400
 characters) for one session. It is set from the tab's menu (**Set goal…**), from the message
@@ -2718,8 +2719,9 @@ and the agent's own files are asked first: one the list shows running is held as
 subagent (above, with its pause), one that ended is over, and only an agent neither says
 anything about is held from the transcript. The terminal's list does not show a workflow, and
 cannot always be read. While an ordinary reminder is held for background tasks, its line says
-“waiting for background tasks to report · nudge at 05:20” (for shells and subagents “waiting for
-background work to report”), with the local time the next nudge is due. A notice that an agent is waiting on its own work is
+“waiting for background tasks to report · reminder at 05:20” (for shells and subagents “waiting for
+background work to report”), with the local time the next nudge is due. (The code and this text call
+these messages nudges; the window's words are "reminder" everywhere.) A notice that an agent is waiting on its own work is
 not its completion, even if the envelope says `completed`. Monitors and scheduled wake-ups hold
 neither ordinary reminders nor handovers. A monitor may never end. A reminder answered
 WAITING follows the timed-check rule below.
@@ -2758,9 +2760,9 @@ after 20 minutes again; after an ordinary reminder answered so, the first comes 
 nudge goes through the same gate as the timed check and makes the goal run again. If the work
 reports first (its notification usually wakes the goal), the ordinary rules apply: the timed check
 after the WAITING answer, or the ordinary reminder. If the work reports before a nudge went, the
-ordinary reminder goes instead. Settings › Chat › Nudge a waiting goal after only switches these
+ordinary reminder goes instead. Settings › Chat › Remind a waiting goal after only switches these
 nudges off: with **Off** (owner, 2026-12-03: no nudges) the goal holds silently while the work
-runs, never paused, its line “waiting for background work to report · nudges off”; turned on
+runs, never paused, its line “waiting for background work to report · reminders off”; turned on
 again, the wait already run counts. A nudge staged when Off is chosen gets no Enter. The pauses this
 replaced (`Paused::Agents`, `Paused::Mcp`) were never kept on disk (a goal read back is paused
 as restored), so no goal can come back in either.
@@ -2783,7 +2785,9 @@ Switch clears the box and withdraws its paste with Ctrl+U when the same session'
 visible, at rest and still shows the exact reminder or the same marker seen during echo.
 A failed paste write is withdrawn by exact text only. If a delivery interrupted the echo and
 the input clears, the goal stays active and the unsent reminder does not count; the usual gate
-decides when it can try again. Other send failures or an input it could not safely clear pause
+decides when it can try again. A reminder taken back off a clear input (a card, an agent's view or
+new work came between paste and Enter) goes again after 15 seconds; after five in a row with none
+entered the goal pauses (`WITHDRAWN_WAIT`, `WITHDRAWN_MAX`). Other send failures or an input it could not safely clear pause
 the goal with a notice.
 
 The offsets the goal keeps (where it was set, edited or resumed, where the last reminder went)
@@ -2934,14 +2938,14 @@ input. A goal on a terminal whose Claude Code process exited pauses.
   never start a turn, so Switch can also ask Claude to check on it. A WAITING reason's first
   whole-number English duration sets the first delay, with five minutes added. For example,
   “CI on batch PR #210, about 40 minutes” at 04:14 makes the nudge due at 04:59. Without a
-  duration, Settings › Chat › **Nudge a waiting goal after** supplies the delay (1–240 minutes,
+  duration, Settings › Chat › **Remind a waiting goal after** supplies the delay (1–240 minutes,
   default 30, or Off). Switch saves this for all accounts in `config.json` under
   `chat.goalWaitMinutes`, with 0 for Off. Off turns off every nudge, also one whose WAITING
-  reason names a duration and the nudges about background work (its help: “Off: no nudges at all”).
-  The goal line reads “Claude is waiting · nudge at 04:59” in local time, or “Claude is
-  waiting · nudges off”. A time not today carries its weekday within the coming week (“nudge at
+  reason names a duration and the nudges about background work (its help: “Off: never reminded”).
+  The goal line reads “Claude is waiting · reminder at 04:59” in local time, or “Claude is
+  waiting · reminders off”. A time not today carries its weekday within the coming week (“reminder at
   Sat 04:19”), else its date (“Dec 12 04:19”). Once due, while a draft, a dialog, a minimized
-  window or another gate hold holds it, the line says “Claude is waiting · nudge due, held:
+  window or another gate hold holds it, the line says “Claude is waiting · reminder due, held:
   <hold>” rather than a time already past. The due time and the “It is now” time come from the
   wall clock read at that moment, not from an `Instant` counted since WAITING (which stops in
   sleep and does not follow a stepped clock). A reason’s duration is read from “40 minutes”,
@@ -2951,7 +2955,7 @@ input. A goal on a terminal whose Claude Code process exited pauses.
 
   A shell, subagent, MCP task, workflow or background agent holds the check for as long as it
   remains open; meanwhile the nudges about background work go on by their schedule (above), and
-  the line reads “Claude is waiting · nudge at” their time. If it finishes without waking Claude,
+  the line reads “Claude is waiting · reminder at” their time. If it finishes without waking Claude,
   an overdue check goes at the next quiet opportunity. A running monitor changes the line to “Claude is waiting · 1 monitor running”
   (or “2 monitors running”), unless a shell or other open work also holds the check: then the
   background line shows. Monitors are counted from the root conversation whatever is selected (a
@@ -3257,8 +3261,11 @@ but a polling tick no longer redraws the window unless visible state changes.
 ## Settings pages
 
 The category list at left selects one page at right: Appearance, Terminal, Sessions, Chat,
-Claude Code (with its sub-pages Advanced, Status and Updates, indented under it), Usage, Handovers, OpenCode, or
-Notification area. A sub-page's name is "Parent › Name" in the code and its title; the rail shows
+Claude Code (with its sub-pages Advanced, Status and Updates, indented under it), Usage, Handovers, OpenCode,
+Native agent, Workers, or Notification area (`PAGES` in `dialogs/settings.rs`). Native agent is described in
+[Native agent](NATIVE-AGENT.md). Workers (`workers_page.rs`) lists the bridge's workers from `workers.json`,
+read only: what runs each, whose bill it is, its model and effort, and a **Test** that runs
+`node workers.mjs test <name>` when pressed. A sub-page's name is "Parent › Name" in the code and its title; the rail shows
 "Name", indented. Only the current page scrolls. Up and Down change
 categories when the list has focus, Tab enters the page, and Escape dismisses a popup before
 closing Settings. Each window remembers the last page while it runs; category selection is not saved.
