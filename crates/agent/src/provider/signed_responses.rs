@@ -19,7 +19,8 @@ use oi_kit_provider_types::model::ModelConfig;
 use oi_kit_provider_types::retry::{ProviderRetry, RetryConfig};
 use oi_kit_providers::base::Provider;
 use oi_kit_providers::http_status::{
-    extract_retry_after, map_http_error, parse_request_id_suffix, read_json_response, sanitize_url, send_bounded,
+    extract_retry_after, hear_should_retry, map_http_error, parse_request_id_suffix, read_json_response, sanitize_url,
+    send_bounded,
 };
 use oi_kit_providers::openai_compatible::stream_responses_compat;
 use reqwest::header::HeaderValue;
@@ -197,6 +198,7 @@ impl Responses {
                 return Ok(Reply::Stream(response, reservation, tokens));
             }
             let headers = response.headers().clone();
+            hear_should_retry(&headers);
             let url = sanitize_url(response.url().as_str());
             let mut error = read_json_response::<Value>(response).await.ok();
             if matches!(status.as_u16(), 400 | 422) {
@@ -321,7 +323,16 @@ impl Provider for Responses {
         messages: &[Message],
         tools: &[Tool],
     ) -> Result<MessageStream, ProviderError> {
-        let messages = super::responses_history(messages, self.get_name());
+        let history = super::responses_history(messages, self.get_name());
+        // A sign-in is never the gateway, whose runs alone know a call by its id.
+        let messages = if self.signed.is_some() {
+            std::borrow::Cow::Borrowed(&*history)
+        } else {
+            super::detached(
+                &history,
+                super::Asker::Conversation { provider: self.get_name(), model: &model.model_name },
+            )
+        };
         let mut tools = tools.to_vec();
         if self.signed.is_some() {
             tools.sort_by(|a, b| a.name.cmp(&b.name));

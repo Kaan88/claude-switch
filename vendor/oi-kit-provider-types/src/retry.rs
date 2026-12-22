@@ -125,6 +125,16 @@ pub async fn patient<F: Future>(patience: Patience, calls: F) -> F::Output {
     PATIENCE.scope(patience, calls).await
 }
 
+tokio::task_local! {
+    static REFUSED: std::cell::Cell<bool>;
+}
+
+/// Claude Switch: the service said that the request being made must not be sent again
+/// (`x-should-retry: false`). `with_retry` then gives the failure back at once.
+pub fn refused_for_good() {
+    let _ = REFUSED.try_with(|refused| refused.set(true));
+}
+
 /// The waits of one call for a busy service.
 #[derive(Default)]
 pub struct Waits {
@@ -250,7 +260,14 @@ impl<P: Provider> ProviderRetry for P {
         let mut waits = Waits::default();
 
         loop {
-            return match operation().await {
+            let call = operation();
+            let (tried, refused) = REFUSED
+                .scope(std::cell::Cell::new(false), async move {
+                    let tried = call.await;
+                    (tried, REFUSED.with(std::cell::Cell::get))
+                })
+                .await;
+            return match tried {
                 Ok(result) => {
                     if waits.tries > 0 {
                         tracing::warn!("Request accepted after waiting");
@@ -258,7 +275,9 @@ impl<P: Provider> ProviderRetry for P {
                     Ok(result)
                 }
                 Err(error) => {
-                    if let (Some(patience), Some(asked)) = (&patience, error.busy()) {
+                    if let (Some(patience), Some(asked), false) =
+                        (&patience, error.busy(), refused)
+                    {
                         let Some(delay) = waits.next(asked, patience) else {
                             return Err(error);
                         };
@@ -294,7 +313,7 @@ impl<P: Provider> ProviderRetry for P {
                         }
                     }
 
-                    if should_retry(&error, &config) && attempts < config.max_retries {
+                    if !refused && should_retry(&error, &config) && attempts < config.max_retries {
                         attempts += 1;
                         tracing::warn!(
                             "Request failed, retrying ({}/{}): {:?}",

@@ -3103,6 +3103,38 @@ fn stop_cancels_an_in_flight_idle_summary_before_the_server_replies() {
     assert_eq!(model.model_requests().len(), 2);
 }
 
+/// The tab's own model writes the summary under the conversation's own name at the gateway, which
+/// then refuses the message sent meanwhile. The summary would be dropped anyway: the conversation
+/// moved on.
+#[test]
+fn a_message_ends_an_automatic_summary_by_the_tabs_own_model() {
+    let (release, gate) = std::sync::mpsc::channel();
+    let reply = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let model = FakeModel::start(vec![
+        reply("Answer."),
+        reply("Second answer."),
+        fake::Reply::Gate(gate, Box::new(reply(r#"{"goal":"late"}"#))),
+        reply("Next answer."),
+    ]);
+    let (mut st, id, _, saved, _) = tab_with_a_turn("message-over-summary", &model, "work");
+    // The summary repeats the tab's newest request, so it needs one of this run.
+    seed_turn(&mut st, id, "more");
+    st.config.compact.auto = AutoHandover::Automatic;
+    st.native_lives[&id].meter.full.store(true, Ordering::Relaxed);
+    st.check_native_points(Instant::now());
+    wait(&mut st, "writer in flight", |_| model.model_requests().len() == 3);
+    live_session(&st, id).send("Next");
+    // The server still holds the summary's answer: only cancellation can end the job.
+    wait(&mut st, "writer stopped", |s| !s.native_writing(id));
+    wait(&mut st, "the message answered", |s| !live_session(s, id).is_running());
+    release.send(()).unwrap();
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 4);
+    for request in &requests {
+        assert_eq!(request.header("model-gateway-session"), Some(saved.session.as_str()));
+    }
+    assert!(!notice(&st, id).unwrap_or_default().contains("not compacted"), "{:?}", notice(&st, id));
+}
 #[test]
 fn stop_blocks_automatic_summaries_and_a_requested_handover_goes_on() {
     for handover in [false, true] {

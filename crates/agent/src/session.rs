@@ -373,6 +373,8 @@ struct State {
     running: bool,
     cancel: Option<CancellationToken>,
     idle_summary: CancellationToken,
+    /// The automatic summary being written, under `idle_summary`. A turn that starts ends it.
+    summary_writer: CancellationToken,
     queue: VecDeque<Submission>,
     /// The message taken from `queue` for the next turn, until that turn has it: it comes back if a
     /// fault falls in between.
@@ -412,6 +414,9 @@ impl State {
 
     /// Starts a turn: its cancel token.
     fn start(&mut self) -> CancellationToken {
+        // The conversation moves on, so the summary would be dropped. The tab's own model writes it
+        // under the conversation's name, which the gateway answers one request at a time.
+        self.summary_writer.cancel();
         let cancel = CancellationToken::new();
         self.running = true;
         self.cancel = Some(cancel.clone());
@@ -1865,6 +1870,7 @@ impl Session {
             running,              // waited for: checked below
             cancel: _,            // dropped: no turn is running
             idle_summary: _,      // waited for: window waits while live.writing()
+            summary_writer: _,    // as `idle_summary`
             next: _,              // none: no turn is running or about to
             queue: _,             // dropped: no turn is running / empty at rest
             asking,               // waited for: checked below
@@ -2555,11 +2561,18 @@ impl Session {
         Some(message)
     }
 
-    /// An automatic idle writer can overlap a later turn. Stop cancels both,
-    /// even if a new prompt immediately reopens automatic admission.
+    /// What ends an automatic idle writer: Stop, even if a new prompt immediately reopens automatic
+    /// admission, and the next turn ([`State::start`]).
     pub fn idle_summary_cancel(&self) -> CancellationToken {
-        let state = self.inner.state.lock().unwrap();
-        if state.closed { self.inner.close_cancel.clone() } else { state.idle_summary.clone() }
+        let mut state = self.inner.state.lock().unwrap();
+        if state.closed {
+            return self.inner.close_cancel.clone();
+        }
+        state.summary_writer = state.idle_summary.child_token();
+        if state.running {
+            state.summary_writer.cancel();
+        }
+        state.summary_writer.clone()
     }
 
     /// Cancelled when this session closes (tab close, app exit, or replacement), so in-flight

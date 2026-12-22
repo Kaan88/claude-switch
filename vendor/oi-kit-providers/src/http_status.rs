@@ -114,6 +114,17 @@ fn parse_http_date(value: &str) -> Option<SystemTime> {
     None
 }
 
+/// Claude Switch: tells the retry loop when the service says the request must not be sent again
+/// (`x-should-retry: false`, which Anthropic's and OpenAI's own clients follow).
+pub fn hear_should_retry(headers: &HeaderMap) {
+    let refused = headers
+        .get("x-should-retry")
+        .is_some_and(|v| v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"false"));
+    if refused {
+        oi_kit_provider_types::retry::refused_for_good();
+    }
+}
+
 fn is_context_length_exceeded(payload: Option<&Value>, message: &str) -> bool {
     let payload_exceeded = payload
         .and_then(|payload| payload.get("error"))
@@ -474,6 +485,7 @@ async fn handle_status_with_limit(
     if !status.is_success() {
         let url = sanitize_url(response.url().as_str());
         let headers = response.headers().clone();
+        hear_should_retry(&headers);
         let body = read_response_body_with_limit(response, limit)
             .await
             .unwrap_or_default();

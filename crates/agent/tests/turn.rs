@@ -394,7 +394,7 @@ fn a_gateway_that_stays_busy_is_not_an_account_out_of_usage() {
     let events = until_idle(&session, &wake);
     let End::Failed { kind, message } = end(&events) else { panic!("{events:?}") };
     assert_eq!(kind, Failure::Other, "{message}");
-    assert!(message.contains("too many runs at once") && message.contains("not out of usage"), "{message}");
+    assert!(message.starts_with("The gateway stayed busy.") && message.contains("not out of usage"), "{message}");
     assert!(message.contains("as many runs as it may have"), "what the gateway said is kept: {message}");
     assert_eq!(session.last_usage_stop(), None);
 }

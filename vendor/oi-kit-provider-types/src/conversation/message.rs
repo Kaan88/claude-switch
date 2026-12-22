@@ -282,7 +282,7 @@ impl From<&crate::errors::ProviderError> for MessageErrorKind {
 
 /// Claude Switch: how the text of a [`crate::errors::ProviderError::busy`] failure begins. The kind
 /// is saved in histories that older versions read, so the text is what tells it.
-pub const BUSY: &str = "The gateway had too many runs at once and stayed busy.";
+pub const BUSY: &str = "The gateway stayed busy.";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

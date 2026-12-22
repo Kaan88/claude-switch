@@ -4639,6 +4639,8 @@ impl AppState {
                 let session = owner.clone();
                 let data = data.native(in_place).with_parts(false, move |s| session.redactor().text(s).into_owned());
                 match attempt.write(data, snapshot, Ok(&own), &stopped) {
+                    // Whatever the writers made of it.
+                    Err(_) if stopped() => return Err("Stopped.".into()),
                     Err(why) if why == WRITER_CHANGED => continue,
                     result => return result,
                 }

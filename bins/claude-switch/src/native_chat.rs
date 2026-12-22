@@ -2120,6 +2120,8 @@ impl Inner {
                 }
                 self.session.compact_written(&summary, basis)
             }
+            // Ended by Stop or by a message sent meanwhile: nothing failed.
+            Err(why) if quiet && why.ends_with(": Stopped.") => return CompactionOutcome::Discarded,
             Err(why) => Err(why),
         };
         match applied {
