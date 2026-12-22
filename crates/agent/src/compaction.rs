@@ -130,6 +130,20 @@ pub(crate) fn weight(m: &Message) -> usize {
         .sum()
 }
 
+/// The pictures the model sees in `m`.
+pub(crate) fn pictures(m: &Message) -> usize {
+    m.content
+        .iter()
+        .map(|b| match b {
+            MessageContent::Image(_) => 1,
+            MessageContent::ToolResponse(r) => {
+                r.tool_result.as_ref().map_or(0, |r| r.content.iter().filter(|c| picture(c).is_some()).count())
+            }
+            _ => 0,
+        })
+        .sum()
+}
+
 fn shorten(m: &mut Message, limit: usize, index: usize, redact: &Redactor) {
     use claude_switch_core::compact::excerpt;
     let mut clipped = Vec::new();
@@ -427,13 +441,16 @@ pub(crate) fn projected(c: &Conversation, point: Option<u64>, redact: &Redactor)
     note =
         note.with_text(format!("\n{CONTINUATION}\nEarlier messages follow in the order they were written.\n{extra}"));
     let mut out = vec![note];
-    let results = kept.last().is_some_and(|(_, m)| m.is_tool_response());
+    // A message sent while the model worked is only a reminder to the gateway: it begins nothing new.
+    let results = kept.iter().rev().find(|(_, m)| !m.metadata.steer).is_some_and(|(_, m)| m.is_tool_response());
     out.extend(kept.into_iter().map(|(_, m)| m));
     let after = &messages[at + 1 + usize::from(legacy)..];
     // In every request after this summary alike, so that the cached prefix stays the same.
-    let prompt = |m: &Message| reconstructible(m) && m.role == rmcp::model::Role::User && !m.is_tool_response();
+    let prompt = |m: &Message| {
+        reconstructible(m) && m.role == rmcp::model::Role::User && !m.is_tool_response() && !m.metadata.steer
+    };
     if results && !after.first().is_some_and(prompt) {
-        out.push(Message::user().with_text(GO_ON));
+        out.push(Message::user().with_text(GO_ON).with_metadata(MessageMetadata::agent_only()));
     }
     out.extend_from_slice(after);
     if !redact.is_empty() {
@@ -470,6 +487,43 @@ mod tests {
         let text = serde_json::to_string(view.messages()).unwrap();
         assert!(!text.contains("old-fixture") && !text.contains("new-fixture"));
         assert!(text.contains("[key removed]"));
+    }
+
+    #[test]
+    fn a_message_sent_while_working_never_leaves_kept_results_without_a_new_prompt() {
+        use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock};
+        let config = crate::Config::new(crate::Format::Anthropic, "", Default::default(), "test");
+        for (before, after) in [(false, false), (true, false), (false, true), (true, true)] {
+            let steered = |text: &str| Message::user().with_text(crate::steer::wrap(text)).with_steer();
+            let out = CallToolResult::success(vec![ContentBlock::text("output")]);
+            let mut c = Conversation::new_unvalidated([
+                Message::user().with_text("work"),
+                Message::assistant().with_tool_request("read", Ok(CallToolRequestParams::new("Read"))),
+                Message::user().with_tool_response("read", Ok(out)),
+            ]);
+            if before {
+                c.push(steered("earlier words"));
+            }
+            c.push(marker(&c, &"checkpoint".into(), &config));
+            if after {
+                c.push(steered("later words"));
+            }
+            let view = projected(&c, Some(100_000), &Redactor::default()).unwrap();
+            let messages = view.messages();
+            let results = messages.iter().position(Message::is_tool_response).unwrap();
+            let go_on: Vec<_> = (0..messages.len()).filter(|i| messages[*i].as_concat_text() == GO_ON).collect();
+            assert_eq!(go_on.len(), 1, "{before} {after}");
+            assert!(go_on[0] > results);
+        }
+        // The user's own prompt after the summary begins a new process by itself.
+        let mut c = Conversation::new_unvalidated([
+            Message::assistant().with_tool_request("read", Ok(CallToolRequestParams::new("Read"))),
+            Message::user().with_tool_response("read", Ok(CallToolResult::success(Vec::new()))),
+        ]);
+        c.push(marker(&c, &"checkpoint".into(), &config));
+        c.push(Message::user().with_text("next"));
+        let view = projected(&c, Some(100_000), &Redactor::default()).unwrap();
+        assert!(view.messages().iter().all(|m| m.as_concat_text() != GO_ON));
     }
 
     #[test]

@@ -359,6 +359,9 @@ pub(super) fn fixed_tokens(system: &str, definitions: &[rmcp::model::Tool]) -> u
     (super::text_weight(system) + tools.len()).div_ceil(3) as u64 + 12 * definitions.len() as u64
 }
 
+/// What a large picture can take beyond the 1,600 tokens [`super::weight`] counts for it.
+const LARGE_PICTURE: u64 = 3_200;
+
 pub(super) fn message_tokens(m: &Message) -> u64 {
     8 + super::weight(m).div_ceil(3) as u64
 }
@@ -411,13 +414,26 @@ impl Inference<Loaded, Effect> for Running {
         if !self.retried.load(Ordering::Relaxed) {
             if visible.iter().rev().find(|m| !steered(m)).is_some_and(Message::is_tool_response)
                 && let Some(limit) = point
-                && (size >= limit || self.usage.shortened())
             {
-                return self.summarize(c, limit).await;
+                if size >= limit {
+                    return self.summarize(c, limit).await;
+                }
+                if self.usage.shortened() {
+                    match self.summarize(c, limit).await {
+                        // There is still room: a writer that fails does not end the turn.
+                        Err(_) if !self.cancel.is_cancelled() => {
+                            self.usage.forget_shortened();
+                            self.budget.check()?;
+                        }
+                        done => return done,
+                    }
+                }
             }
             self.prepare_parts(size, c);
         }
-        self.usage.expect(size, sent, projected.is_some());
+        let pictures = request.messages().iter().map(super::pictures).sum::<usize>() as u64;
+        let gateway = self.config.provider.is_none();
+        self.usage.expect(size, sent + pictures * LARGE_PICTURE, projected.is_some(), gateway);
         // Only the first response following an already ineffective summary
         // needs to be held until its usage arrives. It may contain tool calls.
         let mut held = None;

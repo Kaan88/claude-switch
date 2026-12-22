@@ -319,7 +319,11 @@ fn writer_failure_is_bounded_and_stop_or_steer_while_writing_is_honoured() {
         let events = idle(&s, &rx);
         match mode {
             "stop" => assert!(matches!(events.last(), Some(Event::Idle(End::Stopped)))),
-            "steer" => assert!(model.model_requests()[1].json()["messages"].to_string().contains("adjustment")),
+            "steer" => {
+                let wire = model.model_requests()[1].json()["messages"].to_string();
+                let go_on = wire.find(claude_switch_agent::compaction::GO_ON).unwrap();
+                assert!(go_on < wire.find("adjustment").unwrap());
+            }
             _ => {
                 assert!(
                     matches!(events.last(),Some(Event::Idle(End::Failed{message,..})) if message.contains("two attempts"))
@@ -1341,6 +1345,10 @@ fn own_summary_length_refusal_splits_results_without_losing_the_middle() {
     for (i, marker) in markers.iter().enumerate() {
         let wire = requests[2 + i].json()["messages"].to_string();
         assert!(wire.contains("Conversation excerpt") && wire.contains(marker));
+        assert_eq!(requests[2 + i].header("model-gateway-session"), None);
+    }
+    for i in [0, 1, 4] {
+        assert!(requests[i].header("model-gateway-session").is_some());
     }
 }
 
@@ -1690,14 +1698,26 @@ fn private_findings_survive_an_outside_checkpoint_without_leaving_the_tab() {
 
 /// A session on a 1M window whose history is really about 350,000 tokens after its first answer.
 fn wide(model: &FakeModel, dir: &Dir, point: u64, n: Arc<AtomicUsize>) -> (Session, mpsc::Receiver<()>) {
+    let write = move || Ok(format!("checkpoint{}", n.fetch_add(1, Ordering::Relaxed)));
+    wide_as(Format::Anthropic, model, dir, point, "", write)
+}
+
+fn wide_as(
+    format: Format,
+    model: &FakeModel,
+    dir: &Dir,
+    point: u64,
+    system: &str,
+    write: impl Fn() -> Result<String, String> + Send + Sync + 'static,
+) -> (Session, mpsc::Receiver<()>) {
     let (tx, rx) = mpsc::channel();
-    let mut c = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    let mut c = Config::new(format, &model.url, Secret::new("k"), "sonnet");
     c.cwd = dir.0.clone();
     c.context_window = Some(1_000_000);
-    c.compaction = Some(Policy::new(
-        HardPoint::Tokens(point),
-        Arc::new(move |_, _, _| Ok(format!("checkpoint{}", n.fetch_add(1, Ordering::Relaxed)))),
-    ));
+    if !system.is_empty() {
+        c.system_prompt = system.into();
+    }
+    c.compaction = Some(Policy::new(HardPoint::Tokens(point), Arc::new(move |_, _, _| write())));
     let wake = Arc::new(move || {
         let _ = tx.send(());
     });
@@ -1790,4 +1810,56 @@ fn a_summary_in_a_turn_ends_the_process_that_waits_for_its_results() {
         assert!(later[sent[1].len() - 1].to_string().contains(go_on));
     }
     assert!(!sent[2].last().unwrap().to_string().contains(go_on));
+}
+
+#[test]
+fn an_early_summary_that_fails_does_not_end_a_turn_with_room() {
+    let dir = Dir::new("early-fails");
+    let model = FakeModel::start(vec![big(350_000, 350_000), step(2, 60_000), step(3, 61_000), told(62_000)]);
+    let n = Arc::new(AtomicUsize::new(0));
+    let tries = n.clone();
+    let write = move || {
+        tries.fetch_add(1, Ordering::Relaxed);
+        Err("unavailable".to_owned())
+    };
+    let (s, rx) = wide_as(Format::Anthropic, &model, &dir, 400_000, "", write);
+    s.send("work");
+    assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
+    assert_eq!(model.model_requests().len(), 4);
+    assert_eq!(n.load(Ordering::Relaxed), 2, "one summary with its retry, not one at every step");
+}
+
+#[test]
+fn a_chat_whose_request_really_stays_large_still_ends_after_two_summaries() {
+    let dir = Dir::new("really-large");
+    let model = FakeModel::start(vec![step(1, 410_000), step(2, 405_000), step(3, 405_000)]);
+    // About 330,000 tokens that no summary can take away.
+    let system = "fixed ".repeat(165_000);
+    let (s, rx) = wide_as(Format::Anthropic, &model, &dir, 400_000, &system, || Ok("checkpoint".into()));
+    s.send("work");
+    let events = idle(&s, &rx);
+    assert!(
+        matches!(events.last(), Some(Event::Idle(End::Failed { message, .. })) if message.contains("Two summaries in a row"))
+    );
+    assert_eq!(model.model_requests().len(), 3);
+}
+
+#[test]
+fn a_chat_completions_request_after_a_summary_ends_in_a_new_prompt() {
+    let dir = Dir::new("new-process-openai");
+    let call = fake::Call("call-1", "Glob", serde_json::json!({"pattern":"*.none"}));
+    let used = Tokens { input: 410_000, ..Default::default() };
+    let model = FakeModel::start(vec![
+        fake::openai_turn(&[], &[call], Some(used)),
+        fake::openai_turn(&["done"], &[], Some(Tokens { input: 45_000, ..Default::default() })),
+    ]);
+    let (s, rx) = wide_as(Format::OpenAi, &model, &dir, 400_000, "", || Ok("checkpoint".into()));
+    s.send("work");
+    assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
+    let request = model.model_requests()[1].json();
+    let messages = request["messages"].as_array().unwrap();
+    let (last, earlier) = messages.split_last().unwrap();
+    assert_eq!(last["role"], "user");
+    assert!(last["content"].to_string().contains(claude_switch_agent::compaction::GO_ON));
+    assert_eq!(earlier.last().unwrap()["role"], "tool");
 }

@@ -24,6 +24,8 @@ pub(crate) struct Meter {
     /// The newest count was more than the request, so the next one is doubted too.
     split: AtomicBool,
     shortened: AtomicBool,
+    /// Whether the endpoint can be the gateway. A provider itself counts exactly what was sent.
+    gateway: AtomicBool,
 }
 
 impl Meter {
@@ -40,10 +42,13 @@ impl Meter {
         self.shortened.store(false, Relaxed);
     }
 
-    /// A request goes out. `summarized`: it holds a summary in place of the history.
-    pub fn expect(&self, expected: u64, sent: u64, summarized: bool) {
+    /// A request goes out. `summarized`: it holds a summary in place of the history. `gateway`: the
+    /// endpoint can be one that keeps the conversation itself.
+    pub fn expect(&self, expected: u64, sent: u64, summarized: bool, gateway: bool) {
         let used = self.used();
-        self.checked.store(used >= CHECKED || used == 0 && summarized || self.split.load(Relaxed), Relaxed);
+        let known = used >= CHECKED || used == 0 && summarized || self.split.load(Relaxed);
+        self.checked.store(gateway && known, Relaxed);
+        self.gateway.store(gateway, Relaxed);
         self.expected.store(expected, Relaxed);
         self.sent.store(sent, Relaxed);
     }
@@ -60,14 +65,17 @@ impl Meter {
     /// Takes the usage of the request, marked as a sum where it is one.
     pub fn measure(&self, usage: &mut Usage) {
         if usage.calls <= 1 {
-            let times = self.times(usage.input + usage.output);
+            // Only the input was sent. A long answer is not a second call.
+            let times = self.times(usage.input);
             self.split.store(times > 1, Relaxed);
             usage.calls = usage.calls.max(times.min(u64::from(u32::MAX)) as u32);
         }
         let before = self.used();
         let now = usage.context(before);
-        let (expected, sent) = (self.expected.load(Relaxed), self.sent.load(Relaxed));
-        if before > 0 && expected >= SHORTENED && now < expected / 2 && now < sent / 2 {
+        // A fall from one count to the next. The estimate alone can be several times too high, for
+        // example for text that is not in Latin letters.
+        let fell = before >= SHORTENED && now < before / 2 && now < self.sent.load(Relaxed) / 2;
+        if fell && self.gateway.load(Relaxed) {
             self.shortened.store(true, Relaxed);
         }
         self.used.store(now, Relaxed);
@@ -77,6 +85,11 @@ impl Meter {
     /// history can be back with any request.
     pub fn shortened(&self) -> bool {
         self.shortened.load(Relaxed)
+    }
+
+    /// The early summary could not be written: go on until the next fall, or the compaction point.
+    pub fn forget_shortened(&self) {
+        self.shortened.store(false, Relaxed);
     }
 }
 
@@ -93,11 +106,11 @@ mod tests {
     #[test]
     fn a_sum_of_two_calls_is_not_the_context_and_its_end_is_no_shortened_history() {
         let meter = Meter::default();
-        meter.expect(107_000, 130_000, false);
+        meter.expect(107_000, 130_000, false, true);
         assert_eq!(read(&meter, 107_269), (107_269, 1));
-        meter.expect(112_000, 136_000, false);
+        meter.expect(112_000, 136_000, false, true);
         assert_eq!(read(&meter, 226_259), (113_129, 2));
-        meter.expect(117_000, 142_000, false);
+        meter.expect(117_000, 142_000, false, true);
         assert_eq!(read(&meter, 117_521), (117_521, 1));
         assert!(!meter.shortened());
     }
@@ -105,36 +118,66 @@ mod tests {
     #[test]
     fn a_history_shortened_below_is_noticed_and_its_return_counts_in_full() {
         let meter = Meter::default();
-        meter.expect(350_000, 400_000, false);
+        meter.expect(350_000, 400_000, false, true);
         assert_eq!(read(&meter, 350_000), (350_000, 1));
-        meter.expect(355_000, 406_000, false);
+        meter.expect(355_000, 406_000, false, true);
         assert_eq!(read(&meter, 60_000), (60_000, 1));
         assert!(meter.shortened());
-        meter.expect(262_000, 700_000, false);
+        meter.expect(262_000, 700_000, false, true);
         read(&meter, 262_360);
-        meter.expect(265_000, 705_000, false);
+        meter.expect(265_000, 705_000, false, true);
         assert_eq!(read(&meter, 648_354), (648_354, 1));
         meter.reset();
         assert!(!meter.shortened());
     }
 
     #[test]
+    fn an_estimate_that_is_too_high_is_no_shortened_history() {
+        let meter = Meter::default();
+        meter.expect(35_000, 40_000, false, true);
+        read(&meter, 35_000);
+        // 150 KB of Russian: estimated at a token for each byte.
+        meter.expect(185_000, 190_000, false, true);
+        assert_eq!(read(&meter, 75_000), (75_000, 1));
+        assert!(!meter.shortened());
+    }
+
+    #[test]
+    fn a_provider_itself_is_never_doubted() {
+        let meter = Meter::default();
+        meter.expect(350_000, 400_000, false, false);
+        read(&meter, 350_000);
+        meter.expect(355_000, 400_000, false, false);
+        assert_eq!(read(&meter, 60_000), (60_000, 1));
+        assert!(!meter.shortened());
+        meter.reset();
+        meter.expect(70_000, 70_000, true, false);
+        assert_eq!(read(&meter, 140_000), (140_000, 1));
+    }
+
+    #[test]
     fn the_old_history_after_a_summary_is_not_the_size_of_the_request() {
         let meter = Meter::default();
-        meter.expect(40_000, 40_000, true);
+        meter.expect(40_000, 40_000, true, true);
         let (used, _) = read(&meter, 649_252);
         assert!((30_000..60_000).contains(&used), "{used}");
-        meter.expect(used + 1000, 41_000, true);
+        meter.expect(used + 1000, 41_000, true, true);
         assert!(read(&meter, 650_000).0 < 60_000, "doubted until a count fits again");
-        meter.expect(42_000, 42_000, true);
+        meter.expect(42_000, 42_000, true, true);
         assert_eq!(read(&meter, 43_000), (43_000, 1));
         // A small count is never doubted, also right after a summary.
         meter.reset();
-        meter.expect(5_000, 5_000, true);
+        meter.expect(5_000, 5_000, true, true);
         assert_eq!(read(&meter, 17_000), (17_000, 1));
+        // Nor is a long answer a second call.
+        meter.reset();
+        meter.expect(40_000, 40_000, true, true);
+        let mut usage = Usage { input: 45_000, output: 30_000, calls: 1, ..Default::default() };
+        meter.measure(&mut usage);
+        assert_eq!((meter.used(), usage.calls), (75_000, 1));
         // A request that really is that large counts in full.
         meter.reset();
-        meter.expect(390_000, 390_000, true);
+        meter.expect(390_000, 390_000, true, true);
         assert_eq!(read(&meter, 420_000), (420_000, 1));
     }
 }
