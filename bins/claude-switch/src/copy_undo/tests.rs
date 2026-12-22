@@ -107,7 +107,8 @@ fn the_original_keeps_its_place_until_the_note_goes_and_the_copy_is_verified() {
     write_copy(&mut app, &original, &copy);
     assert!(!app.adopt_account_copies() && app.compact.copy_checks.is_empty());
     assert!(!app.tick_copy_undo(now) && app.copy_undos.len() == 1);
-    assert!(app.tick_copy_undo(now + OFFERED) && app.copy_undos.is_empty());
+    let ends = app.copy_undos[0].until;
+    assert!(app.tick_copy_undo(ends) && app.copy_undos.is_empty());
     let deadline = Instant::now() + Duration::from_secs(5);
     while !app.adopt_account_copies() {
         assert!(Instant::now() < deadline && !app.compact.copy_checks.is_empty());

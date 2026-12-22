@@ -132,6 +132,8 @@ pub(crate) fn frame_clipped(
         crate::details::draw(st, &mut p, rects.2);
         splitter::draw(&mut p, &pal, rects, Axis::Horizontal, false);
     }
+    crate::list::draw_undo(st, &mut p, window);
+    crate::copy_undo::draw(st, &mut p, window);
     crate::windowlook::draw_tip(st, &mut p, window);
     dialogs::draw_with(st, anim, now, &mut p, window, 1.0);
     anim.end_frame();

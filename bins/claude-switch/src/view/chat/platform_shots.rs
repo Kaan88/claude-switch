@@ -68,6 +68,7 @@ fn account_note_frames() {
         for w in [1100.0, 700.0] {
             let frame = settled_at(&mut st, at, Size { w, h: 700.0, scale: 1.0 });
             frame.write_png(&dir.join(format!("copy-note-{theme}-{w}.png"))).unwrap();
+            assert!(st.hits.iter().any(|(_, t)| *t == crate::state::Target::UndoCopy(id)), "the note was drawn");
         }
         st.copy_undos.clear();
         let t = tab(&mut st, id);

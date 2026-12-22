@@ -152,7 +152,7 @@ impl Compact {
         }
         let busy = self.job.is_some();
         let ready = !busy && !self.models.is_empty();
-        let model = self.models.get(self.model).map_or("No model selected".into(), |m| writer_label(m));
+        let model = self.models.get(self.model).map_or("No model selected".into(), |_| self.writer(self.model));
         let half = (body.w - 16.0) / 2.0;
         let y = body.y + 54.0;
         p.text(Face::Ui, FONT, body.x, y - 13.0, "Written by", d.pal.muted, half);
@@ -384,7 +384,7 @@ impl Compact {
                 continue;
             }
             let (label, selected) = match self.choice {
-                Some(Choice::Model) => (writer_label(&self.models[i]), self.model == i),
+                Some(Choice::Model) => (self.writer(i), self.model == i),
                 Some(Choice::Account) => (self.accounts[i].1.as_str().into(), self.account == i),
                 Some(Choice::NativeTarget) => {
                     let (ep, model) = &self.native_targets[i];

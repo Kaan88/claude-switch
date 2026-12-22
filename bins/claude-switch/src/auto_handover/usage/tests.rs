@@ -64,6 +64,7 @@ fn only_the_other_account_is_asked_to_write() {
     let Some(Dialog::Compact(dialog)) = &st.dialog else { panic!("no dialog") };
     let writers = |st: &AppState| dialog.writers(st).into_iter().map(|a| a.slug).collect::<Vec<_>>();
     assert_eq!(writers(&st), ["work"]);
+    assert_eq!(dialog.writer(0), "Claude (Haiku, on Work)");
     st.usage.set_reading("main", Some(reading(90.0, HOUR)));
     assert_eq!(writers(&st), ["main", "work"], "an account with usage left still writes first");
 }

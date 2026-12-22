@@ -182,6 +182,8 @@ enum Phase {
 pub struct Compact {
     pub(crate) session: Session,
     source_tab: Option<u64>,
+    /// The tab's account is out of usage: Claude writes on the chosen one (`writes_elsewhere`).
+    elsewhere: bool,
     /// A tab runs this session as the chosen account with "This tab, fresh session": continues
     /// there via `/clear` + handover note.
     pub(super) in_place: bool,
@@ -632,6 +634,7 @@ impl Compact {
         let desktop = if st.source.is_demo() { is_native_source } else { cfg!(windows) && !st.desktop_missing() };
         let mut this = Self {
             source_tab,
+            elsewhere: false,
             in_place: false,
             compact_in_place: false,
             session,
@@ -732,10 +735,21 @@ impl Compact {
         (self.job.is_none() && self.models.is_empty()).then_some("No handover writer is available.")
     }
 
+    /// How writer `i` reads in the dialog: Claude with the account it writes on.
+    pub(crate) fn writer(&self, i: usize) -> std::borrow::Cow<'_, str> {
+        match self.accounts.get(self.account) {
+            Some((_, name)) if self.elsewhere && self.models[i] == CLAUDE_ENTRY => {
+                format!("Claude (Haiku, on {name})").into()
+            }
+            _ => writer_label(&self.models[i]),
+        }
+    }
+
     /// What the dialog says about the writer under its choice (Claude is named where it is used).
     pub(crate) fn refresh_note(&mut self, st: &AppState) {
+        self.elsewhere = self.writes_elsewhere(st);
         self.note = self.models.get(self.model).filter(|m| *m == CLAUDE_ENTRY).map(|_| {
-            if let Some((_, name)) = self.accounts.get(self.account).filter(|_| self.writes_elsewhere(st)) {
+            if let Some((_, name)) = self.accounts.get(self.account).filter(|_| self.elsewhere) {
                 return format!("Claude writes the summary with Haiku as {name}, whose plan pays.");
             }
             st.config.helpers.why_claude(&st.config.compact).unwrap_or_else(|| {
