@@ -12,7 +12,7 @@ Updated 2026-12-22. Read `DESIGN.md` first. Line numbers under "Open" are those 
   tabs. OpenCode tabs keep working but are not improved; they go once native tabs have proved themselves (see "Open"). Native
   and OpenCode tabs share one pane, `view/opencode`, so a fault in it counts for native tabs too.
 - **Compatibility checks:** the daily `cli-compat` run works again (the owner renewed its token on 2026-12-18). The newest
-  Claude Code version that passed is 2.1.353. OpenCode's run has failed since 2026-12-20 on 2.6.6 (issue #181). By hand:
+  Claude Code version that passed is 2.1.355. OpenCode's run has failed since 2026-12-20 on 2.6.6 (issue #181). By hand:
   `tools/cli-compat.ps1` and `tools/publish-claude-code-ok.ps1`, both PowerShell 7. A scheduled Claude Code run needs the
   secret `CLAUDE_CODE_OAUTH_TOKEN`, or `ANTHROPIC_API_KEY` as the fallback.
 - **CI** runs on Windows, Ubuntu and macOS.
