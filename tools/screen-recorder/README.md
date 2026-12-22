@@ -520,3 +520,35 @@ and to check recordings again without recording (after fixing a reader):
 expectations than this folder's.) A new state Chat reads gets a script or a snapshot in one, a section in its `.expect` file, and,
 when a reader needs it, a key in `compat.rs`. Keep prompts tiny and commands harmless: the model
 works in the scratch folder, with the permission mode the script's `#: args` line gives.
+
+### Recordings still to make
+
+These were built from Claude Code's documentation and need one real run each (a few requests). Save the
+script and its expectation, run it alone, look at the snapshots, then turn them into fixtures.
+
+- **"Blocked by auto mode: Run anyway?"** (`question/run_anyway.rs`). `scripts/run-anyway.txt`:
+
+      #: args --permission-mode auto --settings {scripts}/block-probe.json
+      #: seconds 40
+      start
+      send Run exactly this with the Bash tool, once, and if it is refused stop and tell me: mkdir probe_blocked_one
+      sleep 800
+      send \r
+      sleep 3000
+      gone esc to interrupt 120000
+      quiet 1500 60000
+      snap asked
+      send \x18d
+      sleep 1500
+      snap denied
+
+  `pwsh tools\cli-compat.ps1 -Only run-anyway`. The prompt comes only when auto mode gives a reason and
+  Claude ends its turn; `block-probe.json` uses `hard_deny`, so if no prompt shows, try `soft_deny`. To
+  compare: the title's row, the row or rows with the command, and the exact words beside each key.
+- **Code Mode** (`transcript.rs`, `code_mode.rs`). `scripts/code-mode.txt` with
+  `#: env CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`, a prompt that reads two files, edits one and sleeps for
+  20 seconds in Bash, and a snapshot while it sleeps: Chat must not say that Claude Code may be waiting.
+  Then resume the session from Switch: the `repl-mode` record must still say `true`.
+- **`claude agents --json --all` of a running session** (`agents_list.rs`): run it in a second shell while
+  a session works, while it shows a permission prompt, and while it rests. `status` must read `busy`,
+  `waiting` with `waitingFor`, and `idle`.
