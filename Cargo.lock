@@ -3642,8 +3642,6 @@ dependencies = [
 [[package]]
 name = "oi-kit-providers"
 version = "0.1.0-alpha.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82fc987ba0b25c5ea832e7f556f1154914a6083bae36f2d3ef6b5a4ce710c4a3"
 dependencies = [
  "anyhow",
  "async-stream",
