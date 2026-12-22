@@ -767,6 +767,36 @@ fn a_subagent_in_an_assumed_window_too_small_is_refused_before_it_asks() {
     assert_eq!(asked, ["sonnet", "sonnet", "known", "sonnet"], "nothing was sent to the refused one");
 }
 
+/// The user types the window in Settings after the subagent failed, and the model resumes it.
+#[test]
+fn a_resumed_subagent_has_the_window_set_since_it_failed() {
+    let dir = Dir::new("resumed-window");
+    let task = |id, input| fake::anthropic_turn(&[], &[fake::Call(id, "Task", input)], Tokens::default());
+    let model = FakeModel::start(vec![
+        task("t1", serde_json::json!({"description": "Look", "prompt": "Look", "model": "unknown"})),
+        fake::anthropic_turn(&["it failed"], &[], Tokens::default()),
+    ]);
+    let (s, rx) = unknown_window(&dir, &model);
+    s.send("look");
+    idle(&s, &rx);
+    let id = s.children()[0].id.clone();
+    assert_eq!(model.model_requests().len(), 2, "refused before it asked");
+
+    s.set_subagent_windows(None, [("unknown".to_owned(), 200_000)].into());
+    model.push(task("t2", serde_json::json!({"description": "Look", "prompt": "Go on", "resume": id})));
+    model.push(fake::anthropic_turn(&["found"], &[], Tokens::default()));
+    model.push(fake::anthropic_turn(&["done"], &[], Tokens::default()));
+    s.send("go on");
+    let events = idle(&s, &rx);
+    let result = events.iter().find_map(|e| match e {
+        Event::ToolResult { id, output, is_error } if id == "t2" => Some((output.clone(), *is_error)),
+        _ => None,
+    });
+    let (text, failed) = result.unwrap();
+    assert!(!failed && text.contains("found"), "{text}");
+    assert_eq!(s.child(&id).unwrap().context_window(), Some(200_000));
+}
+
 #[test]
 fn summary_requests_do_not_use_max_turns() {
     assert_eq!(claude_switch_agent::config::DEFAULT_MAX_TURNS, 1000);

@@ -1316,12 +1316,14 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        // Mid-turn: update context windows in config; nothing may change while running.
+        // Mid-turn: update context windows in config. The running session keeps its own; the
+        // subagents it starts from now on have the new ones.
         st.config.native_agent.endpoints[0].models[0].context_window = Some(40_000);
         st.config.native_agent.endpoints[0].models[1].context_window = Some(120_000);
         st.check_native_points(Instant::now());
         assert_eq!(session.context_window(), Some(100_000), "never change session window mid-turn");
-        assert_eq!(session.subagent_window("helper-model"), Some(50_000), "never change subagent window mid-turn");
+        assert_eq!(session.subagent_window("helper-model"), Some(120_000));
+        assert_eq!(session.subagent_window("main-model"), Some(40_000), "a subagent on the tab's own model");
         assert_eq!(
             st.tabs.get(tab).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().panels.context.limit,
             Some(100_000)

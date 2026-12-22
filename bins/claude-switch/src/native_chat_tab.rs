@@ -5197,11 +5197,18 @@ impl AppState {
         let mut offer = Vec::new();
         let mut compact = Vec::new();
         let mut waiting = Vec::new();
-        let mut idle_windows: Vec<(u64, Option<u64>, HashMap<String, u64>)> = Vec::new();
+        let mut idle_windows: Vec<(u64, Option<u64>)> = Vec::new();
         for (id, live) in &self.native_lives {
             let endpoint = self.bound_endpoint(live).ok();
             if live.meter.endpoint_changed.swap(endpoint.is_none(), Ordering::AcqRel) != endpoint.is_none() {
                 self.opencode_chat_wake()();
+            }
+            let Some(tab) = self.tabs.get(*id) else { continue };
+            let Some(native) = &tab.native else { continue };
+            let window = effective_context_window(endpoint, live.endpoint.as_ref(), &native.model);
+            // A busy tab too: the subagents it starts from now on run with what Settings says now.
+            if let (Some(endpoint), Some(session)) = (endpoint, live.meter.session()) {
+                session.set_subagent_windows(window, endpoint.other_windows(&native.model));
             }
             if live.writing()
                 || !live.meter.idle.load(Ordering::Relaxed)
@@ -5209,11 +5216,7 @@ impl AppState {
             {
                 continue;
             }
-            let Some(tab) = self.tabs.get(*id) else { continue };
-            let Some(native) = &tab.native else { continue };
-            let window = effective_context_window(endpoint, live.endpoint.as_ref(), &native.model);
-            let subagent_windows = endpoint.map(|e| e.other_windows(&native.model)).unwrap_or_default();
-            idle_windows.push((*id, window, subagent_windows));
+            idle_windows.push((*id, window));
             if live.meter.history_changed.load(Ordering::Relaxed) {
                 live.meter.compact.store(false, Ordering::Relaxed);
                 continue;
@@ -5281,9 +5284,9 @@ impl AppState {
                 AutoHandover::Automatic | AutoHandover::Off => {}
             }
         }
-        for (id, window, subagent_windows) in idle_windows {
+        for (id, window) in idle_windows {
             if let Some(session) = self.native_session(id)
-                && session.set_context_windows(window, subagent_windows)
+                && session.set_context_window(window)
                 && let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut())
             {
                 pane.sync_native_context_window(window);

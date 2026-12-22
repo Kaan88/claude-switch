@@ -693,7 +693,9 @@ impl Subagents {
             let _ = child.session.set(Arc::new(session));
         }
         let session = child.session.get().unwrap();
-        // Resuming reuses the writer and conversation, but the saved key may have changed.
+        // Resuming reuses the writer and conversation, but the saved key and the model's window may
+        // have changed.
+        session.set_context_window(self.window_for(&child.model));
         session.prepare_child()?;
         let child_keys = session.used_keys();
         let used = {

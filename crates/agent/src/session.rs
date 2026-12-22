@@ -2699,13 +2699,17 @@ impl Session {
         self.inner.subagents.as_ref()?.window_for(model)
     }
 
-    /// Updates the session's and subagents' context windows while idle (never mid-turn).
+    /// Updates the windows subagents start and go on with: `parent` for one on this session's model.
+    /// Also in the middle of a turn, since a subagent reads its window only when it is sent a prompt.
+    pub fn set_subagent_windows(&self, parent: Option<u64>, others: std::collections::HashMap<String, u64>) {
+        if let Some(subagents) = &self.inner.subagents {
+            subagents.set_windows(parent, others);
+        }
+    }
+
+    /// Updates the session's own context window while idle (never mid-turn).
     /// Returns `true` when applied, `false` if a turn, permission prompt, or subagent is active.
-    pub fn set_context_windows(
-        &self,
-        window: Option<u64>,
-        subagent_windows: std::collections::HashMap<String, u64>,
-    ) -> bool {
+    pub fn set_context_window(&self, window: Option<u64>) -> bool {
         if self.is_running() || self.is_asking() || self.has_active_children() {
             return false;
         }
@@ -2720,9 +2724,6 @@ impl Session {
             let mut keys = self.inner.keys.lock().unwrap();
             keys.client = None;
             keys.capture = None;
-        }
-        if let Some(subagents) = &self.inner.subagents {
-            subagents.set_windows(window, subagent_windows);
         }
         true
     }
