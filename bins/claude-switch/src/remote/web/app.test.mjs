@@ -271,3 +271,42 @@ test("an ended sign-in clears the page and asks for a new one", async () => {
   phone.byId.signin.click();
   assert.equal(phone.reloads, 1);
 });
+
+test("new messages leave no gap after Earlier", async () => {
+  const phone = await reading(202);
+  assert.deepEqual(phone.shown(), range(103, 202));
+  phone.byId.earlier.click();
+  await phone.pass(100);
+  assert.deepEqual(phone.shown(), range(3, 202));
+  phone.say("1", 10);
+  phone.update();
+  await phone.pass(2000);
+  assert.deepEqual(phone.shown(), range(3, 212));
+  phone.byId.earlier.click();
+  await phone.pass(100);
+  assert.deepEqual(phone.shown(), range(1, 212));
+  assert(phone.byId.earlier.hidden);
+});
+
+test("a message being read stays where it is", async () => {
+  const phone = await reading(150);
+  phone.window.scrollTo(0, 250);
+  phone.say("1", 10);
+  phone.update();
+  await phone.pass(2000);
+  assert.deepEqual(phone.shown(), range(51, 160));
+  assert.equal(phone.window.scrollY, 250);
+});
+
+test("after more than a page of new messages Earlier loads what was missed", async () => {
+  const phone = await reading(202);
+  phone.byId.earlier.click();
+  await phone.pass(100);
+  phone.say("1", 150);
+  phone.update();
+  await phone.pass(2000);
+  assert.deepEqual(phone.shown(), range(253, 352));
+  phone.byId.earlier.click();
+  await phone.pass(100);
+  assert.deepEqual(phone.shown(), range(153, 352));
+});

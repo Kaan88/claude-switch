@@ -5,8 +5,7 @@ const chat = document.querySelector("#chat");
 const title = document.querySelector("#title");
 const statusLine = document.querySelector("#status");
 const earlier = document.querySelector("#earlier");
-const historyItems = document.querySelector("#history");
-const latestItems = document.querySelector("#latest");
+const items = document.querySelector("#items");
 const back = document.querySelector("#back");
 const signIn = document.querySelector("#signin");
 
@@ -65,7 +64,7 @@ function itemNode(item) {
 
 function position() {
   const atEnd = window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 32;
-  const node = Array.from(chat.querySelectorAll("article")).find(item => item.getBoundingClientRect().bottom > 0);
+  const node = Array.from(items.children).find(item => item.getBoundingClientRect().bottom > 0);
   return { atEnd, key: node?.dataset.key, offset: node?.getBoundingClientRect().top, scroll: window.scrollY };
 }
 
@@ -73,9 +72,31 @@ function restore(place) {
   if (place.atEnd) {
     window.scrollTo(0, document.documentElement.scrollHeight);
   } else {
-    const node = Array.from(chat.querySelectorAll("article")).find(item => item.dataset.key === place.key);
+    const node = Array.from(items.children).find(item => item.dataset.key === place.key);
     window.scrollTo(0, node ? window.scrollY + node.getBoundingClientRect().top - place.offset : place.scroll);
   }
+}
+
+/** Which of two keys, such as "12.0.1", comes first. */
+function order(a, b) {
+  const [left, right] = [a.split(".").map(Number), b.split(".").map(Number)];
+  const at = left.findIndex((part, n) => part !== right[n]);
+  return at < 0 ? 0 : left[at] - right[at];
+}
+
+/** Shows the newest page, and keeps the messages before it. */
+function merge(page) {
+  const same = page.generation === generation && page.mask === maskRevision;
+  const old = Array.from(items.children);
+  const keys = new Set(page.items.map(item => item.key));
+  // Without a message in both, others are missing in between: Earlier loads them again.
+  const joined = same && old.some(node => keys.has(node.dataset.key));
+  const before = joined ? old.filter(node => order(node.dataset.key, page.items[0].key) < 0) : [];
+  if (!before.length) cursor = page.earlier;
+  generation = page.generation;
+  maskRevision = page.mask;
+  items.replaceChildren(...before, ...page.items.map(itemNode));
+  earlier.hidden = cursor === null;
 }
 
 function show(id) {
@@ -84,8 +105,7 @@ function show(id) {
   generation = undefined;
   cursor = null;
   olderPending = false;
-  historyItems.replaceChildren();
-  latestItems.replaceChildren();
+  items.replaceChildren();
   tabs.hidden = id !== null;
   chat.hidden = id === null;
   back.hidden = id === null;
@@ -142,13 +162,13 @@ function signOut() {
   clearTimeout(reconnect);
   positions.clear();
   tabs.replaceChildren();
-  historyItems.replaceChildren();
-  latestItems.replaceChildren();
+  items.replaceChildren();
   earlier.hidden = true;
   back.hidden = true;
   title.textContent = "Claude Switch";
   signIn.hidden = false;
 }
+
 function refresh() {
   dirty = true;
   if (!reading && !document.hidden && !signedOut) void sync();
@@ -173,21 +193,8 @@ async function sync() {
         const page = await read("/tabs/" + opened);
         if (opened !== active) continue;
         const place = generation === undefined ? positions.get(opened) ?? { atEnd: true } : position();
-        if (page.generation !== generation || page.mask !== maskRevision) {
-          historyItems.replaceChildren();
-          cursor = page.earlier;
-        } else if (!historyItems.children.length) {
-          cursor = page.earlier;
-        }
-        generation = page.generation;
-        maskRevision = page.mask;
         title.textContent = tab.title;
-        const keys = new Set(page.items.map(item => item.key));
-        for (const node of Array.from(historyItems.children)) {
-          if (keys.has(node.dataset.key)) node.remove();
-        }
-        latestItems.replaceChildren(...page.items.map(itemNode));
-        earlier.hidden = cursor === null;
+        merge(page);
         restore(place);
       }
       statusLine.textContent = "";
@@ -211,15 +218,15 @@ earlier.addEventListener("click", async () => {
   earlier.disabled = true;
   try {
     const page = await read("/tabs/" + opened + "?before=" + boundary);
-    if (opened !== active || version !== generation || mask !== maskRevision) return;
+    if (opened !== active || version !== generation || mask !== maskRevision || boundary !== cursor) return;
     if (page.generation !== version || page.mask !== mask) {
       refresh();
       return;
     }
     const place = position();
-    const known = new Set(Array.from(chat.querySelectorAll("article"), node => node.dataset.key));
+    const known = new Set(Array.from(items.children, node => node.dataset.key));
     const nodes = page.items.filter(item => !known.has(item.key)).map(itemNode);
-    historyItems.prepend(...nodes);
+    items.prepend(...nodes);
     cursor = page.earlier;
     earlier.hidden = cursor === null;
     restore({ ...place, atEnd: false });
