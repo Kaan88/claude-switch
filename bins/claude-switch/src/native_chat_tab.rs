@@ -4,6 +4,7 @@
 
 pub(crate) mod fork;
 mod keys;
+pub(crate) mod model_refresh;
 pub(crate) mod worktree;
 
 mod goals;
@@ -3197,7 +3198,7 @@ impl AppState {
                     variant: native.effort.clone(),
                 };
                 let models = self.native_models();
-                let models_note = None;
+                let models_note = self.native_model_refresh_note();
                 let sessions = self.native_lister(&resolved.folder);
                 let history_file = session.history_path().or(resolved.file.clone());
                 let had_history =
@@ -3969,7 +3970,7 @@ impl AppState {
             .filter(DraftText::has_content)
             .or_else(|| crate::opencode_chat::types::Unsent::take_draft(&mut unsent));
         let models = self.native_models();
-        let models_note = None;
+        let models_note = self.native_model_refresh_note();
         let sessions = self.native_lister(folder);
         let waiting: Vec<_> = waiting.into_iter().map(|s| (s.name.clone(), s.shown(), s.fingerprint())).collect();
         let model = opening_model.clone();
@@ -5203,7 +5204,7 @@ impl AppState {
             return false;
         }
         let models = self.native_models();
-        let note = None;
+        let note = self.native_model_refresh_note();
         self.tabs
             .get_mut(tab_id)
             .and_then(|t| t.opencode_chat.as_mut())
@@ -5213,7 +5214,7 @@ impl AppState {
     /// Pushes the live config's model list and refresh note into every open native tab.
     pub(crate) fn sync_open_native_models(&mut self) -> bool {
         let models = self.native_models();
-        let note = None;
+        let note = self.native_model_refresh_note();
         let mut changed = false;
         for tab in &mut self.tabs.list {
             if tab.is_native()

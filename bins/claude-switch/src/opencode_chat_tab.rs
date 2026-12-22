@@ -1456,6 +1456,7 @@ impl AppState {
                 HostAction::NativeAction(item) => self.choose_native_limit(tab_id, item, now),
                 HostAction::NativeModelPickerOpened => {
                     self.sync_native_tab_models(tab_id);
+                    self.refresh_stale_native_models(now);
                 }
                 HostAction::ReviewWork => {
                     if self.tabs.get(tab_id).is_some_and(|tab| tab.can_review_work()) {

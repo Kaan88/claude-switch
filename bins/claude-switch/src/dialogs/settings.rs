@@ -46,6 +46,13 @@ pub(crate) fn refresh_native_page(st: &mut AppState) {
     native_page::refresh_open(st);
 }
 
+pub(crate) fn merge_native_models(
+    endpoint: &claude_switch_core::config::Endpoint,
+    listed: Vec<claude_switch_agent::probe::Listed>,
+) -> Vec<claude_switch_core::config::NativeModel> {
+    native_providers::merged(endpoint, listed)
+}
+
 pub(crate) const TERMINAL: &str = "Terminal";
 pub(crate) const OPENCODE: &str = "OpenCode";
 pub(super) const HANDOVERS: &str = "Handovers";

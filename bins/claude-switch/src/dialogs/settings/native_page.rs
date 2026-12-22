@@ -195,6 +195,10 @@ impl Read {
     pub(crate) fn key_is_changing(&self, name: &str) -> bool {
         self.credentials.changing(name)
     }
+
+    pub(crate) fn job_running_for(&self, name: &str) -> bool {
+        self.job.as_ref().is_some_and(|(active, _)| active == name)
+    }
 }
 
 pub(super) fn owns(id: u32) -> bool {
@@ -1428,16 +1432,16 @@ pub(super) fn start(st: &mut AppState, i: usize, models: bool) {
     let snapshot = (e.clone(), st.native_page.endpoint_slots[&e.name]);
     let source = st.source.clone();
     let name = e.name.clone();
+    st.cancel_native_model_refresh(&name);
     let job = Job::start(st.wake_fn(), move |_, _| {
-        let mut config = match crate::native_chat_tab::config_for(&source, &e, &model, None) {
-            Ok(config) => config,
-            Err(why) => return if models { Done::Models(Err(why)) } else { Done::Test(Err(why)) },
-        };
-        config.effort = claude_switch_agent::Effort::Low;
         if models {
-            let named = e.provider.as_ref().map_or(&[][..], |p| p.typed.as_slice());
-            Done::Models(claude_switch_agent::probe::models_named(&config, named))
+            Done::Models(crate::native_chat_tab::model_refresh::read_endpoint_models(&source, &e))
         } else {
+            let mut config = match crate::native_chat_tab::config_for(&source, &e, &model, None) {
+                Ok(config) => config,
+                Err(why) => return Done::Test(Err(why)),
+            };
+            config.effort = claude_switch_agent::Effort::Low;
             Done::Test(claude_switch_agent::probe::test(&config))
         }
     });
@@ -1534,6 +1538,8 @@ fn take_endpoint_job(st: &mut AppState) -> bool {
                 let found = listed.len();
                 e.models = native_providers::merged(e, listed);
                 let n = e.models.len();
+                let updated = e.clone();
+                st.note_native_models_read(&updated, Instant::now());
                 save(st);
                 if found > n {
                     format!("Read {n} of {found} models")
