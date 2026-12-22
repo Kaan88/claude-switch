@@ -3161,6 +3161,8 @@ fn a_message_ends_a_summary_by_the_tabs_own_model() {
             reply("Next answer."),
         ]);
         let (mut st, id, _, saved, _) = tab_with_a_turn(&format!("message-over-summary-{asked}"), &model, "work");
+        // Named already: the tab's title request would race with the count below.
+        st.native_session(id).unwrap().history_file().unwrap().set_title("Message over summary").unwrap();
         // The summary repeats the tab's newest request, so it needs one of this run.
         seed_turn(&mut st, id, "more");
         if asked {
@@ -3207,6 +3209,8 @@ fn an_automatic_summary_refused_for_good_waits_for_the_conversation_to_change() 
         reply(r#"{"goal":"finish the work"}"#),
     ]);
     let (mut st, id, _, _, _) = tab_with_a_turn("refused-summary", &model, "work");
+    // Named already: the tab's title request would take one of the replies.
+    st.native_session(id).unwrap().history_file().unwrap().set_title("Refused summary").unwrap();
     seed_turn(&mut st, id, "more");
     st.config.compact.auto = AutoHandover::Automatic;
     st.native_lives[&id].meter.full.store(true, Ordering::Relaxed);
