@@ -43,12 +43,16 @@ impl Write {
         if path.is_dir() {
             return Err(format!("{} is a folder.", shown(&path)));
         }
-        let existed = path.exists();
-        if existed {
+        let old = match std::fs::read(&path) {
+            Ok(old) => Some(old),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("Cannot read {}: {e}", shown(&path))),
+        };
+        // After the read: these bytes are then the ones the agent knows.
+        if old.is_some() {
             check_read(cx, &path)?;
         }
-        let bytes = if existed {
-            let old = std::fs::read(&path).map_err(|e| format!("Cannot read {}: {e}", shown(&path)))?;
+        let bytes = if let Some(old) = &old {
             let mut new = if old.contains(&b'\r') && old.windows(2).any(|pair| pair == b"\r\n") {
                 content.replace("\r\n", "\n").replace('\n', "\r\n")
             } else {
@@ -63,10 +67,10 @@ impl Write {
         };
         cx.check_write_boundary(rule_authorized, raw_path, &path)?;
         cx.before_change(&path)?;
-        write_atomic(&path, &bytes)?;
+        replace_read(&path, old.as_deref(), &bytes)?;
         cx.after_change(&path, &bytes);
-        cx.note_read(&path);
-        Ok(if existed {
+        cx.note_written(&path, &bytes);
+        Ok(if old.is_some() {
             format!("Wrote {} ({} lines).", shown(&path), content.lines().count())
         } else {
             format!("Created {} ({} lines).", shown(&path), content.lines().count())
@@ -78,21 +82,39 @@ impl Write {
 pub fn check_read(cx: &Context, path: &std::path::Path) -> Result<(), String> {
     match cx.read_stamp(path) {
         None => Err(format!("Read {} first: a file must be read before it is changed.", shown(path))),
-        Some(stamp) if Some(stamp) != Stamp::of(path) => Err(format!(
-            "{} changed since it was read (by someone else, or a command). Read it again before changing it.",
-            shown(path)
-        )),
+        Some(stamp) if Some(stamp) != Stamp::of(path) => Err(changed(path)),
         Some(_) => Ok(()),
     }
 }
 
+fn changed(path: &std::path::Path) -> String {
+    format!(
+        "{} changed since it was read (by someone else, or a command). Read it again before changing it.",
+        shown(path)
+    )
+}
+
+/// Writes `new` when the file is still as the tool read it (`None`: there was none).
+pub fn replace_read(path: &std::path::Path, old: Option<&[u8]>, new: &[u8]) -> Result<(), String> {
+    let still = || match std::fs::read(path) {
+        Ok(now) => Ok(Some(now.as_slice()) == old),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(old.is_none()),
+        Err(e) => Err(e),
+    };
+    if write_atomic_if(path, new, still)? { Ok(()) } else { Err(changed(path)) }
+}
+
 /// Writes beside the target and renames over it, so a reader never sees half a file.
 pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    write_atomic_if(path, bytes, || true).map(|_| ())
+    write_atomic_if(path, bytes, || Ok(true)).map(|_| ())
 }
 
 /// [`write_atomic`], when `still` says so just before the file is replaced. `false`: it did not.
-pub fn write_atomic_if(path: &std::path::Path, bytes: &[u8], still: impl Fn() -> bool) -> Result<bool, String> {
+pub fn write_atomic_if(
+    path: &std::path::Path,
+    bytes: &[u8],
+    still: impl Fn() -> std::io::Result<bool>,
+) -> Result<bool, String> {
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
     std::fs::create_dir_all(dir).map_err(|e| format!("Cannot make the folder {}: {e}", shown(dir)))?;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -114,15 +136,23 @@ pub fn write_atomic_if(path: &std::path::Path, bytes: &[u8], still: impl Fn() ->
 }
 
 /// A rename that tries again for a moment: on Windows a scanner may hold a file just written.
-fn rename(from: &std::path::Path, to: &std::path::Path, still: impl Fn() -> bool) -> std::io::Result<bool> {
+fn rename(
+    from: &std::path::Path,
+    to: &std::path::Path,
+    still: impl Fn() -> std::io::Result<bool>,
+) -> std::io::Result<bool> {
+    // ERROR_SHARING_VIOLATION: how a held file answers `still`.
+    let held = |e: &std::io::Error| e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32);
     let mut tries = 0;
     loop {
-        if !still() {
-            return Ok(false);
-        }
-        match std::fs::rename(from, to) {
+        let renamed = match still() {
+            Ok(true) => std::fs::rename(from, to),
+            Ok(false) => return Ok(false),
+            Err(e) => Err(e),
+        };
+        match renamed {
             Ok(()) => return Ok(true),
-            Err(e) if cfg!(windows) && tries < 10 && e.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(e) if cfg!(windows) && tries < 10 && held(&e) => {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(50 * tries));
             }
@@ -141,7 +171,7 @@ mod tests {
         let replaced = super::write_atomic_if(&path, b"b", || {
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "asked once the new text is written");
             std::fs::write(&path, "mine").unwrap();
-            false
+            Ok(false)
         });
         assert_eq!(replaced, Ok(false));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");

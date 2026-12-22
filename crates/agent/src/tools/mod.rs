@@ -508,8 +508,22 @@ impl Context {
     }
 
     pub fn note_read(&self, path: &Path) {
-        if let Some(stamp) = Stamp::of(path) {
+        self.note_stamp(path, Stamp::of(path));
+    }
+
+    pub(crate) fn note_stamp(&self, path: &Path, stamp: Option<Stamp>) {
+        if let Some(stamp) = stamp {
             self.read.lock().unwrap().insert(path.to_path_buf(), stamp);
+        }
+    }
+
+    /// After a tool wrote `written`: the agent knows the file when it still holds that. A save of the
+    /// user's since then must be read first.
+    pub fn note_written(&self, path: &Path, written: &[u8]) {
+        // The stamp first: a save after it changes the stamp, one before it the bytes.
+        let stamp = Stamp::of(path);
+        if std::fs::read(path).is_ok_and(|now| now == written) {
+            self.note_stamp(path, stamp);
         }
     }
 

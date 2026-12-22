@@ -52,14 +52,60 @@ impl Sum {
     }
 }
 
-/// One file in one prompt's turn: as it was before (a blob, or `None`: there was no file) and as
-/// the turn's last write left it (`None`: no file).
+/// A file as it was before a turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Before {
+    /// The log does not tell, or not clearly: never put back.
+    Unknown,
+    /// There was no file.
+    Absent,
+    Blob(String),
+}
+
+/// One file in one prompt's turn: as it was before and as the turn's last write left it (`None`: no
+/// file).
 #[derive(Debug, Clone)]
 struct Entry {
     anchor: String,
     path: PathBuf,
-    before: Option<String>,
+    /// Where the path led when the turn wrote there ([`leads`]); `None` in logs of earlier versions.
+    leads: Option<String>,
+    before: Before,
     after: Option<Sum>,
+    intervening_edit: bool,
+}
+
+impl Entry {
+    /// The file it is of; in a log of an earlier version, by where its path leads today.
+    fn file(&self) -> String {
+        self.leads.clone().unwrap_or_else(|| leads(&self.path))
+    }
+
+    fn record(&self) -> Value {
+        let mut row = json!({
+            "anchor": self.anchor, "path": self.path, "after": Sum::to_json(self.after),
+            "intervening_edit": self.intervening_edit,
+        });
+        match &self.before {
+            Before::Unknown => {}
+            Before::Absent => row["before"] = Value::Null,
+            Before::Blob(name) => row["before"] = json!(name),
+        }
+        if let Some(leads) = &self.leads {
+            row["leads"] = json!(leads);
+        }
+        row
+    }
+}
+
+/// What one turn did to one file. A log of an earlier version can hold several entries for it, one
+/// for each spelling of the path.
+struct Touched {
+    file: String,
+    path: PathBuf,
+    before: Before,
+    /// How the turn left it. Several: the log does not tell which was last.
+    after: Vec<Option<Sum>>,
     intervening_edit: bool,
 }
 
@@ -75,6 +121,8 @@ pub struct StagedFile {
     redo: Option<String>,
     /// The file as the undo left it, so Redo can tell whether it was changed since.
     left: Option<Sum>,
+    /// Where the path led then ([`leads`]); `None` when kept, or staged by an earlier version.
+    leads: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,13 +169,13 @@ pub struct Undo {
     dir: PathBuf,
     state: Mutex<State>,
     pub(crate) edits: Mutex<()>,
-    /// Tests: runs before each file is put back.
+    /// Tests: runs before each file is put back, and before and after a tool writes one.
     #[cfg(test)]
-    before_put: Mutex<Option<BeforePut>>,
+    meanwhile: Mutex<Option<Meanwhile>>,
 }
 
 #[cfg(test)]
-type BeforePut = Box<dyn FnMut(&Path) + Send>;
+type Meanwhile = Box<dyn FnMut(&Path) + Send>;
 
 impl std::fmt::Debug for Undo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -142,8 +190,45 @@ type Change = (Option<Sum>, Vec<u8>);
 #[derive(Default)]
 struct State {
     entries: Vec<Entry>,
+    /// Every row of the log was read: it may be written anew from `entries`, and copies that no
+    /// entry names may go.
+    whole: bool,
     staged: Option<Staged>,
     next_blob: u64,
+}
+
+impl State {
+    /// The files the turn of prompt `anchor` changed, in the order first changed.
+    fn turn(&self, anchor: &str) -> Vec<Touched> {
+        let mut files: Vec<Touched> = Vec::new();
+        for e in self.entries.iter().filter(|e| e.anchor == anchor) {
+            let file = e.file();
+            let Some(t) = files.iter_mut().find(|t| t.file == file) else {
+                files.push(Touched {
+                    file,
+                    path: e.path.clone(),
+                    before: e.before.clone(),
+                    after: vec![e.after],
+                    intervening_edit: e.intervening_edit,
+                });
+                continue;
+            };
+            t.before = match (&t.before, &e.before) {
+                (Before::Absent, Before::Absent) => Before::Absent,
+                // An earlier version gave a second spelling an entry that says "no file before".
+                (Before::Blob(name), Before::Absent) | (Before::Absent, Before::Blob(name))
+                    if folded(&t.path) == folded(&e.path) =>
+                {
+                    Before::Blob(name.clone())
+                }
+                // Perhaps two files that a link makes one today.
+                _ => Before::Unknown,
+            };
+            t.after.push(e.after);
+            t.intervening_edit |= e.intervening_edit;
+        }
+        files
+    }
 }
 
 fn io(e: std::io::Error) -> String {
@@ -165,41 +250,41 @@ impl Undo {
     pub fn open(dir: PathBuf) -> Undo {
         let mut state = State::default();
         let log = std::fs::read_to_string(dir.join("log.jsonl"));
-        let mut can_prune = log.as_ref().err().is_none_or(|e| e.kind() == std::io::ErrorKind::NotFound);
+        state.whole = log.as_ref().err().is_none_or(|e| e.kind() == std::io::ErrorKind::NotFound);
         if let Ok(text) = log {
             for line in text.lines() {
                 let Ok(v) = serde_json::from_str::<Value>(line) else {
-                    can_prune = false;
+                    state.whole = false;
                     continue;
                 };
                 let (Some(anchor), Some(path)) = (v["anchor"].as_str(), v["path"].as_str()) else {
-                    can_prune = false;
+                    state.whole = false;
                     continue;
                 };
                 let path = PathBuf::from(path);
-                let after = Sum::from_json(&v["after"]);
-                let of_turn = |e: &Entry| e.anchor == anchor;
-                let at = state.entries.iter().position(|e| of_turn(e) && e.path == path);
-                // Earlier versions logged a write under the spelling it was given.
-                let at = at.or_else(|| state.entries.iter().position(|e| of_turn(e) && same_file(&e.path, &path)));
-                match at.map(|at| &mut state.entries[at]) {
-                    Some(e) => {
-                        e.after = after;
-                        e.intervening_edit |= v["intervening_edit"].as_bool().unwrap_or(false);
+                let entry = Entry {
+                    anchor: anchor.to_owned(),
+                    path,
+                    leads: v["leads"].as_str().map(str::to_owned),
+                    before: match v.get("before") {
+                        None => Before::Unknown,
+                        Some(before) => before.as_str().map_or(Before::Absent, |name| Before::Blob(name.to_owned())),
+                    },
+                    after: Sum::from_json(&v["after"]),
+                    intervening_edit: v["intervening_edit"].as_bool().unwrap_or(false),
+                };
+                // Only a later write is of an entry before it. A row with its own "before" stays its own.
+                match (entry.before == Before::Unknown).then(|| written_before(&state.entries, &entry)).flatten() {
+                    Some(at) => {
+                        let e = &mut state.entries[at];
+                        e.after = entry.after;
+                        e.intervening_edit |= entry.intervening_edit;
                     }
-                    None => state.entries.push(Entry {
-                        anchor: anchor.to_owned(),
-                        path,
-                        before: v["before"].as_str().map(str::to_owned),
-                        after,
-                        intervening_edit: v["intervening_edit"].as_bool().unwrap_or(false),
-                    }),
+                    None => state.entries.push(entry),
                 }
             }
         }
-        let staged = std::fs::read_to_string(dir.join("staged.json"));
-        let no_staged = staged.as_ref().err().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-        if let Ok(text) = staged
+        if let Ok(text) = std::fs::read_to_string(dir.join("staged.json"))
             && let Ok(v) = serde_json::from_str::<Value>(&text)
             && let Some(message_id) = v["message_id"].as_str()
         {
@@ -215,6 +300,7 @@ impl Undo {
                         deletions: f["deletions"].as_u64().unwrap_or(0) as u32,
                         redo: f["redo"].as_str().map(str::to_owned),
                         left: Sum::from_json(&f["left"]),
+                        leads: f["leads"].as_str().map(str::to_owned),
                         intervening_edit: f["intervening_edit"].as_bool().unwrap_or(false),
                     })
                 })
@@ -228,15 +314,12 @@ impl Undo {
             .filter_map(|f| f.file_name().to_str()?.parse::<u64>().ok())
             .max()
             .map_or(0, |n| n + 1);
-        if can_prune && (no_staged || state.staged.is_some()) {
-            prune_blobs(&dir, &state);
-        }
         Undo {
             dir,
             state: Mutex::new(state),
             edits: Mutex::default(),
             #[cfg(test)]
-            before_put: Mutex::default(),
+            meanwhile: Mutex::default(),
         }
     }
 
@@ -249,10 +332,13 @@ impl Undo {
     pub fn turn_files(&self, anchor: &str) -> Vec<(PathBuf, Option<Vec<u8>>)> {
         let state = self.state.lock().unwrap();
         state
-            .entries
-            .iter()
-            .filter(|e| e.anchor == anchor)
-            .map(|e| (e.path.clone(), e.before.as_ref().and_then(|b| std::fs::read(self.blob_path(b)).ok())))
+            .turn(anchor)
+            .into_iter()
+            .filter_map(|t| match t.before {
+                Before::Unknown => None,
+                Before::Absent => Some((t.path, None)),
+                Before::Blob(name) => Some((t.path, std::fs::read(self.blob_path(&name)).ok())),
+            })
             .collect()
     }
 
@@ -265,8 +351,8 @@ impl Undo {
     }
 
     #[cfg(test)]
-    fn run_before_put(&self, path: &Path) {
-        if let Some(run) = self.before_put.lock().unwrap().as_mut() {
+    fn run_meanwhile(&self, path: &Path) {
+        if let Some(run) = self.meanwhile.lock().unwrap().as_mut() {
             run(path);
         }
     }
@@ -295,6 +381,8 @@ impl Undo {
     /// Before a tool changes `path` in the turn of prompt `anchor`: the file as it is, the first
     /// time only.
     pub fn before_change(&self, anchor: &str, path: &Path) -> Result<(), String> {
+        #[cfg(test)]
+        self.run_meanwhile(path);
         let mut state = self.state.lock().unwrap();
         let bytes = match std::fs::read(path) {
             Ok(bytes) => Some(bytes),
@@ -302,36 +390,45 @@ impl Undo {
             Err(e) => return Err(format!("Undo could not read {} to keep it: {e}", path.display())),
         };
         let after = bytes.as_deref().map(Sum::of_bytes);
-        if let Some(entry) = state.entries.iter_mut().find(|e| e.anchor == anchor && same_file(&e.path, path)) {
+        let file = leads(path);
+        if let Some(entry) = state.entries.iter_mut().find(|e| e.anchor == anchor && e.file() == file) {
             if !entry.intervening_edit && entry.after != after {
                 self.log(&json!({
-                    "anchor": anchor, "path": entry.path, "after": Sum::to_json(entry.after), "intervening_edit": true,
+                    "anchor": anchor, "path": entry.path, "leads": entry.leads, "after": Sum::to_json(entry.after),
+                    "intervening_edit": true,
                 }))?;
                 entry.intervening_edit = true;
             }
             return Ok(());
         }
-        let before = bytes.as_deref().map(|bytes| self.keep(&mut state, bytes)).transpose()?;
-        self.log(&json!({"anchor": anchor, "path": path, "before": before, "after": Sum::to_json(after)}))?;
-        state.entries.push(Entry {
+        let before = match &bytes {
+            Some(bytes) => Before::Blob(self.keep(&mut state, bytes)?),
+            None => Before::Absent,
+        };
+        let entry = Entry {
             anchor: anchor.to_owned(),
             path: path.to_path_buf(),
+            leads: Some(file),
             before,
             after,
             intervening_edit: false,
-        });
+        };
+        self.log(&entry.record())?;
+        state.entries.push(entry);
         Ok(())
     }
 
     /// After a tool wrote `written` to `path`: how the turn left it. The file is not read again: a
     /// save of the user's may have come since.
     pub fn after_change(&self, anchor: &str, path: &Path, written: &[u8]) {
+        #[cfg(test)]
+        self.run_meanwhile(path);
         let mut state = self.state.lock().unwrap();
         let after = Some(Sum::of_bytes(written));
-        let entry = state.entries.iter_mut().find(|e| e.anchor == anchor && same_file(&e.path, path));
-        let logged = entry.as_ref().map_or(path, |e| &e.path);
-        let _ = self.log(&json!({"anchor": anchor, "path": logged, "after": Sum::to_json(after)}));
-        if let Some(e) = entry {
+        let file = leads(path);
+        if let Some(e) = state.entries.iter_mut().find(|e| e.anchor == anchor && e.file() == file) {
+            let row = json!({"anchor": anchor, "path": e.path, "leads": e.leads, "after": Sum::to_json(after)});
+            let _ = self.log(&row);
             e.after = after;
         }
     }
@@ -352,20 +449,15 @@ impl Undo {
         if files {
             // Each file once: back to before the earliest undone turn that touched it, if it is as
             // the latest left it and nobody changed it between the undone turns either.
-            let mut paths: Vec<PathBuf> = Vec::new();
-            for a in anchors {
-                for e in state.entries.iter().filter(|e| &e.anchor == a) {
-                    if !paths.iter().any(|p| same_file(p, &e.path)) {
-                        paths.push(e.path.clone());
-                    }
+            let mut files: Vec<Vec<Touched>> = Vec::new();
+            for t in anchors.iter().flat_map(|a| state.turn(a)) {
+                match files.iter_mut().find(|f| f[0].file == t.file) {
+                    Some(f) => f.push(t),
+                    None => files.push(vec![t]),
                 }
             }
-            for path in paths {
-                let touched: Vec<Entry> = anchors
-                    .iter()
-                    .filter_map(|a| state.entries.iter().find(|e| &e.anchor == a && same_file(&e.path, &path)))
-                    .cloned()
-                    .collect();
+            for touched in files {
+                let path = touched[0].path.clone();
                 let kept = |path: PathBuf, intervening_edit| StagedFile {
                     path,
                     change: FileChange::Kept,
@@ -373,10 +465,16 @@ impl Undo {
                     deletions: 0,
                     redo: None,
                     left: None,
+                    leads: None,
                     intervening_edit,
                 };
                 if touched.iter().any(|e| e.intervening_edit) {
                     plan.push((kept(path, true), None));
+                    continue;
+                }
+                // Through a link that was changed since: another file, which no turn wrote.
+                if leads(&path) != touched[0].file {
+                    plan.push((kept(path, false), None));
                     continue;
                 }
                 let (first, last) = (&touched[0], &touched[touched.len() - 1]);
@@ -393,23 +491,24 @@ impl Undo {
                 // the file was changed by hand in between, and that change would be lost.
                 let unbroken = touched.windows(2).all(|w| {
                     let started = match &w[1].before {
-                        Some(name) => std::fs::read(self.blob_path(name)).ok().map(|b| Some(Sum::of_bytes(&b))),
-                        None => Some(None),
+                        Before::Blob(name) => std::fs::read(self.blob_path(name)).ok().map(|b| Some(Sum::of_bytes(&b))),
+                        Before::Absent => Some(None),
+                        Before::Unknown => None,
                     };
-                    started == Some(w[0].after)
+                    started.is_some_and(|started| w[0].after.contains(&started))
                 });
                 let target = match &first.before {
-                    Some(name) => match std::fs::read(self.blob_path(name)) {
-                        Ok(b) => Some(b),
-                        Err(_) => {
-                            plan.push((kept(path, false), None));
-                            continue;
-                        }
-                    },
-                    None => None,
+                    Before::Blob(name) => std::fs::read(self.blob_path(name)).ok().map(Some),
+                    Before::Absent => Some(None),
+                    Before::Unknown => None,
                 };
-                if now.as_deref().map(Sum::of_bytes) != last.after || !unbroken {
+                let sum = now.as_deref().map(Sum::of_bytes);
+                let Some(target) = target.filter(|_| unbroken && last.after.contains(&sum)) else {
                     plan.push((kept(path, false), None));
+                    continue;
+                };
+                if now.is_none() && target.is_none() {
+                    // Never written: nothing to put back.
                     continue;
                 }
                 let redo = match &now {
@@ -425,33 +524,46 @@ impl Undo {
                 };
                 let left = target.as_deref().map(Sum::of_bytes);
                 plan.push((
-                    StagedFile { path, change, additions, deletions, redo, left, intervening_edit: false },
-                    Some((last.after, target.unwrap_or_default())),
+                    StagedFile {
+                        path,
+                        change,
+                        additions,
+                        deletions,
+                        redo,
+                        left,
+                        leads: Some(first.file.clone()),
+                        intervening_edit: false,
+                    },
+                    Some((sum, target.unwrap_or_default())),
                 ));
             }
         }
         let mut staged =
             Staged { message_id: message_id.to_owned(), files: plan.iter().map(|(f, _)| f.clone()).collect() };
         self.save_staged(Some(&staged))?;
+        let mut unused = Vec::new();
         let mut failed = false;
         for (i, (f, target)) in plan.iter().enumerate() {
             let Some((now, target)) = target else { continue };
             #[cfg(test)]
-            self.run_before_put(&f.path);
+            self.run_meanwhile(&f.path);
             let bytes = (f.change != FileChange::Removed).then_some(target.as_slice());
             if !matches!(put(&f.path, *now, bytes), Ok(true)) {
                 // Not put back, or changed since the plan was made: Redo has nothing to do.
                 let file = &mut staged.files[i];
-                if let Some(name) = file.redo.take() {
-                    let _ = std::fs::remove_file(self.blob_path(&name));
-                }
+                unused.extend(file.redo.take());
                 file.change = FileChange::Kept;
                 file.left = None;
+                file.leads = None;
                 failed = true;
             }
         }
-        if failed {
-            self.save_staged(Some(&staged))?;
+        // Files were changed, so the undo stands also when this save fails. The plan saved first is
+        // then still right for Redo, with the copies it names: it keeps a file that is not as it says.
+        if failed && self.save_staged(Some(&staged)).is_ok() {
+            for name in unused {
+                let _ = std::fs::remove_file(self.blob_path(&name));
+            }
         }
         state.staged = Some(staged.clone());
         Ok(staged)
@@ -459,10 +571,17 @@ impl Undo {
 
     /// A staged undo whose prompt is no longer in the conversation (it was made final, and the
     /// app stopped before this folder knew): dropped, so Redo cannot put back turns that are gone.
+    /// Copies nothing names go too. Only for the session that writes the chat: another one may read
+    /// the folder just before a new copy is logged.
     pub fn forget_staged_unless(&self, present: impl Fn(&str) -> bool) {
         let gone = self.state.lock().unwrap().staged.as_ref().is_some_and(|s| !present(&s.message_id));
         if gone {
             let _ = self.commit(&[]);
+        }
+        let state = self.state.lock().unwrap();
+        // One that is there and could not be read may name copies.
+        if state.staged.is_some() || matches!(self.dir.join("staged.json").try_exists(), Ok(false)) {
+            prune_blobs(&self.dir, &state);
         }
     }
 
@@ -480,38 +599,59 @@ impl Undo {
             .map(|f| {
                 json!({
                     "path": f.path, "change": f.change.word(), "additions": f.additions,
-                    "deletions": f.deletions, "redo": f.redo, "left": Sum::to_json(f.left), "intervening_edit": f.intervening_edit,
+                    "deletions": f.deletions, "redo": f.redo, "left": Sum::to_json(f.left), "leads": f.leads,
+                    "intervening_edit": f.intervening_edit,
                 })
             })
             .collect();
-        std::fs::create_dir_all(&self.dir).map_err(io)?;
-        std::fs::write(path, json!({"message_id": s.message_id, "files": files}).to_string()).map_err(io)
+        crate::tools::write_atomic(&path, json!({"message_id": s.message_id, "files": files}).to_string().as_bytes())
     }
 
     /// Redo: the conversation shows again and, with `restore_files`, each file the undo changed
     /// goes back to what it replaced, unless it was changed since. The files left as they are
-    /// come back.
+    /// come back. When one cannot be replaced the others still are, and Redo can be tried again.
     pub fn redo(&self, restore_files: bool) -> Result<Vec<PathBuf>, String> {
         let _edit = self.edits.lock().unwrap();
         let mut state = self.state.lock().unwrap();
         let Some(staged) = state.staged.clone() else { return Ok(Vec::new()) };
         let mut kept = Vec::new();
+        let mut failed = None;
         if restore_files {
             for f in staged.files.iter().filter(|f| f.change != FileChange::Kept) {
-                if !is_still(&f.path, f.left) {
+                let bytes = match f.redo.as_ref().map(|name| std::fs::read(self.blob_path(name))).transpose() {
+                    Ok(bytes) => bytes,
+                    // Its copy is gone for good: trying again would not help.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        kept.push(f.path.clone());
+                        continue;
+                    }
+                    Err(e) => {
+                        failed.get_or_insert(io(e));
+                        continue;
+                    }
+                };
+                let here = f.leads.as_ref().is_none_or(|l| *l == leads(&f.path));
+                if here && is_still(&f.path, bytes.as_deref().map(Sum::of_bytes)) {
+                    // Done by a Redo that stopped part way.
+                    continue;
+                }
+                if !here || !is_still(&f.path, f.left) {
                     kept.push(f.path.clone());
                     continue;
                 }
-                let bytes = match &f.redo {
-                    Some(name) => Some(std::fs::read(self.blob_path(name)).map_err(io)?),
-                    None => None,
-                };
                 #[cfg(test)]
-                self.run_before_put(&f.path);
-                if !put(&f.path, f.left, bytes.as_deref())? {
-                    kept.push(f.path.clone());
+                self.run_meanwhile(&f.path);
+                match put(&f.path, f.left, bytes.as_deref()) {
+                    Ok(true) => {}
+                    Ok(false) => kept.push(f.path.clone()),
+                    Err(e) => {
+                        failed.get_or_insert(e);
+                    }
                 }
             }
+        }
+        if let Some(e) = failed {
+            return Err(e);
         }
         self.save_staged(None)?;
         for f in &staged.files {
@@ -531,21 +671,12 @@ impl Undo {
         if state.staged.is_none() {
             return Ok(());
         }
-        let text: String = state
-            .entries
-            .iter()
-            .filter(|e| !undone.contains(&e.anchor))
-            .map(|e| {
-                let mut line = json!({
-                    "anchor": e.anchor, "path": e.path, "before": e.before, "after": Sum::to_json(e.after),
-                    "intervening_edit": e.intervening_edit,
-                })
-                .to_string();
-                line.push('\n');
-                line
-            })
-            .collect();
-        crate::tools::write_atomic(&self.dir.join("log.jsonl"), text.as_bytes())?;
+        // A log that was not read whole stays: the undone turns' rows do no harm there.
+        if state.whole {
+            let kept = state.entries.iter().filter(|e| !undone.contains(&e.anchor));
+            let text: String = kept.map(|e| format!("{}\n", e.record())).collect();
+            crate::tools::write_atomic(&self.dir.join("log.jsonl"), text.as_bytes())?;
+        }
         state.entries.retain(|e| !undone.contains(&e.anchor));
         self.save_staged(None)?;
         state.staged = None;
@@ -554,11 +685,30 @@ impl Undo {
     }
 }
 
+/// The entry that `later`, a row without a "before", wrote to again, if the log tells clearly.
+fn written_before(entries: &[Entry], later: &Entry) -> Option<usize> {
+    let of_turn = || entries.iter().enumerate().filter(|(_, e)| e.anchor == later.anchor);
+    if let Some((at, _)) = of_turn().find(|(_, e)| e.path == later.path && e.leads == later.leads) {
+        return Some(at);
+    }
+    // Earlier versions logged a write under the spelling it was given.
+    let file = later.file();
+    let mut same = of_turn().filter(|(_, e)| e.file() == file);
+    let (at, _) = same.next()?;
+    same.next().is_none().then_some(at)
+}
+
 fn prune_blobs(dir: &Path, state: &State) {
+    if !state.whole {
+        return;
+    }
     let used: HashSet<&str> = state
         .entries
         .iter()
-        .filter_map(|e| e.before.as_deref())
+        .filter_map(|e| match &e.before {
+            Before::Blob(name) => Some(name.as_str()),
+            Before::Absent | Before::Unknown => None,
+        })
         .chain(state.staged.iter().flat_map(|s| &s.files).filter_map(|f| f.redo.as_deref()))
         .collect();
     for entry in std::fs::read_dir(dir.join("blobs")).into_iter().flatten().flatten() {
@@ -569,30 +719,19 @@ fn prune_blobs(dir: &Path, state: &State) {
     }
 }
 
-/// Whether two paths name one file: compared through their folders as the system resolves them,
+/// Where `path` leads now, to compare: its folder as the system resolves it, as far as it exists,
 /// and without regard to case on Windows and macOS, whose file systems mostly ignore it.
-fn same_file(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    // Two names are two files: said without asking the system about their folders.
-    let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
-    if name(a) != name(b) {
-        return false;
-    }
-    let key = |p: &Path| -> PathBuf {
-        let parent = p
-            .parent()
-            .and_then(|d| std::fs::canonicalize(d).ok())
-            .unwrap_or_else(|| p.parent().map(Path::to_path_buf).unwrap_or_default());
-        let joined = parent.join(p.file_name().unwrap_or_default());
-        if cfg!(any(windows, target_os = "macos")) {
-            PathBuf::from(joined.to_string_lossy().to_lowercase())
-        } else {
-            joined
-        }
-    };
-    key(a) == key(b)
+fn leads(path: &Path) -> String {
+    let real = path.ancestors().skip(1).find_map(|folder| {
+        let rest = path.strip_prefix(folder).ok()?;
+        Some(std::fs::canonicalize(folder).ok()?.join(rest))
+    });
+    folded(real.as_deref().unwrap_or(path))
+}
+
+fn folded(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if cfg!(any(windows, target_os = "macos")) { path.to_lowercase() } else { path.into_owned() }
 }
 
 /// Whether the file is as `expected`. One that cannot be read may hold a change, so it is not.
@@ -604,7 +743,7 @@ fn is_still(path: &Path, expected: Option<Sum>) -> bool {
 /// and is left as it is.
 fn put(path: &Path, expected: Option<Sum>, bytes: Option<&[u8]>) -> Result<bool, String> {
     match bytes {
-        Some(b) => crate::tools::write_atomic_if(path, b, || is_still(path, expected)),
+        Some(b) => crate::tools::write_atomic_if(path, b, || Ok(Sum::of(path)? == expected)),
         None if !is_still(path, expected) => Ok(false),
         None => match std::fs::remove_file(path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -647,9 +786,9 @@ mod tests {
     }
 
     /// The user saves `mine` once the plan is made, just before that file is put back.
-    fn save_before_put(undo: &Undo, mine: &Path) {
+    fn save_meanwhile(undo: &Undo, mine: &Path) {
         let mine = mine.to_path_buf();
-        *undo.before_put.lock().unwrap() = Some(Box::new(move |path| {
+        *undo.meanwhile.lock().unwrap() = Some(Box::new(move |path| {
             if path == mine {
                 std::fs::write(path, "mine").unwrap();
             }
@@ -687,7 +826,7 @@ mod tests {
             }
             agent(&undo, "A", &f, "b");
             agent(&undo, "A", &g, "b");
-            save_before_put(&undo, &g);
+            save_meanwhile(&undo, &g);
             let staged = undo.stage("A", &["A".into()], true).unwrap();
             assert_eq!(read(&g).as_deref(), Some("mine"), "made: {made}");
             assert_eq!(read(&f).as_deref(), Some("a"));
@@ -714,7 +853,7 @@ mod tests {
             agent(&undo, "A", &f, "b");
             agent(&undo, "A", &g, "b");
             undo.stage("A", &["A".into()], true).unwrap();
-            save_before_put(&undo, &g);
+            save_meanwhile(&undo, &g);
             assert_eq!(undo.redo(true).unwrap(), std::slice::from_ref(&g), "made: {made}");
             assert_eq!((read(&f).as_deref(), read(&g).as_deref()), (Some("b"), Some("mine")));
             assert!(undo.staged().is_none());
@@ -796,5 +935,312 @@ mod tests {
         let staged = undo.stage("A", &["A".into()], true).unwrap();
         assert_eq!(staged.files[0].change, FileChange::Kept);
         assert_eq!(read(&f).as_deref(), Some("mine"));
+    }
+
+    /// A junction on Windows, which needs no rights.
+    fn link(at: &Path, target: &Path) {
+        #[cfg(windows)]
+        {
+            let made =
+                std::process::Command::new("cmd").args(["/D", "/C", "mklink", "/J"]).arg(at).arg(target).output();
+            assert!(made.unwrap().status.success());
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, at).unwrap();
+    }
+
+    fn unlink(at: &Path) {
+        if cfg!(windows) { std::fs::remove_dir(at).unwrap() } else { std::fs::remove_file(at).unwrap() }
+    }
+
+    /// The log as earlier versions wrote it: without where each path led.
+    fn as_older(u: &Path) {
+        let log = u.join("log.jsonl");
+        let rows = std::fs::read_to_string(&log).unwrap();
+        let rows = rows.lines().map(|line| {
+            let mut row: Value = serde_json::from_str(line).unwrap();
+            row.as_object_mut().unwrap().remove("leads");
+            format!("{row}\n")
+        });
+        let rows: String = rows.collect();
+        std::fs::write(log, rows).unwrap();
+    }
+
+    fn sum(text: &str) -> Value {
+        Sum::to_json(Some(Sum::of_bytes(text.as_bytes())))
+    }
+
+    /// An undo folder with these rows in its log, and blob 0 with "a".
+    fn logged(u: &Path, rows: &[Value]) {
+        std::fs::create_dir_all(u.join("blobs")).unwrap();
+        std::fs::write(u.join("blobs").join("0"), "a").unwrap();
+        let rows: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        std::fs::write(u.join("log.jsonl"), rows).unwrap();
+    }
+
+    #[test]
+    fn two_files_that_a_link_makes_one_for_a_while_stay_two() {
+        for older in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (a, b, away, u) =
+                (dir.path().join("A"), dir.path().join("B"), dir.path().join("away"), dir.path().join("u"));
+            let (fa, fb) = (a.join("config.txt"), b.join("config.txt"));
+            for (folder, file, text) in [(&a, &fa, "a0"), (&b, &fb, "b0")] {
+                std::fs::create_dir(folder).unwrap();
+                std::fs::write(file, text).unwrap();
+            }
+            let undo = Undo::open(u.clone());
+            agent(&undo, "A", &fa, "a1");
+            agent(&undo, "A", &fb, "b1");
+            drop(undo);
+            if older {
+                as_older(&u);
+            }
+            std::fs::rename(&b, &away).unwrap();
+            link(&b, &a);
+            // Opened, and the log written anew, while B leads to A.
+            let undo = Undo::open(u.clone());
+            undo.stage("Z", &["Z".into()], true).unwrap();
+            undo.commit(&["Z".into()]).unwrap();
+            drop(undo);
+            unlink(&b);
+            std::fs::rename(&away, &b).unwrap();
+            let staged = Undo::open(u).stage("A", &["A".into()], true).unwrap();
+            let changes: Vec<_> = staged.files.iter().map(|f| f.change).collect();
+            assert_eq!(changes, [FileChange::Restored; 2], "older: {older}");
+            assert_eq!((read(&fa).as_deref(), read(&fb).as_deref()), (Some("a0"), Some("b0")));
+        }
+    }
+
+    #[test]
+    fn a_path_that_leads_elsewhere_now_is_kept() {
+        for redo in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (a, b, l) = (dir.path().join("A"), dir.path().join("B"), dir.path().join("L"));
+            std::fs::create_dir(&a).unwrap();
+            std::fs::create_dir(&b).unwrap();
+            link(&l, &a);
+            let f = l.join("f.txt");
+            std::fs::write(&f, "old").unwrap();
+            let undo = Undo::open(dir.path().join("u"));
+            agent(&undo, "A", &f, "new");
+            if redo {
+                undo.stage("A", &["A".into()], true).unwrap();
+            }
+            unlink(&l);
+            link(&l, &b);
+            // The other folder has the same text there.
+            let same = if redo { "old" } else { "new" };
+            std::fs::write(&f, same).unwrap();
+            if redo {
+                assert_eq!(undo.redo(true).unwrap(), std::slice::from_ref(&f));
+            } else {
+                assert_eq!(undo.stage("A", &["A".into()], true).unwrap().files[0].change, FileChange::Kept);
+            }
+            assert_eq!(read(&b.join("f.txt")).as_deref(), Some(same));
+        }
+    }
+
+    #[test]
+    fn an_undo_whose_later_save_fails_can_still_be_redone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (f, g, u) = (dir.path().join("f.txt"), dir.path().join("g.txt"), dir.path().join("u"));
+        std::fs::write(&f, "a").unwrap();
+        std::fs::write(&g, "a").unwrap();
+        let undo = Undo::open(u.clone());
+        agent(&undo, "A", &f, "b");
+        agent(&undo, "A", &g, "b");
+        let (mine, plan) = (g.clone(), u.join("staged.json"));
+        *undo.meanwhile.lock().unwrap() = Some(Box::new(move |path| {
+            if path == mine {
+                std::fs::write(path, "mine").unwrap();
+                std::fs::remove_file(&plan).unwrap();
+                std::fs::create_dir_all(plan.join("in the way")).unwrap();
+            }
+        }));
+        let staged = undo.stage("A", &["A".into()], true);
+        assert_eq!(read(&f).as_deref(), Some("a"));
+        assert_eq!(undo.staged(), Some(staged.unwrap()));
+        assert_eq!(std::fs::read_dir(u.join("blobs")).unwrap().count(), 4, "the saved plan names both copies");
+        std::fs::remove_dir_all(u.join("staged.json")).unwrap();
+        *undo.meanwhile.lock().unwrap() = None;
+        undo.redo(true).unwrap();
+        assert_eq!((read(&f).as_deref(), read(&g).as_deref()), (Some("b"), Some("mine")));
+    }
+
+    #[test]
+    fn a_staged_undo_is_never_half_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let (f, u) = (dir.path().join("f.txt"), dir.path().join("u"));
+        std::fs::write(&f, "a").unwrap();
+        let undo = Undo::open(u.clone());
+        agent(&undo, "A", &f, "b");
+        let (plan, first) = (u.join("staged.json"), dir.path().join("first.json"));
+        let to = first.clone();
+        *undo.meanwhile.lock().unwrap() = Some(Box::new(move |path| {
+            std::fs::write(path, "mine").unwrap();
+            std::fs::hard_link(&plan, &to).unwrap();
+        }));
+        undo.stage("A", &["A".into()], true).unwrap();
+        assert!(read(&u.join("staged.json")).unwrap().contains("\"kept\""));
+        assert!(!read(&first).unwrap().contains("\"kept\""), "a new file replaces the old one whole");
+    }
+
+    #[test]
+    fn a_write_without_its_first_record_does_not_make_the_file_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let (f, u) = (dir.path().join("f.txt"), dir.path().join("u"));
+        std::fs::write(&f, "b").unwrap();
+        logged(&u, &[json!({"anchor": "A", "path": f, "after": sum("b")})]);
+        for _ in 0..2 {
+            let undo = Undo::open(u.clone());
+            let staged = undo.stage("A", &["A".into()], true).unwrap();
+            assert_eq!(staged.files[0].change, FileChange::Kept);
+            assert_eq!(read(&f).as_deref(), Some("b"));
+            undo.redo(true).unwrap();
+            // Unknown also in the log written anew.
+            undo.stage("Z", &["Z".into()], true).unwrap();
+            undo.commit(&["Z".into()]).unwrap();
+        }
+    }
+
+    /// Rewritten by an earlier version, a log no longer tells which spelling was written last.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn an_older_log_with_alternating_spellings_accepts_what_the_agent_wrote_only() {
+        for (now, change) in [("d", FileChange::Restored), ("c", FileChange::Restored), ("by hand", FileChange::Kept)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (f, other, u) = (dir.path().join("f.txt"), dir.path().join("F.TXT"), dir.path().join("u"));
+            std::fs::write(&f, now).unwrap();
+            logged(
+                &u,
+                &[
+                    json!({"anchor": "A", "path": f, "before": "0", "after": sum("d")}),
+                    json!({"anchor": "A", "path": other, "before": null, "after": sum("c")}),
+                ],
+            );
+            let staged = Undo::open(u).stage("A", &["A".into()], true).unwrap();
+            assert_eq!((staged.files.len(), staged.files[0].change), (1, change), "{now}");
+            assert_eq!(read(&f).as_deref(), Some(if change == FileChange::Kept { now } else { "a" }));
+        }
+    }
+
+    #[test]
+    fn a_file_that_was_never_there_is_not_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("f.txt");
+        let undo = Undo::open(dir.path().join("u"));
+        // The write failed after its record was made.
+        undo.before_change("A", &f).unwrap();
+        undo.stage("A", &["A".into()], true).unwrap();
+        assert_eq!(read(&f), None);
+        undo.redo(true).unwrap();
+        assert_eq!(read(&f), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_redo_goes_on_after_a_file_it_cannot_replace_and_can_be_tried_again() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let files = ["f.txt", "g.txt", "h.txt"].map(|name| dir.path().join(name));
+        let undo = Undo::open(dir.path().join("u"));
+        for f in &files {
+            std::fs::write(f, "a").unwrap();
+            agent(&undo, "A", f, "b");
+        }
+        undo.stage("A", &["A".into()], true).unwrap();
+        // Others may read the file (FILE_SHARE_READ), not replace it.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&files[1]).unwrap();
+        undo.redo(true).unwrap_err();
+        assert_eq!(files.each_ref().map(|f| read(f).unwrap()), ["b", "a", "b"]);
+        drop(held);
+        assert!(undo.redo(true).unwrap().is_empty(), "nothing changed after the undo");
+        assert_eq!(files.each_ref().map(|f| read(f).unwrap()), ["b", "b", "b"]);
+    }
+
+    /// A tool context whose user saves "mine" at the `at`th moment: 1, before the tool writes; 2,
+    /// right after.
+    fn tools(dir: &Path, at: u32) -> crate::tools::Context {
+        let undo = Undo::open(dir.join("u"));
+        let mut n = 0;
+        *undo.meanwhile.lock().unwrap() = Some(Box::new(move |path| {
+            n += 1;
+            if n == at {
+                std::fs::write(path, "mine").unwrap();
+            }
+        }));
+        let cx = crate::tools::Context::new(dir.to_path_buf()).with_undo(std::sync::Arc::new(undo));
+        cx.set_anchor(Some("A".into()));
+        cx
+    }
+
+    fn call(cx: &crate::tools::Context, edit: bool, f: &Path, old: &str, new: &str) -> Result<String, String> {
+        use crate::tools::Handler as _;
+        let input = if edit {
+            json!({"file_path": f, "old_string": old, "new_string": new})
+        } else {
+            json!({"file_path": f, "content": new})
+        };
+        let input = input.as_object().unwrap();
+        if edit { crate::tools::Edit.call(cx, input) } else { crate::tools::Write.call(cx, input) }
+    }
+
+    #[test]
+    fn a_save_while_a_tool_writes_is_not_overwritten() {
+        for (edit, existed) in [(true, true), (false, true), (false, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let f = dir.path().join("f.txt");
+            let cx = tools(dir.path(), 1);
+            if existed {
+                std::fs::write(&f, "text").unwrap();
+                cx.note_read(&f);
+            }
+            let why = call(&cx, edit, &f, "text", "agent").unwrap_err();
+            assert!(why.contains("changed since it was read"), "{why}");
+            assert_eq!(read(&f).as_deref(), Some("mine"), "edit: {edit}, existed: {existed}");
+        }
+    }
+
+    #[test]
+    fn a_save_right_after_a_tools_write_must_be_read_first() {
+        for edit in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let f = dir.path().join("f.txt");
+            let cx = tools(dir.path(), 2);
+            std::fs::write(&f, "text").unwrap();
+            cx.note_read(&f);
+            call(&cx, edit, &f, "text", "agent").unwrap();
+            let why = call(&cx, false, &f, "", "agent again").unwrap_err();
+            assert!(why.contains("changed since it was read"), "{why}");
+            assert_eq!(read(&f).as_deref(), Some("mine"), "edit: {edit}");
+        }
+    }
+
+    /// The chat's other window may have kept a file and not logged it yet.
+    #[test]
+    fn only_the_window_that_writes_the_chat_clears_unused_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let u = dir.path().join("u");
+        logged(&u, &[]);
+        let undo = Undo::open(u.clone());
+        assert!(u.join("blobs").join("0").exists());
+        undo.forget_staged_unless(|_| true);
+        assert!(!u.join("blobs").join("0").exists());
+    }
+
+    #[test]
+    fn a_log_that_was_not_read_whole_is_not_written_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let u = dir.path().join("u");
+        logged(&u, &[json!({"anchor": "A", "path": "f.txt", "before": "0", "after": sum("b")})]);
+        let mut log = std::fs::read(u.join("log.jsonl")).unwrap();
+        log.extend_from_slice(b"\xFF\n");
+        std::fs::write(u.join("log.jsonl"), &log).unwrap();
+        let undo = Undo::open(u.clone());
+        undo.stage("Z", &["Z".into()], true).unwrap();
+        undo.commit(&["Z".into()]).unwrap();
+        assert_eq!(std::fs::read(u.join("log.jsonl")).unwrap(), log);
+        assert!(u.join("blobs").join("0").exists());
     }
 }

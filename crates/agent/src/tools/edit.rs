@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 
-use super::write::{check_read, write_atomic};
+use super::write::{check_read, replace_read};
 use super::{Context, Handler, Output, flag, shown, string};
 
 pub struct Edit;
@@ -55,8 +55,9 @@ impl Edit {
         if !path.is_file() {
             return Err(format!("File does not exist: {}", shown(&path)));
         }
-        check_read(cx, &path)?;
         let bytes = std::fs::read(&path).map_err(|e| format!("Cannot read {}: {e}", shown(&path)))?;
+        // After the read: these bytes are then the ones the agent knows.
+        check_read(cx, &path)?;
         let (bom, body) = match bytes.strip_prefix(b"\xEF\xBB\xBF") {
             Some(rest) => (true, rest),
             None => (false, &bytes[..]),
@@ -70,9 +71,9 @@ impl Edit {
         out.extend_from_slice(changed.as_bytes());
         cx.check_write_boundary(rule_authorized, raw_path, &path)?;
         cx.before_change(&path)?;
-        write_atomic(&path, &out)?;
+        replace_read(&path, Some(&bytes), &out)?;
         cx.after_change(&path, &out);
-        cx.note_read(&path);
+        cx.note_written(&path, &out);
         Ok(if count == 1 {
             format!("Edited {}.", shown(&path))
         } else {
