@@ -53,11 +53,14 @@ struct Writing {
     _here: std::sync::MutexGuard<'static, ()>,
 }
 
+/// The longest a change waits for its turn among processes.
+pub const LONGEST_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Waits for its turn to change the store. A process that holds the turn for longer than any
 /// change takes (it hangs, or is stopped in a debugger) does not keep the others from theirs.
 fn writing(roots: &crate::Roots) -> Writing {
     let here = WRITING.lock().unwrap_or_else(|e| e.into_inner());
-    Writing { _across: across::hold(roots, std::time::Duration::from_secs(3)), _here: here }
+    Writing { _across: across::hold(roots, LONGEST_WAIT), _here: here }
 }
 
 /// The turn among processes. Credential Manager is one for the user, whatever `Roots` says, so
@@ -104,22 +107,15 @@ mod across {
     }
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+/// A lock file beside the settings: beside Linux's key file, and on macOS, where the Keychain
+/// takes one entry at a time, for the pieces of a long value.
+#[cfg(unix)]
 mod across {
     pub type Held = crate::util::Held;
 
     pub fn hold(roots: &crate::Roots, wait: std::time::Duration) -> Option<Held> {
-        crate::util::lock_beside_until(&super::file::file(roots), std::time::Instant::now() + wait, || true).ok()
-    }
-}
-
-/// Each change is the Keychain's own.
-#[cfg(target_os = "macos")]
-mod across {
-    pub enum Held {}
-
-    pub fn hold(_roots: &crate::Roots, _wait: std::time::Duration) -> Option<Held> {
-        None
+        let keys = roots.config_file().with_file_name("native-agent-keys.json");
+        crate::util::lock_beside_until(&keys, std::time::Instant::now() + wait, || true).ok()
     }
 }
 
@@ -235,7 +231,7 @@ mod file {
     use std::io;
     use std::path::PathBuf;
 
-    pub(super) fn file(roots: &crate::Roots) -> PathBuf {
+    fn file(roots: &crate::Roots) -> PathBuf {
         roots.config_file().with_file_name("native-agent-keys.json")
     }
 
@@ -601,7 +597,6 @@ mod tests {
 
     /// A change waits for the one another process is making (another window, the headless
     /// program, a second test run). The test starts itself again as that process.
-    #[cfg(not(target_os = "macos"))]
     #[test]
     fn a_change_waits_for_the_one_of_another_process() {
         use std::io::{BufRead as _, Read as _};
@@ -610,7 +605,9 @@ mod tests {
         const APPDATA: &str = "CS_TEST_KEY_STORE_APPDATA";
         if let (Some(home), Some(appdata)) = (std::env::var_os(HOME), std::env::var_os(APPDATA)) {
             let roots = crate::Roots { home: home.into(), appdata: appdata.into() };
-            let _turn = super::writing(&roots);
+            // Other test runs on the machine take turns too, and may keep this one waiting.
+            let turn = (0..10).map(|_| super::writing(&roots)).find(|turn| turn._across.is_some());
+            assert!(turn.is_some(), "the turn did not come free");
             println!("\nHOLDS");
             // Until the test closes this end.
             let _ = std::io::stdin().read(&mut [0]);

@@ -268,7 +268,9 @@ fn confirm_saved(st: &mut AppState, name: &str, origin: &str) {
 
 pub(crate) fn finish(st: &mut AppState) {
     next(st);
-    let deadline = Instant::now() + std::time::Duration::from_secs(2);
+    // A save may first wait for another process that changes the store, and is lost when this one
+    // ends before it.
+    let deadline = Instant::now() + secret::LONGEST_WAIT + std::time::Duration::from_secs(1);
     while st.native_page.credentials.job.is_some() && Instant::now() < deadline {
         if !take_with(st, false) {
             std::thread::sleep(std::time::Duration::from_millis(10));
