@@ -726,6 +726,9 @@ pub struct Status {
     pub(crate) native_switch_waiting: bool,
     /// A requested handover is waiting for running subagents to finish.
     pub(crate) native_handover_waiting: bool,
+    /// A model call of a native tab, or of its subagents, waits for a busy gateway: the line that
+    /// says so. Not `notice`, which it would push out.
+    pub(crate) native_busy: Option<String>,
     /// The cards that give up when nobody answers (native agent).
     pub(crate) ask_deadlines: Vec<AskDeadline>,
     /// Unfinished answer and reasoning parts in the visible transcript.

@@ -178,7 +178,7 @@ place:
 
 | Dependency | Why | Pin |
 |---|---|---|
-| `oi-kit-agent`, `oi-kit-providers`, `oi-kit-provider-types` | loop, approval, provider | Exact version from crates.io (`=0.1.0-alpha.N`), all three the same. See decision D1. |
+| `oi-kit-agent`, `oi-kit-providers`, `oi-kit-provider-types` | loop, approval, provider | Exact version from crates.io (`=0.1.0-alpha.N`), all three the same. See decision D1. `oi-kit-provider-types` and `oi-kit-providers` are copies in `vendor/` with small patches (`SWITCH-PATCH.md` in each). |
 | `tokio`, `reqwest`, `rmcp`, `futures`, `async-trait` | oi-kit needs them; `crates/agent` names only what it uses itself | Caret versions, held by `Cargo.lock` (`--locked` on CI) |
 | `ignore`, `globset`, `grep-regex` + `grep-searcher` | Grep and Glob in process, honouring `.gitignore` (MIT/Unlicense) | Caret versions |
 | Codex `seek_sequence.rs`, `text_file.rs`, parts of `powershell.rs` | Edit matching, line endings, finding PowerShell | **Copied** into `crates/agent/src/tools/codex/` at commit `84bae7cb` |
@@ -356,7 +356,8 @@ about 19 to 22; two wire formats add about 2 to 3 days).
   call to a tool the agent lacks, the turn limit, and the tool list the same text on every request
   of a turn. A 409 from the gateway (a follow-up naming another run's calls) ends the turn with
   its words, but only after oi-kit's three tries: oi-kit 0.1.0-alpha.16 tries every 4xx answer
-  but a refused key or a full context again and has no setting against it (about 7 s lost).
+  but a refused key or a full context again and has no setting against it (about 7 s lost). Since
+  2026-12-22 the vendored copies follow `x-should-retry: false`, so it ends at once.
 
 ### N4. Write, Edit, Bash and asking first (3 to 4 days)
 
