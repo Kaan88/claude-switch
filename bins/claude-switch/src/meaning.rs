@@ -294,7 +294,7 @@ impl AppState {
                     .find(|e| e.name == *endpoint)
                     .ok_or_else(|| format!("The endpoint {endpoint} is no longer in Settings › Native agent."))?;
                 let mut config = crate::native_chat_tab::config_for(&self.source, e, model, None)?;
-                config.effort = claude_switch_agent::Effort::Low;
+                config.effort = Some(claude_switch_agent::Effort::Low);
                 Ok(Route::Native(Box::new(config)))
             }
         }

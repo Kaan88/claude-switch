@@ -1,6 +1,7 @@
 //! The headless binary's key: the saved one at its address, through the one function the window's
 //! tabs use, never another address's and never as the record it is kept as.
 
+// The saved-key test does not run on macOS, and nothing else is in this file.
 #![cfg(not(target_os = "macos"))]
 
 mod common;

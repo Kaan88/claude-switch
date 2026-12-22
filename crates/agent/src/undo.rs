@@ -8,10 +8,10 @@
 //! touch and per later write), `staged.json` (a staged undo, so Redo works after a restart) and
 //! `blobs/` (file contents). Nothing here reads or writes the history itself.
 
+use crate::panics::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use serde_json::{Value, json};
 

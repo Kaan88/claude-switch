@@ -37,6 +37,8 @@ pub struct ModelInfo {
     pub id: String,
     pub name: String,
     pub variants: Vec<String>,
+    /// Resolved effort level used when the user selects "Default" (`ModelRef.variant == None`).
+    pub default_variant: Option<String>,
     pub images: Option<bool>,
 }
 
@@ -529,10 +531,31 @@ pub struct AskKey {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NativeScope {
     Shell,
+    OutsideShell { prefixes: Vec<String> },
     Mcp { server: String, tool: String },
+    WebFetch { domain: String },
+    WebSearch,
+    OutsideFolder { folder: String, display: String },
+}
+/// What a command card's choices cover, as the session will match it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Covers {
+    /// "Allow for this session" on a command. `None`: not a command.
+    pub session: Option<SessionCommand>,
+    /// Beside `save`: the entry is matched as that exact command only.
+    pub exact: Vec<bool>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionCommand {
+    Exact {
+        outside: bool,
+    },
+    /// Every script whose commands each start with one of these, outside the sandbox.
+    OutsidePrefixes(Vec<String>),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PermissionAsk {
+    pub covers: Covers,
     pub native_scope: Option<NativeScope>,
     pub key: AskKey,
     pub subagent: Option<String>,
@@ -612,6 +635,14 @@ impl Ask {
     pub fn session(&self) -> &str {
         &self.key().session
     }
+}
+
+/// When a card settles itself for want of an answer; `None` until the tab is first shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AskDeadline {
+    pub session: String,
+    pub id: String,
+    pub at: Option<std::time::Instant>,
 }
 
 /// One root session in the current project, with the server's millisecond timestamp.
@@ -704,6 +735,8 @@ pub struct Status {
     pub(crate) native_switch_waiting: bool,
     /// A requested handover is waiting for running subagents to finish.
     pub(crate) native_handover_waiting: bool,
+    /// The cards that give up when nobody answers (native agent).
+    pub(crate) ask_deadlines: Vec<AskDeadline>,
     /// Unfinished answer and reasoning parts in the visible transcript.
     pub streaming: Vec<ItemId>,
     pub link: LinkState,
@@ -766,6 +799,9 @@ pub struct Activity {
     /// Nothing runs and the model writes its answer (the text shows it); otherwise, with no
     /// steps, the model thinks.
     pub writing: bool,
+    /// The model calls of a native tab and its subagents, each with the subagent's name: one that
+    /// is not answered for minutes is said.
+    pub waits: Vec<(Option<String>, claude_switch_agent::session::Silence)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -888,6 +924,11 @@ pub enum Command {
     StartServer,
     /// Explicitly refresh the latest-turn diff list.
     RefreshDiff,
+    /// The tab with its cards is on screen: ones that came back with the conversation start their
+    /// time (native agent).
+    AsksShown,
+    /// The user is at a card (types, picks, scrolls): every card starts its time again (native agent).
+    KeepAsks,
     /// Explicitly refresh the MCP server roster.
     RefreshMcp,
     /// Explicitly refresh the Magic Context sidebar snapshot.

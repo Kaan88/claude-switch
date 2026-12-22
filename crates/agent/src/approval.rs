@@ -2,7 +2,7 @@
 //! call (`crate::rules`); reads run unasked (docs/NATIVE-AGENT-PLAN.md, section 5).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -10,7 +10,9 @@ use oi_kit_agent::tool_approval::{ApprovalDecision, ToolApproval};
 use oi_kit_provider_types::conversation::Conversation;
 use oi_kit_provider_types::conversation::message::{ActionRequiredData, MessageContent, ToolRequest};
 
+use crate::bash_approval::{Ready, Scope};
 use crate::command_safety::Shell;
+use crate::panics::{Held as _, Mutex};
 use crate::store::Loaded;
 use crate::tools::{ASKING, bash};
 
@@ -39,22 +41,33 @@ pub struct Policy {
     /// Live tool provider, consulted per call to bind execution to the offered server/search
     /// snapshot and verify that quiet MCP approval still belongs to the unchanged server.
     pub tools: std::sync::Arc<crate::tools::Tools>,
-    /// Fallback `(server_name, server_fingerprint)` pairs when `tools` has no live MCP handle.
-    pub servers: Vec<(String, String)>,
-    pub(crate) bash: Arc<Mutex<crate::bash_approval::Approvals>>,
-    /// Where a Write or Edit a rule allowed is noted, so its path is checked again before it writes.
+    pub(crate) bash: Arc<std::sync::Mutex<crate::bash_approval::Approvals>>,
+    /// Where a call a rule allowed is noted (not commands, which have `bash`), so it is checked
+    /// again before it runs: the rules may have changed meanwhile, or a path's links.
     pub folder_calls: Arc<Mutex<HashSet<String>>>,
+    /// The tools' own context, which knows Switch's settings folder: a file tool on it is refused
+    /// here, without a card. Where nobody answers, the call is declined as any other that asks.
+    pub(crate) own: Option<Arc<crate::tools::Context>>,
     /// Cached one-line ask reason per waiting call id, reused by the window without re-analyzing.
     pub reasons: Arc<Mutex<HashMap<String, String>>>,
     /// Nobody is there to ask: what would ask is declined here, in the same step, with this reason,
     /// and `declined` is told. The turn never pauses.
     pub unattended: Option<crate::config::Unattended>,
     pub declined: Box<dyn Fn(Pending) + Send + Sync>,
+    /// Told that the model's answer is whole: from here on its calls run.
+    pub answered: Box<dyn Fn() + Send + Sync>,
 }
 
 impl Policy {
     fn ask(&self, id: &str, name: &str, input: serde_json::Value) -> ApprovalDecision {
-        let Some(unattended) = &self.unattended else { return ApprovalDecision::Ask { prompt: None } };
+        let Some(unattended) = &self.unattended else {
+            let mut approvals = self.bash.held();
+            if approvals.unanswered.contains(&crate::bash_approval::unanswered_key(name, &input)) {
+                approvals.waiting.remove(id);
+                return ApprovalDecision::Deny { reason: crate::session::UNANSWERED_AGAIN.to_owned() };
+            }
+            return ApprovalDecision::Ask { prompt: None };
+        };
         let reason = (unattended.0)(name, &input);
         (self.declined)(Pending { id: id.to_owned(), name: name.to_owned(), input, mcp: None });
         ApprovalDecision::Deny { reason }
@@ -81,108 +94,18 @@ impl ToolApproval<Loaded> for Policy {
         _conversation: &Conversation,
         requests: &[&ToolRequest],
     ) -> Result<Vec<ApprovalDecision>> {
+        (self.answered)();
+        if let Some(cx) = &self.own {
+            crate::panics::point(cx.session_id(), "approval");
+        }
         if self.refuse {
             return Ok(requests.iter().map(|_| ApprovalDecision::Deny { reason: REFUSED.to_owned() }).collect());
         }
         let mut decisions = Vec::with_capacity(requests.len());
         for r in requests {
             let decision = match &r.tool_call {
-                Ok(call) if self.tools.bind_and_check_quiet(&r.id, &call.name) => ApprovalDecision::Allow,
-                Ok(call) if matches!(call.name.as_ref(), "Read" | "Grep" | "Glob") => {
-                    let input = serde_json::Value::Object(call.arguments.clone().unwrap_or_default());
-                    let reason = self.rules.read().unwrap().ask_reason(&self.cwd, Shell::here(), &call.name, &input);
-                    if reason.is_some() {
-                        self.set_reason(&r.id, reason);
-                        self.ask(&r.id, &call.name, input)
-                    } else {
-                        self.set_reason(&r.id, None);
-                        ApprovalDecision::Allow
-                    }
-                }
-                Ok(call) if ASKING.contains(&call.name.as_ref()) || call.name.starts_with(crate::mcp::PREFIX) => {
-                    let input = serde_json::Value::Object(call.arguments.clone().unwrap_or_default());
-                    // B7: snapshot rules briefly and drop the shared lock BEFORE any filesystem walk.
-                    let (rules, rev) = {
-                        let guard = self.rules.read().unwrap();
-                        (guard.clone(), self.rules.revision())
-                    };
-                    let project_ready = if rules.auto && call.name == bash::NAME && !bash::outside(&input) {
-                        let cwd = self.cwd.clone();
-                        tokio::task::spawn_blocking(move || crate::rules::project_ready_for_auto(&cwd))
-                            .await
-                            .unwrap_or(false)
-                    } else {
-                        true
-                    };
-                    let bound_mcp = if call.name.starts_with(crate::mcp::PREFIX) {
-                        self.tools.bound_mcp_current_fingerprint(&r.id)
-                    } else {
-                        None
-                    };
-                    if matches!(bound_mcp, Some(None)) {
-                        self.set_reason(&r.id, None);
-                        self.tools.release_bound_call(&r.id);
-                        decisions.push(ApprovalDecision::Deny {
-                            reason: "The MCP server for this tool changed or could not be confirmed.".into(),
-                        });
-                        continue;
-                    }
-                    let live_servers = match bound_mcp {
-                        Some(Some(pair)) => Some(vec![pair]),
-                        Some(None) => Some(Vec::new()),
-                        None => self.tools.active_server_fingerprints(),
-                    };
-                    let servers = live_servers.as_deref().unwrap_or(&self.servers);
-                    let (allowed, reason) = rules.decide_call_with_project_ready(
-                        &self.cwd,
-                        Shell::here(),
-                        &call.name,
-                        &input,
-                        servers.iter().map(|(s, fp)| (s.as_str(), fp.as_str())),
-                        project_ready,
-                    );
-                    if call.name == bash::NAME {
-                        let scope = match crate::bash_approval::Scope::new_at(&self.cwd, &rules, rev, &input) {
-                            Ok(scope) => scope,
-                            Err(reason) => {
-                                decisions.push(ApprovalDecision::Deny { reason });
-                                continue;
-                            }
-                        };
-                        let mut approvals = self.bash.lock().unwrap();
-                        approvals.ready.remove(&r.id);
-                        approvals.waiting.remove(&r.id);
-                        if scope.is_outside_in_auto() && approvals.declined_outside.contains(&scope.key()) {
-                            decisions.push(ApprovalDecision::Deny {
-                                reason: "The user already declined running this command outside the sandbox in this \
-                                         turn. Do not ask again; continue without it or explain what could not be \
-                                         done."
-                                    .to_owned(),
-                            });
-                            continue;
-                        }
-                        if allowed || (rules.auto && self.unattended.is_none() && approvals.is_remembered(&scope)) {
-                            approvals.ready.insert(r.id.clone(), crate::bash_approval::Ready::ByRule(scope));
-                            self.set_reason(&r.id, None);
-                            decisions.push(ApprovalDecision::Allow);
-                            continue;
-                        }
-                        if self.unattended.is_none() {
-                            approvals.waiting.insert(r.id.clone(), scope);
-                        }
-                    }
-                    if allowed {
-                        if call.name == "Write" || call.name == "Edit" {
-                            self.folder_calls.lock().unwrap().insert(r.id.clone());
-                        }
-                        self.set_reason(&r.id, None);
-                        ApprovalDecision::Allow
-                    } else {
-                        self.set_reason(&r.id, reason);
-                        self.ask(&r.id, &call.name, input)
-                    }
-                }
-                _ => ApprovalDecision::Allow,
+                Ok(call) => self.decide(&r.id, call).await,
+                Err(_) => ApprovalDecision::Allow,
             };
             if matches!(decision, ApprovalDecision::Deny { .. }) {
                 self.tools.release_bound_call(&r.id);
@@ -190,6 +113,139 @@ impl ToolApproval<Loaded> for Policy {
             decisions.push(decision);
         }
         Ok(decisions)
+    }
+}
+
+/// What a look at the disk finds out about one call.
+struct Found {
+    /// It names Switch's own folder: refused whatever the rules say.
+    own: Option<String>,
+    allowed: bool,
+    reason: Option<String>,
+    /// For a command: what it would run with.
+    scope: Option<Result<Scope, String>>,
+    /// The user allowed this command for the session.
+    remembered: bool,
+}
+
+impl Policy {
+    async fn decide(&self, id: &str, call: &rmcp::model::CallToolRequestParams) -> ApprovalDecision {
+        let name = call.name.to_string();
+        let reads = matches!(name.as_str(), "Read" | "Grep" | "Glob");
+        // Binds the call to the server or search service the model was offered, before anything else.
+        let quiet = self.tools.bind_and_check_quiet(id, &name);
+        let asks = ASKING.contains(&name.as_str()) || name.starts_with(crate::mcp::PREFIX);
+        if !reads && !asks {
+            return ApprovalDecision::Allow;
+        }
+        let input = serde_json::Value::Object(call.arguments.clone().unwrap_or_default());
+        if name.starts_with(crate::mcp::PREFIX) && matches!(self.tools.bound_mcp_current_fingerprint(id), Some(None)) {
+            self.set_reason(id, None);
+            return ApprovalDecision::Deny {
+                reason: "The MCP server for this tool changed or could not be confirmed.".into(),
+            };
+        }
+        let servers = self.tools.servers_for(id);
+        let found = {
+            // B7: the rules and approvals are copied, so no lock is held while the disk is looked at,
+            // and that is done off the workers: the window writes to the rules, and a network folder
+            // may not answer.
+            let (rules, rev) = {
+                let guard = self.rules.read().unwrap();
+                (guard.clone(), self.rules.revision())
+            };
+            let session = self.bash.held().session.held().clone();
+            let (cwd, attended) = (self.cwd.clone(), self.unattended.is_none());
+            let own = self.own.clone().filter(|_| attended);
+            let (name, call, input) = (name.clone(), call.clone(), input.clone());
+            crate::runtime::on_disk(move || {
+                let mut found = Found { own: None, allowed: true, reason: None, scope: None, remembered: false };
+                found.own = own.and_then(|cx| cx.refuses_own_folder(&name, call.arguments.as_ref()));
+                if found.own.is_some() || quiet {
+                    return found;
+                }
+                if reads {
+                    found.reason = rules.ask_reason(&cwd, Shell::here(), &name, &input);
+                    found.allowed = found.reason.is_none();
+                    return found;
+                }
+                let command = name == bash::NAME;
+                let project_ready =
+                    !(rules.auto && command && !bash::outside(&input)) || crate::rules::project_ready_for_auto(&cwd);
+                (found.allowed, found.reason) = rules.decide_call_with_project_ready(
+                    &cwd,
+                    Shell::here(),
+                    &name,
+                    &input,
+                    servers.iter().map(|(s, fp)| (s.as_str(), fp.as_str())),
+                    project_ready,
+                );
+                if command {
+                    let scope = Scope::new_at(&cwd, &rules, rev, &input);
+                    found.remembered = !found.allowed
+                        && rules.auto
+                        && attended
+                        && scope.as_ref().is_ok_and(|scope| session.covers(scope, &rules));
+                    found.scope = Some(scope);
+                }
+                found
+            })
+            .await
+        };
+        let found = match found {
+            Ok(found) => found,
+            Err(reason) => return ApprovalDecision::Deny { reason },
+        };
+        if let Some(reason) = found.own {
+            return ApprovalDecision::Deny { reason };
+        }
+        if quiet {
+            return ApprovalDecision::Allow;
+        }
+        let Some(scope) = found.scope else {
+            self.set_reason(id, found.reason);
+            if !found.allowed {
+                return self.ask(id, &name, input);
+            }
+            if !reads {
+                self.folder_calls.lock().unwrap().insert(id.to_owned());
+            }
+            return ApprovalDecision::Allow;
+        };
+        let scope = match scope {
+            Ok(scope) => scope,
+            Err(reason) => return ApprovalDecision::Deny { reason },
+        };
+        {
+            let mut approvals = self.bash.held();
+            if let Some(cx) = &self.own {
+                crate::panics::point(cx.session_id(), "approvals held");
+            }
+            approvals.ready.remove(id);
+            approvals.waiting.remove(id);
+            if scope.is_outside_in_auto() && approvals.declined_outside.contains(&scope.key()) {
+                return ApprovalDecision::Deny {
+                    reason: "The user already declined running this command outside the sandbox in this turn. Do not \
+                             ask again; continue without it or explain what could not be done."
+                        .to_owned(),
+                };
+            }
+            let ready = match (found.allowed, found.remembered) {
+                (true, _) => Some(Ready::ByRule(scope.clone())),
+                (_, true) => Some(Ready::ByAnswer(scope.clone())),
+                _ => None,
+            };
+            if let Some(ready) = ready {
+                approvals.ready.insert(id.to_owned(), ready);
+                self.set_reason(id, None);
+                return ApprovalDecision::Allow;
+            }
+            if self.unattended.is_none() {
+                approvals.waiting.insert(id.to_owned(), scope);
+            }
+        }
+        self.set_reason(id, found.reason);
+        self.ask(id, &name, input)
     }
 }
 
@@ -226,6 +282,7 @@ pub fn pending(conversation: &Conversation) -> Vec<Pending> {
         }
     }
     let mut out = Vec::new();
+    let mut seen = HashSet::new();
     for m in messages.iter().filter(|m| !crate::history::inherited(m)) {
         let recorded_map = m.metadata.get_operation_note("native", MCP_ASKS_NOTE);
         for c in &m.content {
@@ -233,6 +290,7 @@ pub fn pending(conversation: &Conversation) -> Vec<Pending> {
                 && let ActionRequiredData::ToolConfirmation { id, tool_name, arguments, .. } = &a.data
                 && !answered.contains(id)
                 && !responded.contains(id)
+                && seen.insert(id.clone())
             {
                 let mcp = recorded_map
                     .and_then(|v| v.get(id))
@@ -271,14 +329,15 @@ mod tests {
                 rules: rules.clone(),
                 bash: Arc::default(),
                 folder_calls: Arc::default(),
+                own: None,
                 reasons: Arc::default(),
-                servers: Vec::new(),
                 tools: Arc::new(crate::tools::Tools::reading(Arc::new(crate::tools::Context::new(
                     dir.path().to_path_buf(),
                 )))),
                 refuse: false,
                 unattended: None,
                 declined: Box::new(|_| {}),
+                answered: Box::new(|| {}),
             });
             let (entered_tx, entered_rx) = std::sync::mpsc::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -351,11 +410,12 @@ mod tests {
                 bash: Arc::default(),
                 folder_calls: Arc::default(),
                 reasons: Arc::default(),
-                servers: Vec::new(),
                 tools: tools.clone(),
                 refuse: false,
                 unattended: Some(crate::config::Unattended(Arc::new(|_, _| "headless".into()))),
                 declined: Box::new(|_| {}),
+                own: None,
+                answered: Box::new(|| {}),
             };
             let msg = oi_kit_provider_types::conversation::message::Message::assistant().with_tool_request(
                 "ws-deny",
@@ -372,5 +432,34 @@ mod tests {
             assert!(matches!(decisions.as_slice(), [ApprovalDecision::Deny { .. }]));
             assert_eq!(tools.bound_call_count(), 0, "denied call must not retain bound search/MCP references");
         });
+    }
+
+    #[test]
+    fn pending_deduplicates_duplicate_tool_confirmations_for_one_call_id() {
+        use oi_kit_provider_types::conversation::message::Message;
+
+        let args = serde_json::json!({"command": "echo hi"}).as_object().unwrap().clone();
+        let ask1 = Message::assistant().with_content(MessageContent::action_required(
+            "call-dup".to_owned(),
+            "Bash".to_owned(),
+            args.clone(),
+            None,
+        ));
+        let ask2 = Message::assistant().with_content(MessageContent::action_required(
+            "call-dup".to_owned(),
+            "Bash".to_owned(),
+            args.clone(),
+            None,
+        ));
+        let other = Message::assistant().with_content(MessageContent::action_required(
+            "call-other".to_owned(),
+            "Write".to_owned(),
+            serde_json::json!({"file_path": "a.txt", "content": "x"}).as_object().unwrap().clone(),
+            None,
+        ));
+        let conv = Conversation::new_unvalidated([Message::user().with_text("go"), ask1, ask2, other]);
+        let found = pending(&conv);
+        let ids: Vec<&str> = found.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["call-dup", "call-other"]);
     }
 }

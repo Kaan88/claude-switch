@@ -636,6 +636,7 @@ mod tests {
                 id: "a".into(),
                 name: "A".into(),
                 variants: vec![],
+                default_variant: None,
                 images: Some(false),
             }],
             ..Status::default()

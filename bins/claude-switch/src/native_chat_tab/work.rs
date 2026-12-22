@@ -240,9 +240,8 @@ mod tests {
             session: format!("ses_{id}"),
             endpoint: "gw".into(),
             model: "test-model".into(),
-            edits: false,
             effort: None,
-            auto: false,
+            mode: crate::native_chat_tab::NativeMode::Ask,
             network: false,
         });
         st.native_lives.insert(id, crate::native_chat_tab::Live::default());
@@ -402,9 +401,8 @@ mod tests {
                 session: format!("ses_{target}"),
                 endpoint: "gw".into(),
                 model: "test-model".into(),
-                edits: false,
                 effort: None,
-                auto: false,
+                mode: crate::native_chat_tab::NativeMode::Ask,
                 network: false,
             });
             st.native_lives.insert(target, crate::native_chat_tab::Live::default());
@@ -461,9 +459,8 @@ mod tests {
             session: "ses_unsent".into(),
             endpoint: "gw".into(),
             model: "m".into(),
-            edits: false,
             effort: None,
-            auto: false,
+            mode: crate::native_chat_tab::NativeMode::Ask,
             network: false,
         });
         st.native_lives.insert(id, crate::native_chat_tab::Live::default());

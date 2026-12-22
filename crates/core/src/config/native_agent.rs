@@ -84,6 +84,10 @@ pub struct Model {
     /// The effort levels the endpoint lists for it (`low` ... `max`), in its order; empty: the
     /// model picker offers none.
     pub efforts: Vec<String>,
+    /// The effort the endpoint reports as the model's own default (`default_effort` in its model
+    /// list), when it publishes one. Kept apart from an explicit choice: on "Default" no effort is
+    /// sent and the picker shows this level. `None`: the endpoint reports none (old files too).
+    pub default_effort: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -296,6 +300,12 @@ pub enum RuleKind {
     AllTools,
     /// A Write or Edit of a path that matches this glob, relative to the folder.
     Path,
+    /// A WebFetch to an exact normalized host name.
+    WebDomain,
+    /// WebSearch calls in this project.
+    WebSearch,
+    /// Write and Edit in an extra folder outside the project (canonical path, and below).
+    WriteFolder,
 }
 
 /// Filesystem folder identity for permission grants, project MCP approvals, and project memory
@@ -482,6 +492,9 @@ pub struct NativeAgent {
     pub mcp: Vec<McpServer>,
     /// OpenCode's servers were read into `mcp` once; they are not read again.
     pub mcp_imported: bool,
+    /// The notice that native tabs went over to Open: `Some(true)` while it is still to be told,
+    /// `Some(false)` once the user closed it.
+    pub open_notice: Option<bool>,
     pub mcp_allowed: Vec<AllowedMcp>,
     /// This computer's opaque id for ChatGPT sign-in (never an email or a user id); made at the
     /// first sign-in and kept, so OpenAI sees one installation.
@@ -631,7 +644,9 @@ pub(super) fn read_models(v: &Value) -> Vec<Model> {
             .collect();
         // Older settings did not distinguish the two sources. Keep any existing cap.
         let manual_window = context_window.is_some() && m["manualWindow"].as_bool().unwrap_or(true);
-        models.push(Model { id: id.to_owned(), context_window, manual_window, efforts });
+        // Absent in old files; only a level the agent knows is kept.
+        let default_effort = m["defaultEffort"].as_str().filter(|e| EFFORTS.contains(e)).map(str::to_owned);
+        models.push(Model { id: id.to_owned(), context_window, manual_window, efforts, default_effort });
     }
     models
 }
@@ -641,7 +656,8 @@ pub(super) fn models_json(models: &[Model]) -> Value {
         .iter()
         .map(|m| {
             json!({
-                "id": m.id, "contextWindow": m.context_window, "manualWindow": m.manual_window, "efforts": m.efforts
+                "id": m.id, "contextWindow": m.context_window, "manualWindow": m.manual_window, "efforts": m.efforts,
+                "defaultEffort": m.default_effort
             })
         })
         .collect()
@@ -688,6 +704,9 @@ impl NativeAgent {
                 Some("shell") => RuleKind::Shell,
                 Some("allTools") => RuleKind::AllTools,
                 Some("path") => RuleKind::Path,
+                Some("webDomain") => RuleKind::WebDomain,
+                Some("webSearch") => RuleKind::WebSearch,
+                Some("writeFolder") => RuleKind::WriteFolder,
                 _ => continue,
             };
             let Some(pattern) =
@@ -819,6 +838,7 @@ impl NativeAgent {
             auto_writable,
             mcp,
             mcp_imported: v["mcpImported"] == true,
+            open_notice: v["openNotice"].as_bool(),
             mcp_allowed,
             chatgpt_host_id,
             search,
@@ -1022,6 +1042,9 @@ impl NativeAgent {
                     RuleKind::Shell => "shell",
                     RuleKind::AllTools => "allTools",
                     RuleKind::Path => "path",
+                    RuleKind::WebDomain => "webDomain",
+                    RuleKind::WebSearch => "webSearch",
+                    RuleKind::WriteFolder => "writeFolder",
                 };
                 let mut obj = json!({"folder": r.folder, "kind": kind, "pattern": r.pattern});
                 if let Some(fid) = &r.folder_id {
@@ -1077,7 +1100,8 @@ impl NativeAgent {
         json!({
             "endpoints": endpoints, "learnedWindows": learned, "rules": rules,
             "outsideSandboxRules": outside_rules, "autoWritable": self.auto_writable, "mcp": mcp,
-            "mcpImported": self.mcp_imported, "mcpAllowed": allowed, "chatgptHostId": self.chatgpt_host_id,
+            "mcpImported": self.mcp_imported, "openNotice": self.open_notice, "mcpAllowed": allowed,
+            "chatgptHostId": self.chatgpt_host_id,
             "search": search, "searchDefault": self.search_default, "goalReviewer": self.goal_reviewer,
         })
     }
@@ -1149,6 +1173,7 @@ mod tests {
                         context_window: Some(1_000_000),
                         manual_window: true,
                         efforts: vec!["low".into(), "max".into()],
+                        default_effort: Some("high".into()),
                     }],
                     cold_minutes: Some(55),
                     provider: None,
@@ -1164,6 +1189,7 @@ mod tests {
                         context_window: None,
                         manual_window: false,
                         efforts: Vec::new(),
+                        default_effort: None,
                     }],
                     cold_minutes: None,
                     provider: None,
@@ -1204,7 +1230,13 @@ mod tests {
         assert_eq!(read.endpoints[0].cold_minutes, None, "outside 1 to 240 is unset");
         assert_eq!(
             read.endpoints[0].models,
-            vec![Model { id: "m".into(), context_window: None, manual_window: false, efforts: Vec::new() }]
+            vec![Model {
+                id: "m".into(),
+                context_window: None,
+                manual_window: false,
+                efforts: Vec::new(),
+                default_effort: None
+            }]
         );
     }
 
@@ -1309,6 +1341,33 @@ mod tests {
                     folder_id: None,
                     kind: RuleKind::Path,
                     pattern: "docs/**".into(),
+                    match_kind: CommandMatch::Prefix,
+                    fingerprint: None,
+                    disabled: false,
+                },
+                Rule {
+                    folder: Some(folder.into()),
+                    folder_id: work_id.clone(),
+                    kind: RuleKind::WebDomain,
+                    pattern: "docs.rs".into(),
+                    match_kind: CommandMatch::Prefix,
+                    fingerprint: None,
+                    disabled: false,
+                },
+                Rule {
+                    folder: Some(folder.into()),
+                    folder_id: work_id.clone(),
+                    kind: RuleKind::WebSearch,
+                    pattern: "*".into(),
+                    match_kind: CommandMatch::Prefix,
+                    fingerprint: None,
+                    disabled: false,
+                },
+                Rule {
+                    folder: Some(folder.into()),
+                    folder_id: work_id.clone(),
+                    kind: RuleKind::WriteFolder,
+                    pattern: other_dir.to_str().unwrap().into(),
                     match_kind: CommandMatch::Prefix,
                     fingerprint: None,
                     disabled: false,

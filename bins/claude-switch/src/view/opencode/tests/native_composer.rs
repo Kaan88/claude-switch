@@ -28,6 +28,7 @@ fn native_status() -> Status {
         id: "claude-sonnet-5-5".into(),
         name: "claude-sonnet-5-5".into(),
         variants: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+        default_variant: None,
         images: Some(true),
     }];
     status.panels.context.tokens = Some(12_340);
@@ -102,7 +103,7 @@ fn native_composer_shows_configured_slots_in_order_without_terminal_reserve() {
         own_commands: vec!["/review".into(), String::new(), String::new()],
         pins: Vec::new(),
         mode: NativeMode::Edits,
-        auto_available: false,
+        sandbox_available: false,
         prompt_suggestions: false,
     };
     pane.composer.native_prefs = prefs;
@@ -159,7 +160,7 @@ fn native_composer_narrow_widths_fold_into_overflow_without_overlap() {
 #[test]
 fn native_composer_effort_mode_context_details_handover_and_clear_actions() {
     let (mut pane, port) = make_native_pane(native_status());
-    pane.composer.native_prefs.auto_available = false;
+    pane.composer.native_prefs.sandbox_available = false;
     draw_at(&mut pane, 1100, 640, true);
 
     // Effort picker changes variant via Command::Model.
@@ -211,6 +212,26 @@ fn native_composer_effort_mode_context_details_handover_and_clear_actions() {
     assert!(pane.panel_is_open());
 }
 
+/// With no level chosen the bar shows the provider's own default for the model, where it is known,
+/// and never a level nobody chose.
+#[test]
+fn native_effort_shows_the_providers_default_until_a_level_is_chosen() {
+    let mut status = native_status();
+    status.model.as_mut().unwrap().variant = None;
+    let label = |status: &Status| super::super::composer::native_effort_label(status).0;
+    assert_eq!(label(&status), "default ▾");
+    status.models[0].default_variant = Some("low".into());
+    assert_eq!(label(&status), "low ▾");
+    let (mut pane, _) = make_native_pane(status.clone());
+    draw_at(&mut pane, 1100, 640, true);
+    let r = pane.composer.hit_rect(ToolbarHit::Effort).unwrap();
+    let _ = pane.pointer_press(r.cx(), r.cy(), Button::Left, 1, Mods::default(), Instant::now());
+    draw_at(&mut pane, 1100, 640, true);
+    assert_eq!(pane.composer.picker_row(0).1, "Default (low)");
+    status.model.as_mut().unwrap().variant = Some("max".into());
+    assert_eq!(label(&status), "max ▾");
+}
+
 #[test]
 fn native_slash_pins_sort_first_and_star_toggles_pin() {
     let mut status = native_status();
@@ -247,9 +268,8 @@ fn native_clear_asks_before_stopping_work_and_starts_fresh_session() {
         session: "sess-old".into(),
         endpoint: "Demo".into(),
         model: "claude-sonnet-5-5".into(),
-        edits: false,
         effort: Some("medium".into()),
-        auto: false,
+        mode: NativeMode::Ask,
         network: false,
     };
     st.config.native_agent.endpoints.push(claude_switch_core::config::Endpoint {
@@ -301,21 +321,21 @@ fn native_clear_asks_before_stopping_work_and_starts_fresh_session() {
     assert_eq!(after.model, "claude-sonnet-5-5");
     assert_eq!(after.effort.as_deref(), Some("medium"));
 
-    // Mode switching updates native_mode and folder AllTools rules.
-    assert_eq!(st.native_mode(st.tabs.get(id).unwrap()), NativeMode::Ask);
-    st.set_native_mode(id, NativeMode::Edits);
-    assert_eq!(st.native_mode(st.tabs.get(id).unwrap()), NativeMode::Edits);
-    st.set_native_mode(id, NativeMode::AllTools);
-    assert_eq!(st.native_mode(st.tabs.get(id).unwrap()), NativeMode::AllTools);
-    assert!(st.native_all_tools_in(&dir));
+    // The fresh conversation keeps the tab's mode, which the bar shows and changes.
+    assert_eq!(after.mode, NativeMode::Ask);
+    let shown = |st: &crate::state::AppState| st.native_composer_prefs(st.tabs.get(id).unwrap()).mode;
+    for mode in [NativeMode::Edits, NativeMode::Open] {
+        st.set_native_mode(id, mode);
+        assert_eq!((shown(&st), st.tabs.get(id).unwrap().native.as_ref().unwrap().mode), (mode, mode));
+    }
+    assert!(st.config.native_agent.rules.is_empty(), "a mode is no saved rule: {:?}", st.config.native_agent.rules);
     let rules = st.native_rules(&dir, st.tabs.get(id).unwrap().native.as_ref().unwrap());
-    assert!(rules.all_tools);
+    assert!(rules.open && !rules.all_tools);
     assert!(rules.allows(&dir, claude_switch_agent::command_safety::Shell::Bash, "WebFetch", &serde_json::Value::Null));
     st.set_native_mode(id, NativeMode::Ask);
-    assert_eq!(st.native_mode(st.tabs.get(id).unwrap()), NativeMode::Ask);
-    assert!(!st.native_all_tools_in(&dir));
+    assert_eq!(shown(&st), NativeMode::Ask);
     let rules = st.native_rules(&dir, st.tabs.get(id).unwrap().native.as_ref().unwrap());
-    assert!(!rules.all_tools);
+    assert!(!rules.open);
     assert!(!rules.allows(
         &dir,
         claude_switch_agent::command_safety::Shell::Bash,
@@ -330,7 +350,7 @@ fn native_clear_asks_before_stopping_work_and_starts_fresh_session() {
 
 #[test]
 fn native_mode_button_opens_mains_tab_mode_menu() {
-    use crate::native_chat_tab::{NATIVE_ALL_TOOLS, NATIVE_AUTO, NATIVE_EDITS};
+    use crate::native_chat_tab::{NATIVE_ALL_TOOLS, NATIVE_ASK, NATIVE_AUTO, NATIVE_EDITS, NATIVE_OPEN};
 
     let mut st = crate::state::AppState::new(crate::source::Source::Demo, Some(true), Default::default());
     let dir = crate::testing::Scratch::created("cs-native-mode-menu");
@@ -355,9 +375,8 @@ fn native_mode_button_opens_mains_tab_mode_menu() {
         session: "sess-mode".into(),
         endpoint: "Demo".into(),
         model: "claude-sonnet-5-5".into(),
-        edits: false,
         effort: None,
-        auto: false,
+        mode: NativeMode::Ask,
         network: false,
     });
     tab.opencode_chat = Some(Box::new(pane));
@@ -367,20 +386,16 @@ fn native_mode_button_opens_mains_tab_mode_menu() {
     // wording, notes, and row IDs as the tab context menu's permission section.
     let mode_items = st.native_mode_menu_items(id);
     let tab_items = st.native_tab_menu_items(id);
-    let start = tab_items.iter().position(|i| i.id == NATIVE_EDITS).expect("NATIVE_EDITS in tab menu");
+    let start = tab_items.iter().position(|i| i.id == NATIVE_ASK).expect("NATIVE_ASK in tab menu");
     let tab_slice = &tab_items[start..start + mode_items.len()];
     assert_eq!(
         mode_items.iter().map(|i| (i.id, i.label.as_str(), i.enabled, i.checked)).collect::<Vec<_>>(),
         tab_slice.iter().map(|i| (i.id, i.label.as_str(), i.enabled, i.checked)).collect::<Vec<_>>(),
         "Mode button menu must match main's tab menu wording, state, and row IDs exactly"
     );
-    assert!(mode_items.iter().any(|i| i.id == NATIVE_EDITS && i.label == "Allow edits in this folder without asking"));
-    assert!(
-        mode_items
-            .iter()
-            .any(|i| i.id == NATIVE_ALL_TOOLS && i.label == "Allow all tools in this folder without asking")
-    );
-    assert!(mode_items.iter().any(|i| i.id == NATIVE_AUTO));
+    let ids = [NATIVE_ASK, NATIVE_EDITS, NATIVE_OPEN, NATIVE_AUTO, NATIVE_ALL_TOOLS];
+    let rows: Vec<u32> = mode_items.iter().map(|i| i.id).filter(|i| ids.contains(i)).collect();
+    assert_eq!(rows, [NATIVE_ASK, NATIVE_EDITS, NATIVE_OPEN, NATIVE_AUTO], "the four modes and no old switch");
     #[cfg(windows)]
     {
         let auto_row = mode_items.iter().find(|i| i.id == NATIVE_AUTO).unwrap();
@@ -388,26 +403,25 @@ fn native_mode_button_opens_mains_tab_mode_menu() {
     }
 
     st.open_native_mode_menu(id, mdshared_ui::gfx::Rect::new(x as f32, y as f32, w as f32, h as f32));
-    assert!(matches!(st.menu, Some((crate::state::MenuKind::Tab(tid), _)) if tid == id));
+    let Some((crate::state::MenuKind::Tab(tid), menu)) = &st.menu else { panic!("no mode menu") };
+    assert_eq!(*tid, id);
+    assert!(!menu.items[0].separator_before, "no line above the menu's first row");
 
-    // Selecting rows from that MenuKind::Tab(id) menu toggles edits and all-tools through main's
-    // own tab_menu_chosen path.
+    // Each row of it sets the tab's one mode, and exactly that one is checked.
     let now = Instant::now();
-    st.tab_menu_chosen(now, id, NATIVE_EDITS);
-    assert_eq!(st.native_mode(st.tabs.get(id).unwrap()), NativeMode::Edits);
-    st.tab_menu_chosen(now, id, NATIVE_ALL_TOOLS);
-    assert_eq!(st.native_mode(st.tabs.get(id).unwrap()), NativeMode::AllTools);
-    assert!(st.native_all_tools_in(&dir));
-    st.tab_menu_chosen(now, id, NATIVE_ALL_TOOLS);
-    assert_eq!(st.native_mode(st.tabs.get(id).unwrap()), NativeMode::Edits);
-    st.tab_menu_chosen(now, id, NATIVE_EDITS);
-    assert_eq!(st.native_mode(st.tabs.get(id).unwrap()), NativeMode::Ask);
+    for (row, mode) in
+        [(NATIVE_EDITS, NativeMode::Edits), (NATIVE_OPEN, NativeMode::Open), (NATIVE_ASK, NativeMode::Ask)]
+    {
+        st.tab_menu_chosen(now, id, row);
+        assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().mode, mode);
+        let checked: Vec<u32> = st.native_mode_menu_items(id).iter().filter(|i| i.checked).map(|i| i.id).collect();
+        assert_eq!(checked, [row]);
+    }
 }
 
 #[test]
-fn permissions_slash_args_match_mains_independent_mode_menu_and_preserve_auto() {
-    // Enable sandbox availability in this test so live `rules.auto` reflects the tab's Auto
-    // switch even on Windows where `WINDOWS_AUTO_MODE_APPROVED` remains false.
+fn permissions_command_sets_the_tabs_one_mode_and_the_newest_choice_wins() {
+    // The sandbox counts as available here, also on Windows, where it stays locked.
     let _sb = claude_switch_agent::sandbox::testing::SandboxOverride::availability(
         claude_switch_agent::sandbox::Availability::Ready,
     );
@@ -422,60 +436,37 @@ fn permissions_slash_args_match_mains_independent_mode_menu_and_preserve_auto() 
         session: "sess-b1".into(),
         endpoint: "Demo".into(),
         model: "claude-sonnet-5-5".into(),
-        edits: false,
         effort: None,
-        auto: true,
+        mode: NativeMode::Sandbox,
         network: true,
     });
     st.tabs.active = Some(id);
 
-    // Granting All tools or Edits while Auto is on must NEVER turn Auto off.
-    st.set_native_mode(id, NativeMode::AllTools);
-    {
+    let state = |st: &crate::state::AppState| {
         let native = st.tabs.get(id).unwrap().native.as_ref().unwrap();
-        assert!(native.auto, "/permissions all must not turn off Auto mode");
-        assert!(native.network, "/permissions all must preserve network setting while Auto stays on");
-        assert!(st.native_all_tools_in(&dir), "/permissions all must save the folder AllTools rule");
         let rules = st.native_rules(&dir, native);
-        assert!(rules.auto && rules.all_tools, "live rules must keep Auto sandbox alongside AllTools");
-    }
+        assert!(!rules.all_tools && st.config.native_agent.rules.is_empty(), "a mode saves no rule");
+        (native.mode, native.network, (rules.auto, rules.edits, rules.open))
+    };
+    assert_eq!(state(&st), (NativeMode::Sandbox, true, (true, false, false)));
+    // Another mode takes the sandbox's place, its network access included.
+    st.set_native_mode(id, NativeMode::Open);
+    assert_eq!(state(&st), (NativeMode::Open, false, (false, false, true)));
     st.set_native_mode(id, NativeMode::Edits);
-    {
-        let native = st.tabs.get(id).unwrap().native.as_ref().unwrap();
-        assert!(native.auto, "/permissions edits must not turn off Auto mode");
-        assert!(native.edits, "/permissions edits must turn Edits on");
-        assert!(st.native_all_tools_in(&dir), "/permissions edits must keep existing AllTools grant");
-    }
+    assert_eq!(state(&st), (NativeMode::Edits, false, (false, true, false)));
 
-    // Starting from AllTools on and Auto off, requesting Auto starts preflight and must NOT strip
-    // AllTools before preflight completes.
-    st.toggle_native_auto(id);
-    assert!(!st.tabs.get(id).unwrap().native.as_ref().unwrap().auto);
-    assert!(st.native_all_tools_in(&dir));
+    // The sandbox comes on after its check; until then the tab stays as it was.
     let gen_before = st.native_page.auto_check_generation;
-    st.set_native_mode(id, NativeMode::Auto);
-    assert!(st.native_all_tools_in(&dir), "/permissions auto must not drop AllTools before preflight succeeds");
-    assert!(st.native_page.auto_check.is_some(), "/permissions auto must start async Auto preflight");
+    st.set_native_mode(id, NativeMode::Sandbox);
+    assert_eq!(state(&st).0, NativeMode::Edits);
+    assert!(st.native_page.auto_check.is_some(), "the check runs");
 
-    // A pending Auto check is invalidated when the user chooses Ask.
-    st.set_native_mode(id, NativeMode::Ask);
-    assert!(st.native_page.auto_check.is_none(), "/permissions ask must cancel pending Auto check");
-    assert_ne!(
-        st.native_page.auto_check_generation, gen_before,
-        "/permissions ask must bump auto_check_generation to invalidate in-flight preflight"
-    );
-    let native = st.tabs.get(id).unwrap().native.as_ref().unwrap();
-    assert!(!native.auto && !native.edits && !st.native_all_tools_in(&dir));
-
-    // Without a folder, All tools is ineligible (matching NATIVE_ALL_TOOLS in the menu) while
-    // Edits stays eligible (matching NATIVE_EDITS in the menu).
-    st.tabs.get_mut(id).unwrap().folder = None;
-    st.set_native_mode(id, NativeMode::AllTools);
-    assert!(!st.native_all_tools_in(&dir));
+    // A mode picked meanwhile wins over the check, also the one the tab has.
     st.set_native_mode(id, NativeMode::Edits);
-    assert!(st.tabs.get(id).unwrap().native.as_ref().unwrap().edits);
+    assert!(st.native_page.auto_check.is_none(), "the check is dropped");
+    assert_ne!(st.native_page.auto_check_generation, gen_before, "one that ends late is not heard");
+    assert_eq!(state(&st).0, NativeMode::Edits);
 }
-
 fn prompt_item(
     offset: u64,
     text: &str,
@@ -601,6 +592,7 @@ fn native_slash_commands_with_args_choices_validation_and_attachments() {
         id: "claude-opus-5-5".into(),
         name: "claude-opus-5-5".into(),
         variants: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+        default_variant: None,
         images: Some(true),
     });
     status.commands = vec![
@@ -643,7 +635,16 @@ fn native_slash_commands_with_args_choices_validation_and_attachments() {
     assert!(matches!(ev, Some(PaneEvent::OpenModeMenu(_))), "expected OpenModeMenu from /permissions, got {ev:?}");
     assert_eq!(pane.composer.picker_kind(), None);
     assert_eq!(send_line(&mut pane, "/permissions edits"), Some(PaneEvent::PickMode(NativeMode::Edits)));
-    assert_eq!(send_line(&mut pane, "/permissions all"), Some(PaneEvent::PickMode(NativeMode::AllTools)));
+    for (arg, mode) in [
+        ("ask", NativeMode::Ask),
+        ("open", NativeMode::Open),
+        ("sandbox", NativeMode::Sandbox),
+        // What the command took before the tab had one mode.
+        ("all", NativeMode::Open),
+        ("auto", NativeMode::Sandbox),
+    ] {
+        assert_eq!(send_line(&mut pane, &format!("/permissions {arg}")), Some(PaneEvent::PickMode(mode)), "{arg}");
+    }
     let _ = send_line(&mut pane, "/permissions invalid");
     assert!(pane.composer.limit_notice().unwrap().contains("Unknown permission mode"));
     assert!(port.take_commands().is_empty());
@@ -1262,6 +1263,120 @@ fn native_next_prompt_suggestion_follows_setting_and_tab_accepts_without_sending
     assert!(cleared, "turning prompt_suggestions off clears status.next_prompt");
 }
 
+/// The bar's menus, the recall popup, attachments and paste cards, light and dark, at a normal and a
+/// narrow width: each stays inside the window. Written as pictures into `CS_NATIVE_COMPOSER_SHOTS`.
+#[test]
+fn native_composer_popups_fit_and_can_be_drawn() {
+    let dir = std::env::var_os("CS_NATIVE_COMPOSER_SHOTS").map(PathBuf::from);
+    if let Some(d) = &dir {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let files = crate::testing::Scratch::created("cs-native-composer-shots");
+    let (zip, notes, png) = (files.join("archive.zip"), files.join("my notes.txt"), files.join("photo.png"));
+    std::fs::write(&zip, b"zip").unwrap();
+    std::fs::write(&notes, b"notes").unwrap();
+    std::fs::write(&png, crate::view::chat::clipboard::Picture::sample_png(64).to_png().unwrap()).unwrap();
+    let talk = || {
+        let mut status = native_status();
+        status.session = Some("sess-shot".into());
+        let (mut pane, port) = make_native_pane(status);
+        port.push(Update::Items {
+            reset: true,
+            upsert: vec![
+                prompt_item(10, "Fix the push bug", false),
+                prompt_item(20, "Run the tests", false),
+                prompt_item(30, "Push tags to the remote", false),
+            ],
+            remove: Vec::new(),
+            message_ids: Default::default(),
+        });
+        pane.drain();
+        pane
+    };
+    let now = Instant::now();
+    for (width, w) in [("normal", 1100_u32), ("narrow", 480)] {
+        for (theme, dark) in [("light", false), ("dark", true)] {
+            let h = 640_u32;
+            let pal = if dark { dark_pal() } else { light_pal() };
+            let win = Rect::new(0.0, 0.0, w as f32, h as f32);
+            let inside = |r: Rect| r.x >= 0.0 && r.y >= 0.0 && r.right() <= win.w && r.bottom() <= win.h;
+            let shot = |pane: &mut OpenCodePane, name: &str, menu: Option<&mut mdshared_ui::menu::Menu<u32>>| {
+                let mut gfx = Gfx::new();
+                let mut bmp = Bitmap::new(w, h);
+                let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                pane.draw(&mut p, &pal, win, now, false, true);
+                if let Some(menu) = menu {
+                    menu.draw(&mut p, &pal, win.w, win.h);
+                }
+                if let Some(d) = &dir {
+                    bmp.write_png(&d.join(format!("{name}-{width}-{theme}.png"))).unwrap();
+                }
+            };
+
+            // The Mode menu as the window opens it, at the button (in the overflow menu when narrow).
+            let mut pane = talk();
+            shot(&mut pane, "bar", None);
+            let button = pane.composer.hit_rect(ToolbarHit::Mode).or(pane.composer.hit_rect(ToolbarHit::Overflow));
+            let mut st = crate::state::AppState::new(crate::source::Source::Demo, Some(dark), Default::default());
+            let t = crate::tabs::NewTab { label: "Native".into(), color: [0; 3], session: None, account: None };
+            let id = st.tabs.open(t, crate::term::Term::empty((10, 10)));
+            st.tabs.get_mut(id).unwrap().native = Some(crate::native_chat_tab::NativeTab {
+                scheduled: None,
+                session: "sess-shot".into(),
+                endpoint: "gw".into(),
+                model: "claude-sonnet-5-5".into(),
+                effort: None,
+                mode: NativeMode::Open,
+                network: false,
+            });
+            st.open_native_mode_menu(id, button.expect("Mode or the overflow button"));
+            let (_, mut menu) = st.menu.take().unwrap();
+            shot(&mut pane, "mode-menu", Some(&mut menu));
+
+            // The effort menu, or what the narrow bar folds away.
+            let open = if width == "normal" { ToolbarHit::Effort } else { ToolbarHit::Overflow };
+            let r = pane.composer.hit_rect(open).unwrap();
+            let _ = pane.pointer_press(r.cx(), r.cy(), Button::Left, 1, Mods::default(), now);
+            shot(&mut pane, if width == "normal" { "effort-menu" } else { "overflow-menu" }, None);
+            assert!(inside(pane.composer.picker_row(0).0), "{width}: the first row is in the window");
+
+            let mut pane = talk();
+            shot(&mut pane, "bar", None);
+            pane.text("/", now);
+            assert!(pane.composer.slash_open());
+            shot(&mut pane, "slash-menu", None);
+            let mut pane = talk();
+            shot(&mut pane, "bar", None);
+            pane.text("/permissions ", now);
+            shot(&mut pane, "slash-permissions", None);
+
+            let mut pane = talk();
+            shot(&mut pane, "bar", None);
+            pane.key(Some(&KeyName::Char('r')), Mods { ctrl: true, ..Mods::default() }, None, false, now);
+            shot(&mut pane, "recall", None);
+            assert!(inside(pane.composer.history_bounds()), "{width}: the recall popup is in the window");
+
+            // A picture, two files and a pasted block wait in the box.
+            let mut pane = talk();
+            crate::opencode_chat_tab::ChatPane::attach_pictures(&mut pane, &[png.clone(), zip.clone(), notes.clone()]);
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            while pane.composer.picture_issue().is_some() {
+                pane.drain();
+                assert!(Instant::now() < deadline, "the picture loads");
+                std::thread::yield_now();
+            }
+            pane.text("What failed here?\n", now);
+            let _ = pane.paste("line 1\nline 2\nline 3\nline 4\nline 5\nline 6\n", None, now);
+            shot(&mut pane, "attachments", None);
+            for hit in [ToolbarHit::Send, ToolbarHit::Attach] {
+                if let Some(r) = pane.composer.hit_rect(hit) {
+                    assert!(inside(r), "{width}: the bar stays in the window with attachments");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn native_composer_offscreen_screenshots() {
     let dir = std::env::var_os("CS_NATIVE_COMPOSER_SHOTS").map(PathBuf::from);
@@ -1361,6 +1476,7 @@ fn duplicate_model_ids_across_endpoints_require_disambiguation_and_chips_carry_e
             id: "shared-sonnet".into(),
             name: "shared-sonnet".into(),
             variants: vec!["low".into(), "high".into()],
+            default_variant: None,
             images: Some(true),
         },
         ModelInfo {
@@ -1368,6 +1484,7 @@ fn duplicate_model_ids_across_endpoints_require_disambiguation_and_chips_carry_e
             id: "shared-sonnet".into(),
             name: "shared-sonnet".into(),
             variants: vec!["high".into()],
+            default_variant: None,
             images: Some(true),
         },
     ];
@@ -1878,8 +1995,7 @@ fn native_clear_warns_on_attachments_pending_pictures_unfinished_answers_and_rec
         effort: Some("medium".into()),
         session: "sess-fresh".into(),
         scheduled: None,
-        edits: false,
-        auto: false,
+        mode: NativeMode::Ask,
         network: false,
     });
     tab.opencode_chat = Some(Box::new(pane));

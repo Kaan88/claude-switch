@@ -300,6 +300,28 @@ fn updating_mcp_servers_applies_on_next_request_and_keeps_unchanged_list_stable(
     assert_eq!(model.model_requests()[5].json()["tools"].to_string(), r0);
 }
 
+/// The check just before a call runs reads the servers of now, as the first check does: a rule for
+/// a server that was added while the tab was open runs its tool, without a card or a refusal.
+#[test]
+fn a_rule_for_a_server_added_to_an_open_session_runs_its_tool() {
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&["t1"], &[], Tokens::default()),
+        fake::anthropic_turn(&[], &[Call("m1", "mcp__fake__echo", json!({"text": "live"}))], Tokens::default()),
+        fake::anthropic_turn(&["t2"], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, vec![]);
+    s.send("one");
+    settle(&s, &wake);
+    let added = fake_server("fake");
+    s.rules().write().unwrap().mcp_tools.push(("fake/echo".into(), added.fingerprint()));
+    assert!(s.update_mcp(vec![added]));
+    s.send("two");
+    let events = settle(&s, &wake);
+    assert!(!events.iter().any(|e| matches!(e, Event::Ask { .. })), "{events:?}");
+    let after = model.model_requests()[2].json()["messages"].to_string();
+    assert!(after.contains("echo: live"), "{after}");
+}
+
 #[test]
 fn restored_mcp_permission_card_approves_and_runs_tool_exactly_once() {
     let dir = std::env::temp_dir().join(format!("cs-mcp-restore-ok-{}", uuid::Uuid::new_v4()));

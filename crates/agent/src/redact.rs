@@ -19,7 +19,7 @@ const GONE: &str = "[key removed]";
 
 /// Keys and raw logs witnessed by this live session, including across model changes.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct CommandOutput(std::sync::Arc<std::sync::Mutex<CommandOutputState>>);
+pub(crate) struct CommandOutput(std::sync::Arc<crate::panics::Mutex<CommandOutputState>>);
 
 #[derive(Debug, Default)]
 struct CommandOutputState {

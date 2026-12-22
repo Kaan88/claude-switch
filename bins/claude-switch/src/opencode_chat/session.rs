@@ -2416,7 +2416,8 @@ impl Chat {
 
     fn retry_session_metadata(&mut self, now: Instant) {
         self.notice = Some(SESSION_METADATA_RETRY.to_owned());
-        self.session_metadata_retry_at = Some(now + SESSION_METADATA_RETRY_DELAY);
+        // SESSION_METADATA_RETRY_DELAY in the app, where the unit is half a second.
+        self.session_metadata_retry_at = Some(now + self.read_retry_unit * 4);
     }
 
     fn clear_metadata_notice(&mut self) {
@@ -2994,6 +2995,8 @@ impl Chat {
             Command::StartServer => {
                 effects.push(Effect::StartServer);
             }
+            // Its server's cards wait for ever.
+            Command::AsksShown | Command::KeepAsks => {}
             Command::RefreshDiff => {
                 if self.connected && self.session.is_some() {
                     let actions = PanelActions { fetch_diff: true, ..PanelActions::default() };
@@ -3700,6 +3703,7 @@ impl Chat {
             models: self.models.clone(),
             commands: self.actions.commands.clone(),
             native_limit: None,
+            ask_deadlines: Vec::new(),
             native_goal: None,
             next_prompt: None,
             native_switch_waiting: false,

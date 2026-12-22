@@ -589,6 +589,7 @@ impl OpenCodePane {
                         self.asks.suspend();
                     } else {
                         self.asks.update_requests(&st.asks, &st.request_lists);
+                        self.asks.set_deadlines(&st.ask_deadlines);
                     }
                     if self.revert.boundary_changed(st.revert.as_ref()) {
                         self.revert.close();
@@ -1106,6 +1107,10 @@ impl OpenCodePane {
     pub fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect, now: Instant, motion: bool, focused: bool) {
         self.scale = p.scale;
         self.window_focused = focused;
+        // Every touch of a card draws, and so does the tab's first showing.
+        if let Some(command) = self.asks.time_command(now) {
+            let _ = self.port.send(command);
+        }
         let motion = motion && focused;
         self.anim.begin_frame(now);
         self.anim.set_system_reduced(!motion);

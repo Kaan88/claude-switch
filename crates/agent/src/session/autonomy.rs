@@ -148,7 +148,13 @@ pub struct Review(Arc<Calls>, std::sync::Weak<Inner>);
 impl Review {
     /// Record usage even when the goal is edited while its review runs.
     pub fn complete(&self, config: &crate::Config, system: &str, prompt: &str) -> Result<String, String> {
+        crate::panics::caught_now(|| self.ask(config, system, prompt))
+            .unwrap_or_else(|_| Err(crate::panics::SIDE.into()))
+    }
+
+    fn ask(&self, config: &crate::Config, system: &str, prompt: &str) -> Result<String, String> {
         let inner = self.1.upgrade().ok_or("The tab was closed.")?;
+        crate::panics::point(&inner.id, "review");
         let mut own = inner.own_config()?;
         if config.endpoint_name != own.endpoint_name || config.base_url != own.base_url || config.format != own.format {
             return Err("Choose a reviewer on the tab’s endpoint.".into());

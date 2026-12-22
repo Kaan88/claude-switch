@@ -555,7 +555,7 @@ impl Conversation {
             steps.push(Step { kind, title: job.title.clone(), started: job.started });
         }
         steps.sort_by_key(|s| std::cmp::Reverse(s.started));
-        Activity { writing: steps.is_empty() && writing.unwrap_or(false), steps }
+        Activity { writing: steps.is_empty() && writing.unwrap_or(false), steps, waits: Vec::new() }
     }
     pub(crate) fn messages(&self) -> &[StoredMessage] {
         &self.messages

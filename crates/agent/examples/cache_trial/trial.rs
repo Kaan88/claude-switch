@@ -318,7 +318,7 @@ fn one(
 
 fn config(o: &Options, folder: &Path, spent: &Arc<Mutex<Spent>>) -> Config {
     let mut c = Config::new(o.format, o.base_url.clone(), o.key.clone(), o.model.clone());
-    c.effort = o.effort;
+    c.effort = Some(o.effort);
     c.cwd = folder.to_path_buf();
     c.claude_home = None;
     // One model call a turn: a call for a tool ends the trial below, whatever the model goes on to.

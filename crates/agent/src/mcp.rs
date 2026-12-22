@@ -9,8 +9,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use oi_kit_agent::action_required_manager::ActionRequiredManager;
@@ -20,7 +20,8 @@ use oi_kit_agent::mcp::client::{
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 use tokio_util::sync::CancellationToken;
 
-use crate::tools::bash::tree::Tree;
+use crate::panics::Mutex;
+use crate::tools::bash::{Pipes, create_apart, tree::Tree};
 use crate::tools::shells::{CALL_MOVED_LIMIT, MOVED, Shells, WILL_HEAR};
 
 /// The prefix of every MCP tool's name.
@@ -545,11 +546,6 @@ impl Mcp {
         Self::offered_tools(&snap, offered)
     }
 
-    /// The session names of the tools that run without asking.
-    pub fn quiet_names(specs: &[ServerSpec]) -> Vec<String> {
-        specs.iter().flat_map(|s| s.quiet.iter().map(move |t| format!("{PREFIX}{}__{t}", clean(&s.name)))).collect()
-    }
-
     /// Calls `exact_tool` (the tool's own name on the server) bound to a specific
     /// [`OfferedServer`] from the inference that requested it (or from a restored permission card
     /// matched by exact `(server, fingerprint)` before discovery), using its exact generation and
@@ -645,7 +641,7 @@ impl Mcp {
                         &format!("{call_id}-wait"),
                         None,
                     );
-                    let answer = async move { crate::news::answer_text(&answer.await) };
+                    let answer = told(async move { crate::news::answer_text(&answer.await) });
                     let id = shells.add_call(call_id, (server, RESULT.into(), wait), connection, cancel, |_| answer);
                     result.content.push(ContentBlock::text(format!(
                         "In this session you need not wait for the job with `result`: that {MOVED}{id}. {WILL_HEAR}"
@@ -660,23 +656,25 @@ impl Mcp {
                 // one that answered in time does.
                 let after = (jobs && tool == "run").then(|| (client, self.cwd.clone(), call_id.to_owned()));
                 let ledger = Arc::downgrade(shells);
-                let id = shells.add_call(call_id, (server, tool, input), connection, cancel, move |work| async move {
-                    let (text, is_error) = crate::news::answer_text(&answer.await);
-                    let Some((client, cwd, call_id)) = after else { return (text, is_error) };
-                    let Some(job) = (!is_error).then(|| crate::news::started_job(&text)).flatten() else {
-                        return (text, is_error);
-                    };
-                    let wait = serde_json::json!({"job": job});
-                    work.set_waiting(&ledger, RESULT, wait.clone());
-                    let (answer, _token) = start_call(
-                        client,
-                        RESULT.into(),
-                        wait.as_object().cloned(),
-                        &format!("{call_id}-wait"),
-                        work.cancel_token(),
-                        &cwd,
-                    );
-                    crate::news::answer_text(&answer.await)
+                let id = shells.add_call(call_id, (server, tool, input), connection, cancel, move |work| {
+                    told(async move {
+                        let (text, is_error) = crate::news::answer_text(&answer.await);
+                        let Some((client, cwd, call_id)) = after else { return (text, is_error) };
+                        let Some(job) = (!is_error).then(|| crate::news::started_job(&text)).flatten() else {
+                            return (text, is_error);
+                        };
+                        let wait = serde_json::json!({"job": job});
+                        work.set_waiting(&ledger, RESULT, wait.clone());
+                        let (answer, _token) = start_call(
+                            client,
+                            RESULT.into(),
+                            wait.as_object().cloned(),
+                            &format!("{call_id}-wait"),
+                            work.cancel_token(),
+                            &cwd,
+                        );
+                        crate::news::answer_text(&answer.await)
+                    })
                 });
                 CallToolResult::success(vec![ContentBlock::text(format!(
                     "The server has not answered yet, and the call {MOVED}{id}. It goes on there: do not make it \
@@ -701,6 +699,12 @@ impl Mcp {
     ) -> (futures::future::BoxFuture<'static, CallToolResult>, CancellationToken) {
         start_call(client, tool, arguments, call_id, parent, &self.cwd)
     }
+}
+
+/// The answer of a call that goes on in the background. One that panics ends with an error like any
+/// other, or its work would stay listed as running and the model would wait for it.
+async fn told(answer: impl Future<Output = (String, bool)>) -> (String, bool) {
+    crate::panics::caught(answer).await.unwrap_or_else(|fault| (fault.told(crate::panics::CALL), true))
 }
 
 /// A call under way, and what cancels it: a child of `parent` when background work owns it, so
@@ -731,6 +735,7 @@ fn start_call(
                 }
             },
         };
+        crate::panics::point(&client.session, "call");
         match result {
             Ok(mut result) => {
                 embedded_pictures(&mut result);
@@ -766,6 +771,18 @@ fn embedded_pictures(result: &mut CallToolResult) {
     }
 }
 
+/// Starts a server, on a thread that never ends (`create_apart`): the system ties the death signal
+/// `transport` asks for on Linux to the thread, not to the process. When the caller gives up on it,
+/// the server ends as it is dropped.
+async fn start(command: std::process::Command) -> std::io::Result<(ReapedTree, Pipes)> {
+    let (made, arrives) = tokio::sync::oneshot::channel();
+    create_apart(command, false, move |created| {
+        let _ = made.send(created);
+    })?;
+    let created = arrives.await.map_err(|_| std::io::Error::other("its start failed"))??;
+    created.resume().map(|(tree, pipes)| (ReapedTree::new(tree), pipes))
+}
+
 async fn transport(
     spec: &ServerSpec,
     cwd: &std::path::Path,
@@ -774,12 +791,12 @@ async fn transport(
 ) -> Result<Arc<Connection>, String> {
     let mut command = std::process::Command::new(&spec.command);
     command.args(&spec.args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    if !cwd.is_dir() {
+    let folder = cwd.to_path_buf();
+    // Off the worker: a network folder may not answer, and the caller's time limit must still hold.
+    if !tokio::task::spawn_blocking(move || folder.is_dir()).await.unwrap_or(false) {
         return Err("The working folder is unavailable.".into());
     }
-    {
-        command.current_dir(cwd);
-    }
+    command.current_dir(cwd);
     for key in env_remove {
         command.env_remove(key);
     }
@@ -787,7 +804,9 @@ async fn transport(
     command.envs(env);
     #[cfg(target_os = "linux")]
     // SAFETY: one system call between the fork and the program. It asks for SIGTERM when the thread
-    // that starts the server ends, which is one of the runtime's workers: they last as the process.
+    // that starts the server ends, so that is one that lasts as long as this program (`start`):
+    // a worker of the runtime may end earlier (`runtime::waiting`). It is what ends the servers of
+    // a window that was killed: `orphans` is on in the headless binary only.
     unsafe {
         use std::os::unix::process::CommandExt as _;
         command.pre_exec(|| {
@@ -797,15 +816,14 @@ async fn transport(
     }
     // Started here, not by oi-kit, so that one owner holds the process from its start to its end
     // also when it fails to answer or dies early.
-    let (process, pipes) = Tree::spawn(command, false).map_err(|e| e.to_string())?;
-    let process = ReapedTree::new(process);
+    let (process, pipes) = start(command).await.map_err(|e| e.to_string())?;
     let (Some(stdin), Some(stdout), Some(stderr)) = (pipes.stdin, pipes.stdout, pipes.stderr) else {
         return Err("its pipes could not be opened".into());
     };
     let said = last_words(stderr);
-    let pipes = || -> std::io::Result<_> {
-        Ok((tokio::process::ChildStdout::from_std(stdout)?, tokio::process::ChildStdin::from_std(stdin)?))
-    };
+    // A write uses a blocking thread only while it is under way; the read never ends before the
+    // server does (`output`).
+    let pipes = || -> std::io::Result<_> { Ok((output(stdout)?, tokio::process::ChildStdin::from_std(stdin)?)) };
     let pipes = pipes().map_err(|e| e.to_string())?;
     let ctx = ConnectContext {
         // Beyond every limit of ours: a call in the background may go on that long.
@@ -890,6 +908,53 @@ fn ordered(tool: &mut Tool) {
     }
 }
 
+#[cfg(not(windows))]
+fn output(stdout: std::process::ChildStdout) -> std::io::Result<tokio::process::ChildStdout> {
+    tokio::process::ChildStdout::from_std(stdout)
+}
+
+/// How many threads read a server's output now.
+#[cfg(windows)]
+#[doc(hidden)]
+pub static READERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A server's output, read on a thread of its own. On Windows tokio reads a child's pipe on one of
+/// the runtime's blocking threads and holds it until the server writes something, so the idle
+/// servers of a few tabs would take the threads that every chat's tools run on. The thread ends
+/// when the server does, which `Connection` sees to, or when nobody reads any more.
+#[cfg(windows)]
+fn output(mut stdout: std::process::ChildStdout) -> std::io::Result<tokio::io::DuplexStream> {
+    use std::io::Read as _;
+    use tokio::io::AsyncWriteExt as _;
+    struct Reading;
+    impl Drop for Reading {
+        fn drop(&mut self) {
+            READERS.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    let (mut out, read) = tokio::io::duplex(64 * 1024);
+    let rt = tokio::runtime::Handle::current();
+    READERS.fetch_add(1, Ordering::Relaxed);
+    let reading = Reading;
+    std::thread::Builder::new().name("mcp-output".into()).spawn(move || {
+        let _reading = reading;
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if rt.block_on(out.write_all(&buf[..n])).is_err() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    })?;
+    Ok(read)
+}
+
 /// Reads a server's stderr to its end, so that it never waits for a reader, and gives the last of it.
 fn last_words(mut stderr: std::process::ChildStderr) -> std::thread::JoinHandle<String> {
     const KEEP: usize = 8 * 1024;
@@ -913,6 +978,29 @@ fn last_words(mut stderr: std::process::ChildStderr) -> std::thread::JoinHandle<
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    /// A server whose process the system does not finish making fails at the time limit of its
+    /// start, and holds up no other start.
+    #[test]
+    fn a_held_up_start_fails_in_time_and_leaves_other_starts_alone() {
+        use crate::tools::bash::HOLD;
+        let shell = || crate::tools::bash::shell("exit 0");
+        // On this thread, as the hold is.
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        HOLD.set(Some(Arc::new(move || {
+            let _ = held.lock().unwrap_or_else(|e| e.into_inner()).recv();
+        })));
+        rt.block_on(async {
+            let late = tokio::time::timeout(Duration::from_millis(300), start(shell())).await;
+            assert!(late.is_err(), "the time limit holds");
+            HOLD.set(None);
+            let other = tokio::time::timeout(Duration::from_secs(60), start(shell())).await;
+            assert!(other.expect("held up by the first").is_ok());
+        });
+        drop(release);
+    }
 
     /// Every object's keys come in order of name, at every level; an array keeps its own order.
     #[test]

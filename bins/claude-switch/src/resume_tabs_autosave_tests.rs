@@ -76,6 +76,7 @@ fn row(id: &str) -> Entry {
         native_has_history: None,
         native_history_file: None,
         native_folder_id: None,
+        native_upgraded: false,
     }
 }
 
@@ -177,6 +178,7 @@ fn restoring_private_and_owner_native_rows_keeps_both_drafts_and_each_held_messa
             context_window: None,
             manual_window: false,
             efforts: Vec::new(),
+            default_effort: None,
         }],
     }];
     app.load_tab_restore();
@@ -212,9 +214,8 @@ fn merge_native_work_does_not_apply_other_folder_id_to_unverified_grants() {
             session: "ses_merge_grants_1".into(),
             endpoint: "Test".into(),
             model: "sonnet".into(),
-            edits: true,
+            mode: crate::native_chat_tab::NativeMode::Edits,
             effort: None,
-            auto: false,
             network: false,
         },
         Default::default(),
@@ -229,9 +230,8 @@ fn merge_native_work_does_not_apply_other_folder_id_to_unverified_grants() {
             session: "ses_merge_grants_1".into(),
             endpoint: "Test".into(),
             model: "sonnet".into(),
-            edits: false,
+            mode: crate::native_chat_tab::NativeMode::Ask,
             effort: None,
-            auto: false,
             network: false,
         },
         Default::default(),

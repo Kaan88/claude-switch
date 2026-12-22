@@ -7,6 +7,7 @@ use mdshared_ui::menu::Item;
 use mdshared_ui::submenu::{Cascade, MarkedNode};
 use mdshared_ui::theme::Palette;
 
+use crate::native_chat_tab::NativeMode;
 use crate::opencode_chat::types::{ModelRef, Status};
 use crate::view::chat::Control;
 use crate::view::chat::composer::{
@@ -14,29 +15,19 @@ use crate::view::chat::composer::{
 };
 
 use super::{
-    CHIP_H, Composer, PILL_FONT, PickerChoice, PickerKind, SEND, STOP_SLOT, ToolbarHit, chip_width, pill_width,
+    CHIP_H, Composer, PILL_FONT, PickerChoice, PickerKind, SEND, STOP_SLOT, ToolbarHit, chip_width, current_model_info,
+    default_effort, pill_width,
 };
 
 const NATIVE_MODEL_MAX_W: f32 = 140.0;
 
-/// Permission mode shown in a native tab's composer bar.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum NativeMode {
-    #[default]
-    Ask,
-    Edits,
-    AllTools,
-    Auto,
-}
-
-impl NativeMode {
-    pub fn chip_label(self) -> &'static str {
-        match self {
-            Self::Ask => "Ask ▾",
-            Self::Edits => "Edits allowed ▾",
-            Self::AllTools => "All tools ▾",
-            Self::Auto => "Auto ▾",
-        }
+/// The Mode button: the first word of the mode's row in the menu it opens.
+fn mode_label(mode: NativeMode) -> &'static str {
+    match mode {
+        NativeMode::Ask => "Ask ▾",
+        NativeMode::Edits => "Edits ▾",
+        NativeMode::Open => "Open ▾",
+        NativeMode::Sandbox => "Sandbox ▾",
     }
 }
 
@@ -47,7 +38,7 @@ pub struct NativeComposerPrefs {
     pub own_commands: Vec<String>,
     pub pins: Vec<String>,
     pub mode: NativeMode,
-    pub auto_available: bool,
+    pub sandbox_available: bool,
     pub prompt_suggestions: bool,
 }
 
@@ -57,8 +48,8 @@ impl Default for NativeComposerPrefs {
             chips: crate::view::chat::composer::chips_of(&claude_switch_core::config::ChatPrefs::default()),
             own_commands: Vec::new(),
             pins: Vec::new(),
-            mode: NativeMode::Ask,
-            auto_available: !matches!(
+            mode: NativeMode::NEW_TAB,
+            sandbox_available: !matches!(
                 claude_switch_agent::sandbox::cached_availability(),
                 claude_switch_agent::sandbox::Availability::Unavailable(_)
             ),
@@ -99,40 +90,43 @@ pub(super) fn native_model_label(status: &Status, separate_effort: bool) -> Stri
     let Some(cur) = &status.model else {
         return "Model ▾".into();
     };
-    let raw = status
-        .models
-        .iter()
-        .find(|m| m.provider == cur.provider && m.id == cur.id)
+    let raw = current_model_info(status)
         .map(|m| if m.name.is_empty() { m.id.as_str() } else { m.name.as_str() })
         .unwrap_or(cur.id.as_str());
     let base = if raw.starts_with("claude-") || raw.starts_with("Demo ") { compact_model(raw) } else { raw.to_owned() };
     if separate_effort {
         format!("{base} ▾")
     } else {
-        match &cur.variant {
-            Some(v) if !v.is_empty() => format!("{base} · {v} ▾"),
-            _ => format!("{base} ▾"),
+        match (cur.variant.as_deref().filter(|v| !v.is_empty()), default_effort(status)) {
+            (Some(v), _) => format!("{base} · {v} ▾"),
+            (None, Some(v)) => format!("{base} · {v} (default) ▾"),
+            (None, None) => format!("{base} ▾"),
         }
     }
 }
 
 pub(in crate::view::opencode) fn current_model_variants(status: &Status) -> &[String] {
-    let Some(cur) = &status.model else {
-        return &[];
-    };
-    status.models.iter().find(|m| m.provider == cur.provider && m.id == cur.id).map_or(&[], |m| m.variants.as_slice())
+    current_model_info(status).map_or(&[], |m| m.variants.as_slice())
 }
 
-pub(super) fn native_effort_label(status: &Status) -> (String, String) {
-    let variants = current_model_variants(status);
-    let cur = status.model.as_ref().and_then(|m| m.variant.as_deref()).filter(|v| !v.is_empty());
-    let level = match cur {
+/// The Effort button's text and level: what is chosen, else the provider's own default, which the
+/// menu names as such.
+pub(in crate::view::opencode) fn native_effort_label(status: &Status) -> (String, String) {
+    let level = match chosen_effort(status).or_else(|| default_effort(status)) {
         Some(v) => v,
-        None if variants.iter().any(|v| v == "high") => "high",
-        None if !variants.is_empty() => "default",
+        None if !current_model_variants(status).is_empty() => "default",
         None => "—",
     };
     (format!("{level} ▾"), level.to_owned())
+}
+
+fn chosen_effort(status: &Status) -> Option<&str> {
+    status.model.as_ref()?.variant.as_deref().filter(|v| !v.is_empty())
+}
+
+/// The first row of an effort menu.
+pub(super) fn default_effort_label(default: Option<&str>) -> String {
+    default.filter(|v| !v.is_empty()).map_or("Default".into(), |v| format!("Default ({v})"))
 }
 
 pub(super) fn native_context_label(status: &Status) -> String {
@@ -156,7 +150,8 @@ pub(super) fn build_effort_cascade(status: &Status, anchor: Rect) -> Cascade<Pic
     let cur_variant = cur.variant.as_deref().filter(|v| !v.is_empty());
     let mut nodes = Vec::with_capacity(variants.len() + 1);
     let default_ref = ModelRef { provider: cur.provider.clone(), id: cur.id.clone(), variant: None };
-    nodes.push(MarkedNode::new(Item::new(PickerChoice::Model(default_ref), "Default").radio(cur_variant.is_none())));
+    let label = default_effort_label(default_effort(status));
+    nodes.push(MarkedNode::new(Item::new(PickerChoice::Model(default_ref), label).radio(cur_variant.is_none())));
     for v in variants {
         let v_ref = ModelRef { provider: cur.provider.clone(), id: cur.id.clone(), variant: Some(v.clone()) };
         nodes.push(MarkedNode::new(
@@ -180,7 +175,10 @@ pub(super) fn build_overflow_cascade(
                 format!("Model: {}", native_model_label(status, true).trim_end_matches(" ▾")),
             )),
             OverflowItem::Effort => {
-                let (_, level) = native_effort_label(status);
+                let (_, mut level) = native_effort_label(status);
+                if chosen_effort(status).is_none() && default_effort(status).is_some() {
+                    level.push_str(" (default)");
+                }
                 MarkedNode::new(Item::new(PickerChoice::Overflow(item.clone()), format!("Effort: {level}")))
             }
             OverflowItem::Context => {
@@ -188,7 +186,7 @@ pub(super) fn build_overflow_cascade(
             }
             OverflowItem::Mode => MarkedNode::new(Item::new(
                 PickerChoice::Overflow(item.clone()),
-                format!("Mode: {}", prefs.mode.chip_label().trim_end_matches(" ▾")),
+                format!("Mode: {}", mode_label(prefs.mode).trim_end_matches(" ▾")),
             )),
             OverflowItem::Handover => MarkedNode::new(Item::new(PickerChoice::Overflow(item.clone()), HANDOVER_LABEL)),
             OverflowItem::Compact => MarkedNode::new(Item::new(PickerChoice::Overflow(item.clone()), COMPACT_LABEL)),
@@ -249,7 +247,7 @@ impl Composer {
                     }
                 }
                 Control::Mode => {
-                    let label = self.native_prefs.mode.chip_label().to_owned();
+                    let label = mode_label(self.native_prefs.mode).to_owned();
                     let width = (p.measure(Face::Semibold, PILL_FONT, &label) + 16.0).ceil().max(52.0);
                     PlannedChip {
                         label,

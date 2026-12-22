@@ -50,7 +50,7 @@ impl AppState {
                     pane.draft_notice(NOTICE);
                     let id = self.show_native_tab(folder, pane, native);
                     self.native_lives.insert(id, live);
-                    self.sync_native_rules();
+                    self.sync_native_rules(super::RulesFrom::Opening);
                 }
                 Err(why) => self.error("Could not open the fork", why),
             }
@@ -112,31 +112,23 @@ impl AppState {
 }
 
 fn fork_tab(old: &NativeTab) -> NativeTab {
-    NativeTab {
-        session: crate::opencode_chat::new_session_id(),
-        scheduled: None,
-        edits: false,
-        auto: false,
-        network: false,
-        ..old.clone()
-    }
+    NativeTab { session: crate::opencode_chat::new_session_id(), scheduled: None, ..old.clone() }
 }
 
 #[cfg(test)]
 #[test]
-fn a_fork_starts_with_its_tab_permission_switches_off() {
+fn a_fork_inherits_its_tab_mode() {
     let original = NativeTab {
         scheduled: Some(serde_json::from_value(serde_json::json!({"at": 42, "proof": vec![0u8; 32]})).unwrap()),
         session: "original".into(),
         endpoint: "fixture".into(),
         model: "model".into(),
         effort: Some("low".into()),
-        edits: true,
-        auto: true,
+        mode: super::NativeMode::Sandbox,
         network: true,
     };
     let fork = fork_tab(&original);
-    assert!(!fork.edits && !fork.auto && !fork.network);
+    assert_eq!((fork.mode, fork.network), (original.mode, original.network));
     assert_ne!(fork.session, original.session);
     assert!(fork.scheduled.is_none());
     assert_eq!((&fork.endpoint, &fork.model, &fork.effort), (&original.endpoint, &original.model, &original.effort));

@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use oi_kit_agent::operation::ConversationEffect;
@@ -85,6 +85,7 @@ pub(crate) fn inherited(message: &Message) -> bool {
     message.metadata.operation_note(FORK_PREFIX, "inherited").and_then(Value::as_bool) == Some(true)
 }
 
+use crate::panics::{Held as _, Mutex};
 use crate::tools::shells::Record;
 
 pub struct History {
@@ -109,7 +110,7 @@ pub struct History {
     /// Takes the endpoint's keys out of whatever is written (an error text may repeat one).
     /// Shared with the session, which adds each key it takes; the same one stays through a
     /// writer taken over or replaced, so a key used before stays out.
-    redactor: Arc<Mutex<crate::redact::Redactor>>,
+    redactor: Arc<std::sync::Mutex<crate::redact::Redactor>>,
     /// Writing a record that holds this fails, for tests.
     #[cfg(any(test, feature = "fake"))]
     pub(crate) broken: Mutex<Option<String>>,
@@ -885,7 +886,7 @@ impl History {
                 format!("The session's history file is no longer on disk: {}", path.display()),
             ));
         }
-        wait_for_close(path, CLOSE_WAIT);
+        crate::runtime::waiting(|| wait_for_close(path, CLOSE_WAIT));
         if strict_lock {
             let writer = LockedWriter::acquire_strict(path)?;
             return Self::open_locked(path, session_id, cwd, model, Writer::Active(writer), redactor, create);
@@ -976,7 +977,7 @@ impl History {
             state: Mutex::new(state),
             title: Mutex::new(title),
             told: Mutex::new(told),
-            redactor: Arc::new(Mutex::new(redactor)),
+            redactor: Arc::new(std::sync::Mutex::new(redactor)),
             #[cfg(any(test, feature = "fake"))]
             broken: Default::default(),
         };
@@ -1025,7 +1026,7 @@ impl History {
         let mut old = self.state.lock().unwrap();
         if matches!(old.writer, Writer::Busy(_)) {
             drop(old);
-            wait_for_close(&self.path, CLOSE_WAIT);
+            crate::runtime::waiting(|| wait_for_close(&self.path, CLOSE_WAIT));
             old = self.state.lock().unwrap();
         }
         match old.writer {
@@ -1079,7 +1080,7 @@ impl History {
             return Err(moved().into());
         }
         // The keys used before stay out under the new model, and the one given now from here on.
-        self.redactor.lock().unwrap().also(&redactor);
+        self.redactor.held().also(&redactor);
         let history = history.keeping_out(self.redactor.clone()).with_endpoint(endpoint_name, endpoint_id);
         let new = replace(history, conversation)?;
         old.writer = Writer::Closed;
@@ -1186,7 +1187,7 @@ impl History {
             return Ok(());
         }
         let mut branch = json!(env.branch);
-        self.redactor.lock().unwrap().json(&mut branch);
+        self.redactor.held().json(&mut branch);
         env.branch = branch.as_str().map(str::to_owned);
         if self.writer_status().is_err() {
             return Ok(());
@@ -1240,16 +1241,16 @@ impl History {
 
     /// Keeps `key` out of every record written from here on, whoever holds the file.
     pub(crate) fn protect(&self, key: &crate::Secret) {
-        self.redactor.lock().unwrap().add(key);
+        self.redactor.held().add(key);
     }
 
     /// What the file keeps out, to add to from a session that shares the file.
-    pub(crate) fn shared(&self) -> Arc<Mutex<crate::redact::Redactor>> {
+    pub(crate) fn shared(&self) -> Arc<std::sync::Mutex<crate::redact::Redactor>> {
         self.redactor.clone()
     }
 
     /// Writes with `redactor` from here on, shared with whoever holds it.
-    pub(crate) fn keeping_out(mut self, redactor: Arc<Mutex<crate::redact::Redactor>>) -> History {
+    pub(crate) fn keeping_out(mut self, redactor: Arc<std::sync::Mutex<crate::redact::Redactor>>) -> History {
         self.redactor = redactor;
         self
     }
@@ -1277,7 +1278,7 @@ impl History {
             };
             // Once the comparison ended, look again; a file that could not be compared in time
             // counts as changed.
-            if !under_way.is_some_and(|done| done.wait(deadline).is_some()) {
+            if !under_way.is_some_and(|done| crate::runtime::waiting(|| done.wait(deadline)).is_some()) {
                 return false;
             }
         }
@@ -1296,7 +1297,7 @@ impl History {
         state.writer.check()?;
         let mut record = json!({"type": OWN_TYPE, "op":"work", "sessionId": self.session_id, "item": item});
         // Masked with every key the session has used: the redactor is the one it shares.
-        let redactor = self.redactor.lock().unwrap().clone();
+        let redactor = self.redactor.held().clone();
         if let (Some(archive), Some(name)) = (&item.archive, &item.file)
             && !archive.save(&self.path, name)?
         {
@@ -1339,7 +1340,7 @@ impl History {
         let broken = false;
         let mut line = Vec::new();
         {
-            let redactor = self.redactor.lock().unwrap();
+            let redactor = self.redactor.held();
             redactor.json(&mut record);
             if let Some(first) = &mut prefix {
                 redactor.json(first);

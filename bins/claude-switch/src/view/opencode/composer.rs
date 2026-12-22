@@ -7,9 +7,12 @@ mod files;
 mod native_bar;
 mod pictures;
 mod recall;
+pub use crate::native_chat_tab::NativeMode;
+pub use native_bar::NativeComposerPrefs;
 use native_bar::OverflowItem;
 pub(super) use native_bar::current_model_variants;
-pub use native_bar::{NativeComposerPrefs, NativeMode};
+#[cfg(test)]
+pub(super) use native_bar::native_effort_label;
 pub(crate) use pictures::ReviewDraft;
 use recall::{HistoryPopup, PromptRecall};
 
@@ -861,7 +864,7 @@ impl Composer {
                 status,
                 self.native,
                 &self.native_prefs.pins,
-                self.native_prefs.auto_available,
+                self.native_prefs.sandbox_available,
             );
         }
         if let Some(picker) = &mut self.picker {
@@ -2598,6 +2601,15 @@ impl Composer {
     }
 
     #[cfg(test)]
+    pub(super) fn picker_menu_items(&self, level: usize) -> Vec<(&str, bool)> {
+        self.picker
+            .as_ref()
+            .and_then(|p| p.cascade.menu(level))
+            .map(|menu| menu.items.iter().map(|item| (item.label.as_str(), item.checked)).collect())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
     pub(super) fn picker_query(&self) -> &str {
         self.picker.as_ref().and_then(|p| p.cascade.menu(0)).map_or("", mdshared_ui::menu::Menu::query)
     }
@@ -2661,11 +2673,12 @@ impl Composer {
 fn resolve_permissions_arg(arg: &str) -> Result<NativeMode, String> {
     let q = arg.trim().to_ascii_lowercase();
     match q.as_str() {
-        "ask" | "default" => Ok(NativeMode::Ask),
+        "ask" => Ok(NativeMode::Ask),
         "edits" | "edit" | "accept-edits" => Ok(NativeMode::Edits),
-        "all" | "all-tools" | "bypass" => Ok(NativeMode::AllTools),
-        "auto" => Ok(NativeMode::Auto),
-        _ => Err(format!("Unknown permission mode \"{arg}\". Choose: ask, edits, all, auto.")),
+        // The words this command took before the tab had one mode still mean the nearest one.
+        "open" | "all" | "all-tools" | "bypass" => Ok(NativeMode::Open),
+        "sandbox" | "auto" => Ok(NativeMode::Sandbox),
+        _ => Err(format!("Unknown permission mode \"{arg}\". Choose: ask, edits, open, sandbox.")),
     }
 }
 
@@ -3044,18 +3057,28 @@ pub(super) fn model_chip_label(status: &Status) -> String {
     let Some(cur) = &status.model else {
         return "Model ▾".into();
     };
-    let base = status
-        .models
-        .iter()
-        .find(|m| m.provider == cur.provider && m.id == cur.id)
-        .map(|m| if m.name.is_empty() { m.id.as_str() } else { m.name.as_str() })
-        .unwrap_or(cur.id.as_str());
+    let info = current_model_info(status);
+    let base = info.map(|m| if m.name.is_empty() { m.id.as_str() } else { m.name.as_str() }).unwrap_or(cur.id.as_str());
     match &cur.variant {
         Some(v) if !v.is_empty() => format!("{base} · {v} ▾"),
-        _ => format!("{base} ▾"),
+        _ => match default_effort(status) {
+            Some(v) => format!("{base} · {v} (default) ▾"),
+            None => format!("{base} ▾"),
+        },
     }
 }
 
+/// The model on the bar, as the provider's list has it.
+pub(super) fn current_model_info(status: &Status) -> Option<&ModelInfo> {
+    let cur = status.model.as_ref()?;
+    status.models.iter().find(|m| m.provider == cur.provider && m.id == cur.id)
+}
+
+/// The effort the provider uses for the model on the bar when none is chosen, where that is known.
+/// Every label of "Default" reads it here.
+pub(super) fn default_effort(status: &Status) -> Option<&str> {
+    current_model_info(status)?.default_variant.as_deref().filter(|v| !v.is_empty())
+}
 pub(super) fn agent_chip_label(status: &Status) -> String {
     let Some(cur) = status.agent.as_deref() else {
         return "Agent ▾".into();
@@ -3152,8 +3175,9 @@ fn build_model_cascade(status: &Status, anchor: Rect) -> Cascade<PickerChoice> {
                 let cur_variant = status.model.as_ref().filter(|_| is_cur).and_then(|m| m.variant.as_deref());
                 let mut children: Vec<MarkedNode<PickerChoice>> = Vec::with_capacity(info.variants.len() + 1);
                 let default_ref = ModelRef { provider: info.provider.clone(), id: info.id.clone(), variant: None };
+                let default_label = native_bar::default_effort_label(info.default_variant.as_deref());
                 children.push(MarkedNode::new(
-                    Item::new(PickerChoice::Model(default_ref), "Default").radio(is_cur && cur_variant.is_none()),
+                    Item::new(PickerChoice::Model(default_ref), default_label).radio(is_cur && cur_variant.is_none()),
                 ));
                 for v in &info.variants {
                     let v_ref =
@@ -3165,7 +3189,10 @@ fn build_model_cascade(status: &Status, anchor: Rect) -> Cascade<PickerChoice> {
                 }
                 let parent_label = match cur_variant {
                     Some(v) if !v.is_empty() => format!("{label} ({v})"),
-                    _ => label,
+                    _ => match info.default_variant.as_deref().filter(|v| is_cur && !v.is_empty()) {
+                        Some(v) => format!("{label} ({v}, default)"),
+                        None => label,
+                    },
                 };
                 let item: MarkedItem<PickerChoice> =
                     Item::new(PickerChoice::Empty, parent_label).checked(is_cur).into();

@@ -5,6 +5,7 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use super::request::Capture;
+use crate::panics::Held as _;
 use claude_switch_core::compact::{Handover, excerpt, own_summary};
 use oi_kit_provider_types::conversation::message::{Message, MessageContent};
 use oi_kit_provider_types::conversation::{Conversation, merge_consecutive_messages_for_request};
@@ -119,7 +120,7 @@ impl Snapshot {
     fn redactor(&self) -> Redactor {
         let mut redact = self.redact.clone();
         if let Some(capture) = &self.capture {
-            redact.also(&capture.used.lock().unwrap());
+            redact.also(&capture.used.held());
         }
         redact
     }

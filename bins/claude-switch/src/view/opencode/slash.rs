@@ -475,7 +475,7 @@ impl SlashMenu {
         status: &Status,
         native: bool,
         pins: &[String],
-        auto_available: bool,
+        sandbox_available: bool,
     ) {
         self.row_hits.clear();
         self.star_hits.clear();
@@ -549,7 +549,7 @@ impl SlashMenu {
             };
             let mut right = row.right() - 8.0;
             if native && let EntryKind::Client(action) = entry.kind {
-                let choices = native_arg_choices(action, status, auto_available);
+                let choices = native_arg_choices(action, status, sandbox_available);
                 for (k, (label, value)) in choices.into_iter().enumerate().rev() {
                     let w = (p.measure(Face::Semibold, 11.0, &label) + 12.0).max(33.0);
                     if right - w <= row.x + 160.0 {
@@ -856,7 +856,7 @@ impl SlashMenu {
     }
 }
 
-fn native_arg_choices(action: ClientAction, status: &Status, auto_available: bool) -> Vec<(String, ArgValue)> {
+fn native_arg_choices(action: ClientAction, status: &Status, sandbox_available: bool) -> Vec<(String, ArgValue)> {
     match action {
         ClientAction::Effort => super::composer::current_model_variants(status)
             .iter()
@@ -894,10 +894,10 @@ fn native_arg_choices(action: ClientAction, status: &Status, auto_available: boo
             let mut list = vec![
                 ("ask".into(), ArgValue::Text("ask".into())),
                 ("edits".into(), ArgValue::Text("edits".into())),
-                ("all".into(), ArgValue::Text("all".into())),
+                ("open".into(), ArgValue::Text("open".into())),
             ];
-            if auto_available {
-                list.push(("auto".into(), ArgValue::Text("auto".into())));
+            if sandbox_available {
+                list.push(("sandbox".into(), ArgValue::Text("sandbox".into())));
             }
             list
         }

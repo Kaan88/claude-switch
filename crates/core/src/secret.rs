@@ -148,7 +148,12 @@ pub fn remove_long(roots: &crate::Roots, name: &str) -> io::Result<()> {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-mod imp {
+use file as imp;
+
+/// The store in a file of the user's own: Linux's, and on macOS that of a test whose home has no
+/// login keychain.
+#[cfg(any(all(unix, not(target_os = "macos")), all(target_os = "macos", any(test, feature = "test-support"))))]
+mod file {
     use std::collections::BTreeMap;
     use std::io;
     use std::path::PathBuf;
@@ -192,6 +197,14 @@ mod imp {
 
     const ACCOUNT: &str = "claude-switch";
 
+    /// A test's disposable home has no login keychain, and `security` then waits for someone to
+    /// make one. Such a test keeps its keys in the file store.
+    #[cfg(any(test, feature = "test-support"))]
+    fn no_login_keychain() -> bool {
+        std::env::var_os("HOME")
+            .is_none_or(|home| !std::path::Path::new(&home).join("Library/Keychains/login.keychain-db").exists())
+    }
+
     /// `security` in interactive mode, the command fed on standard input so the key is not on a
     /// command line other processes can read.
     fn interactive(line: &str) -> io::Result<std::process::Output> {
@@ -210,6 +223,10 @@ mod imp {
     }
 
     pub fn save(_roots: &crate::Roots, target: &str, key: &str) -> io::Result<()> {
+        #[cfg(any(test, feature = "test-support"))]
+        if no_login_keychain() {
+            return super::file::save(_roots, target, key);
+        }
         let line = format!("add-generic-password -U -a {} -s {} -w {}\n", quote(ACCOUNT), quote(target), quote(key));
         let out = interactive(&line)?;
         if out.status.success() && out.stderr.is_empty() {
@@ -220,6 +237,10 @@ mod imp {
     }
 
     pub fn read(_roots: &crate::Roots, target: &str) -> io::Result<Option<String>> {
+        #[cfg(any(test, feature = "test-support"))]
+        if no_login_keychain() {
+            return super::file::read(_roots, target);
+        }
         let out = Command::new("/usr/bin/security")
             .args(["find-generic-password", "-a", ACCOUNT, "-s", target, "-w"])
             .stdin(Stdio::null())
@@ -233,6 +254,10 @@ mod imp {
     }
 
     pub fn remove(_roots: &crate::Roots, target: &str) -> io::Result<()> {
+        #[cfg(any(test, feature = "test-support"))]
+        if no_login_keychain() {
+            return super::file::remove(_roots, target);
+        }
         let out = Command::new("/usr/bin/security")
             .args(["delete-generic-password", "-a", ACCOUNT, "-s", target])
             .stdin(Stdio::null())
@@ -484,17 +509,15 @@ mod tests {
         assert_eq!(super::read(&roots, &key).unwrap(), None, "gone with the guard");
         assert_eq!(super::read_long(&roots, &long).unwrap(), None, "the long value too");
 
-        // A test that panics with the guard alive: the entry goes all the same.
+        // A test that panics with the guard alive: the entry goes all the same. (Its message is
+        // printed: a silent panic hook would be the whole process's, and hide other tests'.)
         let saved = std::sync::Mutex::new(String::new());
-        let before = std::panic::take_hook();
-        std::panic::set_hook(Box::new(|_| {}));
         let kept = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let keys = super::testing::Keys::new(&roots);
             keys.save("B", "sk-two").unwrap();
             *saved.lock().unwrap() = keys.endpoint("B");
             panic!("the test failed with the guard alive");
         }));
-        std::panic::set_hook(before);
         assert!(kept.is_err());
         assert_eq!(super::read(&roots, &saved.lock().unwrap()).unwrap(), None, "gone after the panic");
     }
@@ -519,6 +542,12 @@ mod tests {
         let guard = super::testing::Keys::new(&roots);
         let name = guard.endpoint("long");
         assert_eq!(super::read_long(&roots, &name).unwrap(), None);
+        // Writes under the store's lock, as every write of the app is: one that runs beside
+        // another thread's can be lost in Credential Manager.
+        let plant = |target: &str, value: &str| {
+            let _writing = super::WRITING.lock().unwrap_or_else(|e| e.into_inner());
+            super::imp::save(&roots, target, value).unwrap();
+        };
         let long: String = (0..5000).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
         super::save_long(&roots, &name, &long).unwrap();
         assert_eq!(super::read_long(&roots, &name).unwrap().as_deref(), Some(long.as_str()));
@@ -531,14 +560,14 @@ mod tests {
         }
         // A value kept before generations is still read, and replaced by a generation.
         super::remove_long(&roots, &name).unwrap();
-        super::imp::save(&roots, &super::piece(&name, None, 0), "legacy").unwrap();
-        super::imp::save(&roots, &super::count(&name), "1").unwrap();
+        plant(&super::piece(&name, None, 0), "legacy");
+        plant(&super::count(&name), "1");
         assert_eq!(super::read_long(&roots, &name).unwrap().as_deref(), Some("legacy"));
         super::save_long(&roots, &name, "new").unwrap();
         assert_eq!(super::read_long(&roots, &name).unwrap().as_deref(), Some("new"));
         assert_eq!(super::imp::read(&roots, &super::piece(&name, None, 0)).unwrap(), None);
         // A save that stopped after its pieces but before the count leaves the old value whole.
-        super::imp::save(&roots, &super::piece(&name, Some(0), 0), "half").unwrap();
+        plant(&super::piece(&name, Some(0), 0), "half");
         assert_eq!(super::read_long(&roots, &name).unwrap().as_deref(), Some("new"));
         super::remove_long(&roots, &name).unwrap();
         assert_eq!(super::read_long(&roots, &name).unwrap(), None);
