@@ -53,23 +53,26 @@ const WAKE_NOTE: &str = " A command still running at its timeout is not ended: i
 pub(crate) const NO_INPUT: &str = "Commands run without interactive input. Pass any required values as arguments.";
 
 /// `wake`: the model hears of the end of background work (`Config::wake`).
-pub fn description(wake: bool) -> String {
+const APPROVAL_NOTE: &str = " Where commands need approval, plain commands joined by ; can be approved once for later.";
+
+/// `asks`: somebody is there to approve commands.
+pub fn description(wake: bool, asks: bool) -> String {
     let base = if cfg!(windows) {
         "Runs a PowerShell command on Windows in the working folder (the tool keeps the name Bash). \
              Use PowerShell syntax, not bash. timeout is in milliseconds (default 120000, at most 600000). \
              Output over 50 KiB or 2000 lines is saved to a file. Use Read, Grep and Glob, not commands, to \
-             read and search files. Send plain commands, joined by ; at most: the user can approve those once \
-             for later, but not scripts with variables, pipes or substitutions."
+             read and search files."
     } else {
         "Runs a bash command in the working folder. timeout is in milliseconds (default 120000, at most \
              600000). Output over 50 KiB or 2000 lines is saved to a file. Use Read, Grep and Glob, not \
-             commands, to read and search files. Send plain commands, joined by && or ; at most: the user can \
-             approve those once for later, but not scripts with variables or substitutions."
+             commands, to read and search files."
     };
     // Said where a sandbox exists, the same in and out of auto mode, so the tool list stays
     // the same when the user flips it. On Windows this avoids probing MXC at startup.
     let sandbox = if crate::sandbox::note_included() { SANDBOX_NOTE } else { "" };
-    format!("{base} {NO_INPUT}{}{sandbox}", if wake { WAKE_NOTE } else { "" })
+    // The same in every permission mode, so the tool list stays the same when the user changes it.
+    let approval = if asks { APPROVAL_NOTE } else { "" };
+    format!("{base}{approval} {NO_INPUT}{}{sandbox}", if wake { WAKE_NOTE } else { "" })
 }
 
 pub fn schema(wake: bool) -> Value {

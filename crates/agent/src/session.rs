@@ -554,10 +554,28 @@ impl Silence {
         *self.0.lock().unwrap()
     }
 
+    /// A piece of the answer came. Not a call by itself: one after the last call's end is late.
+    fn heard(&self) {
+        let mut since = self.0.lock().unwrap();
+        if since.is_some() {
+            *since = Some(std::time::Instant::now());
+        }
+    }
+
     #[doc(hidden)]
     pub fn set(&self, since: Option<std::time::Instant>) {
         *self.0.lock().unwrap() = since;
     }
+}
+
+tokio::task_local! {
+    /// The clock of the session whose turn the running task is.
+    static ANSWERING: Silence;
+}
+
+/// A line of a streamed answer came, on the task that reads it.
+fn answer_goes_on() {
+    let _ = ANSWERING.try_with(Silence::heard);
 }
 
 impl PartialEq for Silence {
@@ -583,12 +601,9 @@ pub struct TurnLoss {
 impl Stream {
     fn streamed(&mut self, e: AgentEvent) {
         if let AgentEvent::Message(m) = e {
-            // The arguments of a call come whole at its end, and tools run after it.
-            let calls = m.content.iter().any(|c| matches!(c, MessageContent::ToolRequest(_)));
-            if calls {
-                self.silence.set(None);
-            } else if m.role == rmcp::model::Role::Assistant && self.silence.since().is_some() {
-                self.silence.set(Some(std::time::Instant::now()));
+            // Also for a provider that does not go through the parsers `answer_goes_on` hears of.
+            if m.role == rmcp::model::Role::Assistant {
+                self.silence.heard();
             }
             if let Some(id) = &m.id
                 && self.ids.last().is_none_or(|last| last != id)
@@ -2796,6 +2811,7 @@ impl Session {
         config.rules = self.inner.config.rules.read().ok()?.clone().shared();
         config.shared_mcp = None;
         config.calls = None;
+        config.session_approvals = None;
         config.capture_scope = None;
         config.command_output = None;
         config.api_key = self.inner.own_config().ok()?.api_key;
@@ -3689,6 +3705,10 @@ impl Inner {
             own: Some(self.tools.cx.clone()),
             reasons: self.ask_reasons.clone(),
             unattended: self.config.unattended.clone(),
+            answered: {
+                let silence = self.events.silence.clone();
+                Box::new(move || silence.set(None))
+            },
             declined: {
                 let events = self.events.clone();
                 Box::new(move |c| {
@@ -3789,7 +3809,9 @@ impl Inner {
             r.error = redact_retry.debug_text(&r.error);
             retried.push([Event::Retry(r)]);
         });
-        let ran = panics::caught(crate::retry::telling(retried, machine.run(&self.store, &self.id, &emit))).await;
+        oi_kit_provider_types::alive::listen(answer_goes_on);
+        let run = crate::retry::telling(retried, machine.run(&self.store, &self.id, &emit));
+        let ran = panics::caught(ANSWERING.scope(self.events.silence.clone(), run)).await;
         self.events.silence.set(None);
         drop(emit);
         drop(machine);
@@ -4162,6 +4184,23 @@ mod tests {
         assert!(reader.conversation().last().unwrap().as_concat_text().contains("Second answer."));
         drop(reader);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_fork_does_not_share_what_was_allowed_for_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = FakeModel::start(vec![fake::anthropic_turn(&["Hi."], &[], Tokens::default())]);
+        let wake: Wake = Arc::new(|| ());
+        let s = Session::open("s", config_in(dir.path(), &model), Conversation::empty(), wake.clone()).unwrap();
+        s.send("Hello");
+        turn_end(&s);
+        let prompt = s.shown().into_iter().find_map(|item| match item.kind {
+            crate::shown::ShownKind::Prompt(_) => item.message_id,
+            _ => None,
+        });
+        let fork = s.fork_preview("fork".into(), &prompt.unwrap(), wake).unwrap();
+        let shared = |s: &Session| s.inner.config.session_approvals.clone().unwrap();
+        assert!(!Arc::ptr_eq(&shared(&s), &shared(&fork)));
     }
 
     #[test]

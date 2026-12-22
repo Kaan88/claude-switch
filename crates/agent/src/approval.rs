@@ -42,6 +42,8 @@ pub struct Policy {
     /// and `declined` is told. The turn never pauses.
     pub unattended: Option<crate::config::Unattended>,
     pub declined: Box<dyn Fn(Pending) + Send + Sync>,
+    /// Told that the model's answer is whole: from here on its calls run.
+    pub answered: Box<dyn Fn() + Send + Sync>,
 }
 
 impl Policy {
@@ -80,6 +82,7 @@ impl ToolApproval<Loaded> for Policy {
         _conversation: &Conversation,
         requests: &[&ToolRequest],
     ) -> Result<Vec<ApprovalDecision>> {
+        (self.answered)();
         if let Some(cx) = &self.own {
             crate::panics::point(cx.session_id(), "approval");
         }
@@ -300,6 +303,7 @@ mod tests {
                 refuse: false,
                 unattended: None,
                 declined: Box::new(|_| {}),
+                answered: Box::new(|| {}),
             });
             let (entered_tx, entered_rx) = std::sync::mpsc::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel();

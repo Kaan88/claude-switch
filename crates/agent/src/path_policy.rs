@@ -765,7 +765,13 @@ pub fn validate_write_folder(folder: &Path, extra_private: &[PathBuf], env: &Env
     Some(resolved)
 }
 
-/// Filters `allowed_folders` through [`validate_write_folder`] so protected or private locations
+/// [`validate_write_folder`] for a folder the user approved, kept as it was resolved then: one that
+/// leads elsewhere now, through a link put in its place, is not the folder the card named.
+pub fn validate_saved_folder(folder: &Path, extra_private: &[PathBuf], env: &EnvView) -> Option<PathBuf> {
+    validate_write_folder(folder, extra_private, env).filter(|valid| paths_equal(valid, &normalize_lexical(folder)))
+}
+
+/// Filters `allowed_folders` through [`validate_saved_folder`] so protected or private locations
 /// are never honored even if present in config or mutated directly.
 pub fn filter_valid_allowed_folders(
     allowed_folders: &[PathBuf],
@@ -774,11 +780,7 @@ pub fn filter_valid_allowed_folders(
 ) -> Vec<PathBuf> {
     let mut out = Vec::with_capacity(allowed_folders.len());
     for folder in allowed_folders {
-        // Kept as it was resolved when it was approved: one that leads elsewhere now, through a link
-        // put in its place, is not the folder the card named.
-        if let Some(valid) = validate_write_folder(folder, extra_private, env)
-            && paths_equal(&valid, &normalize_lexical(folder))
-        {
+        if let Some(valid) = validate_saved_folder(folder, extra_private, env) {
             push_unique_path(&mut out, valid);
         }
     }

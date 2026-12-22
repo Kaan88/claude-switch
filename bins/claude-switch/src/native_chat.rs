@@ -1080,7 +1080,7 @@ impl Inner {
                 (NativeRuleKind::WebSearch, vec![("*".into(), NativeCommandMatch::Prefix)], None)
             }
             Some(NativeScope::OutsideFolder { folder, .. }) => {
-                let Some(canonical) = rules.add_allowed_folder(Path::new(&folder)) else { return };
+                let Some(canonical) = rules.add_saved_folder(Path::new(&folder)) else { return };
                 let text = canonical.to_string_lossy().into_owned();
                 (NativeRuleKind::WriteFolder, vec![(text, NativeCommandMatch::Prefix)], None)
             }
@@ -1137,7 +1137,7 @@ impl Inner {
                 (NativeRuleKind::WebSearch, vec![("*".into(), NativeCommandMatch::Prefix)], None)
             }
             Some(NativeScope::OutsideFolder { folder, .. }) => {
-                let Some(canonical) = rules.add_allowed_folder(Path::new(&folder)) else { return };
+                let Some(canonical) = rules.add_saved_folder(Path::new(&folder)) else { return };
                 let text = canonical.to_string_lossy().into_owned();
                 (NativeRuleKind::WriteFolder, vec![(text, NativeCommandMatch::Prefix)], None)
             }

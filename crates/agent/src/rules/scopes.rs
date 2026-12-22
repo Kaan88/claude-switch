@@ -174,10 +174,15 @@ fn every_offer_covers_its_own_script_and_no_more_than_it_says() {
         );
         assert_eq!(offers(shell, &format!("git -C {wt} commit -m x")), [prefix("git commit")]);
         assert_eq!(offers(shell, &format!("git -C {wt} push origin x")), [exact(format!("git -C {wt} push origin x"))]);
-        assert_eq!(
-            offers(shell, &format!("cd {wt}; python a.py")),
-            [exact(format!("cd {wt}")), exact("python a.py".into())]
-        );
+        // What has no prefix elsewhere, and any other folder: the whole script or nothing.
+        for whole in [
+            format!("cd {wt}; python a.py"),
+            format!("cd {wt}; git add .; git push origin x"),
+            format!("cd {}; git add .", t.named("repo")),
+            "pushd sub; git status".into(),
+        ] {
+            assert_eq!(offers(shell, &whole), [exact(whole.clone())]);
+        }
         for command in [
             "git push",
             "git push --force origin main",
@@ -436,4 +441,185 @@ fn links_do_not_widen_an_approval() {
     link(&t.at("repo"), &t.at("wt"));
     assert!(!t.writes(&rules, &t.at("wt/a.rs")));
     assert!(!t.writes(&rules, &t.at("repo/a.rs")));
+}
+
+/// "Always" on a script that goes elsewhere covers that script and none of its parts.
+#[test]
+fn a_whole_script_saved_as_exact_lends_its_parts_to_nothing() {
+    let t = Tree::new();
+    let repo = t.named("repo");
+    for shell in SHELLS {
+        let script = format!("cd {repo}; python a.py");
+        let mut rules = prefixes(&["git status"]);
+        rules.add_command_with_kind("whoami", CommandMatch::Exact);
+        for (pattern, kind) in
+            rules.would_save_with_kind(&t.chat(), shell, bash::NAME, &json!({"command": script.as_str()}))
+        {
+            assert!(rules.add_command_with_kind(&pattern, kind));
+        }
+        assert!(t.allows(&rules, shell, &script) && t.allows(&rules, shell, &format!(" {script} ")));
+        for no in [
+            "python a.py".to_owned(),
+            format!("cd {repo}"),
+            format!("cd {repo}; git status"),
+            format!("cd {repo}; whoami"),
+            format!("{script}; git status"),
+            format!("{script} --more"),
+        ] {
+            assert!(!t.allows(&rules, shell, &no), "{shell:?}: {no}");
+        }
+        // Saved in parts by an earlier version: they no longer add up to a script elsewhere.
+        let mut old = Rules::default();
+        old.add_command_with_kind(&format!("cd {repo}"), CommandMatch::Exact);
+        old.add_command_with_kind("python a.py", CommandMatch::Exact);
+        assert!(!t.allows(&old, shell, &script));
+    }
+}
+
+/// A program named with its folder is another program in another folder.
+#[test]
+fn a_prefix_of_a_program_with_a_folder_stays_in_the_chats_folder() {
+    let t = Tree::new();
+    // PowerShell's grammar here does not read `./build.sh`: there it is never split.
+    let shell = Shell::Bash;
+    let out = |command: &str| json!({"command": command, "outside_sandbox": true});
+    let mut rules = Rules { auto: true, ..Rules::default() };
+    rules.add_allowed_folder_with_env(&t.at("wt"), &t.env).unwrap();
+    assert!(rules.add_outside_command("./build.sh") && rules.add_outside_command("windows-ci"));
+    let ok = |command: &str| rules.allows_with_env(&t.chat(), shell, bash::NAME, &out(command), &t.env);
+    assert!(ok("./build.sh --fast"));
+    assert!(ok(&format!("cd {}; ./build.sh", t.named("chat"))));
+    let elsewhere = format!("cd {}; ./build.sh", t.named("wt"));
+    assert!(!ok(&elsewhere) && !ok("cd sub; ./build.sh"));
+    assert!(rules.would_save_outside(&t.chat(), shell, &out(&elsewhere)).is_empty());
+    assert!(ok(&format!("cd {}; windows-ci status", t.named("wt"))));
+    let mut plain = prefixes(&["./pytest"]);
+    plain.add_allowed_folder_with_env(&t.at("wt"), &t.env).unwrap();
+    assert!(t.allows(&plain, shell, "./pytest -q"));
+    assert!(!t.allows(&plain, shell, &format!("cd {}; ./pytest -q", t.named("wt"))));
+}
+
+/// Pushes in every form, and commands that run a program an argument names, are exact only, though
+/// a prefix of their first words is saved.
+#[test]
+fn a_command_that_pushes_or_runs_an_argument_is_exact_only() {
+    let t = Tree::new();
+    let harmless = [
+        "git subtree",
+        "git submodule",
+        "git rebase",
+        "git bisect",
+        "git fetch",
+        "git pull",
+        "git clone",
+        "git lfs",
+        "git grep",
+        "git config",
+        "git archive",
+        "git ls-remote",
+        "git remote",
+        "jj git",
+        "jj util",
+        "docker image",
+        "docker compose",
+        "cargo build",
+        "go test",
+        "rg",
+        "cmake",
+        "make all",
+        "git stash",
+    ];
+    let mut rules = prefixes(&harmless);
+    rules.auto = false;
+    let mut outside = Rules { auto: true, ..Rules::default() };
+    for prefix in harmless {
+        outside.add_outside_command(prefix);
+    }
+    for shell in SHELLS {
+        for yes in [
+            "git rebase main",
+            "git fetch origin",
+            "git pull --rebase",
+            "git clone https://example.com/a",
+            "git submodule status",
+            "git stash push",
+            "git lfs ls-files",
+            "cargo build --release",
+            "go test ./...",
+            "rg needle",
+            "docker compose ps",
+        ] {
+            assert!(t.allows(&rules, shell, yes), "{shell:?}: {yes}");
+        }
+        for no in [
+            "git subtree push --prefix=a origin b",
+            "git submodule foreach whoami",
+            "git submodule --quiet foreach whoami",
+            "git rebase main --exec whoami",
+            "git rebase --exe=whoami main",
+            "git rebase -x whoami main",
+            "git rebase -ix whoami main",
+            "git bisect run whoami",
+            "git fetch --upload-pack=whoami origin",
+            "git fetch --upload-pack whoami origin",
+            "git pull --upload-pac whoami origin",
+            "git clone --upload-pack=whoami a b",
+            "git clone -u whoami a b",
+            "git clone -c core.sshCommand=whoami a b",
+            "git ls-remote --exec=whoami a",
+            "git archive --exec=whoami --remote=a HEAD",
+            "git grep -Owhoami x",
+            "git grep --open-files-in-pager=whoami x",
+            "git config core.hooksPath x",
+            "git lfs push origin main",
+            "git push origin main",
+            "git send-pack origin main",
+            "jj git push",
+            "jj util exec whoami",
+            "hg push",
+            "npm publish",
+            "docker image push a",
+            "docker compose run a sh",
+            "cargo build --config build.rustc-wrapper=whoami",
+            "go test -exec whoami ./...",
+            "go test --exec=whoami ./...",
+            "rg --pre whoami x",
+            "rg --pre=whoami x",
+            "cmake -P x.cmake",
+        ] {
+            assert!(!t.allows(&rules, shell, no), "{shell:?}: {no}");
+            for (pattern, kind) in
+                Rules::default().would_save_with_kind(&t.chat(), shell, bash::NAME, &json!({"command": no}))
+            {
+                assert!(Rules::matches_exactly(&pattern, kind), "{shell:?} {no}: {pattern}");
+            }
+            let out = json!({"command": no, "outside_sandbox": true});
+            assert!(!outside.allows_with_env(&t.chat(), shell, bash::NAME, &out, &t.env), "outside, {shell:?}: {no}");
+            assert!(Rules::default().would_save_outside(&t.chat(), shell, &out).is_empty(), "outside, {shell:?}: {no}");
+        }
+    }
+    for runner in ["saps", "start-process", "sajb", "ii", "java", "schtasks", "rustup run", "git push", "git bisect"] {
+        assert!(!Rules::default().add_outside_command(runner), "{runner}");
+    }
+}
+
+/// Rules built again from what was saved, as at a restart or when Settings change.
+#[test]
+fn a_saved_folder_that_leads_elsewhere_by_now_is_left_out() {
+    let t = Tree::new();
+    let saved = t.at("wt");
+    let built = || {
+        let mut rules = Rules::default();
+        let kept = rules.add_saved_folder(&saved).is_some();
+        (kept, t.writes(&rules, &t.at("wt/a.rs")), t.writes(&rules, &t.at("repo/a.rs")))
+    };
+    assert_eq!(built(), (true, true, false));
+    std::fs::rename(&saved, t.at("moved")).unwrap();
+    link(&t.at("repo"), &saved);
+    assert_eq!(built(), (false, false, false));
+    // The folder is back: so is its approval.
+    let _ = std::fs::remove_dir(&saved);
+    let _ = std::fs::remove_file(&saved);
+    std::fs::rename(t.at("moved"), &saved).unwrap();
+    assert_eq!(built(), (true, true, false));
 }

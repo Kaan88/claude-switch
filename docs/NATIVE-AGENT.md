@@ -167,13 +167,14 @@ skills, and the tools of the tab's MCP servers.
   or repository around it, or the file's own folder where there is none. A home folder, a drive, a
   private folder and what holds one are never offered. In an approved folder `.git`, `.claude` and
   the other protected names, `.env` files and private places still ask, and links are followed again
-  just before the write.
+  just before the write. A saved folder that leads elsewhere by now, through a link, is left out.
 - **Scripts of several commands** joined by `;`, `&&` or `||` are covered when every command is. The
   card lists the prefix of each. A plain `cd` or `Set-Location` into the working folder or an
   approved folder needs no rule, and `git -C <that folder> commit` counts as `git commit`. A command
-  saved as this exact command holds in the working folder only. Pushes, deletions, shells,
-  interpreters and runners are never covered by a prefix, and scripts that cannot be split into
-  plain commands ask each time.
+  saved as this exact command holds in the working folder only. A script that goes to a folder that
+  is not approved is saved as that exact script. Pushes, deletions, shells, interpreters, runners
+  and commands that run a program named in an argument (`git rebase --exec`, `git bisect run`) are
+  never covered by a prefix, and scripts that cannot be split into plain commands ask each time.
 - **Allow all tools in this folder** is a saved rule from before the modes. It still holds in Ask
   and Edits mode where it was saved; the tab's menu shows it there, to switch it off. It runs commands
   with your rights and without a sandbox — including redirections, variables, substitutions, loops,
@@ -222,11 +223,14 @@ skills, and the tools of the tab's MCP servers.
   an explicit pipe or redirection.
 - **Nothing waits for ever.** A process is made apart from the turn. Stop, or the command's time
   limit, is heard meanwhile; on Windows a process that comes late is ended before it runs, elsewhere
-  as soon as it is there. MCP servers have 30 seconds to start. Grep and Glob give what they found
+  as soon as it is there. MCP servers have 30 seconds to start. A start that hangs holds up no other
+  chat by itself, but Windows may make processes one after another, so other starts can wait for it. Grep and Glob give what they found
   after two minutes and say that it is incomplete. Checks of a call's folder have two minutes, so a
   dead network drive ends that call only. When the service gives nothing for two minutes, the working
   row says "No answer for N minutes", with the subagent's name if it is one; the retry limits are
-  unchanged. A fault in Switch ends the work and says in which source file and line it was.
+  unchanged. Every piece of an answer counts, thinking and the text of a tool call included. Pings
+  that only keep the connection open do not. Snowflake gives its answer whole, so a long one there
+  counts as silence. A fault in Switch ends the work and says in which source file and line it was.
 - **Long command output** shows the start and end, up to 50 KiB or 2,000 lines. Read can open the user-only
   cache log for seven days. At 200 MB per command, the log keeps the first and latest output
   and reports dropped bytes. Shell logs and background archives share one 2 GB user cache.

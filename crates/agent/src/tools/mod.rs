@@ -611,8 +611,10 @@ impl Tools {
             .collect();
         if shell.is_some() {
             let Value::Object(schema) = bash::schema(cx.wake) else { unreachable!() };
-            definitions
-                .insert(3.min(definitions.len()), Tool::new(bash::NAME, bash::description(cx.wake), Arc::new(schema)));
+            definitions.insert(
+                3.min(definitions.len()),
+                Tool::new(bash::NAME, bash::description(cx.wake, !cx.unattended), Arc::new(schema)),
+            );
         }
         Tools {
             cx,
@@ -1002,6 +1004,20 @@ mod sandbox_tests {
             .ready
             .insert("unavailable".into(), crate::bash_approval::Ready::ByAnswer(scope));
         assert!(cx.bash_execution("unavailable", input.as_object().unwrap()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod description_tests {
+    /// Said conditionally, for the text is the same in every permission mode; and not at all where
+    /// nobody can approve anything.
+    #[test]
+    fn plain_commands_are_asked_for_only_where_somebody_can_approve_them() {
+        for wake in [false, true] {
+            let attended = super::bash::description(wake, true);
+            assert!(attended.contains("Where commands need approval, plain commands joined by ;"), "{attended}");
+            assert!(!super::bash::description(wake, false).contains("approv"));
+        }
     }
 }
 
