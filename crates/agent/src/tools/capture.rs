@@ -245,7 +245,12 @@ impl Capture {
             capture.privacy.remember_log(&capture.path);
             Ok(capture)
         };
-        open(primary).or_else(|_| open(&fallback()?)).unwrap_or_else(|error| Self {
+        // A busy lock is both folders': the second would only be waited for again.
+        let other = |error: io::Error| match error.kind() {
+            io::ErrorKind::WouldBlock => Err(error),
+            _ => open(&fallback()?),
+        };
+        open(primary).or_else(other).unwrap_or_else(|error| Self {
             file: None,
             path: PathBuf::new(),
             root: PathBuf::new(),
@@ -313,7 +318,10 @@ impl Capture {
         if !self.path.as_os_str().is_empty() {
             self.observed.push(bytes);
         }
-        if self.failure.is_none() {
+        // Written after its end was published: kept in memory only.
+        if self.failure.is_none() && self.file.is_none() {
+            self.incomplete = true;
+        } else if self.failure.is_none() {
             let before = self.total();
             let growth = (bytes.len() as u64).min(self.max_bytes.saturating_sub(self.size));
             let (root, path) = (self.root.clone(), self.path.clone());
@@ -835,6 +843,11 @@ fn continuation(b: u8) -> bool {
 
 pub(super) const OUTPUT_DIR: &str = "claude-switch-output";
 
+/// Tests, and the fake builds they use, keep their output apart from the user's.
+fn own_cache(cache: PathBuf) -> PathBuf {
+    if cfg!(any(test, feature = "fake")) { cache.join("claude-switch-test-cache") } else { cache }
+}
+
 pub(super) fn root() -> PathBuf {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
     ROOT.get_or_init(|| {
@@ -844,7 +857,7 @@ pub(super) fn root() -> PathBuf {
         let cache = account_home().map(|home| home.join(".cache"));
         #[cfg(windows)]
         let cache = claude_switch_core::launch::local_app_data();
-        cache.filter(|p| p.is_absolute()).unwrap_or_default().join(OUTPUT_DIR)
+        cache.filter(|p| p.is_absolute()).map(own_cache).unwrap_or_default().join(OUTPUT_DIR)
     })
     .clone()
 }
@@ -917,7 +930,7 @@ fn fallback_root() -> io::Result<PathBuf> {
     let temp =
         claude_switch_core::launch::local_app_data().map(|path| path.join("Temp")).unwrap_or_else(std::env::temp_dir);
     let parent = fs::canonicalize(temp).or_else(|_| fs::canonicalize(std::env::temp_dir()))?;
-    Ok(parent.join(format!("{OUTPUT_DIR}-{identity}")))
+    Ok(own_cache(parent).join(format!("{OUTPUT_DIR}-{identity}")))
 }
 
 fn prepare(output: &Path) -> io::Result<PathBuf> {

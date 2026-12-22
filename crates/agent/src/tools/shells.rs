@@ -12,6 +12,7 @@ use archive::{Archive, PREVIEW};
 use std::io::Read as _;
 use std::ops::Range;
 use std::process::Command;
+use std::sync::TryLockError;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -76,6 +77,9 @@ pub struct Shells {
     next: AtomicU64,
     /// Told when something starts or ends.
     notify: Mutex<Option<Notify>>,
+    /// Tests: how late a new command's output collector starts to read.
+    #[cfg(test)]
+    reader_delay: Mutex<Duration>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -177,6 +181,8 @@ pub(crate) struct Background {
     interrupted: AtomicBool,
     expired: AtomicBool,
     finishing: AtomicBool,
+    /// Its end is published with output still unread.
+    cut: AtomicBool,
     end: Mutex<Option<(Ending, i64)>>,
     ended: tokio::sync::Notify,
     published_end: Mutex<bool>,
@@ -414,6 +420,7 @@ impl Background {
             interrupted: AtomicBool::new(false),
             expired: AtomicBool::new(false),
             finishing: AtomicBool::new(false),
+            cut: AtomicBool::new(false),
             end: Mutex::default(),
             ended: tokio::sync::Notify::new(),
             published_end: Mutex::default(),
@@ -551,6 +558,32 @@ impl Background {
         }
     }
 
+    /// The capture, if it can be had within [`CAPTURE_WAIT`]: its collector can hold it while it
+    /// waits for the shared cache, and no call's end waits on that.
+    fn capture_within(&self) -> Option<MutexGuard<'_, Capture>> {
+        let capture = self.capture.as_ref()?;
+        let deadline = Instant::now() + CAPTURE_WAIT;
+        loop {
+            match capture.try_lock() {
+                Ok(guard) => return Some(guard),
+                Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(TryLockError::WouldBlock) => return None,
+            }
+        }
+    }
+
+    /// The preview kept in memory, when the capture cannot be had.
+    fn keep_live_preview(&self, from: usize, running: bool) {
+        if let Some(live) = &self.live_preview {
+            let preview = live.lock().unwrap().preview(from, &self.keys(), running);
+            let mut saved = self.saved_preview.lock().unwrap();
+            *saved = Some(CommandPreview::retain(preview, saved.as_ref()));
+        }
+    }
+
     pub(crate) fn collect(&self, bytes: &[u8]) {
         self.release(bytes, false);
     }
@@ -567,9 +600,12 @@ impl Background {
             if let Some(live) = &self.live_preview {
                 live.lock().unwrap().push(&ready, eof);
             }
-            let mut capture = capture.lock().unwrap();
-            capture.push(&ready);
-            *self.saved_capture.lock().unwrap() = capture.saved();
+            // At the end the caller is publishing the result, and does not wait without limit.
+            let held = if eof { self.capture_within() } else { Some(capture.lock().unwrap()) };
+            if let Some(mut capture) = held {
+                capture.push(&ready);
+                *self.saved_capture.lock().unwrap() = capture.saved();
+            }
             return;
         }
         let mut out = self.out.lock().unwrap();
@@ -675,17 +711,27 @@ impl Background {
             break;
         }
         let pre_owner = target.upgrade();
-        self.release(&[], true);
-        if let Some(capture) = &self.capture {
-            let mut capture = capture.lock().unwrap();
+        // Output still being read is not flushed: a key may be cut where it stands.
+        let cut = self.cut.load(Ordering::Acquire);
+        if !cut {
+            self.release(&[], true);
+        }
+        if self.capture.is_some() {
             let from = pre_owner
                 .as_ref()
                 .and_then(|s| s.store.get())
                 .map_or(0, |store| store.answered().offset(self.id()))
                 .max(self.transferred_read.load(Ordering::Acquire));
-            self.update_preview(&mut capture, from, false);
-            capture.finish();
-            *self.saved_capture.lock().unwrap() = capture.saved();
+            if let Some(mut capture) = self.capture_within() {
+                if cut {
+                    capture.mark_incomplete();
+                }
+                self.update_preview(&mut capture, from, false);
+                capture.finish();
+                *self.saved_capture.lock().unwrap() = capture.saved();
+            } else {
+                self.keep_live_preview(from, false);
+            }
         } else {
             let tail_for_archive = {
                 let out = self.out.lock().unwrap();
@@ -768,8 +814,9 @@ impl Background {
     }
 
     fn release_capture(&self) {
-        if let Some(capture) = &self.capture {
-            capture.lock().unwrap().released_summary();
+        // Busy: dropping the work releases it.
+        if let Some(mut capture) = self.capture_within() {
+            capture.released_summary();
         }
     }
 
@@ -827,8 +874,14 @@ impl Background {
         if let Some(preview) = &mut saved {
             keys.output(&mut preview.text);
         }
-        if let Some(capture) = &self.capture {
-            let mut capture = capture.lock().unwrap();
+        if self.capture.is_some() {
+            let Some(mut capture) = self.capture_within() else {
+                if saved.is_none() {
+                    self.keep_live_preview(read, running);
+                    saved = self.saved_preview.lock().unwrap().clone();
+                }
+                return saved.map(|preview| preview.parts(read, filter, NOTE));
+            };
             let pending = capture.pending(&keys, running);
             let complete_log = saved.as_ref().is_none_or(|p| p.end() <= capture.total());
             let here = !self.imported.load(Ordering::Acquire);
@@ -882,8 +935,45 @@ impl Background {
 
 /// Maximum time the waiter thread waits for a terminated process tree to drain.
 const END_DRAIN_LIMIT: Duration = Duration::from_secs(2);
-/// Maximum time the waiter thread waits for the output collector pipe to close after tree drain.
-const PIPE_DRAIN_LIMIT: Duration = Duration::from_secs(2);
+/// After the tree drain, how long the output pipe may stay open with nothing arriving from it, and
+/// how long in all while output still does. A loaded computer can be slow to run the collector.
+const PIPE_IDLE_LIMIT: Duration = Duration::from_secs(5);
+const PIPE_DRAIN_LIMIT: Duration = Duration::from_secs(20);
+/// How long a call's end waits for the capture before it shows what is kept in memory.
+const CAPTURE_WAIT: Duration = Duration::from_secs(2);
+/// Chunks read and not yet saved, before the pipe is left to fill.
+const UNSAVED_CHUNKS: usize = 256;
+
+/// Runs `work`, which may wait for a file lock, without holding up the runtime's other tasks.
+pub(crate) fn off_runtime<T>(work: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(work)
+        }
+        _ => work(),
+    }
+}
+
+/// Waits for the collector to save the output to the end of the pipe (`done`). Chunks still `arrived` give it
+/// another `idle`, up to `most` in all, so a process left holding the pipe never holds up the call.
+fn pipe_drained(done: &std::sync::mpsc::Receiver<()>, arrived: &AtomicU64, idle: Duration, most: Duration) -> bool {
+    use std::sync::mpsc::RecvTimeoutError;
+    let start = Instant::now();
+    let (mut seen, mut last) = (arrived.load(Ordering::Acquire), start);
+    loop {
+        let until = (last + idle).min(start + most);
+        match done.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(()) => return true,
+            Err(RecvTimeoutError::Disconnected) => return false,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        let now = arrived.load(Ordering::Acquire);
+        if now == seen || start.elapsed() >= most {
+            return false;
+        }
+        (seen, last) = (now, Instant::now());
+    }
+}
 
 /// Unified pre-launch gate checked right before process creation (`Tree::spawn`) with nothing
 /// blocking in between: enforces session close/seal, Stop cancellation and stop-epoch changes,
@@ -952,7 +1042,7 @@ pub(crate) fn spawn(
 ) -> Result<Arc<Background>, String> {
     let sandboxed = sandbox_run.is_some();
     gate.check()?;
-    let capture = Capture::new(cx);
+    let capture = off_runtime(|| Capture::new(cx));
     let (mut reader, writer) = match std::io::pipe() {
         Ok(pipe) => pipe,
         Err(e) => {
@@ -990,23 +1080,51 @@ pub(crate) fn spawn(
     *shell.hide.lock().unwrap() = cx.shells.keeps_out();
     *shell.sandbox_run.lock().unwrap() = sandbox_run;
     let approvals = cx.bash_approvals.as_ref().map(Arc::downgrade);
-    let (pipe_done_tx, pipe_done_rx) = std::sync::mpsc::channel();
-    let collect = {
-        let shell = shell.clone();
+    let (saved_tx, saved_rx) = std::sync::mpsc::channel();
+    let arrived = Arc::new(AtomicU64::new(0));
+    #[cfg(test)]
+    let delay = *cx.shells.reader_delay.lock().unwrap();
+    // Reading and saving are apart, so that a save that waits (the disk, the shared cache) does
+    // not hide that the output has ended.
+    let (chunks_tx, chunks_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(UNSAVED_CHUNKS);
+    let read = {
+        let arrived = arrived.clone();
         std::thread::spawn(move || {
+            #[cfg(test)]
+            std::thread::sleep(delay);
             let mut buf = [0u8; 8192];
             loop {
                 match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => shell.collect(&buf[..n]),
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => {
-                        shell.capture.as_ref().unwrap().lock().unwrap().mark_incomplete();
-                        break;
+                    Ok(0) => break true,
+                    Ok(n) => {
+                        arrived.fetch_add(1, Ordering::Release);
+                        if chunks_tx.send(buf[..n].to_vec()).is_err() {
+                            break false;
+                        }
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break false,
                 }
             }
-            let _ = pipe_done_tx.send(());
+        })
+    };
+    let collect = {
+        let (shell, arrived) = (shell.clone(), arrived.clone());
+        std::thread::spawn(move || {
+            for chunk in chunks_rx {
+                shell.collect(&chunk);
+                arrived.fetch_add(1, Ordering::Release);
+            }
+            if !read.join().unwrap_or(false) {
+                shell.capture.as_ref().unwrap().lock().unwrap().mark_incomplete();
+            }
+            // The end was published without it: nothing else closes the log.
+            if shell.cut.load(Ordering::Acquire) {
+                let mut capture = shell.capture.as_ref().unwrap().lock().unwrap();
+                capture.finish();
+                *shell.saved_capture.lock().unwrap() = capture.saved();
+            }
+            let _ = saved_tx.send(());
         })
     };
     let (waiting, shells) = (shell.clone(), Arc::downgrade(&cx.shells));
@@ -1020,21 +1138,14 @@ pub(crate) fn spawn(
         {
             crate::sandbox::settle_container_record(&record);
         }
-        let pipe_drained = pipe_done_rx.recv_timeout(PIPE_DRAIN_LIMIT).is_ok();
-        if pipe_drained {
+        // A tree that ended says how the command went, whether or not all it wrote was read.
+        if pipe_drained(&saved_rx, &arrived, PIPE_IDLE_LIMIT, PIPE_DRAIN_LIMIT) {
             let _ = collect.join();
-        } else if let Some(capture) = &waiting.capture {
-            capture.lock().unwrap().mark_incomplete();
+        } else {
+            waiting.cut.store(true, Ordering::Release);
         }
         if let Some(err) = end_result.error_message() {
             waiting.finish_failed(err, &shells);
-            return;
-        }
-        if !pipe_drained {
-            waiting.finish_failed(
-                format!("output pipe did not close within {} seconds", PIPE_DRAIN_LIMIT.as_secs()),
-                &shells,
-            );
             return;
         }
         if let Ok(code) = &waited {
@@ -2581,6 +2692,95 @@ mod tests {
         keys.lock().unwrap().add(&crate::Secret::new("newly-known"));
         let notice = crate::news::message(&[b], false, &Scan::default());
         assert!(notice.as_concat_text().contains("***********..."));
+    }
+
+    #[test]
+    fn a_pipe_that_still_gives_output_is_waited_for_and_no_longer_than_the_limit() {
+        let ms = Duration::from_millis;
+        for (chunks, closes, drained) in [(8, true, true), (0, false, false), (1000, false, false)] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let arrived = Arc::new(AtomicU64::new(0));
+            let (stop, count) = (Arc::new(AtomicBool::new(false)), arrived.clone());
+            let stopped = stop.clone();
+            // A chunk every 50 ms, then the end of the pipe or silence with it open.
+            let reader = std::thread::spawn(move || {
+                for _ in 0..chunks {
+                    if stopped.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(ms(50));
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+                if closes {
+                    let _ = tx.send(());
+                }
+                tx
+            });
+            let start = Instant::now();
+            assert_eq!(pipe_drained(&rx, &arrived, ms(300), ms(1200)), drained, "{chunks} chunks");
+            let took = start.elapsed();
+            assert!(took < ms(5000), "{took:?}");
+            // Longer than one idle wait where output went on.
+            assert!(chunks == 0 || took > ms(300), "{chunks} chunks: {took:?}");
+            stop.store(true, Ordering::SeqCst);
+            drop(reader.join());
+        }
+    }
+
+    #[test]
+    fn a_collector_that_lags_behind_an_ended_command_leaves_its_exit_code() {
+        let temp = tempfile::tempdir().unwrap();
+        let cx = Context::new(temp.path().to_owned());
+        // Far later than the wait, however slowly the command itself starts and ends.
+        *cx.shells.reader_delay.lock().unwrap() = Duration::from_secs(120);
+        let input = serde_json::json!({"command": "exit 3", "run_in_background": true});
+        let run = crate::tools::bash::run(&cx, "t", input.as_object().unwrap(), &[]);
+        crate::runtime::get().block_on(run).unwrap();
+        let work = cx.shells.find(&cx.shells.list()[0].id).unwrap();
+        assert!(work.wait_ended());
+        assert_eq!(work.ending(), Some(Ending::Exit(3)));
+        let (text, _) = work.capture.as_ref().unwrap().lock().unwrap().try_preview_at(0, None, 0).unwrap();
+        assert!(text.contains("could not be read to its end"), "{text}");
+    }
+
+    /// The cache's lock is held elsewhere throughout: the command runs, and its result comes back
+    /// without a saved log.
+    #[test]
+    fn a_held_cache_lock_does_not_hold_up_a_command() {
+        let temp = tempfile::tempdir().unwrap();
+        let cap = temp.path().join("cap");
+        let root = Capture::prepare_test_root(&cap);
+        let mut cx = Context::new(temp.path().to_owned());
+        cx.capture_root = Some(cap);
+        let _held = crate::tools::capture_budget::lock(&root).unwrap();
+        let start = Instant::now();
+        let input = serde_json::json!({"command": "echo held-lock"});
+        let run = crate::tools::bash::run(&cx, "t", input.as_object().unwrap(), &[]);
+        let answer = crate::runtime::get().block_on(run).unwrap();
+        assert!(answer.contains("held-lock") && answer.contains("busy"), "{answer}");
+        assert!(start.elapsed() < Duration::from_secs(60), "{:?}", start.elapsed());
+    }
+
+    /// Something holds the capture itself, as a collector does while it waits: the end is still
+    /// published, within the limit, with what is kept in memory.
+    #[test]
+    fn a_held_capture_does_not_hold_up_the_end_of_a_command() {
+        let temp = tempfile::tempdir().unwrap();
+        let cx = Context::new(temp.path().to_owned());
+        let (work, _) = Shells::fixture_command(&cx, temp.path(), true);
+        work.collect(b"seen before the stall");
+        let held = work.capture.as_ref().unwrap().lock().unwrap();
+        work.cut.store(true, Ordering::SeqCst);
+        let (done, finished) = std::sync::mpsc::channel();
+        let (ending, shells) = (work.clone(), Arc::downgrade(&cx.shells));
+        std::thread::spawn(move || {
+            ending.finish(Ending::Exit(0), &shells);
+            let _ = done.send(ending.output());
+        });
+        let text = finished.recv_timeout(Duration::from_secs(60)).expect("the end waited for the capture");
+        drop(held);
+        assert_eq!(work.ending(), Some(Ending::Exit(0)));
+        assert!(text.contains("seen before the stall"), "{text}");
     }
 
     #[test]

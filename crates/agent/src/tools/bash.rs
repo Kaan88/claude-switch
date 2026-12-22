@@ -215,7 +215,7 @@ pub(crate) async fn run_in_step(
         shell.kill();
         shell.wait().await;
     }
-    let text = shell.output();
+    let text = super::shells::off_runtime(|| shell.output());
     match shell.ending() {
         Some(Ending::Failed(e)) if !in_time => Err(format!(
             "{text}\n\nThe command did not finish in {} seconds and could not be cleanly ended: {e}",

@@ -1856,8 +1856,6 @@ fn handover_waits_for_running_subagent_and_includes_its_result() {
                 fake::Reply::Gate(child_gate, Box::new(say("SUBAGENT_FINAL_RESULT_42"))),
                 say(r#"{"goal":"Handover summary text"}"#),
                 say("Continued in new session."),
-                say("New title"),
-                say("Extra"),
             ],
             "cancel" => vec![
                 start_child,
@@ -1866,8 +1864,6 @@ fn handover_waits_for_running_subagent_and_includes_its_result() {
                 say("Started child."),
                 fake::Reply::Gate(child_gate, Box::new(say("SUBAGENT_CANCEL_RESULT"))),
                 say("Parent heard child after cancel."),
-                say("Title"),
-                say("Extra"),
             ],
             "stop" => vec![
                 start_child,
@@ -1877,8 +1873,6 @@ fn handover_waits_for_running_subagent_and_includes_its_result() {
                 fake::Reply::Gate(child_gate, Box::new(say("NEVER_REACHED"))),
                 say(r#"{"goal":"Handover after stop"}"#),
                 say("Continued after stop."),
-                say("New title"),
-                say("Extra"),
             ],
             _ => {
                 let high = Tokens { input: 250_000, ..Tokens::default() };
@@ -1897,7 +1891,17 @@ fn handover_waits_for_running_subagent_and_includes_its_result() {
                 ]
             }
         };
-        let mut f = fixture_with(&format!("handover-subagent-{mode}"), a_replies, script("B"), &|_, _| {});
+        let mut f = fixture_with(&format!("handover-subagent-{mode}"), Vec::new(), script("B"), &|_, _| {});
+        // The tab asks for its title beside the turns, at no fixed place among them: it is
+        // answered apart, or it takes the reply meant for the child or the summary.
+        let in_order = std::sync::Mutex::new(std::collections::VecDeque::from(a_replies));
+        f.a.set_handler(move |request| {
+            if request.json()["system"].to_string().contains("You name chat sessions") {
+                return fake::anthropic_turn(&["New title"], &[], Tokens::default());
+            }
+            let next = in_order.lock().unwrap().pop_front();
+            next.unwrap_or_else(|| fake::anthropic_turn(&["Extra"], &[], Tokens::default()))
+        });
         let id = f.id;
         let old_session_id = f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session.clone();
         f.say(id, "Start background helper");
