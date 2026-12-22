@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- GPT models of a ChatGPT sign-in have effort levels in native tabs. Press "Read models" once in Settings › Native agent to get them.
 - A long native chat or subagent on a Claude model of the gateway no longer ends with "Two summaries in a row left more than three quarters of the compaction point in use" although its own request is small. After a summary in the middle of a turn the gateway begins a new process instead of going on with the old conversation, a history the gateway's Claude Code shortened on its own is summarized before it can come back whole, and usage added up over several calls no longer sets off a summary.
 - Native tabs have one permission mode each, in the tab's menu: Ask, Edits, Open and Sandbox. **Open is the new default**: commands, file changes, web requests and MCP tools run without asking, in any folder and without a sandbox, deletes and force pushes included. File tools still ask for `.env` files and credential folders. Existing native tabs move to Open, which the window says once; pick Ask or Edits in the tab's menu to be asked again. Subagents, worktree tabs and forks inherit the mode, and a change holds for the running turn. The headless agent is unchanged.
 - In native tabs, a permission nobody answers for five minutes is declined and a question is left to the agent, so a turn no longer waits for hours. The agent is told that nobody answered, and to skip what needs permission. Typing or picking in a card starts the time again; cards that come back after a restart wait until their tab is shown.

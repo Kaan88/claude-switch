@@ -70,6 +70,27 @@ fn a_chatgpt_sign_ins_list_is_read() {
     assert_eq!(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["gpt-6.2-sol"]);
 }
 
+/// The list of a ChatGPT sign-in names the levels in fields of its own. Those a native tab does not
+/// have (`ultra`) are left out.
+#[test]
+fn a_chatgpt_sign_ins_list_gives_the_effort_levels() {
+    let level = |name: &str| json!({"effort": name, "description": "How long it thinks"});
+    let levels = ["low", "medium", "high", "xhigh", "max", "ultra"].map(level);
+    let model = FakeModel::start(vec![]);
+    model.set_models(
+        200,
+        json!({"models": [
+            {"slug": "gpt-6.2-sol", "visibility": "list", "default_reasoning_level": "low",
+             "supported_reasoning_levels": levels},
+            {"slug": "gpt-plain", "visibility": "list", "default_reasoning_level": null,
+             "supported_reasoning_levels": []}]}),
+    );
+    let models = probe::models(&config(Format::Responses, &model.url)).unwrap();
+    assert_eq!(models[0].efforts, ["low", "medium", "high", "xhigh", "max"]);
+    assert_eq!(models[0].default_effort.as_deref(), Some("low"));
+    assert_eq!((models[1].efforts.len(), models[1].default_effort.as_deref()), (0, None));
+}
+
 #[test]
 fn a_window_the_endpoint_gives_wins() {
     let model = FakeModel::start(vec![]);
