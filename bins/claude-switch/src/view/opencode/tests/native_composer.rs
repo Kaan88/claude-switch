@@ -28,6 +28,7 @@ fn native_status() -> Status {
         id: "claude-sonnet-5-5".into(),
         name: "claude-sonnet-5-5".into(),
         variants: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+        default_variant: None,
         images: Some(true),
     }];
     status.panels.context.tokens = Some(12_340);
@@ -600,6 +601,7 @@ fn native_slash_commands_with_args_choices_validation_and_attachments() {
         id: "claude-opus-5-5".into(),
         name: "claude-opus-5-5".into(),
         variants: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+        default_variant: None,
         images: Some(true),
     });
     status.commands = vec![
@@ -1360,6 +1362,7 @@ fn duplicate_model_ids_across_endpoints_require_disambiguation_and_chips_carry_e
             id: "shared-sonnet".into(),
             name: "shared-sonnet".into(),
             variants: vec!["low".into(), "high".into()],
+            default_variant: None,
             images: Some(true),
         },
         ModelInfo {
@@ -1367,6 +1370,7 @@ fn duplicate_model_ids_across_endpoints_require_disambiguation_and_chips_carry_e
             id: "shared-sonnet".into(),
             name: "shared-sonnet".into(),
             variants: vec!["high".into()],
+            default_variant: None,
             images: Some(true),
         },
     ];
