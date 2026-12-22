@@ -20,3 +20,6 @@ upstream does. Switch reads the log lines of `retry.rs` (`crates/agent/src/retry
 `alive.rs`: the streaming parsers of `formats/` (Anthropic, Google, OpenAI, Responses; Ollama uses
 OpenAI's) tell of every line of an answer, also of thinking and tool arguments, which they give
 nothing for. Switch shows how long a service has been silent by it.
+
+`formats/openai.rs`, `formats/anthropic.rs`: a conversation refused as too long in an open stream is
+`ContextLengthExceeded`, as it is when refused with a status. Upstream makes a server or request error of it.

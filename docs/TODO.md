@@ -65,13 +65,6 @@ Updated 2026-12-22. Read `DESIGN.md` first. Line numbers under "Open" are those 
   probably keeps an original for the same reason. The row: `bins/claude-switch/src/duplicates.rs:879` `toggle_key` highlights a
   row that has a reason not to be deleted (`:266` `row_block`) but does not tick it. Say the reason at the row.
 
-- **A model without a saved context window makes subagents fail within seconds** (owner, 2026-12-22; `claude-sonnet-5-6` and
-  `claude-opus-5-5-high`). The window falls back to 64,000 (`crates/agent/src/config.rs:134` `effective_window`), compaction
-  starts at half of it, and the fixed instructions and tools alone take about 30,000. For an id with an effort at its end, use
-  the window of its base model; refuse or warn before starting a subagent whose window is unknown and too small
-  (`crates/agent/src/subagents.rs:611`, `native_chat_tab.rs:368`). The Task tool cannot set an effort either: a subagent takes
-  the tab's.
-
 - **Model picker of native tabs: the wheel scrolls the wrong way and the scrollbar cannot be dragged** (owner, 2026-12-22).
   `view/opencode/composer.rs:1407` passes the wheel's step unturned where other menus turn it. The accounts dropdown has the same
   fault (`app/events.rs:267`). The scrollbar is the toolkit's: its menu draws one and takes no press on it, so fix that there.
@@ -79,11 +72,6 @@ Updated 2026-12-22. Read `DESIGN.md` first. Line numbers under "Open" are those 
 - **Settings › Theme: the page's scrollbar is drawn under the palette cards** (owner, 2026-12-22). The cards
   (`dialogs/settings/appearance.rs:109`, `dialogs/settings/tiles.rs:88`) take the row's full width and are painted over the form
   (`dialogs/settings/pages.rs:106`). Keep the scrollbar on top or leave room for it.
-
-- **A save that ends can undo another window's endpoint change** (2026-12-20). To see it: with two windows open, remove an
-  endpoint in one while the other saves something else and an endpoint is edited there. `crates/core/src/config.rs:451`
-  `carry_edits`, called from `state/recovery.rs:95` `config_applied`, puts this window's whole `nativeAgent` group on top. It
-  needs the field-by-field merge that `save_changes` (`config.rs:403`) already does.
 
 - **One damaged or missing saved picture keeps every tab from being offered at start.** To see it: remove a file from the saved
   tabs' picture folder and start Switch. `resume_tabs_pictures.rs:142` `restore` fails and `resume_tabs_disk.rs:62` `load`
@@ -244,8 +232,7 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
   - Left of finding 74: "Open a copy" from a native row in the Sessions list.
   - Wording: text that still says OpenCode in a native tab, for example `app/pointer.rs:207`, `termapp.rs:523`, `tabs.rs:203`,
     `switch_update.rs:471`, `view/opencode/mod.rs:75`, `view/opencode/asks/layout.rs:63`. A last sweep before the release.
-- **Model lists of the endpoints kept fresh:** branch `fix/fresh-models`. **Pictures through the gateway, and models that take none:**
-  #186.
+- **Pictures through the gateway, and models that take none:** #186.
 - **Remote mode: native tabs from the phone** (owner, 2026-12-22: "start remote mode work. in stages so it's usable in all new
   releases with more and more features."). Off by default, one switch in Settings › Remote; with it off nothing listens. It
   listens on 127.0.0.1 only and is reached through the owner's Cloudflare Access, whose token Switch checks on every route. Each
@@ -302,6 +289,13 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
 - **Antigravity job output on the Workers tab** (#57, `crates/core/src/bridge/log/agy.rs`): messages, tool calls, command output and
   the final answer.
 - **The `fixed | agent` automatic handover setting stays** (owner, 2026-12-14), with "Chosen by the agent" as the default.
+- **A model without a saved context window made subagents fail within seconds** (owner, 2026-12-22; closed the same day, #194). A
+  subagent whose window is not known and too small as assumed is refused at once and says where to set it; a tab shows a note. A
+  changed window reaches open tabs and their subagents.
+- **Model lists of the endpoints kept fresh** (#194, 2026-12-22): read at the start and when the model menu opens on an old list.
+- **A save that ends can undo another window's endpoint change** (2026-12-22). Edits made while a save runs are carried
+  over with the same field-by-field merge as the save itself. A field another window changed meanwhile keeps that
+  window's value, and the window says so.
 - **Native agent: the gateway session header** (owner, 2026-12-19; closed 2026-12-22). Every native
   session sends `model-gateway-session` with its id. Continuation measured for Claude and Antigravity models
   on claude-workers pull request 69: `docs/NATIVE-AGENT.md`, "Through claude-workers' gateway".

@@ -149,6 +149,7 @@ there when the job starts; the events are as they would be without it.
 | `assistant` | One whole block in `message.content`: `text`, `thinking` or `tool_use` |
 | `user` | One `tool_result`: `tool_use_id`, `content` (text), `is_error` |
 | `system` / `api_retry` | A model call failed and is tried again: `attempt`, `max_retries`, `error` |
+| `system` / `warning` | Something to put right while the job goes on, in `message`: a context window that is not known and too small as assumed |
 | `system` / `background_tasks_changed` | The background commands that run now: `tasks` of `task_id`, `task_type` (`local_bash`), `description` |
 | `result` | A turn is over |
 

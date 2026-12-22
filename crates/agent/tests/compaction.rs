@@ -261,9 +261,18 @@ fn full() -> fake::Reply {
     )
 }
 
+/// The same refusal once the answer's stream has begun, as the gateway gives it.
+fn full_in_stream() -> fake::Reply {
+    let error = serde_json::json!({"type": "error", "error": {"type": "invalid_request_error",
+        "message": "prompt is too long: the conversation is longer than the model's context window"}});
+    fake::Reply::Sse(vec![(Duration::ZERO, format!("event: error\ndata: {error}\n\n"))])
+}
+
 #[test]
 fn retry_only_the_rejected_call_once() {
-    for again in [true, false] {
+    for (again, full) in
+        [(true, full as fn() -> fake::Reply), (false, full), (true, full_in_stream), (false, full_in_stream)]
+    {
         let dir = Dir::new("rejected");
         let model = FakeModel::start(vec![
             step(1, 1000),
@@ -701,6 +710,100 @@ fn two_summaries_without_progress_end_the_turn() {
         assert_eq!(events.iter().filter(|e| matches!(e, Event::ToolResult { .. })).count(), 2);
         assert!(!events.iter().any(|e| matches!(e,Event::ToolCall{id,..} if id=="call-3")));
     }
+}
+
+/// About 25,500 tokens of instructions: more than the assumed window's summaries can leave free.
+fn unknown_window(dir: &Dir, model: &FakeModel) -> (Session, mpsc::Receiver<()>) {
+    let mut c = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    c.endpoint_name = Some("Gateway".into());
+    c.system_prompt = "fixed ".repeat(12_750);
+    c.cwd = dir.0.clone();
+    c.subagent_models = vec!["unknown".into(), "known".into()];
+    c.subagent_windows.insert("known".into(), 200_000);
+    c.compaction = Some(Policy::local(Default::default()));
+    let (tx, rx) = mpsc::channel();
+    let wake = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    (Session::open_file("window", c, &dir.0.join("window.jsonl"), wake).unwrap(), rx)
+}
+
+#[test]
+fn a_tab_is_warned_once_before_a_turn_in_an_assumed_window_too_small() {
+    let dir = Dir::new("unknown-window-tab");
+    let answer = || fake::anthropic_turn(&["done"], &[], Tokens::default());
+    let model = FakeModel::start(vec![answer(), answer()]);
+    let (s, rx) = unknown_window(&dir, &model);
+    s.send("one");
+    let events = idle(&s, &rx);
+    let at = |f: fn(&Event) -> bool| events.iter().position(f);
+    let warned = at(|e| matches!(e, Event::Warning(_))).expect("a warning");
+    assert!(warned < at(|e| matches!(e, Event::Text { .. })).unwrap());
+    let Event::Warning(why) = &events[warned] else { unreachable!() };
+    assert!(why.contains("sonnet") && why.contains("Settings › Native agent, under Gateway"), "{why}");
+    assert!(matches!(events.last(), Some(Event::Idle(End::Done))), "the tab still answers");
+    s.send("two");
+    assert!(!idle(&s, &rx).iter().any(|e| matches!(e, Event::Warning(_))), "once is enough");
+}
+
+#[test]
+fn a_subagent_in_an_assumed_window_too_small_is_refused_before_it_asks() {
+    let dir = Dir::new("unknown-window-child");
+    let task = |id, model: &str| {
+        let input = serde_json::json!({"description": "Look", "prompt": "Look", "model": model});
+        fake::anthropic_turn(&[], &[fake::Call(id, "Task", input)], Tokens::default())
+    };
+    let model = FakeModel::start(vec![
+        task("t1", "unknown"),
+        task("t2", "known"),
+        fake::anthropic_turn(&["found"], &[], Tokens::default()),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let (s, rx) = unknown_window(&dir, &model);
+    s.send("look twice");
+    let events = idle(&s, &rx);
+    let result = |call: &str| {
+        events.iter().find_map(|e| match e {
+            Event::ToolResult { id, output, is_error } if id == call => Some((output.clone(), *is_error)),
+            _ => None,
+        })
+    };
+    let (why, failed) = result("t1").unwrap();
+    assert!(failed && why.contains("The context window of unknown is not known"), "{why}");
+    let (text, failed) = result("t2").unwrap();
+    assert!(!failed && text.contains("found"), "{text}");
+    let asked: Vec<_> = model.model_requests().iter().map(|r| r.json()["model"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(asked, ["sonnet", "sonnet", "known", "sonnet"], "nothing was sent to the refused one");
+}
+
+/// The user types the window in Settings after the subagent failed, and the model resumes it.
+#[test]
+fn a_resumed_subagent_has_the_window_set_since_it_failed() {
+    let dir = Dir::new("resumed-window");
+    let task = |id, input| fake::anthropic_turn(&[], &[fake::Call(id, "Task", input)], Tokens::default());
+    let model = FakeModel::start(vec![
+        task("t1", serde_json::json!({"description": "Look", "prompt": "Look", "model": "unknown"})),
+        fake::anthropic_turn(&["it failed"], &[], Tokens::default()),
+    ]);
+    let (s, rx) = unknown_window(&dir, &model);
+    s.send("look");
+    idle(&s, &rx);
+    let id = s.children()[0].id.clone();
+    assert_eq!(model.model_requests().len(), 2, "refused before it asked");
+
+    s.set_subagent_windows(None, [("unknown".to_owned(), 200_000)].into());
+    model.push(task("t2", serde_json::json!({"description": "Look", "prompt": "Go on", "resume": id})));
+    model.push(fake::anthropic_turn(&["found"], &[], Tokens::default()));
+    model.push(fake::anthropic_turn(&["done"], &[], Tokens::default()));
+    s.send("go on");
+    let events = idle(&s, &rx);
+    let result = events.iter().find_map(|e| match e {
+        Event::ToolResult { id, output, is_error } if id == "t2" => Some((output.clone(), *is_error)),
+        _ => None,
+    });
+    let (text, failed) = result.unwrap();
+    assert!(!failed && text.contains("found"), "{text}");
+    assert_eq!(s.child(&id).unwrap().context_window(), Some(200_000));
 }
 
 #[test]

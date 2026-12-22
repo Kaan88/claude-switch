@@ -99,12 +99,18 @@ impl Source {
         }
     }
 
-    /// The file's settings with the edits made since a failed save carried over
-    /// ([`config::carry_edits`]).
-    pub fn carry_config_edits(&self, file: &Config, sent: &Config, now: &Config) -> Config {
+    /// The file's settings with the edits made since a save was sent carried over, and what
+    /// another window's change kept out of them ([`config::carry_edits`]).
+    pub fn carry_config_edits(
+        &self,
+        file: &Config,
+        last: &Config,
+        sent: &Config,
+        now: &Config,
+    ) -> (Config, Option<Refusal>) {
         match self {
-            Source::Real(roots) => config::carry_edits(roots, file, sent, now),
-            Source::Demo => now.clone(),
+            Source::Real(roots) => config::carry_edits(roots, file, last, sent, now),
+            Source::Demo => (now.clone(), None),
         }
     }
 

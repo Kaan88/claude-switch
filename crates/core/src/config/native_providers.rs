@@ -91,11 +91,14 @@ impl NativeAgent {
             let saved = text("keyName");
             let saved = if saved.is_empty() { original } else { saved };
             let key_name = (saved != name).then_some(saved);
+            let key_env = Some(text("keyEnv")).filter(|k| super::valid_env(k));
+            let env_origin_unverified = e["envOriginUnverified"] == true && key_env.is_some();
             self.add_endpoint(Endpoint {
                 name,
                 format: Format::Provider,
                 base_url: text("baseUrl"),
-                key_env: Some(text("keyEnv")).filter(|k| super::valid_env(k)),
+                key_env,
+                env_origin_unverified,
                 chatgpt: false,
                 models: read_models(&e["models"]),
                 cold_minutes: read_cold_minutes(&e["coldMinutes"]),
@@ -129,6 +132,9 @@ impl NativeAgent {
             });
             if p.key_pending {
                 row["keyPending"] = json!(true);
+            }
+            if e.env_origin_unverified && e.key_env.is_some() {
+                row["envOriginUnverified"] = json!(true);
             }
             Some(row)
         });

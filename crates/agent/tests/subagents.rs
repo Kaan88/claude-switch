@@ -12,6 +12,10 @@ use oi_kit_provider_types::conversation::Conversation;
 use serde_json::json;
 
 fn open(model: &FakeModel, name: &str) -> (Session, mpsc::Receiver<()>) {
+    open_with(model, name, |_| {})
+}
+
+fn open_with(model: &FakeModel, name: &str, change: impl FnOnce(&mut Config)) -> (Session, mpsc::Receiver<()>) {
     let (tx, rx) = mpsc::channel();
     let tx = std::sync::Mutex::new(tx);
     let wake = Arc::new(move || {
@@ -32,6 +36,7 @@ fn open(model: &FakeModel, name: &str) -> (Session, mpsc::Receiver<()>) {
     config.subagent_windows.insert("haiku".into(), 48_000);
     config.subagent_models = vec!["haiku".into(), "opus".into()];
     config.claude_home = None;
+    change(&mut config);
     (Session::open("parent", config, Conversation::empty(), wake).unwrap(), rx)
 }
 
@@ -91,6 +96,48 @@ fn a_task_runs_a_child_on_the_model_it_names_and_answers_with_its_last_message()
     );
     assert!(children[0].ended_ms.is_some());
     assert!(s.child(&children[0].id).is_some_and(|c| !c.shown().is_empty()));
+}
+
+#[test]
+fn a_task_sets_an_effort_its_model_takes() {
+    let task = |id, extra: serde_json::Value| {
+        let mut input = json!({"description": "Look", "prompt": "Look"});
+        input.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        fake::anthropic_turn(&[], &[Call(id, "Task", input)], Tokens::default())
+    };
+    let answer = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let model = FakeModel::start(vec![
+        task("t1", json!({"model": "opus", "effort": "max"})),
+        answer("hard"),
+        // Over the agent file's low.
+        task("t2", json!({"subagent_type": "reviewer", "effort": "high"})),
+        answer("reviewed"),
+        task("t3", json!({"model": "haiku", "effort": "max"})),
+        task("t4", json!({"model": "other", "effort": "low"})),
+        answer("Done."),
+    ]);
+    let (s, wake) = open_with(&model, "effort", |config| {
+        config.subagent_models.push("other".into());
+        let levels = |l: &[&str]| l.iter().map(|l| (*l).to_owned()).collect::<Vec<_>>();
+        config.subagent_efforts.insert("opus".into(), levels(&["high", "max"]));
+        config.subagent_efforts.insert("haiku".into(), levels(&["low", "high"]));
+    });
+    s.send("look");
+    let events = until(&s, &wake, "idle", idle);
+    let r: Vec<_> = model.model_requests().iter().map(|r| r.json()).collect();
+    assert_eq!(r.len(), 7, "the refused ones sent nothing");
+    let tool = r[0]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "Task").unwrap();
+    assert_eq!(tool["input_schema"]["properties"]["effort"]["enum"], json!(["low", "high", "max"]));
+    assert_eq!((&r[1]["model"], &r[1]["output_config"]["effort"]), (&json!("opus"), &json!("max")));
+    assert_eq!((&r[3]["model"], &r[3]["output_config"]["effort"]), (&json!("haiku"), &json!("high")));
+    let result = |call: &str| {
+        events.iter().find_map(|e| match e {
+            Event::ToolResult { id, output, is_error: true } if id == call => Some(output.clone()),
+            _ => None,
+        })
+    };
+    assert_eq!(result("t3").as_deref(), Some("haiku has no effort max. It takes: low, high."));
+    assert_eq!(result("t4").as_deref(), Some("other has no effort levels to choose. Leave effort out."));
 }
 
 #[test]

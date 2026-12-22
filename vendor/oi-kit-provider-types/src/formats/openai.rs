@@ -1273,6 +1273,10 @@ fn parse_streaming_chunk(line: &str) -> Result<Option<StreamingChunk>, ProviderE
             .get("message")
             .and_then(|m| m.as_str())
             .unwrap_or("Unknown server error");
+        // Claude Switch: a conversation found too long once the stream has begun is no server error.
+        if error.get("code").and_then(|c| c.as_str()) == Some("context_length_exceeded") {
+            return Err(ProviderError::ContextLengthExceeded(message.to_string()));
+        }
         return Err(ProviderError::ServerError(message.to_string()));
     }
 

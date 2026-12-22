@@ -26,6 +26,8 @@ pub enum Event {
     Taken(String),
     /// A model call is about to be made.
     Calling,
+    /// Something the user should know and can put right; the turn goes on.
+    Warning(String),
     /// A model call failed and is made again ([`crate::retry::listen`]).
     Retry(crate::retry::Retry),
     /// The gateway is busy: the model call waits this long and is made again.
