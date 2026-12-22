@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -8,7 +9,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crossbeam_queue::ArrayQueue;
 use http_body_util::{BodyExt, Full, StreamBody, combinators::UnsyncBoxBody};
 use hyper::body::{Bytes, Frame, Incoming};
-use hyper::header::{ALLOW, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, HeaderMap};
+use hyper::header::{
+    ALLOW, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, HOST, HeaderMap, IF_NONE_MATCH,
+};
 use hyper::{Method, Request, Response, StatusCode, server::conn::http1, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
@@ -35,6 +38,8 @@ struct View {
     tabs: Arc<Vec<Tab>>,
     generations: HashMap<u64, u64>,
     versions: Vec<Option<Revision>>,
+    /// Counts each tab's own changes, so another tab's do not make a phone read this one again.
+    changes: HashMap<u64, u64>,
     next_generation: u64,
     events: Events,
 }
@@ -45,6 +50,7 @@ impl View {
             tabs: Arc::default(),
             generations: HashMap::new(),
             versions: Vec::new(),
+            changes: HashMap::new(),
             next_generation: 0,
             events: Events::new(identity),
         }
@@ -57,6 +63,7 @@ impl View {
             return false;
         }
         let mut generations = HashMap::new();
+        let mut changes = HashMap::new();
         for (tab, version) in tabs.iter().zip(&versions) {
             let undo = version.as_ref().and_then(|version| version.undo.as_ref());
             let previous = self.tabs.iter().zip(&self.versions).any(|(old, old_version)| {
@@ -69,8 +76,12 @@ impl View {
                 self.next_generation
             });
             generations.insert(tab.id, generation);
+            let same = self.tabs.iter().zip(&self.versions).any(|old| old == (tab, version));
+            let change = self.changes.get(&tab.id).copied().unwrap_or_default();
+            changes.insert(tab.id, change + u64::from(!same));
         }
         self.generations = generations;
+        self.changes = changes;
         if let Some(pending) = pending {
             self.tabs = Arc::new(pending);
         }
@@ -169,6 +180,7 @@ impl Site {
             wrong.headers_mut().insert(ALLOW, Method::GET.as_str().parse().expect("static method"));
             return wrong;
         }
+        let known = single_header(request.headers(), IF_NONE_MATCH.as_str());
         let response = match request.uri().path() {
             "/" => asset("text/html; charset=utf-8", include_bytes!("web/index.html")),
             "/style.css" => asset("text/css; charset=utf-8", include_bytes!("web/style.css")),
@@ -179,12 +191,16 @@ impl Site {
             }
             "/tabs" => {
                 let tabs = Arc::clone(&self.view.lock().unwrap().tabs);
-                json(snapshot::list(&tabs))
+                let list = snapshot::list(&tabs);
+                let mut hash = DefaultHasher::new();
+                list.hash(&mut hash);
+                let tag = format!("\"{}:{:x}\"", self.identity, hash.finish());
+                if has(known, &tag) { unchanged(&tag) } else { tagged(json(list), &tag) }
             }
             path => {
                 let tab = path.strip_prefix("/tabs/").and_then(|id| id.parse().ok());
                 if let Some(tab) = tab {
-                    self.transcript(tab, request.uri().query()).await
+                    self.transcript(tab, request.uri().query(), known).await
                 } else {
                     empty(StatusCode::NOT_FOUND)
                 }
@@ -193,7 +209,8 @@ impl Site {
         if expires <= unix_now() { refused() } else { response }
     }
 
-    async fn transcript(&self, id: u64, query: Option<&str>) -> Response<Body> {
+    /// A page of tab `id`. A phone that has the newest one already (`known`) gets no copy of it.
+    async fn transcript(&self, id: u64, query: Option<&str>, known: Option<&str>) -> Response<Body> {
         let before = if let Some(query) = query {
             let Some(cursor) = query.strip_prefix("before=").and_then(snapshot::cursor) else {
                 return empty(StatusCode::BAD_REQUEST);
@@ -202,11 +219,16 @@ impl Site {
         } else {
             None
         };
-        let (tabs, generation) = {
+        let (tabs, generation, change) = {
             let view = self.view.lock().unwrap();
-            (Arc::clone(&view.tabs), view.generations.get(&id).copied())
+            (Arc::clone(&view.tabs), view.generations.get(&id).copied(), view.changes.get(&id).copied())
         };
         let Some(generation) = generation else { return empty(StatusCode::NOT_FOUND) };
+        // Numbered before the page is read: what changes meanwhile makes the phone read once more.
+        let tag = format!("\"{}:{generation}:{}\"", self.identity, change.unwrap_or_default());
+        if before.is_none() && has(known, &tag) {
+            return unchanged(&tag);
+        }
         // A second phone waits its turn; an error would tell it that the connection is broken.
         let Ok(permit) = Arc::clone(&self.history_reads).acquire_owned().await else {
             return empty(StatusCode::SERVICE_UNAVAILABLE);
@@ -221,7 +243,8 @@ impl Site {
             return empty(StatusCode::NOT_FOUND);
         }
         match result {
-            Ok(Some(bytes)) if !bytes.is_empty() => json(bytes),
+            Ok(Some(bytes)) if !bytes.is_empty() && before.is_some() => json(bytes),
+            Ok(Some(bytes)) if !bytes.is_empty() => tagged(json(bytes), &tag),
             _ => empty(StatusCode::SERVICE_UNAVAILABLE),
         }
     }
@@ -232,6 +255,20 @@ fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     let mut values = all.iter();
     let value = values.next()?.to_str().ok()?;
     values.next().is_none().then_some(value)
+}
+
+/// Whether the phone named this version. Cloudflare marks a tag weak when it compresses the page.
+fn has(known: Option<&str>, tag: &str) -> bool {
+    known.is_some_and(|known| known.split(',').any(|one| one.trim().trim_start_matches("W/") == tag))
+}
+
+fn unchanged(tag: &str) -> Response<Body> {
+    tagged(empty(StatusCode::NOT_MODIFIED), tag)
+}
+
+fn tagged(mut response: Response<Body>, tag: &str) -> Response<Body> {
+    response.headers_mut().insert(ETAG, tag.parse().expect("tags are plain text"));
+    response
 }
 
 fn stream(
@@ -327,9 +364,41 @@ mod tests {
         let site = site(vec![Tab::sample(1)]);
         let busy = Arc::clone(&site.history_reads).acquire_many_owned(2).await.unwrap();
         let waiting = Arc::clone(&site);
-        let mut read = tokio::spawn(async move { waiting.transcript(1, None).await.status() });
+        let mut read = tokio::spawn(async move { waiting.transcript(1, None, None).await.status() });
         assert!(tokio::time::timeout(Duration::from_millis(50), &mut read).await.is_err(), "it waits");
         drop(busy);
         assert_eq!(read.await.unwrap(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_page_the_phone_has_is_not_sent_again_until_its_own_tab_changes() {
+        let site = site(vec![Tab::sample(1), Tab::sample(2)]);
+        let read = async |known: Option<&str>| {
+            let response = site.transcript(1, None, known).await;
+            let tag = response.headers()[ETAG].to_str().unwrap().to_owned();
+            let (status, body) = (response.status(), response.into_body().collect().await.unwrap().to_bytes());
+            assert_eq!(body.is_empty(), status == StatusCode::NOT_MODIFIED);
+            (status, tag)
+        };
+        let refresh = |tabs| assert!(site.view.lock().unwrap().refresh(Some(tabs)));
+        let (status, tag) = read(None).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Answered without waiting for a turn: no page is built.
+        let busy = Arc::clone(&site.history_reads).acquire_many_owned(2).await.unwrap();
+        assert_eq!(read(Some(&tag)).await, (StatusCode::NOT_MODIFIED, tag.clone()));
+        assert_eq!(read(Some(&format!("W/{tag}"))).await.0, StatusCode::NOT_MODIFIED);
+        refresh(vec![Tab::sample(1), Tab::renamed(2, "It streams")]);
+        assert_eq!(read(Some(&tag)).await.0, StatusCode::NOT_MODIFIED, "another tab changed");
+        drop(busy);
+
+        refresh(vec![Tab::renamed(1, "Changed"), Tab::renamed(2, "It streams")]);
+        let (status, newer) = read(Some(&tag)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(newer, tag);
+        // Closed and opened again with the same number, it is still another chat.
+        refresh(vec![]);
+        refresh(vec![Tab::sample(1)]);
+        assert_eq!(read(Some(&tag)).await.0, StatusCode::OK);
     }
 }

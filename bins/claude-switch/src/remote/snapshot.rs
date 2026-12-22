@@ -122,6 +122,11 @@ impl Tab {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn renamed(id: u64, title: &str) -> Self {
+        Self { title: title.into(), ..Self::sample(id) }
+    }
+
     pub(super) fn version(&self) -> Option<Revision> {
         self.session().map(|session| Revision {
             history: session.version(),
