@@ -264,7 +264,8 @@ impl AppState {
                         p.wheel(dy);
                     }
                 } else if self.accounts_dd.is_open() {
-                    self.accounts_dd.wheel(x, y, dy);
+                    // The event's `dy` is positive upwards; the list's is towards the end.
+                    self.accounts_dd.wheel(x, y, -dy);
                 } else if let Some((_, menu)) = &mut self.menu {
                     menu.scroll_by(-dy);
                 } else if self.dialog.is_some() {

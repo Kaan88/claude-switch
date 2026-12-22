@@ -1401,10 +1401,11 @@ impl Composer {
         }
         if let Some(picker) = &mut self.picker {
             if picker.filter_input.menu_open() {
-                let o = picker.filter_input.wheel((x, y), -dy);
+                let o = picker.filter_input.wheel((x, y), dy);
                 return if o.redraw() { ComposerAction::Redraw } else { ComposerAction::Taken };
             }
-            let moved = picker.cascade.wheel(x, y, dy);
+            // The event's `dy` is positive upwards; the cascade's is positive towards the end.
+            let moved = picker.cascade.wheel(x, y, -dy);
             return if moved { ComposerAction::Redraw } else { ComposerAction::Taken };
         }
         if let Some(area) = self.area {

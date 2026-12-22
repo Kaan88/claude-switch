@@ -20,6 +20,8 @@ pub(super) const MORE_TERMINAL: u32 = 386;
 
 /// The form's label inset, which the grid's left and right edges follow.
 const INSET: f32 = 12.0;
+/// The width of the form's scrollbar track at the right edge of its body.
+const BAR_TRACK: f32 = 12.0;
 /// Between cards, across and down.
 const GAP: f32 = 12.0;
 pub(super) const CARD_H: f32 = 86.0;
@@ -123,7 +125,11 @@ pub(super) fn hit(form: &Form, x: f32, y: f32) -> Option<(u32, usize)> {
 /// Whether the pointer is on a grid line, cards or not. The form's own control for the row is
 /// under the cards and must not take the press.
 pub(super) fn covers(form: &Form, x: f32, y: f32) -> bool {
-    !form.popup_open() && form.body_rect().contains(x, y) && lines(form).any(|l| l.rect.contains(x, y))
+    // Not the form's scrollbar track at the right edge: the bar is the form's to take.
+    !form.popup_open()
+        && form.body_rect().contains(x, y)
+        && x < form.body_rect().right() - BAR_TRACK
+        && lines(form).any(|l| l.rect.contains(x, y))
 }
 
 /// Scrolls the focused grid line wholly into view: the form reveals only its first row.
@@ -230,8 +236,11 @@ pub(super) fn draw(
             continue;
         }
         let Some((family, group)) = group(l.id) else { continue };
-        // The form's row (its hover fill and the dropdown it would draw) is under the grid.
-        p.fill(l.rect, pal.popup);
+        // The form's row (its hover fill and the dropdown it would draw) is under the grid. The
+        // form's scrollbar was drawn before this and lies over the row's right edge: the cover
+        // stops short of its track, so the bar stays on top.
+        let cover = Rect::new(l.rect.x, l.rect.y, (body.right() - BAR_TRACK - l.rect.x).clamp(0.0, l.rect.w), l.rect.h);
+        p.fill(cover, pal.popup);
         p.text(Face::Ui, 13.5, l.rect.x + INSET, l.rect.y + ROW_H / 2.0, l.label, pal.text, l.rect.w - 2.0 * INSET);
         if l.rule {
             let px = p.px().max(1.0);

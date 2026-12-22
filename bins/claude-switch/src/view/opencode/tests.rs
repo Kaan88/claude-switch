@@ -850,6 +850,60 @@ fn model_agent_and_terminal_toolbar_controls_work_including_search_and_variants(
     );
 }
 
+/// The wheel moves the open model list the way it does everywhere else: turning it away from
+/// you (positive `dy`, as winit and `Event::Wheel` give it) shows earlier rows, turning it
+/// towards you shows later ones. The list once ran backwards. With `CS_PICKER_SHOTS` set, the
+/// open list is saved there in the dark and the light window.
+#[test]
+fn the_wheel_scrolls_the_open_model_list_the_right_way_round() {
+    let models: Vec<ModelInfo> = (0..60)
+        .map(|i| ModelInfo {
+            images: Some(true),
+            provider: "acme".into(),
+            id: format!("model-{i}"),
+            name: format!("Model {i}"),
+            variants: Vec::new(),
+            default_variant: None,
+        })
+        .collect();
+    let shots = std::env::var_os("CS_PICKER_SHOTS").map(PathBuf::from);
+    for (theme, pal) in [("dark", dark_pal()), ("light", light_pal())] {
+        let port = FakePort::new();
+        let mut st = ready_status();
+        st.models = models.clone();
+        port.push_status(st);
+        let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+        let now = Instant::now();
+        draw_frame(&mut pane, &pal, 900.0, 420.0, 1.0, now);
+        let model_r = pane.composer.hit_rect(ToolbarHit::Model).expect("Model chip");
+        pane.pointer_press(model_r.cx(), model_r.cy(), Button::Left, 1, Mods::default(), now);
+        pane.pointer_release(model_r.cx(), model_r.cy(), Button::Left, Mods::default(), now);
+        assert_eq!(pane.composer.picker_kind(), Some(PickerKind::Model));
+        draw_frame(&mut pane, &pal, 900.0, 420.0, 1.0, now);
+        let (row, _) = pane.composer.picker_row(1);
+        let (x, y) = (row.x + 40.0, row.cy());
+        let top = |pane: &OpenCodePane| pane.composer.picker_row(1).0.y;
+        let at_rest = top(&pane);
+
+        // Towards the person (negative `dy`) goes down the list: the rows move up.
+        pane.wheel(x, y, 0.0, -96.0, now);
+        draw_frame(&mut pane, &pal, 900.0, 420.0, 1.0, now);
+        let down = top(&pane);
+        assert!(down < at_rest - 50.0, "{theme}: wheeling down moves the rows up ({at_rest} -> {down})");
+        if let Some(dir) = &shots {
+            let bmp = draw_frame(&mut pane, &pal, 900.0, 420.0, 1.0, now);
+            bmp.write_png(&dir.join(format!("model-list-{theme}.png"))).unwrap();
+        }
+        // Away from the person (positive `dy`) comes back up, and stops at the top.
+        pane.wheel(x, y, 0.0, 96.0, now);
+        draw_frame(&mut pane, &pal, 900.0, 420.0, 1.0, now);
+        assert_eq!(top(&pane), at_rest, "{theme}: wheeling up returns to the top");
+        pane.wheel(x, y, 0.0, 96.0, now);
+        draw_frame(&mut pane, &pal, 900.0, 420.0, 1.0, now);
+        assert_eq!(top(&pane), at_rest, "{theme}: the top is the end");
+    }
+}
+
 #[test]
 fn effort_menu_and_chip_show_resolved_default_and_keep_explicit_choice() {
     let port = FakePort::new();

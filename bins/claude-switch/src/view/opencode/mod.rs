@@ -2989,7 +2989,7 @@ impl OpenCodePane {
             return menu.scroll_by(-dy).then_some(PaneEvent::Redraw);
         }
         if self.find_input.menu_open() {
-            let o = self.find_input.wheel((x, y), -dy);
+            let o = self.find_input.wheel((x, y), dy);
             return o.redraw().then_some(PaneEvent::Redraw);
         }
         if self.asks.menu_open() {
