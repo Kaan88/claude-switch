@@ -77,8 +77,8 @@ Updated 2026-12-22. Read `DESIGN.md` first. Line numbers under "Open" are those 
   fault (`app/events.rs:267`). The scrollbar is the toolkit's: its menu draws one and takes no press on it, so fix that there.
 
 - **Settings › Theme: the page's scrollbar is drawn under the palette cards** (owner, 2026-12-22). The cards
-  (`dialogs/settings/appearance.rs:109`, `tiles.rs:88`) take the row's full width and are painted over the form
-  (`pages.rs:106`). Keep the scrollbar on top or leave room for it.
+  (`dialogs/settings/appearance.rs:109`, `dialogs/settings/tiles.rs:88`) take the row's full width and are painted over the form
+  (`dialogs/settings/pages.rs:106`). Keep the scrollbar on top or leave room for it.
 
 - **A save that ends can undo another window's endpoint change** (2026-12-20). To see it: with two windows open, remove an
   endpoint in one while the other saves something else and an endpoint is edited there. `crates/core/src/config.rs:451`
@@ -126,14 +126,14 @@ Updated 2026-12-22. Read `DESIGN.md` first. Line numbers under "Open" are those 
 
 - **Automatic handover when the tab's account is out of usage** (owner, 2026-12-18). To see it: let a tab reach its handover
   point on an account at its weekly limit. The summary is written only by the tab's own account (`auto_handover.rs:2780`,
-  `helpers.rs:214` `writer_accounts`), so it fails with "You've hit your weekly limit", the card says "Handover stopped" and the
+  `crates/core/src/helpers.rs:214` `writer_accounts`), so it fails with "You've hit your weekly limit", the card says "Handover stopped" and the
   dialog comes up. Instead: when the account is known to be out of usage (the limit reader or the failure's text), skip that
   try and open the dialog with "Hand over to <another account>" preselected; that account, or the writer chosen in Settings,
   writes the summary. The dialog's account and consent rules stay.
 
 - **Signing in to another account from a plain shell replaces the main account's login** (owner, 2026-12-20: "changing
   sign in of claude from windows shell breaks main account login"). The first account is `~/.claude` and `~/.claude.json`
-  (`accounts.rs:29` `claude_json`, `crates/core/src/lib.rs:120` `primary_cli_dir`), which `claude` also uses in any shell without
+  (`crates/core/src/accounts.rs:29` `claude_json`, `crates/core/src/lib.rs:120` `primary_cli_dir`), which `claude` also uses in any shell without
   `CLAUDE_CONFIG_DIR`. The other accounts have folders of their own. **The owner decides:**
   - (a) give the main account a folder of its own, so shells and Switch never share a login. The clean fix; it needs a careful
     move (login, `.claude.json`, trust, MCP servers, running tabs, the macOS Keychain item, shared sessions and settings).
@@ -287,7 +287,7 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
   revision.
 - **Native tabs: a long turn that fills the model's window** (#174, 2026-12-20). The conversation is compacted in the middle of the
   turn and the turn goes on.
-- **Native agent milestones M1 to M5 merged** (2026-12-19 to 2026-12-22; `docs/NATIVE-AGENT-ROADMAP.md`). M1: the tab, its tools,
+- **Native agent milestones M1 to M5 merged** (December 2026; `docs/NATIVE-AGENT-ROADMAP.md`). M1: the tab, its tools,
   history, keys and handover in place. M2: tasks, steering, questions, saved rules, pictures, model picker, cost. M3: sessions,
   undo and redo, the turn's diff, background shells, custom commands. M4: subagents, agent files, MCP servers, workers, Browse,
   the Responses format and the ChatGPT sign-in (tried live by the owner). M5: compaction, handover into and out of native tabs,
