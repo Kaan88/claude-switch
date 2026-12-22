@@ -18,7 +18,7 @@ pub fn save(roots: &crate::Roots, endpoint: &str, key: &str) -> io::Result<()> {
     if key.is_empty() || key.contains(['\n', '\r', '\0']) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "The key is empty or has a line break."));
     }
-    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let _writing = writing(roots);
     imp::save(roots, &target(endpoint), key)
 }
 
@@ -33,7 +33,7 @@ pub fn read(roots: &crate::Roots, endpoint: &str) -> io::Result<Option<String>> 
 
 /// Removes the saved key; nothing to remove is not an error.
 pub fn remove(roots: &crate::Roots, endpoint: &str) -> io::Result<()> {
-    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let _writing = writing(roots);
     imp::remove(roots, &target(endpoint))
 }
 
@@ -42,9 +42,86 @@ const PIECE: usize = 2000;
 /// The most pieces a long value is kept in.
 const MAX_PIECES: usize = 16;
 
-/// One change to the store at a time in this process: on Linux each change rewrites the whole
-/// file, and a long value is several entries.
 static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// One change to the store at a time, in this process and among all of the user's: on Linux each
+/// change rewrites the whole file, a long value is several entries, and while two processes
+/// change Credential Manager at once, it shows everyone an older state for up to about a tenth of a
+/// second (measured on Windows 11), in which a saved key is missing or is the one before.
+struct Writing {
+    _across: Option<across::Held>,
+    _here: std::sync::MutexGuard<'static, ()>,
+}
+
+/// Waits for its turn to change the store. A process that holds the turn for longer than any
+/// change takes (it hangs, or is stopped in a debugger) does not keep the others from theirs.
+fn writing(roots: &crate::Roots) -> Writing {
+    let here = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    Writing { _across: across::hold(roots, std::time::Duration::from_secs(3)), _here: here }
+}
+
+/// The turn among processes. Credential Manager is one for the user, whatever `Roots` says, so
+/// its lock is too: a mutex the system frees when its holder ends.
+#[cfg(windows)]
+mod across {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        CreateMutexExW, MUTEX_MODIFY_STATE, ReleaseMutex, SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject,
+    };
+
+    /// Belongs to the thread that took it; the guard beside it in `Writing` keeps it there.
+    pub struct Held(HANDLE);
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            // SAFETY: an open mutex this thread owns.
+            unsafe {
+                ReleaseMutex(self.0);
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    pub fn hold(_roots: &crate::Roots, wait: std::time::Duration) -> Option<Held> {
+        // `Global`: the user's sessions (a remote desktop, a service) share the store.
+        let user = std::env::var("USERNAME").unwrap_or_default().to_lowercase();
+        let name: Vec<u16> = format!("Global\\Claude Switch credential store {user}\0").encode_utf16().collect();
+        // SAFETY: a NUL-ended name alive for the call; the handle is closed here or by `Held`.
+        unsafe {
+            let access = SYNCHRONIZATION_SYNCHRONIZE | MUTEX_MODIFY_STATE;
+            let mutex = CreateMutexExW(std::ptr::null(), name.as_ptr(), 0, access);
+            if mutex.is_null() {
+                return None;
+            }
+            match WaitForSingleObject(mutex, wait.as_millis() as u32) {
+                WAIT_OBJECT_0 | WAIT_ABANDONED => Some(Held(mutex)),
+                _ => {
+                    CloseHandle(mutex);
+                    None
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+mod across {
+    pub type Held = crate::util::Held;
+
+    pub fn hold(roots: &crate::Roots, wait: std::time::Duration) -> Option<Held> {
+        crate::util::lock_beside_until(&super::file::file(roots), std::time::Instant::now() + wait, || true).ok()
+    }
+}
+
+/// Each change is the Keychain's own.
+#[cfg(target_os = "macos")]
+mod across {
+    pub enum Held {}
+
+    pub fn hold(_roots: &crate::Roots, _wait: std::time::Duration) -> Option<Held> {
+        None
+    }
+}
 
 /// The credential store's names for a long value's pieces, and for how many there are. A long
 /// value is kept in one of two generations of pieces: a new value is written beside the old one,
@@ -75,7 +152,7 @@ pub fn save_long(roots: &crate::Roots, name: &str, value: &str) -> io::Result<()
     if !value.is_ascii() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "The value is not plain text."));
     }
-    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let _writing = writing(roots);
     let (old_n, old_gen) = read_count(roots, name)?;
     let new_gen = match old_gen {
         Some(1) => 0,
@@ -127,7 +204,7 @@ pub fn read_long(roots: &crate::Roots, name: &str) -> io::Result<Option<String>>
 
 /// Removes a long value and its pieces; nothing to remove is not an error.
 pub fn remove_long(roots: &crate::Roots, name: &str) -> io::Result<()> {
-    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let _writing = writing(roots);
     let (n, generation) = read_count(roots, name)?;
     imp::remove(roots, &count(name))?;
     for i in 0..n.max(1) {
@@ -158,7 +235,7 @@ mod file {
     use std::io;
     use std::path::PathBuf;
 
-    fn file(roots: &crate::Roots) -> PathBuf {
+    pub(super) fn file(roots: &crate::Roots) -> PathBuf {
         roots.config_file().with_file_name("native-agent-keys.json")
     }
 
@@ -522,6 +599,52 @@ mod tests {
         assert_eq!(super::read(&roots, &saved.lock().unwrap()).unwrap(), None, "gone after the panic");
     }
 
+    /// A change waits for the one another process is making (another window, the headless
+    /// program, a second test run). The test starts itself again as that process.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_change_waits_for_the_one_of_another_process() {
+        use std::io::{BufRead as _, Read as _};
+        use std::process::{Command, Stdio};
+        const HOME: &str = "CS_TEST_KEY_STORE_HOME";
+        const APPDATA: &str = "CS_TEST_KEY_STORE_APPDATA";
+        if let (Some(home), Some(appdata)) = (std::env::var_os(HOME), std::env::var_os(APPDATA)) {
+            let roots = crate::Roots { home: home.into(), appdata: appdata.into() };
+            let _turn = super::writing(&roots);
+            println!("\nHOLDS");
+            // Until the test closes this end.
+            let _ = std::io::stdin().read(&mut [0]);
+            return;
+        }
+        let t = crate::util::testing::TempDir::new("native-keys-processes");
+        let roots = t.roots();
+        let keys = super::testing::Keys::new(&roots);
+        let mut holder = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "secret::tests::a_change_waits_for_the_one_of_another_process", "--nocapture"])
+            .env(HOME, &roots.home)
+            .env(APPDATA, &roots.appdata)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = std::io::BufReader::new(holder.stdout.take().unwrap()).lines();
+        assert!(said.any(|line| line.unwrap() == "HOLDS"), "the other process took its turn");
+        let saved = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                keys.save("A", "sk-waits").unwrap();
+                saved.store(true, std::sync::atomic::Ordering::Release);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let early = saved.load(std::sync::atomic::Ordering::Acquire);
+            drop(holder.stdin.take());
+            assert!(!early, "saved while another process was changing the store");
+        });
+        assert!(saved.into_inner());
+        drop(said);
+        assert!(holder.wait().is_ok());
+    }
+
     #[cfg(windows)]
     #[test]
     fn credential_removal_requires_the_key_to_disappear() {
@@ -543,9 +666,9 @@ mod tests {
         let name = guard.endpoint("long");
         assert_eq!(super::read_long(&roots, &name).unwrap(), None);
         // Writes under the store's lock, as every write of the app is: one that runs beside
-        // another thread's can be lost in Credential Manager.
+        // another can be lost in Credential Manager.
         let plant = |target: &str, value: &str| {
-            let _writing = super::WRITING.lock().unwrap_or_else(|e| e.into_inner());
+            let _writing = super::writing(&roots);
             super::imp::save(&roots, target, value).unwrap();
         };
         let long: String = (0..5000).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
