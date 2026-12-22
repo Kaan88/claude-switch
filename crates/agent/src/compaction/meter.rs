@@ -51,7 +51,9 @@ impl Meter {
     /// How many times the request a count holds: 1, unless it is far more than was sent.
     pub fn times(&self, count: u64) -> u64 {
         let expected = self.expected.load(Relaxed).max(1);
-        let more = count > expected + expected / 2 && count > self.sent.load(Relaxed).saturating_mul(5) / 4;
+        let more = count >= CHECKED
+            && count > expected + expected / 2
+            && count > self.sent.load(Relaxed).saturating_mul(5) / 4;
         if more && self.checked.load(Relaxed) { ((count + expected / 2) / expected).max(2) } else { 1 }
     }
 
@@ -126,6 +128,10 @@ mod tests {
         assert!(read(&meter, 650_000).0 < 60_000, "doubted until a count fits again");
         meter.expect(42_000, 42_000, true);
         assert_eq!(read(&meter, 43_000), (43_000, 1));
+        // A small count is never doubted, also right after a summary.
+        meter.reset();
+        meter.expect(5_000, 5_000, true);
+        assert_eq!(read(&meter, 17_000), (17_000, 1));
         // A request that really is that large counts in full.
         meter.reset();
         meter.expect(390_000, 390_000, true);
