@@ -1946,6 +1946,8 @@ impl Shells {
         if from_child {
             shell.from_child.store(true, Ordering::Release);
         }
+        #[cfg(any(test, feature = "fake"))]
+        run_before_listed(cx.session_id());
         let Some(id) = self.add_with_launch(&shell, None, explicit_launch, gate.cancel) else {
             return Err(if gate.cancel.is_some_and(CancellationToken::is_cancelled) {
                 "The command was stopped.".into()
@@ -2235,6 +2237,32 @@ impl Shells {
 impl std::fmt::Debug for Shells {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Shells")
+    }
+}
+
+/// For tests: runs `work` once, between the start of the next background command of session
+/// `session`, or of a subagent of it, and its listing.
+#[cfg(any(test, feature = "fake"))]
+pub fn before_listed(session: &str, work: impl FnOnce() + Send + 'static) {
+    BEFORE_LISTED.held().push((session.to_owned(), Box::new(work)));
+}
+
+#[cfg(any(test, feature = "fake"))]
+type BeforeListed = (String, Box<dyn FnOnce() + Send>);
+
+#[cfg(any(test, feature = "fake"))]
+static BEFORE_LISTED: Mutex<Vec<BeforeListed>> = Mutex::new(Vec::new());
+
+#[cfg(any(test, feature = "fake"))]
+fn run_before_listed(session: &str) {
+    let work = {
+        let mut waiting = BEFORE_LISTED.held();
+        let is_for =
+            |id: &str| session.strip_prefix(id).is_some_and(|rest| rest.is_empty() || rest.starts_with("-agent-"));
+        waiting.iter().position(|(id, _)| is_for(id)).map(|at| waiting.remove(at).1)
+    };
+    if let Some(work) = work {
+        off_runtime(work);
     }
 }
 
