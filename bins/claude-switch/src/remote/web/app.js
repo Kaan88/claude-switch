@@ -10,6 +10,8 @@ const back = document.querySelector("#back");
 const signIn = document.querySelector("#signin");
 
 const RETRY = 2500;
+/** The least time between two reads while a chat streams. */
+const PACE = 1000;
 const INTERRUPTED = "Connection interrupted. Retrying…";
 
 let active = null;
@@ -19,11 +21,19 @@ let cursor;
 let maskRevision;
 let olderPending = false;
 let dirty = false;
+let urgent = false;
 let reading = false;
+let readAt = -Infinity;
+let pause;
+let list;
+let drawn;
+let pageTag;
 let signedOut = false;
 let retry;
 let reconnect;
 const positions = new Map();
+/** What each message and tab on the page was built from. */
+const contents = new WeakMap();
 const markup = new Set(["p", "h3", "blockquote", "pre", "ol", "ul", "li", "em", "strong", "s", "code"]);
 
 function element(tag, text) {
@@ -32,9 +42,36 @@ function element(tag, text) {
   return node;
 }
 
+/** The nodes for `rows`: one that shows its row already is used again. */
+function nodesFor(container, rows, keyOf, build) {
+  const old = new Map(Array.from(container.children, node => [node.dataset.key, node]));
+  return rows.map(row => {
+    const content = JSON.stringify(row);
+    const known = old.get(keyOf(row));
+    if (known && contents.get(known) === content) return known;
+    const node = build(row);
+    node.dataset.key = keyOf(row);
+    contents.set(node, content);
+    return node;
+  });
+}
+
+/** Makes `nodes` the container's content and leaves those in place alone, so that a touch, a
+    selection or the scrolling on them goes on. */
+function arrange(container, nodes) {
+  const wanted = new Set(nodes);
+  for (const node of Array.from(container.children)) {
+    if (!wanted.has(node)) node.remove();
+  }
+  let next = container.firstElementChild;
+  for (const node of nodes) {
+    if (node === next) next = next.nextElementSibling;
+    else container.insertBefore(node, next);
+  }
+}
+
 function itemNode(item) {
   const root = element("article");
-  root.dataset.key = item.key;
   root.dataset.kind = item.label;
   root.append(element("h2", item.label));
   const body = element("div");
@@ -69,12 +106,11 @@ function position() {
 }
 
 function restore(place) {
-  if (place.atEnd) {
-    window.scrollTo(0, document.documentElement.scrollHeight);
-  } else {
-    const node = Array.from(items.children).find(item => item.dataset.key === place.key);
-    window.scrollTo(0, node ? window.scrollY + node.getBoundingClientRect().top - place.offset : place.scroll);
-  }
+  const node = Array.from(items.children).find(item => item.dataset.key === place.key);
+  let target = place.scroll;
+  if (place.atEnd) target = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+  else if (node) target = window.scrollY + node.getBoundingClientRect().top - place.offset;
+  if (Math.abs(target - window.scrollY) >= 1) window.scrollTo(0, target);
 }
 
 /** Which of two keys, such as "12.0.1", comes first. */
@@ -95,7 +131,7 @@ function merge(page) {
   if (!before.length) cursor = page.earlier;
   generation = page.generation;
   maskRevision = page.mask;
-  items.replaceChildren(...before, ...page.items.map(itemNode));
+  arrange(items, [...before, ...nodesFor(items, page.items, item => item.key, itemNode)]);
   earlier.hidden = cursor === null;
 }
 
@@ -103,6 +139,7 @@ function show(id) {
   if (active !== null) positions.set(active, position());
   active = id;
   generation = undefined;
+  pageTag = undefined;
   cursor = null;
   olderPending = false;
   items.replaceChildren();
@@ -112,46 +149,61 @@ function show(id) {
   earlier.hidden = true;
   earlier.disabled = false;
   title.textContent = id === null ? "Claude Switch" : "Conversation";
+  if (id === null && list) renderTabs();
   window.scrollTo(0, 0);
+  urgent = true;
   refresh();
 }
 
-function renderTabs(rows) {
-  if (!rows.length) {
+function tabNode(tab) {
+  const button = element("button");
+  button.type = "button";
+  button.className = "tab";
+  button.dataset.tab = tab.id;
+  button.append(element("strong", tab.title));
+  for (const text of [tab.folder, tab.model]) {
+    if (text) button.append(element("span", text));
+  }
+  const state = element("span", [tab.state, tab.activity].filter(Boolean).join(" · "));
+  state.className = "state";
+  button.append(state);
+  button.addEventListener("click", () => show(tab.id));
+  return button;
+}
+
+function renderTabs() {
+  drawn = list;
+  if (!list.tabs.length) {
     tabs.replaceChildren(element("p", "No native tabs are open."));
     return;
   }
   const focus = document.activeElement?.dataset.tab;
-  tabs.replaceChildren(...rows.map(tab => {
-    const button = element("button");
-    button.type = "button";
-    button.className = "tab";
-    button.dataset.tab = tab.id;
-    button.append(element("strong", tab.title));
-    for (const text of [tab.folder, tab.model]) {
-      if (text) button.append(element("span", text));
-    }
-    const state = element("span", [tab.state, tab.activity].filter(Boolean).join(" · "));
-    state.className = "state";
-    button.append(state);
-    button.addEventListener("click", () => show(tab.id));
-    return button;
-  }));
-  Array.from(tabs.children).find(node => node.dataset.tab === focus)?.focus({ preventScroll: true });
+  arrange(tabs, nodesFor(tabs, list.tabs, tab => tab.id, tabNode));
+  const focused = Array.from(tabs.children).find(node => node.dataset.tab === focus);
+  if (focused && focused !== document.activeElement) focused.focus({ preventScroll: true });
 }
 
-async function read(path) {
+/** What `path` has now with its tag, or null when there is nothing newer than `tag`. */
+async function read(path, tag) {
   // With this header Cloudflare answers 401 when the sign-in has ended. Without it, it sends the
   // request on to its login page, which looks like a broken connection from here.
   const headers = { "X-Requested-With": "XMLHttpRequest" };
+  if (tag) headers["If-None-Match"] = tag;
   const options = { cache: "no-store", credentials: "same-origin", redirect: "manual", headers };
   const response = await fetch(path, options).catch(() => { throw new Error(INTERRUPTED); });
   if (response.status === 401 || response.status === 403 || response.type === "opaqueredirect") {
     signOut();
     throw new Error("Your sign-in has ended.");
   }
+  if (response.status === 304) return null;
+  if (response.status === 404) {
+    // The tab closed or changed since the list was read, which the next list says.
+    dirty = true;
+    return null;
+  }
   if (!response.ok) throw new Error(INTERRUPTED);
-  return response.json();
+  const body = await response.json().catch(() => { throw new Error(INTERRUPTED); });
+  return { body, tag: response.headers.get("ETag") };
 }
 
 /** Leaves nothing to read on the screen. Only a new load of the page signs in again. */
@@ -161,6 +213,7 @@ function signOut() {
   clearTimeout(retry);
   clearTimeout(reconnect);
   positions.clear();
+  list = undefined;
   tabs.replaceChildren();
   items.replaceChildren();
   earlier.hidden = true;
@@ -169,43 +222,57 @@ function signOut() {
   signIn.hidden = false;
 }
 
+/** Reads what changed: at once after a tap, else no more than once in PACE. */
 function refresh() {
   dirty = true;
-  if (!reading && !document.hidden && !signedOut) void sync();
+  if (reading || document.hidden || signedOut) return;
+  clearTimeout(pause);
+  const wait = urgent ? 0 : Math.min(PACE, readAt + PACE - Date.now());
+  if (wait > 0) pause = setTimeout(refresh, wait);
+  else void sync();
 }
 
 async function sync() {
   reading = true;
+  dirty = false;
+  urgent = false;
+  readAt = Date.now();
+  clearTimeout(retry);
+  let failed = false;
   try {
-    while (dirty && !document.hidden) {
-      dirty = false;
-      const opened = active;
-      const rows = await read("/tabs");
-      if (opened !== active) continue;
-      if (opened === null) {
-        renderTabs(rows);
-      } else {
-        const tab = rows.find(row => row.id === opened);
-        if (!tab) {
-          show(null);
-          continue;
-        }
-        const page = await read("/tabs/" + opened);
-        if (opened !== active) continue;
-        const place = generation === undefined ? positions.get(opened) ?? { atEnd: true } : position();
-        title.textContent = tab.title;
-        merge(page);
-        restore(place);
-      }
-      statusLine.textContent = "";
-    }
+    await readChanges();
+    statusLine.textContent = "";
   } catch (error) {
+    failed = true;
     statusLine.textContent = error.message;
-    clearTimeout(retry);
     if (!signedOut) retry = setTimeout(refresh, RETRY);
   } finally {
     reading = false;
   }
+  if (dirty && (!failed || urgent)) refresh();
+}
+
+async function readChanges() {
+  const opened = active;
+  const newer = await read("/tabs", list?.tag);
+  if (newer) list = { tabs: newer.body, tag: newer.tag };
+  if (opened !== active) return;
+  if (opened === null) {
+    if (drawn !== list) renderTabs();
+    return;
+  }
+  const tab = list.tabs.find(tab => tab.id === opened);
+  if (!tab) {
+    show(null);
+    return;
+  }
+  title.textContent = tab.title;
+  const page = await read("/tabs/" + opened, pageTag);
+  if (!page || opened !== active) return;
+  const place = generation === undefined ? positions.get(opened) ?? { atEnd: true } : position();
+  merge(page.body);
+  pageTag = page.tag;
+  restore(place);
 }
 
 earlier.addEventListener("click", async () => {
@@ -217,16 +284,16 @@ earlier.addEventListener("click", async () => {
   olderPending = true;
   earlier.disabled = true;
   try {
-    const page = await read("/tabs/" + opened + "?before=" + boundary);
+    const page = (await read("/tabs/" + opened + "?before=" + boundary))?.body;
     if (opened !== active || version !== generation || mask !== maskRevision || boundary !== cursor) return;
-    if (page.generation !== version || page.mask !== mask) {
+    if (!page || page.generation !== version || page.mask !== mask) {
       refresh();
       return;
     }
     const place = position();
     const known = new Set(Array.from(items.children, node => node.dataset.key));
-    const nodes = page.items.filter(item => !known.has(item.key)).map(itemNode);
-    items.prepend(...nodes);
+    const missing = page.items.filter(item => !known.has(item.key));
+    items.prepend(...nodesFor(items, missing, item => item.key, itemNode));
     cursor = page.earlier;
     earlier.hidden = cursor === null;
     restore({ ...place, atEnd: false });

@@ -139,14 +139,18 @@ class Phone {
 
   /** What Cloudflare and Switch answer. */
   async answer(path, { headers = {}, redirect } = {}) {
-    this.requests.push({ path, at: this.now });
-    const reply = (status, body = "", tag = null) => ({
-      status,
-      ok: status >= 200 && status < 300,
-      type: "basic",
-      headers: { get: name => (name.toLowerCase() === "etag" ? tag : null) },
-      json: async () => JSON.parse(body),
-    });
+    const request = { path, at: this.now };
+    this.requests.push(request);
+    const reply = (status, body = "", tag = null) => {
+      request.status = status;
+      return {
+        status,
+        ok: status >= 200 && status < 300,
+        type: "basic",
+        headers: { get: name => (name.toLowerCase() === "etag" ? tag : null) },
+        json: async () => JSON.parse(body),
+      };
+    };
     const { state, run, tabs } = this.server;
     if (state === "down") return reply(502);
     if (state === "signed out") {
@@ -309,4 +313,54 @@ test("after more than a page of new messages Earlier loads what was missed", asy
   phone.byId.earlier.click();
   await phone.pass(100);
   assert.deepEqual(phone.shown(), range(153, 352));
+});
+
+test("a streaming tab is read once a second at most", async () => {
+  const phone = await reading(5);
+  phone.requests.length = 0;
+  for (let n = 0; n < 50; n += 1) {
+    phone.say("1", 1);
+    phone.update();
+    await phone.pass(100);
+  }
+  assert(phone.requests.filter(request => request.path === "/tabs").length <= 6);
+  await phone.pass(2000);
+  assert.deepEqual(phone.shown(), range(1, 55), "the last change is read too");
+});
+
+test("another tab's change downloads and redraws nothing in the open chat", async () => {
+  const phone = await reading(20);
+  const nodes = phone.articles();
+  phone.requests.length = 0;
+  phone.scrolls.length = 0;
+  phone.server.tabs.get("2").title = "Still going";
+  phone.update();
+  await phone.pass(2000);
+  assert.deepEqual(phone.requests.map(({ path, status }) => [path, status]), [["/tabs", 200], ["/tabs/1", 304]]);
+  assert(phone.articles().every((node, n) => node === nodes[n]));
+  assert.deepEqual(phone.scrolls, []);
+});
+
+test("only the message that grows is drawn again, and the page does not move", async () => {
+  const phone = await reading(20);
+  phone.window.scrollTo(0, 300);
+  phone.scrolls.length = 0;
+  const nodes = phone.articles();
+  phone.server.tabs.get("1").items[19] = item(20, "Message 20 goes on");
+  phone.update();
+  await phone.pass(2000);
+  const now = phone.articles();
+  assert.equal(now.length, 20);
+  assert(now.slice(0, 19).every((node, n) => node === nodes[n]));
+  assert.match(now[19].textContent, /goes on/);
+  assert.deepEqual(phone.scrolls, []);
+});
+
+test("a tab list that changed behind an open chat is drawn on the way back", async () => {
+  const phone = await reading(5);
+  phone.open("3", 1);
+  phone.update();
+  phone.byId.back.click();
+  await phone.pass(3000);
+  assert.deepEqual(phone.rows(), ["1", "2", "3"]);
 });
