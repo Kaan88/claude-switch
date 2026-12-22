@@ -94,6 +94,9 @@ pub struct Endpoint {
     pub base_url: String,
     /// An environment variable that holds the key, instead of the credential store.
     pub key_env: Option<String>,
+    /// True when an env-key endpoint's origin changed and the user has not yet read models or
+    /// tested it by hand at the new origin; suppresses automatic background refresh across restarts.
+    pub env_origin_unverified: bool,
     /// Signed in with ChatGPT (roadmap M4 A9): the tokens are in the credential store under
     /// [`chatgpt_secret`], in place of a key, and the format is Responses.
     pub chatgpt: bool,
@@ -633,6 +636,7 @@ impl NativeAgent {
                 _ => Format::OpenAi,
             };
             let key_env = e["keyEnv"].as_str().map(str::trim).filter(|s| valid_env(s)).map(str::to_owned);
+            let env_origin_unverified = e["envOriginUnverified"] == true && key_env.is_some();
             let chatgpt = e["chatgpt"] == true;
             let format = if chatgpt { Format::Responses } else { format };
             let cold_minutes = read_cold_minutes(&e["coldMinutes"]).or(old_cold);
@@ -641,6 +645,7 @@ impl NativeAgent {
                 format,
                 base_url: base_url.to_owned(),
                 key_env,
+                env_origin_unverified,
                 chatgpt,
                 models: read_models(&e["models"]),
                 cold_minutes,
@@ -864,7 +869,7 @@ impl NativeAgent {
             .iter()
             .filter(|e| e.provider.is_none())
             .map(|e| {
-                json!({
+                let mut row = json!({
                     "name": e.name,
                     "format": e.format.name(),
                     "baseUrl": e.base_url,
@@ -872,7 +877,11 @@ impl NativeAgent {
                     "chatgpt": e.chatgpt,
                     "coldMinutes": e.cold_minutes,
                     "models": models_json(&e.models),
-                })
+                });
+                if e.env_origin_unverified && e.key_env.is_some() {
+                    row["envOriginUnverified"] = json!(true);
+                }
+                row
             })
             .collect();
         let rules: Vec<Value> = self
@@ -1002,6 +1011,7 @@ mod tests {
                     format: Format::Anthropic,
                     base_url: "http://gw:8080".into(),
                     key_env: None,
+                    env_origin_unverified: false,
                     chatgpt: false,
                     models: vec![Model {
                         id: "sonnet[1m]".into(),
@@ -1017,6 +1027,7 @@ mod tests {
                     format: Format::OpenAi,
                     base_url: "http://gw:8080/v1".into(),
                     key_env: Some("GATEWAY_KEY".into()),
+                    env_origin_unverified: false,
                     chatgpt: false,
                     models: vec![Model {
                         id: "gpt-6.2-sol".into(),
@@ -1032,6 +1043,7 @@ mod tests {
                     format: Format::Responses,
                     base_url: "https://api.openai.com/v1".into(),
                     key_env: None,
+                    env_origin_unverified: false,
                     chatgpt: true,
                     models: Vec::new(),
                     cold_minutes: Some(12),

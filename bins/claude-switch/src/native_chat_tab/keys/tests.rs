@@ -53,6 +53,7 @@ fn endpoint(name: &str, url: &str) -> Endpoint {
         format: NativeFormat::Anthropic,
         base_url: url.into(),
         key_env: None,
+        env_origin_unverified: false,
         chatgpt: false,
         models: vec![model("sonnet"), model("other")],
         cold_minutes: None,

@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use claude_switch_agent::probe::Listed;
+use claude_switch_agent::probe::ModelRead;
 use claude_switch_core::config::Endpoint;
 use mdshared_app::job::Job;
 
@@ -23,50 +23,130 @@ pub(crate) const STALE_AFTER: Duration = Duration::from_secs(10 * 60);
 /// Small note shown in the model picker when a background refresh failed.
 pub(crate) const REFRESH_FAILED_NOTE: &str = "Couldn't refresh models";
 
+/// Structural identity of an endpoint for model-refresh generations. Any change to the address,
+/// format, key variable, provider values, typed models, or env-origin verification status advances
+/// the endpoint's generation automatically.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EndpointStamp {
+    fingerprint: String,
+    typed: Vec<String>,
+    env_origin_unverified: bool,
+}
+
+impl EndpointStamp {
+    fn of(endpoint: &Endpoint) -> Self {
+        Self {
+            fingerprint: endpoint.identity_fingerprint(),
+            typed: endpoint.provider.as_ref().map_or_else(Vec::new, |p| p.typed.clone()),
+            env_origin_unverified: endpoint.env_origin_unverified,
+        }
+    }
+}
+
 struct InFlight {
     snapshot: Endpoint,
-    job: Job<Result<Vec<Listed>, String>>,
+    generation: u64,
+    job: Job<Result<ModelRead, String>>,
+}
+
+struct FinishedRefresh {
+    snapshot: Endpoint,
+    generation: u64,
+    at: Instant,
+    result: Option<Result<ModelRead, String>>,
 }
 
 /// Per-endpoint model refresh state kept on [`AppState`].
 #[derive(Default)]
 pub(crate) struct State {
-    /// Last successful read per endpoint name, paired with its identity fingerprint.
-    last_read: HashMap<String, (Instant, String)>,
-    /// Endpoints whose latest background refresh failed (name -> identity fingerprint).
-    failed: HashMap<String, String>,
+    next_generation: u64,
+    /// Current generation per endpoint name, paired with its last observed stamp.
+    generations: HashMap<String, (u64, EndpointStamp)>,
+    /// Last successful live read per endpoint name, paired with its generation.
+    last_read: HashMap<String, (Instant, u64)>,
+    /// Endpoints whose latest background refresh failed (name -> generation).
+    failed: HashMap<String, u64>,
     /// In-flight background refresh jobs, keyed by endpoint name.
     jobs: HashMap<String, InFlight>,
+    /// Completed background refreshes waiting for an outstanding config save or the open Native
+    /// agent Settings page to finish.
+    pending: Vec<FinishedRefresh>,
 }
 
 impl State {
-    /// Whether `endpoint`'s model list has never been read or is older than [`STALE_AFTER`].
+    fn alloc_generation(&mut self) -> u64 {
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        self.next_generation
+    }
+
+    fn current_generation(&self, endpoint: &Endpoint) -> Option<u64> {
+        let stamp = EndpointStamp::of(endpoint);
+        self.generations.get(&endpoint.name).and_then(|(generation, saved)| (*saved == stamp).then_some(*generation))
+    }
+
+    pub(crate) fn generation_of(&mut self, endpoint: &Endpoint) -> u64 {
+        let stamp = EndpointStamp::of(endpoint);
+        if let Some((generation, saved)) = self.generations.get(&endpoint.name)
+            && *saved == stamp
+        {
+            return *generation;
+        }
+        let generation = self.alloc_generation();
+        self.generations.insert(endpoint.name.clone(), (generation, stamp));
+        self.last_read.remove(&endpoint.name);
+        self.failed.remove(&endpoint.name);
+        generation
+    }
+
+    /// Bumps `name`'s generation (e.g. credential changed, endpoint removed/recreated, typed
+    /// models edited) so any older in-flight read or freshness/failure record is ignored.
+    pub(crate) fn bump(&mut self, name: &str) {
+        let generation = self.alloc_generation();
+        if let Some((slot, _)) = self.generations.get_mut(name) {
+            *slot = generation;
+        }
+        self.last_read.remove(name);
+        self.failed.remove(name);
+        self.pending.retain(|p| p.snapshot.name != name);
+    }
+
+    /// Whether `endpoint`'s model list has never been read for its current generation or is older
+    /// than [`STALE_AFTER`].
     pub(crate) fn is_stale(&self, endpoint: &Endpoint, now: Instant) -> bool {
-        let fp = endpoint.identity_fingerprint();
+        let Some(generation) = self.current_generation(endpoint) else {
+            return true;
+        };
         match self.last_read.get(&endpoint.name) {
-            Some((at, saved_fp)) if *saved_fp == fp => now.saturating_duration_since(*at) >= STALE_AFTER,
+            Some((at, saved_gen)) if *saved_gen == generation => now.saturating_duration_since(*at) >= STALE_AFTER,
             _ => true,
         }
     }
 
     pub(crate) fn note_read(&mut self, endpoint: &Endpoint, now: Instant) {
-        self.last_read.insert(endpoint.name.clone(), (now, endpoint.identity_fingerprint()));
+        let generation = self.generation_of(endpoint);
+        self.last_read.insert(endpoint.name.clone(), (now, generation));
         self.failed.remove(&endpoint.name);
-    }
-
-    pub(crate) fn cancel(&mut self, name: &str) {
-        self.jobs.remove(name);
     }
 
     #[cfg(test)]
     pub(crate) fn in_flight(&self) -> usize {
         self.jobs.len()
     }
+
+    #[cfg(test)]
+    pub(crate) fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
 }
 
 /// Whether `endpoint` can be queried for its model list automatically.
 fn refreshable(endpoint: &Endpoint) -> bool {
     if endpoint.base_url.trim().is_empty() {
+        return false;
+    }
+    // Never send an env-var API key automatically to an origin the user just changed until they
+    // read models or test it by hand at that origin.
+    if endpoint.key_env.is_some() && endpoint.env_origin_unverified {
         return false;
     }
     if let Some(p) = &endpoint.provider
@@ -78,16 +158,23 @@ fn refreshable(endpoint: &Endpoint) -> bool {
 }
 
 /// Reads an endpoint's model list off the window thread using the same path as Settings › Native
-/// agent › "Read models".
-pub(crate) fn read_endpoint_models(source: &Source, endpoint: &Endpoint) -> Result<Vec<Listed>, String> {
+/// agent › "Read models", reporting whether static fallback data was returned.
+pub(crate) fn read_endpoint_models_checked(source: &Source, endpoint: &Endpoint) -> Result<ModelRead, String> {
     let model = endpoint.models.first().map(|m| m.id.as_str()).unwrap_or_default();
     let mut config = config_for(source, endpoint, model, None)?;
     config.effort = claude_switch_agent::Effort::Low;
     let named = endpoint.provider.as_ref().map_or(&[][..], |p| p.typed.as_slice());
-    claude_switch_agent::probe::models_named(&config, named)
+    claude_switch_agent::probe::models_named_checked(&config, named)
 }
 
 impl AppState {
+    fn native_settings_open(&self) -> bool {
+        matches!(
+            &self.dialog,
+            Some(crate::dialogs::Dialog::Settings(settings)) if settings.category() == crate::dialogs::NATIVE_AGENT
+        )
+    }
+
     /// Starts a background refresh for every enabled endpoint once at app start.
     pub(crate) fn refresh_native_models_on_start(&mut self) {
         if self.source.is_demo() {
@@ -119,22 +206,31 @@ impl AppState {
 
     fn start_native_model_refresh(&mut self, endpoint: Endpoint) {
         if !refreshable(&endpoint)
-            || self.native_model_refresh.jobs.contains_key(&endpoint.name)
             || self.native_page.key_is_changing(&endpoint.secret())
             || self.native_page.job_running_for(&endpoint.name)
+        {
+            return;
+        }
+        let generation = self.native_model_refresh.generation_of(&endpoint);
+        if self
+            .native_model_refresh
+            .jobs
+            .get(&endpoint.name)
+            .is_some_and(|flight| flight.generation == generation && flight.snapshot.fits(&endpoint))
         {
             return;
         }
         let name = endpoint.name.clone();
         let snapshot = endpoint.clone();
         let source = self.source.clone();
-        if let Ok(job) = Job::start(self.wake_fn(), move |_, _| read_endpoint_models(&source, &endpoint)) {
-            self.native_model_refresh.jobs.insert(name, InFlight { snapshot, job });
+        if let Ok(job) = Job::start(self.wake_fn(), move |_, _| read_endpoint_models_checked(&source, &endpoint)) {
+            self.native_model_refresh.jobs.insert(name, InFlight { snapshot, generation, job });
         }
     }
 
-    /// Collects finished background model refreshes, merging successful lists into config and
-    /// syncing open native tabs. Returns `true` when config or a tab's picker state changed.
+    /// Collects finished background model refreshes and applies them when no config save is in
+    /// flight and the Native agent Settings page is not open. Returns `true` when config or a
+    /// tab's picker state changed.
     pub(crate) fn take_native_model_refreshes(&mut self, now: Instant) -> bool {
         let done: Vec<_> = self
             .native_model_refresh
@@ -142,36 +238,65 @@ impl AppState {
             .iter()
             .filter_map(|(name, flight)| flight.job.finished().map(|result| (name.clone(), result)))
             .collect();
-        if done.is_empty() {
+        for (name, result) in done {
+            let Some(flight) = self.native_model_refresh.jobs.remove(&name) else { continue };
+            self.native_model_refresh.pending.retain(|p| p.snapshot.name != name);
+            self.native_model_refresh.pending.push(FinishedRefresh {
+                snapshot: flight.snapshot,
+                generation: flight.generation,
+                at: now,
+                result,
+            });
+        }
+        self.apply_pending_native_model_refreshes()
+    }
+
+    /// Applies any held background model refreshes once no config save is outstanding and the
+    /// Native agent Settings page is closed.
+    pub(crate) fn apply_pending_native_model_refreshes(&mut self) -> bool {
+        if self.native_model_refresh.pending.is_empty() || self.config_job.is_some() || self.native_settings_open() {
             return false;
         }
+        let pending = std::mem::take(&mut self.native_model_refresh.pending);
         let before = self.config.native_agent.endpoints.clone();
         let mut config_changed = false;
         let mut state_changed = false;
-        for (name, result) in done {
-            let Some(flight) = self.native_model_refresh.jobs.remove(&name) else { continue };
-            let Some(endpoint) = self.config.native_agent.endpoints.iter_mut().find(|e| e.fits(&flight.snapshot))
+        for finished in pending {
+            let Some(index) = self
+                .config
+                .native_agent
+                .endpoints
+                .iter()
+                .position(|e| e.name == finished.snapshot.name && e.fits(&finished.snapshot))
             else {
-                self.native_model_refresh.failed.remove(&name);
+                self.native_model_refresh.failed.remove(&finished.snapshot.name);
                 continue;
             };
-            match result {
-                Some(Ok(listed)) => {
-                    let merged = crate::dialogs::merge_native_models(endpoint, listed);
+            let current_gen = {
+                let endpoint = &self.config.native_agent.endpoints[index];
+                self.native_model_refresh.generation_of(endpoint)
+            };
+            if current_gen != finished.generation {
+                // Drop stale-generation results without updating config, freshness, or failure state.
+                continue;
+            }
+            let endpoint = &mut self.config.native_agent.endpoints[index];
+            match finished.result {
+                Some(Ok(read)) if !read.fallback => {
+                    let merged = crate::dialogs::merge_native_models(endpoint, read.models);
                     if endpoint.models != merged {
                         endpoint.models = merged;
                         config_changed = true;
                     }
                     let cleared_fail = self.native_model_refresh.failed.remove(&endpoint.name).is_some();
-                    self.native_model_refresh
-                        .last_read
-                        .insert(endpoint.name.clone(), (now, endpoint.identity_fingerprint()));
+                    self.native_model_refresh.last_read.insert(endpoint.name.clone(), (finished.at, current_gen));
                     state_changed |= cleared_fail;
                 }
-                Some(Err(_)) | None => {
-                    let fp = endpoint.identity_fingerprint();
-                    let prev = self.native_model_refresh.failed.insert(endpoint.name.clone(), fp.clone());
-                    state_changed |= prev.as_deref() != Some(fp.as_str());
+                // Static catalogue fallback or any request error keeps the old list, shows the
+                // picker note, and never marks the endpoint fresh.
+                Some(Ok(_)) | Some(Err(_)) | None => {
+                    let prev = self.native_model_refresh.failed.insert(endpoint.name.clone(), current_gen);
+                    state_changed |= prev != Some(current_gen);
                 }
             }
         }
@@ -188,14 +313,25 @@ impl AppState {
         state_changed
     }
 
-    /// Records a successful manual "Read models" from Settings so the picker treats it as fresh.
-    pub(crate) fn note_native_models_read(&mut self, endpoint: &Endpoint, now: Instant) {
-        self.native_model_refresh.note_read(endpoint, now);
+    /// Reuses an identical in-flight background refresh for `endpoint` when the user clicks
+    /// Settings › Native agent › "Read models", cancelling any older-generation read.
+    pub(crate) fn take_matching_native_model_refresh(
+        &mut self,
+        endpoint: &Endpoint,
+    ) -> Option<Job<Result<ModelRead, String>>> {
+        let generation = self.native_model_refresh.generation_of(endpoint);
+        let flight = self.native_model_refresh.jobs.remove(&endpoint.name)?;
+        if flight.generation == generation && flight.snapshot.fits(endpoint) { Some(flight.job) } else { None }
     }
 
-    /// Cancels an in-flight background refresh for `name` when Settings starts its own job for it.
-    pub(crate) fn cancel_native_model_refresh(&mut self, name: &str) {
-        self.native_model_refresh.cancel(name);
+    /// Advances `name`'s generation so any older in-flight read or cached freshness is dropped.
+    pub(crate) fn bump_native_endpoint_generation(&mut self, name: &str) {
+        self.native_model_refresh.bump(name);
+    }
+
+    /// Records a successful live manual "Read models" from Settings so the picker treats it as fresh.
+    pub(crate) fn note_native_models_read(&mut self, endpoint: &Endpoint, now: Instant) {
+        self.native_model_refresh.note_read(endpoint, now);
     }
 
     /// Small note for the model picker when any current endpoint's latest refresh failed.
@@ -203,7 +339,11 @@ impl AppState {
         let endpoints = &self.config.native_agent.endpoints;
         let failed: Vec<&str> = endpoints
             .iter()
-            .filter(|e| self.native_model_refresh.failed.get(&e.name).is_some_and(|fp| *fp == e.identity_fingerprint()))
+            .filter(|e| {
+                self.native_model_refresh
+                    .current_generation(e)
+                    .is_some_and(|generation| self.native_model_refresh.failed.get(&e.name) == Some(&generation))
+            })
             .map(|e| e.name.as_str())
             .collect();
         if failed.is_empty() {
@@ -220,12 +360,124 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use claude_switch_agent::fake::{self, FakeModel, Tokens};
+    use claude_switch_agent::fake::{self, FakeModel, Reply, Tokens};
     use claude_switch_core::Roots;
-    use claude_switch_core::config::{NativeFormat, NativeModel};
+    use claude_switch_core::config::{NativeFormat, NativeModel, Provider};
     use mdshared_ui::host::KeyPress;
     use mdshared_ui::keys::{KeyName, Mods};
-    use std::sync::atomic::Ordering;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+
+    /// Tiny HTTP server whose `/v1/models` and `/api/tags` responses can be held in flight on a
+    /// channel gate for deterministic race-free tests, while `/v1/messages` answers immediately so
+    /// Settings "Test" passes without blocking.
+    struct GatedModelsServer {
+        url: String,
+        models_count: Arc<AtomicUsize>,
+        arrived: mpsc::Receiver<()>,
+        release: mpsc::Sender<()>,
+    }
+
+    impl GatedModelsServer {
+        fn start(models_body: serde_json::Value) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind gated server");
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let models_count = Arc::new(AtomicUsize::new(0));
+            let (arrived_tx, arrived_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let release_rx = Arc::new(Mutex::new(release_rx));
+            let body = models_body.to_string();
+            let count = models_count.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { break };
+                    let count = count.clone();
+                    let arrived_tx = arrived_tx.clone();
+                    let release_rx = release_rx.clone();
+                    let body = body.clone();
+                    std::thread::spawn(move || {
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let mut parts = line.split_whitespace();
+                        let method = parts.next().unwrap_or_default().to_owned();
+                        let path = parts.next().unwrap_or_default().to_owned();
+                        let mut content_len = 0usize;
+                        loop {
+                            let mut h = String::new();
+                            if reader.read_line(&mut h).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let h = h.trim_end();
+                            if h.is_empty() {
+                                break;
+                            }
+                            if let Some((k, v)) = h.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        if content_len > 0 {
+                            let mut discard = vec![0u8; content_len];
+                            let _ = reader.read_exact(&mut discard);
+                        }
+                        let resp_body = if method == "GET"
+                            && (path.trim_end_matches('/').ends_with("/models")
+                                || path.trim_end_matches('/').ends_with("/api/tags"))
+                        {
+                            count.fetch_add(1, Ordering::SeqCst);
+                            let _ = arrived_tx.send(());
+                            let _ = release_rx.lock().unwrap().recv();
+                            body
+                        } else if method == "POST" {
+                            serde_json::json!({
+                                "id": "msg_test",
+                                "type": "message",
+                                "role": "assistant",
+                                "model": "test",
+                                "content": [{"type": "text", "text": "ok"}],
+                                "stop_reason": "end_turn",
+                                "usage": {"input_tokens": 1, "output_tokens": 1}
+                            })
+                            .to_string()
+                        } else {
+                            serde_json::json!({"error": "not found"}).to_string()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    });
+                }
+            });
+            Self { url, models_count, arrived: arrived_rx, release: release_tx }
+        }
+
+        fn models_count(&self) -> usize {
+            self.models_count.load(Ordering::SeqCst)
+        }
+    }
+
+    struct ThreadedSaveGuard;
+    impl ThreadedSaveGuard {
+        fn enter() -> Self {
+            crate::save_queue::set_threaded(true);
+            Self
+        }
+    }
+    impl Drop for ThreadedSaveGuard {
+        fn drop(&mut self) {
+            crate::save_queue::set_threaded(false);
+        }
+    }
 
     fn real_app(name: &str, endpoints: Vec<Endpoint>) -> (AppState, Roots, crate::testing::Scratch) {
         let scratch = crate::testing::Scratch::new(&format!("cs-fresh-models-{name}"));
@@ -271,8 +523,19 @@ mod tests {
         changed
     }
 
-    fn open_tab(st: &mut AppState, folder: &std::path::Path) -> u64 {
-        let id = st.open_native_agent_tab(folder, None, None).unwrap();
+    fn wait_native_page_job(st: &mut AppState) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while st.native_page.has_job() {
+            if crate::dialogs::native_settings_take_job(st) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "native Settings job did not finish");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        st.drain_config();
+    }
+
+    fn wait_tab_ready(st: &mut AppState, id: u64) {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             st.drain_opencode_chats(Instant::now());
@@ -286,26 +549,46 @@ mod tests {
                 panic!("native tab failed to open: {why}");
             }
             if st.native_meter(id).is_some_and(|m| m.idle.load(Ordering::Relaxed)) {
-                return id;
+                return;
             }
             assert!(Instant::now() < deadline, "native tab did not become ready");
             std::thread::sleep(Duration::from_millis(15));
         }
     }
 
-    /// Opens the tab's model picker through the real `/model` + Enter input path so
-    /// `HostAction::NativeModelPickerOpened` runs exactly as it does in the window.
-    fn open_model_picker(st: &mut AppState, tab_id: u64, now: Instant) {
+    fn open_tab(st: &mut AppState, folder: &std::path::Path) -> u64 {
+        let id = st.open_native_agent_tab(folder, None, None).unwrap();
+        wait_tab_ready(st, id);
+        id
+    }
+
+    /// Submits text through the normal chat pane input path (paste + Enter + `finish_opencode_input`).
+    fn submit_pane_input(st: &mut AppState, tab_id: u64, now: Instant, text: &str) {
         let out = {
             let pane = st.tabs.get_mut(tab_id).unwrap().opencode_chat.as_mut().unwrap();
-            let _ = pane.paste(now, "/model", None);
+            let _ = pane.paste(now, text, None);
             pane.key(now, &KeyPress { name: Some(KeyName::Enter), text: None, mods: Mods::default(), repeat: false })
         };
         st.finish_opencode_input(tab_id, now, out);
     }
 
+    /// Opens the tab's model picker through the real `/model` + Enter input path so
+    /// `HostAction::NativeModelPickerOpened` runs exactly as it does in the window.
+    fn open_model_picker(st: &mut AppState, tab_id: u64, now: Instant) {
+        submit_pane_input(st, tab_id, now, "/model");
+    }
+
     fn picker_rows(st: &AppState, tab_id: u64) -> Vec<(String, bool)> {
         st.tabs.get(tab_id).unwrap().opencode_chat.as_ref().unwrap().model_picker_rows().expect("model picker open")
+    }
+
+    fn existing_env_var() -> String {
+        for name in ["USERNAME", "USER", "HOME", "COMPUTERNAME", "PATH"] {
+            if std::env::var(name).is_ok_and(|v| !v.is_empty()) {
+                return name.to_owned();
+            }
+        }
+        panic!("no standard environment variable present");
     }
 
     #[test]
@@ -481,15 +764,24 @@ mod tests {
         );
         let (mut st, roots, _scratch) = real_app("vanished", vec![ep]);
         let tab = open_tab(&mut st, &roots.home);
+        let session_id = st.tabs.get(tab).unwrap().native.as_ref().unwrap().session.clone();
         let t0 = Instant::now();
 
         st.refresh_native_models_on_start();
         assert!(wait_refreshes(&mut st, t0));
         st.drain_opencode_chats(t0);
 
-        // Config now lists only the replacement, but the open tab stays on `vanished`.
+        // Refreshed config on disk lists only the replacement, while the open tab stays on `vanished`.
         assert_eq!(
             st.config.native_agent.endpoints[0].models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["replacement"]
+        );
+        assert_eq!(
+            claude_switch_core::config::load(&roots).native_agent.endpoints[0]
+                .models
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
             vec!["replacement"]
         );
         assert_eq!(st.tabs.get(tab).unwrap().native.as_ref().unwrap().model, "vanished");
@@ -502,28 +794,460 @@ mod tests {
         open_model_picker(&mut st, tab, t0 + Duration::from_secs(1));
         let rows = picker_rows(&st, tab);
         assert_eq!(rows, vec![("replacement".into(), true), ("vanished (not listed)".into(), true)]);
+        let esc = KeyPress { name: Some(KeyName::Escape), text: None, mods: Mods::default(), repeat: false };
+        let close =
+            st.tabs.get_mut(tab).unwrap().opencode_chat.as_mut().unwrap().key(t0 + Duration::from_secs(2), &esc);
+        st.finish_opencode_input(tab, t0 + Duration::from_secs(2), close);
 
-        // The vanished current model still works until the user switches away.
+        // Finding 12: submit through the normal pane input path (not `session.send_with_id`).
+        submit_pane_input(&mut st, tab, t0 + Duration::from_secs(3), "Are you still there?");
         let session = st.native_session(tab).unwrap();
-        assert!(session.send_with_id("msg_vanished".into(), "Are you still there?"));
         let deadline = Instant::now() + Duration::from_secs(20);
         while fake.model_requests().is_empty() || session.is_running() {
             st.drain_opencode_chats(Instant::now());
             assert!(Instant::now() < deadline, "turn on vanished model did not finish");
             std::thread::sleep(Duration::from_millis(15));
         }
+        st.drain_opencode_chats(Instant::now());
         assert_eq!(fake.model_requests().len(), 1);
         assert_eq!(fake.model_requests()[0].json()["model"], "vanished");
 
+        // Finding 9 & 12: restart with a fresh AppState after the refreshed config was saved; the
+        // saved session reopens on `vanished`, marked `(not listed)`, without silently switching.
+        drop(session);
+        drop(st);
+        let mut restarted = AppState::new(Source::Real(roots.clone()), None, Default::default());
+        let restored = restarted
+            .open_native_session_sync(&roots.home, session_id.clone(), None)
+            .expect("saved session should reopen on vanished model when endpoint fingerprint matches");
+        wait_tab_ready(&mut restarted, restored);
+        assert_eq!(restarted.tabs.get(restored).unwrap().native.as_ref().unwrap().model, "vanished");
+        let status = restarted.tabs.get(restored).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+        assert_eq!(status.model.as_ref().map(|m| m.id.as_str()), Some("vanished"));
+        assert!(status.native_model_unlisted);
+        open_model_picker(&mut restarted, restored, Instant::now());
+        assert_eq!(
+            picker_rows(&restarted, restored),
+            vec![("replacement".into(), true), ("vanished (not listed)".into(), true)]
+        );
+
         // Switching to the replacement model clears the unlisted marker.
-        st.switch_native_model(
-            tab,
-            crate::opencode_chat::types::ModelRef { provider: name, id: "replacement".into(), variant: None },
-        )
-        .unwrap();
-        st.drain_opencode_chats(Instant::now());
-        assert_eq!(st.tabs.get(tab).unwrap().native.as_ref().unwrap().model, "replacement");
-        let status = st.tabs.get(tab).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+        restarted
+            .switch_native_model(
+                restored,
+                crate::opencode_chat::types::ModelRef { provider: name, id: "replacement".into(), variant: None },
+            )
+            .unwrap();
+        restarted.drain_opencode_chats(Instant::now());
+        assert_eq!(restarted.tabs.get(restored).unwrap().native.as_ref().unwrap().model, "replacement");
+        let status = restarted.tabs.get(restored).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
         assert!(!status.native_model_unlisted);
+
+        // Finding 9: repointing the endpoint to another host breaks the service fingerprint and
+        // still refuses to reopen automatically.
+        let other = FakeModel::start(Vec::new());
+        let mut cfg = claude_switch_core::config::load(&roots);
+        cfg.native_agent.endpoints[0].base_url = other.url;
+        claude_switch_core::config::save(&roots, &cfg).unwrap();
+        let mut repointed = AppState::new(Source::Real(roots), None, Default::default());
+        assert!(
+            repointed
+                .open_native_session_sync(&repointed.source.roots().unwrap().home.clone(), session_id, None)
+                .is_err(),
+            "service fingerprint mismatch must not silently reopen"
+        );
+    }
+
+    #[test]
+    fn env_key_origin_change_skips_auto_refresh_across_restart_until_manual_read_or_test() {
+        let env_var = existing_env_var();
+        let server_a = FakeModel::start(Vec::new());
+        server_a.set_models(200, serde_json::json!({"data": [{"id": "from-a"}]}));
+        let server_b = FakeModel::start(Vec::new());
+        server_b.set_models(200, serde_json::json!({"data": [{"id": "from-b"}]}));
+        let server_c = FakeModel::start(vec![fake::anthropic_turn(&["ok"], &[], Tokens::default())]);
+        server_c.set_models(200, serde_json::json!({"data": [{"id": "from-c"}]}));
+
+        // Existing unchanged env-key endpoint (loaded from old config without `envOriginUnverified`)
+        // keeps refreshing automatically.
+        let name = unique_name("env-origin");
+        let mut ep = gateway(&name, &server_a.url, vec![NativeModel { id: "old".into(), ..NativeModel::default() }]);
+        ep.key_env = Some(env_var.clone());
+        let (mut st, roots, _scratch) = real_app("env-origin", vec![ep]);
+        let raw = std::fs::read_to_string(roots.config_file()).unwrap();
+        assert!(!raw.contains("envOriginUnverified"), "default false stays omitted for old-config compatibility");
+        st.refresh_native_models_on_start();
+        assert!(wait_refreshes(&mut st, Instant::now()));
+        assert_eq!(st.config.native_agent.endpoints[0].models[0].id, "from-a");
+        assert!(!server_a.requests().is_empty());
+
+        // Changing the origin marks it unverified and persists across restart.
+        crate::dialogs::native_settings_url(&mut st, 0, &server_b.url);
+        st.drain_config();
+        assert!(st.config.native_agent.endpoints[0].env_origin_unverified);
+        assert!(claude_switch_core::config::load(&roots).native_agent.endpoints[0].env_origin_unverified);
+
+        let mut restarted = AppState::new(Source::Real(roots.clone()), None, Default::default());
+        restarted.refresh_native_models_on_start();
+        restarted.refresh_stale_native_models(Instant::now());
+        assert_eq!(restarted.native_model_refresh.in_flight(), 0, "must skip auto-refresh after origin change");
+        assert!(server_b.requests().is_empty(), "env key must never be sent automatically to the new origin");
+
+        // Manual "Read models" clears the skip flag and restores automatic refreshes.
+        crate::dialogs::native_settings_read_models(&mut restarted, 0);
+        wait_native_page_job(&mut restarted);
+        assert!(!restarted.config.native_agent.endpoints[0].env_origin_unverified);
+        assert_eq!(restarted.config.native_agent.endpoints[0].models[0].id, "from-b");
+        assert!(!claude_switch_core::config::load(&roots).native_agent.endpoints[0].env_origin_unverified);
+
+        let mut after_read = AppState::new(Source::Real(roots.clone()), None, Default::default());
+        after_read.refresh_native_models_on_start();
+        assert_eq!(after_read.native_model_refresh.in_flight(), 1);
+        wait_refreshes(&mut after_read, Instant::now());
+
+        // Changing origin again skips auto-refresh until manual "Test" succeeds.
+        crate::dialogs::native_settings_url(&mut after_read, 0, &server_c.url);
+        after_read.drain_config();
+        assert!(after_read.config.native_agent.endpoints[0].env_origin_unverified);
+        after_read.refresh_stale_native_models(Instant::now());
+        assert_eq!(after_read.native_model_refresh.in_flight(), 0);
+        assert!(server_c.requests().is_empty());
+
+        crate::dialogs::native_settings_test_endpoint(&mut after_read, 0);
+        wait_native_page_job(&mut after_read);
+        assert!(!after_read.config.native_agent.endpoints[0].env_origin_unverified);
+        after_read.refresh_stale_native_models(Instant::now());
+        assert_eq!(after_read.native_model_refresh.in_flight(), 1);
+        assert!(wait_refreshes(&mut after_read, Instant::now()));
+        assert_eq!(after_read.config.native_agent.endpoints[0].models[0].id, "from-c");
+    }
+
+    #[test]
+    fn generation_bump_drops_inflight_refresh_after_key_change_and_invalidates_freshness() {
+        let server = GatedModelsServer::start(serde_json::json!({"data": [{"id": "account-a-model"}]}));
+        let name = unique_name("gen-key");
+        let ep = gateway(&name, &server.url, vec![NativeModel { id: "initial".into(), ..NativeModel::default() }]);
+        let (mut st, _roots, _scratch) = real_app("gen-key", vec![ep]);
+        let t0 = Instant::now();
+
+        st.refresh_native_models_on_start();
+        assert_eq!(st.native_model_refresh.in_flight(), 1);
+        server.arrived.recv_timeout(Duration::from_secs(10)).expect("refresh request arrived");
+
+        // Account B's key is saved while account A's read is still in flight.
+        st.bump_native_endpoint_generation(&name);
+        server.release.send(()).unwrap();
+        wait_refreshes(&mut st, t0);
+
+        let ep_now = st.config.native_agent.endpoints[0].clone();
+        assert_eq!(
+            ep_now.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["initial"],
+            "stale-generation models must be dropped"
+        );
+        assert!(
+            st.native_model_refresh.is_stale(&ep_now, t0 + Duration::from_secs(1)),
+            "older generation must not mark the list fresh"
+        );
+        assert!(st.native_model_refresh_note().is_none());
+
+        // Freshness recorded for the current generation is immediately invalidated by another bump.
+        st.note_native_models_read(&ep_now, t0);
+        assert!(!st.native_model_refresh.is_stale(&ep_now, t0 + Duration::from_secs(1)));
+        st.bump_native_endpoint_generation(&name);
+        assert!(st.native_model_refresh.is_stale(&ep_now, t0 + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn background_refresh_waits_for_outstanding_config_save_then_merges_only_its_endpoint() {
+        let server_a = FakeModel::start(Vec::new());
+        server_a.set_models(200, serde_json::json!({"data": [{"id": "a-fresh"}]}));
+        let server_b = FakeModel::start(Vec::new());
+        server_b.set_models(200, serde_json::json!({"data": [{"id": "b-old"}]}));
+        let name_a = unique_name("save-a");
+        let name_b = unique_name("save-b");
+        let ep_a = gateway(&name_a, &server_a.url, vec![NativeModel { id: "a-old".into(), ..NativeModel::default() }]);
+        let ep_b = gateway(&name_b, &server_b.url, vec![NativeModel { id: "b-old".into(), ..NativeModel::default() }]);
+        let (mut st, roots, _scratch) = real_app("save-wait", vec![ep_a, ep_b.clone()]);
+        let now = Instant::now();
+        // Keep endpoint B fresh so only endpoint A refreshes in the background.
+        st.note_native_models_read(&ep_b, now);
+
+        let _threaded = ThreadedSaveGuard::enter();
+        let gate = Arc::new(Mutex::new(()));
+        let held = gate.lock().unwrap();
+        let blocker = {
+            let gate = gate.clone();
+            crate::save_queue::submit(|| {}, move || drop(gate.lock()))
+        };
+
+        // Start an unrelated config save so `config_job` is outstanding.
+        let archived = st.config.show_archived;
+        st.config.show_archived = !archived;
+        st.save_config();
+        assert!(st.config_job.is_some());
+
+        // Another window updates endpoint B on disk while our save is queued.
+        let mut disk = claude_switch_core::config::load(&roots);
+        disk.native_agent.endpoints[1].models =
+            vec![NativeModel { id: "b-from-other-window".into(), ..NativeModel::default() }];
+        claude_switch_core::config::save(&roots, &disk).unwrap();
+
+        // Meanwhile endpoint A's background refresh finishes while `config_job` is still running.
+        st.refresh_stale_native_models(now);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while st.native_model_refresh.in_flight() > 0 {
+            let _ = st.take_native_model_refreshes(Instant::now());
+            if st.native_model_refresh.in_flight() == 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "background read did not complete");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(st.native_model_refresh.pending_count(), 1, "must hold refresh while save is in flight");
+        assert_eq!(st.config.native_agent.endpoints[0].models[0].id, "a-old");
+
+        // Let the save complete; `config_applied` brings in endpoint B from disk and then merges
+        // ONLY endpoint A's refreshed models into the latest config.
+        drop(held);
+        assert!(blocker.wait().is_some());
+        st.drain_config();
+        assert_eq!(st.native_model_refresh.pending_count(), 0);
+        assert_eq!(st.config.native_agent.endpoints[0].models[0].id, "a-fresh");
+        assert_eq!(st.config.native_agent.endpoints[1].models[0].id, "b-from-other-window");
+        let final_disk = claude_switch_core::config::load(&roots);
+        assert_eq!(final_disk.native_agent.endpoints[0].models[0].id, "a-fresh");
+        assert_eq!(final_disk.native_agent.endpoints[1].models[0].id, "b-from-other-window");
+        assert_eq!(final_disk.show_archived, !archived);
+    }
+
+    #[test]
+    fn background_refresh_held_while_native_settings_open_and_applied_on_close() {
+        let fake = FakeModel::start(Vec::new());
+        fake.set_models(200, serde_json::json!({"data": [{"id": "fresh-after-close"}]}));
+        let name = unique_name("hold-settings");
+        let ep = gateway(&name, &fake.url, vec![NativeModel { id: "old-model".into(), ..NativeModel::default() }]);
+        let (mut st, _roots, _scratch) = real_app("hold-settings", vec![ep]);
+
+        crate::dialogs::open_native_settings(&mut st);
+        st.refresh_native_models_on_start();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while st.native_model_refresh.in_flight() > 0 {
+            let _ = st.take_native_model_refreshes(Instant::now());
+            if st.native_model_refresh.in_flight() == 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "background read did not finish");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(st.native_model_refresh.pending_count(), 1, "must hold refresh while Native agent page is open");
+        assert_eq!(st.config.native_agent.endpoints[0].models[0].id, "old-model");
+
+        crate::dialogs::close_settings(&mut st);
+        st.drain_config();
+        assert_eq!(st.native_model_refresh.pending_count(), 0);
+        assert_eq!(st.config.native_agent.endpoints[0].models[0].id, "fresh-after-close");
+    }
+
+    #[test]
+    fn removed_typed_provider_model_does_not_return_from_inflight_read() {
+        let server = GatedModelsServer::start(serde_json::json!({
+            "models": [{"name": "server-live"}]
+        }));
+        let name = unique_name("typed-remove");
+        let ep = Endpoint {
+            name: name.clone(),
+            format: NativeFormat::Provider,
+            base_url: server.url.clone(),
+            provider: Some(Provider {
+                id: "ollama".into(),
+                values: vec![("HOST".into(), server.url.clone())],
+                typed: vec!["user-typed".into()],
+                ..Provider::default()
+            }),
+            models: vec![
+                NativeModel { id: "user-typed".into(), ..NativeModel::default() },
+                NativeModel { id: "server-old".into(), ..NativeModel::default() },
+            ],
+            ..Endpoint::default()
+        };
+        let (mut st, _roots, _scratch) = real_app("typed-remove", vec![ep]);
+
+        st.refresh_native_models_on_start();
+        assert_eq!(st.native_model_refresh.in_flight(), 1);
+        server.arrived.recv_timeout(Duration::from_secs(10)).expect("ollama refresh arrived");
+
+        // User removes the typed model while the read is still in flight.
+        crate::dialogs::native_settings_typed_models(&mut st, 0, "");
+        assert!(st.config.native_agent.endpoints[0].provider.as_ref().unwrap().typed.is_empty());
+        assert!(!st.config.native_agent.endpoints[0].models.iter().any(|m| m.id == "user-typed"));
+
+        server.release.send(()).unwrap();
+        wait_refreshes(&mut st, Instant::now());
+        assert!(
+            !st.config.native_agent.endpoints[0].models.iter().any(|m| m.id == "user-typed"),
+            "removed typed model must not come back from an in-flight read"
+        );
+    }
+
+    #[test]
+    fn provider_static_fallback_keeps_old_list_and_shows_picker_note() {
+        let fake = FakeModel::start(Vec::new());
+        let name = unique_name("static-fallback");
+        let initial = vec![NativeModel { id: "saved-model".into(), ..NativeModel::default() }];
+        let ep = gateway(&name, &fake.url, initial.clone());
+        let (mut st, roots, _scratch) = real_app("static-fallback", vec![ep]);
+        let tab = open_tab(&mut st, &roots.home);
+        let t0 = Instant::now();
+
+        let snapshot = st.config.native_agent.endpoints[0].clone();
+        let generation = st.native_model_refresh.generation_of(&snapshot);
+        st.native_model_refresh.pending.push(FinishedRefresh {
+            snapshot: snapshot.clone(),
+            generation,
+            at: t0,
+            result: Some(Ok(ModelRead {
+                models: vec![claude_switch_agent::probe::Listed {
+                    id: "static-catalogue-model".into(),
+                    window: Some(128_000),
+                    live_window: false,
+                    efforts: Vec::new(),
+                }],
+                fallback: true,
+            })),
+        });
+        assert!(st.apply_pending_native_model_refreshes());
+
+        assert_eq!(st.config.native_agent.endpoints[0].models, initial, "fallback must keep saved list");
+        assert!(st.native_model_refresh.is_stale(&snapshot, t0 + Duration::from_secs(1)), "fallback is not fresh");
+        assert_eq!(st.native_model_refresh_note().as_deref(), Some(REFRESH_FAILED_NOTE));
+        open_model_picker(&mut st, tab, t0 + Duration::from_secs(1));
+        assert_eq!(picker_rows(&st, tab), vec![("saved-model".into(), true), (REFRESH_FAILED_NOTE.into(), false)]);
+    }
+
+    #[test]
+    fn context_window_updates_session_panel_compaction_and_subagents_when_idle_only() {
+        use claude_switch_core::compact::{AutoHandover, HardPoint};
+
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let turn =
+            fake::anthropic_turn(&["Done."], &[], Tokens { input: 20_000, output: 100, cache_read: 0, cache_write: 0 });
+        let fake = FakeModel::start(vec![Reply::Gate(gate_rx, Box::new(turn))]);
+        let name = unique_name("ctx-window");
+        let ep = gateway(
+            &name,
+            &fake.url,
+            vec![
+                NativeModel { id: "main-model".into(), context_window: Some(100_000), ..NativeModel::default() },
+                NativeModel { id: "helper-model".into(), context_window: Some(50_000), ..NativeModel::default() },
+            ],
+        );
+        let (mut st, roots, _scratch) = real_app("ctx-window", vec![ep]);
+        st.config.compact = claude_switch_core::config::update_compact(&roots, |prefs| {
+            prefs.auto = AutoHandover::Ask;
+            prefs.auto_point = HardPoint::Percent(50);
+            Ok(())
+        })
+        .unwrap();
+        let tab = open_tab(&mut st, &roots.home);
+        let session = st.native_session(tab).unwrap();
+        assert_eq!(session.context_window(), Some(100_000));
+        assert_eq!(session.subagent_window("helper-model"), Some(50_000));
+        assert_eq!(
+            st.tabs.get(tab).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().panels.context.limit,
+            Some(100_000)
+        );
+
+        // Start a turn and wait until the session is actively running.
+        submit_pane_input(&mut st, tab, Instant::now(), "Hold this turn.");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !session.is_running() {
+            st.drain_opencode_chats(Instant::now());
+            assert!(Instant::now() < deadline, "turn did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Mid-turn: update context windows in config; nothing may change while running.
+        st.config.native_agent.endpoints[0].models[0].context_window = Some(40_000);
+        st.config.native_agent.endpoints[0].models[1].context_window = Some(120_000);
+        st.check_native_points(Instant::now());
+        assert_eq!(session.context_window(), Some(100_000), "never change session window mid-turn");
+        assert_eq!(session.subagent_window("helper-model"), Some(50_000), "never change subagent window mid-turn");
+        assert_eq!(
+            st.tabs.get(tab).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().panels.context.limit,
+            Some(100_000)
+        );
+
+        // Release the turn and wait until idle: session, panel %, compaction threshold, and
+        // subagents must all agree on the new 40_000 / 120_000 windows.
+        gate_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while session.is_running() || !st.native_meter(tab).unwrap().idle.load(Ordering::Relaxed) {
+            st.drain_opencode_chats(Instant::now());
+            assert!(Instant::now() < deadline, "turn did not finish");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        st.drain_opencode_chats(Instant::now());
+        st.check_native_points(Instant::now());
+        assert_eq!(session.context_window(), Some(40_000));
+        assert_eq!(session.subagent_window("helper-model"), Some(120_000));
+        let ctx = &st.tabs.get(tab).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().panels.context;
+        assert_eq!(ctx.limit, Some(40_000));
+        assert_eq!(ctx.percent, Some(50));
+        assert!(
+            st.info.as_ref().is_some_and(|i| i.title() == "This conversation is at its handover point"),
+            "compaction threshold must use the updated 40_000 window (20_000 >= 50%): info={:?} tokens={} offered={} auto={:?} point={:?}",
+            st.info,
+            st.native_meter(tab).unwrap().tokens.load(Ordering::Relaxed),
+            st.native_lives.get(&tab).unwrap().offered,
+            st.config.compact.auto,
+            st.config.compact.auto_point,
+        );
+
+        // Clearing the listed model's window on purpose (`None`) must NOT fall back to 100_000.
+        st.config.native_agent.endpoints[0].models[0].context_window = None;
+        st.check_native_points(Instant::now());
+        assert_eq!(session.context_window(), None);
+        let ctx = &st.tabs.get(tab).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().panels.context;
+        assert_eq!(ctx.limit, None);
+        assert_eq!(ctx.percent, None);
+
+        // Only when the model itself vanishes from the endpoint does it fall back to the opened window.
+        st.config.native_agent.endpoints[0].models.retain(|m| m.id != "main-model");
+        st.check_native_points(Instant::now());
+        assert_eq!(session.context_window(), Some(100_000));
+        assert_eq!(
+            st.tabs.get(tab).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().panels.context.limit,
+            Some(100_000)
+        );
+    }
+
+    #[test]
+    fn manual_read_reuses_inflight_refresh_and_test_does_not_cancel_it() {
+        let server = GatedModelsServer::start(serde_json::json!({"data": [{"id": "reused-model"}]}));
+        let name = unique_name("reuse-read");
+        let ep = gateway(&name, &server.url, vec![NativeModel { id: "initial".into(), ..NativeModel::default() }]);
+        let (mut st, _roots, _scratch) = real_app("reuse-read", vec![ep]);
+
+        st.refresh_native_models_on_start();
+        assert_eq!(st.native_model_refresh.in_flight(), 1);
+        server.arrived.recv_timeout(Duration::from_secs(10)).expect("initial models request arrived");
+        assert_eq!(server.models_count(), 1);
+
+        // Settings "Test" must not discard the in-flight background model refresh.
+        crate::dialogs::native_settings_test_endpoint(&mut st, 0);
+        wait_native_page_job(&mut st);
+        assert_eq!(st.native_model_refresh.in_flight(), 1, "Settings Test must leave background refresh running");
+
+        // Manual "Read models" adopts the identical in-flight refresh without starting a second HTTP call.
+        crate::dialogs::native_settings_read_models(&mut st, 0);
+        assert_eq!(st.native_model_refresh.in_flight(), 0, "background job adopted by manual read");
+        assert!(st.native_page.has_job());
+        assert_eq!(server.models_count(), 1, "no second /v1/models request fired");
+
+        server.release.send(()).unwrap();
+        wait_native_page_job(&mut st);
+        assert_eq!(st.config.native_agent.endpoints[0].models[0].id, "reused-model");
+        assert_eq!(server.models_count(), 1);
     }
 }

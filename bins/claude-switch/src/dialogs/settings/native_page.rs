@@ -105,9 +105,24 @@ const SEARCH_KINDS: [&str; 4] = ["SearXNG", "Brave Search", "Tavily", "Exa"];
 
 /// What a worker thread brings back for one endpoint.
 pub(super) enum Done {
-    Models(Result<Vec<claude_switch_agent::probe::Listed>, String>),
+    Models(Result<claude_switch_agent::probe::ModelRead, String>),
     Test(Result<String, String>),
     SignIn(Result<crate::chatgpt_login::Stored, String>),
+}
+
+/// Either a Settings-owned worker job or a reused background model-refresh job.
+pub(super) enum PageJob {
+    Page(Job<Done>),
+    Models(Job<Result<claude_switch_agent::probe::ModelRead, String>>),
+}
+
+impl PageJob {
+    fn finished(&self) -> Option<Option<Done>> {
+        match self {
+            PageJob::Page(job) => job.finished(),
+            PageJob::Models(job) => job.finished().map(|r| r.map(Done::Models)),
+        }
+    }
 }
 
 /// How long the browser has to finish a ChatGPT sign-in.
@@ -168,12 +183,12 @@ pub(crate) struct Read {
     /// The global instructions part's files: what a job last found and the job running.
     pub(super) files: native_instructions::Files,
     /// The running read or test: the endpoint's name and its job.
-    pub(super) job: Option<(String, Job<Done>)>,
+    pub(super) job: Option<(String, PageJob)>,
     /// Background auto-mode availability and folder preflight check (tied to tab + folder; B7).
     pub(crate) auto_check: Option<AutoCheckJob>,
     pub(crate) auto_check_generation: u64,
     revoking: Vec<Job<Result<(), String>>>,
-    model_job_endpoint: Option<(Endpoint, usize)>,
+    model_job_endpoint: Option<(Endpoint, usize, u64)>,
     credentials: key_jobs::Queue,
 }
 
@@ -198,6 +213,11 @@ impl Read {
 
     pub(crate) fn job_running_for(&self, name: &str) -> bool {
         self.job.as_ref().is_some_and(|(active, _)| active == name)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_job(&self) -> bool {
+        self.job.is_some()
     }
 }
 
@@ -842,15 +862,17 @@ fn add_chatgpt(st: &mut AppState) {
         .find(|n| !endpoints.iter().any(|e| e.name == *n))
         .unwrap_or_default();
     let i = st.config.native_agent.add_endpoint(Endpoint {
-        name,
+        name: name.clone(),
         format: NativeFormat::Responses,
         base_url: claude_switch_agent::chatgpt::API.to_owned(),
         key_env: None,
+        env_origin_unverified: false,
         chatgpt: true,
         models: Vec::new(),
         cold_minutes: None,
         provider: None,
     });
+    st.bump_native_endpoint_generation(&name);
     save(st);
     sign_in(st, i);
 }
@@ -895,7 +917,7 @@ fn sign_in(st: &mut AppState, i: usize) {
         })())
     });
     match job {
-        Ok(job) => st.native_page.job = Some((name, job)),
+        Ok(job) => st.native_page.job = Some((name, PageJob::Page(job))),
         Err(e) => st.error("The sign-in did not start", e.to_string()),
     }
 }
@@ -920,6 +942,7 @@ fn sign_out(st: &mut AppState, name: &str) {
         st.warn("ChatGPT did not end the sign-in", "The sign-out request could not start.".into());
     }
     st.native_page.signed_in.remove(name);
+    st.bump_native_endpoint_generation(name);
 }
 
 fn active_native_tab(st: &AppState) -> Option<(u64, bool, bool)> {
@@ -1230,6 +1253,7 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
     match (part, value) {
         (FORMAT, Some(Value::Choice(c))) => {
             st.config.native_agent.endpoints[i].format = format_of(c);
+            st.bump_native_endpoint_generation(&name);
             save(st);
         }
         (URL, Some(Value::Text(t))) => {
@@ -1240,8 +1264,12 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
                 let changed = origin(t) != origin(&st.config.native_agent.endpoints[i].base_url);
                 st.config.native_agent.endpoints[i].base_url = t.to_owned();
                 if changed {
+                    if st.config.native_agent.endpoints[i].key_env.is_some() {
+                        st.config.native_agent.endpoints[i].env_origin_unverified = true;
+                    }
                     forget_key_draft(st, i);
                 }
+                st.bump_native_endpoint_generation(&name);
                 save(st);
             }
             return false;
@@ -1254,7 +1282,11 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
             let t = t.trim();
             let var = (!t.is_empty()).then(|| t.to_owned());
             if var.as_deref().is_none_or(valid_env) {
+                if var.is_none() {
+                    st.config.native_agent.endpoints[i].env_origin_unverified = false;
+                }
                 st.config.native_agent.endpoints[i].key_env = var;
+                st.bump_native_endpoint_generation(&name);
                 save(st);
             }
             return false;
@@ -1285,6 +1317,7 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
                 return false;
             }
             st.config.native_agent.endpoints.remove(i);
+            st.bump_native_endpoint_generation(&name);
             st.native_page.notes.remove(&name);
             st.native_page.model_notes.remove(&name);
             st.native_page.typed_keys.remove(&secret);
@@ -1390,11 +1423,13 @@ fn add(st: &mut AppState) {
         format: format_of(st.native_page.new_format),
         base_url: url,
         key_env: None,
+        env_origin_unverified: false,
         chatgpt: false,
         models: Vec::new(),
         cold_minutes: None,
         provider: None,
     });
+    st.bump_native_endpoint_generation(&name);
     st.native_page.new_name.clear();
     st.native_page.new_url.clear();
     st.native_page.saved.insert(name, false);
@@ -1429,22 +1464,31 @@ pub(super) fn start(st: &mut AppState, i: usize, models: bool) {
         }
     };
     sync_endpoint_rows(st);
-    let snapshot = (e.clone(), st.native_page.endpoint_slots[&e.name]);
+    let generation = st.native_model_refresh.generation_of(&e);
+    let snapshot = (e.clone(), st.native_page.endpoint_slots[&e.name], generation);
     let source = st.source.clone();
     let name = e.name.clone();
-    st.cancel_native_model_refresh(&name);
-    let job = Job::start(st.wake_fn(), move |_, _| {
-        if models {
-            Done::Models(crate::native_chat_tab::model_refresh::read_endpoint_models(&source, &e))
-        } else {
+    // Reuse an identical in-flight background model read instead of firing a second one.
+    // Settings "Test" leaves any in-flight background model refresh untouched.
+    let job = if models {
+        match st.take_matching_native_model_refresh(&e) {
+            Some(reused) => Ok(PageJob::Models(reused)),
+            None => Job::start(st.wake_fn(), move |_, _| {
+                Done::Models(crate::native_chat_tab::model_refresh::read_endpoint_models_checked(&source, &e))
+            })
+            .map(PageJob::Page),
+        }
+    } else {
+        Job::start(st.wake_fn(), move |_, _| {
             let mut config = match crate::native_chat_tab::config_for(&source, &e, &model, None) {
                 Ok(config) => config,
                 Err(why) => return Done::Test(Err(why)),
             };
             config.effort = claude_switch_agent::Effort::Low;
             Done::Test(claude_switch_agent::probe::test(&config))
-        }
-    });
+        })
+        .map(PageJob::Page)
+    };
     match job {
         Ok(job) => {
             if models {
@@ -1474,6 +1518,21 @@ pub(crate) fn take_job(st: &mut AppState) -> bool {
 
 pub(crate) fn refresh_open(st: &mut AppState) {
     refresh(st);
+}
+
+#[cfg(test)]
+pub(super) fn test_set_url(st: &mut AppState, i: usize, url: &str) {
+    sync_endpoint_rows(st);
+    let slot = st.native_page.endpoint_slots[&st.config.native_agent.endpoints[i].name];
+    apply(st, id(slot, URL), Some(Value::Text(url.to_owned())));
+}
+
+#[cfg(test)]
+pub(super) fn test_set_typed_models(st: &mut AppState, i: usize, text: &str) {
+    sync_endpoint_rows(st);
+    let slot = st.native_page.endpoint_slots[&st.config.native_agent.endpoints[i].name];
+    apply(st, id(slot, native_providers::TYPED), Some(Value::Text(text.to_owned())));
+    apply(st, id(slot, native_providers::USE_TYPED), None);
 }
 
 fn take_auto_check_job(st: &mut AppState) -> bool {
@@ -1523,9 +1582,10 @@ fn take_endpoint_job(st: &mut AppState) -> bool {
         return false;
     };
     let (name, _) = st.native_page.job.take().unwrap();
-    if let Some((endpoint, slot)) = st.native_page.model_job_endpoint.take()
+    if let Some((endpoint, slot, started_gen)) = st.native_page.model_job_endpoint.take()
         && (!st.config.native_agent.endpoints.contains(&endpoint)
-            || st.native_page.endpoint_slots.get(&name) != Some(&slot))
+            || st.native_page.endpoint_slots.get(&name) != Some(&slot)
+            || st.native_model_refresh.generation_of(&endpoint) != started_gen)
     {
         refresh(st);
         return true;
@@ -1533,13 +1593,16 @@ fn take_endpoint_job(st: &mut AppState) -> bool {
     let endpoints = st.config.native_agent.endpoints.clone();
     let mut models = true;
     let note = match result {
-        Some(Done::Models(Ok(listed))) => {
+        Some(Done::Models(Ok(read))) => {
             if let Some(e) = st.config.native_agent.endpoints.iter_mut().find(|e| e.name == name) {
-                let found = listed.len();
-                e.models = native_providers::merged(e, listed);
+                let found = read.models.len();
+                e.models = native_providers::merged(e, read.models);
+                e.env_origin_unverified = false;
                 let n = e.models.len();
                 let updated = e.clone();
-                st.note_native_models_read(&updated, Instant::now());
+                if !read.fallback {
+                    st.note_native_models_read(&updated, Instant::now());
+                }
                 save(st);
                 if found > n {
                     format!("Read {n} of {found} models")
@@ -1556,6 +1619,12 @@ fn take_endpoint_job(st: &mut AppState) -> bool {
         }
         Some(Done::Test(Ok(_))) => {
             models = false;
+            if let Some(e) = st.config.native_agent.endpoints.iter_mut().find(|e| e.name == name)
+                && e.env_origin_unverified
+            {
+                e.env_origin_unverified = false;
+                save(st);
+            }
             "Test: answered".to_owned()
         }
         Some(Done::Test(Err(why))) => {
@@ -1575,6 +1644,7 @@ fn take_endpoint_job(st: &mut AppState) -> bool {
                 return true;
             }
             st.native_page.signed_in.insert(name.clone(), stored.grant.email.clone());
+            st.bump_native_endpoint_generation(&name);
             // Its models next, read with the new sign-in.
             if let Some(i) = st.config.native_agent.endpoints.iter().position(|e| e.name == name) {
                 start(st, i, true);
@@ -1611,6 +1681,15 @@ fn refresh(st: &mut AppState) {
     if matches!(&st.dialog, Some(Dialog::Settings(settings)) if settings.category() == NATIVE_AGENT) {
         let mut rows = rows(st);
         if let Some(Dialog::Settings(settings)) = &mut st.dialog {
+            let focused_model = settings.form.focused_text_id().and_then(|fid| {
+                let (slot, role) = part(fid)?;
+                (MODEL..MODEL + 64).contains(&role).then(|| {
+                    settings.form.rows().iter().find_map(|r| match r {
+                        Row::Text { id, label, .. } if *id == fid => Some((slot, fid, label.clone())),
+                        _ => None,
+                    })
+                })?
+            });
             keep_window_text(
                 &mut rows,
                 settings.form.rows(),
@@ -1618,6 +1697,28 @@ fn refresh(st: &mut AppState) {
                 &st.native_page.window_edits,
             );
             settings.form.set_rows(rows);
+            if let Some((slot, old_fid, old_label)) = focused_model {
+                let new_fid = settings.form.rows().iter().find_map(|r| match r {
+                    Row::Text { id, label, .. }
+                        if *label == old_label
+                            && part(*id).is_some_and(|(s, role)| s == slot && (MODEL..MODEL + 64).contains(&role)) =>
+                    {
+                        Some(*id)
+                    }
+                    _ => None,
+                });
+                match new_fid {
+                    Some(new_fid) if new_fid != old_fid => {
+                        settings.form.focus_row(new_fid);
+                    }
+                    None => {
+                        // The edited model disappeared; move focus off the stale row index so
+                        // keystrokes never overwrite a different model that shifted into it.
+                        settings.form.focus_row(id(slot, READ_MODELS));
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 }
@@ -1643,9 +1744,15 @@ fn keep_window_text(rows: &mut [Row], old: &[Row], focused: Option<u32>, edits: 
         {
             continue;
         }
-        if let Some(Row::Text { label, value, .. }) = rows.iter_mut().find(|r| r.id() == Some(*id))
-            && label == old_label
-        {
+        // Match by endpoint slot and model name (not list index) so a reordered list keeps
+        // unfinished context-window text on the same model.
+        if let Some(Row::Text { value, .. }) = rows.iter_mut().find(|r| match r {
+            Row::Text { id: new_id, label, .. } => {
+                label == old_label
+                    && part(*new_id).is_some_and(|(s, role)| s == slot && (MODEL..MODEL + 64).contains(&role))
+            }
+            _ => false,
+        }) {
             value.clone_from(typed);
         }
     }
@@ -1698,17 +1805,21 @@ mod tests {
         add_one(&mut st, "Gateway", "http://old.invalid", 0);
         let snapshot = st.config.native_agent.endpoints[0].clone();
         let slot = st.native_page.endpoint_slots[&snapshot.name];
-        st.native_page.model_job_endpoint = Some((snapshot.clone(), slot));
+        let generation = st.native_model_refresh.generation_of(&snapshot);
+        st.native_page.model_job_endpoint = Some((snapshot.clone(), slot, generation));
         let job = Job::start(st.wake_fn(), |_, _| {
-            Done::Models(Ok(vec![claude_switch_agent::probe::Listed {
-                id: "old-model".into(),
-                window: Some(8192),
-                live_window: true,
-                efforts: Vec::new(),
-            }]))
+            Done::Models(Ok(claude_switch_agent::probe::ModelRead {
+                models: vec![claude_switch_agent::probe::Listed {
+                    id: "old-model".into(),
+                    window: Some(8192),
+                    live_window: true,
+                    efforts: Vec::new(),
+                }],
+                fallback: false,
+            }))
         })
         .unwrap();
-        st.native_page.job = Some((snapshot.name, job));
+        st.native_page.job = Some((snapshot.name, PageJob::Page(job)));
         st.config.native_agent.endpoints[0].base_url = "http://new.invalid".into();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !take_job(&mut st) {
@@ -1733,6 +1844,45 @@ mod tests {
         let edits = WindowEdits::from([((0, "model".into()), (Instant::now(), Some(8192)))]);
         keep_window_text(&mut fresh, &old, None, &edits);
         assert!(matches!(&fresh[0], Row::Text { value, .. } if value == "8,192"));
+
+        // Reordered models keep unfinished text on the same model name, never on the old index.
+        let id0 = super::id(0, MODEL);
+        let id1 = super::id(0, MODEL + 1);
+        let old = vec![Row::text(id0, "alpha", "64000"), Row::text(id1, "beta", "32")];
+        let mut reordered = vec![Row::text(id0, "beta", "128000"), Row::text(id1, "alpha", "64000")];
+        keep_window_text(&mut reordered, &old, Some(id1), &WindowEdits::new());
+        assert!(matches!(&reordered[0], Row::Text { label, value, .. } if label == "beta" && value == "32"));
+        assert!(matches!(&reordered[1], Row::Text { label, value, .. } if label == "alpha" && value == "64000"));
+    }
+
+    #[test]
+    fn manual_refresh_moves_focus_with_reordered_model_and_off_vanished_model() {
+        let mut st = demo();
+        add_one(&mut st, "Gateway", "http://gw.invalid", 0);
+        st.config.native_agent.endpoints[0].models = vec![
+            NativeModel { id: "alpha".into(), context_window: Some(64_000), ..NativeModel::default() },
+            NativeModel { id: "beta".into(), context_window: Some(128_000), ..NativeModel::default() },
+        ];
+        crate::dialogs::open_native_settings(&mut st);
+        let slot = st.native_page.endpoint_slots["Gateway"];
+        let id0 = id(slot, MODEL);
+        let id1 = id(slot, MODEL + 1);
+        let Some(Dialog::Settings(settings)) = &mut st.dialog else { panic!("settings open") };
+        assert!(settings.form.focus_row(id1));
+        assert_eq!(settings.form.focused_text_id(), Some(id1));
+
+        // Reorder so beta moves from index 1 to index 0: focus follows beta.
+        st.config.native_agent.endpoints[0].models.reverse();
+        refresh(&mut st);
+        let Some(Dialog::Settings(settings)) = &st.dialog else { panic!("settings open") };
+        assert_eq!(settings.form.focused_text_id(), Some(id0), "focus followed beta to index 0");
+
+        // Remove beta while gamma takes index 0: focus leaves the model row so typing cannot edit gamma.
+        st.config.native_agent.endpoints[0].models =
+            vec![NativeModel { id: "gamma".into(), context_window: Some(32_000), ..NativeModel::default() }];
+        refresh(&mut st);
+        let Some(Dialog::Settings(settings)) = &st.dialog else { panic!("settings open") };
+        assert_ne!(settings.form.focused_text_id(), Some(id0), "focus moved off stale index when beta vanished");
     }
 
     fn add_one(st: &mut AppState, name: &str, url: &str, format: usize) {
@@ -1840,6 +1990,7 @@ mod tests {
             format: NativeFormat::Anthropic,
             base_url: model.url.clone(),
             key_env: None,
+            env_origin_unverified: false,
             chatgpt: false,
             models: vec![NativeModel {
                 id: "sonnet".into(),

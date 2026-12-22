@@ -169,6 +169,7 @@ fn restoring_private_and_owner_native_rows_keeps_both_drafts_and_each_held_messa
         base_url: model.url.clone(),
         format: NativeFormat::Anthropic,
         key_env: None,
+        env_origin_unverified: false,
         provider: None,
         chatgpt: false,
         cold_minutes: None,

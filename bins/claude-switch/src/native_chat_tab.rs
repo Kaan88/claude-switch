@@ -2182,9 +2182,8 @@ fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<Resolv
                 rec_id.as_deref() == Some(e.identity_fingerprint().as_str())
             };
             let chosen_model = match model.as_deref() {
-                Some(m) if e.models.iter().any(|x| x.id == m) => Some(m.to_owned()),
-                None => e.models.first().map(|x| x.id.clone()),
-                Some(_) => None,
+                Some(m) if !m.is_empty() => Some(m.to_owned()),
+                _ => e.models.first().map(|x| x.id.clone()),
             };
             if id_matches && let Some(m) = chosen_model {
                 return Ok(ResolvedNativeOpen {
@@ -2231,9 +2230,8 @@ fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<Resolv
     if let Some(explicit) = input.explicit_endpoint {
         if let Some(e) = endpoints.iter().find(|e| e.name == explicit) {
             let chosen_model = match model.as_deref() {
-                Some(m) if e.models.iter().any(|x| x.id == m) => Some(m.to_owned()),
-                None => e.models.first().map(|x| x.id.clone()),
-                Some(_) => None,
+                Some(m) if !m.is_empty() => Some(m.to_owned()),
+                _ => e.models.first().map(|x| x.id.clone()),
             };
             if let Some(m) = chosen_model {
                 return Ok(ResolvedNativeOpen {
@@ -5078,6 +5076,7 @@ impl AppState {
         let mut offer = Vec::new();
         let mut compact = Vec::new();
         let mut waiting = Vec::new();
+        let mut idle_windows: Vec<(u64, Option<u64>, HashMap<String, u64>)> = Vec::new();
         for (id, live) in &self.native_lives {
             let endpoint = self.bound_endpoint(live).ok();
             if live.meter.endpoint_changed.swap(endpoint.is_none(), Ordering::AcqRel) != endpoint.is_none() {
@@ -5085,15 +5084,24 @@ impl AppState {
             }
             if live.writing()
                 || !live.meter.idle.load(Ordering::Relaxed)
-                || live.meter.session().is_none_or(|s| s.has_active_children())
+                || live.meter.session().is_none_or(|s| !live.meter.session_at_rest() || s.has_active_children())
             {
                 continue;
             }
+            let Some(tab) = self.tabs.get(*id) else { continue };
+            let Some(native) = &tab.native else { continue };
+            let window = effective_context_window(endpoint, live.endpoint.as_ref(), &native.model);
+            let subagent_windows: HashMap<String, u64> = endpoint
+                .into_iter()
+                .flat_map(|e| e.models.iter())
+                .filter(|m| m.id != native.model)
+                .filter_map(|m| Some((m.id.clone(), m.context_window?)))
+                .collect();
+            idle_windows.push((*id, window, subagent_windows));
             if live.meter.history_changed.load(Ordering::Relaxed) {
                 live.meter.compact.store(false, Ordering::Relaxed);
                 continue;
             }
-            let Some(tab) = self.tabs.get(*id) else { continue };
             if tab.opencode_chat.as_ref().and_then(|p| p.attention_status()).is_some_and(|s| s.revert.is_some()) {
                 continue;
             }
@@ -5106,16 +5114,8 @@ impl AppState {
             if (live.offered && prefs.auto != AutoHandover::Automatic) || live.meter.limit.lock().unwrap().waiting() {
                 continue;
             }
-            let Some(native) = &tab.native else { continue };
             // The wait of the endpoint the tab is on now: moved to another, it waits that one's.
             let cold = endpoint.map(Endpoint::cold_wait).unwrap_or_default();
-            let window = endpoint
-                .and_then(|e| e.models.iter().find(|m| m.id == native.model).and_then(|m| m.context_window))
-                .or_else(|| {
-                    live.endpoint
-                        .as_ref()
-                        .and_then(|e| e.models.iter().find(|m| m.id == native.model).and_then(|m| m.context_window))
-                });
             let tokens = live.meter.tokens.load(Ordering::Relaxed);
             let full = live.meter.full.load(Ordering::Relaxed);
             let point = threshold(tab.auto.effective_point(prefs.auto_point), window);
@@ -5163,6 +5163,14 @@ impl AppState {
                 // Off: still said once when the model refuses the conversation as too long.
                 AutoHandover::Off if full => offer.push(*id),
                 AutoHandover::Automatic | AutoHandover::Off => {}
+            }
+        }
+        for (id, window, subagent_windows) in idle_windows {
+            if let Some(session) = self.native_session(id)
+                && session.set_context_windows(window, subagent_windows)
+                && let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut())
+            {
+                pane.sync_native_context_window(window);
             }
         }
         for live in self.native_lives.values_mut() {
@@ -5366,6 +5374,18 @@ fn auto_menu(
         Item::new(NATIVE_NOTE_NETWORK, "Commands can then send what they read and accept connections.").enabled(false),
     ]);
     items
+}
+
+/// Effective context window for `model`: when `model` is still listed on `endpoint`, uses its
+/// live value (including `None` when cleared on purpose); falls back to `live_endpoint`'s window
+/// only when `model` itself disappeared from `endpoint`.
+fn effective_context_window(endpoint: Option<&Endpoint>, live_endpoint: Option<&Endpoint>, model: &str) -> Option<u64> {
+    if let Some(ep) = endpoint
+        && let Some(listed) = ep.models.iter().find(|m| m.id == model)
+    {
+        return listed.context_window;
+    }
+    live_endpoint.and_then(|e| e.models.iter().find(|m| m.id == model).and_then(|m| m.context_window))
 }
 
 /// The tokens at `point` in a window of `window` tokens; `None` when the point needs the window

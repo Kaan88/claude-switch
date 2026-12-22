@@ -114,6 +114,7 @@ fn native_worktree_shots() {
                 format: NativeFormat::Anthropic,
                 base_url: "http://127.0.0.1:9".into(),
                 key_env: None,
+                env_origin_unverified: false,
                 chatgpt: false,
                 provider: None,
                 cold_minutes: None,

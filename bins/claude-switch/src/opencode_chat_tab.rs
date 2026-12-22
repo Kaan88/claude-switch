@@ -134,6 +134,9 @@ pub trait ChatPane {
     ) -> bool {
         false
     }
+    fn sync_native_context_window(&mut self, _window: Option<u64>) -> bool {
+        false
+    }
     fn native_compaction(
         &mut self,
         _settings: &claude_switch_core::Config,
@@ -1455,6 +1458,7 @@ impl AppState {
                 HostAction::NativeAction(item) if !matches!(item, 3..=5) => self.goal_chosen(tab_id, item),
                 HostAction::NativeAction(item) => self.choose_native_limit(tab_id, item, now),
                 HostAction::NativeModelPickerOpened => {
+                    self.apply_pending_native_model_refreshes();
                     self.sync_native_tab_models(tab_id);
                     self.refresh_stale_native_models(now);
                 }

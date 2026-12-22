@@ -32,8 +32,8 @@ pub(super) const ADD_ROWS_END: u32 = 12040;
 const PAGE: u32 = 14;
 const SPEAKS: u32 = 15;
 const ADDRESS: u32 = 16;
-const USE_TYPED: u32 = 17;
-const TYPED: u32 = 18;
+pub(super) const USE_TYPED: u32 = 17;
+pub(super) const TYPED: u32 = 18;
 const FIELD: u32 = 84;
 const HEADER: u32 = 90;
 /// The most fields, and the most headers, one provider has rows for (a test of the agent crate
@@ -291,7 +291,9 @@ pub(super) fn add(st: &mut AppState) {
         st.native_page.typed_keys.insert(secret.clone(), new.key);
         super::native_page::key_jobs::save(st, &secret, Some(endpoint));
     } else {
+        let ep_name = endpoint.name.clone();
         let i = st.config.native_agent.add_endpoint(endpoint);
+        st.bump_native_endpoint_generation(&ep_name);
         save(st);
         if preset.key != Key::Needed && !st.source.is_demo() {
             start(st, i, true);
@@ -350,8 +352,11 @@ pub(super) fn change(st: &mut AppState, i: usize, part: u32, value: &Option<Valu
             Some(false)
         }
         (USE_TYPED, None) => {
-            if let Some(text) = st.native_page.typed_models.remove(&e.name) {
+            let ep_name = e.name.clone();
+            if let Some(text) = st.native_page.typed_models.remove(&ep_name) {
+                let e = &mut st.config.native_agent.endpoints[i];
                 use_typed(e, &text);
+                st.bump_native_endpoint_generation(&ep_name);
                 save(st);
             }
             Some(true)
@@ -371,12 +376,17 @@ pub(super) fn change(st: &mut AppState, i: usize, part: u32, value: &Option<Valu
                     return Some(false);
                 }
                 let origin_changed = providers::origin(&address) != providers::origin(&e.base_url);
+                let ep_name = e.name.clone();
                 *p = changed;
                 e.base_url.clone_from(&address);
-                let slot = st.native_page.endpoint_slots[&e.name];
+                if origin_changed && e.key_env.is_some() {
+                    e.env_origin_unverified = true;
+                }
+                let slot = st.native_page.endpoint_slots[&ep_name];
                 if origin_changed {
                     super::native_page::forget_key_draft(st, i);
                 }
+                st.bump_native_endpoint_generation(&ep_name);
                 save(st);
                 show(st, id(slot, ADDRESS), address);
             }

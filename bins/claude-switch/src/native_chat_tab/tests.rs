@@ -186,6 +186,7 @@ fn endpoint(url: &str) -> Endpoint {
         format: NativeFormat::Anthropic,
         base_url: url.into(),
         key_env: None,
+        env_origin_unverified: false,
         chatgpt: false,
         models: vec![NativeModel {
             id: "sonnet".into(),
@@ -1756,6 +1757,7 @@ fn a_model_picked_while_a_handover_tab_opens_takes_its_first_message_with_its_ow
         format: NativeFormat::Anthropic,
         base_url: url.into(),
         key_env: None,
+        env_origin_unverified: false,
         provider: None,
         chatgpt: false,
         models: vec![NativeModel {

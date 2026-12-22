@@ -150,6 +150,9 @@ impl AppState {
         // A save can bring in another window's endpoints: the native tabs' waits are judged again.
         crate::dialogs::refresh_native_endpoint_rows(self, &endpoints);
         self.native_endpoints_changed(&endpoints);
+        if self.config_job.is_none() {
+            self.apply_pending_native_model_refreshes();
+        }
         if showed_history != self.config.show_opencode_sessions {
             self.set_opencode_sessions(self.config.show_opencode_sessions);
         }
