@@ -435,3 +435,24 @@ test("a restart between two reads, or while signing in, is noticed too", async (
   await reloaded.pass(2000);
   assert.deepEqual([reloaded.rows(), reloaded.shown()], [["1", "2"], []]);
 });
+
+test("an answer that comes after the sign-in ended is not shown", async () => {
+  const phone = await reading(202);
+  const answer = phone.answer.bind(phone);
+  let deliver;
+  phone.answer = async (path, options) => {
+    const reply = await answer(path, options);
+    if (path === "/tabs/1") await new Promise(resolve => { deliver = resolve; });
+    return reply;
+  };
+  phone.say("1", 1);
+  phone.update();
+  await phone.pass(2000);
+  phone.server.state = "signed out";
+  phone.byId.earlier.click();
+  await phone.settle();
+  deliver();
+  await phone.pass(5000);
+  assert.deepEqual([phone.shown(), phone.rows()], [[], []]);
+  assert.match(phone.status(), /sign-in has ended/);
+});

@@ -13,6 +13,7 @@ const RETRY = 2500;
 /** The least time between two reads while a chat streams. */
 const PACE = 1000;
 const INTERRUPTED = "Connection interrupted. Retrying…";
+const ENDED = "Your sign-in has ended.";
 
 let active = null;
 let source;
@@ -216,8 +217,10 @@ async function read(path, tag) {
   const response = await fetch(path, options).catch(() => { throw new Error(INTERRUPTED); });
   if (response.status === 401 || response.status === 403 || response.type === "opaqueredirect") {
     signOut();
-    throw new Error("Your sign-in has ended.");
+    throw new Error(ENDED);
   }
+  // Another read learned it while this one was on its way: nothing is drawn any more.
+  if (signedOut) throw new Error(ENDED);
   if (response.status === 304) return null;
   if (response.status === 404) {
     // The tab closed or changed since the list was read, which the next list says.
@@ -226,6 +229,7 @@ async function read(path, tag) {
   }
   if (!response.ok) throw new Error(INTERRUPTED);
   const body = await response.json().catch(() => { throw new Error(INTERRUPTED); });
+  if (signedOut) throw new Error(ENDED);
   return { body, tag: response.headers.get("ETag") };
 }
 
