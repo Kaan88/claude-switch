@@ -50,7 +50,7 @@ pub(crate) fn merge_native_models(
     endpoint: &claude_switch_core::config::Endpoint,
     listed: Vec<claude_switch_agent::probe::Listed>,
 ) -> Vec<claude_switch_core::config::NativeModel> {
-    native_providers::merged(endpoint, listed)
+    native_providers::read_again(endpoint, listed)
 }
 
 #[cfg(test)]

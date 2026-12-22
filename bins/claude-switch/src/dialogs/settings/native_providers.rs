@@ -436,6 +436,23 @@ pub(super) fn merged(e: &Endpoint, mut listed: Vec<Listed>) -> Vec<NativeModel> 
     out
 }
 
+/// An endpoint's models after its list was read again: [`merged`], then the models with a typed
+/// window that the list leaves out. A gateway leaves models out while an account behind it is
+/// down, and the typed window would go with them. Once its window is cleared such a model goes too.
+pub(super) fn read_again(e: &Endpoint, listed: Vec<Listed>) -> Vec<NativeModel> {
+    let mut out = merged(e, listed);
+    for m in e.models.iter().filter(|m| m.manual_window) {
+        if !out.iter().any(|o| o.id == m.id) {
+            out.push(m.clone());
+        }
+    }
+    while out.len() > MODELS {
+        let Some(last) = out.iter().rposition(|m| !m.manual_window) else { break };
+        out.remove(last);
+    }
+    out
+}
+
 /// Takes the models the user named: these come first, and the ones named before and no longer
 /// are gone.
 fn use_typed(e: &mut Endpoint, text: &str) {
@@ -630,6 +647,39 @@ mod tests {
         e.models[0].manual_window = true;
         e.models = merged(e, live(16_384));
         assert_eq!(e.models[0].context_window, Some(4_096));
+    }
+
+    #[test]
+    fn a_model_with_a_typed_window_stays_when_the_list_leaves_it_out() {
+        let live = |id: &str| Listed {
+            id: id.into(),
+            window: Some(200_000),
+            live_window: true,
+            efforts: Vec::new(),
+            default_effort: None,
+        };
+        let had = |id: &str, manual_window| NativeModel {
+            id: id.into(),
+            context_window: Some(1_000_000),
+            manual_window,
+            ..NativeModel::default()
+        };
+        let mut e = Endpoint { models: vec![had("typed", true), had("found", false)], ..Endpoint::default() };
+        let names = |m: &[NativeModel]| m.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+        e.models = read_again(&e, vec![live("other")]);
+        assert_eq!(names(&e.models), ["other", "typed"]);
+        assert_eq!(e.window_of("typed"), Some(1_000_000));
+        // Listed again, it still has the typed window.
+        e.models = read_again(&e, vec![live("typed"), live("other")]);
+        assert_eq!(names(&e.models), ["typed", "other"]);
+        assert_eq!(e.window_of("typed"), Some(1_000_000));
+        // A full list drops a model without a typed window for it.
+        let full = read_again(&e, (0..100).map(|n| live(&format!("m{n}"))).collect());
+        assert_eq!(full.len(), MODELS);
+        assert_eq!(full.last().unwrap().id, "typed");
+        // Its window cleared, it goes with the next list.
+        e.models[0].manual_window = false;
+        assert_eq!(names(&read_again(&e, vec![live("other")])), ["other"]);
     }
 
     #[test]

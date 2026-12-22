@@ -203,7 +203,7 @@ pub struct Subagents {
     step: Mutex<Step>,
     parent: String,
     config: Config,
-    /// Live `(parent_window, subagent_windows)` updated only when the parent session is idle.
+    /// Live `(parent_window, subagent_windows)`, read when a subagent starts or is resumed.
     windows: Mutex<(Option<u64>, std::collections::HashMap<String, u64>)>,
     key_loader: Option<crate::KeyLoader>,
     /// Every key the parent used: kept out of a child's file and of what it shows too.

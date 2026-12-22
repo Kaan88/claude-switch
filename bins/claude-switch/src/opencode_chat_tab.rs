@@ -1290,6 +1290,7 @@ impl AppState {
     /// Drains background updates for every OpenCode chat tab, including hidden ones.
     pub fn opencode_chat_woke(&mut self, cx: &mut Cx<'_, Msg>) {
         let now = cx.now();
+        self.follow_native_settings();
         let (shown_changed, strip_changed) = self.drain_opencode_chats(now);
         let open_changed = self.take_native_open_jobs(now);
         if self.tabs.list.iter().any(|tab| tab.is_opencode_chat() && tab.attention.pending_signal()) {

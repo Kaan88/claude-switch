@@ -2,7 +2,8 @@ use super::*;
 
 type ConfigResult = Result<Config, Box<(claude_switch_core::Refusal, (Config, bool))>>;
 
-/// A save of the settings on the writer thread: the settings as handed over, and its result.
+/// A save of the settings on the writer thread (or a read of another window's,
+/// [`AppState::follow_native_settings`]): the settings as handed over, and its result.
 pub(crate) struct ConfigJob {
     sent: Config,
     ticket: crate::save_queue::Ticket<ConfigResult>,
@@ -59,6 +60,42 @@ impl AppState {
         let saving = sent.clone();
         let ticket = crate::save_queue::submit(self.wake_fn(), move || {
             source.save_config(&baseline, &saving).map_err(|error| Box::new((error, source.load_config())))
+        });
+        self.config_job = Some(ConfigJob { sent, ticket });
+        if crate::save_queue::inline() {
+            self.collect_config();
+        }
+    }
+
+    /// Takes in the native agent's settings (endpoints with their context windows, rules) when
+    /// another Switch window has saved the file: without this a tab here kept the old windows until
+    /// this window saved a setting of its own. Read on the writer thread and applied as a save's
+    /// result is, so an edit made here meanwhile stays on top. It waits while an edit made here is
+    /// still to be saved (that save brings the file's settings in) or the settings page is open.
+    pub(crate) fn follow_native_settings(&mut self) {
+        if self.config_damaged || self.config_job.is_some() || self.native_settings_open() {
+            return;
+        }
+        let Source::Real(roots) = &self.source else { return };
+        let stamp = crate::auto_handover::stamp(&roots.config_file());
+        if stamp.is_none() || stamp == self.config_seen {
+            return;
+        }
+        // `compact` is written at once and does not go through the baseline.
+        let saved = Config { compact: self.config.compact.clone(), ..self.config_baseline.clone() };
+        if self.config != saved {
+            return;
+        }
+        self.config_seen = stamp;
+        let source = self.source.clone();
+        let sent = self.config.clone();
+        let mut taken = sent.clone();
+        let ticket = crate::save_queue::submit(self.wake_fn(), move || {
+            let (file, damaged) = source.load_config();
+            if !damaged {
+                taken.native_agent = file.native_agent;
+            }
+            Ok(taken)
         });
         self.config_job = Some(ConfigJob { sent, ticket });
         if crate::save_queue::inline() {

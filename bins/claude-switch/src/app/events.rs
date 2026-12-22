@@ -333,6 +333,7 @@ impl AppState {
             }
             Event::Focus(true) => {
                 self.term_focus(true);
+                self.follow_native_settings();
                 self.see_shown();
                 self.retheme();
                 let now = cx.now();
@@ -375,6 +376,7 @@ impl AppState {
                 if time("sync_usage_setting", || self.sync_usage_setting()) {
                     cx.request_redraw_all();
                 }
+                time("follow_native_settings", || self.follow_native_settings());
                 time("attention_tick", || self.attention_tick(cx));
                 time("auto_handover_tick", || self.auto_handover_tick(cx));
                 time("usage_warning_tick", || self.usage_warning_tick(now));

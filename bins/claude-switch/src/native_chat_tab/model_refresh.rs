@@ -187,7 +187,7 @@ pub(crate) fn read_endpoint_models_checked(source: &Source, endpoint: &Endpoint)
 }
 
 impl AppState {
-    fn native_settings_open(&self) -> bool {
+    pub(crate) fn native_settings_open(&self) -> bool {
         matches!(
             &self.dialog,
             Some(crate::dialogs::Dialog::Settings(settings)) if settings.category() == crate::dialogs::NATIVE_AGENT
@@ -303,7 +303,7 @@ impl AppState {
             }
             let endpoint = &mut self.config.native_agent.endpoints[index];
             match finished.result {
-                Some(Ok(read)) if !read.fallback => {
+                Some(Ok(read)) if !read.fallback && !read.models.is_empty() => {
                     let merged = crate::dialogs::merge_native_models(endpoint, read.models);
                     if endpoint.models != merged {
                         endpoint.models = merged;
@@ -313,8 +313,8 @@ impl AppState {
                     self.native_model_refresh.last_read.insert(endpoint.name.clone(), (finished.at, current_gen));
                     state_changed |= cleared_fail;
                 }
-                // Static catalogue fallback or any request error keeps the old list, shows the
-                // picker note, and never marks the endpoint fresh.
+                // Static catalogue fallback, an empty list or any request error keeps the old
+                // list, shows the picker note, and never marks the endpoint fresh.
                 Some(Ok(_)) | Some(Err(_)) | None => {
                     let prev = self.native_model_refresh.failed.insert(endpoint.name.clone(), current_gen);
                     state_changed |= prev != Some(current_gen);
@@ -669,6 +669,20 @@ mod tests {
         assert_eq!(st.config.native_agent.endpoints[0].models, expected);
         assert_eq!(claude_switch_core::config::load(&roots).native_agent.endpoints[0].models, expected);
         assert!(st.info.is_none(), "no error dialog on startup refresh");
+    }
+
+    #[test]
+    fn an_empty_list_is_a_failed_refresh() {
+        let fake = FakeModel::start(Vec::new());
+        fake.set_models(200, serde_json::json!({"data": []}));
+        let initial = vec![NativeModel { id: "saved-model".into(), ..NativeModel::default() }];
+        let ep = gateway(&unique_name("empty"), &fake.url, initial.clone());
+        let (mut st, roots, _scratch) = real_app("empty", vec![ep]);
+        st.refresh_native_models_on_start();
+        wait_refreshes(&mut st, Instant::now());
+        assert_eq!(st.config.native_agent.endpoints[0].models, initial);
+        assert_eq!(claude_switch_core::config::load(&roots).native_agent.endpoints[0].models, initial);
+        assert_eq!(st.native_model_refresh_note().as_deref(), Some(REFRESH_FAILED_NOTE));
     }
 
     #[test]
@@ -1372,6 +1386,49 @@ mod tests {
             st.tabs.get(tab).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().panels.context.limit,
             Some(100_000)
         );
+    }
+
+    #[test]
+    fn a_window_typed_in_another_switch_window_reaches_an_open_tab() {
+        let fake = FakeModel::start(Vec::new());
+        let ep = gateway(
+            &unique_name("two-windows"),
+            &fake.url,
+            vec![
+                NativeModel { id: "main-model".into(), context_window: Some(100_000), ..NativeModel::default() },
+                NativeModel { id: "helper-model".into(), context_window: Some(64_000), ..NativeModel::default() },
+            ],
+        );
+        let (mut here, roots, _scratch) = real_app("two-windows", vec![ep]);
+        let tab = open_tab(&mut here, &roots.home);
+        let session = here.native_session(tab).unwrap();
+        here.follow_native_settings();
+        assert_eq!(session.subagent_window("helper-model"), Some(64_000));
+
+        let mut other = AppState::new(Source::Real(roots.clone()), None, Default::default());
+        let mut type_window = |tokens| {
+            let helper = &mut other.config.native_agent.endpoints[0].models[1];
+            helper.context_window = Some(tokens);
+            helper.manual_window = true;
+            other.save_config();
+        };
+        type_window(1_000_000);
+        here.follow_native_settings();
+        assert_eq!(session.subagent_window("helper-model"), Some(1_000_000));
+        assert!(here.config_is_saved());
+
+        // An edit made here and not saved yet is not taken for saved; its save brings the rest in.
+        let shown = !here.config.show_opencode_sessions;
+        here.config.show_opencode_sessions = shown;
+        type_window(500_000);
+        here.follow_native_settings();
+        assert_eq!(here.config.show_opencode_sessions, shown);
+        assert!(!here.config_is_saved());
+        here.save_config();
+        assert_eq!(session.subagent_window("helper-model"), Some(500_000));
+        let file = claude_switch_core::config::load(&roots);
+        assert_eq!(file.show_opencode_sessions, shown);
+        assert_eq!(file.native_agent.endpoints[0].models[1].context_window, Some(500_000));
     }
 
     #[test]

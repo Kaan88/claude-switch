@@ -1616,7 +1616,7 @@ fn take_endpoint_job(st: &mut AppState) -> bool {
         Some(Done::Models(Ok(read))) => {
             if let Some(e) = st.config.native_agent.endpoints.iter_mut().find(|e| e.name == name) {
                 let found = read.models.len();
-                e.models = native_providers::merged(e, read.models);
+                e.models = native_providers::read_again(e, read.models);
                 // The list came from the built-in catalogue when the address did not answer.
                 e.env_origin_unverified &= read.fallback;
                 let n = e.models.len();
