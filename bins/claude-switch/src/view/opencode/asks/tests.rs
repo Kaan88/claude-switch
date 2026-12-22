@@ -2693,7 +2693,7 @@ fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
         row.desc
     );
     assert!(
-        row.label.contains("stay in the sandbox") && row.desc.contains("Other projects"),
+        row.label.contains("stay in the sandbox") && row.desc.contains("outside the sandbox"),
         "{} {}",
         row.label,
         row.desc
