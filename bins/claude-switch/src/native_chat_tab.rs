@@ -5467,7 +5467,7 @@ fn auto_menu(
             items.push(
                 Item::new(
                     NATIVE_NOTE_AUTO_5,
-                    "New files can be made in subfolders, not directly in the project folder.",
+                    "New folders can be made in subfolders, not directly in the project folder.",
                 )
                 .enabled(false),
             );

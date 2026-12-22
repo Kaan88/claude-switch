@@ -7,7 +7,8 @@
 //!   a seccomp filter that allows only Unix sockets, both set in the child before it runs the shell.
 //!   Where Landlock has scoping (ABI 6, kernel 6.12), abstract Unix sockets and signals to
 //!   processes outside the sandbox are refused too. Nothing to install. Landlock cannot protect a
-//!   place inside a folder it allows, so in Sandbox mode the folders above one take no new entries.
+//!   place inside a folder it allows, so in Sandbox mode the folders above one take no new entries
+//!   but the files that Switch itself makes for the command ([`top`]).
 //! - **macOS:** `/usr/bin/sandbox-exec` with a profile written here.
 //! - **Windows:** Microsoft MXC ProcessContainer only. Off pending owner approval.
 //!
@@ -25,6 +26,8 @@ pub(crate) mod git;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod keep;
 pub(crate) mod scan;
+#[cfg(target_os = "linux")]
+mod top;
 pub(crate) mod trust;
 
 /// What a sandboxed command may do.
@@ -333,13 +336,14 @@ pub(crate) fn guarded_folders<'a>(
     project.into_iter().chain(extra.into_iter().filter(|p| !caches::is_cache(p))).cloned().collect()
 }
 
-/// On Linux a command in Sandbox mode can make nothing new directly in the project folder.
+/// On Linux a command in Sandbox mode can make no new folder directly in the project folder.
 pub const TOP_FOLDER_CLOSED: bool = cfg!(target_os = "linux");
 
 /// Said where that may be why a command failed.
-pub(crate) const TOP_FOLDER_NOTE: &str = "On Linux a command in Sandbox mode cannot make, rename or remove anything \
+pub(crate) const TOP_FOLDER_NOTE: &str = "On Linux a command in Sandbox mode cannot make, rename or remove a folder \
      directly in the working folder, nor directly in a folder that holds something protected such as .git or .vscode. \
-     In other subfolders it can. The Write tool can make a new file there, also as the first one of a new folder.";
+     Files there it can, and both in other subfolders. For cargo and npm the folders target and node_modules are \
+     there. The Write tool can make another new folder there, with the first file in it.";
 
 /// Validates a user-chosen folder for "Folders that commands may also write to in auto mode" (C1).
 /// Never allows a drive/filesystem root, a private folder, or a parent of a private folder.
@@ -624,6 +628,7 @@ mod imp {
 
     use super::Sandbox;
     use super::keep::{Kept, innermost, kept};
+    use super::top;
 
     const SYS_CREATE_RULESET: libc::c_long = 444;
     const SYS_ADD_RULE: libc::c_long = 445;
@@ -810,7 +815,7 @@ mod imp {
 
     /// Landlock cannot restrict file ownership or mode changes by path. Deny those syscalls
     /// in the sandbox, and deny io_uring so file and network requests cannot bypass the filters.
-    fn syscall_filter(network: bool, unix: bool) -> Vec<libc::sock_filter> {
+    fn syscall_filter(network: bool, unix: bool, handed_over: &[libc::sock_filter]) -> Vec<libc::sock_filter> {
         #[cfg(target_arch = "x86_64")]
         const ARCH: u32 = 0xc000_003e;
         #[cfg(target_arch = "aarch64")]
@@ -834,6 +839,7 @@ mod imp {
             s(RET_K, 0, 0, KILL),
         ];
         filter.extend([s(JEQ_K, 0, 1, libc::SYS_io_uring_setup as u32), s(RET_K, 0, 0, refuse)]);
+        filter.extend(handed_over);
         // A filter cannot see which socket file a program connects to. So without `unix` it can make
         // no Unix socket at all; pairs of its own (`socketpair`) stay.
         if !network || !unix {
@@ -851,17 +857,29 @@ mod imp {
 
     pub fn command(sandbox: &Sandbox, mut cmd: Command) -> Result<Command, String> {
         let rights = write_rights(abi());
-        let granted = grants(sandbox, &kept(sandbox)?, rights)?;
+        let kept = kept(sandbox)?;
+        top::make_build_folders(&cmd, &kept);
+        let granted = grants(sandbox, &kept, rights)?;
         let ruleset = ruleset(&granted, rights)?;
-        let filter = syscall_filter(sandbox.network, !sandbox.guarded || sandbox.services);
+        let unix = !sandbox.guarded || sandbox.services;
+        let filter = syscall_filter(sandbox.network, unix, &[]);
+        let handing = syscall_filter(sandbox.network, unix, &top::handed_over());
+        let handover = top::answer_for(&kept);
         // SAFETY: the closure only makes system calls on memory made before the fork.
         unsafe {
             cmd.pre_exec(move || {
                 if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
-                let prog = libc::sock_fprog { len: filter.len() as u16, filter: filter.as_ptr() as *mut _ };
-                if libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &prog as *const _, 0, 0) != 0 {
+                let program =
+                    |f: &[libc::sock_filter]| libc::sock_fprog { len: f.len() as u16, filter: f.as_ptr() as *mut _ };
+                let handed = match &handover {
+                    Some(handover) => handover.set(&program(&handing))?,
+                    None => false,
+                };
+                let prog = program(&filter);
+                if !handed && libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &prog as *const _, 0, 0) != 0
+                {
                     return Err(std::io::Error::last_os_error());
                 }
                 if libc::syscall(SYS_RESTRICT_SELF, ruleset.as_raw_fd(), 0u32) != 0 {

@@ -233,9 +233,16 @@ skills, and the tools of the tab's MCP servers.
   - So `git add` and `git commit` ask to run outside. Inside they are not safe: with the index writable, a
     command can enter a folder of its own as a submodule, and the next `git status` outside runs the
     `core.fsmonitor` program of that folder's config.
-  - **Linux** can protect a place only by closing the folders above it. A command cannot make, rename or
-    remove anything directly in the project folder, or in a folder that holds something protected, and
-    cannot run at all in a project inside `/tmp`.
+  - **Linux** can protect a place only by closing the folders above it: the project folder, and each
+    folder that holds something protected. What a command does to ordinary files directly in these,
+    Switch does for it (make, change, rename, remove), so `sed -i` and lock files work. It refuses the
+    protected names, and those that make a folder a repository without a `.git` (`HEAD`, `objects`,
+    `refs`), for as long as any process of the command runs.
+  - Folders and links directly there a command cannot make, rename or remove (`mkdir dist`, `cargo clean`),
+    since Linux gives no rights to a new folder once a command runs. `target` and `node_modules` are made
+    before a command that runs Cargo or a Node package manager. The same goes for files when a process has
+    detached itself on a system that forbids looking into it, and before Linux 5.19.
+  - On Linux no command can run in a project inside `/tmp`.
   - Build caches you allowed, and the temporary folders, are not protected.
 - **Git outside, in Sandbox mode.** A command can still make a new repository in a subfolder, or put the
   files of one there, and Git would run the programs its config names. Before a Git command runs outside,

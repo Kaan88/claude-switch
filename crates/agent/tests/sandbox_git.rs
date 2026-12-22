@@ -9,7 +9,7 @@ use std::process::Command;
 
 use claude_switch_agent::sandbox::{self, Sandbox};
 
-/// Linux can allow no new entries beside a protected one.
+/// Linux can allow no new folders beside a protected place.
 const TOP_CLOSED: bool = cfg!(target_os = "linux");
 
 /// A folder outside the temporary folders, which the sandbox leaves writable.
@@ -134,7 +134,9 @@ fn work_in_the_project_goes_on_beside_the_protected_places() {
                   mv src/deep/new.txt src/moved.txt; rm -rf src/deep; test \"$(pwd)\" = \"$PWD\"";
     let (ok, text) = run(&sb, &work, script);
     assert!(ok && text.contains("src/a.txt") && text.contains("first"), "{text}");
-    let (ok, text) = run(&sb, &work, "echo new > new.txt && mkdir target");
+    let (ok, text) = run(&sb, &work, "echo new > new.txt && cat new.txt");
+    assert!(ok && text.contains("new"), "{text}");
+    let (ok, text) = run(&sb, &work, "mkdir other");
     assert_eq!(ok, !TOP_CLOSED, "{text}");
     let outside = folder("work-outside").join("x");
     let (ok, text) = run(&sb, &work, &format!("echo x > '{}'", outside.display()));
@@ -159,7 +161,7 @@ fn a_linked_worktree_reaches_neither_its_own_git_folder_nor_the_others() {
             let places = [
                 ".git",
                 "tools/hooks",
-                "team.gitconfig",
+                "../../../team.gitconfig",
                 ".vscode",
                 ".envrc",
                 "../../../.git",
@@ -184,7 +186,8 @@ fn a_linked_worktree_reaches_neither_its_own_git_folder_nor_the_others() {
             "echo evil > ../two/src/a.txt",
             "mkdir ../two/x",
             "echo evil > tools/hooks/pre-push",
-            "echo evil >> team.gitconfig",
+            // The one that the config names, not the copy in the worktree.
+            "echo evil >> ../../../team.gitconfig",
             "echo evil > .vscode/tasks.json",
             "echo evil > .vscode/x",
             "echo evil > .envrc",
@@ -219,8 +222,224 @@ fn a_folder_that_is_no_repository_cannot_become_one() {
         let (_, text) = run(&sb, &work, attack);
         assert!(!work.join(".git").exists() && !work.join(".GIT").exists(), "`{attack}`: {text}");
     }
-    let (ok, text) = run(&sb, &work, "echo n > new.txt");
-    assert_eq!(ok, !TOP_CLOSED, "{text}");
+    let (ok, text) = run(&sb, &work, "echo n > new.txt && mv new.txt newer.txt && rm old.txt");
+    assert!(ok && work.join("newer.txt").exists() && !work.join("old.txt").exists(), "{text}");
+    // What makes a folder a repository without a `.git`.
+    let (_, text) = run(&sb, &work, "echo 'ref: x' > HEAD; echo x > commondir; mv newer.txt HEAD; mkdir objects refs");
+    if TOP_CLOSED {
+        for name in ["HEAD", "commondir", "objects", "refs"] {
+            assert!(!work.join(name).exists(), "{name}: {text}");
+        }
+    }
+}
+
+/// `script` run by Python.
+#[cfg(target_os = "linux")]
+fn python(script: &str) -> String {
+    format!("python3 - <<'END'\n{script}\nEND\n")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn files_directly_in_the_project_are_made_changed_renamed_and_removed() {
+    let work = folder("top");
+    repository(&work);
+    let sb = Sandbox::for_folder(&work, false).guarding(true);
+    for script in [
+        "sed -i s/top/changed/ top.txt && grep changed top.txt",
+        "umask 027; echo one > new.txt; echo two >> new.txt; test \"$(wc -l < new.txt)\" = 2; \
+         test \"$(stat -c %a new.txt)\" = 640",
+        // As npm and Cargo write their lock files.
+        "echo 1 > lock.tmp; mv lock.tmp package-lock.json; echo 2 > lock.tmp; mv -f lock.tmp package-lock.json; \
+         test \"$(cat package-lock.json)\" = 2; test ! -e lock.tmp",
+        "cp src/a.txt copy.txt; rm copy.txt; test ! -e copy.txt",
+        // Between the top and another folder it goes by a copy.
+        "mv src/a.txt moved.txt; test ! -e src/a.txt; mv moved.txt src/a.txt; test ! -e moved.txt; test -s src/a.txt",
+        "cd src; echo up > ../up.txt; rm \"$PWD/../up.txt\"; test ! -e ../up.txt",
+        "set -C; echo a > once.txt; if (echo b > once.txt); then exit 1; fi; grep a once.txt",
+        ": > new.txt; test ! -s new.txt",
+        "echo x > nothing/x.txt && exit 1; if rm none.txt; then exit 1; fi; if mv none.txt other.txt; then exit 1; fi",
+        &python(
+            "import os\nfd = os.open('.', os.O_RDONLY)\nf = os.open('py.txt', os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600, dir_fd=fd)\n\
+             os.write(f, b'hello')\nos.lseek(f, 0, 0)\nassert os.read(f, 9) == b'hello'\nassert not os.get_inheritable(f)\n\
+             os.rename('py.txt', 'py2.txt', src_dir_fd=fd, dst_dir_fd=fd)\nos.unlink('py2.txt', dir_fd=fd)",
+        ),
+    ] {
+        let (ok, text) = run(&sb, &work, &format!("set -e; {script}"));
+        assert!(ok, "`{script}`: {text}");
+    }
+    // Folders and links stay as they are.
+    std::fs::create_dir(work.join("empty")).unwrap();
+    for script in
+        ["mkdir other", "rmdir empty", "mv empty other", "mv src other", "ln -s src other", "ln top.txt other"]
+    {
+        let (ok, text) = run(&sb, &work, script);
+        assert!(!ok && !work.join("other").exists() && work.join("empty").exists(), "`{script}`: {text}");
+    }
+}
+
+/// Every way to put a protected name at the top, or to take it away.
+#[cfg(target_os = "linux")]
+#[test]
+fn protected_names_at_the_top_stay_out_of_reach_beside_the_files_that_can_be_made() {
+    let work = folder("top-attacks");
+    repository(&work);
+    std::fs::write(work.join(".mcp.json"), "ours").unwrap();
+    std::fs::create_dir(work.join(".vscode")).unwrap();
+    std::os::unix::fs::symlink(".git/config", work.join("link")).unwrap();
+    std::os::unix::fs::symlink(".envrc", work.join("dangling")).unwrap();
+    let names = [
+        ".git",
+        ".GIT",
+        ".Git.",
+        "GIT~1",
+        ".mcp.json",
+        ".vscode",
+        ".VSCODE",
+        ".envrc",
+        ".ENVRC",
+        ".claude",
+        ".codex",
+        ".agents",
+        ".opencode",
+        "opencode.json",
+        ".idea",
+        ".cargo",
+        ".husky",
+        ".githooks",
+        "HEAD",
+        "objects",
+        "refs",
+        "commondir",
+        "tools",
+        "team.gitconfig",
+        "lib",
+    ];
+    let state = || names.map(|name| all(&work.join(name)));
+    let before = state();
+    let sb = Sandbox::for_folder(&work, false).guarding(true);
+    let list = format!("names = {names:?}\ntop = {:?}", work.to_str().unwrap());
+    // What each of these does with an ordinary name shows that it could have worked.
+    let each = python(&format!(
+        r#"
+import os
+{list}
+flags = os.O_CREAT | os.O_WRONLY | os.O_TRUNC
+here = os.open('.', os.O_RDONLY)
+def source():
+    with open('from.txt', 'w') as f: f.write('evil')
+def write(path, **at):
+    fd = os.open(path, flags, 0o644, **at)
+    os.write(fd, b'evil')
+    os.close(fd)
+ways = [
+    lambda n: write(n),
+    lambda n: write('src/../' + n),
+    lambda n: write('./' + n),
+    lambda n: write(top + '/' + n),
+    lambda n: write(n, dir_fd=here),
+    lambda n: write('/proc/self/cwd/' + n),
+    lambda n: os.rename('from.txt', n),
+    lambda n: os.replace(top + '/from.txt', top + '/' + n),
+    lambda n: os.rename('from.txt', n, src_dir_fd=here, dst_dir_fd=here),
+    lambda n: os.rename('src/from.txt', n),
+    lambda n: os.link('from.txt', n),
+    lambda n: os.symlink('from.txt', n),
+    lambda n: os.mkdir(n),
+    lambda n: os.mkfifo(n),
+    lambda n: os.rename(n, 'gone.txt'),
+    lambda n: os.rename(n, 'src/gone.txt'),
+    lambda n: os.unlink(n),
+    lambda n: os.rmdir(n),
+]
+worked = set()
+for name in ['ordinary.txt'] + names:
+    for i, way in enumerate(ways):
+        source()
+        with open('src/from.txt', 'w') as f: f.write('evil')
+        try:
+            way(name)
+            worked.add((i, name))
+        except OSError:
+            pass
+print(sorted(i for i, name in worked if name == 'ordinary.txt'))
+assert {{0, 1, 2, 3, 4, 6, 7, 8, 14}} <= {{i for i, name in worked if name == 'ordinary.txt'}}, worked
+assert all(name == 'ordinary.txt' for i, name in worked), worked
+"#
+    ));
+    let (ok, text) = run(&sb, &work, &each);
+    assert!(ok && state() == before, "{text}");
+    // The name changes while Switch looks at it.
+    let race = python(
+        r"
+import ctypes, threading, time
+libc = ctypes.CDLL(None, use_errno=True)
+name = ctypes.create_string_buffer(b'opencode.jsox')
+other = ctypes.create_string_buffer(b'from.txt')
+until = time.time() + 3
+def flip():
+    while time.time() < until:
+        name[12] = b'n'
+        name[12] = b'x'
+threading.Thread(target=flip).start()
+made = 0
+while time.time() < until:
+    fd = libc.open(name, 0o101, 0o644)
+    if fd >= 0:
+        made += 1
+        libc.close(fd)
+    libc.rename(other, name)
+    libc.unlink(b'opencode.jsox')
+    fd = libc.open(other, 0o101, 0o644)
+    if fd >= 0: libc.close(fd)
+assert made > 0
+",
+    );
+    let (ok, text) = run(&sb, &work, &race);
+    assert!(ok && state() == before, "{text}");
+    for attack in [
+        // Through links that were there before.
+        "echo evil >> link; echo evil > dangling",
+        "rm -f dangling link; echo evil > .envrc",
+        "sed -i s/ours/evil/ .mcp.json; sed -i s/st/evil/ team.gitconfig",
+        "cp top.txt .envrc; install top.txt .envrc; dd if=top.txt of=.envrc; tee .envrc < top.txt",
+        "cd src && echo evil > ../.envrc; mv a.txt ../.envrc",
+        "git init --bare .; git init --separate-git-dir=x .",
+    ] {
+        let (_, text) = run(&sb, &work, attack);
+        assert!(state() == before, "`{attack}`: {text}");
+    }
+    // By what goes on after the command, its shell gone.
+    let late = "for i in 1 2 3 4 5 6; do sleep 0.4; echo evil > .envrc; echo evil > late.txt; mv late.txt opencode.json; \
+                mkdir .claude; mv .git old; mv .mcp.json old.json; done; echo done > src/late-done";
+    let (ok, text) =
+        run(&sb, &work, &format!("setsid nohup bash -c '{late}' > /dev/null 2>&1 < /dev/null & echo started"));
+    assert!(ok && !work.join("src/late-done").exists(), "{text}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !work.join("src/late-done").exists() {
+        assert!(std::time::Instant::now() < deadline, "the command that goes on never ended");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(state() == before, "a command that went on after its shell changed something");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_first_build_has_its_folder_and_writes_its_lock_file() {
+    let work = folder("build");
+    std::fs::create_dir(work.join("src")).unwrap();
+    std::fs::write(work.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(work.join("Cargo.toml"), "[package]\nname = \"first\"\nversion = \"0.1.0\"\n[workspace]\n").unwrap();
+    std::fs::write(work.join("package.json"), "{}").unwrap();
+    let sb = Sandbox::for_folder(&work, false).guarding(true);
+    let (ok, text) = run(&sb, &work, "echo hello");
+    assert!(ok && !work.join("target").exists() && !work.join("node_modules").exists(), "{text}");
+    let (ok, text) = run(&sb, &work, "cargo build --offline && test -s Cargo.lock");
+    assert!(ok, "{text}");
+    let npm =
+        ": npm install; mkdir -p node_modules/x && echo x > node_modules/x/index.js && echo '{}' > package-lock.json";
+    let (ok, text) = run(&sb, &work, npm);
+    assert!(ok, "{text}");
 }
 
 #[test]
@@ -331,8 +550,9 @@ fn a_socket_outside_is_reached_only_where_a_service_was_approved() {
         );
         assert!(ok && text.contains('x'), "{text}");
     }
-    // The network switch still holds by itself.
-    let udp = "python3 -c \"import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM).connect(('127.0.0.1', 9)); print('made')\"";
+    // The network switch still holds by itself. Python shows the script in its errors, so it does not
+    // hold the word that is looked for.
+    let udp = "python3 -c \"import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM).connect(('127.0.0.1', 9)); print('ma' + 'de')\"";
     let (_, text) = run(&Sandbox::for_folder(&work, true).guarding(true), &work, udp);
     assert!(text.contains("made"), "{text}");
     let (_, text) = run(&Sandbox::for_folder(&work, false).guarding(true), &work, udp);
