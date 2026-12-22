@@ -6,7 +6,10 @@ stub in `tools/opencode-record/`:
 - **`2.5.1`**: `crates/opencode/tests/fixtures/2.5.1/*.jsonl`
 - **`0.0.0-dev-1441`**: `crates/opencode/tests/fixtures/0.0.0-dev-1441/*.jsonl`
 
-Every statement below comes directly from those recorded JSONL fixtures. Paths, ports, PIDs,
+Later recordings lie beside them and are not described here: `2.5.1/paste.jsonl`, `2.5.1/pictures.jsonl` and
+`2.6.3/child-effort.jsonl` (a child session's model and effort).
+
+Every statement below comes directly from the recordings of those two builds, unless it says otherwise. Paths, ports, PIDs,
 hostnames, passwords, and dynamic IDs (`ses_`, `msg_`, `per_`, `psv_`, `frm_`, `call_`, `evt_`,
 `cm_`, `sh_`, `uuid_`, `hash_`) are consistently normalized within each file.
 

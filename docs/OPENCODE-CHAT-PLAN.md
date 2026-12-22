@@ -1,9 +1,9 @@
-> **Reference, kept on purpose (owner, 2026-12-16).** The full plan by GPT-6.3 Astra (high), against OpenCode `aca7662` and the API of 2.5.1. What is built is the trimmed version in [OPENCODE-CHAT.md](OPENCODE-CHAT.md); come back here when something cut there turns out to be needed. `B` = `bins/claude-switch/src`, `C` = `crates/core/src`.
+> **Reference, kept on purpose (owner, 2026-12-16).** The full plan by GPT-6.3 Astra (high), against OpenCode `aca7662` and the API of 2.5.1. What is built is the trimmed version in [OPENCODE-CHAT.md](OPENCODE-CHAT.md); come back here when something cut there turns out to be needed. The chat is built and the setting is on by default today; where this plan and OPENCODE-CHAT.md differ, that file is right. `B` = `bins/claude-switch/src`, `C` = `crates/core/src`.
 
 # Implementation plan — Native OpenCode chat in Claude Switch
 
 **Branch:** `feature/opencode-native-chat`  
-**Setting:** Settings → OpenCode → **Use native chat for new OpenCode tabs**, off by default.
+**Setting:** Settings → OpenCode → **Use native chat for new OpenCode tabs**, off by default (today **Use Switch's own chat for new OpenCode tabs**, on by default).
 
 Build a separate native OpenCode chat pane backed by a small Rust HTTP client. Reuse Switch's transcript types, Markdown renderer, theme and shared toolkit. Keep the existing OpenCode terminal implementation available throughout development.
 
