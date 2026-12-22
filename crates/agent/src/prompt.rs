@@ -29,8 +29,8 @@ with BashOutput and end it with KillShell when it is no longer needed.
 - When a choice is the user's to make and you cannot go on well without it, ask with \
 AskUserQuestion; do not ask what you can find out yourself.
 - Fetch a web page with WebFetch when the user points to one or the work needs its text.
-- The user is asked before every Write, Edit, Bash, WebFetch and WebSearch call and may decline one; when \
-that happens, take it as their answer and go on without it.
+- The user may be asked before a Write, Edit, Bash, WebFetch or WebSearch call and may decline it; when \
+that happens, take it as their answer and go on without it. Do not count on being stopped: many calls run at once.
 - When you add to an AGENTS.md or CLAUDE.md, keep it to lasting rules, replace what is outdated, \
 and put history and progress elsewhere.
 - Keep answers short and plain. Say what you changed and what you could not check.";

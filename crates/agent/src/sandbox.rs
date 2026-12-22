@@ -1,37 +1,55 @@
 //! The sandbox Bash runs in when a tab is in auto mode (roadmap M6, decision E11): the tab's folder
-//! and the temporary folders are writable, everything else is read-only, and outbound network is
-//! limited to auto mode's site list (Windows and macOS) or off (Linux) unless the tab allows all
-//! network. The Windows policy also protects project metadata.
+//! and the temporary folders are writable, everything else is read-only, and the network is off
+//! unless the tab allows it. In a tab's Sandbox mode on Windows and macOS "off" still reaches the
+//! sites of [`allowlist`], through a proxy of Switch's own ([`proxy`]). The Windows policy also protects project metadata; in a tab's
+//! Sandbox mode Linux and macOS keep it and what Git takes commands from read-only ([`keep`]).
 //!
 //! - **Linux:** Landlock for files (ABI 3, kernel 6.2 or later, so truncating is covered too) and
 //!   a seccomp filter that allows only Unix sockets, both set in the child before it runs the shell.
 //!   Where Landlock has scoping (ABI 6, kernel 6.12), abstract Unix sockets and signals to
-//!   processes outside the sandbox are refused too. Nothing to install.
-//! - **macOS:** `/usr/bin/sandbox-exec` with a profile written here (pinning outbound IP to Switch's
-//!   localhost filtering proxy when full network is off).
-//! - **Windows:** Microsoft MXC ProcessContainer only, pinning outbound traffic to Switch's
-//!   localhost filtering proxy when full network is off. Off pending owner approval.
+//!   processes outside the sandbox are refused too. Nothing to install. Landlock cannot protect a
+//!   place inside a folder it allows, so in Sandbox mode the folders above one take no new entries.
+//! - **macOS:** `/usr/bin/sandbox-exec` with a profile written here.
+//! - **Windows:** Microsoft MXC ProcessContainer only. Off pending owner approval.
 //!
-//! Known limits: a Unix socket file stays reachable, so a program that talks to a local daemon
-//! through one (Docker's, systemd's user bus) is not stopped by the sandbox itself; the commands
-//! that do that ask even in auto mode ([`crate::rules`]). Changing a file's mode or owner outside
+//! Linux has no site list: the seccomp filter cannot tell one address from another, and Landlock's
+//! rule for TCP names only a port, so a server anywhere on the proxy's port would be reachable too.
+//!
+//! Known limits: outside a tab's Sandbox mode a Unix socket file stays reachable, so a program that
+//! talks to a local daemon through one (Docker's, systemd's user bus) is not stopped by the sandbox
+//! itself; the commands that do that ask even in auto mode ([`crate::rules`]). Before Linux 6.12 a
+//! command can end the user's other programs. Changing a file's mode or owner outside
 //! the folder is not limited on Linux.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub mod allowlist;
+pub mod caches;
+pub(crate) mod git;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod keep;
 pub mod proxy;
+pub(crate) mod scan;
+pub(crate) mod trust;
 
 /// What a sandboxed command may do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sandbox {
     /// Folders the command may write in, with what is under them.
     pub writable: Vec<PathBuf>,
-    /// Unrestricted IP sockets are allowed (no filtering proxy).
+    /// Unrestricted IP sockets are allowed.
     pub network: bool,
-    /// Extra allowed host patterns for auto mode's site list when `network` is false.
-    pub extra_sites: Vec<String>,
+    /// Only without `network`: the known sites can be reached, and these of the user's. `None` for
+    /// no network at all.
+    pub sites: Option<Vec<String>>,
+    /// A tab's Sandbox mode, on Linux and macOS: what programs outside take commands from stays
+    /// read-only inside the writable folders, as it always does on Windows, and services outside
+    /// cannot be reached through their sockets.
+    pub guarded: bool,
+    /// Only with `guarded`: the services can be reached. For a command that needs one, which the
+    /// user or a rule of theirs approved.
+    pub services: bool,
 }
 
 /// Platform whose sandbox policy is active.
@@ -85,13 +103,41 @@ pub enum SandboxRefusal {
     Launcher { reason: String },
     /// Uncertain: command ran in the sandbox and exited nonzero with matching diagnostic text.
     PossibleHint { category: SandboxHint },
+    /// Trusted: the site-list proxy refused these hosts, and the command failed.
+    SitesBlocked { hosts: Vec<String> },
 }
+
+/// The way on that keeps the command in the sandbox.
+const ALLOW_FOLDER: &str = " Write inside the working folder instead if the tool can. If this is a trusted build cache \
+     folder, the user can allow it under Settings › Native agent › Folders that commands may also write to in auto \
+     mode, and the command then runs in the sandbox.";
 
 impl SandboxRefusal {
     /// Formats this structured outcome using the exact policy text of `platform`.
     /// Untrusted command output (`PossibleHint`) never recommends widening permissions.
     pub fn render(&self, platform: SandboxPlatform, network: bool, unattended: bool, repeated: bool) -> String {
+        let text = self.text(platform, network, unattended, repeated);
+        // Only a tab asks somebody, and only its Sandbox mode closes these folders.
+        let access = matches!(self, Self::PossibleHint { category: SandboxHint::FilesystemAccess { .. } });
+        if access && platform == SandboxPlatform::Linux && !unattended {
+            return format!("{text} {TOP_FOLDER_NOTE}");
+        }
+        text
+    }
+
+    fn text(&self, platform: SandboxPlatform, network: bool, unattended: bool, repeated: bool) -> String {
         let sys = platform.label();
+        if let (Self::PossibleHint { category: SandboxHint::FilesystemAccess { folder: Some(folder) } }, false) =
+            (self, unattended)
+            && folder.split(['/', '\\']).any(|part| part.eq_ignore_ascii_case(".git"))
+        {
+            return format!(
+                "Note: this command ran in the {sys} sandbox, where .git is read-only. The output mentions a \
+                 permission error for \"{folder}\", which may come from the sandbox or from the command itself. \
+                 .git cannot be allowed there: run the rest of the command in the sandbox and leave its Git part for \
+                 a command of its own."
+            );
+        }
         match self {
             Self::Preparation { reason } => {
                 let tail = if unattended {
@@ -113,6 +159,18 @@ impl SandboxRefusal {
                 };
                 format!("The {sys} sandbox launcher could not run this command: {reason}.{tail}").replace("..", ".")
             }
+            Self::SitesBlocked { hosts } => {
+                let tail = if unattended {
+                    "This session is unattended and cannot ask for more; do not retry this command."
+                } else {
+                    "If the command needs it, run it again with outside_sandbox, which asks the user. The user can \
+                     also add a site under Settings › Native agent."
+                };
+                format!(
+                    "Note: the {sys} sandbox reaches only known package and Git sites, and refused {}. {tail}",
+                    hosts.join(", ")
+                )
+            }
             Self::PossibleHint { category } => {
                 let body = match (platform, category) {
                     (SandboxPlatform::Windows, SandboxHint::ProtectedMetadata) => {
@@ -121,9 +179,8 @@ impl SandboxRefusal {
                          access error near such a path, which may come from the sandbox or from the command itself."
                     }
                     (SandboxPlatform::Windows, SandboxHint::NetworkOff) if !network => {
-                        "Note: this command ran in the Windows sandbox with network limited to auto mode's site list \
-                         (package registries, Git hosts, and toolchains). The output mentions a network or proxy \
-                         error, which may come from the sandbox or from the command itself."
+                        "Note: this command ran in the Windows sandbox with full network access off. The output mentions \
+                         a network error, which may come from the sandbox or from the command itself."
                     }
                     (SandboxPlatform::Windows, SandboxHint::FilesystemAccess { folder: Some(folder) }) => {
                         return format!(
@@ -136,8 +193,7 @@ impl SandboxRefusal {
                             } else if repeated {
                                 " Do not retry this command in a loop."
                             } else {
-                                " If this is a trusted build cache folder, the user can allow it under Settings › \
-                                 Native agent › Folders that commands may also write to in auto mode."
+                                ALLOW_FOLDER
                             }
                         );
                     }
@@ -162,7 +218,7 @@ impl SandboxRefusal {
                             } else if repeated {
                                 " Do not retry this command in a loop."
                             } else {
-                                ""
+                                ALLOW_FOLDER
                             }
                         );
                     }
@@ -172,9 +228,8 @@ impl SandboxRefusal {
                          sandbox or from the command itself."
                     }
                     (SandboxPlatform::MacOs, SandboxHint::NetworkOff) if !network => {
-                        "Note: this command ran in the macOS sandbox with network limited to auto mode's site list \
-                         (package registries, Git hosts, and toolchains). The output mentions a network or proxy \
-                         error, which may come from the sandbox or from the command itself."
+                        "Note: this command ran in the macOS sandbox with full network access off. The output mentions \
+                         a network error, which may come from the sandbox or from the command itself."
                     }
                     (SandboxPlatform::MacOs, SandboxHint::FilesystemAccess { folder: Some(folder) }) => {
                         return format!(
@@ -187,7 +242,7 @@ impl SandboxRefusal {
                             } else if repeated {
                                 " Do not retry this command in a loop."
                             } else {
-                                ""
+                                ALLOW_FOLDER
                             }
                         );
                     }
@@ -224,9 +279,8 @@ pub struct PreparedCommand {
     /// Parent-allocated container ledger record path on Windows, settled only after the job
     /// is confirmed ended and the container is confirmed gone.
     pub container_record: Option<PathBuf>,
-    /// Localhost filtering proxy alive only while this command runs (when network is limited to
-    /// auto mode's site list).
-    pub proxy: Option<proxy::ProxyGuard>,
+    /// The command's way to the known sites. To be kept while the command runs, and dropped then.
+    pub proxy: Option<proxy::SiteProxy>,
 }
 
 /// Settles a Windows container tracking record after the outer job is confirmed ended.
@@ -266,15 +320,70 @@ impl Sandbox {
                 seen.push(real);
             }
         }
-        Sandbox { writable: seen, network, extra_sites: Vec::new() }
+        Sandbox { writable: seen, network, sites: None, guarded: false, services: false }
     }
 
-    /// Attaches validated extra host patterns allowed by auto mode's site-list proxy.
-    pub fn with_extra_sites(mut self, extra_sites: &[String]) -> Self {
-        self.extra_sites = extra_sites.to_vec();
+    /// The same with the known sites and `extra` reachable, where [`SITE_LIST`] says that can be
+    /// done. Nothing changes with the whole network on.
+    pub fn with_sites(mut self, extra: &[String]) -> Sandbox {
+        self.sites = (SITE_LIST && !self.network).then(|| extra.to_vec());
         self
     }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn start_proxy(&self) -> Result<Option<proxy::SiteProxy>, String> {
+        match &self.sites {
+            Some(extra) if !self.network => proxy::SiteProxy::start(allowlist::Allowlist::with_extra(extra)?).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// The same with [`Self::guarded`] set.
+    pub fn guarding(mut self, on: bool) -> Sandbox {
+        self.guarded = on;
+        self
+    }
+
+    /// The same with [`Self::services`] set.
+    pub fn with_services(mut self, on: bool) -> Sandbox {
+        self.services = on;
+        self
+    }
+
+    /// The writable folders whose repositories and settings are protected, a folder before those
+    /// inside it: not the temporary ones, nor build caches, whose content is not looked at.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn guarded_roots(&self) -> Vec<PathBuf> {
+        let temporary: Vec<PathBuf> = [std::env::temp_dir(), "/tmp".into(), "/var/tmp".into()]
+            .iter()
+            .filter_map(|p| std::fs::canonicalize(p).ok())
+            .collect();
+        let more = self.writable.iter().skip(1).filter(|p| !temporary.contains(p));
+        let mut roots = guarded_folders(self.writable.first(), more);
+        roots.sort();
+        roots
+    }
 }
+
+/// The project and those of the extra folders that are no build cache.
+pub(crate) fn guarded_folders<'a>(
+    project: Option<&'a PathBuf>,
+    extra: impl IntoIterator<Item = &'a PathBuf>,
+) -> Vec<PathBuf> {
+    project.into_iter().chain(extra.into_iter().filter(|p| !caches::is_cache(p))).cloned().collect()
+}
+
+/// Without full network access a command in Sandbox mode reaches the known sites ([`allowlist`]).
+/// Elsewhere it then reaches nothing.
+pub const SITE_LIST: bool = cfg!(any(windows, target_os = "macos"));
+
+/// On Linux a command in Sandbox mode can make nothing new directly in the project folder.
+pub const TOP_FOLDER_CLOSED: bool = cfg!(target_os = "linux");
+
+/// Said where that may be why a command failed.
+pub(crate) const TOP_FOLDER_NOTE: &str = "On Linux a command in Sandbox mode cannot make, rename or remove anything \
+     directly in the working folder, nor directly in a folder that holds something protected such as .git or .vscode. \
+     In other subfolders it can. The Write tool can make a new file there, also as the first one of a new folder.";
 
 /// Validates a user-chosen folder for "Folders that commands may also write to in auto mode" (C1).
 /// Never allows a drive/filesystem root, a private folder, or a parent of a private folder.
@@ -282,6 +391,7 @@ pub fn validate_extra_writable_folder(path: &Path) -> Result<PathBuf, String> {
     if !path.is_absolute() || !path.is_dir() {
         return Err("Choose an existing folder.".into());
     }
+    caches::refuse_cargo_home(path)?;
     #[cfg(windows)]
     {
         windows::validate_extra_writable(path)
@@ -291,6 +401,9 @@ pub fn validate_extra_writable_folder(path: &Path) -> Result<PathBuf, String> {
         let real = std::fs::canonicalize(path).map_err(|_| "Cannot resolve that folder.".to_owned())?;
         if real.parent().is_none() {
             return Err("A drive or filesystem root cannot be added.".into());
+        }
+        if real.components().any(|c| c.as_os_str().eq_ignore_ascii_case(".git")) {
+            return Err("A repository's .git folder cannot be added: Git runs what is in it.".into());
         }
         if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).and_then(|h| std::fs::canonicalize(h).ok()) {
             if home.starts_with(&real) {
@@ -501,7 +614,7 @@ pub fn command(sandbox: &Sandbox, cmd: Command) -> Result<Command, String> {
         return match (ov.availability, ov.launcher) {
             (Availability::Ready, Some(launcher)) => launcher(sandbox, cmd).map(|p| p.command).map_err(|r| match r {
                 SandboxRefusal::Preparation { reason } | SandboxRefusal::Launcher { reason } => reason,
-                SandboxRefusal::PossibleHint { .. } => "Sandbox launcher refused.".into(),
+                _ => "Sandbox launcher refused.".into(),
             }),
             (Availability::Ready, None) => {
                 Err("No test sandbox launcher injected; refusing to invoke host sandbox.".into())
@@ -531,11 +644,7 @@ pub fn prepare_command(sandbox: &Sandbox, cmd: Command) -> Result<PreparedComman
         };
     }
     available().map_err(|reason| SandboxRefusal::Preparation { reason })?;
-    #[cfg(windows)]
-    {
-        windows::prepare_command(sandbox, cmd).map_err(|reason| SandboxRefusal::Preparation { reason })
-    }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         imp::prepare_command(sandbox, cmd).map_err(|reason| SandboxRefusal::Preparation { reason })
     }
@@ -549,13 +658,16 @@ pub fn prepare_command(sandbox: &Sandbox, cmd: Command) -> Result<PreparedComman
 
 #[cfg(target_os = "linux")]
 mod imp {
+    use std::collections::HashSet;
     use std::ffi::CString;
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::process::CommandExt as _;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
 
     use super::Sandbox;
+    use super::keep::{Kept, innermost, kept};
 
     const SYS_CREATE_RULESET: libc::c_long = 444;
     const SYS_ADD_RULE: libc::c_long = 445;
@@ -632,10 +744,66 @@ mod imp {
         rights
     }
 
+    fn c_path(path: &Path) -> Result<CString, String> {
+        CString::new(path.as_os_str().as_bytes()).map_err(|_| "A folder name has a NUL in it.".to_owned())
+    }
+
+    /// Folders and files with their rights that leave `kept` read-only. A right on a folder holds
+    /// for all below it and cannot be taken back there. So the folders above a kept place get
+    /// none, and each other thing in them its own. Nothing new can be made in those folders.
+    fn grants(sandbox: &Sandbox, kept: &Kept, rights: u64) -> Result<Vec<(PathBuf, u64)>, String> {
+        let mut granted = Vec::new();
+        for folder in &sandbox.writable {
+            if kept.roots.contains(folder) {
+                continue;
+            }
+            if let Some(root) = kept.roots.iter().find(|r| r.starts_with(folder)) {
+                return Err(format!(
+                    ".git and settings in {} cannot be protected, as it is inside {}, where commands may write",
+                    root.display(),
+                    folder.display()
+                ));
+            }
+            granted.push((folder.clone(), rights));
+        }
+        let kept_places: HashSet<&Path> =
+            kept.readonly.iter().chain(&kept.absent).chain(&kept.roots).map(PathBuf::as_path).collect();
+        let mut closed: Vec<&Path> = kept.roots.iter().chain(&kept.above).map(PathBuf::as_path).collect();
+        // A root inside another one: what is between them.
+        for root in &kept.roots {
+            let around = root.ancestors().skip(1);
+            closed.extend(around.filter(|a| kept.roots.iter().any(|r| a.starts_with(r))));
+        }
+        let closed: HashSet<&Path> = closed.into_iter().collect();
+        for folder in &closed {
+            let entries = match std::fs::read_dir(folder) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("cannot read {}: {e}", folder.display())),
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if kept_places.contains(path.as_path()) || closed.contains(path.as_path()) {
+                    continue;
+                }
+                // A folder above an inner root may itself be in a kept place of the outer one.
+                let root = innermost(&kept.roots, &path);
+                if kept.readonly.iter().any(|k| path.starts_with(k) && innermost(&kept.roots, k) == root) {
+                    continue;
+                }
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => granted.push((path, rights)),
+                    Ok(kind) if kind.is_file() => granted.push((path, WRITE_FILE | TRUNCATE)),
+                    _ => {}
+                }
+            }
+        }
+        Ok(granted)
+    }
+
     /// The ruleset, made in the parent: only the restriction itself happens in the child.
-    fn ruleset(sandbox: &Sandbox) -> Result<OwnedFd, String> {
+    fn ruleset(granted: &[(PathBuf, u64)], rights: u64) -> Result<OwnedFd, String> {
         let abi = abi();
-        let rights = write_rights(abi);
         let scoped = if abi >= 6 { SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL } else { 0 };
         let attr = RulesetAttr { handled_access_fs: rights, handled_access_net: 0, scoped };
         // Older kernels take only the first field: pass the size they know.
@@ -649,17 +817,20 @@ mod imp {
         let ruleset = unsafe { OwnedFd::from_raw_fd(fd as i32) };
         // Folders get every write right; a command's devices get writing to the file only.
         let file_rights = WRITE_FILE | TRUNCATE;
-        let mut paths: Vec<(&std::path::Path, u64)> = sandbox.writable.iter().map(|p| (p.as_path(), rights)).collect();
+        // Never through a link that was put there since: a rule on its target would let the command
+        // write to that.
+        let mut paths: Vec<(&std::path::Path, u64, i32)> =
+            granted.iter().map(|(p, r)| (p.as_path(), *r, libc::O_NOFOLLOW)).collect();
         for dev in ["/dev/null", "/dev/zero", "/dev/full", "/dev/tty"] {
-            paths.push((std::path::Path::new(dev), file_rights));
+            paths.push((std::path::Path::new(dev), file_rights, 0));
         }
         for dev in ["/dev/pts", "/dev/shm"] {
-            paths.push((std::path::Path::new(dev), rights));
+            paths.push((std::path::Path::new(dev), rights, 0));
         }
-        for (path, allowed) in paths {
-            let c = CString::new(path.as_os_str().as_bytes()).map_err(|_| "A folder name has a NUL in it.")?;
+        for (path, allowed, follow) in paths {
+            let c = c_path(path)?;
             // SAFETY: a valid C string; the descriptor is closed by OwnedFd.
-            let raw = unsafe { libc::open(c.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+            let raw = unsafe { libc::open(c.as_ptr(), libc::O_PATH | libc::O_CLOEXEC | follow) };
             if raw < 0 {
                 continue;
             }
@@ -683,7 +854,7 @@ mod imp {
 
     /// Landlock cannot restrict file ownership or mode changes by path. Deny those syscalls
     /// in the sandbox, and deny io_uring so file and network requests cannot bypass the filters.
-    fn syscall_filter(network: bool) -> Vec<libc::sock_filter> {
+    fn syscall_filter(network: bool, unix: bool) -> Vec<libc::sock_filter> {
         #[cfg(target_arch = "x86_64")]
         const ARCH: u32 = 0xc000_003e;
         #[cfg(target_arch = "aarch64")]
@@ -707,11 +878,14 @@ mod imp {
             s(RET_K, 0, 0, KILL),
         ];
         filter.extend([s(JEQ_K, 0, 1, libc::SYS_io_uring_setup as u32), s(RET_K, 0, 0, refuse)]);
-        if !network {
+        // A filter cannot see which socket file a program connects to. So without `unix` it can make
+        // no Unix socket at all; pairs of its own (`socketpair`) stay.
+        if !network || !unix {
             filter.extend([
-                s(JEQ_K, 0, 3, libc::SYS_socket as u32),
+                s(JEQ_K, 0, 4, libc::SYS_socket as u32),
                 s(LD_W_ABS, 0, 0, 16), // the first argument's low half: the address family
-                s(JEQ_K, 1, 0, libc::AF_UNIX as u32),
+                s(JEQ_K, u8::from(!unix), u8::from(!network), libc::AF_UNIX as u32),
+                s(RET_K, 0, 0, ALLOW),
                 s(RET_K, 0, 0, refuse),
             ]);
         }
@@ -720,8 +894,10 @@ mod imp {
     }
 
     pub fn command(sandbox: &Sandbox, mut cmd: Command) -> Result<Command, String> {
-        let ruleset = ruleset(sandbox)?;
-        let filter = syscall_filter(sandbox.network);
+        let rights = write_rights(abi());
+        let granted = grants(sandbox, &kept(sandbox)?, rights)?;
+        let ruleset = ruleset(&granted, rights)?;
+        let filter = syscall_filter(sandbox.network, !sandbox.guarded || sandbox.services);
         // SAFETY: the closure only makes system calls on memory made before the fork.
         unsafe {
             cmd.pre_exec(move || {
@@ -746,7 +922,9 @@ mod imp {
 mod imp {
     use std::process::Command;
 
-    use super::Sandbox;
+    use super::keep::{Kept, innermost, kept};
+    use super::proxy::{Address, SiteProxy};
+    use super::{PreparedCommand, Sandbox};
 
     const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
@@ -759,20 +937,52 @@ mod imp {
     }
 
     /// The profile: everything allowed but writing outside the writable folders and, without
-    /// unrestricted network, IP traffic (pinning only the localhost filtering proxy port when given).
-    pub fn profile(sandbox: &Sandbox) -> String {
-        profile_with_proxy(sandbox, None)
-    }
-
-    fn profile_with_proxy(sandbox: &Sandbox, proxy_port: Option<u16>) -> String {
+    /// network, IP traffic but to `proxy`. The folders come in as parameters, so no path is quoted
+    /// into it.
+    pub fn profile(sandbox: &Sandbox, kept: &Kept, proxy: Option<&Address>) -> String {
         let mut p = String::from("(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write*\n");
-        for i in 0..sandbox.writable.len() {
-            p.push_str(&format!("  (subpath (param \"W{i}\"))\n"));
+        for (i, w) in sandbox.writable.iter().enumerate() {
+            if !kept.roots.contains(w) {
+                p.push_str(&format!("  (subpath (param \"W{i}\"))\n"));
+            }
         }
         p.push_str(
             "  (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/dtracehelper\")\n  (regex #\"^/dev/tty\") \
              (regex #\"^/dev/fd/\") (literal \"/dev/ptmx\") (regex #\"^/dev/ttys\"))\n",
         );
+        // The last rule that fits holds: a folder, what is kept in it, then a folder inside it.
+        for root in &kept.roots {
+            let within = |path: &std::path::Path| innermost(&kept.roots, path) == Some(root.as_path());
+            if let Some(i) = sandbox.writable.iter().position(|w| w == root) {
+                p.push_str(&format!("(allow file-write* (subpath (param \"W{i}\")))\n"));
+            }
+            // At any depth, there or not, as a repository is one wherever it is.
+            p.push_str(&format!("(deny file-write* (regex #\"{}\"))\n", pattern(root, "/(.+/)?\\.[gG][iI][tT](/|$)")));
+            for (i, _) in kept.readonly.iter().enumerate().filter(|(_, k)| within(k)) {
+                p.push_str(&format!("(deny file-write* (subpath (param \"K{i}\")))\n"));
+                p.push_str(&format!("(deny file-link (subpath (param \"K{i}\")))\n"));
+            }
+            for (i, _) in kept.above.iter().enumerate().filter(|(_, u)| within(u)) {
+                p.push_str(&format!("(deny file-write-unlink (literal (param \"U{i}\")))\n"));
+            }
+            for absent in kept.absent.iter().filter(|a| within(a)) {
+                p.push_str(&format!("(deny file-write* (regex #\"{}\"))\n", pattern(absent, "(/|$)")));
+            }
+        }
+        if sandbox.guarded && !sandbox.services {
+            // Docker, Podman, D-Bus and the ssh and gpg agents listen on socket files. The project's
+            // own stay, and the system's for names of computers.
+            p.push_str("(deny network-outbound (remote unix-socket))\n");
+            p.push_str("(allow network-outbound (remote unix-socket (subpath (param \"W0\"))))\n");
+            if sandbox.network {
+                p.push_str("(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))\n");
+            }
+            // The keychain, and signals to programs outside.
+            p.push_str(
+                "(deny mach-lookup (global-name \"com.apple.SecurityServer\") (global-name \"com.apple.securityd\") \
+                 (global-name \"com.apple.securityd.xpc\"))\n(deny signal)\n(allow signal (target same-sandbox))\n",
+            );
+        }
         // Apple Events and Launch Services would start programs outside the sandbox.
         p.push_str(
             "(deny appleevent-send)\n(deny mach-lookup (global-name \"com.apple.coreservices.launchservicesd\") \
@@ -782,42 +992,57 @@ mod imp {
             p.push_str(
                 "(deny network-outbound (remote ip \"*:*\"))\n(deny network-inbound (local ip \"*:*\"))\n(deny network-bind (local ip \"*:*\"))\n",
             );
-            if let Some(port) = proxy_port {
-                p.push_str(&format!("(allow network-outbound (remote ip \"localhost:{port}\"))\n"));
+            if let Some(proxy) = proxy {
+                p.push_str(&format!("(allow network-outbound (remote ip \"localhost:{}\"))\n", proxy.port()));
             }
         }
         p
     }
 
+    /// A pattern for `path` in any case, then `rest`: nothing may be there yet, so its name on the
+    /// disk would be the one the command gives it, and most Macs take `.GIT` for `.git`.
+    fn pattern(path: &std::path::Path, rest: &str) -> String {
+        let mut out = String::from("^");
+        for c in path.to_string_lossy().chars() {
+            match c {
+                'a'..='z' | 'A'..='Z' => {
+                    out.push_str(&format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase()));
+                }
+                '/' | '_' | '-' | ' ' | '0'..='9' => out.push(c),
+                // Also a quote, which would end the pattern.
+                '"' | '\\' => out.push('.'),
+                c if c.is_ascii() => {
+                    out.push('\\');
+                    out.push(c);
+                }
+                // The system may spell it otherwise.
+                _ => out.push_str(".+"),
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
     pub fn command(sandbox: &Sandbox, cmd: Command) -> Result<Command, String> {
-        command_with_proxy(sandbox, cmd, None, None)
+        with_proxy(sandbox, cmd, None)
     }
 
-    pub fn prepare_command(sandbox: &Sandbox, cmd: Command) -> Result<super::PreparedCommand, String> {
-        let proxy = if sandbox.network {
-            None
-        } else {
-            let allowlist = super::allowlist::Allowlist::with_extra(&sandbox.extra_sites)?;
-            Some(super::proxy::ProxyGuard::start(allowlist)?)
-        };
-        let port = proxy.as_ref().map(super::proxy::ProxyGuard::port);
-        let url = proxy.as_ref().map(super::proxy::ProxyGuard::url);
-        let command = command_with_proxy(sandbox, cmd, port, url.as_deref())?;
-        Ok(super::PreparedCommand { command, launcher_status: None, container_record: None, proxy })
+    pub fn prepare_command(sandbox: &Sandbox, cmd: Command) -> Result<PreparedCommand, String> {
+        let proxy = sandbox.start_proxy()?;
+        let command = with_proxy(sandbox, cmd, proxy.as_ref().map(SiteProxy::address))?;
+        Ok(PreparedCommand { command, launcher_status: None, container_record: None, proxy })
     }
 
-    fn command_with_proxy(
-        sandbox: &Sandbox,
-        cmd: Command,
-        proxy_port: Option<u16>,
-        proxy_url: Option<&str>,
-    ) -> Result<Command, String> {
+    fn with_proxy(sandbox: &Sandbox, cmd: Command, proxy: Option<&Address>) -> Result<Command, String> {
+        let kept = kept(sandbox)?;
         let mut out = Command::new(SANDBOX_EXEC);
-        out.arg("-p").arg(profile_with_proxy(sandbox, proxy_port));
-        for (i, w) in sandbox.writable.iter().enumerate() {
-            let mut d = std::ffi::OsString::from(format!("W{i}="));
-            d.push(w.as_os_str());
-            out.arg("-D").arg(d);
+        out.arg("-p").arg(profile(sandbox, &kept, proxy));
+        for (letter, paths) in [("W", &sandbox.writable), ("K", &kept.readonly), ("U", &kept.above)] {
+            for (i, path) in paths.iter().enumerate() {
+                let mut d = std::ffi::OsString::from(format!("{letter}{i}="));
+                d.push(path.as_os_str());
+                out.arg("-D").arg(d);
+            }
         }
         out.arg(cmd.get_program()).args(cmd.get_args()).stdin(std::process::Stdio::null());
         if let Some(dir) = cmd.get_current_dir() {
@@ -829,8 +1054,8 @@ mod imp {
                 None => out.env_remove(k),
             };
         }
-        if let Some(url) = proxy_url {
-            super::proxy::apply_proxy_env_cmd(&mut out, url);
+        if let Some(proxy) = proxy {
+            proxy.apply(&mut out);
         }
         Ok(out)
     }

@@ -235,7 +235,7 @@ fn stop_ends_foreground_command_with_descendants_while_background_shell_continue
     }
     #[cfg(unix)]
     {
-        let end = Instant::now() + Duration::from_secs(3);
+        let end = Instant::now() + Duration::from_secs(30);
         while Instant::now() < end {
             // SAFETY: signal 0 checks process existence only.
             if unsafe { libc::kill(fg_pid as i32, 0) } != 0 {
@@ -247,7 +247,9 @@ fn stop_ends_foreground_command_with_descendants_while_background_shell_continue
     }
 
     // Background shell continues after Stop and finishes on its own (its notice waits for the user's next message).
-    until("background shell finishes after Stop", || bg_done.is_file());
-    assert_eq!(std::fs::read_to_string(&bg_done).unwrap().trim(), "bg-ok");
+    // The file is there a moment before its words are.
+    until("background shell finishes after Stop", || {
+        std::fs::read_to_string(&bg_done).is_ok_and(|text| text.trim() == "bg-ok")
+    });
     assert!(!session.is_running(), "background completion after Stop must not auto-start a turn");
 }

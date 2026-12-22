@@ -128,13 +128,55 @@ Read, Write, Edit, Bash, Grep, Glob, WebFetch, TodoWrite, AskUserQuestion, BashO
 KillShell, then WebSearch when a search provider is set, Task for subagents, Skill when there are
 skills, and the tools of the tab's MCP servers.
 
-- **Asking:** Write, Edit, Bash, WebFetch, WebSearch and every MCP tool ask before they run.
-  **No** can carry a reason, which the model reads.
+- **Permission mode**, one per tab, in the tab's `⋯` menu. A change holds at once, for the running
+  turn and its subagents too: waiting cards that the new mode allows settle themselves, and calls
+  that have not started ask again if it no longer does. Worktree tabs and forks start in their
+  tab's mode.
+  - **Open** (the default): everything runs without asking, in any folder and without a sandbox.
+    That includes deletes, force pushes, `.git` and other protected files, WebFetch, WebSearch and
+    MCP tools. Only the file tools still ask: Read, Grep, Write and Edit for `.env` files (not
+    `.env.example`), and these with Glob for credential and private folders. In every mode, no file tool touches
+    Switch's own settings folder, which holds its keys; only its AGENTS.md and skills are open to
+    reading and to edits you approve. Commands are not checked for any of this.
+  - **Ask**: Write, Edit, Bash, WebFetch, WebSearch and every MCP tool ask before they run, unless
+    a saved rule covers the call.
+  - **Edits**: as Ask, but Write and Edit run without asking inside the tab's folder.
+  - **Sandbox**: auto mode, below, with network access as its option.
+
+  Native tabs saved before there were modes move to Open, which the window says until you close
+  the message. A mode you pick is kept with the conversation: opened again from the list, copied or
+  handed over to a new native session, it stays. A call that waited when Switch closed waits again, in Open too, until you
+  answer it, or change the mode or a rule in that tab so that it is allowed. Moving a tab to another folder, or finding another folder
+  at its path, sets Edits and Sandbox back to Ask. The headless agent has no modes and works as before.
+- **Unanswered cards.** A permission nobody answers for five minutes is declined, and the model is
+  told that nobody was there, to take a safer route that needs no permission, and to say at the end
+  what it skipped. The same call does not ask again in that turn. A question is left to the model,
+  which picks the best option and says so; that is not your approval for anything destructive.
+  Typing, picking or scrolling in a card starts the time again, for every card of the tab. A card
+  that comes back when Switch restarts counts from when you first open its tab. The card says when
+  it will settle, and the conversation shows "nobody answered".
+- **No** can carry a reason, which the model reads.
 - **Always allow** saves a command prefix, all shell commands, a path pattern, one MCP tool
   or a whole MCP server for the tab's working folder. A `cd` in a command does not change
   which folder's rules apply. Remove saved rules in Settings › Native agent.
-- **Allow edits in this folder without asking** covers Write and Edit in this tab.
-  **Allow all tools in this folder without asking** (off by default, per folder) runs commands
+- **Subagents** ask through the tab, on cards that name them and offer the same choices. Rules and
+  what you allow for this session are one for the chat and all its subagents, both ways, in the
+  same working folder and sandbox. They stay over a model switch and end with a handover or a move
+  to another folder. Waiting cards that an approval covers settle themselves.
+- **Edits in another folder.** The card of a file outside the working folder offers the git worktree
+  or repository around it, or the file's own folder where there is none. A home folder, a drive, a
+  private folder and what holds one are never offered. In an approved folder `.git`, `.claude` and
+  the other protected names, `.env` files and private places still ask, and links are followed again
+  just before the write. A saved folder that leads elsewhere by now, through a link, is left out.
+- **Scripts of several commands** joined by `;`, `&&` or `||` are covered when every command is. The
+  card lists the prefix of each. A plain `cd` or `Set-Location` into the working folder or an
+  approved folder needs no rule, and `git -C <that folder> commit` counts as `git commit`. A command
+  saved as this exact command holds in the working folder only. A script that goes to a folder that
+  is not approved is saved as that exact script. Pushes, deletions, shells, interpreters, runners
+  and commands that run a program named in an argument (`git rebase --exec`, `git bisect run`) are
+  never covered by a prefix, and scripts that cannot be split into plain commands ask each time.
+- **Allow all tools in this folder** is a saved rule from before the modes. It still holds in Ask
+  and Edits mode where it was saved; the tab's menu shows it there, to switch it off. It runs commands
   with your rights and without a sandbox — including redirections, variables, substitutions, loops,
   heredocs, here-strings and multi-line scripts. The check of the command text is a help, not a
   wall. Changing a switch or saving a rule immediately releases matching calls already waiting for
@@ -158,26 +200,80 @@ skills, and the tools of the tab's MCP servers.
   keep the reader's place.
 - **CLI sign-in:** Commands run without provider key variables. If a CLI uses one of those variables
   to sign in, set up that CLI's own sign-in or credential mechanism before using it from a native tab.
-- **Auto mode** runs commands in a sandbox on supported Linux and macOS systems, switched on per
-  tab in the tab's `⋯` menu or in Settings › Native agent (off by default and off after restore on
+- **Sandbox mode** (auto mode) runs commands in a sandbox on supported Linux and macOS systems, picked per
+  tab in the tab's `⋯` menu or switched on in Settings › Native agent (off by default and off after restore on
   Windows). On Linux and macOS, commands can read almost all your files, including browser profiles,
   SSH files and Switch's own settings and sessions, and can write in the project and shared
   temporary folders (such as `/tmp`), plus any extra build-cache folders you explicitly allow in
-  Settings › Native agent. If you allow network access, commands can send what they read and accept
-  incoming connections; turning auto mode off resets network access to off. Refusals report a
+  Settings › Native agent. Without network access, commands on Windows and macOS still reach
+  [known package and Git sites](NATIVE-WINDOWS-SANDBOX.md#the-site-list) and the sites you add in Settings;
+  on Linux they reach nothing. If you allow network access, commands can send what they read anywhere and
+  accept incoming connections; turning auto mode off resets network access to off. Refusals report a
   structured platform-accurate explanation across foreground, background, timeout hand-over, and
   preparation errors without repeating the same refusal card in a loop; clicking **Always** on a
-  refusal card can save a separate "always run outside the sandbox" rule for one non-shell command
-  prefix (shown and removable in Settings). [Windows auto mode](NATIVE-WINDOWS-SANDBOX.md) remains
+  refusal card can save a separate "always run outside the sandbox" rule for each non-shell command
+  prefix of the script (shown and removable in Settings). No other saved rule lets a command out of
+  the sandbox, on any system. **Allow for this session** and **Always** say what they
+  cover: commands starting with a named prefix, or this exact command. `git push` is never covered
+  by a prefix, so an approved push does not let a later `--force` through. An **Always** prefix also
+  lets through a script whose every command starts with an allowed prefix. [Windows auto mode](NATIVE-WINDOWS-SANDBOX.md) remains
   unavailable pending disposable-VM verification and owner approval; its availability check runs
   off the window thread only when a user first switches it on.
+- **What Sandbox mode asks about.** With network access on, WebFetch and WebSearch run unasked; MCP tools
+  always ask, as they run outside. A forced delete runs unasked where every path it names is written out
+  and lies inside the writable folders. It asks for the project folder itself, a protected file, a folder
+  with a repository in it, a path the script does not show, and a relative path after a change of folder,
+  unless `&&` alone joins the commands and the folder is there. Programs that reach past the sandbox
+  (`docker`, `systemctl`, `osascript`) ask where they are run, not where a text has their name.
+- **What commands cannot change in Sandbox mode**, in the project and in the extra folders:
+  - `.git`, the hooks folder that `core.hooksPath` names (in the repository's, an included or your own
+    config) and included config files; and `.claude`, `.codex`, `.agents`, `.opencode`, `opencode.json`,
+    `.mcp.json`, `.vscode`, `.idea`, `.cargo`, `.husky`, `.githooks` and `.envrc`, as for the Write tool.
+    At the top these are protected before they exist. Deeper, what exists is; not the settings of installed
+    packages (`node_modules`), and a new one can be made there (on macOS no new `.git`). A folder with
+    more than a million files, or 512 of these, is refused: the command then has to run outside.
+  - So `git add` and `git commit` ask to run outside. Inside they are not safe: with the index writable, a
+    command can enter a folder of its own as a submodule, and the next `git status` outside runs the
+    `core.fsmonitor` program of that folder's config.
+  - **Linux** can protect a place only by closing the folders above it. A command cannot make, rename or
+    remove anything directly in the project folder, or in a folder that holds something protected, and
+    cannot run at all in a project inside `/tmp`.
+  - Build caches you allowed, and the temporary folders, are not protected.
+- **Git outside, in Sandbox mode.** A command can still make a new repository in a subfolder, or put the
+  files of one there, and Git would run the programs its config names. Before a Git command runs outside,
+  Switch looks through the project and the extra folders and names on the card each repository that is new
+  or changed since you approved it. Saved and session approvals wait for that answer. The look reads about
+  200,000 files a second and happens twice, on asking and before the start; past a million files or ten
+  seconds it says so and asks each time. It covers Git, `gh` and scripts that mention Git. It cannot cover
+  Git in your own terminal or editor, nor programs that run Git by themselves, such as a build.
+- **Services outside, in Sandbox mode.** On Linux and macOS commands cannot use Unix sockets outside the project (Docker,
+  Podman, D-Bus, `ssh-agent`, `gpg-agent`; on Linux none at all, on macOS those in the project work), and on
+  macOS neither the keychain nor signals to other programs. A command that names such a program asks, and
+  can reach them once approved. Before Linux 6.12 a command can end your other programs.
+- **Build caches.** Settings › Native agent offers the caches it finds (Cargo's build, `registry` and `git`
+  folders, npm, pip, Go, Gradle), each with one click. The card for a command that could not write to one
+  offers it too, and the agent then runs the command in the sandbox again. It holds for every tab. Code that
+  a command puts into a cache can later run outside the sandbox, when you or another project build with it.
+  `.cargo` as a whole cannot be added, and pnpm and uv are not offered, as programs run from their folders.
 - **Background commands** show in the Shells panel (see "Background work").
 - **Commands run unattended.** Input is closed, PowerShell is noninteractive, and common pager,
   editor, Git and SSH credential prompts are disabled. Pass required input as arguments or through
   an explicit pipe or redirection.
+- **Nothing waits for ever.** A process is made apart from the turn. Stop, or the command's time
+  limit, is heard meanwhile; on Windows a process that comes late is ended before it runs, elsewhere
+  as soon as it is there. MCP servers have 30 seconds to start. A start that hangs holds up no other
+  chat by itself, but Windows may make processes one after another, so other starts can wait for it. Grep and Glob give what they found
+  after two minutes and say that it is incomplete. Checks of a call's folder have two minutes, so a
+  dead network drive ends that call only. When the service gives nothing for two minutes, the working
+  row says "No answer for N minutes", with the subagent's name if it is one; the retry limits are
+  unchanged. Every piece of an answer counts, thinking and the text of a tool call included. Pings
+  that only keep the connection open do not. Snowflake gives its answer whole, so a long one there
+  counts as silence. A fault in Switch ends the work and says in which source file and line it was.
 - **Long command output** shows the start and end, up to 50 KiB or 2,000 lines. Read can open the user-only
   cache log for seven days. At 200 MB per command, the log keeps the first and latest output
   and reports dropped bytes. Shell logs and background archives share one 2 GB user cache.
+  Every Switch process shares that cache: when it stays busy for two seconds, the command runs and
+  answers without a saved log.
   Cleanup protects command logs until their result can read the output.
   Saving stops if less than 5 GB of disk space would remain. The model still sees a bounded preview.
   Read, Grep and Glob can access a
@@ -324,6 +420,19 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
 
 ## In the tab
 
+- Effort **Default** is the provider's own default for that model; Claude Code's `effortLevel` has no
+  say. Where the endpoint's model list names a `default_effort` (read with **Read models**), the picker
+  shows it, as in **Default (high)**. What is sent, per provider:
+  - an Anthropic endpoint of your own: no effort. A Claude name the catalogue does not know, such as
+    `sonnet[1m]` or `opus`, is also sent adaptive thinking, as the gateway otherwise thinks not at all.
+    A known model is asked for thinking as it takes it; a model that only takes a thinking budget, and
+    any other unknown name, is sent neither.
+  - an OpenAI Chat Completions or Responses endpoint of your own: no effort, except for a Claude model,
+    which the gateway would otherwise run without thinking: the advertised level, else `high`.
+  - a provider from the list: no effort. Claude models that can think adaptively keep doing so.
+  - a level written into a model's name (`o3-low`) is that model's default and is sent. A subagent
+    whose agent file names an effort uses it.
+  **Settings › Test** sends the request a tab on Default would.
 - `/model` and the model picker move the tab to another model or effort once its turn is over.
   A model picked while the tab opens is applied when the session is ready, including after
   **Try again**. The choice takes effect before a new tab sends its handover. A message already
@@ -541,7 +650,7 @@ is each endpoint's own: a tab uses the wait of the endpoint it is on now, and on
 endpoint by the model picker takes its token count and idle time along and waits that endpoint's
 wait. Left on **Default**, it follows the endpoint's format: 55 minutes for Anthropic, 28 for
 OpenAI-compatible and 30 for OpenAI Responses. These are estimates set just before the gateway
-gives an idle conversation up (claude-workers 0.8.1: 59 minutes for Claude, 30 for Codex), so its
+gives an idle conversation up (claude-workers 0.8.5: 59 minutes for Claude, 30 for Codex and Antigravity), so its
 cache has usually gone by then; a summary can still cost a fresh write of the cache. Set the wait
 to your gateway's idle time when yours differs. A change in Settings takes effect at once: a tab
 that has already waited longer than the new wait is compacted right away. An edited model context
@@ -561,9 +670,25 @@ Each native conversation sends a `model-gateway-session` header, so the gateway 
 Claude process, and its cache, per conversation. A summary or handover changes the history sent to the model, so
 it starts that process again.
 
-It also sends `model-gateway-usage: response` in the Chat Completions format, so that a Codex model's
-answers are counted one by one. Where the gateway still gives zeros for an answer with tool calls and
-the sum at the turn's end (Antigravity models), the tab shows the average of the turn's calls as the
+Since claude-workers 0.8.5 the header also continues Antigravity conversations, for 30 idle minutes by
+default, without a process waiting between turns. The gateway continues one only when the history sent
+back matches exactly. **Measured 2026-12-22 with `gemini-helium`: native tabs do not get this yet.** The
+model's answers end in a line break, oi-kit removes it before sending the history back
+(`trim_assistant_text_whitespace`), and the gateway then starts again from the whole history:
+
+- Between turns, nothing was cached. The same requests with the line break kept read 82 to 92 % from the
+  cache in three of four follow-up turns; the fourth reported none.
+- Within a turn, a tool call with text before it also ends the waiting process, so each step is sent
+  again in full. Calls without text continue normally.
+- `agy` cuts a very long message (seen with a request of about 320 KB: `<truncated 126462 bytes>`).
+  A fresh start sends the whole history as one message, so in a long conversation the newest messages,
+  the question included, can be lost.
+
+It also sends `model-gateway-usage: response` in the Chat Completions format, so that a Codex or
+Antigravity model's answers are counted one by one. For Antigravity this needs claude-workers 0.8.5 and an
+`agy` that reports usage per step (1.6.1 does); the context is then the newest call's own size. Where
+the gateway still gives zeros for an answer with tool calls and
+the sum at the turn's end (older versions), the tab shows the average of the turn's calls as the
 context, or the last known size if that is more (never after an undo, which takes its turns out of
 the conversation); its token breakdown is of one call too. A session reopened while a call waits for
 an answer still averages that way, including calls before a steering message and calls saved with
@@ -592,6 +717,9 @@ is 540,000 tokens, with a 9,000-token margin for the next request at the planned
 checks the budget before each attempt and follows no redirects. The endpoint supplies the actual token count after answering,
 so an underestimate can exceed the budget. An answer without an input count stops the run. The key
 is read from the variable you name.
+
+For Antigravity models use `--tokens 12000`: at the default size `agy` cuts the message, so the counts
+stay near 48,000 however long the conversation is and the model never reads the question.
 
 ```sh
 cargo run --release -p claude-switch-agent --example cache_trial -- \

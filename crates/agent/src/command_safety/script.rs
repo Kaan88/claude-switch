@@ -149,6 +149,11 @@ fn analyze_inner(
     out
 }
 
+/// Whether this command of an analyzed script is on the dangerous list.
+pub(crate) fn is_dangerous(shell: Shell, command: &AnalyzedCommand) -> bool {
+    is_command_dangerous(shell, &command.words)
+}
+
 fn is_command_dangerous(shell: Shell, words: &[String]) -> bool {
     if words.is_empty() {
         return false;

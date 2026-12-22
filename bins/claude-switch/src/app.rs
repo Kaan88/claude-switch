@@ -283,7 +283,7 @@ impl AppState {
                 }
             }
             Target::InfoClose => {
-                self.info = None;
+                self.close_info();
                 self.check_again = None;
                 // The next notice of Claude Code's update, if one waits (`cc_update`).
                 self.cc_info_closed(now);

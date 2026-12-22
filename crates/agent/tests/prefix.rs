@@ -212,7 +212,7 @@ fn every_request_of_a_conversation_starts_with_the_one_before() {
         }
         {
             let mut c = config(&model, format, &d.work());
-            c.effort = Effort::Low;
+            c.effort = Some(Effort::Low);
             Tab::open(c, &file).turn("Quickly");
         }
         {

@@ -1,21 +1,21 @@
-//! Auto mode's outbound network allowlist (hosts and `*.suffix` patterns).
+//! The known sites that a command in Sandbox mode reaches without full network access.
 //!
-//! Default entries are curated from two public provider allowlists fetched on 2026-12-22:
+//! They come from two public lists, read on 2026-12-22:
 //! - **Claude**: Claude Code on the web "Default allowed domains" (`Trusted` / `Limited` with
 //!   package managers), <https://code.claude.com/docs/en/cloud-environments.md#default-allowed-domains>
 //! - **Codex**: OpenAI Codex cloud "Common dependencies",
 //!   <https://developers.openai.com/codex/cloud/internet-access.md#common-dependencies>
 //!
-//! Entries kept are package registries, Git hosts, container registries, language toolchains,
-//! Linux distribution mirrors, and schema/font CDNs. Entries that accept arbitrary user uploads
-//! and serve them back (paste sites, generic file hosts, object stores, log-intake endpoints,
-//! broad cloud/identity domains) and defunct hosts are intentionally excluded.
+//! Kept: package and container registries, Git hosts, toolchains, distribution mirrors, schemas and
+//! fonts. Left out: whatever takes anyone's upload and gives it back (paste sites, gists, file hosts,
+//! object stores), log services, whole cloud and sign-in domains, and hosts that are gone. A Git host
+//! or registry takes uploads too, from somebody with an account there; that much stays open.
 
 use std::collections::HashSet;
 use std::net::IpAddr;
 
-/// Maximum number of user-configured extra sites accepted for auto mode.
-pub const MAX_EXTRA_SITES: usize = 256;
+/// How many sites of their own the user can add. Settings shows this many.
+pub const MAX_EXTRA_SITES: usize = 64;
 
 /// One built-in allowlist entry with its provider provenance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,8 +24,7 @@ pub struct DefaultSite {
     pub source: &'static str,
 }
 
-/// Built-in allowed hosts when auto mode's "Allow all network" toggle is OFF.
-/// Each entry records its provider source (`Claude`, `Codex`, or `Claude + Codex`).
+/// The known sites, each with the list it comes from.
 pub const DEFAULT_SITES: &[DefaultSite] = &[
     // --- Version control / Git hosts ---
     DefaultSite { pattern: "github.com", source: "Claude + Codex" },
@@ -195,22 +194,46 @@ pub const DEFAULT_SITES: &[DefaultSite] = &[
     DefaultSite { pattern: "packagecloud.io", source: "Claude + Codex" },
     DefaultSite { pattern: "*.packagecloud.io", source: "Claude" },
     // --- Linux distribution mirrors & package archives ---
+    // Both sources take in whole domains here. These are their package servers by name: the domains also
+    // hold paste sites, home pages and Git servers where anyone can leave something to be read back.
     DefaultSite { pattern: "ubuntu.com", source: "Claude + Codex" },
-    DefaultSite { pattern: "*.ubuntu.com", source: "Claude" },
+    DefaultSite { pattern: "www.ubuntu.com", source: "Claude (*.ubuntu.com)" },
+    DefaultSite { pattern: "archive.ubuntu.com", source: "Claude (*.ubuntu.com)" },
+    DefaultSite { pattern: "*.archive.ubuntu.com", source: "Claude (*.ubuntu.com)" },
+    DefaultSite { pattern: "security.ubuntu.com", source: "Claude (*.ubuntu.com)" },
+    DefaultSite { pattern: "ports.ubuntu.com", source: "Claude (*.ubuntu.com)" },
+    DefaultSite { pattern: "releases.ubuntu.com", source: "Claude (*.ubuntu.com)" },
     DefaultSite { pattern: "launchpad.net", source: "Claude + Codex" },
     DefaultSite { pattern: "www.launchpad.net", source: "Claude" },
     DefaultSite { pattern: "ppa.launchpad.net", source: "Claude + Codex" },
-    DefaultSite { pattern: "*.nixos.org", source: "Claude" },
+    DefaultSite { pattern: "cache.nixos.org", source: "Claude (*.nixos.org)" },
+    DefaultSite { pattern: "channels.nixos.org", source: "Claude (*.nixos.org)" },
+    DefaultSite { pattern: "releases.nixos.org", source: "Claude (*.nixos.org)" },
+    DefaultSite { pattern: "tarballs.nixos.org", source: "Claude (*.nixos.org)" },
     DefaultSite { pattern: "debian.org", source: "Codex" },
-    DefaultSite { pattern: "*.debian.org", source: "Codex" },
+    DefaultSite { pattern: "www.debian.org", source: "Codex (below debian.org)" },
+    DefaultSite { pattern: "deb.debian.org", source: "Codex (below debian.org)" },
+    DefaultSite { pattern: "security.debian.org", source: "Codex (below debian.org)" },
+    DefaultSite { pattern: "ftp.debian.org", source: "Codex (below debian.org)" },
+    DefaultSite { pattern: "archive.debian.org", source: "Codex (below debian.org)" },
+    DefaultSite { pattern: "snapshot.debian.org", source: "Codex (below debian.org)" },
     DefaultSite { pattern: "alpinelinux.org", source: "Codex" },
-    DefaultSite { pattern: "*.alpinelinux.org", source: "Codex" },
+    DefaultSite { pattern: "www.alpinelinux.org", source: "Codex (below alpinelinux.org)" },
+    DefaultSite { pattern: "dl-cdn.alpinelinux.org", source: "Codex (below alpinelinux.org)" },
     DefaultSite { pattern: "archlinux.org", source: "Codex" },
-    DefaultSite { pattern: "*.archlinux.org", source: "Codex" },
+    DefaultSite { pattern: "www.archlinux.org", source: "Codex (below archlinux.org)" },
+    DefaultSite { pattern: "archive.archlinux.org", source: "Codex (below archlinux.org)" },
     DefaultSite { pattern: "fedoraproject.org", source: "Codex" },
-    DefaultSite { pattern: "*.fedoraproject.org", source: "Codex" },
+    DefaultSite { pattern: "dl.fedoraproject.org", source: "Codex (below fedoraproject.org)" },
+    DefaultSite { pattern: "download.fedoraproject.org", source: "Codex (below fedoraproject.org)" },
+    DefaultSite { pattern: "mirrors.fedoraproject.org", source: "Codex (below fedoraproject.org)" },
+    DefaultSite { pattern: "registry.fedoraproject.org", source: "Codex (below fedoraproject.org)" },
     DefaultSite { pattern: "centos.org", source: "Codex" },
-    DefaultSite { pattern: "*.centos.org", source: "Codex" },
+    DefaultSite { pattern: "www.centos.org", source: "Codex (below centos.org)" },
+    DefaultSite { pattern: "mirror.centos.org", source: "Codex (below centos.org)" },
+    DefaultSite { pattern: "mirror.stream.centos.org", source: "Codex (below centos.org)" },
+    DefaultSite { pattern: "mirrors.centos.org", source: "Codex (below centos.org)" },
+    DefaultSite { pattern: "vault.centos.org", source: "Codex (below centos.org)" },
     // --- Schemas & static font CDNs ---
     DefaultSite { pattern: "json-schema.org", source: "Claude + Codex" },
     DefaultSite { pattern: "www.json-schema.org", source: "Claude" },
@@ -270,7 +293,7 @@ impl Allowlist {
 
     /// True if `host` is a valid non-IP DNS hostname matching an exact entry or `*.suffix` wildcard.
     pub fn allows(&self, host: &str) -> bool {
-        let Some(normalized) = normalize_request_host(host) else {
+        let Some(normalized) = request_host(host) else {
             return false;
         };
         if self.exact.contains(&normalized) {
@@ -293,7 +316,7 @@ fn matches_wildcard(host: &str, suffix: &str) -> bool {
 
 /// Normalizes a runtime request host (allowing at most one trailing FQDN dot) and rejects IP
 /// literals, invalid characters, and empty labels.
-pub(crate) fn normalize_request_host(raw: &str) -> Option<String> {
+pub(crate) fn request_host(raw: &str) -> Option<String> {
     if raw.is_empty() || raw.len() > 254 {
         return None;
     }
@@ -394,7 +417,7 @@ pub fn parse_extra_sites(raw: &str) -> Result<Vec<String>, String> {
 }
 
 /// True if `s` is an IPv4/IPv6 literal or an alternate numeric IPv4 form (decimal, octal, hex).
-pub(crate) fn is_ip_literal(s: &str) -> bool {
+fn is_ip_literal(s: &str) -> bool {
     let bare = s.strip_prefix('[').and_then(|r| r.strip_suffix(']')).unwrap_or(s);
     if bare.parse::<IpAddr>().is_ok() {
         return true;
@@ -467,6 +490,13 @@ mod tests {
             "evilcrates.io",
             "sub.crates.io",
             "gist.github.com",
+            "paste.ubuntu.com",
+            "people.debian.org",
+            "paste.debian.org",
+            "paste.fedoraproject.org",
+            "paste.centos.org",
+            "aur.archlinux.org",
+            "gitlab.alpinelinux.org",
             "gist.githubusercontent.com",
             "bucket.s3.amazonaws.com",
             "myaccount.blob.core.windows.net",

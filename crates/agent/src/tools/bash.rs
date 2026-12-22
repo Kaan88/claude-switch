@@ -31,29 +31,48 @@ pub fn outside(input: &Value) -> bool {
     }
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
-const SANDBOX_NOTE: &str = " When the user has the tab in auto mode, commands run in a sandbox without asking: \
-     only the working folder and the temporary folders can be written, and the network is off unless the user \
-     allowed it. If a command fails because of the sandbox, run it again with outside_sandbox set to true and \
-     say why in description; the user is asked first.";
+/// How a command goes on that the sandbox stopped: the cheapest way first.
+const SANDBOX_WAY_ON: &str = " If the sandbox stops a command, do not retry it unchanged. First keep its output in the \
+     working folder (most tools take a build or cache folder as a flag or variable). If it needs a cache or build \
+     folder elsewhere, name that folder and ask the user to allow it in Settings › Native agent › Folders that \
+     commands may also write to in auto mode; then run the command again in the sandbox. Only what cannot run there, \
+     such as git add and git commit, you run with outside_sandbox set to true, that command alone, and say why in \
+     description; the user is asked first.";
 
-#[cfg(target_os = "macos")]
+#[cfg(not(windows))]
 const SANDBOX_NOTE: &str = " When the user has the tab in auto mode, commands run in a sandbox without asking: \
-     only the working folder and the temporary folders can be written, and outbound network goes through a proxy \
-     limited to auto mode's site list (package registries, Git hosts, and toolchains) unless the user allowed all \
-     network. If a command fails because of the sandbox (including a 403 saying a host is not on auto mode's site \
-     list), do not retry it unchanged: run it again with outside_sandbox set to true and say why in description; \
-     the user is asked first.";
+     only the working folder and the temporary folders can be written, .git, Git hooks and project settings (such as \
+     .claude, .mcp.json, .vscode, .cargo, .envrc) are read-only, and sockets of services such as Docker and \
+     ssh-agent cannot be reached.";
 
 #[cfg(windows)]
 const SANDBOX_NOTE: &str = " When the user has the tab in auto mode, commands run in a sandbox without asking: \
      only the working folder and its temporary folder are writable, project metadata and config files (such as \
+     .git, .claude, .mcp.json, .vscode, .cargo) are read-only, and listed credential, browser and Switch folders are \
+     blocked.";
+
+const NETWORK_NOTE: &str = if crate::sandbox::SITE_LIST {
+    " Unless the user allowed the whole network, they reach only known package and Git sites, over the proxy in \
+     HTTP_PROXY; what needs another site runs with outside_sandbox."
+} else {
+    " The network is off unless the user allowed it."
+};
+
+/// Where nobody approves commands (the headless binary), whose sandbox leaves `.git` writable on
+/// Linux and macOS.
+#[cfg(not(windows))]
+const SANDBOX_NOTE_ALONE: &str = " When the user has the tab in auto mode, commands run in a sandbox without asking: \
+     only the working folder and the temporary folders can be written, and the network is off unless the user \
+     allowed it. If a command fails because of the sandbox, run it again with outside_sandbox set to true and \
+     say why in description; the user is asked first.";
+
+#[cfg(windows)]
+const SANDBOX_NOTE_ALONE: &str = " When the user has the tab in auto mode, commands run in a sandbox without asking: \
+     only the working folder and its temporary folder are writable, project metadata and config files (such as \
      .git, .claude, .mcp.json, .vscode, .cargo) are read-only, listed credential, browser and Switch folders are \
-     blocked, and outbound network goes through a proxy limited to auto mode's site list (package registries, Git \
-     hosts, and toolchains) unless the user allowed all network. If a command fails because of the sandbox (for \
-     example git commit, a write outside the folder, or a 403 saying a host is not on auto mode's site list), do \
-     not retry it unchanged: run it again with outside_sandbox set to true and say why in description; the user \
-     is asked first.";
+     blocked, and the network is off unless the user allowed it. If a command fails because of the sandbox (for \
+     example git commit, a write outside the folder, or network off), do not retry it unchanged: run it again with \
+     outside_sandbox set to true and say why in description; the user is asked first.";
 
 /// Added where the model hears of the end of background work.
 const WAKE_NOTE: &str = " A command still running at its timeout is not ended: it moves to the background. You are told \
@@ -63,7 +82,10 @@ const WAKE_NOTE: &str = " A command still running at its timeout is not ended: i
 pub(crate) const NO_INPUT: &str = "Commands run without interactive input. Pass any required values as arguments.";
 
 /// `wake`: the model hears of the end of background work (`Config::wake`).
-pub fn description(wake: bool) -> String {
+const APPROVAL_NOTE: &str = " Where commands need approval, plain commands joined by ; can be approved once for later.";
+
+/// `asks`: somebody is there to approve commands.
+pub fn description(wake: bool, asks: bool) -> String {
     let base = if cfg!(windows) {
         "Runs a PowerShell command on Windows in the working folder (the tool keeps the name Bash). \
              Use PowerShell syntax, not bash. timeout is in milliseconds (default 120000, at most 600000). \
@@ -76,8 +98,17 @@ pub fn description(wake: bool) -> String {
     };
     // Said where a sandbox exists, the same in and out of auto mode, so the tool list stays
     // the same when the user flips it. On Windows this avoids probing MXC at startup.
-    let sandbox = if crate::sandbox::note_included() { SANDBOX_NOTE } else { "" };
-    format!("{base} {NO_INPUT}{}{sandbox}", if wake { WAKE_NOTE } else { "" })
+    let sandbox = match (crate::sandbox::note_included(), asks) {
+        (false, _) => String::new(),
+        (true, true) if crate::sandbox::TOP_FOLDER_CLOSED => {
+            format!("{SANDBOX_NOTE}{NETWORK_NOTE} {}{SANDBOX_WAY_ON}", crate::sandbox::TOP_FOLDER_NOTE)
+        }
+        (true, true) => format!("{SANDBOX_NOTE}{NETWORK_NOTE}{SANDBOX_WAY_ON}"),
+        (true, false) => SANDBOX_NOTE_ALONE.to_owned(),
+    };
+    // The same in every permission mode, so the tool list stays the same when the user changes it.
+    let approval = if asks { APPROVAL_NOTE } else { "" };
+    format!("{base}{approval} {NO_INPUT}{}{sandbox}", if wake { WAKE_NOTE } else { "" })
 }
 
 pub fn schema(wake: bool) -> Value {
@@ -124,9 +155,10 @@ pub(crate) async fn run_in_step(
     let spawn_epoch = cx.shells.stop_epoch();
     let child_info = cx.child_call();
     let undone_launch = child_info.as_ref().and_then(|(_, launch)| launch.as_deref());
-    let grant = cx.bash_execution(request_id, input)?;
+    // It looks at the folder again, which may be on a network drive.
+    let grant = super::shells::off_runtime(|| cx.bash_execution(request_id, input))?;
     let gate = super::shells::LaunchGate::new(cx, spawn_epoch, cancel, Some((&grant, input)), undone_launch);
-    gate.check()?;
+    super::shells::off_runtime(|| gate.check())?;
 
     let cwd = grant.cwd.clone();
     let sandbox = grant.sandbox.clone();
@@ -163,7 +195,8 @@ pub(crate) async fn run_in_step(
     };
 
     // B6 + Stop/close: re-check effective policy and lifecycle state after waiting for a sandbox slot.
-    gate.check()?;
+    super::shells::off_runtime(|| gate.check())?;
+    let gate = gate.until(deadline.into_std());
 
     // F23: run blocking sandbox preparation off the shared Tokio runtime, inside the command's
     // single time limit, and cancellable when the future is dropped or Stop arrives.
@@ -208,8 +241,8 @@ pub(crate) async fn run_in_step(
     });
     let about = string(input, "description");
     // Final unified pre-launch gate (closing, sealed, cancel, stop_epoch, undone child launch,
-    // AND B6 policy recheck) runs inside `shells::spawn` right before `Tree::spawn`, after
-    // `Capture::new` and pipe setup, with nothing blocking between the check and process creation.
+    // AND B6 policy recheck) runs inside `shells::spawn` before the process is made and again
+    // before it runs.
     if background {
         return cx.shells.start(cx, request_id, &command, about, prepared.command, sandbox_run, &gate);
     }
@@ -220,13 +253,14 @@ pub(crate) async fn run_in_step(
     let in_time = tokio::time::timeout(remaining, shell.wait()).await.is_ok();
     if !in_time && cx.wake {
         end_on_drop.0 = None;
-        return Ok(cx.shells.take_over(&shell, timeout, super::shells::MOVED_LIMIT, step, cancel));
+        let moved = super::shells::MOVED_LIMIT;
+        return Ok(super::shells::off_runtime(|| cx.shells.take_over(&shell, timeout, moved, step, cancel)));
     }
     if !in_time {
         shell.kill();
         shell.wait().await;
     }
-    let text = shell.output();
+    let text = super::shells::off_runtime(|| shell.output());
     match shell.ending() {
         Some(Ending::Failed(e)) if !in_time => Err(format!(
             "{text}\n\nThe command did not finish in {} seconds and could not be cleanly ended: {e}",
@@ -324,9 +358,6 @@ pub(crate) fn classify_sandbox_exit(
             "winhttp",
             "access a socket in a way forbidden",
             "wsaeacces",
-            "not on auto mode's site list",
-            "received http code 403 from proxy",
-            "connect tunnel failed, response 403",
         ]
         .iter()
         .any(|needle| lower.contains(needle))
@@ -458,8 +489,9 @@ async fn prepare_with_deadline(
     match waited {
         Ok(Ok(Ok(cmd))) => Ok(cmd),
         Ok(Ok(Err(refusal))) => Err(PrepareError::Refusal(refusal)),
-        Ok(Err(join_err)) => Err(PrepareError::Refusal(crate::sandbox::SandboxRefusal::Preparation {
-            reason: format!("Sandbox preparation worker failed: {join_err}"),
+        // Without the panic's own words, which can hold the command.
+        Ok(Err(_)) => Err(PrepareError::Refusal(crate::sandbox::SandboxRefusal::Preparation {
+            reason: "Sandbox preparation worker failed".into(),
         })),
         Err(_) => Err(PrepareError::TimedOut),
     }
@@ -579,6 +611,58 @@ impl Pipes {
     }
 }
 
+type Make = Box<dyn FnOnce() + Send>;
+
+/// Makes a process on a thread of its own and hands it to `made`: the system can take long over it
+/// (a scanner, a network drive), and whoever waits must be able to give up. A process that nobody
+/// takes any more is ended before it runs, or on Unix as soon as it is there.
+///
+/// The threads never end, and one that is held up holds up nobody else: the system may tie a
+/// process's life to the thread that made it (`PR_SET_PDEATHSIG`, see `mcp::transport`).
+pub(crate) fn create_apart(
+    command: Command,
+    sandboxed: bool,
+    made: impl FnOnce(std::io::Result<tree::Created>) + Send + 'static,
+) -> std::io::Result<()> {
+    use std::sync::mpsc;
+    static IDLE: crate::panics::Mutex<Vec<mpsc::Sender<Make>>> = crate::panics::Mutex::new(Vec::new());
+    #[cfg(test)]
+    let hold = HOLD.with_borrow(Clone::clone);
+    let make: Make = Box::new(move || {
+        let created = tree::Tree::create(command, sandboxed);
+        #[cfg(test)]
+        if let Some(hold) = hold {
+            hold();
+        }
+        made(created);
+    });
+    let idle = IDLE.lock().unwrap().pop();
+    let thread = match idle {
+        Some(thread) => thread,
+        None => {
+            let (thread, work) = mpsc::channel::<Make>();
+            let own = thread.clone();
+            std::thread::Builder::new().name("process-start".into()).spawn(move || {
+                for make in work {
+                    let _ = crate::panics::caught_now(make);
+                    IDLE.lock().unwrap().push(own.clone());
+                }
+            })?;
+            thread
+        }
+    };
+    thread.send(make).map_err(|_| std::io::Error::other("the thread that starts processes is not running"))
+}
+
+#[cfg(test)]
+type Hold = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs between a process's making and its being handed over, for processes this thread asks for.
+    pub(crate) static HOLD: std::cell::RefCell<Option<Hold>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Outcome of terminating and draining a [`tree::Tree`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum EndResult {
@@ -637,7 +721,13 @@ pub(crate) mod tree {
     }
 
     impl Tree {
-        pub fn spawn(mut cmd: Command, _sandboxed: bool) -> std::io::Result<(Tree, super::Pipes)> {
+        #[cfg(test)]
+        pub fn spawn(cmd: Command, sandboxed: bool) -> std::io::Result<(Tree, super::Pipes)> {
+            Self::create(cmd, sandboxed)?.resume()
+        }
+
+        /// Starts the process. It runs at once here: there is no way to make one that waits.
+        pub(crate) fn create(mut cmd: Command, _sandboxed: bool) -> std::io::Result<Created> {
             // SAFETY: setsid is async-signal-safe. It also creates the process group used below
             // for cleanup, without giving the child a controlling terminal to prompt on.
             unsafe {
@@ -647,19 +737,17 @@ pub(crate) mod tree {
             let registration = Registration::new(&mut cmd);
             let mut child = cmd.spawn()?;
             let pipes = super::Pipes::of(&mut child);
-            Ok((
-                Tree {
-                    pgid: child.id() as i32,
-                    state: Mutex::new(TreeState { owned: Some((child, registration)), end_requested: None }),
-                    reaped: AtomicBool::new(false),
-                    drained: OnceLock::new(),
-                    #[cfg(test)]
-                    terminate_calls: AtomicU32::new(0),
-                    #[cfg(test)]
-                    drain_calls: AtomicU32::new(0),
-                },
-                pipes,
-            ))
+            let tree = Tree {
+                pgid: child.id() as i32,
+                state: Mutex::new(TreeState { owned: Some((child, registration)), end_requested: None }),
+                reaped: AtomicBool::new(false),
+                drained: OnceLock::new(),
+                #[cfg(test)]
+                terminate_calls: AtomicU32::new(0),
+                #[cfg(test)]
+                drain_calls: AtomicU32::new(0),
+            };
+            Ok(Created(Some((tree, pipes))))
         }
 
         /// Waits for the process, then ends what it left running.
@@ -869,6 +957,23 @@ pub(crate) mod tree {
         }
     }
 
+    /// A process just made. Dropped before [`Self::resume`], it is ended and reaped.
+    pub(crate) struct Created(Option<(Tree, super::Pipes)>);
+
+    impl Created {
+        pub fn resume(mut self) -> std::io::Result<(Tree, super::Pipes)> {
+            Ok(self.0.take().unwrap())
+        }
+    }
+
+    impl Drop for Created {
+        fn drop(&mut self) {
+            if let Some((tree, _)) = self.0.take() {
+                tree.reap_async();
+            }
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -1054,34 +1159,41 @@ pub(crate) mod tree {
     }
 
     impl Tree {
+        #[cfg(test)]
         pub fn spawn(cmd: Command, sandboxed: bool) -> io::Result<(Tree, super::Pipes)> {
-            let limits = sandboxed.then(JobLimits::for_sandbox);
-            Self::spawn_with_limits(cmd, sandboxed, limits)
+            Self::create(cmd, sandboxed)?.resume()
         }
 
+        #[cfg(test)]
         pub(crate) fn spawn_with_limits(
             cmd: Command,
             sandboxed: bool,
             limits: Option<JobLimits>,
         ) -> io::Result<(Tree, super::Pipes)> {
+            Self::create_with_limits(cmd, sandboxed, limits)?.resume()
+        }
+
+        /// Makes the process, in its job and suspended: nothing of it runs before
+        /// [`Created::resume`].
+        pub(crate) fn create(cmd: Command, sandboxed: bool) -> io::Result<Created> {
+            Self::create_with_limits(cmd, sandboxed, sandboxed.then(JobLimits::for_sandbox))
+        }
+
+        fn create_with_limits(cmd: Command, sandboxed: bool, limits: Option<JobLimits>) -> io::Result<Created> {
             let job = new_job(limits)?;
-            let mut child = spawn_assigned(cmd, job.as_raw_handle())?;
-            start_workload(&mut child, sandboxed)?;
-            let pipes = super::Pipes::of(&mut child);
-            Ok((
-                Tree {
-                    job,
-                    child: Mutex::new(Some(child)),
-                    reaped: AtomicBool::new(false),
-                    end_requested: OnceLock::new(),
-                    drained: OnceLock::new(),
-                    #[cfg(test)]
-                    terminate_calls: AtomicU32::new(0),
-                    #[cfg(test)]
-                    drain_calls: AtomicU32::new(0),
-                },
-                pipes,
-            ))
+            let child = spawn_assigned(cmd, job.as_raw_handle())?;
+            let tree = Tree {
+                job,
+                child: Mutex::new(Some(child)),
+                reaped: AtomicBool::new(false),
+                end_requested: OnceLock::new(),
+                drained: OnceLock::new(),
+                #[cfg(test)]
+                terminate_calls: AtomicU32::new(0),
+                #[cfg(test)]
+                drain_calls: AtomicU32::new(0),
+            };
+            Ok(Created { tree: Some(tree), sandboxed })
         }
 
         /// The VM lifetime fixture records the launcher PID before the tree ends.
@@ -1348,9 +1460,8 @@ pub(crate) mod tree {
     fn spawn_assigned(mut cmd: Command, job: HANDLE) -> io::Result<Child> {
         let mut child = cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED).spawn()?;
         // SAFETY: the caller owns the job handle and the child owns the live process handle.
-        let assigned = unsafe { AssignProcessToJobObject(job, child.as_raw_handle()) };
-        let started = if assigned == 0 { Err(io::Error::last_os_error()) } else { resume(&child) };
-        if let Err(error) = started {
+        if unsafe { AssignProcessToJobObject(job, child.as_raw_handle()) } == 0 {
+            let error = io::Error::last_os_error();
             let _ = child.kill();
             let _ = child.wait();
             return Err(error);
@@ -1393,6 +1504,34 @@ pub(crate) mod tree {
     impl Drop for Tree {
         fn drop(&mut self) {
             let _ = self.request_end();
+        }
+    }
+
+    /// A process that is made and has not run yet. Dropped so, it is ended without having run.
+    pub(crate) struct Created {
+        tree: Option<Tree>,
+        sandboxed: bool,
+    }
+
+    impl Created {
+        /// Lets it run.
+        pub fn resume(mut self) -> io::Result<(Tree, super::Pipes)> {
+            let pipes = {
+                let mut child = self.tree.as_ref().unwrap().child.lock().unwrap();
+                let child = child.as_mut().unwrap();
+                resume(child)?;
+                start_workload(child, self.sandboxed)?;
+                super::Pipes::of(child)
+            };
+            Ok((self.tree.take().unwrap(), pipes))
+        }
+    }
+
+    impl Drop for Created {
+        fn drop(&mut self) {
+            if let Some(tree) = self.tree.take() {
+                tree.reap_async();
+            }
         }
     }
 
@@ -1636,13 +1775,11 @@ mod failure_note_tests {
             "curl: (7) Failed to connect to 1.1.1.1 port 443",
             "SocketException: An attempt was made to access a socket in a way forbidden by its access permissions",
             "No such host is known",
-            "Blocked: example.com is not on auto mode's site list.",
-            "curl: (56) CONNECT tunnel failed, response 403",
         ] {
             let hint = classify_sandbox_exit(SandboxPlatform::Windows, false, 1, err, None).unwrap();
             assert_eq!(hint, SandboxRefusal::PossibleHint { category: SandboxHint::NetworkOff });
             let rendered = hint.render(SandboxPlatform::Windows, false, false, false);
-            assert!(rendered.contains("site list") && !rendered.contains("outside_sandbox"), "{rendered}");
+            assert!(rendered.contains("network access off") && !rendered.contains("outside_sandbox"), "{rendered}");
         }
         assert!(
             classify_sandbox_exit(SandboxPlatform::Windows, true, 7, "curl: (7) Failed to connect", None).is_none()
@@ -1697,14 +1834,12 @@ mod failure_note_tests {
         rt.block_on(async {
             let dir = tempfile::tempdir().unwrap();
             let main_thread = std::thread::current().id();
-            let ran_on_blocking = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let flag = ran_on_blocking.clone();
+            // Told, not polled: on a loaded computer the worker may start after the deadline.
+            let (ran, ran_on_blocking) = std::sync::mpsc::channel();
 
             // Inject a slow sandbox launcher to prove preparation runs off the runtime thread and obeys deadline.
             let _sb = crate::sandbox::testing::SandboxOverride::ready_with_launcher(move |_sb, cmd| {
-                if std::thread::current().id() != main_thread {
-                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
+                let _ = ran.send(std::thread::current().id() != main_thread);
                 std::thread::sleep(std::time::Duration::from_millis(150));
                 Ok(crate::sandbox::PreparedCommand {
                     command: cmd,
@@ -1728,7 +1863,7 @@ mod failure_note_tests {
             .await;
             assert!(matches!(res, Err(super::PrepareError::TimedOut)), "slow prep must time out cleanly");
             assert!(
-                ran_on_blocking.load(std::sync::atomic::Ordering::SeqCst),
+                ran_on_blocking.recv_timeout(std::time::Duration::from_secs(30)).unwrap(),
                 "preparation must execute on a blocking worker thread, not the shared runtime thread"
             );
         });

@@ -10,7 +10,9 @@ use mdshared_ui::theme::{DARK, LIGHT};
 use serde_json::json;
 
 use super::*;
-use crate::opencode_chat::types::{Ask, Choice, Command, Decision, Field, FieldKind, FormAsk, PermissionAsk};
+use crate::opencode_chat::types::{
+    Ask, Choice, Command, Covers, Decision, Field, FieldKind, FormAsk, PermissionAsk, SessionCommand,
+};
 
 fn paint_asks(asks: &mut Asks, area: Rect, now: Instant) -> Bitmap {
     paint_asks_with_visibility(asks, area, now, true)
@@ -91,8 +93,41 @@ fn sample_permission(id: &str, save: Vec<&str>) -> Ask {
         message: Some("Run the crate test suite.".into()),
         native_scope: None,
         for_session: false,
+        covers: Default::default(),
         incomplete: false,
     })
+}
+
+/// The quiet line under a card that gives up, and what the agent hears of the user's touch.
+#[test]
+fn a_card_says_when_it_gives_up_and_a_touch_starts_it_again() {
+    let now = Instant::now();
+    let due = |id: &str, at| AskDeadline { session: "ses_1".into(), id: id.into(), at };
+    let mut asks = Asks { test_clock: Some(now), ..Default::default() };
+    asks.set(&[sample_permission("p1", vec![])]);
+    assert_eq!((asks.status_line(), asks.time_command(now)), (None, None), "OpenCode's own cards wait");
+    asks.set_deadlines(&[due("p1", None)]);
+    assert_eq!(asks.status_line(), None);
+    assert_eq!(asks.time_command(now), Some(Command::AsksShown));
+
+    let at = now + claude_switch_agent::ANSWER_WITHIN;
+    asks.set_deadlines(&[due("p1", Some(at))]);
+    assert_eq!(asks.status_line(), Some(("Declined in 5 min if nobody answers".into(), false)));
+    asks.key(&key_char('x'), now);
+    assert_eq!(asks.time_command(now), None, "just started");
+    let minute = Duration::from_secs(60);
+    asks.test_clock = Some(now + 2 * minute);
+    assert_eq!(asks.time_command(now + 2 * minute), None, "nobody touched it");
+    asks.key(&key_char('x'), now + 2 * minute);
+    assert_eq!(asks.time_command(now + 2 * minute), Some(Command::KeepAsks));
+    assert_eq!(asks.time_command(now + 2 * minute), None, "told once");
+    assert_eq!(asks.status_line().unwrap().0, "Declined in 3 min if nobody answers");
+    asks.test_clock = Some(at - Duration::from_secs(1));
+    assert_eq!(asks.status_line().unwrap().0, "Declined in under a minute if nobody answers");
+
+    asks.set(&[sample_form("f1")]);
+    asks.set_deadlines(&[due("f1", Some(at))]);
+    assert_eq!(asks.status_line().unwrap().0, "The agent decides in under a minute if nobody answers");
 }
 
 fn sample_form(id: &str) -> Ask {
@@ -731,6 +766,7 @@ fn very_long_command_and_200_resources_scroll_and_expand_without_hiding_anything
         message: None,
         native_scope: None,
         for_session: false,
+        covers: Default::default(),
         incomplete: false,
     });
     let mut asks = Asks::default();
@@ -778,6 +814,7 @@ fn very_long_command_and_200_resources_scroll_and_expand_without_hiding_anything
         message: None,
         native_scope: None,
         for_session: false,
+        covers: Default::default(),
         incomplete: false,
     });
     asks.set(&[ask_cmd]);
@@ -856,6 +893,7 @@ fn revision_or_session_change_under_held_press_cancels_and_dispatches_full_key()
         message: None,
         native_scope: None,
         for_session: false,
+        covers: Default::default(),
         incomplete: false,
     });
     let root_rev2 = Ask::Permission(PermissionAsk {
@@ -867,6 +905,7 @@ fn revision_or_session_change_under_held_press_cancels_and_dispatches_full_key()
         message: None,
         native_scope: None,
         for_session: false,
+        covers: Default::default(),
         incomplete: false,
     });
     let child_same_id = Ask::Permission(PermissionAsk {
@@ -878,6 +917,7 @@ fn revision_or_session_change_under_held_press_cancels_and_dispatches_full_key()
         message: None,
         native_scope: None,
         for_session: false,
+        covers: Default::default(),
         incomplete: false,
     });
 
@@ -960,6 +1000,7 @@ fn incomplete_permission_disables_approvals_escapes_control_and_bidi_and_lists_s
         message: None,
         native_scope: None,
         for_session: false,
+        covers: Default::default(),
         incomplete: true,
     });
     let mut asks = Asks::default();
@@ -2522,4 +2563,238 @@ fn http_success_clears_exact_answers_and_choices_but_keeps_edits() {
             }
         }
     }
+}
+
+#[test]
+fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
+    use crate::opencode_chat::types::NativeScope;
+
+    let fetch = PermissionAsk {
+        key: AskKey { session: "s1".into(), id: "wf1".into(), revision: 1 },
+        subagent: None,
+        native_scope: Some(NativeScope::WebFetch { domain: "docs.rs".into() }),
+        action: "webfetch".into(),
+        resources: vec!["https://docs.rs/tokio".into()],
+        save: vec!["docs.rs".into()],
+        for_session: true,
+        covers: Default::default(),
+        message: None,
+        incomplete: false,
+    };
+    let choices = layout::permission_choice_rows(&fetch, 440.0, 1.0);
+    assert!(choices.scope_complete);
+    let labels: Vec<(&str, Hit)> = choices.rows.iter().map(|r| (r.label.as_str(), r.hit)).collect();
+    assert_eq!(
+        labels,
+        vec![
+            ("Allow once", Hit::AllowOnce),
+            ("Allow docs.rs for this session", Hit::AllowForSession),
+            ("Always allow docs.rs", Hit::AlwaysAllow),
+            ("Reject", Hit::Reject),
+        ]
+    );
+
+    let search = PermissionAsk {
+        key: AskKey { session: "s1".into(), id: "ws1".into(), revision: 1 },
+        subagent: None,
+        native_scope: Some(NativeScope::WebSearch),
+        action: "websearch".into(),
+        resources: vec!["rust borrow checker".into()],
+        save: vec!["*".into()],
+        for_session: true,
+        covers: Default::default(),
+        message: None,
+        incomplete: false,
+    };
+    let choices = layout::permission_choice_rows(&search, 440.0, 1.0);
+    let labels: Vec<(&str, Hit)> = choices.rows.iter().map(|r| (r.label.as_str(), r.hit)).collect();
+    assert_eq!(
+        labels,
+        vec![
+            ("Allow once", Hit::AllowOnce),
+            ("Allow web search for this session", Hit::AllowForSession),
+            ("Always allow web search", Hit::AlwaysAllow),
+            ("Reject", Hit::Reject),
+        ]
+    );
+
+    let outside = PermissionAsk {
+        key: AskKey { session: "s1".into(), id: "of1".into(), revision: 1 },
+        subagent: None,
+        native_scope: Some(NativeScope::OutsideFolder {
+            folder: r"C:\work\shared-lib".into(),
+            display: "shared-lib".into(),
+        }),
+        action: "write".into(),
+        resources: vec![r"C:\work\shared-lib\lib.rs".into()],
+        save: vec![r"C:\work\shared-lib".into()],
+        for_session: true,
+        covers: Default::default(),
+        message: Some("Writes outside the working folder.".into()),
+        incomplete: false,
+    };
+    let choices = layout::permission_choice_rows(&outside, 440.0, 1.0);
+    assert!(choices.scope_complete);
+    let labels: Vec<(&str, Hit)> = choices.rows.iter().map(|r| (r.label.as_str(), r.hit)).collect();
+    assert_eq!(
+        labels,
+        vec![
+            ("Allow once", Hit::AllowOnce),
+            ("Allow edits in shared-lib for this session", Hit::AllowForSession),
+            ("Always allow edits in shared-lib", Hit::AlwaysAllow),
+            ("Reject", Hit::Reject),
+        ]
+    );
+
+    let outside_shell = PermissionAsk {
+        key: AskKey { session: "s1".into(), id: "os1".into(), revision: 1 },
+        subagent: None,
+        native_scope: Some(NativeScope::OutsideShell { prefixes: vec!["windows-ci".into()] }),
+        action: "bash".into(),
+        resources: vec!["windows-ci --wait test".into()],
+        save: vec!["windows-ci".into()],
+        for_session: true,
+        covers: Covers {
+            session: Some(SessionCommand::OutsidePrefixes(vec!["windows-ci".into()])),
+            exact: vec![false],
+            cache: None,
+        },
+        message: Some("Runs outside the sandbox with network access.".into()),
+        incomplete: false,
+    };
+    let choices = layout::permission_choice_rows(&outside_shell, 440.0, 1.0);
+    assert!(choices.scope_complete);
+    let labels: Vec<(&str, Hit)> = choices.rows.iter().map(|r| (r.label.as_str(), r.hit)).collect();
+    assert_eq!(
+        labels,
+        vec![
+            ("Allow once", Hit::AllowOnce),
+            ("Allow commands starting with windows-ci outside the sandbox for this session", Hit::AllowForSession),
+            ("Always allow commands starting with windows-ci outside the sandbox", Hit::AlwaysAllow),
+            ("Reject", Hit::Reject),
+        ]
+    );
+    assert_eq!(
+        choices.rows[2].desc,
+        "For this project. Also scripts whose every command starts with an allowed prefix."
+    );
+
+    // A build cache it could not write to can be allowed instead, named whole; the choice is
+    // reached by the keyboard and sends its own decision.
+    let mut cached = outside_shell.clone();
+    let folder = "D:\\cargo-build";
+    cached.covers.cache = Some(folder.into());
+    let choices = layout::permission_choice_rows(&cached, 440.0, 1.0);
+    let row = &choices.rows[1];
+    assert!(
+        choices.scope_complete && row.hit == Hit::AlwaysWide && row.desc.contains("D:"),
+        "{} {}",
+        row.label,
+        row.desc
+    );
+    assert!(
+        row.label.contains("stay in the sandbox") && row.desc.contains("outside the sandbox"),
+        "{} {}",
+        row.label,
+        row.desc
+    );
+
+    // A long prefix keeps "starting with" and is shown whole under both choices.
+    let prefix = "some-very-long-tool-name-here subcommand".to_owned();
+    let mut long = outside_shell.clone();
+    long.native_scope = Some(NativeScope::OutsideShell { prefixes: vec![prefix.clone()] });
+    long.save = vec![prefix.clone()];
+    long.covers.session = Some(SessionCommand::OutsidePrefixes(vec![prefix.clone()]));
+    let choices = layout::permission_choice_rows(&long, 440.0, 1.0);
+    assert!(choices.scope_complete);
+    for row in &choices.rows[1..3] {
+        assert!(row.label.contains("starting with") && row.label.contains("outside the sandbox"), "{}", row.label);
+        assert!(row.desc.contains(&prefix), "{}", row.desc);
+    }
+
+    // Several prefixes are listed whole under both choices, and a subagent's card says whose they are.
+    let both = vec!["git add".to_owned(), "git commit".to_owned()];
+    let mut several = outside_shell.clone();
+    several.subagent = Some("worker".into());
+    several.native_scope = Some(NativeScope::OutsideShell { prefixes: both.clone() });
+    several.save = both.clone();
+    several.covers =
+        Covers { session: Some(SessionCommand::OutsidePrefixes(both)), exact: vec![false, false], cache: None };
+    let choices = layout::permission_choice_rows(&several, 260.0, 1.0);
+    assert!(choices.scope_complete);
+    for row in &choices.rows[1..3] {
+        assert!(
+            row.label.contains("starting with these") && row.label.contains("outside the sandbox"),
+            "{}",
+            row.label
+        );
+        assert!(row.desc.contains("git add") && row.desc.contains("git commit"), "{}", row.desc);
+    }
+    assert!(choices.rows[1].desc.ends_with("For the chat and all its subagents."), "{}", choices.rows[1].desc);
+
+    // What is remembered or saved exactly is called exact.
+    for (outside, label) in [
+        (true, "Allow this exact command outside the sandbox for this session"),
+        (false, "Allow this exact command for this session"),
+    ] {
+        let mut exact = outside_shell.clone();
+        exact.native_scope = Some(NativeScope::Shell);
+        exact.save = vec!["git push origin feat".into()];
+        exact.covers = Covers { session: Some(SessionCommand::Exact { outside }), exact: vec![true], cache: None };
+        let choices = layout::permission_choice_rows(&exact, 440.0, 1.0);
+        assert_eq!(choices.rows[1].label, label);
+        assert_eq!(choices.rows[2].label, "Always allow this exact command");
+    }
+    let mut mixed = outside_shell.clone();
+    mixed.native_scope = Some(NativeScope::Shell);
+    mixed.save = vec!["git status".into(), "git push origin feat".into()];
+    mixed.covers = Covers { session: None, exact: vec![false, true], cache: None };
+    let choices = layout::permission_choice_rows(&mixed, 440.0, 1.0);
+    let always = choices.rows.iter().find(|r| r.hit == Hit::AlwaysAllow).unwrap();
+    assert_eq!(always.label, "Always allow commands starting with");
+    assert_eq!(always.desc.matches("(this exact command only)").count(), 1, "{}", always.desc);
+}
+
+#[test]
+fn asks_set_deduplicates_duplicate_prompts_for_one_call() {
+    let mut asks = Asks::default();
+    let p1 = Ask::Permission(PermissionAsk {
+        key: AskKey { session: "s1".into(), id: "call-1".into(), revision: 1 },
+        subagent: None,
+        native_scope: None,
+        action: "bash".into(),
+        resources: vec!["echo hi".into()],
+        save: vec![],
+        for_session: false,
+        covers: Default::default(),
+        message: None,
+        incomplete: false,
+    });
+    let p1_dup = Ask::Permission(PermissionAsk {
+        key: AskKey { session: "s1".into(), id: "call-1".into(), revision: 2 },
+        subagent: None,
+        native_scope: None,
+        action: "bash".into(),
+        resources: vec!["echo hi".into()],
+        save: vec![],
+        for_session: false,
+        covers: Default::default(),
+        message: None,
+        incomplete: false,
+    });
+    let p2 = Ask::Permission(PermissionAsk {
+        key: AskKey { session: "s1".into(), id: "call-2".into(), revision: 3 },
+        subagent: None,
+        native_scope: None,
+        action: "write".into(),
+        resources: vec!["a.txt".into()],
+        save: vec![],
+        for_session: false,
+        covers: Default::default(),
+        message: None,
+        incomplete: false,
+    });
+    asks.set(&[p1, p1_dup, p2]);
+    let ids: Vec<&str> = asks.asks.iter().map(Ask::id).collect();
+    assert_eq!(ids, vec!["call-1", "call-2"]);
 }

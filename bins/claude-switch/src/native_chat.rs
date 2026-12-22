@@ -22,9 +22,10 @@ use crate::opencode_chat::panels::{
     McpServer, McpStatus, Shell, TodoItem, TodoStatus,
 };
 use crate::opencode_chat::types::{
-    Activity, Ask, AskKey, Choice, Command, CommandInfo, Decision, Field, FieldKind, FormAsk, LinkState, ModelInfo,
-    ModelRef, NativeScope, Outgoing, PermissionAsk, Port, PromptText, RevertBusy, RevertFile, RevertInfo, RunState,
-    SendState, SessionCheck, SessionList, SessionSummary, SessionTarget, Status, Step, StepKind, Unsent, Update,
+    Activity, Ask, AskDeadline, AskKey, Choice, Command, CommandInfo, Covers, Decision, Field, FieldKind, FormAsk,
+    LinkState, ModelInfo, ModelRef, NativeScope, Outgoing, PermissionAsk, Port, PromptText, RevertBusy, RevertFile,
+    RevertInfo, RunState, SendState, SessionCheck, SessionCommand, SessionList, SessionSummary, SessionTarget, Status,
+    Step, StepKind, Unsent, Update,
 };
 use claude_switch_agent::commands::CustomCommand;
 use claude_switch_agent::subagents::ChildState as SubState;
@@ -102,8 +103,13 @@ pub struct Meter {
     pub(crate) accepted_sends: Mutex<Vec<String>>,
     /// Rules saved by "Always" in this tab: `(kind, patterns, optional_mcp_fingerprint)` (B20).
     pub always: Mutex<Vec<PendingRule>>,
+    /// Session-only rules granted by "Allow for this session" on non-Bash cards (kept across
+    /// Settings syncs in `Live::session_only_rules`, never persisted to Settings).
+    pub session_only: Mutex<Vec<PendingRule>>,
     /// Separate "always run outside the sandbox" command prefixes saved from refusal cards (C2).
     pub always_outside: Mutex<Vec<String>>,
+    /// Build caches allowed from a card, for the folders of Settings that commands may write to.
+    pub allow_folders: Mutex<Vec<std::path::PathBuf>>,
     /// Revisit the next batch even if a switch changed between approval and event delivery.
     pub rules_changed: std::sync::atomic::AtomicBool,
     /// The model and effort the picker chose; the window moves the tab to it once its turn is
@@ -177,7 +183,9 @@ impl Meter {
             handover_waiting: _,   // waited for: replacements wait while live.writing() is true
             accepted_sends,        // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover
             always,                // carried defensively (keep_native_always drains beforehand)
+            session_only,          // carried on same-folder ModelSwitch/McpRestart; dropped on FolderMove/Handover
             always_outside,        // carried defensively (keep_native_always drains beforehand)
+            allow_folders,         // carried: they hold for every tab
             rules_changed: _,      // dropped: recomputed for the replacement tab's folder & rules
             switch,                // carried and synced onto next.session()
             selection_invalid,     // carried and synced onto next.session()
@@ -221,6 +229,7 @@ impl Meter {
             }
         }
 
+        next.allow_folders.lock().unwrap().append(&mut *allow_folders.lock().unwrap());
         if !matches!(kind, ReplaceKind::FolderMove { .. }) {
             next.always.lock().unwrap().append(&mut *always.lock().unwrap());
             next.always_outside.lock().unwrap().append(&mut *always_outside.lock().unwrap());
@@ -230,6 +239,11 @@ impl Meter {
             always.lock().unwrap().clear();
             always_outside.lock().unwrap().clear();
             allow_mcp.lock().unwrap().clear();
+        }
+        if matches!(kind, ReplaceKind::ModelSwitch { .. } | ReplaceKind::McpRestart) {
+            next.session_only.lock().unwrap().append(&mut *session_only.lock().unwrap());
+        } else {
+            session_only.lock().unwrap().clear();
         }
 
         let allowed_sends = next.submission_endpoint(true);
@@ -447,6 +461,25 @@ fn worker_runs_of(
 /// The MCP panel's word for a `.mcp.json` server that waits for `/mcp allow`.
 pub const MCP_NOT_ALLOWED: &str = "not allowed yet";
 
+/// What a permission card offers beside "Allow once" and "Reject".
+#[derive(Default)]
+struct Offer {
+    card: CardChoices,
+    /// "Always" saves to the list of what may run outside the sandbox.
+    outside: bool,
+    /// The patterns "Always" saves for a command.
+    kinds: Vec<(String, NativeCommandMatch)>,
+}
+
+/// The fields of a [`PermissionAsk`] that say so.
+#[derive(Default, PartialEq)]
+struct CardChoices {
+    native_scope: Option<NativeScope>,
+    save: Vec<String>,
+    for_session: bool,
+    covers: Covers,
+}
+
 /// The window's end of one native chat.
 pub struct NativePort {
     inner: Mutex<Inner>,
@@ -490,8 +523,12 @@ struct Inner {
     pictures: BTreeMap<String, Vec<claude_switch_core::transcript::Picture>>,
     /// The questions of each call shown as a form, by call id.
     forms: std::collections::HashMap<AskKey, Vec<Question>>,
-    /// Call IDs of active refusal cards whose "Always" saves an outside-sandbox prefix rule (C2).
-    outside_asks: std::collections::HashSet<String>,
+    /// Active refusal cards whose "Always" saves an outside-sandbox prefix rule (C2), by
+    /// `(session, call_id)`: two sessions may use one call id.
+    outside_asks: std::collections::HashSet<(String, String)>,
+    /// The tool and the input of each permission card, by `(session, call_id)`: what it offers is
+    /// worked out again when the rules change.
+    ask_calls: std::collections::HashMap<(String, String), (String, Value)>,
     /// Explicit `(pattern, match_kind)` computed for each pending bash permission card, keyed by
     /// `(session, call_id)` so `ask_revision` bumps in `refresh_bash_asks` never lose it (Step 4).
     ask_command_kinds: std::collections::HashMap<(String, String), Vec<(String, NativeCommandMatch)>>,
@@ -501,6 +538,9 @@ struct Inner {
     ask_policy: std::collections::HashMap<(String, String), String>,
     /// Short one-line safety reason why a call still asks, keyed by `(session, call_id)`.
     ask_reason: std::collections::HashMap<(String, String), String>,
+    /// The rules as they were before the user's last click on a card changed them, until the next
+    /// drain looks at the cards that came back with the conversation.
+    rules_before: Mutex<Option<claude_switch_agent::rules::Rules>>,
     /// Last `LiveRules::version()` reflected in waiting cards' cached ask reasons.
     rules_version: u64,
     ask_revision: u64,
@@ -642,6 +682,7 @@ impl NativePort {
                 id: model.id.clone(),
                 name: model.id.clone(),
                 variants: Vec::new(),
+                default_variant: session.default_effort().map(|e| e.wire().to_owned()),
                 images: None,
             }],
             ..Status::default()
@@ -677,9 +718,11 @@ impl NativePort {
             running: Vec::new(),
             forms: Default::default(),
             outside_asks: Default::default(),
+            ask_calls: Default::default(),
             ask_command_kinds: Default::default(),
             ask_policy: Default::default(),
             ask_reason: Default::default(),
+            rules_before: Mutex::default(),
             rules_version,
             ask_revision: 0,
             pictures: BTreeMap::new(),
@@ -989,6 +1032,7 @@ impl Inner {
         if ask.save.is_empty() {
             return;
         }
+        *self.rules_before.lock().unwrap() = Some(self.session.rules().read().unwrap().clone());
         if outside {
             let mut saved = Vec::new();
             {
@@ -1028,6 +1072,22 @@ impl Inner {
                 rules.shell = true;
                 (NativeRuleKind::Shell, vec![("*".into(), NativeCommandMatch::Prefix)], None)
             }
+            Some(NativeScope::WebFetch { domain }) => {
+                let Some(norm) = claude_switch_agent::rules::normalize_web_domain(&domain) else { return };
+                if !rules.add_web_domain(&norm) {
+                    return;
+                }
+                (NativeRuleKind::WebDomain, vec![(norm, NativeCommandMatch::Prefix)], None)
+            }
+            Some(NativeScope::WebSearch) => {
+                rules.web_search = true;
+                (NativeRuleKind::WebSearch, vec![("*".into(), NativeCommandMatch::Prefix)], None)
+            }
+            Some(NativeScope::OutsideFolder { folder, .. }) => {
+                let Some(canonical) = rules.add_saved_folder(Path::new(&folder)) else { return };
+                let text = canonical.to_string_lossy().into_owned();
+                (NativeRuleKind::WriteFolder, vec![(text, NativeCommandMatch::Prefix)], None)
+            }
             _ if ask.action == "bash" => {
                 let pairs: Vec<(String, NativeCommandMatch)> = self
                     .ask_command_kinds
@@ -1062,15 +1122,60 @@ impl Inner {
         self.meter.rules_changed.store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// Lets sandboxed commands write to a build cache: in this chat now, and in every tab once the
+    /// window has kept it in Settings.
+    fn allow_folder(&self, folder: &Path) {
+        let Ok(folder) = claude_switch_agent::sandbox::validate_extra_writable_folder(folder) else { return };
+        let mut rules = self.session.rules().write().unwrap();
+        if !rules.auto_writable.contains(&folder) {
+            rules.auto_writable.push(folder.clone());
+        }
+        drop(rules);
+        self.meter.allow_folders.lock().unwrap().push(folder);
+        self.meter.rules_changed.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Session-only grant for non-Bash permission cards (WebFetch domain, WebSearch): applies to
+    /// the live session rules immediately and records into `meter.session_only` so Settings syncs
+    /// keep it for the rest of this session without persisting it to disk.
+    fn for_session_non_bash(&self, ask: PermissionAsk) {
+        *self.rules_before.lock().unwrap() = Some(self.session.rules().read().unwrap().clone());
+        let mut rules = self.session.rules().write().unwrap();
+        let grant = match ask.native_scope {
+            Some(NativeScope::WebFetch { domain }) => {
+                let Some(norm) = claude_switch_agent::rules::normalize_web_domain(&domain) else { return };
+                if !rules.add_web_domain(&norm) {
+                    return;
+                }
+                (NativeRuleKind::WebDomain, vec![(norm, NativeCommandMatch::Prefix)], None)
+            }
+            Some(NativeScope::WebSearch) => {
+                rules.web_search = true;
+                (NativeRuleKind::WebSearch, vec![("*".into(), NativeCommandMatch::Prefix)], None)
+            }
+            Some(NativeScope::OutsideFolder { folder, .. }) => {
+                let Some(canonical) = rules.add_saved_folder(Path::new(&folder)) else { return };
+                let text = canonical.to_string_lossy().into_owned();
+                (NativeRuleKind::WriteFolder, vec![(text, NativeCommandMatch::Prefix)], None)
+            }
+            _ => return,
+        };
+        drop(rules);
+        self.meter.session_only.lock().unwrap().push(grant);
+        self.meter.rules_changed.store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// A call that waits for the user, the session's own (`subagent` none) or a subagent's: a
     /// form for questions, else a permission card.
     fn add_ask(&mut self, session: &str, id: String, name: String, input: Value, subagent: Option<String>) {
+        if self.status.asks.iter().any(|a| a.session() == session && a.id() == id) {
+            return;
+        }
         self.ask_revision += 1;
         let subagent = subagent.map(|label| self.session.mask_text(&label));
         let mut input = input;
         let original = input.clone();
         self.session.mask_value(&mut input);
-        let masked = input != original;
         let key = AskKey { session: session.to_owned(), id: id.clone(), revision: self.ask_revision };
         if name == question::NAME {
             match question::questions(&input) {
@@ -1079,6 +1184,15 @@ impl Inner {
                     form.subagent = subagent;
                     self.status.asks.push(Ask::Form(form));
                     self.forms.insert(key, questions);
+                    self.status_changed = true;
+                }
+                // One that came back with the conversation starts no turn by itself.
+                Err(e) if session == self.session.id() && self.session.is_recovered(&id) => {
+                    let mut form = form_ask(key.clone(), &[]);
+                    form.title = "The agent's questions could not be shown".into();
+                    form.description = e;
+                    self.status.asks.push(Ask::Form(form));
+                    self.forms.insert(key, Vec::new());
                     self.status_changed = true;
                 }
                 // Questions the form cannot show go back to the model as an error.
@@ -1096,87 +1210,32 @@ impl Inner {
             }
             return;
         }
-        let auto_outside = name == claude_switch_agent::tools::bash::NAME
-            && claude_switch_agent::tools::bash::outside(&input)
-            && self.session.rules().read().unwrap().auto;
-        let save_with_kind: Vec<(String, NativeCommandMatch)> = if masked || subagent.is_some() {
-            // A subagent's card offers no Always: the rule would be the tab's, decided on a
-            // call the user may not be reading closely.
-            Vec::new()
-        } else if auto_outside {
-            // C2: a refusal card offers "Always run outside the sandbox" for one non-shell prefix,
-            // stored separately from ordinary allow rules.
-            let prefixes = claude_switch_agent::rules::Rules::would_save_outside(
-                claude_switch_agent::command_safety::Shell::here(),
-                &input,
-            );
-            if !prefixes.is_empty() {
-                self.outside_asks.insert(id.clone());
-            }
-            prefixes.into_iter().map(|p| (p, NativeCommandMatch::Prefix)).collect()
-        } else {
-            claude_switch_agent::rules::Rules::would_save_with_kind(
-                self.session.cwd(),
-                claude_switch_agent::command_safety::Shell::here(),
-                &name,
-                &input,
-            )
-        };
-        let mut save: Vec<String> = save_with_kind.iter().map(|(p, _)| p.clone()).collect();
-        if name == claude_switch_agent::tools::bash::NAME && !save_with_kind.is_empty() {
-            self.ask_command_kinds.insert((key.session.clone(), key.id.clone()), save_with_kind);
+        let asking = self.asking_session(session);
+        let reason = asking.as_deref().and_then(|s| s.ask_reason(&id)).map(|why| self.session.mask_text(&why));
+        if let Some(why) = &reason {
+            self.ask_reason.insert((key.session.clone(), key.id.clone()), why.clone());
         }
-        let native_scope = if !masked && subagent.is_none() && name.starts_with(claude_switch_agent::mcp::PREFIX) {
-            claude_switch_agent::rules::mcp_call(&name, self.session.mcp().iter().map(|s| s.name.as_str())).map(
-                |(server, tool)| {
-                    save = vec![format!("{server}/{tool}")];
-                    NativeScope::Mcp { server: server.into(), tool: tool.into() }
-                },
-            )
-        } else if name == claude_switch_agent::tools::bash::NAME
-            && !save.is_empty()
-            && !claude_switch_agent::tools::bash::outside(&input)
-        {
-            Some(NativeScope::Shell)
-        } else {
-            None
-        };
-        let resources = ["command", "file_path", "path"]
+        let resources = ["command", "file_path", "path", "url", "query"]
             .iter()
             .find_map(|k| input[*k].as_str())
             .map(|s| vec![s.to_owned()])
             .unwrap_or_default();
-        let for_session = !masked
-            && name == claude_switch_agent::tools::bash::NAME
-            && !resources.is_empty()
-            && self.session.rules().read().unwrap().auto;
         if self.status.asks.is_empty() {
             self.rules_version = self.session.rules().version();
         }
-        let reason = if session == self.session.id() {
-            self.session.ask_reason(&id)
-        } else {
-            self.session.child(session).and_then(|s| s.ask_reason(&id))
+        let policy = asking.as_deref().and_then(|s| s.bash_approval_label(&id));
+        if let Some(l) = policy {
+            self.ask_policy.insert((key.session.clone(), key.id.clone()), l.to_owned());
         }
-        .map(|why| self.session.mask_text(&why));
-        if let Some(why) = &reason {
-            self.ask_reason.insert((key.session.clone(), key.id.clone()), why.clone());
-        }
-        let policy = if name == claude_switch_agent::tools::bash::NAME {
-            let label = if session == self.session.id() {
-                self.session.bash_approval_label(&id)
-            } else {
-                self.session.child(session).and_then(|s| s.bash_approval_label(&id))
-            };
-            if let Some(l) = label {
-                self.ask_policy.insert((key.session.clone(), key.id.clone()), l.to_owned());
-            }
-            label
-        } else {
-            None
-        };
+        let offer = asking
+            .as_deref()
+            .map(|s| self.offer(s, &id, &name, &original, reason.as_deref(), policy))
+            .unwrap_or_default();
+        self.note_offer(&key, &offer);
+        self.ask_calls.insert((key.session.clone(), key.id.clone()), (name.clone(), original));
+        let is_command = name == claude_switch_agent::tools::bash::NAME;
         let message = compose_permission_message(policy, reason.as_deref()).or_else(|| {
-            for_session.then(|| {
+            (is_command && offer.card.for_session).then(|| {
                 if claude_switch_agent::tools::bash::outside(&input) {
                     "Auto mode needs your approval to run this command outside the sandbox.".into()
                 } else {
@@ -1187,15 +1246,148 @@ impl Inner {
         self.status.asks.push(Ask::Permission(PermissionAsk {
             key,
             subagent,
-            native_scope,
+            native_scope: offer.card.native_scope,
             action: if name.starts_with(claude_switch_agent::mcp::PREFIX) { name } else { name.to_lowercase() },
             resources,
-            save,
-            for_session,
+            save: offer.card.save,
+            for_session: offer.card.for_session,
+            covers: offer.card.covers,
             message,
             incomplete: false,
         }));
         self.status_changed = true;
+    }
+
+    /// The session that asked: the tab's or one of its subagents'.
+    fn asking_session(&self, session: &str) -> Option<Arc<Session>> {
+        if session == self.session.id() { Some(self.session.clone()) } else { self.session.child(session) }
+    }
+
+    /// What the card of a call offers beside "once", as the session will match it: the same for a
+    /// subagent's call, whose rules and session approvals are the chat's. `reason` and `policy` are
+    /// what the card says. Nothing where a key in the call is masked.
+    fn offer(
+        &self,
+        asking: &Session,
+        id: &str,
+        name: &str,
+        input: &Value,
+        reason: Option<&str>,
+        policy: Option<&str>,
+    ) -> Offer {
+        use claude_switch_agent::command_safety::Shell;
+        use claude_switch_agent::path_policy::WriteFolderKind;
+        use claude_switch_agent::tools::bash;
+        let mut shown = input.clone();
+        self.session.mask_value(&mut shown);
+        if shown != *input {
+            return Offer::default();
+        }
+        let mut offer = Offer::default();
+        let card = &mut offer.card;
+        // A copy: what follows looks at the disk.
+        let rules = asking.rules().read().unwrap().clone();
+        if name == bash::NAME {
+            if input["command"].as_str().is_none() {
+                return offer;
+            }
+            card.for_session = rules.auto;
+            let outside = rules.auto && bash::outside(input);
+            // Tightened into the sandbox since it asked: this command only, and in there.
+            let tightened = outside && policy.is_some_and(|label| !label.contains("outside the sandbox"));
+            if tightened {
+                card.covers.session = Some(SessionCommand::Exact { outside: false });
+            } else if outside {
+                card.covers.cache = asking.refused_folder(id).and_then(|folder| {
+                    use claude_switch_agent::sandbox::caches;
+                    let found = caches::build_caches();
+                    let cache = caches::cache_of(&found, &folder)?;
+                    (!rules.auto_writable.contains(&cache.path)).then(|| cache.path.to_string_lossy().into_owned())
+                });
+                let prefixes = rules.would_save_outside(asking.cwd(), Shell::here(), input);
+                card.covers.session = Some(match prefixes.is_empty() {
+                    true => SessionCommand::Exact { outside: true },
+                    false => SessionCommand::OutsidePrefixes(prefixes.clone()),
+                });
+                if !prefixes.is_empty() {
+                    offer.outside = true;
+                    offer.kinds = prefixes.iter().map(|p| (p.clone(), NativeCommandMatch::Prefix)).collect();
+                    card.native_scope = Some(NativeScope::OutsideShell { prefixes });
+                }
+            } else {
+                card.covers.session = rules.auto.then_some(SessionCommand::Exact { outside: false });
+                offer.kinds = rules.would_save_with_kind(asking.cwd(), Shell::here(), name, input);
+                card.native_scope = (!offer.kinds.is_empty()).then_some(NativeScope::Shell);
+            }
+            card.save = offer.kinds.iter().map(|(p, _)| p.clone()).collect();
+            card.covers.exact =
+                offer.kinds.iter().map(|(p, k)| claude_switch_agent::rules::Rules::matches_exactly(p, *k)).collect();
+            return offer;
+        }
+        match name {
+            _ if name.starts_with(claude_switch_agent::mcp::PREFIX) => {
+                let servers = self.session.mcp();
+                if let Some((server, tool)) =
+                    claude_switch_agent::rules::mcp_call(name, servers.iter().map(|s| s.name.as_str()))
+                {
+                    card.save = vec![format!("{server}/{tool}")];
+                    card.native_scope = Some(NativeScope::Mcp { server: server.into(), tool: tool.into() });
+                }
+            }
+            "WebFetch" => {
+                if let Some(domain) = input["url"].as_str().and_then(claude_switch_agent::rules::web_fetch_domain) {
+                    card.save = vec![domain.clone()];
+                    card.for_session = true;
+                    card.native_scope = Some(NativeScope::WebFetch { domain });
+                }
+            }
+            "WebSearch" => {
+                card.save = vec!["*".into()];
+                card.for_session = true;
+                card.native_scope = Some(NativeScope::WebSearch);
+            }
+            "Write" | "Edit" if reason == Some("Writes outside the working folder.") => {
+                if let Some(folder) =
+                    claude_switch_agent::rules::Rules::would_save_outside_folder(asking.cwd(), input, &rules.private)
+                {
+                    let name = short_folder_name(&folder.path);
+                    let display = match folder.kind {
+                        WriteFolderKind::Folder => name,
+                        WriteFolderKind::Worktree => format!("worktree {name}"),
+                        WriteFolderKind::Repository => format!("repository {name}"),
+                    };
+                    let folder = folder.path.to_string_lossy().into_owned();
+                    card.save = vec![folder.clone()];
+                    card.for_session = true;
+                    card.native_scope = Some(NativeScope::OutsideFolder { folder, display });
+                }
+            }
+            _ => {
+                offer.kinds = rules.would_save_with_kind(asking.cwd(), Shell::here(), name, input);
+                card.save = offer.kinds.iter().map(|(p, _)| p.clone()).collect();
+                card.covers.exact = offer
+                    .kinds
+                    .iter()
+                    .map(|(p, k)| claude_switch_agent::rules::Rules::matches_exactly(p, *k))
+                    .collect();
+            }
+        }
+        offer
+    }
+
+    /// Keeps what "Always" on the card of `key` saves.
+    fn note_offer(&mut self, key: &AskKey, offer: &Offer) {
+        let id = (key.session.clone(), key.id.clone());
+        if offer.outside {
+            self.outside_asks.insert(id.clone());
+        } else {
+            self.outside_asks.remove(&id);
+        }
+        if offer.kinds.is_empty() {
+            self.ask_command_kinds.remove(&id);
+        } else {
+            self.ask_command_kinds.insert(id, offer.kinds.clone());
+        }
     }
 
     /// The Agents panel and the subagents' asks, as the session has them now.
@@ -1270,6 +1462,8 @@ impl Inner {
     }
 
     fn remove_answered(&mut self, session: &str, id: &str) {
+        // The user is here: the cards behind this one come up with their whole time.
+        self.asking_sessions(|s| s.keep_asks(std::time::Instant::now()));
         let n = self.status.answers.processed;
         self.status.answers.succeeded.push_back(n);
         while self.status.answers.succeeded.len() > 64 {
@@ -1286,6 +1480,8 @@ impl Inner {
         self.ask_command_kinds.retain(|(s, i), _| i != id || s != session);
         self.ask_policy.retain(|(s, i), _| i != id || s != session);
         self.ask_reason.retain(|(s, i), _| i != id || s != session);
+        self.ask_calls.retain(|(s, i), _| i != id || s != session);
+        self.outside_asks.retain(|(s, i)| i != id || s != session);
         if session == self.session.id() && !self.session.is_asking() {
             self.start_turn();
         }
@@ -1371,8 +1567,16 @@ impl Inner {
                     return;
                 };
                 // "No, and tell the agent what to do instead": the reason is the call's result.
+                let bash_for_session = decision == Decision::ForSession && card.action == "bash";
+                let non_bash_for_session = decision == Decision::ForSession && card.action != "bash";
+                let cache = card.covers.cache.clone().filter(|_| decision == Decision::AlwaysWide);
                 let answer = match message.filter(|m| !m.trim().is_empty()) {
-                    _ if decision == Decision::ForSession => Answer::ForSession,
+                    _ if cache.is_some() => Answer::Error(format!(
+                        "Not run outside the sandbox. The user allowed commands to write to \"{}\" instead: run the \
+                         command again in the sandbox, without outside_sandbox.",
+                        cache.as_deref().unwrap_or_default()
+                    )),
+                    _ if bash_for_session => Answer::ForSession,
                     _ if decision != Decision::Reject => Answer::Once,
                     Some(reason) => Answer::RejectWith(reason),
                     None => Answer::Reject,
@@ -1381,18 +1585,26 @@ impl Inner {
                     .then(|| self.ask_policy.get(&(key.session.clone(), key.id.clone())).map(String::as_str))
                     .flatten()
                     .or_else(|| (card.action == "bash").then_some(card.message.as_deref()).flatten());
-                let is_outside = self.outside_asks.contains(&key.id);
+                let is_outside = self.outside_asks.contains(&(key.session.clone(), key.id.clone()));
+                let grant = || {
+                    if let Some(folder) = &cache {
+                        self.allow_folder(Path::new(folder));
+                    } else if matches!(decision, Decision::Always | Decision::AlwaysWide) {
+                        self.always(card.clone(), decision == Decision::AlwaysWide, is_outside);
+                    } else if non_bash_for_session {
+                        self.for_session_non_bash(card.clone());
+                    }
+                };
                 let accepted = if key.session == self.session.id() {
-                    self.session.answer_card(&key.id, policy, answer, || {
-                        if matches!(decision, Decision::Always | Decision::AlwaysWide) {
-                            self.always(card.clone(), decision == Decision::AlwaysWide, is_outside);
-                        }
-                    })
+                    self.session.answer_card(&key.id, policy, answer, grant)
                 } else {
-                    self.session.answer_child_card(&key.session, &key.id, policy, answer)
+                    self.session.answer_child_card(&key.session, &key.id, policy, answer, grant)
                 };
                 if accepted {
-                    self.outside_asks.remove(&key.id);
+                    if bash_for_session {
+                        // Cards of the chat and its subagents that this covers go too.
+                        self.meter.rules_changed.store(true, std::sync::atomic::Ordering::Release);
+                    }
                     self.remove_answered(&key.session, &key.id);
                 } else {
                     self.refresh_bash_asks();
@@ -1600,6 +1812,8 @@ impl Inner {
                 }
             }
             Command::RefreshDiff => self.turn_diff(),
+            Command::AsksShown => self.asking_sessions(|s| s.asks_shown(std::time::Instant::now())),
+            Command::KeepAsks => self.asking_sessions(|s| s.keep_asks(std::time::Instant::now())),
             // Nothing to retry, start or refresh.
             _ => {}
         }
@@ -1702,6 +1916,10 @@ impl Inner {
                 self.forms.retain(|k, _| k.session != parent || k.id != id);
                 if self.status.asks.len() != before_asks || self.forms.len() != before_forms {
                     self.status_changed = true;
+                    // Settled without this side (nobody answered in time): the turn goes on.
+                    if self.session.is_running() && !self.session.is_asking() {
+                        self.start_turn();
+                    }
                 }
             }
             Event::Taken(id) => {
@@ -1937,7 +2155,8 @@ impl Inner {
 
     fn refresh_bash_asks(&mut self) {
         let current_rules_version = self.session.rules().version();
-        if current_rules_version != self.rules_version {
+        let rules_changed = current_rules_version != self.rules_version;
+        if rules_changed {
             self.rules_version = current_rules_version;
             if !self.status.asks.is_empty() {
                 self.session.refresh_ask_reasons();
@@ -1956,56 +2175,112 @@ impl Inner {
                 }
             }
         }
-        for ask in &mut self.status.asks {
-            let Ask::Permission(ask) = ask else { continue };
+        for i in 0..self.status.asks.len() {
+            let Ask::Permission(ask) = &self.status.asks[i] else { continue };
             let k = (ask.key.session.clone(), ask.key.id.clone());
-            let label = if ask.key.session == self.session.id() {
-                self.session.bash_approval_label(&ask.key.id)
-            } else {
-                self.session.child(&ask.key.session).and_then(|s| s.bash_approval_label(&ask.key.id))
-            };
-            let fresh_reason = if ask.key.session == self.session.id() {
-                self.session.ask_reason(&ask.key.id)
-            } else {
-                self.session.child(&ask.key.session).and_then(|s| s.ask_reason(&ask.key.id))
-            }
-            .map(|why| self.session.mask_text(&why));
-            let policy_changed = match label {
-                Some(l) => self.ask_policy.get(&k).map(String::as_str) != Some(l),
-                None => self.ask_policy.contains_key(&k),
-            };
+            let Some(asking) = self.asking_session(&k.0) else { continue };
+            let label = asking.bash_approval_label(&k.1);
+            let fresh_reason = asking.ask_reason(&k.1).map(|why| self.session.mask_text(&why));
+            let policy_changed = self.ask_policy.get(&k).map(String::as_str) != label;
             let reason_changed = self.ask_reason.get(&k) != fresh_reason.as_ref();
             let expected = compose_permission_message(label, fresh_reason.as_deref());
             let message_stale =
                 (label.is_some() || fresh_reason.is_some() || reason_changed) && ask.message != expected;
-            if policy_changed || reason_changed || message_stale {
-                if let Some(l) = label
-                    && !l.contains("outside the sandbox")
-                    && self.outside_asks.remove(&ask.key.id)
-                {
-                    ask.save.clear();
-                }
-                match label {
-                    Some(l) => {
-                        self.ask_policy.insert(k.clone(), l.to_owned());
-                    }
-                    None => {
-                        self.ask_policy.remove(&k);
-                    }
-                }
-                match &fresh_reason {
-                    Some(why) => {
-                        self.ask_reason.insert(k, why.clone());
-                    }
-                    None => {
-                        self.ask_reason.remove(&k);
-                    }
-                }
-                ask.message = expected;
-                self.ask_revision += 1;
-                ask.key.revision = self.ask_revision;
-                self.status_changed = true;
+            let stale = policy_changed || reason_changed || message_stale;
+            if !stale && !rules_changed {
+                continue;
             }
+            // What the choices cover follows the rules as they are now: a folder approved
+            // meanwhile, for one, lets more of a script be covered part by part.
+            let offer = self
+                .ask_calls
+                .get(&k)
+                .map(|(name, input)| self.offer(&asking, &k.1, name, input, fresh_reason.as_deref(), label));
+            let choices_changed = offer.as_ref().is_some_and(|offer| {
+                offer.card
+                    != CardChoices {
+                        native_scope: ask.native_scope.clone(),
+                        save: ask.save.clone(),
+                        for_session: ask.for_session,
+                        covers: ask.covers.clone(),
+                    }
+            });
+            if !stale && !choices_changed {
+                continue;
+            }
+            self.ask_revision += 1;
+            let revision = self.ask_revision;
+            let Ask::Permission(ask) = &mut self.status.asks[i] else { continue };
+            ask.key.revision = revision;
+            if stale {
+                ask.message = expected;
+            }
+            if let Some(offer) = offer {
+                let key = ask.key.clone();
+                self.note_offer(&key, &offer);
+                let Ask::Permission(ask) = &mut self.status.asks[i] else { continue };
+                ask.native_scope = offer.card.native_scope;
+                ask.save = offer.card.save;
+                ask.for_session = offer.card.for_session;
+                ask.covers = offer.card.covers;
+            }
+            match label {
+                Some(l) => {
+                    self.ask_policy.insert(k.clone(), l.to_owned());
+                }
+                None => {
+                    self.ask_policy.remove(&k);
+                }
+            }
+            match fresh_reason {
+                Some(why) => {
+                    self.ask_reason.insert(k, why);
+                }
+                None => {
+                    self.ask_reason.remove(&k);
+                }
+            }
+            self.status_changed = true;
+        }
+    }
+
+    /// Runs `f` on each session that has a card up: the tab's and its subagents'.
+    fn asking_sessions(&self, f: impl Fn(&Session)) {
+        let ids: std::collections::BTreeSet<_> = self.status.asks.iter().map(Ask::session).collect();
+        for id in ids {
+            if id == self.session.id() {
+                f(&self.session);
+            } else if let Some(child) = self.session.child(id) {
+                f(&child);
+            }
+        }
+    }
+
+    /// When each card gives up, for the card to say.
+    fn refresh_ask_deadlines(&mut self) {
+        let deadlines: Vec<AskDeadline> = self
+            .status
+            .asks
+            .iter()
+            .filter_map(|ask| {
+                let by = if ask.session() == self.session.id() {
+                    self.session.answer_by(ask.id())
+                } else {
+                    self.session.child(ask.session())?.answer_by(ask.id())
+                }?;
+                Some(AskDeadline {
+                    session: ask.session().to_owned(),
+                    id: ask.id().to_owned(),
+                    at: match by {
+                        claude_switch_agent::AnswerBy::At(at) => Some(at),
+                        claude_switch_agent::AnswerBy::OnceShown => None,
+                    },
+                })
+            })
+            .collect();
+        if self.status.ask_deadlines != deadlines {
+            self.status.ask_deadlines = deadlines;
+            self.status_changed = true;
         }
     }
 
@@ -2090,6 +2365,9 @@ impl Inner {
         for (e, loss) in self.session.drain_turns() {
             self.turn_event(e, loss);
         }
+        if let Some(before) = self.rules_before.lock().unwrap().take() {
+            self.session.rules_changed_by_user(&before);
+        }
         if !self.status.asks.is_empty() && self.meter.rules_changed.swap(false, std::sync::atomic::Ordering::AcqRel) {
             let keys: Vec<_> = self
                 .status
@@ -2112,6 +2390,7 @@ impl Inner {
             }
         }
         self.refresh_bash_asks();
+        self.refresh_ask_deadlines();
         let writer = std::mem::take(&mut *self.meter.writer.lock().unwrap());
         if writer != Default::default() {
             let ctx = &mut self.status.panels.context;
@@ -2241,7 +2520,16 @@ impl Inner {
     fn activity(&mut self) {
         let activity = if self.status.run == RunState::Running {
             let steps = self.running.clone();
-            Activity { writing: steps.is_empty() && !self.live.is_empty(), steps }
+            let mut waits = vec![(None, self.session.silence())];
+            for child in self.session.children() {
+                if matches!(child.state, SubState::Running)
+                    && let Some(session) = self.session.child(&child.id)
+                {
+                    let name = if child.title.is_empty() { child.kind } else { self.session.mask_text(&child.title) };
+                    waits.push((Some(name), session.silence()));
+                }
+            }
+            Activity { writing: steps.is_empty() && !self.live.is_empty(), steps, waits }
         } else {
             Activity::default()
         };
@@ -2785,6 +3073,20 @@ fn files_named(paths: &[PathBuf], cwd: &Path) -> String {
     }
 }
 
+fn short_folder_name(folder: &Path) -> String {
+    let raw = folder
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| folder.to_str().unwrap_or("folder"));
+    if raw.chars().count() > 28 {
+        let cut: String = raw.chars().take(27).collect();
+        format!("{cut}…")
+    } else {
+        raw.to_owned()
+    }
+}
+
 /// The model's questions as the pane's form: one field per question, keyed `q0`, `q1`, ..., each
 /// with its choices and room for the user's own answer.
 fn compose_permission_message(policy: Option<&str>, reason: Option<&str>) -> Option<String> {
@@ -2905,7 +3207,19 @@ fn item(s: &Shown, running: bool) -> Item {
                 pictures: Vec::new(),
                 subagent: None,
                 card,
-                denial: None,
+                denial: result
+                    .as_ref()
+                    .filter(|(_, failed)| *failed)
+                    .and_then(|(text, _)| claude_switch_agent::was_unanswered(text))
+                    .map(|question| {
+                        let reason = if question { "The agent chose by itself." } else { "The call was not made." };
+                        Box::new(claude_switch_core::transcript::Denial {
+                            kind: claude_switch_core::transcript::DenialKind::Unanswered,
+                            before_run: Some(true),
+                            reason: reason.into(),
+                            rule_source: None,
+                        })
+                    }),
             }
         }
     };

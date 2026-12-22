@@ -1,5 +1,6 @@
 //! The pieces of the step list that are Switch's own.
 
+use crate::panics::Held as _;
 use anyhow::Result;
 use async_trait::async_trait;
 use oi_kit_agent::inference::{InferenceRequestPreparer, PreparedInferenceRequest};
@@ -30,7 +31,7 @@ impl InferenceRequestPreparer<Loaded> for Preparer {
         if let Some(conversation) = session.conversation() {
             self.capture.begin(conversation);
         }
-        Ok(session.projected(&self.used.lock().unwrap()))
+        Ok(session.projected(&self.used.held()))
     }
 
     async fn prepare(

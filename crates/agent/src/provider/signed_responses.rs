@@ -2,8 +2,8 @@
 //! (openai/codex 07dbaa63, Apache-2.0). oi-kit supplies the typed request items and SSE decoder.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 
 use crate::chatgpt::{Reservation, Signed, UsageSample};
 use crate::config::{Config, Secret};
+use crate::panics::Mutex;
 
 const SESSION_HEADERS: [&str; 3] = ["session-id", "thread-id", "x-client-request-id"];
 const TURN_STATE: &str = "x-codex-turn-state";

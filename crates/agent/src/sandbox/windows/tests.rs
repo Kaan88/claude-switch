@@ -1951,86 +1951,80 @@ fn inject_sandbox_git_safe_directories_validates_inherited_git_config_count() {
 }
 
 #[test]
-fn network_proxy_is_started_and_wired_only_when_network_is_off() {
+fn the_site_proxy_is_the_only_way_out_and_only_without_the_whole_network() {
     let temp = tempfile::tempdir().unwrap();
     let cwd = temp.path().join("proj");
     std::fs::create_dir_all(&cwd).unwrap();
-    let (roots, _, _, local) = real_clean_profile_roots(temp.path());
-    let base_env = vec![
-        ("TEMP".into(), local.join("Temp").to_string_lossy().into_owned()),
-        ("HTTP_PROXY".into(), "http://stale-proxy:9999".into()),
-        ("NO_PROXY".into(), "*".into()),
-    ];
-    let args = ["cmd.exe".into(), "/d".into(), "/c".into(), "echo ok".into()];
+    let request = |sandbox: &Sandbox| -> (LauncherRequest, Option<Address>) {
+        let mut cmd = Command::new("pwsh.exe");
+        cmd.args(["-Command", "echo ok"]).current_dir(&cwd);
+        let prepared = prepare_command(sandbox, cmd).unwrap();
+        let json = prepared.command.get_envs().find(|(k, _)| *k == REQUEST).unwrap().1.unwrap().to_str().unwrap();
+        (serde_json::from_str(json).unwrap(), prepared.proxy.as_ref().map(|p| p.address().clone()))
+    };
+    let own = ["*.internal.example.com".to_owned()];
 
-    // 1. Network OFF + proxy URL: egress Deny, runtime_config.network_proxy pinned, proxy env vars set.
-    let proxy_url = "http://127.0.0.1:43210";
-    let with_proxy =
-        policy_with_roots_and_proxy(&cwd, false, Some(proxy_url), &args, base_env.clone(), &roots, &[]).unwrap();
-    let net = with_proxy.network.unwrap();
+    // Without a site list, or with the whole network, there is no proxy.
+    for sandbox in [
+        Sandbox::for_folder(&cwd, false),
+        Sandbox::for_folder(&cwd, true),
+        Sandbox::for_folder(&cwd, true).with_sites(&own),
+        Sandbox { sites: Some(own.to_vec()), ..Sandbox::for_folder(&cwd, true) },
+    ] {
+        let (request, proxy) = request(&sandbox);
+        assert!(proxy.is_none() && request.site_proxy.is_none(), "{sandbox:?}");
+        assert!(!request.argv.join(" ").contains(SITE_PROXY));
+    }
+    let limited = Sandbox::for_folder(&cwd, false).with_sites(&own);
+    let (first, address) = request(&limited);
+    let address = address.expect("a site list needs the proxy");
+    assert!(first.site_proxy.as_ref() == Some(&address), "the launcher has this command's proxy");
+    assert!(request(&limited).1.unwrap() != address, "each command has a proxy of its own");
+    let script = first.argv.last().unwrap();
+    assert!(script.contains(PS_SITE_PROXY) && script.ends_with("echo ok"), "{script}");
+    assert!(!script.contains(&address.url()), "the secret is in no command line");
+    let bad = Sandbox::for_folder(&cwd, false).with_sites(&["https://bad.example.com".into()]);
+    let mut cmd = Command::new("pwsh.exe");
+    cmd.args(["-Command", "echo ok"]).current_dir(&cwd);
+    assert!(prepare_command(&bad, cmd).is_err());
+
+    // What Windows is asked for.
+    let env = || {
+        vec![
+            ("TEMP".into(), std::env::temp_dir().to_string_lossy().into_owned()),
+            ("switch_site_proxy".into(), "http://stale:1".into()),
+            ("cargo_http_check_revoke".into(), "true".into()),
+        ]
+    };
+    let build = |network, proxy: Option<&Address>| {
+        build_container_request(&cwd, network, proxy, &first.argv, env(), Vec::new(), Vec::new())
+    };
+    let made = build(false, Some(&address)).unwrap();
+    let net = made.network.unwrap();
     let egress = net.egress.unwrap();
     assert_eq!(egress.default, Some(NetworkAction::Deny));
     assert!(egress.allow.is_none() && egress.deny.is_none());
-    let ingress = net.ingress.unwrap();
-    assert_eq!(ingress.default, Some(NetworkAction::Allow));
-    assert_eq!(ingress.host_loopback, Some(NetworkAction::Allow));
-    assert_eq!(net.runtime_config.unwrap().network_proxy.as_deref(), Some(proxy_url));
-    let env = with_proxy.environment.unwrap();
-    assert!(!env.iter().any(|(_, v)| v.contains("stale-proxy") || v == "*"));
-    for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
-        assert!(env.iter().any(|(k, v)| k == key && v == proxy_url), "missing {key}");
+    let endpoint = net.runtime_config.unwrap().network_proxy.unwrap();
+    assert_eq!(endpoint, format!("http://127.0.0.1:{}", address.port()), "without the secret");
+    let env_of = |env: &[(String, String)], name: &str| -> Vec<String> {
+        env.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone()).collect()
+    };
+    let env = made.environment.unwrap();
+    assert_eq!(env_of(&env, SITE_PROXY), [address.url()]);
+    assert_eq!(env_of(&env, "CARGO_HTTP_CHECK_REVOKE"), ["false"]);
+    let last = env_of(&env, "GIT_CONFIG_COUNT")[0].parse::<usize>().unwrap() - 1;
+    assert_eq!(env_of(&env, &format!("GIT_CONFIG_KEY_{last}")), ["http.schannelCheckRevoke"]);
+    assert_eq!(env_of(&env, &format!("GIT_CONFIG_VALUE_{last}")), ["false"]);
+
+    for (network, action) in [(false, NetworkAction::Deny), (true, NetworkAction::Allow)] {
+        let made = build(network, None).unwrap();
+        let net = made.network.unwrap();
+        assert!(net.runtime_config.is_none());
+        assert_eq!(net.egress.unwrap().default, Some(action));
+        let ingress = net.ingress.unwrap();
+        assert_eq!((ingress.default, ingress.host_loopback), (Some(action), Some(action)));
+        let env = made.environment.unwrap();
+        assert!(!env.iter().any(|(_, v)| *v == address.url() || v == "http.schannelCheckRevoke"));
     }
-    for key in ["NO_PROXY", "no_proxy"] {
-        assert!(env.iter().any(|(k, v)| k == key && v.is_empty()), "missing empty {key}");
-    }
-
-    // 2. Network ON: no proxy, no runtime_config, no injected proxy env vars.
-    let clean_env = vec![("TEMP".into(), local.join("Temp").to_string_lossy().into_owned())];
-    let full_net = policy_with_roots_and_proxy(&cwd, true, None, &args, clean_env, &roots, &[]).unwrap();
-    let net_on = full_net.network.unwrap();
-    assert_eq!(net_on.egress.unwrap().default, Some(NetworkAction::Allow));
-    assert!(net_on.runtime_config.is_none());
-    let env_on = full_net.environment.unwrap();
-    for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] {
-        assert!(!env_on.iter().any(|(k, _)| k.eq_ignore_ascii_case(key)), "unexpected {key} when network is on");
-    }
-
-    // 3. Invalid combinations refused.
-    assert!(policy_with_roots_and_proxy(&cwd, true, Some(proxy_url), &args, vec![], &roots, &[]).is_err());
-    assert!(
-        policy_with_roots_and_proxy(&cwd, false, Some("http://10.0.0.1:8080"), &args, vec![], &roots, &[]).is_err()
-    );
-
-    // 4. `prepare_command` starts a live proxy ONLY when `network` is false, and rejects bad extra sites.
-    let mut cmd_off = Command::new("cmd.exe");
-    cmd_off.args(["/d", "/c", "echo ok"]).current_dir(&cwd);
-    let sb_off = Sandbox::for_folder(&cwd, false).with_extra_sites(&["*.internal.example.com".into()]);
-    let prepared_off = prepare_command(&sb_off, cmd_off).unwrap();
-    let guard = prepared_off.proxy.as_ref().expect("network=false must start proxy");
-    let expected_url = guard.url();
-    let req_json = prepared_off
-        .command
-        .get_envs()
-        .find_map(|(k, v)| (k == REQUEST).then(|| v.unwrap().to_str().unwrap().to_owned()))
-        .unwrap();
-    let parsed_off: LauncherRequest = serde_json::from_str(&req_json).unwrap();
-    assert_eq!(parsed_off.proxy_url.as_deref(), Some(expected_url.as_str()));
-    drop(prepared_off);
-
-    let mut cmd_on = Command::new("cmd.exe");
-    cmd_on.args(["/d", "/c", "echo ok"]).current_dir(&cwd);
-    let prepared_on = prepare_command(&Sandbox::for_folder(&cwd, true), cmd_on).unwrap();
-    assert!(prepared_on.proxy.is_none(), "network=true must not start a proxy");
-    let req_on_json = prepared_on
-        .command
-        .get_envs()
-        .find_map(|(k, v)| (k == REQUEST).then(|| v.unwrap().to_str().unwrap().to_owned()))
-        .unwrap();
-    let parsed_on: LauncherRequest = serde_json::from_str(&req_on_json).unwrap();
-    assert_eq!(parsed_on.proxy_url, None);
-
-    let mut cmd_bad = Command::new("cmd.exe");
-    cmd_bad.args(["/d", "/c", "echo ok"]).current_dir(&cwd);
-    let sb_bad = Sandbox::for_folder(&cwd, false).with_extra_sites(&["https://bad.example.com".into()]);
-    assert!(prepare_command(&sb_bad, cmd_bad).is_err());
+    assert!(build(true, Some(&address)).is_err());
 }

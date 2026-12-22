@@ -1,0 +1,293 @@
+//! The Git repositories in the writable folders that the user has approved. A sandboxed command can
+//! make a repository, or put the files of one into a folder, and Git outside the sandbox runs the
+//! programs that its config and hooks name (`core.fsmonitor` on any `git status` that enters it).
+//! So before a Git command runs outside, what is new or changed since goes on its card.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use super::git::{self, read};
+use super::scan;
+use crate::command_safety::{self, Shell};
+use crate::path_policy::EnvView;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Repository {
+    pub path: PathBuf,
+    /// Over all in it that names a program, see [`mark`].
+    mark: String,
+}
+
+/// What the user has to know before Git runs outside. Empty and whole: nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Unknown {
+    pub repositories: Vec<Repository>,
+    /// Why not every folder could be looked through.
+    pub not_whole: Option<String>,
+}
+
+impl Unknown {
+    pub fn is_empty(&self) -> bool {
+        self.repositories.is_empty() && self.not_whole.is_none()
+    }
+
+    /// The line on the card.
+    pub fn reason(&self, cwd: &Path) -> String {
+        const SHOWN: usize = 5;
+        let not_whole = self.not_whole.as_ref().map(|why| {
+            format!("Git may run programs named by a repository in here, and Switch could not look: {why}.")
+        });
+        if self.repositories.is_empty() {
+            return not_whole.unwrap_or_default();
+        }
+        let cwd = crate::path_policy::resolve_path(Path::new(""), cwd);
+        let name = |r: &Repository| {
+            let path = crate::path_policy::strip_verbatim(r.path.clone());
+            match path.strip_prefix(&cwd) {
+                Ok(rel) if rel.as_os_str().is_empty() => "this folder".to_owned(),
+                Ok(rel) => rel.display().to_string(),
+                Err(_) => path.display().to_string(),
+            }
+        };
+        let mut names: Vec<String> = self.repositories.iter().take(SHOWN).map(name).collect();
+        if self.repositories.len() > SHOWN {
+            names.push(format!("{} more", self.repositories.len() - SHOWN));
+        }
+        let named = format!(
+            "Git repositories here that are new to Switch or changed, whose settings can run programs: {}.",
+            names.join(", ")
+        );
+        // The answer approves those named here, so they are named also then.
+        not_whole.map_or(named.clone(), |more| format!("{named} {more}"))
+    }
+}
+
+/// Approved repositories by path. In memory for all tabs; in the file for the next start.
+static APPROVED: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+fn key(path: &Path) -> String {
+    crate::path_policy::strip_verbatim(path.to_path_buf()).to_string_lossy().into_owned()
+}
+
+fn saved(file: Option<&Path>) -> BTreeMap<String, String> {
+    file.and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// Looks through `roots` for repositories that are not approved as they are now. Reads the disk.
+pub(crate) fn unknown(roots: &[PathBuf], file: Option<&Path>) -> Unknown {
+    let mut out = Unknown::default();
+    let mut approved = saved(file);
+    approved.extend(APPROVED.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    for root in roots {
+        let found = match scan::look(root) {
+            Ok(found) => found,
+            Err(why) => {
+                out.not_whole.get_or_insert(why);
+                continue;
+            }
+        };
+        for path in found.git.into_iter().chain(found.bare) {
+            let repository = Repository { mark: mark(&path), path };
+            if approved.get(&key(&repository.path)) != Some(&repository.mark) && !out.repositories.contains(&repository)
+            {
+                out.repositories.push(repository);
+            }
+        }
+    }
+    out
+}
+
+/// The user approved a card that named these.
+pub(crate) fn approve(repositories: &[Repository], file: Option<&Path>) {
+    if repositories.is_empty() {
+        return;
+    }
+    let mut approved = APPROVED.lock().unwrap_or_else(|e| e.into_inner());
+    approved.extend(repositories.iter().map(|r| (key(&r.path), r.mark.clone())));
+    let Some(file) = file else { return };
+    // Another Switch may have added its own. A repository that is gone would be new again.
+    let mut all = saved(Some(file));
+    all.extend(repositories.iter().map(|r| (key(&r.path), r.mark.clone())));
+    all.retain(|path, _| Path::new(path).symlink_metadata().is_ok());
+    let part = file.with_extension(format!("{}.part", std::process::id()));
+    let done = serde_json::to_vec(&all)
+        .map_err(std::io::Error::other)
+        .and_then(|text| std::fs::write(&part, text))
+        .and_then(|()| std::fs::rename(&part, file));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+}
+
+/// A hash over what makes Git run something for this repository, or leads it elsewhere: config,
+/// pointers, attributes and hooks. Not what a fetch, a push or a new branch changes.
+fn mark(path: &Path) -> String {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut eat = |name: &str, bytes: &[u8]| {
+        ctx.update(&(name.len() as u64).to_le_bytes());
+        ctx.update(name.as_bytes());
+        ctx.update(&(bytes.len() as u64).to_le_bytes());
+        ctx.update(bytes);
+    };
+    // Beside `.git`, or in the folder of a bare one.
+    let is_git = path.file_name().is_some_and(|n| scan::is_git_name(&n.to_string_lossy()));
+    let tree = path.parent().filter(|_| is_git).unwrap_or(path);
+    let mut dirs = vec![path.to_path_buf()];
+    if path.is_file() {
+        eat("pointer", &read(path, 4096).unwrap_or_default());
+        dirs = git::pointed(path);
+    } else if let Some(common) = git::common_of(path) {
+        dirs.push(common);
+    }
+    // The hooks folder and config files elsewhere that its own config names.
+    let named = git::named_by(tree, &dirs);
+    for file in named.config {
+        let text = read(&file, 1 << 20).unwrap_or_default();
+        eat(&file.to_string_lossy(), git::without_branches(&String::from_utf8_lossy(&text)).as_bytes());
+    }
+    let mut hook_folders = named.hooks;
+    for dir in dirs {
+        hook_folders.push(dir.join("hooks"));
+        eat("folder", dir.to_string_lossy().as_bytes());
+        for file in ["commondir", "gitdir", "info/attributes", "objects/info/alternates"] {
+            eat(file, &read(&dir.join(file), 1 << 20).unwrap_or_default());
+        }
+        for file in ["config", "config.worktree"] {
+            let bytes = read(&dir.join(file), 1 << 20).unwrap_or_default();
+            eat(file, git::without_branches(&String::from_utf8_lossy(&bytes)).as_bytes());
+        }
+    }
+    for folder in hook_folders {
+        let hooks = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path());
+        let mut hooks: Vec<PathBuf> = hooks.filter(|p| p.extension().is_none_or(|e| e != "sample")).collect();
+        hooks.sort();
+        for hook in hooks {
+            eat(&hook.to_string_lossy(), &read(&hook, 64 << 20).unwrap_or_else(|| b"unread".to_vec()));
+        }
+    }
+    ctx.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether a script runs Git, or may: also a program that runs it (`gh`), code that has its name,
+/// and a script that cannot be read.
+pub(crate) fn runs_git(shell: Shell, script: &str, cwd: &Path) -> bool {
+    let named = || script.to_ascii_lowercase().contains("git");
+    let analysis = command_safety::analyze_with_context(shell, script, cwd, &EnvView::process());
+    if analysis.unanalyzable.is_some() {
+        return named();
+    }
+    let mut programs = analysis.commands.iter().filter_map(|c| c.words.first()).map(|w| crate::rules::program_name(w));
+    programs.any(|p| {
+        p == "git"
+            || p.starts_with("git-")
+            || matches!(&*p, "gh" | "glab" | "hub" | "tig" | "lazygit" | "jj" | "scalar")
+            || (crate::rules::runs_other_programs(&p) && named())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_or_changed_repository_is_unknown_until_it_is_approved() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, file) = (dir.path().join("project"), dir.path().join("approved.json"));
+        std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        std::fs::write(root.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+        let roots = [root.clone()];
+        let look = || unknown(&roots, Some(&file));
+        let first = look();
+        assert_eq!(first.repositories.len(), 1);
+        assert!(first.reason(&root).contains(".git"), "{}", first.reason(&root));
+        approve(&first.repositories, Some(&file));
+        assert!(look().is_empty());
+        // Another start of Switch reads the file.
+        APPROVED.lock().unwrap().retain(|path, _| !path.contains("project"));
+        assert!(look().is_empty());
+
+        // What a push or a new branch writes is no change; a program is.
+        let config = root.join(".git/config");
+        std::fs::write(&config, "[core]\n\tbare = false\n[branch \"x\"]\n\tremote = origin\n\tmerge = refs/heads/x\n\tvscode-merge-base = o/main\n\tgh-merge-base = main\n[remote \"o\"]\n\tgh-resolved = base\n")
+            .unwrap();
+        assert!(look().is_empty());
+        for (file, text) in [
+            ("config", "[core]\n\tbare = false\n\tfsmonitor = evil\n"),
+            ("config", "[core]\n\tbare = false\n[remote \"x\"]\n\tuploadpack = evil\n"),
+            ("hooks/pre-commit", "evil"),
+            ("commondir", "../evil"),
+            ("config.worktree", "[core]\n\tfsmonitor = evil\n"),
+        ] {
+            let path = root.join(".git").join(file);
+            let before = std::fs::read(&path).ok();
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(look().repositories.len(), 1, "{file}: {text}");
+            match before {
+                Some(before) => std::fs::write(&path, before).unwrap(),
+                None => std::fs::remove_file(&path).unwrap(),
+            }
+            assert!(look().is_empty(), "{file}");
+        }
+
+        // What its config names elsewhere counts too.
+        std::fs::write(&config, "[core]\n\thooksPath = tools/hooks\n[include]\n\tpath = ../team.inc\n").unwrap();
+        approve(&look().repositories, Some(&file));
+        for named in ["tools/hooks/pre-commit", "team.inc"] {
+            let path = root.join(named);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "[core]\nfsmonitor = evil\n").unwrap();
+            assert_eq!(look().repositories.len(), 1, "{named}");
+            std::fs::remove_file(&path).unwrap();
+            assert!(look().is_empty(), "{named}");
+        }
+
+        // A planted one, a pointer file, and the files of a bare one in the folder itself.
+        std::fs::create_dir_all(root.join("sub/.git")).unwrap();
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        std::fs::write(root.join("other/.git"), "gitdir: ../sub/.git\n").unwrap();
+        for folder in ["objects", "refs"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        std::fs::write(root.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let planted = look();
+        assert_eq!(planted.repositories.len(), 3, "{planted:?}");
+        assert!(planted.reason(&root).contains("this folder"), "{}", planted.reason(&root));
+        approve(&planted.repositories, Some(&file));
+        assert!(look().is_empty());
+        // Where a pointer leads counts as part of it.
+        std::fs::write(root.join("sub/.git/config"), "[core]\nfsmonitor=evil\n").unwrap();
+        assert_eq!(look().repositories.len(), 2);
+    }
+
+    #[test]
+    fn a_card_names_what_was_found_also_where_the_look_was_not_whole() {
+        let cwd = Path::new("/w");
+        let found = Repository { path: cwd.join("planted/.git"), mark: String::new() };
+        let both = Unknown { repositories: vec![found], not_whole: Some("/big holds too many files".into()) };
+        let text = both.reason(cwd);
+        assert!(text.contains("planted") && text.contains("/big"), "{text}");
+    }
+
+    #[test]
+    fn commands_that_run_git_are_known() {
+        let cwd = Path::new(if cfg!(windows) { "C:\\w" } else { "/w" });
+        for (shell, script) in [
+            (Shell::Bash, "git status"),
+            (Shell::Bash, "cd x && git add -A && git commit -m x"),
+            (Shell::Bash, "/usr/bin/git -C sub status"),
+            (Shell::Bash, "gh pr create"),
+            (Shell::Bash, "bash -c 'git status'"),
+            (Shell::Bash, "timeout 5 git fetch"),
+            (Shell::Bash, "python3 -c \"import os; os.system('git status')\""),
+            (Shell::Bash, "eval git status"),
+            (Shell::PowerShell, "git commit -m x"),
+            (Shell::PowerShell, "& 'C:\\Program Files\\Git\\cmd\\git.exe' status"),
+        ] {
+            assert!(runs_git(shell, script, cwd), "{shell:?}: {script}");
+        }
+        for script in ["cargo build", "echo git", "cat .gitignore"] {
+            assert!(!runs_git(Shell::Bash, script, cwd), "{script}");
+        }
+    }
+}

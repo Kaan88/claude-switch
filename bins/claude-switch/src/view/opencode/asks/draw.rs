@@ -260,26 +260,16 @@ impl Asks {
         row_top += prompt_layout.height().ceil() + 8.0;
 
         // Permission choices list.
-        let list_h: f32 = choices.rows.iter().map(|(_, _, m)| m.row_h).sum();
+        let list_h: f32 = choices.rows.iter().map(|r| r.metrics.row_h).sum();
         let list_rect = Rect::new(x, origin + row_top, w, list_h);
         let edge = look::edge(pal);
         p.frame(list_rect, 10.0, pal.page, edge);
 
-        let has_always = !perm.save.is_empty();
-        for (i, (label, desc, m)) in choices.rows.iter().enumerate() {
+        for (i, choice) in choices.rows.iter().enumerate() {
+            let (label, desc, m) = (&choice.label, &choice.desc, choice.metrics);
+            let (hit, focus_id) = (choice.hit, choice.focus);
             let row_y = origin + row_top;
             let row = Rect::new(x, row_y, w, m.row_h);
-            let (hit, focus_id) = match i {
-                0 => (Hit::AllowOnce, FocusTarget::AllowOnce),
-                1 if perm.for_session => (Hit::AllowForSession, FocusTarget::AllowForSession),
-                i if has_always && i == 1 + usize::from(perm.for_session) => {
-                    (Hit::AlwaysAllow, FocusTarget::AlwaysAllow)
-                }
-                i if has_always && perm.native_scope.is_some() && i == 2 + usize::from(perm.for_session) => {
-                    (Hit::AlwaysWide, FocusTarget::AlwaysWide)
-                }
-                _ => (Hit::Reject, FocusTarget::Reject),
-            };
             let label_fits = layout::text_layout(label, pal, pal.text, scale, choice_w, CHOICE_SIZE, true).width()
                 <= (w - 28.0).max(0.0);
             // When the action and scope cannot fit together, give the

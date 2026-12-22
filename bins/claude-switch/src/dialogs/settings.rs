@@ -1373,7 +1373,8 @@ mod tests {
                     })
                     .filter(|id| shows_auto_tab || *id != native_page::AUTO_TAB)
                     .filter(|id| {
-                        shows_auto_writable
+                        shows_auto_writable && claude_switch_agent::sandbox::SITE_LIST
+                            || shows_auto_writable && *id == native_page::AUTO_WRITABLE_ADD
                             || ![
                                 native_page::AUTO_WRITABLE_ADD,
                                 native_page::AUTO_EXTRA_SITE_INPUT,
@@ -1401,7 +1402,8 @@ mod tests {
                 .copied()
                 .filter(|id| has_tab || *id != native_page::AUTO_TAB)
                 .filter(|id| {
-                    has_add
+                    has_add && claude_switch_agent::sandbox::SITE_LIST
+                        || has_add && *id == native_page::AUTO_WRITABLE_ADD
                         || ![
                             native_page::AUTO_WRITABLE_ADD,
                             native_page::AUTO_EXTRA_SITE_INPUT,

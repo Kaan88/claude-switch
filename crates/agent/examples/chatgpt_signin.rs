@@ -309,7 +309,7 @@ fn cache_turns(
     }
     let mut config = config.clone();
     config.system_prompt = system_prompt(&folder.path) + &sample();
-    config.effort = Effort::Low;
+    config.effort = Some(Effort::Low);
     config.cwd = folder.path.clone();
     config.claude_home = None;
     config.tools_only = Some(vec!["Read".into()]);
