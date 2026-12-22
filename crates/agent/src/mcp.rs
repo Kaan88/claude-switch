@@ -21,7 +21,7 @@ use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
-use crate::tools::bash::tree::Tree;
+use crate::tools::bash::{Pipes, tree::Tree};
 use crate::tools::shells::{CALL_MOVED_LIMIT, MOVED, Shells, WILL_HEAR};
 
 /// The prefix of every MCP tool's name.
@@ -555,6 +555,35 @@ fn embedded_pictures(result: &mut CallToolResult) {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+async fn start(command: std::process::Command) -> std::io::Result<(ReapedTree, Pipes)> {
+    Tree::spawn(command, false).map(|(tree, pipes)| (ReapedTree::new(tree), pipes))
+}
+
+/// Starts a server on the one thread that starts them all and never ends: the system ties the
+/// death signal `transport` asks for to the thread, not to the process.
+#[cfg(target_os = "linux")]
+async fn start(command: std::process::Command) -> std::io::Result<(ReapedTree, Pipes)> {
+    use std::sync::mpsc;
+    use tokio::sync::oneshot;
+    type Start = (std::process::Command, oneshot::Sender<std::io::Result<(ReapedTree, Pipes)>>);
+    static STARTER: std::sync::OnceLock<mpsc::Sender<Start>> = std::sync::OnceLock::new();
+    let starter = STARTER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Start>();
+        let _ = std::thread::Builder::new().name("mcp-start".into()).spawn(move || {
+            for (command, answer) in rx {
+                // Nobody waits any more (the start took too long): the server ends as it is dropped.
+                let _ = answer.send(Tree::spawn(command, false).map(|(tree, pipes)| (ReapedTree::new(tree), pipes)));
+            }
+        });
+        tx
+    });
+    let (answer, started) = oneshot::channel();
+    let gone = || std::io::Error::other("the thread that starts MCP servers is not running");
+    starter.send((command, answer)).map_err(|_| gone())?;
+    started.await.map_err(|_| gone())?
+}
+
 async fn transport(
     spec: &ServerSpec,
     cwd: &std::path::Path,
@@ -576,7 +605,9 @@ async fn transport(
     command.envs(env);
     #[cfg(target_os = "linux")]
     // SAFETY: one system call between the fork and the program. It asks for SIGTERM when the thread
-    // that starts the server ends, which is one of the runtime's workers: they last as the process.
+    // that starts the server ends, so that is one that lasts as long as the process (`start`):
+    // a worker of the runtime may end earlier (`runtime::waiting`). It is what ends the servers of
+    // a window that was killed: `orphans` is on in the headless binary only.
     unsafe {
         use std::os::unix::process::CommandExt as _;
         command.pre_exec(|| {
@@ -586,15 +617,14 @@ async fn transport(
     }
     // Started here, not by oi-kit, so that one owner holds the process from its start to its end
     // also when it fails to answer or dies early.
-    let (process, pipes) = Tree::spawn(command, false).map_err(|e| e.to_string())?;
-    let process = ReapedTree::new(process);
+    let (process, pipes) = start(command).await.map_err(|e| e.to_string())?;
     let (Some(stdin), Some(stdout), Some(stderr)) = (pipes.stdin, pipes.stdout, pipes.stderr) else {
         return Err("its pipes could not be opened".into());
     };
     let said = last_words(stderr);
-    let pipes = || -> std::io::Result<_> {
-        Ok((tokio::process::ChildStdout::from_std(stdout)?, tokio::process::ChildStdin::from_std(stdin)?))
-    };
+    // A write uses a blocking thread only while it is under way; the read never ends before the
+    // server does (`output`).
+    let pipes = || -> std::io::Result<_> { Ok((output(stdout)?, tokio::process::ChildStdin::from_std(stdin)?)) };
     let pipes = pipes().map_err(|e| e.to_string())?;
     let ctx = ConnectContext {
         // Beyond every limit of ours: a call in the background may go on that long.
@@ -677,6 +707,53 @@ fn ordered(tool: &mut Tool) {
     if let Some(meta) = &mut tool.meta {
         meta.0 = in_key_order(std::mem::take(&mut meta.0));
     }
+}
+
+#[cfg(not(windows))]
+fn output(stdout: std::process::ChildStdout) -> std::io::Result<tokio::process::ChildStdout> {
+    tokio::process::ChildStdout::from_std(stdout)
+}
+
+/// How many threads read a server's output now.
+#[cfg(windows)]
+#[doc(hidden)]
+pub static READERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A server's output, read on a thread of its own. On Windows tokio reads a child's pipe on one of
+/// the runtime's blocking threads and holds it until the server writes something, so the idle
+/// servers of a few tabs would take the threads that every chat's tools run on. The thread ends
+/// when the server does, which `Connection` sees to, or when nobody reads any more.
+#[cfg(windows)]
+fn output(mut stdout: std::process::ChildStdout) -> std::io::Result<tokio::io::DuplexStream> {
+    use std::io::Read as _;
+    use tokio::io::AsyncWriteExt as _;
+    struct Reading;
+    impl Drop for Reading {
+        fn drop(&mut self) {
+            READERS.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    let (mut out, read) = tokio::io::duplex(64 * 1024);
+    let rt = tokio::runtime::Handle::current();
+    READERS.fetch_add(1, Ordering::Relaxed);
+    let reading = Reading;
+    std::thread::Builder::new().name("mcp-output".into()).spawn(move || {
+        let _reading = reading;
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if rt.block_on(out.write_all(&buf[..n])).is_err() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    })?;
+    Ok(read)
 }
 
 /// Reads a server's stderr to its end, so that it never waits for a reader, and gives the last of it.

@@ -214,7 +214,7 @@ impl Inner {
     /// notice checks or other readers of `self.keys`.
     fn load_and_protect_key(&self) -> Result<Secret, String> {
         let key = match &self.key_loader {
-            Some(load) => load()?,
+            Some(load) => crate::runtime::waiting(|| load())?,
             None => self.config.api_key.clone(),
         };
         if !Redactor::can_hide(&key) {

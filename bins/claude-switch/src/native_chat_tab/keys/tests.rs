@@ -766,6 +766,55 @@ fn discovering_a_key_on_reopen_or_switch_rewrites_the_saved_goal() {
     }
 }
 
+/// A goal that names a key used from now on, whose masked text cannot be saved at first: another
+/// window holds the lock. The save is tried again for as long as it fails.
+#[test]
+fn a_goals_key_leaves_the_disk_once_a_refused_save_goes_through() {
+    use claude_switch_core::marks::Marks;
+    let mut f = fixture("goal-refused", ".", ".");
+    let session = f.st.tabs.get(f.id).unwrap().native.clone().unwrap().session;
+    f.st.marks.set_native_goal(&session, &format!("Check {KA2}"));
+    assert!(f.st.save_marks());
+    let roots = f.roots.clone();
+    let saved = || Marks::load(&roots).unwrap().goal(&session).unwrap().to_owned();
+    let lock = roots.config_file().with_file_name("marks.json.lock");
+    let other = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock).unwrap();
+    other.lock().unwrap();
+    apply(&mut f, Change::ReplacedKey);
+    assert!(saved().contains(KA2), "the save was refused");
+    for n in 0..crate::session_marks::MARKS_RETRIES + 3 {
+        assert!(f.st.marks_flush_at.is_some(), "try {n} is followed by another");
+        f.st.check_native_points(Instant::now());
+        f.st.save_marks_soon();
+        f.st.drain_marks();
+        assert!(saved().contains(KA2));
+    }
+    drop(other);
+    // The timer's save.
+    assert!(f.st.marks_flush_at.is_some());
+    f.st.save_marks_soon();
+    f.st.drain_marks();
+    assert_eq!(saved(), "Check [key removed]");
+    assert!(f.st.marks_flush_at.is_none());
+}
+
+/// Another window wrote the same goal meanwhile: the refused save takes that window's text, with
+/// the key in it, into this one's marks, and the next look masks it there.
+#[test]
+fn a_goals_key_brought_back_by_another_window_is_masked_again() {
+    use claude_switch_core::marks::Marks;
+    let mut f = fixture("goal-conflict", ".", ".");
+    let session = f.st.tabs.get(f.id).unwrap().native.clone().unwrap().session;
+    f.st.marks.set_native_goal(&session, &format!("Check {KA2}"));
+    assert!(f.st.save_marks());
+    let mut other = Marks::load(&f.roots).unwrap();
+    other.set_native_goal(&session, &format!("Check {KA2} twice"));
+    other.save(&f.roots).unwrap();
+    apply(&mut f, Change::ReplacedKey);
+    f.st.check_native_points(Instant::now());
+    assert_eq!(Marks::load(&f.roots).unwrap().goal(&session), Some("Check [key removed] twice"));
+}
+
 #[test]
 fn delayed_switch_holds_submissions_for_the_selected_endpoint() {
     use super::super::{

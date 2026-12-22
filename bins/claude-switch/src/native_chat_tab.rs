@@ -3854,7 +3854,8 @@ impl AppState {
     /// native goal ring state onto each tab for the tab strip.
     fn mask_native_goals(&mut self) {
         let mut save = false;
-        for (&id, live) in &mut self.native_lives {
+        let mut masked_at = Vec::new();
+        for (&id, live) in &self.native_lives {
             let ring = live.meter.goal.lock().unwrap().as_ref().map(|g| g.active);
             if let Some(tab) = self.tabs.get_mut(id) {
                 tab.native_goal_ring = ring;
@@ -3864,7 +3865,7 @@ impl AppState {
             if live.goal_revision == Some(revision) {
                 continue;
             }
-            live.goal_revision = Some(revision);
+            masked_at.push((id, revision));
             if let Some(text) = self.marks.goal(session.id())
                 && let std::borrow::Cow::Owned(masked) = session.masked(text)
             {
@@ -3872,7 +3873,20 @@ impl AppState {
             }
         }
         if save && !self.marks_read_only {
+            // A save already under way does not have the masked text: it must not count as this one.
+            self.drain_marks();
+            self.marks_hold_key = true;
+            self.marks_retries = crate::session_marks::MARKS_RETRIES + 1;
             self.save_marks();
+        }
+        // Until the masked text is on disk the goals are looked at again: a save refused because
+        // another window wrote the same goal brings that window's text back into these marks.
+        if !self.marks_hold_key {
+            for (id, revision) in masked_at {
+                if let Some(live) = self.native_lives.get_mut(&id) {
+                    live.goal_revision = Some(revision);
+                }
+            }
         }
     }
 
@@ -5047,6 +5061,7 @@ impl AppState {
             let _ = self.marks.set_handover_from(&dest_id, &old_title);
             let _ = self.marks.set_parent(&dest_id, &old_session_id);
             let _ = self.marks.set_handed_over_to(&old_session_id, &dest_id);
+            self.marks_retries = crate::session_marks::MARKS_RETRIES + 1;
             self.save_marks();
         }
         self.compact.pending_native_handovers.insert(
