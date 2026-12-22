@@ -111,6 +111,22 @@ Updated 2026-12-22. Read `DESIGN.md` first. Line numbers under "Open" are those 
   - Delete the session once its answer is read, and also after a failure, a timeout or a cancel.
   - Clear out what a crash left behind: only sessions Switch made itself (its title and its `cs-` agent), older than a day.
 
+- **A native tab's compaction summary loses IDs, branches and commits** (found 2026-12-22 in the owner's coordinator chat). To
+  see it: let a long native chat with background jobs, worktrees and subagents compact, then read the summary. After six
+  compactions that chat's summary said "IDs, worktrees, branches, and commit hashes are unknown", though the chat had them.
+  Probable cause, not proven: `crates/core/src/compact.rs` gives an outside writer only answers and fixed tool categories
+  (`Work::consented`), and asks for about 700 characters a section. To do: have Switch add these facts itself, from its own
+  records and after the writer's text: running background commands and subagents with their IDs, and the worktrees, branches
+  and commits last used. Redact them as the rest is, and keep what an outside writer is sent unchanged.
+
+- **A subagent on a model with no known context window is compacted at 32,000 tokens** (seen 2026-12-22). Two subagents on
+  `claude-opus-5-5-high`, which the gateway's saved model list does not have, compacted twice each within 30 seconds of their
+  start, got nearly empty summaries ("Goal: unknown") and wrote nothing after the second. Cause: `effective_window`
+  (`crates/agent/src/config.rs`) assumes 64,000, and `running_point` (`compaction/running.rs`) keeps half of that free, while
+  the instructions and tools alone took 30,692. To see it: start a subagent on a model name missing from the endpoint's list. To
+  do: find the window by the model's base name without its effort, else from the catalogue; say so when it stays unknown; and
+  never compact when the fixed part leaves almost nothing to win.
+
 ### Asked for by the owner
 
 - **Opening a session in another account should just work, without the question about copying the chat** (owner,
