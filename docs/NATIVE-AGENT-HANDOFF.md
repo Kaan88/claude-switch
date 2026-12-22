@@ -30,7 +30,7 @@ checking that no open branch has it. Ask me before any decision the roadmap leav
 - **Merged into `main`:** M1 to M5, M6's sandbox on Linux and macOS, the fixes from the Fable
   review below, and the features added since: every provider, goals, background work that wakes the
   agent, forks, worktrees, side questions, Switch's own instructions and skills. The roadmap names
-  the pull request of each, up to #187.
+  the pull request of each, up to #188.
 - **Permission modes:** a new tab opens in Open mode (owner, 2026-12-22): most calls run without a
   card. Ask, Edits and Sandbox are in the tab's menu.
 - **Windows sandbox:** [MXC ProcessContainer](NATIVE-WINDOWS-SANDBOX.md), built and locked until its

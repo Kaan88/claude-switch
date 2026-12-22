@@ -99,7 +99,7 @@ came before native tabs, and the next one waits until all open work is done (own
 | | Removing the OpenCode chat backend | owner's word (E7) |
 | | Summarising in the background | merged (#174), for native tabs and headless jobs |
 | | Parity with Claude tabs, first part (sessions opened off the window's thread, among others) | merged (#184) |
-| | Permission modes in the tab's menu, with **Open** as the default (owner, 2026-12-22); an unanswered card is refused after five minutes | merged (#185, #187) |
+| | Permission modes in the tab's menu, with **Open** as the default (owner, 2026-12-22); an unanswered card is refused after five minutes | merged (#185, #187); approvals shared with subagents, by worktree and by part of a script in #188 |
 
 **The freeze is lifted for native tabs** (owner, 2026-12-20, night): "do all items related to native tabs now", and "if
 native tabs finish before 9 am, make a release and start on other items". There is no separate test build. The release
@@ -153,7 +153,6 @@ build. What that needs, to be checked before the move:
 
 ### What is left (2026-12-22)
 
-- **Approvals:** lasting approvals for builds and commits outside the sandbox, also from subagents (open as #188).
 - **Sandbox:** more work inside it without asking (web, MCP, project settings), and a list of allowed sites for its network.
 - **Windows sandbox:** the VM suite, the outside review and the owner's approval.
 - **Reviewed mode:** a model that judges calls. Not started.

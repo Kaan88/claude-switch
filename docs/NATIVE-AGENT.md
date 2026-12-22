@@ -145,8 +145,8 @@ skills, and the tools of the tab's MCP servers.
     there included. Protected project files (`.git`, `.claude`, `.mcp.json`, `.vscode`, `.cargo` and
     the like) still ask.
   - **Sandbox**: auto mode, below, with network access as its option. Commands run in a sandbox
-    without asking. Write and Edit run as in Edits, also in the temporary folders and the extra
-    folders you allowed. WebFetch, WebSearch and MCP tools ask as in Ask.
+    without asking. Write and Edit run as in Edits, also in the temporary folders. The extra
+    folders of Settings are for commands only. WebFetch, WebSearch and MCP tools ask as in Ask.
 
   Native tabs saved before there were modes move to Open, which the window says until you close
   the message. A mode you pick is kept with the conversation: opened again from the list, copied or
@@ -164,7 +164,7 @@ skills, and the tools of the tab's MCP servers.
 - **No** can carry a reason, which the model reads.
 - **Always allow** saves a command prefix or this exact command, all shell commands, a path pattern,
   one MCP tool or a whole MCP server, a web host, web search, or a folder outside the working one for
-  Write and Edit. A subagent's card does not offer it. A rule holds for the tab's working folder. A `cd` in a command does not change
+  Write and Edit. A rule holds for the tab's working folder. A `cd` in a command does not change
   which folder's rules apply. Remove saved rules in Settings › Native agent.
 - **Subagents** ask through the tab, on cards that name them and offer the same choices. Rules and
   what you allow for this session are one for the chat and all its subagents, both ways, in the
@@ -217,7 +217,7 @@ skills, and the tools of the tab's MCP servers.
   commands can also change `.git` and the project's settings, and reach the sockets of services such
   as Docker's. A command asks first when it looks dangerous, starts a program that reaches past the
   sandbox (`docker`, `systemctl`, `kill`, `osascript`), names Switch's settings folder, or is to run
-  outside the sandbox. A saved command rule lets that command run outside too. Refusals report a
+  outside the sandbox. An ordinary saved command rule answers that question, but the command still runs in the sandbox. Refusals report a
   structured platform-accurate explanation across foreground, background, timeout hand-over, and
   preparation errors without repeating the same refusal card in a loop; clicking **Always** on a
   refusal card can save a separate "always run outside the sandbox" rule for each non-shell command
