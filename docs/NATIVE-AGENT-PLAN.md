@@ -1,4 +1,8 @@
-> **Plan (2026-12-19); N0 to N8 done and N9's tools built (its numbers are the owner's), see the outcomes in section 6.** By Fable, for the owner's aim of replacing OpenCode inside
+> **History: the plan of the first milestone (2026-12-19). All of it is merged (N0 to N9, #147 to #156); only the
+> memory numbers of section 7 are missing, for the owner's PC.** Native tabs have since outgrown it: more tools than the
+> six, Open mode instead of a card for every call, compaction and many providers. What they do today is in
+> [NATIVE-AGENT.md](NATIVE-AGENT.md), what is left in [NATIVE-AGENT-ROADMAP.md](NATIVE-AGENT-ROADMAP.md).
+> The outcomes of each item are in section 6. By Fable, for the owner's aim of replacing OpenCode inside
 > Switch with a native Rust agent, mainly to cut memory. It covers the **first milestone** only.
 > Read against Switch 0.1.29, Goose `d7dcf763` (oi-kit `0.1.0-alpha.17`) and Codex `84bae7cb`, both
 > of 2026-12-18. The estimate and research behind the route are in the owner's project files
