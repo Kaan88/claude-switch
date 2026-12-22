@@ -17,6 +17,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+pub mod caches;
+
 /// What a sandboxed command may do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sandbox {
@@ -263,6 +265,7 @@ pub fn validate_extra_writable_folder(path: &Path) -> Result<PathBuf, String> {
     if !path.is_absolute() || !path.is_dir() {
         return Err("Choose an existing folder.".into());
     }
+    caches::refuse_cargo_home(path)?;
     #[cfg(windows)]
     {
         windows::validate_extra_writable(path)

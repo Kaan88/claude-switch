@@ -1701,6 +1701,9 @@ impl Asks {
                 }
                 if self.painted.key.as_ref() == Some(front.key()) && self.painted.permission_scope_complete {
                     stops.push(FocusTarget::AllowOnce);
+                    if perm.covers.cache.is_some() {
+                        stops.push(FocusTarget::AlwaysWide);
+                    }
                     if perm.for_session {
                         stops.push(FocusTarget::AllowForSession);
                     }
@@ -1916,7 +1919,9 @@ impl Asks {
             (Ask::Permission(perm), Hit::AllowForSession) if perm.for_session => {
                 self.send_permission(key, Decision::ForSession, None, now)
             }
-            (Ask::Permission(perm), Hit::AlwaysWide) if perm.native_scope.is_some() && !perm.save.is_empty() => {
+            (Ask::Permission(perm), Hit::AlwaysWide)
+                if perm.covers.cache.is_some() || (perm.native_scope.is_some() && !perm.save.is_empty()) =>
+            {
                 self.send_permission(key, Decision::AlwaysWide, None, now)
             }
             (Ask::Permission(perm), Hit::AlwaysAllow) if !perm.save.is_empty() => {

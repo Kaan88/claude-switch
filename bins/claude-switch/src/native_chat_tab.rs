@@ -642,6 +642,14 @@ impl AppState {
     /// gives the other tabs in the same folder the new rules. When the folder's filesystem identity
     /// cannot be obtained, keeps the grant for this session only and explains why.
     fn keep_native_always(&mut self) {
+        let folders: Vec<PathBuf> = self
+            .native_lives
+            .values()
+            .flat_map(|live| std::mem::take(&mut *live.meter.allow_folders.lock().unwrap()))
+            .collect();
+        for folder in folders {
+            self.add_auto_writable_folder(&folder);
+        }
         let mut added = false;
         let mut session_only_notice = false;
         struct PendingGrants {

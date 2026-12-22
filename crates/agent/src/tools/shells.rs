@@ -485,6 +485,13 @@ impl Background {
         if let Some(refusal) = bash::classify_sandbox_exit(run.platform, run.network, code, &text, launcher_err) {
             let repeated =
                 approvals.and_then(Weak::upgrade).is_some_and(|a| a.held().record_refusal(&run.cwd, &run.command));
+            if let crate::sandbox::SandboxRefusal::PossibleHint {
+                category: crate::sandbox::SandboxHint::FilesystemAccess { folder: Some(folder) },
+            } = &refusal
+                && let Some(approvals) = approvals.and_then(Weak::upgrade)
+            {
+                approvals.held().note_refused_folder(&run.cwd, &run.command, folder);
+            }
             let rendered = refusal.render(run.platform, run.network, run.unattended, repeated);
             *self.sandbox_refusal.held() = Some((refusal, rendered));
         }

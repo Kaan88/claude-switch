@@ -2502,6 +2502,15 @@ impl Session {
         self.inner.bash_approvals().held().waiting.get(id).map(crate::bash_approval::Scope::label)
     }
 
+    /// The folder that the command of the waiting call `id` could not write to when it ran in the
+    /// sandbox this turn. Its output named it, so it proves nothing.
+    pub fn refused_folder(&self, id: &str) -> Option<std::path::PathBuf> {
+        let approvals = self.inner.bash_approvals();
+        let approvals = approvals.held();
+        let scope = approvals.waiting.get(id).filter(|scope| scope.is_outside_in_auto())?;
+        approvals.refused_folders.get(&scope.key()).cloned()
+    }
+
     /// Cached one-line reason why the waiting call `id` asked, produced when the approval check ran.
     pub fn ask_reason(&self, id: &str) -> Option<String> {
         self.inner.ask_reasons.lock().unwrap().get(id).cloned()

@@ -108,6 +108,8 @@ pub struct Meter {
     pub session_only: Mutex<Vec<PendingRule>>,
     /// Separate "always run outside the sandbox" command prefixes saved from refusal cards (C2).
     pub always_outside: Mutex<Vec<String>>,
+    /// Build caches allowed from a card, for the folders of Settings that commands may write to.
+    pub allow_folders: Mutex<Vec<std::path::PathBuf>>,
     /// Revisit the next batch even if a switch changed between approval and event delivery.
     pub rules_changed: std::sync::atomic::AtomicBool,
     /// The model and effort the picker chose; the window moves the tab to it once its turn is
@@ -183,6 +185,7 @@ impl Meter {
             always,                // carried defensively (keep_native_always drains beforehand)
             session_only,          // carried on same-folder ModelSwitch/McpRestart; dropped on FolderMove/Handover
             always_outside,        // carried defensively (keep_native_always drains beforehand)
+            allow_folders,         // carried: they hold for every tab
             rules_changed: _,      // dropped: recomputed for the replacement tab's folder & rules
             switch,                // carried and synced onto next.session()
             selection_invalid,     // carried and synced onto next.session()
@@ -226,6 +229,7 @@ impl Meter {
             }
         }
 
+        next.allow_folders.lock().unwrap().append(&mut *allow_folders.lock().unwrap());
         if !matches!(kind, ReplaceKind::FolderMove { .. }) {
             next.always.lock().unwrap().append(&mut *always.lock().unwrap());
             next.always_outside.lock().unwrap().append(&mut *always_outside.lock().unwrap());
@@ -1118,6 +1122,19 @@ impl Inner {
         self.meter.rules_changed.store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// Lets sandboxed commands write to a build cache: in this chat now, and in every tab once the
+    /// window has kept it in Settings.
+    fn allow_folder(&self, folder: &Path) {
+        let Ok(folder) = claude_switch_agent::sandbox::validate_extra_writable_folder(folder) else { return };
+        let mut rules = self.session.rules().write().unwrap();
+        if !rules.auto_writable.contains(&folder) {
+            rules.auto_writable.push(folder.clone());
+        }
+        drop(rules);
+        self.meter.allow_folders.lock().unwrap().push(folder);
+        self.meter.rules_changed.store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// Session-only grant for non-Bash permission cards (WebFetch domain, WebSearch): applies to
     /// the live session rules immediately and records into `meter.session_only` so Settings syncs
     /// keep it for the rest of this session without persisting it to disk.
@@ -1210,8 +1227,10 @@ impl Inner {
         if let Some(l) = policy {
             self.ask_policy.insert((key.session.clone(), key.id.clone()), l.to_owned());
         }
-        let offer =
-            asking.as_deref().map(|s| self.offer(s, &name, &original, reason.as_deref(), policy)).unwrap_or_default();
+        let offer = asking
+            .as_deref()
+            .map(|s| self.offer(s, &id, &name, &original, reason.as_deref(), policy))
+            .unwrap_or_default();
         self.note_offer(&key, &offer);
         self.ask_calls.insert((key.session.clone(), key.id.clone()), (name.clone(), original));
         let is_command = name == claude_switch_agent::tools::bash::NAME;
@@ -1247,7 +1266,15 @@ impl Inner {
     /// What the card of a call offers beside "once", as the session will match it: the same for a
     /// subagent's call, whose rules and session approvals are the chat's. `reason` and `policy` are
     /// what the card says. Nothing where a key in the call is masked.
-    fn offer(&self, asking: &Session, name: &str, input: &Value, reason: Option<&str>, policy: Option<&str>) -> Offer {
+    fn offer(
+        &self,
+        asking: &Session,
+        id: &str,
+        name: &str,
+        input: &Value,
+        reason: Option<&str>,
+        policy: Option<&str>,
+    ) -> Offer {
         use claude_switch_agent::command_safety::Shell;
         use claude_switch_agent::path_policy::WriteFolderKind;
         use claude_switch_agent::tools::bash;
@@ -1271,6 +1298,12 @@ impl Inner {
             if tightened {
                 card.covers.session = Some(SessionCommand::Exact { outside: false });
             } else if outside {
+                card.covers.cache = asking.refused_folder(id).and_then(|folder| {
+                    use claude_switch_agent::sandbox::caches;
+                    let found = caches::build_caches();
+                    let cache = caches::cache_of(&found, &folder)?;
+                    (!rules.auto_writable.contains(&cache.path)).then(|| cache.path.to_string_lossy().into_owned())
+                });
                 let prefixes = rules.would_save_outside(asking.cwd(), Shell::here(), input);
                 card.covers.session = Some(match prefixes.is_empty() {
                     true => SessionCommand::Exact { outside: true },
@@ -1536,7 +1569,13 @@ impl Inner {
                 // "No, and tell the agent what to do instead": the reason is the call's result.
                 let bash_for_session = decision == Decision::ForSession && card.action == "bash";
                 let non_bash_for_session = decision == Decision::ForSession && card.action != "bash";
+                let cache = card.covers.cache.clone().filter(|_| decision == Decision::AlwaysWide);
                 let answer = match message.filter(|m| !m.trim().is_empty()) {
+                    _ if cache.is_some() => Answer::Error(format!(
+                        "Not run outside the sandbox. The user allowed commands to write to \"{}\" instead: run the \
+                         command again in the sandbox, without outside_sandbox.",
+                        cache.as_deref().unwrap_or_default()
+                    )),
                     _ if bash_for_session => Answer::ForSession,
                     _ if decision != Decision::Reject => Answer::Once,
                     Some(reason) => Answer::RejectWith(reason),
@@ -1548,7 +1587,9 @@ impl Inner {
                     .or_else(|| (card.action == "bash").then_some(card.message.as_deref()).flatten());
                 let is_outside = self.outside_asks.contains(&(key.session.clone(), key.id.clone()));
                 let grant = || {
-                    if matches!(decision, Decision::Always | Decision::AlwaysWide) {
+                    if let Some(folder) = &cache {
+                        self.allow_folder(Path::new(folder));
+                    } else if matches!(decision, Decision::Always | Decision::AlwaysWide) {
                         self.always(card.clone(), decision == Decision::AlwaysWide, is_outside);
                     } else if non_bash_for_session {
                         self.for_session_non_bash(card.clone());
@@ -2154,7 +2195,7 @@ impl Inner {
             let offer = self
                 .ask_calls
                 .get(&k)
-                .map(|(name, input)| self.offer(&asking, name, input, fresh_reason.as_deref(), label));
+                .map(|(name, input)| self.offer(&asking, &k.1, name, input, fresh_reason.as_deref(), label));
             let choices_changed = offer.as_ref().is_some_and(|offer| {
                 offer.card
                     != CardChoices {

@@ -383,14 +383,9 @@ pub(super) fn check_folder(cwd: &Path) -> Result<()> {
 /// and private-folder rules without launching any container.
 pub(super) fn validate_extra_writable(path: &Path) -> Result<PathBuf> {
     let resolved = local_dir(path)?;
-    if is_protected_dir(&resolved) {
-        // Allow user-level build caches like `%USERPROFILE%\.cargo` when not inside a private folder;
-        // still refuse VCS/agent metadata such as `.git`, `.claude`, `.vscode`.
-        let is_user_cargo_cache = resolved.file_name().is_some_and(|n| n.eq_ignore_ascii_case(".cargo"))
-            && resolved.parent().is_some_and(|p| !is_protected_dir(p));
-        if !is_user_cargo_cache {
-            return Err(format!("\"{}\" cannot be added because it is a protected folder.", resolved.display()));
-        }
+    // Cargo's own downloads are in a folder with a protected name.
+    if is_protected_dir(&resolved) && !super::caches::is_cargo_download(&resolved) {
+        return Err(format!("\"{}\" cannot be added because it is a protected folder.", resolved.display()));
     }
     let env_snapshot: Vec<(String, String)> =
         std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();

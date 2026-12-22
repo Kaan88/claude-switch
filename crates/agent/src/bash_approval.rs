@@ -214,6 +214,8 @@ pub(crate) struct Approvals {
     pub unanswered: HashSet<(String, String)>,
     /// Sandboxed commands whose refusal was already reported in the current turn.
     pub seen_refusals: HashSet<(PathBuf, String)>,
+    /// The folder such a command could not write to, as its output named it.
+    pub refused_folders: HashMap<(PathBuf, String), PathBuf>,
 }
 
 /// What makes a call the same as one nobody answered: a command's text, whether in or out of the
@@ -262,6 +264,12 @@ impl Approvals {
         self.declined_outside.clear();
         self.unanswered.clear();
         self.seen_refusals.clear();
+        self.refused_folders.clear();
+    }
+
+    pub fn note_refused_folder(&mut self, cwd: &Path, command: &str, folder: &str) {
+        let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+        self.refused_folders.insert((cwd, command.to_owned()), folder.into());
     }
 
     /// Records a sandbox refusal for `(cwd, command)` and returns `true` if it was already seen.
