@@ -2329,7 +2329,8 @@ impl Session {
             config.mcp_servers.iter().map(|s| (s.name.as_str(), s.fingerprint())).collect();
         for call in crate::approval::pending(&self.inner.store.snapshot()) {
             let allows = |rules: &crate::rules::Rules| {
-                rules.allows_call(&config.cwd, &call.name, &call.input, servers.iter().map(|(s, fp)| (*s, fp.as_str())))
+                let servers = servers.iter().map(|(s, fp)| (*s, fp.as_str()));
+                crate::sandbox::scan::without_looks(|| rules.allows_call(&config.cwd, &call.name, &call.input, servers))
             };
             if state.recovered.contains(&call.id) && allows(&now) && !allows(before) {
                 state.recovered.remove(&call.id);
@@ -2369,12 +2370,11 @@ impl Session {
                 };
                 let server_fps: Vec<(&str, String)> =
                     config.mcp_servers.iter().map(|s| (s.name.as_str(), s.fingerprint())).collect();
-                if !rules.allows_call(
-                    &config.cwd,
-                    &call.name,
-                    &call.input,
-                    server_fps.iter().map(|(s, fp)| (*s, fp.as_str())),
-                ) {
+                let servers = server_fps.iter().map(|(s, fp)| (*s, fp.as_str()));
+                let allowed = crate::sandbox::scan::without_looks(|| {
+                    rules.allows_call(&config.cwd, &call.name, &call.input, servers)
+                });
+                if !allowed {
                     // The user allowed it for the session on another card, the chat's or a
                     // subagent's: that is their answer to this one too.
                     let (scope, session) = {
@@ -2525,26 +2525,30 @@ impl Session {
     }
 
     /// Recomputes cached ask reasons for calls still waiting after rules changed.
+    /// On the window's thread, so no folder is looked through: a card that depends on that keeps
+    /// asking, for the reason it had.
     pub fn refresh_ask_reasons(&self) {
         let pending = crate::approval::pending(&self.inner.store.snapshot());
-        let rules = self.inner.config.rules.read().unwrap();
-        let mut map = self.inner.ask_reasons.lock().unwrap();
-        // Which repositories are new does not follow from the rules.
-        let approvals = self.inner.bash_approvals().held();
-        map.retain(|id, _| approvals.git.get(id).is_some_and(|git| !git.is_empty()));
-        drop(approvals);
-        for ask in pending {
-            if !map.contains_key(&ask.id)
-                && let Some(reason) = rules.ask_reason(
-                    &self.inner.config.cwd,
-                    crate::command_safety::Shell::here(),
-                    &ask.name,
-                    &ask.input,
-                )
-            {
-                map.insert(ask.id, reason);
+        // Which repositories are new does not follow from the rules. Taken before the reasons: the
+        // approval step locks these two in that order.
+        let git: std::collections::HashSet<String> = {
+            let approvals = self.inner.bash_approvals().held();
+            approvals.git.iter().filter(|(_, git)| !git.is_empty()).map(|(id, _)| id.clone()).collect()
+        };
+        let rules = self.inner.config.rules.read().unwrap().clone();
+        let shell = crate::command_safety::Shell::here();
+        let mut fresh = HashMap::new();
+        for ask in pending.iter().filter(|ask| !git.contains(&ask.id)) {
+            let why = crate::sandbox::scan::without_looks(|| {
+                rules.ask_reason(&self.inner.config.cwd, shell, &ask.name, &ask.input)
+            });
+            if let Some(why) = why {
+                fresh.insert(ask.id.clone(), why);
             }
         }
+        let mut map = self.inner.ask_reasons.lock().unwrap();
+        map.retain(|id, _| git.contains(id));
+        map.extend(fresh);
     }
 
     fn approved_read_target_for_call(
