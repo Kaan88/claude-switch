@@ -96,7 +96,9 @@ function itemNode(item) {
   if (item.pending) root.dataset.pending = "1";
   root.append(element("h2", item.label));
   const body = element("div");
-  if (!["Assistant", "You", "Compacted"].includes(item.label)) body.className = "lines";
+  // A message that comes as one plain text has only its line ends to show its lines with.
+  const plain = item.tokens.length === 1 && item.tokens[0].kind === "text";
+  if (plain || !["Assistant", "You", "Compacted"].includes(item.label)) body.className = "lines";
   const stack = [body];
   for (const token of item.tokens) {
     const parent = stack.at(-1);

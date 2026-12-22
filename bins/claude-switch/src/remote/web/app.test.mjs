@@ -552,3 +552,20 @@ test("an answer that comes after the sign-in ended is not shown", async () => {
   assert.deepEqual([phone.shown(), phone.rows()], [[], []]);
   assert.match(phone.status(), /sign-in has ended/);
 });
+
+test("a message sent as one plain text keeps its lines, one with blocks does not need to", async () => {
+  const phone = new Phone();
+  phone.open("1", 0);
+  const plain = [{ kind: "text", value: "First.\nSecond." }];
+  const blocks = [{ kind: "open", value: "p" }, ...plain, { kind: "close", value: "p" }];
+  phone.server.tabs.get("1").items.push(
+    { key: "1.0.0", label: "Assistant", tokens: plain },
+    { key: "2.0.0", label: "Assistant", tokens: blocks },
+    { key: "3.0.0", label: "Tool", tokens: plain },
+  );
+  await phone.pass(2000);
+  phone.tap("1");
+  await phone.pass(2000);
+  const lines = phone.articles().map(node => node.children[1].className === "lines");
+  assert.deepEqual(lines, [true, false, true]);
+});

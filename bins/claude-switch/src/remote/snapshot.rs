@@ -15,7 +15,7 @@ const PAGE_ITEMS: usize = 100;
 const MAX_TEXT: usize = 32 * 1024;
 /// Where a longer message goes on in a next item. The rest is for the fence of a cut code block.
 const PIECE: usize = MAX_TEXT - 1024;
-const CUT: &str = "\nCut here, read the rest on the PC.";
+const CUT: &str = "…\nCut here, read the rest on the PC.";
 /// The message, its block, and the piece of a long one.
 type ItemKey = (usize, usize, usize);
 
@@ -721,6 +721,13 @@ mod tests {
         let most = MAX_TEXT - CUT.len();
         let text = format!("{}fixture-sec [line cut] and more", "x".repeat(most - 15));
         assert!(!clipped(&session, &text).contains("fixture"));
+
+        // The phone's own cut falls into a key written with Markdown's escapes.
+        let text = clipped(&session, &format!(r"{}fixture\-secret\-12345 and more", "x".repeat(most - 13)));
+        let hide = |text: &str| Some(session.mask_ended_text(text)).filter(|clean| clean != text);
+        let page = encode_page(&[Item::new((1, 0, 0), "Tool", text)], None, "first", 0, &hide);
+        let page = String::from_utf8(page).unwrap();
+        assert!(page.contains("Cut here") && !page.contains("fixture"), "{}", &page[page.len() - 120..]);
     }
 
     #[test]
