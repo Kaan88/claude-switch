@@ -924,7 +924,7 @@ impl Chat {
             after(self.pending.map(|(_, since)| since), QUIET),
         ]
         .into_iter()
-        .chain(self.cli_state.deadline(self.output_epoch).map(|at| at.filter(|at| *at > now)))
+        .chain(self.cli_state.deadline(self.last_output).map(|at| at.filter(|at| *at > now)))
         .flatten()
         .min()
     }
@@ -1093,14 +1093,14 @@ impl Chat {
         {
             decision = (Gate::Check, Some(Reason::Tool));
         }
-        // Only a guess: Claude Code says it is busy, or is being asked.
-        let said = self.reason == Some(Reason::Tool);
-        if decision.1 == Some(Reason::Tool) && self.cli_state.overrules(self.output_epoch, said, now) {
-            decision = (Gate::Running, None);
-        }
         // The card answers it: the same refusal, without sending the user to the terminal.
         if decision.1 == Some(Reason::Tool) && info.pending.is_some() && self.question.answerable == info.pending {
             decision.1 = Some(if self.question.approval { Reason::Approval } else { Reason::Question });
+        }
+        // Only a guess: Claude Code says it is busy, or is being asked.
+        let said = self.reason == Some(Reason::Tool);
+        if decision.1 == Some(Reason::Tool) && self.cli_state.overrules(self.last_output, said, now) {
+            decision = (Gate::Running, None);
         }
         // A CLI menu shows as a card: nothing is sent past it and the drawer stays closed.
         if (self.question.menu.is_some() || self.question.blocked_shown())

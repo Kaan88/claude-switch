@@ -649,7 +649,7 @@ impl AppState {
             // Before Chat says that Claude Code may be waiting, Claude Code is asked; the call
             // starts below.
             let ask = asks_cli && decision.1 == Some(super::Reason::Tool) && tab.session.is_some();
-            let decision = if ask && chat.cli_state.ask(chat.output_epoch, now) {
+            let decision = if ask && chat.cli_state.ask(chat.last_output, now) {
                 chat.decision(&pane.model.chat, &tab.term, &tab.program_title, now)
             } else {
                 decision

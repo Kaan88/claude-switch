@@ -387,7 +387,7 @@ pub(super) fn draw(
     hover: Option<Target>,
     hits: &mut Vec<(Rect, Target)>,
 ) {
-    let waits_for = chat.cli_state.waits_for();
+    let waits_for = chat.cli_state.waits_for(chat.last_output);
     let card = &mut chat.terminal_card;
     let (Some(cause), r) = (card.cause, card.rect) else { return };
     let label = waits_for.filter(|_| cause == Cause::Reason(Reason::Tool)).unwrap_or(cause.label());

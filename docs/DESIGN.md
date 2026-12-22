@@ -5197,8 +5197,9 @@ does now. A screen report says whether the pending call counted as over.
 **A second opinion** (`view/chat/cli_state.rs`). "May be waiting" is a guess from a silent terminal, so
 before Chat says it, it asks `claude agents --json --all` for this session (about 0.2 s, no usage), and
 holds the guess back for two seconds at most. `busy`: nothing is said, and Claude Code is asked again
-after 15 silent seconds (four once the terminal drew something). `waiting`: the card's title names what
-for. Any other answer, or none, leaves the guess as it was.
+after 15 silent seconds. `waiting`: the card's title names what for. Any other answer, or none, leaves
+the guess as it was. Such an answer holds until the terminal draws something; every answer ends four
+seconds after it was asked for once that happened.
 
 **The terminal card** (`view/chat/terminal_card.rs`). While Claude Code may be waiting, the bell
 rang, an unreadable question or permission prompt is shown with the drawer closed, or a send is
