@@ -168,7 +168,10 @@ skills, and the tools of the tab's MCP servers.
   structured platform-accurate explanation across foreground, background, timeout hand-over, and
   preparation errors without repeating the same refusal card in a loop; clicking **Always** on a
   refusal card can save a separate "always run outside the sandbox" rule for one non-shell command
-  prefix (shown and removable in Settings). [Windows auto mode](NATIVE-WINDOWS-SANDBOX.md) remains
+  prefix (shown and removable in Settings). **Allow for this session** and **Always** say what they
+  cover: commands starting with a named prefix, or this exact command. `git push` is never covered
+  by a prefix, so an approved push does not let a later `--force` through. An **Always** prefix also
+  lets through a script whose every command starts with an allowed prefix. [Windows auto mode](NATIVE-WINDOWS-SANDBOX.md) remains
   unavailable pending disposable-VM verification and owner approval; its availability check runs
   off the window thread only when a user first switches it on.
 - **Background commands** show in the Shells panel (see "Background work").

@@ -22,9 +22,10 @@ use crate::opencode_chat::panels::{
     McpServer, McpStatus, Shell, TodoItem, TodoStatus,
 };
 use crate::opencode_chat::types::{
-    Activity, Ask, AskKey, Choice, Command, CommandInfo, Decision, Field, FieldKind, FormAsk, LinkState, ModelInfo,
-    ModelRef, NativeScope, Outgoing, PermissionAsk, Port, PromptText, RevertBusy, RevertFile, RevertInfo, RunState,
-    SendState, SessionCheck, SessionList, SessionSummary, SessionTarget, Status, Step, StepKind, Unsent, Update,
+    Activity, Ask, AskKey, Choice, Command, CommandInfo, Covers, Decision, Field, FieldKind, FormAsk, LinkState,
+    ModelInfo, ModelRef, NativeScope, Outgoing, PermissionAsk, Port, PromptText, RevertBusy, RevertFile, RevertInfo,
+    RunState, SendState, SessionCheck, SessionCommand, SessionList, SessionSummary, SessionTarget, Status, Step,
+    StepKind, Unsent, Update,
 };
 use claude_switch_agent::commands::CustomCommand;
 use claude_switch_agent::subagents::ChildState as SubState;
@@ -1181,6 +1182,8 @@ impl Inner {
             )
         };
         let mut save: Vec<String> = save_with_kind.iter().map(|(p, _)| p.clone()).collect();
+        let exact =
+            save_with_kind.iter().map(|(p, k)| claude_switch_agent::rules::Rules::matches_exactly(p, *k)).collect();
         if name == claude_switch_agent::tools::bash::NAME && !save_with_kind.is_empty() {
             self.ask_command_kinds.insert((key.session.clone(), key.id.clone()), save_with_kind);
         }
@@ -1246,6 +1249,14 @@ impl Inner {
                 native_scope,
                 Some(NativeScope::WebFetch { .. } | NativeScope::WebSearch | NativeScope::OutsideFolder { .. })
             );
+        let session_covers = bash_for_session.then(|| {
+            let outside = claude_switch_agent::tools::bash::outside(&input);
+            let shell = claude_switch_agent::command_safety::Shell::here();
+            match claude_switch_agent::rules::Rules::session_outside_prefix(shell, &input).filter(|_| outside) {
+                Some(prefix) => SessionCommand::OutsidePrefix(prefix),
+                None => SessionCommand::Exact { outside },
+            }
+        });
         if self.status.asks.is_empty() {
             self.rules_version = self.session.rules().version();
         }
@@ -1279,6 +1290,7 @@ impl Inner {
             resources,
             save,
             for_session,
+            covers: Covers { session: session_covers, exact },
             message,
             incomplete: false,
         }));
@@ -2085,6 +2097,15 @@ impl Inner {
                     ask.save.clear();
                     ask.native_scope = None;
                     ask.for_session = false;
+                }
+                // Tightened into the sandbox: a session approval then keeps this command only.
+                if label.is_some_and(|l| !l.contains("outside the sandbox"))
+                    && matches!(
+                        ask.covers.session,
+                        Some(SessionCommand::OutsidePrefix(_) | SessionCommand::Exact { outside: true })
+                    )
+                {
+                    ask.covers.session = Some(SessionCommand::Exact { outside: false });
                 }
                 match label {
                     Some(l) => {

@@ -405,6 +405,30 @@ mod tests {
     }
 
     #[test]
+    fn a_session_approval_covers_what_its_card_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rules = Rules::default();
+        rules.auto = true;
+        let input = |command: &str| serde_json::json!({"command": command, "outside_sandbox": true});
+        let make = |command: &str| Scope::new(dir.path(), &rules, &input(command)).unwrap();
+        for (approved, later) in [
+            ("cargo test -p core", "cargo test --workspace"),
+            ("windows-ci --wait test", "windows-ci status"),
+            ("git push origin feat", "git push origin feat --force"),
+            ("git push", "git push --force"),
+            ("python a.py", "python a.py --x"),
+        ] {
+            let mut app = Approvals::default();
+            app.remember(make(approved));
+            assert!(app.is_remembered(&make(approved)), "{approved}");
+            // "Commands starting with <prefix>" on the card, else "this exact command".
+            let named = Rules::session_outside_prefix(Shell::here(), &input(approved));
+            assert_eq!(app.is_remembered(&make(later)), named.is_some(), "{approved} then {later}");
+            assert_eq!(app.remembered_outside_prefixes.len(), usize::from(named.is_some()), "{approved}");
+        }
+    }
+
+    #[test]
     fn outside_sandbox_session_approval_covers_same_prefix_and_refuses_blocked_runners() {
         let dir = tempfile::tempdir().unwrap();
         let other_dir = tempfile::tempdir().unwrap();

@@ -813,7 +813,7 @@ impl Rules {
         let Some(words) = split_strict(prefix) else {
             return false;
         };
-        if words.is_empty() {
+        if words.is_empty() || is_git_push(&words) {
             return false;
         }
         if !self.outside_commands.contains(&words) {
@@ -905,6 +905,18 @@ impl Rules {
                 outside_prefix_of(words).is_some()
                     && self.outside_commands.iter().any(|prefix| starts_with(shell, words, prefix))
             })
+    }
+
+    /// The prefix "Allow for this session" remembers for a command run outside the sandbox, as
+    /// its card names it. `None`: only the exact command is remembered.
+    pub fn session_outside_prefix(shell: Shell, input: &Value) -> Option<String> {
+        let script = input["command"].as_str()?;
+        Self::outside_prefix_words(shell, script).map(|p| join(&p))
+    }
+
+    /// Whether a saved command rule matches nothing but the command it spells.
+    pub fn matches_exactly(pattern: &str, kind: CommandMatch) -> bool {
+        kind == CommandMatch::Exact || split_strict(pattern).is_none_or(|words| !allows_prefix_match(&words))
     }
 
     /// Validated command prefix words for an outside-sandbox command (session or persistent rule).
@@ -1464,6 +1476,12 @@ const WITH_COMMANDS: &[&str] = &[
     "svn",
 ];
 
+/// `git push` is never covered by a prefix: an approval of one push must not cover a later one
+/// with `--force` or to another branch. It is saved and remembered as the exact command only.
+fn is_git_push(words: &[String]) -> bool {
+    words.len() >= 2 && program_name(&words[0]) == "git" && words[1].eq_ignore_ascii_case("push")
+}
+
 /// The words and explicit [`CommandMatch`] a saved rule keeps of a command (Blocker 13, Step 4):
 /// - Known runners (`RUNNERS`) and runner subcommands (`uv run`, `pnpm dlx`, `docker exec`, ...)
 ///   keep the exact full command (`CommandMatch::Exact`).
@@ -1475,7 +1493,7 @@ const WITH_COMMANDS: &[&str] = &[
 fn outside_prefix_of(words: &[String]) -> Option<Vec<String>> {
     let first = words.first()?;
     let program = program_name(first);
-    if is_blocked_outside_program(&program) {
+    if is_blocked_outside_program(&program) || is_git_push(words) {
         return None;
     }
     if WITH_COMMANDS.contains(&program.as_str()) {
@@ -1492,7 +1510,7 @@ fn outside_prefix_of(words: &[String]) -> Option<Vec<String>> {
 
 fn prefix_of_kind(words: &[String]) -> (Vec<String>, CommandMatch) {
     let program = program_name(&words[0]);
-    if RUNNERS.contains(&program.as_str()) {
+    if RUNNERS.contains(&program.as_str()) || is_git_push(words) {
         return (words.to_vec(), CommandMatch::Exact);
     }
     if WITH_COMMANDS.contains(&program.as_str()) {
@@ -1522,7 +1540,7 @@ fn prefix_of_kind(words: &[String]) -> (Vec<String>, CommandMatch) {
 fn allows_prefix_match(rule: &[String]) -> bool {
     let Some(first) = rule.first() else { return false };
     let prog = program_name(first);
-    if RUNNERS.contains(&prog.as_str()) {
+    if RUNNERS.contains(&prog.as_str()) || is_git_push(rule) {
         return false;
     }
     if rule.len() == 1 {
@@ -2178,6 +2196,58 @@ mod tests {
     }
 
     #[test]
+    fn no_saved_prefix_ever_covers_a_later_git_push() {
+        let cwd = dir("git-push-rules");
+        let shell = Shell::here();
+        let bash = |command: &str, outside: bool| json!({"command": command, "outside_sandbox": outside});
+        let mut rules = Rules { auto: true, ..Rules::default() };
+        // Saved by an earlier version: neither is honoured, and it asks again.
+        assert!(!rules.add_outside_command("git push"));
+        assert!(!rules.add_outside_command("git push origin"));
+        rules.outside_commands.push(vec!["git".into(), "push".into()]);
+        rules.add_command_with_kind("git push", CommandMatch::Prefix);
+        for command in ["git push --force", "git push origin main", "git.exe push -f"] {
+            assert!(!rules.allows(&cwd, shell, bash::NAME, &bash(command, true)), "{command}");
+            assert!(rules.ask_reason(&cwd, shell, bash::NAME, &bash(command, true)).is_some(), "{command}");
+            assert!(Rules::would_save_outside(shell, &bash(command, true)).is_empty(), "{command}");
+            assert_eq!(Rules::session_outside_prefix(shell, &bash(command, true)), None, "{command}");
+        }
+        // Inside the sandbox "Always" keeps the exact command.
+        let saved = Rules::would_save_with_kind(&cwd, shell, bash::NAME, &bash("git push origin feat", false));
+        assert_eq!(saved, [("git push origin feat".to_owned(), CommandMatch::Exact)]);
+        let mut plain = Rules::default();
+        plain.add_command_with_kind("git push", CommandMatch::Prefix);
+        assert!(!plain.allows(&cwd, shell, bash::NAME, &bash("git push --force", false)));
+    }
+
+    /// The card says "starting with" exactly when the saved rule covers more than itself.
+    #[test]
+    fn what_a_card_calls_a_prefix_is_matched_as_one() {
+        let cwd = dir("prefix-labels");
+        let shell = Shell::here();
+        let bash = |command: &str| json!({"command": command});
+        for command in ["cargo test -p core", "git status", "git", "git push origin x", "python a.py", "foo-tool --x"] {
+            for (pattern, kind) in Rules::would_save_with_kind(&cwd, shell, bash::NAME, &bash(command)) {
+                let mut rules = Rules::default();
+                rules.add_command_with_kind(&pattern, kind);
+                let longer = bash(&format!("{pattern} more"));
+                assert_eq!(
+                    !rules.allows(&cwd, shell, bash::NAME, &longer),
+                    Rules::matches_exactly(&pattern, kind),
+                    "{command}: {pattern}"
+                );
+            }
+        }
+        // A compound script runs outside when every part starts with a saved prefix, as the card says.
+        let mut rules = Rules { auto: true, ..Rules::default() };
+        rules.add_outside_command("windows-ci");
+        rules.add_outside_command("cargo test");
+        let outside = |command: &str| json!({"command": command, "outside_sandbox": true});
+        assert!(rules.allows(&cwd, shell, bash::NAME, &outside("windows-ci a; cargo test -p x")));
+        assert!(!rules.allows(&cwd, shell, bash::NAME, &outside("windows-ci a; cargo build")));
+    }
+
+    #[test]
     fn outside_sandbox_prefix_rules_are_separate_and_never_allow_shells_or_interpreters() {
         let cwd = dir("outside-rules");
         let shell = Shell::here();
@@ -2191,9 +2261,9 @@ mod tests {
             Rules::would_save_outside(shell, &json!({"command": "cargo test -p core", "outside_sandbox": true})),
             vec!["cargo test"]
         );
-        assert_eq!(
-            Rules::would_save_outside(shell, &json!({"command": "git push origin feat", "outside_sandbox": true})),
-            vec!["git push"]
+        assert!(
+            Rules::would_save_outside(shell, &json!({"command": "git push origin feat", "outside_sandbox": true}))
+                .is_empty()
         );
 
         // Shells, interpreters, runner subcommands, bare subcommand tools, and compound commands

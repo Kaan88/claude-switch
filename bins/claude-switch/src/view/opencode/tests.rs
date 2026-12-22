@@ -1390,6 +1390,7 @@ fn lost_press_cancels_held_buttons_and_notifies_asks() {
         message: None,
         native_scope: None,
         for_session: false,
+        covers: Default::default(),
         incomplete: false,
     })];
     port.push(Update::Items {
@@ -1460,6 +1461,7 @@ fn permission_under_overlay(native: bool) -> (OpenCodePane, FakePort) {
     st.asks = vec![Ask::Permission(PermissionAsk {
         native_scope: None,
         for_session: false,
+        covers: Default::default(),
         key: crate::opencode_chat::types::AskKey { session: "ses_01".into(), id: "covered".into(), revision: 1 },
         subagent: None,
         action: "edit".into(),
@@ -1548,6 +1550,7 @@ fn asks_keyboard_isolation_and_real_card_routing() {
         message: None,
         native_scope: None,
         for_session: false,
+        covers: Default::default(),
         incomplete: false,
     });
     st.asks = vec![perm];
@@ -1806,6 +1809,7 @@ fn opencode_pane_pictures() {
                 message: Some("Run the crate test suite to verify the changes.".into()),
                 native_scope: None,
                 for_session: false,
+                covers: Default::default(),
                 incomplete: false,
             })];
             port.push(Update::Items {
@@ -2431,6 +2435,7 @@ fn scope_status(kind: &str) -> Status {
         message: None,
         native_scope: None,
         for_session: false,
+        covers: Default::default(),
         incomplete: false,
     })];
     status
@@ -2661,6 +2666,7 @@ fn outgoing_room_permission_and_strip_controls() {
                     message: None,
                     native_scope: None,
                     for_session: false,
+                    covers: Default::default(),
                     incomplete: false,
                 })];
                 let (mut pane, port) = small_queue(st, count);
@@ -3188,6 +3194,7 @@ fn current_request_error_and_retained_answer_have_separate_lines() {
             message: None,
             native_scope: None,
             for_session: false,
+            covers: Default::default(),
             incomplete: false,
         })
     };
@@ -3611,6 +3618,7 @@ fn temporary_controls_return_navigation_to_the_child_or_root_reader() {
                     message: None,
                     native_scope: None,
                     for_session: false,
+                    covers: Default::default(),
                     incomplete: false,
                 }));
             }
