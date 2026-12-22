@@ -11,7 +11,7 @@ use mdshared_text::Bitmap;
 use mdshared_ui::gfx::{Face, Gfx, Painter, Rect};
 use mdshared_ui::host::Button;
 use mdshared_ui::keys::{KeyName, Mods};
-use mdshared_ui::textfield::Preedit;
+use mdshared_ui::textfield::{FieldInput, Preedit};
 use mdshared_ui::theme::Palette;
 
 use super::composer::{MODEL_SEARCH_THRESHOLD, PickerKind, TEST_OPEN_TERMINAL_ID, TEST_START_SERVER_ID, ToolbarHit};
@@ -911,7 +911,13 @@ fn the_wheel_scrolls_the_field_menus_the_right_way_round() {
     let now = Instant::now();
     let pal = dark_pal();
     let short = |pane: &mut OpenCodePane| draw_frame(pane, &pal, 900.0, 100.0, 1.0, now);
-    let check = |pane: &mut OpenCodePane, menu: &dyn Fn(&OpenCodePane) -> (Rect, f32)| {
+    // A field with undo opens the menu with Undo and Redo rows, one without it the plain menu.
+    let open = |input: &FieldInput| {
+        let plain = input.menu().and_then(|m| m.menu(0)).map(|m| (m.rect(), m.scroll()));
+        plain.or_else(|| input.edit_menu().and_then(|m| m.menu(0)).map(|m| (m.rect(), m.scroll())))
+    };
+    let check = |pane: &mut OpenCodePane, input: fn(&OpenCodePane) -> &FieldInput| {
+        let menu = |pane: &OpenCodePane| open(input(pane)).expect("the field's menu is open");
         short(pane);
         let (r, at_rest) = menu(pane);
         assert_eq!(at_rest, 0.0);
@@ -939,19 +945,16 @@ fn the_wheel_scrolls_the_field_menus_the_right_way_round() {
     let chip = pane.composer.hit_rect(ToolbarHit::Model).expect("Model chip");
     click(&mut pane, chip, now);
     draw_frame(&mut pane, &pal, 900.0, 600.0, 1.0, now);
-    let (field, _) = pane.composer.picker_filter_menu();
+    let (field, _) = pane.composer.picker_filter();
     pane.pointer_press(field.cx(), field.cy(), Button::Right, 1, Mods::default(), now);
-    check(&mut pane, &|pane| pane.composer.picker_filter_menu().1.expect("the filter's menu is open"));
+    check(&mut pane, |pane| pane.composer.picker_filter().1);
 
     let mut pane = navigation_pane(&FakePort::new(), now);
     crate::opencode_chat_tab::ChatPane::open_find(&mut pane);
     draw_frame(&mut pane, &pal, 900.0, 600.0, 1.0, now);
     let field = pane.find_field_rect;
     pane.pointer_press(field.cx(), field.cy(), Button::Right, 1, Mods::default(), now);
-    check(&mut pane, &|pane| {
-        let menu = pane.find_input.menu().and_then(|m| m.menu(0)).expect("the find field's menu is open");
-        (menu.rect(), menu.scroll())
-    });
+    check(&mut pane, |pane| &pane.find_input);
 }
 
 #[test]
