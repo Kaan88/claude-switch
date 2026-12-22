@@ -889,6 +889,12 @@ impl Model {
         }
     }
 
+    /// The Claude Code running now is the one that started this run, so its `/workflows` lists it.
+    pub(super) fn workflow_listed(&self, run: &WorkflowRun) -> bool {
+        let super::agent_status::Parent::Running(start) = self.parent else { return false };
+        run.start_ms.is_some_and(|at| at >= start)
+    }
+
     pub(super) fn set_agent_parent(&mut self, parent: super::agent_status::Parent) -> bool {
         if self.parent == parent {
             return false;

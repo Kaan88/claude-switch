@@ -1220,6 +1220,9 @@ fn workflow_shots() {
         // The running run open: its phases, agents, models and the calls of those at work.
         let open = pane(&mut st, id);
         open.chat.details.expand_workflow(&open.model, RUNNING);
+        // The failed run as the Claude Code running now lists it, so that it can be resumed.
+        open.chat.details.expand_workflow(&open.model, super::side::workflow_tests::FLAKES);
+        open.model.set_agent_parent(crate::view::agent_status::Parent::Running(0));
         open.model.watch_workflows([RUNNING.to_owned()].into());
         settle(&mut open.model, &|m| {
             m.workflows.iter().flat_map(|r| r.agents()).any(|a| a.id == IME && a.last_tool.is_some())

@@ -223,7 +223,7 @@ impl AppState {
         (hit.tab() == tab.id).then(|| super::side::Details::tip(&pane.model, hit)).flatten()
     }
 
-    fn detail_control(&mut self, hit: super::side::Hit) {
+    fn detail_control(&mut self, cx: &mut Cx<'_, Msg>, hit: super::side::Hit) {
         let Some(tab) = self.tabs.shown_mut() else { return };
         let Some(pane) = &mut tab.pane else { return };
         // Chat's panel shows every section: a target says which it belongs to.
@@ -238,6 +238,7 @@ impl AppState {
             super::side::Activated::None => {}
             super::side::Activated::Focus => self.session_view.text_focus = true,
             super::side::Activated::Stop(id) => self.ask_shell_manager(id),
+            super::side::Activated::Command(line) => self.chat_run_slash(cx, line.into(), false),
             super::side::Activated::Workers(job) => {
                 self.workers.select_asked(&job, None);
                 if !self.tabs.activate(crate::tabs::WORKERS) {
@@ -1270,7 +1271,7 @@ impl AppState {
                 self.stop_conversation(cx, Some(crate::view::working::Turn(generation, prompt)));
                 return;
             }
-            Control::Detail(hit) => return self.detail_control(hit),
+            Control::Detail(hit) => return self.detail_control(cx, hit),
             Control::DrawerPane(id) => return self.pick_drawer_pane(id),
             Control::SideTab(side) => {
                 if let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) {

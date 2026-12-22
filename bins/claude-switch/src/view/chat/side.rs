@@ -45,6 +45,8 @@ enum Part {
     Workers,
     /// An agent of a workflow run, by a hash of its id: its transcript.
     WfAgent(u64),
+    /// A failed or stopped workflow run: Claude Code's `/workflows`, where `p` resumes it.
+    Resume,
 }
 
 impl Hit {
@@ -133,6 +135,8 @@ enum Action {
     WorkerJob(String),
     /// Fold or unfold a section of Chat's panel.
     Fold(Side),
+    /// A command of Claude Code that opens a panel in the terminal.
+    Command(&'static str),
 }
 
 #[derive(Default)]
@@ -141,6 +145,8 @@ pub(in crate::view) struct Details {
     files_revision: Option<u64>,
     files: Vec<ChangedFile>,
     expanded: BTreeSet<Key>,
+    /// Claude Code's own panels can be opened from here: Chat over a terminal.
+    pub(in crate::view) panels: bool,
     /// The sections of Chat's panel that are folded.
     folded: BTreeSet<Side>,
     offset: f32,
@@ -295,6 +301,7 @@ impl Details {
         if let Some(at) = hit.flow {
             return match hit.part {
                 Part::WfAgent(hash) => Self::workflow_tip(model, at, hash),
+                Part::Resume => Some(workflows::RESUME_TIP.into()),
                 Part::Expand => {
                     let run = model.workflows.iter().find(|run| run.at == at)?;
                     Some(workflows::run_state(model, run).why(run).into())
@@ -366,6 +373,8 @@ pub(in crate::view) enum Activated {
     Stop(ItemId),
     /// Show this bridge job in the Workers tab.
     Workers(String),
+    /// Run this command of Claude Code.
+    Command(&'static str),
 }
 
 /// Shared for the Chat rail and the Session view's Details pages.
@@ -422,6 +431,7 @@ pub(in crate::view) fn activate(pane: &mut Pane, tab: u64, side: Side, hit: Hit)
             }
         }
         Action::WorkerJob(job) => return Activated::Workers(job),
+        Action::Command(line) => return Activated::Command(line),
     }
     Activated::None
 }
