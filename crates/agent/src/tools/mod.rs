@@ -332,8 +332,17 @@ impl Context {
             crate::bash_approval::Ready::ByRule(scope) => (scope, true),
         };
         let current = rules_snapshot.as_ref().map(|(r, rev)| (r, *rev));
-        let (cwd, sandbox) =
-            scope.clone().execution_checked(&self.cwd, &Value::Object(input.clone()), current, by_rule)?;
+        let input = Value::Object(input.clone());
+        let (cwd, sandbox) = scope.clone().execution_checked(&self.cwd, &input, current, by_rule)?;
+        // A command in the sandbox may have made a repository since the approval.
+        let seen = approvals.held().git.remove(request_id).unwrap_or_default();
+        if sandbox.is_none()
+            && let Some((rules, _)) = &rules_snapshot
+            && let Some(git) = crate::approval::look_before_git(&cwd, rules, &input)
+            && (!git.repositories.is_empty() || (git.not_whole.is_some() && seen.not_whole.is_none()))
+        {
+            return Err(format!("{} Ask again to run the command outside the sandbox.", git.reason(&cwd)));
+        }
         Ok(BashExecutionGrant { cwd, sandbox, scope: Some((scope, by_rule)) })
     }
 

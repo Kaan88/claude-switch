@@ -120,9 +120,11 @@ pub struct Rules {
     /// still ask.
     pub auto: bool,
     /// `auto` is a tab's Sandbox mode, which asks for less: web tools run unasked with the network
-    /// on, deletes inside the writable folders do, and Git's own files are protected on every
-    /// system. The headless binary leaves it off. Never without `auto`.
+    /// on, deletes inside the writable folders do, and what programs outside take commands from is
+    /// protected on every system. The headless binary leaves it off. Never without `auto`.
     pub sandbox_mode: bool,
+    /// Where the Git repositories the user has approved are kept ([`crate::sandbox::trust`]).
+    pub approved_repositories: Option<PathBuf>,
     /// Open mode: every tool runs unasked, anywhere and never in the sandbox. Only the file tools
     /// still ask, for `.env` files and private locations ([`Rules::open_reason`]). The window sets
     /// it for a tab; never together with `auto`, and off by default (the headless binary).
@@ -2057,7 +2059,7 @@ fn is_subcommand(word: &str) -> bool {
 }
 
 /// A program's name as rules compare it: no folder, lower case, no `.exe`-like ending.
-fn program_name(word: &str) -> String {
+pub(crate) fn program_name(word: &str) -> String {
     let name = word.rsplit(['/', '\\']).next().unwrap_or(word).to_ascii_lowercase();
     for ending in [".exe", ".cmd", ".bat", ".com", ".ps1"] {
         if let Some(stem) = name.strip_suffix(ending) {
@@ -2374,6 +2376,7 @@ fn path_candidates(word: &str, raw: &str) -> Vec<String> {
 }
 
 mod inside;
+pub(crate) use inside::{leaves as leaves_in_sandbox_mode, runs_other_programs};
 #[cfg(test)]
 mod scopes;
 

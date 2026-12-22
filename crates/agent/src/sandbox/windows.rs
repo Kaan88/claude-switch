@@ -991,10 +991,14 @@ fn build_container_request(
     let folder = unicode(cwd.as_os_str())?.to_owned();
     let mut readwrite_paths = vec![folder.clone()];
     for extra in extra_writable {
-        // A repository among the extra folders keeps its hooks and config too.
-        if Path::new(&extra).join(".git").exists() {
-            for path in protected::git_places(Path::new(&extra)) {
-                read.push(unicode(path.as_os_str())?.to_owned());
+        // What programs outside take commands from stays read-only in extra folders too. Build caches
+        // are not looked at.
+        if !super::caches::is_cache(Path::new(&extra)) {
+            match protected::collect_protected_paths_cached(Path::new(&extra)) {
+                protected::ProtectedCollection::Complete(protected) => read.extend(protected),
+                protected::ProtectedCollection::Incomplete(reason) => {
+                    return Err(format!("Cannot verify all protected files in \"{extra}\" ({reason})."));
+                }
             }
         }
         if !readwrite_paths.iter().any(|existing| existing.eq_ignore_ascii_case(&extra)) {

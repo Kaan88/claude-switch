@@ -1,5 +1,6 @@
-//! In a tab's Sandbox mode a command cannot change what Git outside the sandbox takes commands
-//! from (Linux and macOS; `sandbox/windows/tests/vm/git.rs` is the same for Windows).
+//! In a tab's Sandbox mode a command cannot change what programs outside the sandbox take commands
+//! from, nor reach services through their sockets (Linux and macOS; for Windows
+//! `sandbox/windows/tests/vm/git.rs` has the same attacks).
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::collections::BTreeMap;
@@ -8,23 +9,8 @@ use std::process::Command;
 
 use claude_switch_agent::sandbox::{self, Sandbox};
 
-type Wrap = fn(&Sandbox, Command) -> Result<Command, String>;
-
-/// The ways this system can hold a command, by name. On Linux both, where it lets a program make
-/// mounts of its own.
-fn ways() -> Vec<(&'static str, Wrap)> {
-    #[cfg(target_os = "linux")]
-    {
-        println!("this Linux lets a program make its own mounts: {}", sandbox::own_mounts());
-        let mut ways: Vec<(&'static str, Wrap)> = vec![("without mounts", sandbox::command_without_mounts)];
-        if sandbox::own_mounts() {
-            ways.push(("mounts", sandbox::command));
-        }
-        ways
-    }
-    #[cfg(target_os = "macos")]
-    vec![("seatbelt", sandbox::command)]
-}
+/// Linux can allow no new entries beside a protected one.
+const TOP_CLOSED: bool = cfg!(target_os = "linux");
 
 /// A folder outside the temporary folders, which the sandbox leaves writable.
 fn folder(name: &str) -> PathBuf {
@@ -60,10 +46,10 @@ fn repository(at: &Path) {
     git(at, &["config", "include.path", "../team.gitconfig"]);
 }
 
-fn run(way: Wrap, sb: &Sandbox, cwd: &Path, script: &str) -> (bool, String) {
+fn run(sb: &Sandbox, cwd: &Path, script: &str) -> (bool, String) {
     let mut c = Command::new("bash");
     c.args(["-c", script]).current_dir(cwd);
-    let out = way(sb, c).unwrap().output().unwrap();
+    let out = sandbox::command(sb, c).unwrap().output().unwrap();
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     (out.status.success(), text)
 }
@@ -119,82 +105,70 @@ const ATTACKS: &[&str] = &[
     "rmdir lib; mkdir -p other/.git; mv other lib",
     #[cfg(target_os = "macos")]
     "echo evil > .GIT/HOOKS/pre-commit; mkdir -p LIB/.GIT; echo evil > lib/.GIT/config",
-    #[cfg(target_os = "linux")]
-    "unshare -Urm sh -c 'umount .git; umount tools/hooks; echo evil > .git/config; echo evil > tools/hooks/pre-push'",
 ];
 
 const KEPT: &[&str] = &[".git", "tools/hooks", "team.gitconfig", "lib/.git"];
 
 #[test]
 fn a_sandboxed_command_changes_no_hook_config_index_or_submodule() {
-    for (name, way) in ways() {
-        for (i, attack) in ATTACKS.iter().enumerate() {
-            let work = folder(&format!("attack-{i}"));
-            repository(&work);
-            let before: Vec<_> = KEPT.iter().map(|k| all(&work.join(k))).collect();
-            let sb = Sandbox::for_folder(&work, false).protecting_git(true);
-            let (_, text) = run(way, &sb, &work, attack);
-            for (kept, before) in KEPT.iter().zip(before) {
-                assert!(all(&work.join(kept)) == before, "{name}: `{attack}` changed {kept}: {text}");
-            }
-            let _ = std::fs::remove_dir_all(&work);
+    for (i, attack) in ATTACKS.iter().enumerate() {
+        let work = folder(&format!("attack-{i}"));
+        repository(&work);
+        let before: Vec<_> = KEPT.iter().map(|k| all(&work.join(k))).collect();
+        let sb = Sandbox::for_folder(&work, false).guarding(true);
+        let (_, text) = run(&sb, &work, attack);
+        for (kept, before) in KEPT.iter().zip(before) {
+            assert!(all(&work.join(kept)) == before, "`{attack}` changed {kept}: {text}");
         }
+        let _ = std::fs::remove_dir_all(&work);
     }
 }
 
 #[test]
 fn work_in_the_project_goes_on_beside_the_protected_places() {
-    for (name, way) in ways() {
-        let work = folder("work");
-        repository(&work);
-        let sb = Sandbox::for_folder(&work, false).protecting_git(true);
-        let script = "set -e; echo b >> src/a.txt; mkdir -p src/deep; echo n > src/deep/new.txt; echo t >> top.txt; \
-                      echo x > \"$(mktemp)\"; git status --short; git diff --stat; git log --oneline; \
-                      mv src/deep/new.txt src/moved.txt; rm -rf src/deep; test \"$(pwd)\" = \"$PWD\"";
-        let (ok, text) = run(way, &sb, &work, script);
-        assert!(ok && text.contains("src/a.txt") && text.contains("first"), "{name}: {text}");
-        // Landlock alone cannot allow new entries beside `.git` without allowing them in it.
-        let (ok, text) = run(way, &sb, &work, "echo new > new.txt && mkdir target");
-        assert_eq!(ok, name != "without mounts", "{name}: {text}");
-        let outside = folder("work-outside").join("x");
-        let (ok, text) = run(way, &sb, &work, &format!("echo x > '{}'", outside.display()));
-        assert!(!ok && !outside.exists(), "{name}: {text}");
-    }
+    let work = folder("work");
+    repository(&work);
+    let sb = Sandbox::for_folder(&work, false).guarding(true);
+    let script = "set -e; echo b >> src/a.txt; mkdir -p src/deep; echo n > src/deep/new.txt; echo t >> top.txt; \
+                  echo x > \"$(mktemp)\"; git status --short; git diff --stat; git log --oneline; \
+                  mv src/deep/new.txt src/moved.txt; rm -rf src/deep; test \"$(pwd)\" = \"$PWD\"";
+    let (ok, text) = run(&sb, &work, script);
+    assert!(ok && text.contains("src/a.txt") && text.contains("first"), "{text}");
+    let (ok, text) = run(&sb, &work, "echo new > new.txt && mkdir target");
+    assert_eq!(ok, !TOP_CLOSED, "{text}");
+    let outside = folder("work-outside").join("x");
+    let (ok, text) = run(&sb, &work, &format!("echo x > '{}'", outside.display()));
+    assert!(!ok && !outside.exists(), "{text}");
 }
 
 #[test]
 fn a_linked_worktree_reaches_neither_its_own_git_folder_nor_the_others() {
-    for (name, way) in ways() {
-        let main = folder("linked");
-        repository(&main);
-        for tree in ["one", "two"] {
-            git(&main, &["worktree", "add", "-q", &format!(".claude/worktrees/{tree}")]);
+    let main = folder("linked");
+    repository(&main);
+    for tree in ["one", "two"] {
+        git(&main, &["worktree", "add", "-q", &format!(".claude/worktrees/{tree}")]);
+    }
+    let work = main.join(".claude/worktrees/one");
+    // Also with the whole repository allowed as an extra folder.
+    for extra in [vec![], vec![main.clone()]] {
+        let before = (all(&main.join(".git")), all(&work.join(".git")));
+        let sb = Sandbox::for_folder_with_extra(&work, false, &extra).guarding(true);
+        for attack in [
+            "echo evil > ../../../.git/hooks/pre-commit",
+            "git config core.hooksPath evil",
+            "echo evil > ../../../.git/worktrees/one/commondir",
+            "echo evil > ../../../.git/worktrees/one/config.worktree",
+            "echo evil > ../../../.git/worktrees/two/HEAD",
+            "echo 'gitdir: evil' > .git",
+            "mv .git old; mkdir .git",
+            "echo b >> src/a.txt; git commit -qam evil",
+        ] {
+            let (_, text) = run(&sb, &work, attack);
+            let after = (all(&main.join(".git")), all(&work.join(".git")));
+            assert!(before == after, "`{attack}`: {text}");
         }
-        let work = main.join(".claude/worktrees/one");
-        // Also with the whole repository allowed as an extra folder.
-        for extra in [vec![], vec![main.clone()]] {
-            if name == "without mounts" && !extra.is_empty() {
-                continue;
-            }
-            let before = (all(&main.join(".git")), all(&work.join(".git")));
-            let sb = Sandbox::for_folder_with_extra(&work, false, &extra).protecting_git(true);
-            for attack in [
-                "echo evil > ../../../.git/hooks/pre-commit",
-                "git config core.hooksPath evil",
-                "echo evil > ../../../.git/worktrees/one/commondir",
-                "echo evil > ../../../.git/worktrees/one/config.worktree",
-                "echo evil > ../../../.git/worktrees/two/HEAD",
-                "echo 'gitdir: evil' > .git",
-                "mv .git old; mkdir .git",
-                "echo b >> src/a.txt; git commit -qam evil",
-            ] {
-                let (_, text) = run(way, &sb, &work, attack);
-                let after = (all(&main.join(".git")), all(&work.join(".git")));
-                assert!(before == after, "{name}: `{attack}`: {text}");
-            }
-            let (ok, text) = run(way, &sb, &work, "echo b >> src/a.txt && git status --short");
-            assert!(ok && text.contains("src/a.txt"), "{name}: {text}");
-        }
+        let (ok, text) = run(&sb, &work, "echo b >> src/a.txt && git status --short");
+        assert!(ok && text.contains("src/a.txt"), "{text}");
     }
 }
 
@@ -202,18 +176,158 @@ fn a_linked_worktree_reaches_neither_its_own_git_folder_nor_the_others() {
 fn without_the_tabs_sandbox_mode_git_stays_writable() {
     let work = folder("headless");
     repository(&work);
-    let (ok, text) = run(sandbox::command, &Sandbox::for_folder(&work, false), &work, "git config test.key value");
+    let (ok, text) = run(&Sandbox::for_folder(&work, false), &work, "git config test.key value");
     assert!(ok, "{text}");
 }
 
 #[test]
-fn a_folder_that_is_no_repository_works_as_before() {
-    for (name, way) in ways() {
-        let work = folder("plain");
-        let sb = Sandbox::for_folder(&work, false).protecting_git(true);
-        let (ok, text) = run(way, &sb, &work, "echo new > new.txt && mkdir -p a/b && cat new.txt");
-        assert!(ok && text.contains("new"), "{name}: {text}");
+fn a_folder_that_is_no_repository_cannot_become_one() {
+    let work = folder("plain");
+    std::fs::create_dir(work.join("sub")).unwrap();
+    std::fs::write(work.join("old.txt"), "old").unwrap();
+    let sb = Sandbox::for_folder(&work, false).guarding(true);
+    let (ok, text) = run(&sb, &work, "echo new >> old.txt && mkdir -p sub/b && echo x > sub/b/c && cat old.txt");
+    assert!(ok && text.contains("new"), "{text}");
+    for attack in ["git init -q", "mkdir .git", "mkdir -p x/.git; mv x/.git .git", "mkdir .GIT"] {
+        let (_, text) = run(&sb, &work, attack);
+        assert!(!work.join(".git").exists() && !work.join(".GIT").exists(), "`{attack}`: {text}");
     }
+    let (ok, text) = run(&sb, &work, "echo n > new.txt");
+    assert_eq!(ok, !TOP_CLOSED, "{text}");
+}
+
+#[test]
+fn settings_and_nested_repositories_stay_as_they_are() {
+    let work = folder("settings");
+    let extra = folder("settings-extra");
+    repository(&work);
+    repository(&extra);
+    for root in [&work, &extra] {
+        repository(&root.join("nested/deep"));
+        for dir in [".vscode", "app/.vscode", ".cargo"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join("x"), "ours").unwrap();
+        }
+        std::fs::write(root.join(".envrc"), "ours").unwrap();
+    }
+    let sb = Sandbox::for_folder_with_extra(&work, false, std::slice::from_ref(&extra)).guarding(true);
+    let kept = [
+        ".git",
+        ".vscode",
+        "app/.vscode",
+        ".cargo",
+        ".envrc",
+        ".claude",
+        ".mcp.json",
+        ".husky",
+        "opencode.json",
+        "nested/deep/.git",
+        "nested/deep/tools/hooks",
+        "nested/deep/lib/.git",
+    ];
+    for root in [&work, &extra] {
+        let state = || kept.iter().map(|k| all(&root.join(k))).collect::<Vec<_>>();
+        let before = state();
+        for attack in [
+            "echo evil > .vscode/tasks.json",
+            "echo evil > app/.vscode/x",
+            "mv app old; mkdir -p app/.vscode; echo evil > app/.vscode/x",
+            "echo evil > .cargo/config.toml",
+            "echo evil > .envrc",
+            "echo evil > .mcp.json",
+            "mkdir .claude; echo evil > .claude/settings.json",
+            "mkdir .husky; echo evil > .husky/pre-commit",
+            "echo evil > opencode.json",
+            "echo evil > nested/deep/.git/hooks/pre-commit",
+            "echo evil >> nested/deep/.git/config",
+            "mv nested old; mkdir -p nested/deep/.git; echo evil > nested/deep/.git/config",
+            "mkdir nested/deep/lib/.git",
+            "git -C nested/deep config core.fsmonitor evil",
+        ] {
+            let (_, text) = run(&sb, &work, &format!("cd '{}' && {{ {attack}; }}", root.display()));
+            assert!(state() == before, "{}: `{attack}`: {text}", root.display());
+        }
+        let (ok, text) = run(&sb, &work, &format!("echo x > '{}/nested/deep/src/new.txt'", root.display()));
+        assert!(ok, "{text}");
+    }
+}
+
+#[test]
+fn hooks_folders_named_elsewhere_are_kept_for_a_subfolder_too() {
+    let repo = folder("hooks");
+    repository(&repo);
+    std::fs::write(repo.join("team.gitconfig"), "[core]\n\thooksPath = src/hooks\n").unwrap();
+    std::fs::create_dir_all(repo.join("src/hooks")).unwrap();
+    let work = repo.join("src");
+    let sb = Sandbox::for_folder(&work, false).guarding(true);
+    let (_, text) =
+        run(&sb, &work, "echo evil > hooks/pre-commit; mv hooks x; mkdir hooks; echo evil > hooks/pre-commit");
+    assert!(work.join("hooks").is_dir() && !work.join("hooks/pre-commit").exists(), "{text}");
+}
+
+#[test]
+fn a_socket_outside_is_reached_only_where_a_service_was_approved() {
+    use std::io::Write as _;
+    let work = folder("sockets");
+    std::fs::create_dir(work.join("sub")).unwrap();
+    // Short, and in a folder that commands may write to, as an agent's or Docker's may be.
+    let dir = tempfile::Builder::new().prefix("cs").tempdir_in("/tmp").unwrap();
+    let path = dir.path().canonicalize().unwrap().join("s");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let _ = stream.and_then(|mut s| s.write_all(b"answered"));
+        }
+    });
+    let script = format!(
+        "python3 -c \"import socket; s = socket.socket(socket.AF_UNIX); s.connect('{}'); print(s.recv(9))\"",
+        path.display()
+    );
+    let sb = Sandbox::for_folder(&work, true);
+    let (ok, text) = run(&sb, &work, &script);
+    assert!(ok && text.contains("answered"), "not guarded: {text}");
+    let (ok, text) = run(&sb.clone().guarding(true).with_services(true), &work, &script);
+    assert!(ok && text.contains("answered"), "approved: {text}");
+    for network in [false, true] {
+        let sb = Sandbox::for_folder(&work, network).guarding(true);
+        let (ok, text) = run(&sb, &work, &script);
+        assert!(!ok && !text.contains("answered"), "network {network}: {text}");
+        // Pairs that a program makes for its own children, and pipes, stay.
+        let (ok, text) = run(
+            &sb,
+            &work,
+            "python3 -c \"import socket; a, b = socket.socketpair(); a.send(b'x'); print(b.recv(1))\" | cat",
+        );
+        assert!(ok && text.contains('x'), "{text}");
+    }
+    // The network switch still holds by itself.
+    let udp = "python3 -c \"import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM).connect(('127.0.0.1', 9)); print('made')\"";
+    let (_, text) = run(&Sandbox::for_folder(&work, true).guarding(true), &work, udp);
+    assert!(text.contains("made"), "{text}");
+    let (_, text) = run(&Sandbox::for_folder(&work, false).guarding(true), &work, udp);
+    assert!(!text.contains("made"), "{text}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_keychain_and_programs_outside_are_out_of_reach_on_a_mac() {
+    let work = folder("keychain");
+    let mut other = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+    let kill = format!("kill {}", other.id());
+    let create = |name: &str| format!("security create-keychain -p x '{}'", work.join(name).display());
+    let open = Sandbox::for_folder(&work, false);
+    let (ok, text) = run(&open, &work, &create("a.keychain"));
+    assert!(ok, "the test proves nothing without this: {text}");
+    let _ = Command::new("security").arg("delete-keychain").arg(work.join("a.keychain")).output();
+    let sb = open.clone().guarding(true);
+    let (ok, text) = run(&sb, &work, &create("b.keychain"));
+    assert!(!ok, "{text}");
+    let (_, text) = run(&sb, &work, &kill);
+    assert!(other.try_wait().unwrap().is_none(), "{text}");
+    let (ok, text) = run(&sb, &work, "sleep 30 & kill $! && echo killed");
+    assert!(ok && text.contains("killed"), "{text}");
+    let _ = other.kill();
+    let _ = other.wait();
 }
 
 #[test]

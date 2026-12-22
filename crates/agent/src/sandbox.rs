@@ -1,20 +1,20 @@
 //! The sandbox Bash runs in when a tab is in auto mode (roadmap M6, decision E11): the tab's folder
 //! and the temporary folders are writable, everything else is read-only, and the network is off
 //! unless the tab allows it. The Windows policy also protects project metadata; in a tab's
-//! Sandbox mode Linux and macOS keep what Git takes commands from read-only ([`git`]).
+//! Sandbox mode Linux and macOS keep it and what Git takes commands from read-only ([`keep`]).
 //!
 //! - **Linux:** Landlock for files (ABI 3, kernel 6.2 or later, so truncating is covered too) and
 //!   a seccomp filter that allows only Unix sockets, both set in the child before it runs the shell.
 //!   Where Landlock has scoping (ABI 6, kernel 6.12), abstract Unix sockets and signals to
-//!   processes outside the sandbox are refused too. Nothing to install. Landlock cannot protect
-//!   `.git` inside a writable folder: read-only mounts in a namespace of the command's own do;
-//!   where the system allows none, the folders above `.git` take no new entries.
+//!   processes outside the sandbox are refused too. Nothing to install. Landlock cannot protect a
+//!   place inside a folder it allows, so in Sandbox mode the folders above one take no new entries.
 //! - **macOS:** `/usr/bin/sandbox-exec` with a profile written here.
 //! - **Windows:** Microsoft MXC ProcessContainer only. Off pending owner approval.
 //!
-//! Known limits: a Unix socket file stays reachable, so a program that talks to a local daemon
-//! through one (Docker's, systemd's user bus) is not stopped by the sandbox itself; the commands
-//! that do that ask even in auto mode ([`crate::rules`]). Changing a file's mode or owner outside
+//! Known limits: outside a tab's Sandbox mode a Unix socket file stays reachable, so a program that
+//! talks to a local daemon through one (Docker's, systemd's user bus) is not stopped by the sandbox
+//! itself; the commands that do that ask even in auto mode ([`crate::rules`]). Before Linux 6.12 a
+//! command can end the user's other programs. Changing a file's mode or owner outside
 //! the folder is not limited on Linux.
 
 use std::path::{Path, PathBuf};
@@ -24,6 +24,8 @@ pub mod caches;
 pub(crate) mod git;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod keep;
+pub(crate) mod scan;
+pub(crate) mod trust;
 
 /// What a sandboxed command may do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,9 +34,13 @@ pub struct Sandbox {
     pub writable: Vec<PathBuf>,
     /// IP sockets are allowed.
     pub network: bool,
-    /// On Linux and macOS: `.git`, hooks and included Git config inside the writable folders stay
-    /// read-only ([`git`]). On Windows they always do.
-    pub protect_git: bool,
+    /// A tab's Sandbox mode, on Linux and macOS: what programs outside take commands from stays
+    /// read-only inside the writable folders, as it always does on Windows, and services outside
+    /// cannot be reached through their sockets.
+    pub guarded: bool,
+    /// Only with `guarded`: the services can be reached. For a command that needs one, which the
+    /// user or a rule of theirs approved.
+    pub services: bool,
 }
 
 /// Platform whose sandbox policy is active.
@@ -99,6 +105,16 @@ impl SandboxRefusal {
     /// Formats this structured outcome using the exact policy text of `platform`.
     /// Untrusted command output (`PossibleHint`) never recommends widening permissions.
     pub fn render(&self, platform: SandboxPlatform, network: bool, unattended: bool, repeated: bool) -> String {
+        let text = self.text(platform, network, unattended, repeated);
+        // Only a tab asks somebody, and only its Sandbox mode closes these folders.
+        let access = matches!(self, Self::PossibleHint { category: SandboxHint::FilesystemAccess { .. } });
+        if access && platform == SandboxPlatform::Linux && !unattended {
+            return format!("{text} {TOP_FOLDER_NOTE}");
+        }
+        text
+    }
+
+    fn text(&self, platform: SandboxPlatform, network: bool, unattended: bool, repeated: bool) -> String {
         let sys = platform.label();
         if let (Self::PossibleHint { category: SandboxHint::FilesystemAccess { folder: Some(folder) } }, false) =
             (self, unattended)
@@ -279,15 +295,51 @@ impl Sandbox {
                 seen.push(real);
             }
         }
-        Sandbox { writable: seen, network, protect_git: false }
+        Sandbox { writable: seen, network, guarded: false, services: false }
     }
 
-    /// The same with [`Self::protect_git`] set.
-    pub fn protecting_git(mut self, on: bool) -> Sandbox {
-        self.protect_git = on;
+    /// The same with [`Self::guarded`] set.
+    pub fn guarding(mut self, on: bool) -> Sandbox {
+        self.guarded = on;
         self
     }
+
+    /// The same with [`Self::services`] set.
+    pub fn with_services(mut self, on: bool) -> Sandbox {
+        self.services = on;
+        self
+    }
+
+    /// The writable folders whose repositories and settings are protected, a folder before those
+    /// inside it: not the temporary ones, nor build caches, whose content is not looked at.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn guarded_roots(&self) -> Vec<PathBuf> {
+        let temporary: Vec<PathBuf> = [std::env::temp_dir(), "/tmp".into(), "/var/tmp".into()]
+            .iter()
+            .filter_map(|p| std::fs::canonicalize(p).ok())
+            .collect();
+        let more = self.writable.iter().skip(1).filter(|p| !temporary.contains(p));
+        let mut roots = guarded_folders(self.writable.first(), more);
+        roots.sort();
+        roots
+    }
 }
+
+/// The project and those of the extra folders that are no build cache.
+pub(crate) fn guarded_folders<'a>(
+    project: Option<&'a PathBuf>,
+    extra: impl IntoIterator<Item = &'a PathBuf>,
+) -> Vec<PathBuf> {
+    project.into_iter().chain(extra.into_iter().filter(|p| !caches::is_cache(p))).cloned().collect()
+}
+
+/// On Linux a command in Sandbox mode can make nothing new directly in the project folder.
+pub const TOP_FOLDER_CLOSED: bool = cfg!(target_os = "linux");
+
+/// Said where that may be why a command failed.
+pub(crate) const TOP_FOLDER_NOTE: &str = "On Linux a command in Sandbox mode cannot make, rename or remove anything \
+     directly in the working folder, nor directly in a folder that holds something protected such as .git or .vscode. \
+     In other subfolders it can. The Write tool can make a new file there, also as the first one of a new folder.";
 
 /// Validates a user-chosen folder for "Folders that commands may also write to in auto mode" (C1).
 /// Never allows a drive/filesystem root, a private folder, or a parent of a private folder.
@@ -560,20 +612,18 @@ pub fn prepare_command(sandbox: &Sandbox, cmd: Command) -> Result<PreparedComman
     }
 }
 
-/// For tests of the way without mounts, which the system they run on may not need.
-#[cfg(all(target_os = "linux", feature = "fake"))]
-pub use imp::{command_without_mounts, own_mounts};
-
 #[cfg(target_os = "linux")]
 mod imp {
+    use std::collections::HashSet;
     use std::ffi::CString;
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::process::CommandExt as _;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
 
     use super::Sandbox;
-    use super::keep::{Kept, Kind, kept, outermost};
+    use super::keep::{Kept, kept};
 
     const SYS_CREATE_RULESET: libc::c_long = 444;
     const SYS_ADD_RULE: libc::c_long = 445;
@@ -650,202 +700,60 @@ mod imp {
         rights
     }
 
-    const SYS_MOUNT_SETATTR: libc::c_long = 442;
-    const AT_RECURSIVE: libc::c_int = 0x8000;
-    const MOUNT_ATTR_RDONLY: u64 = 1;
-
-    #[repr(C)]
-    struct MountAttr {
-        attr_set: u64,
-        attr_clr: u64,
-        propagation: u64,
-        userns_fd: u64,
-    }
-
-    /// Mounts that keep parts of the writable folders read-only: in a mount namespace of the
-    /// command's own, made in the child. Landlock cannot take a right back below a folder it
-    /// allows. Once Landlock holds, the command can change no mount.
-    struct Mounts {
-        uid_map: Vec<u8>,
-        gid_map: Vec<u8>,
-        /// Each path is mounted on itself, so it cannot be moved away; `true` makes it read-only.
-        binds: Vec<(CString, bool)>,
-        cwd: Option<CString>,
-    }
-
-    fn c_path(path: &std::path::Path) -> Result<CString, String> {
+    fn c_path(path: &Path) -> Result<CString, String> {
         CString::new(path.as_os_str().as_bytes()).map_err(|_| "A folder name has a NUL in it.".to_owned())
     }
 
-    fn check(result: libc::c_long) -> std::io::Result<()> {
-        if result < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
-    }
-
-    fn write_proc(path: &std::ffi::CStr, text: &[u8]) -> std::io::Result<()> {
-        // SAFETY: a valid C string and buffer; the descriptor is closed here.
-        unsafe {
-            let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-            check(fd.into())?;
-            let wrote = libc::write(fd, text.as_ptr().cast(), text.len());
-            let result = check(wrote as libc::c_long);
-            libc::close(fd);
-            result
-        }
-    }
-
-    impl Mounts {
-        fn new(binds: &[(&std::path::Path, bool)], cwd: Option<&std::path::Path>) -> Result<Mounts, String> {
-            // SAFETY: no arguments, and they cannot fail.
-            let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
-            Ok(Mounts {
-                uid_map: format!("{uid} {uid} 1\n").into_bytes(),
-                gid_map: format!("{gid} {gid} 1\n").into_bytes(),
-                binds: binds.iter().map(|(p, ro)| Ok((c_path(p)?, *ro))).collect::<Result<_, String>>()?,
-                cwd: cwd.map(c_path).transpose()?,
-            })
-        }
-
-        /// Runs in the child between fork and exec: system calls on memory made before.
-        fn enter(&self) -> std::io::Result<()> {
-            // SAFETY: valid C strings and structures that live across each call.
-            unsafe {
-                check(libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS).into())?;
-                write_proc(c"/proc/self/setgroups", b"deny")?;
-                write_proc(c"/proc/self/uid_map", &self.uid_map)?;
-                write_proc(c"/proc/self/gid_map", &self.gid_map)?;
-                let none = std::ptr::null();
-                check(libc::mount(none, c"/".as_ptr(), none, libc::MS_REC | libc::MS_SLAVE, none.cast()).into())?;
-                for (path, readonly) in &self.binds {
-                    let path = path.as_ptr();
-                    check(libc::mount(path, path, none, libc::MS_BIND | libc::MS_REC, none.cast()).into())?;
-                    if *readonly {
-                        let attr = MountAttr { attr_set: MOUNT_ATTR_RDONLY, attr_clr: 0, propagation: 0, userns_fd: 0 };
-                        let size = std::mem::size_of::<MountAttr>();
-                        check(libc::syscall(
-                            SYS_MOUNT_SETATTR,
-                            libc::AT_FDCWD,
-                            path,
-                            AT_RECURSIVE,
-                            &attr as *const MountAttr,
-                            size,
-                        ))?;
-                    }
-                }
-                // The folder it is in is still the one below the new mounts.
-                if let Some(cwd) = &self.cwd {
-                    check(libc::chdir(cwd.as_ptr()).into())?;
-                }
-            }
-            Ok(())
-        }
-    }
-
-    /// Whether this system lets a program make such mounts for itself. Some do not (Ubuntu since
-    /// 24.04, many containers).
-    pub fn own_mounts() -> bool {
-        static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *OWN.get_or_init(|| {
-            let Ok(mounts) = Mounts::new(&[(std::path::Path::new("/tmp"), true)], None) else { return false };
-            let mut probe = Command::new("/bin/sh");
-            let quiet = std::process::Stdio::null;
-            probe.args(["-c", ":"]).stdin(quiet()).stdout(quiet()).stderr(quiet());
-            // SAFETY: `enter` is made for this place.
-            unsafe { probe.pre_exec(move || mounts.enter()) };
-            probe.status().is_ok_and(|s| s.success())
-        })
-    }
-
-    /// Folders and files with their rights, and the mounts, that leave `kept` read-only.
-    type Plan = (Vec<(std::path::PathBuf, u64)>, Vec<(std::path::PathBuf, bool)>);
-
-    fn plan(sandbox: &Sandbox, kept: &Kept, rights: u64, own_mounts: bool) -> Result<Plan, String> {
-        let whole: Vec<_> = sandbox.writable.iter().map(|p| (p.clone(), rights)).collect();
-        if let Some(link) = &kept.link {
-            return Err(format!("{} is a link, so it cannot be kept read-only", link.display()));
-        }
-        // An empty folder is no place for a repository until the user makes one there.
-        let absent: Vec<_> = kept.absent.iter().filter(|a| a.kind != Kind::NoRepository).collect();
-        if kept.readonly.is_empty() && absent.is_empty() {
-            return Ok((whole, Vec::new()));
-        }
-        if own_mounts {
-            let mut readonly = kept.readonly.clone();
-            for a in absent {
-                // A mount needs something to be put on.
-                let root = outermost(sandbox, &a.path);
-                let there = a.path.ancestors().skip(1).take_while(|p| Some(*p) != root).find(|p| p.exists());
-                match (a.kind, there) {
-                    (Kind::Submodule, Some(folder)) if a.path.parent() == Some(folder) => {
-                        readonly.push(folder.to_path_buf());
-                    }
-                    (Kind::Hooks, Some(folder)) => readonly.push(folder.to_path_buf()),
-                    (Kind::Hooks, None) => {
-                        std::fs::create_dir_all(&a.path)
-                            .map_err(|e| format!("the hooks folder {} is missing: {e}", a.path.display()))?;
-                        readonly.push(a.path.clone());
-                    }
-                    _ => {
-                        return Err(format!(
-                            "Git outside the sandbox would read {}, which does not exist and could be planted",
-                            a.path.display()
-                        ));
-                    }
-                }
-            }
-            let above = kept.above.iter().filter(|p| p.exists() && !readonly.iter().any(|r| p.starts_with(r)));
-            let mut binds: Vec<_> = above.map(|p| (p.clone(), false)).collect();
-            binds.extend(readonly.into_iter().map(|p| (p, true)));
-            binds.sort();
-            binds.dedup();
-            return Ok((whole, binds));
-        }
-        // Without mounts: a right on a folder holds for all below it, so the folders above a kept
-        // place get none, and each other thing in them gets its own.
-        let places: Vec<&std::path::Path> =
-            kept.readonly.iter().map(|p| p.as_path()).chain(absent.iter().map(|a| a.path.as_path())).collect();
-        let project = &sandbox.writable[0];
+    /// Folders and files with their rights that leave `kept` read-only. A right on a folder holds
+    /// for all below it and cannot be taken back there. So the folders above a kept place get
+    /// none, and each other thing in them its own. Nothing new can be made in those folders.
+    fn grants(sandbox: &Sandbox, kept: &Kept, rights: u64) -> Result<Vec<(PathBuf, u64)>, String> {
         let mut granted = Vec::new();
-        for root in &sandbox.writable {
-            if !places.iter().any(|p| p.starts_with(root)) {
-                granted.push((root.clone(), rights));
-            } else if root != project && project.starts_with(root) {
-                return Err(format!(
-                    "this Linux lets no program protect .git by itself, and the project is inside {}, which commands \
-                     may write to",
-                    root.display()
-                ));
-            } else {
-                around(root, &places, rights, &mut granted)?;
-            }
-        }
-        Ok((granted, Vec::new()))
-    }
-
-    fn around(
-        folder: &std::path::Path,
-        places: &[&std::path::Path],
-        rights: u64,
-        granted: &mut Vec<(std::path::PathBuf, u64)>,
-    ) -> Result<(), String> {
-        let entries = std::fs::read_dir(folder).map_err(|e| format!("cannot read {}: {e}", folder.display()))?;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if places.contains(&path.as_path()) {
+        for folder in &sandbox.writable {
+            if kept.roots.contains(folder) {
                 continue;
             }
-            if places.iter().any(|p| p.starts_with(&path)) {
-                around(&path, places, rights, granted)?;
-            } else if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                granted.push((path, rights));
-            } else if entry.file_type().is_ok_and(|t| t.is_file()) {
-                granted.push((path, WRITE_FILE | TRUNCATE));
+            if let Some(root) = kept.roots.iter().find(|r| r.starts_with(folder)) {
+                return Err(format!(
+                    ".git and settings in {} cannot be protected, as it is inside {}, where commands may write",
+                    root.display(),
+                    folder.display()
+                ));
+            }
+            granted.push((folder.clone(), rights));
+        }
+        let kept_places: HashSet<&Path> =
+            kept.readonly.iter().chain(&kept.absent).chain(&kept.roots).map(PathBuf::as_path).collect();
+        let mut closed: Vec<&Path> = kept.roots.iter().chain(&kept.above).map(PathBuf::as_path).collect();
+        // A root inside another one: what is between them.
+        for root in &kept.roots {
+            let around = root.ancestors().skip(1);
+            closed.extend(around.filter(|a| kept.roots.iter().any(|r| a.starts_with(r))));
+        }
+        let closed: HashSet<&Path> = closed.into_iter().collect();
+        for folder in &closed {
+            let entries = match std::fs::read_dir(folder) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("cannot read {}: {e}", folder.display())),
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if kept_places.contains(path.as_path()) || closed.contains(path.as_path()) {
+                    continue;
+                }
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => granted.push((path, rights)),
+                    Ok(kind) if kind.is_file() => granted.push((path, WRITE_FILE | TRUNCATE)),
+                    _ => {}
+                }
             }
         }
-        Ok(())
+        Ok(granted)
     }
 
     /// The ruleset, made in the parent: only the restriction itself happens in the child.
-    fn ruleset(granted: &[(std::path::PathBuf, u64)], rights: u64) -> Result<OwnedFd, String> {
+    fn ruleset(granted: &[(PathBuf, u64)], rights: u64) -> Result<OwnedFd, String> {
         let abi = abi();
         let scoped = if abi >= 6 { SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL } else { 0 };
         let attr = RulesetAttr { handled_access_fs: rights, handled_access_net: 0, scoped };
@@ -897,7 +805,7 @@ mod imp {
 
     /// Landlock cannot restrict file ownership or mode changes by path. Deny those syscalls
     /// in the sandbox, and deny io_uring so file and network requests cannot bypass the filters.
-    fn syscall_filter(network: bool) -> Vec<libc::sock_filter> {
+    fn syscall_filter(network: bool, unix: bool) -> Vec<libc::sock_filter> {
         #[cfg(target_arch = "x86_64")]
         const ARCH: u32 = 0xc000_003e;
         #[cfg(target_arch = "aarch64")]
@@ -920,15 +828,15 @@ mod imp {
             s(JGE_K, 0, 1, 0x4000_0000), // x32's numbers, which would slip past the checks below
             s(RET_K, 0, 0, KILL),
         ];
-        let mounts = [libc::SYS_mount, libc::SYS_umount2, libc::SYS_pivot_root, SYS_MOUNT_SETATTR];
-        for call in std::iter::once(libc::SYS_io_uring_setup).chain(mounts) {
-            filter.extend([s(JEQ_K, 0, 1, call as u32), s(RET_K, 0, 0, refuse)]);
-        }
-        if !network {
+        filter.extend([s(JEQ_K, 0, 1, libc::SYS_io_uring_setup as u32), s(RET_K, 0, 0, refuse)]);
+        // A filter cannot see which socket file a program connects to. So without `unix` it can make
+        // no Unix socket at all; pairs of its own (`socketpair`) stay.
+        if !network || !unix {
             filter.extend([
-                s(JEQ_K, 0, 3, libc::SYS_socket as u32),
+                s(JEQ_K, 0, 4, libc::SYS_socket as u32),
                 s(LD_W_ABS, 0, 0, 16), // the first argument's low half: the address family
-                s(JEQ_K, 1, 0, libc::AF_UNIX as u32),
+                s(JEQ_K, u8::from(!unix), u8::from(!network), libc::AF_UNIX as u32),
+                s(RET_K, 0, 0, ALLOW),
                 s(RET_K, 0, 0, refuse),
             ]);
         }
@@ -936,31 +844,14 @@ mod imp {
         filter
     }
 
-    pub fn command(sandbox: &Sandbox, cmd: Command) -> Result<Command, String> {
-        let kept = kept(sandbox);
-        let own = !(kept.readonly.is_empty() && kept.absent.is_empty()) && own_mounts();
-        command_with(sandbox, cmd, &kept, own)
-    }
-
-    /// Like [`command`], as on a system that lets no program make mounts of its own.
-    #[cfg(feature = "fake")]
-    pub fn command_without_mounts(sandbox: &Sandbox, cmd: Command) -> Result<Command, String> {
-        command_with(sandbox, cmd, &kept(sandbox), false)
-    }
-
-    fn command_with(sandbox: &Sandbox, mut cmd: Command, kept: &Kept, own: bool) -> Result<Command, String> {
+    pub fn command(sandbox: &Sandbox, mut cmd: Command) -> Result<Command, String> {
         let rights = write_rights(abi());
-        let (granted, binds) = plan(sandbox, kept, rights, own)?;
+        let granted = grants(sandbox, &kept(sandbox)?, rights)?;
         let ruleset = ruleset(&granted, rights)?;
-        let binds: Vec<_> = binds.iter().map(|(p, ro)| (p.as_path(), *ro)).collect();
-        let mounts = (!binds.is_empty()).then(|| Mounts::new(&binds, cmd.get_current_dir())).transpose()?;
-        let filter = syscall_filter(sandbox.network);
+        let filter = syscall_filter(sandbox.network, !sandbox.guarded || sandbox.services);
         // SAFETY: the closure only makes system calls on memory made before the fork.
         unsafe {
             cmd.pre_exec(move || {
-                if let Some(mounts) = &mounts {
-                    mounts.enter()?;
-                }
                 if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -999,23 +890,47 @@ mod imp {
     /// network, IP traffic. The folders come in as parameters, so no path is quoted into it.
     pub fn profile(sandbox: &Sandbox, kept: &Kept) -> String {
         let mut p = String::from("(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write*\n");
-        for i in 0..sandbox.writable.len() {
-            p.push_str(&format!("  (subpath (param \"W{i}\"))\n"));
+        for (i, w) in sandbox.writable.iter().enumerate() {
+            if !kept.roots.contains(w) {
+                p.push_str(&format!("  (subpath (param \"W{i}\"))\n"));
+            }
         }
         p.push_str(
             "  (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/dtracehelper\")\n  (regex #\"^/dev/tty\") \
              (regex #\"^/dev/fd/\") (literal \"/dev/ptmx\") (regex #\"^/dev/ttys\"))\n",
         );
-        // The last rule that fits holds.
-        for i in 0..kept.readonly.len() {
-            p.push_str(&format!("(deny file-write* (subpath (param \"K{i}\")))\n"));
-            p.push_str(&format!("(deny file-link (subpath (param \"K{i}\")))\n"));
+        // The last rule that fits holds: a folder, what is kept in it, then a folder inside it.
+        for root in &kept.roots {
+            let within = |path: &std::path::Path| path != root.as_path() && path.starts_with(root);
+            if let Some(i) = sandbox.writable.iter().position(|w| w == root) {
+                p.push_str(&format!("(allow file-write* (subpath (param \"W{i}\")))\n"));
+            }
+            // At any depth, there or not, as a repository is one wherever it is.
+            p.push_str(&format!("(deny file-write* (regex #\"{}\"))\n", pattern(root, "/(.+/)?\\.[gG][iI][tT](/|$)")));
+            for (i, _) in kept.readonly.iter().enumerate().filter(|(_, k)| within(k)) {
+                p.push_str(&format!("(deny file-write* (subpath (param \"K{i}\")))\n"));
+                p.push_str(&format!("(deny file-link (subpath (param \"K{i}\")))\n"));
+            }
+            for (i, _) in kept.above.iter().enumerate().filter(|(_, u)| within(u)) {
+                p.push_str(&format!("(deny file-write-unlink (literal (param \"U{i}\")))\n"));
+            }
+            for absent in kept.absent.iter().filter(|a| within(a)) {
+                p.push_str(&format!("(deny file-write* (regex #\"{}\"))\n", pattern(absent, "(/|$)")));
+            }
         }
-        for i in 0..kept.above.len() {
-            p.push_str(&format!("(deny file-write-unlink (literal (param \"U{i}\")))\n"));
-        }
-        for absent in &kept.absent {
-            p.push_str(&format!("(deny file-write* (regex #\"{}\"))\n", any_case(&absent.path)));
+        if sandbox.guarded && !sandbox.services {
+            // Docker, Podman, D-Bus and the ssh and gpg agents listen on socket files. The project's
+            // own stay, and the system's for names of computers.
+            p.push_str("(deny network-outbound (remote unix-socket))\n");
+            p.push_str("(allow network-outbound (remote unix-socket (subpath (param \"W0\"))))\n");
+            if sandbox.network {
+                p.push_str("(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))\n");
+            }
+            // The keychain, and signals to programs outside.
+            p.push_str(
+                "(deny mach-lookup (global-name \"com.apple.SecurityServer\") (global-name \"com.apple.securityd\") \
+                 (global-name \"com.apple.securityd.xpc\"))\n(deny signal)\n(allow signal (target same-sandbox))\n",
+            );
         }
         // Apple Events and Launch Services would start programs outside the sandbox.
         p.push_str(
@@ -1030,9 +945,9 @@ mod imp {
         p
     }
 
-    /// A pattern for `path` and all below it, in any case: nothing is there yet, so its name on
-    /// the disk would be the one the command gives it, and most Macs take `.GIT` for `.git`.
-    fn any_case(path: &std::path::Path) -> String {
+    /// A pattern for `path` in any case, then `rest`: nothing may be there yet, so its name on the
+    /// disk would be the one the command gives it, and most Macs take `.GIT` for `.git`.
+    fn pattern(path: &std::path::Path, rest: &str) -> String {
         let mut out = String::from("^");
         for c in path.to_string_lossy().chars() {
             match c {
@@ -1050,12 +965,12 @@ mod imp {
                 _ => out.push_str(".+"),
             }
         }
-        out.push_str("(/|$)");
+        out.push_str(rest);
         out
     }
 
     pub fn command(sandbox: &Sandbox, cmd: Command) -> Result<Command, String> {
-        let kept = kept(sandbox);
+        let kept = kept(sandbox)?;
         let mut out = Command::new(SANDBOX_EXEC);
         out.arg("-p").arg(profile(sandbox, &kept));
         for (letter, paths) in [("W", &sandbox.writable), ("K", &kept.readonly), ("U", &kept.above)] {

@@ -41,8 +41,9 @@ const SANDBOX_WAY_ON: &str = " If the sandbox stops a command, do not retry it u
 
 #[cfg(not(windows))]
 const SANDBOX_NOTE: &str = " When the user has the tab in auto mode, commands run in a sandbox without asking: \
-     only the working folder and the temporary folders can be written, .git, Git hooks and included Git config are \
-     read-only, and the network is off unless the user allowed it.";
+     only the working folder and the temporary folders can be written, .git, Git hooks and project settings (such as \
+     .claude, .mcp.json, .vscode, .cargo, .envrc) are read-only, sockets of services such as Docker and ssh-agent \
+     cannot be reached, and the network is off unless the user allowed it.";
 
 #[cfg(windows)]
 const SANDBOX_NOTE: &str = " When the user has the tab in auto mode, commands run in a sandbox without asking: \
@@ -92,6 +93,9 @@ pub fn description(wake: bool, asks: bool) -> String {
     // the same when the user flips it. On Windows this avoids probing MXC at startup.
     let sandbox = match (crate::sandbox::note_included(), asks) {
         (false, _) => String::new(),
+        (true, true) if crate::sandbox::TOP_FOLDER_CLOSED => {
+            format!("{SANDBOX_NOTE} {}{SANDBOX_WAY_ON}", crate::sandbox::TOP_FOLDER_NOTE)
+        }
         (true, true) => format!("{SANDBOX_NOTE}{SANDBOX_WAY_ON}"),
         (true, false) => SANDBOX_NOTE_ALONE.to_owned(),
     };

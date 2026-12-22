@@ -242,7 +242,7 @@ fn collect_with_bounds(cwd: &Path, bounds: WalkBounds) -> std::result::Result<(V
 
 /// The hooks folder, included config files and submodules of the repository at `root` that are
 /// inside `root`, there or not. For one whose folder is missing too, the topmost missing folder.
-pub(super) fn git_places(root: &Path) -> Vec<PathBuf> {
+fn git_places(root: &Path) -> Vec<PathBuf> {
     let root = crate::path_policy::strip_verbatim(root.to_path_buf());
     let places = crate::sandbox::git::places(&root);
     let all = places.git.into_iter().chain(places.hooks).chain(places.config);

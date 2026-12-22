@@ -2344,6 +2344,10 @@ impl Session {
         if by_rule && state.recovered.contains(id) {
             return false;
         }
+        let git = self.inner.bash_approvals().held().git.get(id).cloned().unwrap_or_default();
+        if by_rule && !git.is_empty() {
+            return false;
+        }
         // The user may have come back to the card, or answered it, a moment before.
         if let By::Nobody(now) = by
             && state.deadlines.get(id).is_none_or(|due| *due > now)
@@ -2468,6 +2472,10 @@ impl Session {
         if matches!(answer, Answer::Once | Answer::ForSession)
             && let Some((scope, prefixes)) = scope
         {
+            if by == By::User {
+                let file = self.inner.config.rules.read().unwrap().approved_repositories.clone();
+                crate::sandbox::trust::approve(&git.repositories, file.as_deref());
+            }
             let mut approvals = self.inner.bash_approvals().held();
             if answer == Answer::ForSession {
                 approvals.session.held().add(scope.clone(), prefixes);
@@ -2521,10 +2529,18 @@ impl Session {
         let pending = crate::approval::pending(&self.inner.store.snapshot());
         let rules = self.inner.config.rules.read().unwrap();
         let mut map = self.inner.ask_reasons.lock().unwrap();
-        map.clear();
+        // Which repositories are new does not follow from the rules.
+        let approvals = self.inner.bash_approvals().held();
+        map.retain(|id, _| approvals.git.get(id).is_some_and(|git| !git.is_empty()));
+        drop(approvals);
         for ask in pending {
-            if let Some(reason) =
-                rules.ask_reason(&self.inner.config.cwd, crate::command_safety::Shell::here(), &ask.name, &ask.input)
+            if !map.contains_key(&ask.id)
+                && let Some(reason) = rules.ask_reason(
+                    &self.inner.config.cwd,
+                    crate::command_safety::Shell::here(),
+                    &ask.name,
+                    &ask.input,
+                )
             {
                 map.insert(ask.id, reason);
             }

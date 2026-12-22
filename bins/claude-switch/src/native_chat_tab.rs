@@ -472,6 +472,7 @@ impl AppState {
             .iter()
             .filter_map(|p| claude_switch_agent::sandbox::validate_extra_writable_folder(Path::new(p)).ok())
             .collect();
+        rules.approved_repositories = private_folders.first().map(|dir| dir.join("approved-git-repositories.json"));
         (rules, uncertain)
     }
 
@@ -5408,6 +5409,7 @@ const NATIVE_NOTE_AUTO_1: u32 = 100_052;
 const NATIVE_NOTE_AUTO_2: u32 = 100_053;
 const NATIVE_NOTE_AUTO_3: u32 = 100_054;
 const NATIVE_NOTE_AUTO_4: u32 = 100_055;
+const NATIVE_NOTE_AUTO_5: u32 = 100_059;
 const NATIVE_NOTE_NETWORK: u32 = 100_056;
 const NATIVE_NOTE_OPEN_1: u32 = 100_057;
 const NATIVE_NOTE_OPEN_2: u32 = 100_058;
@@ -5455,7 +5457,21 @@ fn auto_menu(
             Item::new(NATIVE_NOTE_AUTO_1, "Commands can read almost all your files, including").enabled(false),
             Item::new(NATIVE_NOTE_AUTO_2, "browser profiles, SSH files, Switch settings and sessions.").enabled(false),
             Item::new(NATIVE_NOTE_AUTO_3, "They can write in the project and shared temporary folders.").enabled(false),
+            Item::new(
+                NATIVE_NOTE_AUTO_4,
+                "Project settings (.git, .claude, .mcp.json, .vscode, .cargo) stay read-only.",
+            )
+            .enabled(false),
         ]);
+        if claude_switch_agent::sandbox::TOP_FOLDER_CLOSED {
+            items.push(
+                Item::new(
+                    NATIVE_NOTE_AUTO_5,
+                    "New files can be made in subfolders, not directly in the project folder.",
+                )
+                .enabled(false),
+            );
+        }
     }
     items.extend([
         Item::new(NATIVE_NETWORK, "Allow network access").checked(network).enabled(auto).sep(),

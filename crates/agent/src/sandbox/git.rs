@@ -10,6 +10,7 @@ use std::path::{Component, Path, PathBuf};
 const MAX_TEXT: u64 = 1024 * 1024;
 const MAX_INDEX: u64 = 256 * 1024 * 1024;
 const MAX_DEPTH: usize = 8;
+const MAX_CONFIGS: usize = 64;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Places {
@@ -21,10 +22,34 @@ pub(crate) struct Places {
     pub config: Vec<PathBuf>,
 }
 
-/// The places of the repository or linked worktree at `root`, submodules included.
+/// The places of the repository or linked worktree at `root`, submodules included, and of the one
+/// that `root` is a folder of. Some may lie outside `root`.
 pub(crate) fn places(root: &Path) -> Places {
+    places_with(root, &global_configs())
+}
+
+fn places_with(root: &Path, globals: &[PathBuf]) -> Places {
     let mut out = Places::default();
-    collect(root, 0, &mut out);
+    collect(root, globals, 0, &mut out);
+    if let Some(around) = root.ancestors().skip(1).find(|a| a.join(".git").symlink_metadata().is_ok()) {
+        collect(around, globals, 0, &mut out);
+    }
+    out
+}
+
+/// The config files of the user and the system.
+fn global_configs() -> Vec<PathBuf> {
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let home = var(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    let mut out: Vec<PathBuf> = var("GIT_CONFIG_GLOBAL").into_iter().chain(var("GIT_CONFIG_SYSTEM")).collect();
+    out.extend(home.iter().map(|h| h.join(".gitconfig")));
+    out.extend(var("XDG_CONFIG_HOME").or_else(|| home.map(|h| h.join(".config"))).map(|c| c.join("git/config")));
+    let system: &[&str] = if cfg!(windows) {
+        &["C:/Program Files/Git/etc/gitconfig", "C:/ProgramData/Git/config"]
+    } else {
+        &["/etc/gitconfig", "/usr/local/etc/gitconfig", "/opt/homebrew/etc/gitconfig"]
+    };
+    out.extend(system.iter().map(PathBuf::from));
     out
 }
 
@@ -36,30 +61,53 @@ fn add(list: &mut Vec<PathBuf>, path: PathBuf) -> bool {
     new
 }
 
-fn collect(root: &Path, depth: usize, out: &mut Places) {
+/// The folder a `.git` pointer file leads to, and the common one of a linked worktree.
+pub(crate) fn pointed(entry: &Path) -> Vec<PathBuf> {
+    let base = entry.parent().unwrap_or(entry);
+    let Some(dir) = pointer(entry, "gitdir:").map(|p| join(base, &p)) else { return Vec::new() };
+    let common = common_of(&dir);
+    std::iter::once(dir).chain(common).collect()
+}
+
+/// The common folder that a repository's own folder names.
+pub(crate) fn common_of(dir: &Path) -> Option<PathBuf> {
+    pointer(&dir.join("commondir"), "").map(|p| join(dir, &p))
+}
+
+fn collect(root: &Path, globals: &[PathBuf], depth: usize, out: &mut Places) {
     let entry = root.join(".git");
     if !add(&mut out.git, entry.clone()) || depth >= MAX_DEPTH {
         return;
     }
     let (dir, common) = if entry.is_dir() {
-        (entry.clone(), entry)
+        let common = common_of(&entry).unwrap_or_else(|| entry.clone());
+        (entry, common)
     } else {
-        let Some(dir) = pointer(&entry, "gitdir:").map(|p| join(root, &p)) else { return };
-        let common = pointer(&dir.join("commondir"), "").map_or_else(|| dir.clone(), |p| join(&dir, &p));
-        add(&mut out.git, dir.clone());
-        add(&mut out.git, common.clone());
-        (dir, common)
+        let found = pointed(&entry);
+        let Some(dir) = found.first() else { return };
+        let common = found.last().unwrap_or(dir).clone();
+        (dir.clone(), common)
     };
+    add(&mut out.git, dir.clone());
+    add(&mut out.git, common.clone());
     let mut sha256 = false;
-    for file in [common.join("config"), dir.join("config.worktree")] {
+    let mut files: Vec<PathBuf> = globals.to_vec();
+    files.extend([common.join("config"), dir.join("config.worktree")]);
+    // Included files are added while this goes on.
+    let mut at = 0;
+    while at < files.len() && at < MAX_CONFIGS {
+        let file = files[at].clone();
+        at += 1;
         let text = read(&file, MAX_TEXT).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-        for (key, value) in settings(&text) {
+        for (key, value, _) in settings(&text) {
             match key.as_str() {
                 "core.hookspath" => {
                     add(&mut out.hooks, join(root, &value));
                 }
                 "include.path" => {
-                    add(&mut out.config, join(file.parent().unwrap_or(root), &value));
+                    let included = join(file.parent().unwrap_or(root), &value);
+                    add(&mut out.config, included.clone());
+                    add(&mut files, included);
                 }
                 "extensions.objectformat" => sha256 |= value.eq_ignore_ascii_case("sha256"),
                 _ => {}
@@ -81,12 +129,12 @@ fn collect(root: &Path, depth: usize, out: &mut Places) {
     for link in links {
         // Git keeps `..` and absolute names out of the index; so do we.
         if Path::new(&link).components().all(|c| matches!(c, Component::Normal(_))) {
-            collect(&root.join(link), depth + 1, out);
+            collect(&root.join(link), globals, depth + 1, out);
         }
     }
 }
 
-fn read(path: &Path, max: u64) -> Option<Vec<u8>> {
+pub(super) fn read(path: &Path, max: u64) -> Option<Vec<u8>> {
     let meta = std::fs::metadata(path).ok()?;
     (meta.is_file() && meta.len() <= max).then(|| std::fs::read(path).ok()).flatten()
 }
@@ -106,13 +154,33 @@ fn join(base: &Path, value: &str) -> PathBuf {
     crate::path_policy::normalize_lexical(&if path.is_absolute() { path } else { base.join(path) })
 }
 
-/// The settings of a config file with their section, in lower case (`core.hookspath`). A
-/// subsection is left out, so `includeIf "…"` reads as `include`.
-fn settings(text: &str) -> Vec<(String, String)> {
-    let mut section = String::new();
+/// A config's text without the lines a fetch, a push or a new branch writes, none of which names
+/// a program.
+pub(super) fn without_branches(text: &str) -> String {
+    let harmless = |key: &str| {
+        let (section, name) = key.split_once('.').unwrap_or((key, ""));
+        matches!(
+            (section, name),
+            ("branch", "remote" | "merge" | "rebase" | "pushremote" | "description")
+                | ("remote", "url" | "pushurl" | "fetch" | "push" | "tagopt" | "prune")
+                | ("user", "name" | "email")
+        )
+    };
+    settings(text)
+        .into_iter()
+        .filter(|(key, ..)| !harmless(key))
+        .map(|(key, value, sub)| format!("{key} {sub}={value}\n"))
+        .collect()
+}
+
+/// The settings of a config file with their section, in lower case (`core.hookspath`), and the
+/// line of the section. A subsection is left out of the name, so `includeIf "…"` reads as
+/// `include`.
+fn settings(text: &str) -> Vec<(String, String, String)> {
+    let (mut section, mut head) = (String::new(), String::new());
     let mut out = Vec::new();
     for line in text.lines() {
-        let mut line = line.trim();
+        let mut line = line.trim().trim_start_matches('\u{feff}');
         if let Some(rest) = line.strip_prefix('[') {
             // A subsection in quotes may hold a `]`.
             let mut quoted = false;
@@ -120,16 +188,17 @@ fn settings(text: &str) -> Vec<(String, String)> {
                 quoted ^= *c == '"';
                 *c == ']' && !quoted
             });
-            let Some((end, _)) = end else { continue };
-            let name = rest[..end].split([' ', '\t', '"', '.']).next().unwrap_or("").to_ascii_lowercase();
+            let end = end.map_or(rest.len(), |(end, _)| end);
+            head = rest[..end].to_owned();
+            let name = head.split([' ', '\t', '"', '.']).next().unwrap_or("").to_ascii_lowercase();
             section = if name == "includeif" { "include".into() } else { name };
-            line = rest[end + 1..].trim();
+            line = rest.get(end + 1..).unwrap_or("").trim();
         }
         if line.is_empty() || line.starts_with(['#', ';']) {
             continue;
         }
-        let Some((key, value)) = line.split_once('=') else { continue };
-        out.push((format!("{section}.{}", key.trim().to_ascii_lowercase()), value_of(value.trim())));
+        let (key, value) = line.split_once('=').unwrap_or((line, ""));
+        out.push((format!("{section}.{}", key.trim().to_ascii_lowercase()), value_of(value.trim()), head.clone()));
     }
     out
 }
@@ -257,10 +326,19 @@ mod tests {
         std::fs::create_dir(root.join("lib")).unwrap();
         std::fs::write(root.join("lib/.git"), "gitdir: ../.git/modules/lib\n").unwrap();
         std::fs::write(git.join("modules/lib/config"), "[core]\nhookspath=hooks\n").unwrap();
-        let found = places(root);
+        let found = places_with(root, &[]);
         assert_eq!(found.git, [git.clone(), root.join("lib/.git"), git.join("modules/lib")]);
         assert_eq!(found.hooks, [root.join("tools/hooks"), root.join("lib/hooks")]);
         assert_eq!(found.config, [root.join(".gitconfig"), root.join("team.inc")]);
+
+        // Named by an included file, by the user's own config, and by the repository around a folder.
+        std::fs::write(root.join("team.inc"), "[core]\nhooksPath = included\n").unwrap();
+        let global = dir.path().join("global");
+        std::fs::write(&global, "[core]\nhooksPath = tools/mine\n").unwrap();
+        let hooks = places_with(&root.join("tools"), &[global]).hooks;
+        for hook in ["included", "tools/mine", "tools/hooks"] {
+            assert!(hooks.contains(&root.join(hook)), "{hook}: {hooks:?}");
+        }
     }
 
     #[test]
@@ -273,7 +351,7 @@ mod tests {
         let tree = dir.path().join("w");
         std::fs::create_dir(&tree).unwrap();
         std::fs::write(tree.join(".git"), format!("gitdir: {}\n", own.display())).unwrap();
-        let found = places(&tree);
+        let found = places_with(&tree, &[]);
         assert_eq!(found.git, [tree.join(".git"), own, dir.path().join("main/.git")]);
         assert_eq!(found.hooks, [tree.join(".husky/_")]);
     }

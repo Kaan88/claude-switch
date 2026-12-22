@@ -19,7 +19,7 @@ const EVERYDAY: &[&str] = &["open", "kill", "security", "gio"];
 const PLAIN_RUNNERS: &[&str] = &["find", "fd", "awk", "gawk", "mawk", "sed", "gsed", "tee"];
 
 /// Whether a script runs a program that reaches past the sandbox, or may do so.
-pub(super) fn leaves(shell: Shell, script: &str, cwd: &Path, env: &EnvView) -> bool {
+pub(crate) fn leaves(shell: Shell, script: &str, cwd: &Path, env: &EnvView) -> bool {
     let list = if shell == Shell::PowerShell { LEAVE_ON_WINDOWS } else { LEAVE_SANDBOX };
     let analysis = command_safety::analyze_with_context(shell, script, cwd, env);
     let any_word = |except: &[&str]| {
@@ -36,9 +36,12 @@ pub(super) fn leaves(shell: Shell, script: &str, cwd: &Path, env: &EnvView) -> b
     if programs.iter().any(|p| list.contains(&p.as_str())) {
         return true;
     }
-    let runs_code =
-        |p: &String| (RUNNERS.contains(&p.as_str()) || p.starts_with("python")) && !PLAIN_RUNNERS.contains(&p.as_str());
-    programs.iter().any(runs_code) && any_word(EVERYDAY)
+    programs.iter().any(|p| runs_other_programs(p)) && any_word(EVERYDAY)
+}
+
+/// Whether a program runs code or programs that the analysis does not see.
+pub(crate) fn runs_other_programs(program: &str) -> bool {
+    (RUNNERS.contains(&program) || program.starts_with("python")) && !PLAIN_RUNNERS.contains(&program)
 }
 
 impl Rules {
@@ -79,8 +82,8 @@ impl Rules {
                 && inside.iter().all(|rel| path_policy::match_protected_relative(rel).is_none())
                 && !path_policy::path_contains(&real, &project)
                 && !path_policy::matches_git_pointer_target(&project, &real)
-                // A repository of its own, with work that may be nowhere else.
-                && real.join(".git").symlink_metadata().is_err()
+                // A repository in it may hold work that is nowhere else. Where that cannot be told, it asks.
+                && crate::sandbox::scan::look(&real).is_ok_and(|f| f.git.is_empty() && f.bare.is_empty())
         })
     }
 }
@@ -287,6 +290,7 @@ mod tests {
         let cache = dir.path().join("cache");
         let clone = cwd.join("clone");
         std::fs::create_dir_all(clone.join(".git")).unwrap();
+        std::fs::create_dir_all(cwd.join("vendor/deep/clone/.git")).unwrap();
         std::fs::create_dir_all(cwd.join("sub")).unwrap();
         std::fs::create_dir_all(&cache).unwrap();
         let mut rules = sandbox_mode();
@@ -324,6 +328,8 @@ mod tests {
             bash("rm -rf .git"),
             bash("rm -rf sub/.git/hooks"),
             bash("rm -rf clone"),
+            bash("rm -rf vendor"),
+            bash("rm -rf vendor/*"),
             bash("rm -rf ../other"),
             bash("rm -rf \"$BUILD_DIR\""),
             bash("rm -rf \"$(pwd)\""),
