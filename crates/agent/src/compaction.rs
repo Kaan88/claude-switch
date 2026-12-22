@@ -4,10 +4,12 @@
 mod evidence;
 pub(crate) mod findings;
 mod ledger;
+mod meter;
 use crate::redact::Redactor;
 mod request;
 mod running;
 pub use evidence::{Evidence, Snapshot, Written};
+pub(crate) use meter::Meter;
 use oi_kit_provider_types::conversation::Conversation;
 use oi_kit_provider_types::conversation::message::{Message, MessageContent, MessageMetadata};
 pub(crate) use request::Capture;
@@ -17,6 +19,11 @@ pub(crate) use running::{Progress, Running};
 /// What the model reads after the summary.
 pub const CONTINUATION: &str = "Your context was compacted. Here is a summary of the conversation so \
      far. Do not mention that you read a summary or that the conversation was compacted. Continue from it naturally.";
+
+/// Follows tool results that a summary was written after. The gateway matches a request that ends in
+/// tool results to the process waiting for them, whatever else the request says, and that process
+/// goes on with the whole old conversation. The user's words after them begin a new one.
+pub const GO_ON: &str = "Continue from here.";
 
 /// The conversation after compaction: `messages`, hidden from the model, then `summary` and
 /// [`CONTINUATION`], which only the model reads.
@@ -420,8 +427,15 @@ pub(crate) fn projected(c: &Conversation, point: Option<u64>, redact: &Redactor)
     note =
         note.with_text(format!("\n{CONTINUATION}\nEarlier messages follow in the order they were written.\n{extra}"));
     let mut out = vec![note];
+    let results = kept.last().is_some_and(|(_, m)| m.is_tool_response());
     out.extend(kept.into_iter().map(|(_, m)| m));
-    out.extend_from_slice(&messages[at + 1 + usize::from(legacy)..]);
+    let after = &messages[at + 1 + usize::from(legacy)..];
+    // In every request after this summary alike, so that the cached prefix stays the same.
+    let prompt = |m: &Message| reconstructible(m) && m.role == rmcp::model::Role::User && !m.is_tool_response();
+    if results && !after.first().is_some_and(prompt) {
+        out.push(Message::user().with_text(GO_ON));
+    }
+    out.extend_from_slice(after);
     if !redact.is_empty() {
         // Fail closed if a value cannot round-trip after removing a key.
         out = evidence::clean(redact, &out).unwrap_or_else(|_| vec![Message::user().with_text("[redacted]")]);

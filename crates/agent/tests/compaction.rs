@@ -1650,3 +1650,107 @@ fn private_findings_survive_an_outside_checkpoint_without_leaving_the_tab() {
     assert!(notes[1].contains("outside-checkpoint") && notes[1].contains("first-private-fact"));
     assert!(notes[2].contains("later-private-fact") && notes[2].contains("first-private-fact"));
 }
+
+/// A session on a 1M window whose history is really about 350,000 tokens after its first answer.
+fn wide(model: &FakeModel, dir: &Dir, point: u64, n: Arc<AtomicUsize>) -> (Session, mpsc::Receiver<()>) {
+    let (tx, rx) = mpsc::channel();
+    let mut c = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    c.cwd = dir.0.clone();
+    c.context_window = Some(1_000_000);
+    c.compaction = Some(Policy::new(
+        HardPoint::Tokens(point),
+        Arc::new(move |_, _, _| Ok(format!("checkpoint{}", n.fetch_add(1, Ordering::Relaxed)))),
+    ));
+    let wake = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    (Session::open_file("wide", c, &dir.0.join("wide.jsonl"), wake).unwrap(), rx)
+}
+
+fn big(tokens: usize, used: u64) -> fake::Reply {
+    fake::anthropic_turn(
+        &[&"a".repeat(tokens * 3)],
+        &[fake::Call("call-1", "Glob", serde_json::json!({"pattern":"*.none"}))],
+        Tokens { input: used, ..Default::default() },
+    )
+}
+
+fn told(used: u64) -> fake::Reply {
+    fake::anthropic_turn(&["done"], &[], Tokens { input: used, ..Default::default() })
+}
+
+#[test]
+fn a_history_shortened_below_the_session_is_summarized_before_it_is_back() {
+    // The process behind the endpoint writes its own summary at about 360,000 tokens.
+    let dir = Dir::new("shortened");
+    let model = FakeModel::start(vec![big(350_000, 350_000), step(2, 60_000), step(3, 45_000), told(46_000)]);
+    let n = Arc::new(AtomicUsize::new(0));
+    let (s, rx) = wide(&model, &dir, 400_000, n.clone());
+    s.send("work");
+    assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
+    assert_eq!(n.load(Ordering::Relaxed), 1);
+    assert_eq!(model.model_requests().len(), 4);
+
+    // It does so in a turn's last answer, and the whole history is back with the next message.
+    let dir = Dir::new("returned");
+    let model = FakeModel::start(vec![big(350_000, 350_000), told(60_000), step(2, 351_000), told(45_000)]);
+    let n = Arc::new(AtomicUsize::new(0));
+    let (s, rx) = wide(&model, &dir, 400_000, n.clone());
+    s.send("work");
+    assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
+    assert_eq!(n.load(Ordering::Relaxed), 0);
+    s.send("more");
+    assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
+    assert_eq!(n.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn the_old_size_after_a_summary_does_not_end_a_chat_whose_request_is_small() {
+    let dir = Dir::new("old-size");
+    let model =
+        FakeModel::start(vec![step(1, 410_000), step(2, 411_000), step(3, 412_000), step(4, 45_000), told(46_000)]);
+    let n = Arc::new(AtomicUsize::new(0));
+    let (s, rx) = wide(&model, &dir, 400_000, n.clone());
+    s.send("work");
+    assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
+    assert_eq!(n.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn the_usage_of_two_calls_added_up_is_not_the_size_of_the_context() {
+    let dir = Dir::new("added-up");
+    let model = FakeModel::start(vec![big(110_000, 110_000), step(2, 226_000), step(3, 117_000), told(118_000)]);
+    let n = Arc::new(AtomicUsize::new(0));
+    let (s, rx) = wide(&model, &dir, 200_000, n.clone());
+    s.send("work");
+    assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
+    assert_eq!(n.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn a_summary_in_a_turn_ends_the_process_that_waits_for_its_results() {
+    // The gateway continues the waiting process when a request ends in tool results alone, and
+    // begins a new one when the user's words follow them.
+    let dir = Dir::new("new-process");
+    let model = FakeModel::start(vec![step(1, 410_000), step(2, 45_000), told(46_000), told(47_000)]);
+    let (s, rx) = wide(&model, &dir, 400_000, Default::default());
+    s.send("work");
+    assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
+    s.send("more");
+    assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
+    let sent: Vec<_> =
+        model.model_requests().iter().map(|r| r.json()["messages"].as_array().unwrap().clone()).collect();
+    let go_on = claude_switch_agent::compaction::GO_ON;
+    assert!(!sent[0].iter().any(|m| m.to_string().contains(go_on)));
+    let last = sent[1].last().unwrap();
+    let blocks = last["content"].as_array().unwrap();
+    assert_eq!((last["role"].as_str(), blocks.last().unwrap()["text"].as_str()), (Some("user"), Some(go_on)));
+    let at = sent[1].iter().map(serde_json::Value::to_string).collect::<String>();
+    assert!(at.find("\"tool_result\"").unwrap() < at.find(go_on).unwrap());
+    // The later requests keep it in place, and end in their results alone: they go on in the new process.
+    for later in &sent[2..] {
+        assert_eq!(later.iter().filter(|m| m.to_string().contains(go_on)).count(), 1);
+        assert!(later[sent[1].len() - 1].to_string().contains(go_on));
+    }
+    assert!(!sent[2].last().unwrap().to_string().contains(go_on));
+}
