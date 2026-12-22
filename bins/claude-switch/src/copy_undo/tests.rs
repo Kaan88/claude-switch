@@ -114,8 +114,10 @@ fn the_original_keeps_its_place_until_the_note_goes_and_the_copy_is_verified() {
         assert!(Instant::now() < deadline && !app.compact.copy_checks.is_empty());
         std::thread::sleep(Duration::from_millis(2));
     }
-    app.settle_delete_jobs(now);
     assert_eq!(app.marks.handed_over_to(A), Some(copy.as_str()));
+    app.settle_delete_jobs(now);
+    // The recycled original's own entry goes; the copy still names it.
+    assert_eq!(app.marks.parent(&copy), Some(A));
     assert!(!original.exists() && bin.moved().len() == 1);
 }
 
