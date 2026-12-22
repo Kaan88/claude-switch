@@ -25,6 +25,8 @@ use crate::dialogs::{Dialog, Pending};
 use crate::list::now_ms;
 use crate::state::{AppState, Target};
 
+mod usage_view;
+
 /// How often the jobs and the shown output are read while the tab shows.
 pub const POLL: Duration = Duration::from_secs(1);
 /// How many ended jobs the list keeps under the pending ones.
@@ -34,8 +36,10 @@ const HEAD_H: f32 = 46.0;
 const PAD: f32 = 24.0;
 const LABEL_W: f32 = 104.0;
 
+/// Every job, and the listed ones.
+type Jobs = (Arc<Vec<BridgeJob>>, Vec<BridgeJob>);
 /// The folders read, whether one of them exists, and their jobs.
-type ScanResult = (Vec<PathBuf>, bool, io::Result<Vec<BridgeJob>>);
+type ScanResult = (Vec<PathBuf>, bool, io::Result<Jobs>);
 
 /// A job as the tab knows it: its state folder and its id.
 pub type JobKey = (PathBuf, String);
@@ -59,6 +63,9 @@ pub struct WorkersTab {
     scanners: Arc<Mutex<HashMap<PathBuf, Scanner>>>,
     scan: Option<Job<ScanResult>>,
     pub jobs: Vec<BridgeJob>,
+    /// Every job read, those too old for the list included: a session or a branch may hold them.
+    all: Arc<Vec<BridgeJob>>,
+    usage: usage_view::Reads,
     /// The folder was read at least once.
     pub scanned: bool,
     pub error: Option<String>,
@@ -337,17 +344,25 @@ impl WorkersTab {
                 let present = dirs.iter().any(|d| d.is_dir());
                 let mut scanners = scanners.lock().unwrap_or_else(|e| e.into_inner());
                 let jobs = if demo {
-                    bridge::scan_all(&mut scanners, &dirs, ENDED, |pid, _| pid != DEMO_GONE)
+                    bridge::scan_all(&mut scanners, &dirs, usize::MAX, |pid, _| pid != DEMO_GONE)
                 } else {
-                    bridge::scan_all(&mut scanners, &dirs, ENDED, bridge::process::owner_alive)
+                    bridge::scan_all(&mut scanners, &dirs, usize::MAX, bridge::process::owner_alive)
                 };
+                // The pending ones come first.
+                let jobs = jobs.map(|all| {
+                    let pending = all.iter().take_while(|j| j.pending()).count();
+                    let listed = all.iter().take(pending + ENDED).cloned().collect();
+                    (Arc::new(all), listed)
+                });
                 (dirs, present, jobs)
             })
             .ok();
         }
         if let Some(output) = &mut self.output {
-            output.poll_read(wake);
+            output.poll_read(wake.clone());
         }
+        let selected = self.selected_job().cloned();
+        self.usage.poll(&self.all, selected.as_ref(), wake);
     }
 
     /// Takes what the reads delivered: true when the tab needs drawing again.
@@ -366,7 +381,7 @@ impl WorkersTab {
             match result {
                 Some((dirs, present, Ok(jobs))) => {
                     (self.dirs, self.present) = (dirs, present);
-                    self.jobs = jobs;
+                    (self.all, self.jobs) = jobs;
                     self.error = None;
                 }
                 Some((dirs, present, Err(e))) => {
@@ -383,6 +398,9 @@ impl WorkersTab {
             }
             self.follow_selection();
         }
+        let selected = self.selected_job().cloned();
+        let wake = self.wake.clone().map(|wake| move || wake());
+        changed |= self.usage.take(&self.all, selected.as_ref(), wake);
         if let Some(output) = &mut self.output {
             changed |= output.take();
             // More of the log waits: do not leave it to the next tick of the feed timer.
@@ -572,6 +590,7 @@ pub(crate) fn demo_jobs(dir: &Path, now: u64) -> io::Result<()> {
             "id": id, "owner": owner, "status": status, "started": started,
             "directory": format!("C:\\Users\\demo\\Desktop\\{folder}"), "label": label,
             "worker": worker, "model": model, "lastTool": tool, "files": [], "reply": "", "ok": status == "done",
+            "session": if status == "queued" { String::new() } else { format!("demo-{folder}") },
         });
         if status != "queued" {
             state["running"] = json!(started + 2_000);
@@ -593,6 +612,7 @@ pub(crate) fn demo_jobs(dir: &Path, now: u64) -> io::Result<()> {
         json!({"type":"text","part":{"type":"text","text":"I'll find where tiles are evicted, then run the cache tests."}}),
         json!({"type":"tool_use","part":{"tool":"grep","state":{"status":"completed","title":"evict","input":{"pattern":"evict"}}}}),
         json!({"type":"tool_use","part":{"tool":"read","state":{"status":"completed","title":"src/tiles/cache.rs","input":{}}}}),
+        json!({"type":"step_finish","part":{"id":"p1","type":"step-finish","tokens":{"input":9_120,"output":412,"reasoning":260,"cache":{"read":14_336,"write":0}}}}),
         json!({"type":"text","part":{"type":"text","text":"Eviction picks the tile with the oldest file time. Two tiles written in the same tick get the same time on Windows, so the order is not exact. A use counter fixes that."}}),
         json!({"type":"tool_use","part":{"tool":"edit","state":{"status":"completed","title":"src/tiles/cache.rs","input":{}}}}),
         json!({"type":"tool_use","part":{"tool":"bash","state":{"status":"error","input":{"command":"cargo test -p tiles cache"},"error":"1 test failed"}}}),
@@ -607,7 +627,7 @@ pub(crate) fn demo_jobs(dir: &Path, now: u64) -> io::Result<()> {
     let lines = |events: &[serde_json::Value]| events.iter().map(|e| format!("{e}\n")).collect::<String>();
     std::fs::write(dir.join("job_k3x_4-tile-cache.jsonl"), lines(&opencode))?;
     std::fs::write(dir.join("job_k3x_3-readme.jsonl"), lines(&claude))?;
-    std::fs::write(dir.join("job_k3x_2-search-fuzz.jsonl"), lines(&opencode[..6]))?;
+    std::fs::write(dir.join("job_k3x_2-search-fuzz.jsonl"), lines(&opencode[..7]))?;
     std::fs::write(dir.join("job_k3x_1-crlf.jsonl"), lines(&opencode[..3]))?;
     Ok(())
 }
@@ -667,6 +687,7 @@ impl AppState {
     pub fn start_workers(&mut self) {
         if let Some(roots) = self.source.roots().cloned() {
             self.workers = WorkersTab::configured();
+            self.workers.usage = usage_view::Reads::kept_in(bridge::ledger::path(&roots));
             self.workers.notes = claude_switch_core::helpers::workers_notes(&pieces(&roots));
             crate::workers_page::remember(crate::workers_page::read(&roots));
         }
@@ -1030,6 +1051,8 @@ fn draw_details(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect) {
         }
         y += 32.0 + 22.0;
     }
+    p.fill(Rect::new(x, y - 8.0, w, p.px()), pal.line);
+    y += usage_view::draw(p, pal, x, y, w, st.workers.usage.of(&job)) + 18.0;
     p.fill(Rect::new(x, y - 8.0, w, p.px()), pal.line);
     p.text(Face::Semibold, 13.0, x, y + 10.0, "Output", pal.text, w);
     if st.workers.output.as_ref().is_some_and(|o| o.id == job.id && o.dir == job.dir && !o.entries.is_empty()) {

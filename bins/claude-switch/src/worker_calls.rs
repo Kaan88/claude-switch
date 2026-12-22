@@ -6,7 +6,7 @@
 //! takes what the bridge's own state file says of it (label, worker and folder, no effort). Shared
 //! by every pane of the window.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,7 +15,7 @@ use std::time::SystemTime;
 use claude_switch_core::Roots;
 use claude_switch_core::bridge::{self, WorkerCall, calls::Calls};
 use claude_switch_core::marks::Marks;
-use claude_switch_core::transcript::McpTask;
+use claude_switch_core::transcript::{McpStatus, McpTask};
 
 /// How long a same-stamp miss is remembered before rereading both JSON files again.
 const MISS_RETRY_MS: u64 = 5_000;
@@ -49,6 +49,8 @@ pub(crate) struct Store {
     /// What the bridge's file said of a job without a kept call, cached with its file stamp so
     /// appearance, edits and removal all invalidate it.
     bridge: HashMap<String, BridgeRead>,
+    /// Running jobs whose branch was looked up ([`Store::note_branches`]).
+    noted: HashSet<String>,
     /// The last time a missing-job lookup forced a reread of unchanged files at a given
     /// `(calls_stamp, marks_stamp)` pair. One value rather than per job, so any number of
     /// unresolved jobs stays throttled to at most one forced reread per [`MISS_RETRY_MS`].
@@ -93,6 +95,7 @@ pub(crate) fn fill(tasks: &mut [McpTask], session: Option<&str>, record: bool) {
     let Ok(mut guard) = STORE.lock() else { return };
     if let Some(store) = guard.as_mut() {
         store.fill(tasks, session, record, &dirs, claude_switch_core::usage::now_ms());
+        store.note_branches(tasks, &dirs);
         HAS_PENDING.store(store.has_pending(), Ordering::Release);
     }
 }
@@ -107,12 +110,29 @@ impl Store {
             marks: None,
             marks_stamp: None,
             bridge: HashMap::new(),
+            noted: HashSet::new(),
             last_miss_reload: None,
         }
     }
 
     pub(crate) fn has_pending(&self) -> bool {
         !self.pending.is_empty()
+    }
+
+    /// Writes down the branch each running job started on, once: by the time the Workers tab is
+    /// opened, the job's worktree may be gone (`bridge::ledger`).
+    fn note_branches(&mut self, tasks: &[McpTask], bridge_dirs: &[PathBuf]) {
+        for task in tasks.iter().filter(|t| t.status == McpStatus::Running && is_job(&t.job)) {
+            if self.noted.contains(&task.job) {
+                continue;
+            }
+            let file = format!("{}.json", task.job);
+            if let Some(dir) = bridge_dirs.iter().find(|dir| dir.join(&file).is_file())
+                && bridge::ledger::note_branch(&bridge::ledger::path(&self.roots), dir, &task.job)
+            {
+                self.noted.insert(task.job.clone());
+            }
+        }
     }
 
     fn reload_calls(&mut self, path: &Path, stamp: Option<FileStamp>) {
@@ -258,7 +278,7 @@ mod tests {
     use std::sync::atomic::AtomicU64;
 
     use claude_switch_core::bridge::calls::KEPT;
-    use claude_switch_core::transcript::{ItemId, McpStatus};
+    use claude_switch_core::transcript::ItemId;
 
     const S1: &str = "11111111-1111-4111-8111-111111111111";
     const S2: &str = "22222222-2222-4222-8222-222222222222";

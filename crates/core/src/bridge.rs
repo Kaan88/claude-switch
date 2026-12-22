@@ -7,7 +7,8 @@
 //! The state's fields, as the bridge writes them: `id`, `owner` (the pid of the server instance
 //! that runs it), `status` (`queued`, `running`, `done`, `failed`, `cancelled`, `timeout`),
 //! `started`, `running` and `finished` (ms since 1970), `directory`, `label`, `worker`, `model`,
-//! `effort` (optional, from bridge 4.5.1 when the run passed one or the worker defines one;
+//! `session` (the worker's own, empty until known), `effort` (optional, from bridge 4.5.1 when
+//! the run passed one or the worker defines one;
 //! bridge 0.6.0 also writes it for a runner default alongside `effortDefault: true`),
 //! `lastTool`, `inFlight` (`{label, since}` or null), `waiting` (why it is queued), `childPid` (the
 //! worker process it started), `lastEvent`. A job whose owner has exited stays `running` or
@@ -17,10 +18,13 @@
 //! `cliworkers` server does): [`folders`] finds every folder the configs set, and the jobs of all
 //! of them are read together, each known by its folder and id ([`scan_all`], [`Watch`]).
 
+pub mod branch;
 pub mod calls;
 pub mod folders;
+pub mod ledger;
 pub mod log;
 pub mod process;
+pub mod usage;
 
 use std::collections::HashMap;
 use std::io;
@@ -151,6 +155,8 @@ pub struct Job {
     /// than set on the call or worker.
     pub effort_default: bool,
     pub directory: PathBuf,
+    /// The worker's own session, which later jobs may go on with. Empty in the file until known.
+    pub session: Option<String>,
     /// The state folder the file was read from: with the id, what tells one job from another.
     pub dir: PathBuf,
     pub state: State,
@@ -224,6 +230,7 @@ impl Job {
             effort: text("effort"),
             effort_default: v.get("effortDefault").and_then(Value::as_bool).unwrap_or(false),
             directory: str_field(&v, "directory").map(|s| PathBuf::from(plain(s, MAX_PATH))).unwrap_or_default(),
+            session: text("session"),
             dir: dir.to_path_buf(),
             state: State::parse(str_field(&v, "status").unwrap_or("")),
             owner_gone: false,

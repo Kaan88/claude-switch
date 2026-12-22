@@ -1,0 +1,166 @@
+use super::*;
+use crate::util::testing::{TempDir, put};
+use serde_json::json;
+
+const FOREVER: Duration = Duration::from_secs(600);
+
+fn job(dir: &Path, id: &str, status: &str, session: &str, folder: &Path, started_s: u64) {
+    let state = json!({"id": id, "owner": 1, "status": status, "started": started_s * 1000,
+        "running": started_s * 1000, "directory": folder, "label": id, "worker": "w",
+        "model": "codex/gpt-6.3-astra", "effort": "high", "session": session});
+    put(&dir.join(format!("{id}.json")), &state.to_string());
+}
+
+/// A Codex stream that goes on from `from` tokens of input in steps of `each`.
+fn stream(turn: &str, from: u64, each: &[u64]) -> String {
+    let usage = |n: u64| json!({"totalTokens": n, "inputTokens": n, "cachedInputTokens": 0, "outputTokens": 0});
+    let report = |turn: &str, total: u64, last: u64| {
+        json!({"method": "thread/tokenUsage/updated", "params": {"turnId": turn,
+            "tokenUsage": {"total": usage(total), "last": usage(last)}}})
+        .to_string()
+    };
+    let mut lines = Vec::new();
+    if from > 0 {
+        lines.push(report("before", from, 1));
+    }
+    lines.push(json!({"method": "turn/started", "params": {"turn": {"id": turn}}}).to_string());
+    let mut total = from;
+    for n in each {
+        total += n;
+        lines.push(report(turn, total, *n));
+    }
+    lines.join("\n") + "\n"
+}
+
+fn read(dir: &Path) -> Vec<Job> {
+    super::super::Scanner::default().scan(dir, usize::MAX, |_, _| true).unwrap()
+}
+
+fn commit_line(at_s: u64, message: &str) -> String {
+    format!("{} {} T <t@example.com> {at_s} +0000\t{message}\n", "0".repeat(40), "1".repeat(40))
+}
+
+/// A repository on `feat/one` since second 100.
+fn repository(root: &Path) {
+    put(&root.join(".git/HEAD"), "ref: refs/heads/feat/one\n");
+    put(&root.join(".git/logs/HEAD"), &commit_line(100, "clone: from x"));
+}
+
+#[test]
+fn two_jobs_in_one_session_and_the_branch_are_each_counted_once_also_after_a_restart() {
+    let dir = TempDir::new("ledger-session");
+    let (state, repo, file) = (dir.0.join("state"), dir.0.join("repo"), dir.0.join("app/worker-usage.json"));
+    repository(&repo);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    job(&state, "job_a_1-build", "done", "s1", &repo, 200);
+    put(&state.join("job_a_1-build.jsonl"), &stream("t1", 0, &[100, 200]));
+    job(&state, "job_a_2-fix", "done", "s1", &repo, 300);
+    put(&state.join("job_a_2-fix.jsonl"), &stream("t2", 300, &[50]));
+    job(&state, "job_a_3-review", "done", "s2", &repo, 400);
+    put(&state.join("job_a_3-review.jsonl"), &stream("t3", 0, &[1_000]));
+    job(&state, "job_a_4-early", "done", "s3", &repo, 50);
+    put(&state.join("job_a_4-early.jsonl"), &stream("t4", 0, &[7_777]));
+
+    let check = |facts: &Facts| {
+        assert_eq!((facts.own.tokens.total(), facts.reading), (50, false));
+        let session = facts.session.as_ref().unwrap();
+        assert_eq!((session.tokens.total(), session.jobs, session.counter), (350, 2, true));
+        let (name, branch) = facts.branch.as_ref().unwrap();
+        assert_eq!((name.as_str(), branch.tokens.total(), branch.jobs), ("feat/one", 1_350, 3));
+        assert_eq!(branch.models[0].2, 3);
+    };
+    let selected = key(&state, "job_a_2-fix");
+    let (facts, more) = Book::new(Some(file.clone())).refresh(&read(&state), &selected, FOREVER);
+    assert!(!more);
+    check(&facts.unwrap());
+
+    // After a restart the streams, the first job and the checkout are gone: the numbers are kept.
+    for name in ["job_a_1-build.jsonl", "job_a_1-build.json", "job_a_2-fix.jsonl", "job_a_3-review.jsonl"] {
+        std::fs::remove_file(state.join(name)).unwrap();
+    }
+    std::fs::remove_dir_all(&repo).unwrap();
+    let (facts, _) = Book::new(Some(file)).refresh(&read(&state), &selected, FOREVER);
+    check(&facts.unwrap());
+}
+
+#[test]
+fn a_running_job_counts_so_far_and_its_end_is_final() {
+    let dir = TempDir::new("ledger-live");
+    let state = dir.0.join("state");
+    job(&state, "job_a_1", "running", "s1", &dir.0, 200);
+    let log = state.join("job_a_1.jsonl");
+    put(&log, &stream("t1", 0, &[100]));
+    let selected = key(&state, "job_a_1");
+    let mut book = Book::new(None);
+    let facts = book.refresh(&read(&state), &selected, FOREVER).0.unwrap();
+    assert_eq!((facts.own.tokens.total(), facts.own.live), (100, 1));
+    assert_eq!(facts.branch, None, "not in a repository");
+    put(&log, &stream("t1", 0, &[100, 30]));
+    job(&state, "job_a_1", "cancelled", "s1", &dir.0, 200);
+    let facts = book.refresh(&read(&state), &selected, FOREVER).0.unwrap();
+    assert_eq!((facts.own.tokens.total(), facts.own.live, facts.own.stopped), (130, 0, 1));
+}
+
+#[test]
+fn a_job_without_counters_is_said_to_be_missing_and_a_job_seen_twice_counts_once() {
+    let dir = TempDir::new("ledger-missing");
+    let (state, twin) = (dir.0.join("state"), dir.0.join("twin"));
+    for folder in [&state, &twin] {
+        job(folder, "job_a_1", "done", "s1", &dir.0, 200);
+        put(&folder.join("job_a_1.jsonl"), &stream("t1", 0, &[100]));
+    }
+    job(&state, "job_a_2", "done", "s1", &dir.0, 300);
+    put(&state.join("job_a_2.jsonl"), "{\"type\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":9}}}\n");
+    job(&state, "job_a_3", "done", "s1", &dir.0, 400);
+    let mut jobs = read(&state);
+    jobs.extend(read(&twin));
+    let facts = Book::new(None).refresh(&jobs, &key(&state, "job_a_1"), FOREVER).0.unwrap();
+    let session = facts.session.unwrap();
+    assert_eq!((session.jobs, session.uncounted, session.tokens.total()), (3, 2, 100));
+}
+
+#[test]
+fn large_streams_are_read_a_little_at_a_time_the_selected_job_first() {
+    let dir = TempDir::new("ledger-large");
+    let state = dir.0.join("state");
+    let filler = format!("{}\n", json!({"method": "item/agentMessage/delta", "params": {"delta": "z".repeat(4_000)}}));
+    for (id, at) in [("job_a_1", 200), ("job_a_2", 300)] {
+        job(&state, id, "done", "s1", &dir.0, at);
+        let mut text = filler.repeat(3 * super::super::usage::STEP / filler.len());
+        text.push_str(&stream("t", 0, &[100]));
+        put(&state.join(format!("{id}.jsonl")), &text);
+    }
+    let (jobs, selected) = (read(&state), key(&state, "job_a_2"));
+    let mut book = Book::new(None);
+    let mut runs = 0;
+    let mut own_first = false;
+    let facts = loop {
+        let (facts, more) = book.refresh(&jobs, &selected, Duration::ZERO);
+        let facts = facts.unwrap();
+        runs += 1;
+        assert!(runs < 50, "no progress");
+        assert_eq!(facts.reading, more);
+        own_first |= more && facts.own.uncounted == 0 && facts.session.as_ref().unwrap().uncounted == 1;
+        if !more {
+            break facts;
+        }
+    };
+    assert!(runs >= 4 && own_first, "{runs} runs");
+    assert_eq!(facts.session.unwrap().tokens.total(), 200);
+}
+
+#[test]
+fn a_damaged_file_is_not_written_over_and_two_windows_keep_each_others_jobs() {
+    let dir = TempDir::new("ledger-file");
+    let file = dir.0.join("worker-usage.json");
+    put(&file, "{broken");
+    let one = |id: &str, n: u64| {
+        Records::from([(key(&dir.0, id), Record { started_ms: n, counted_to: Some(n), ..Record::default() })])
+    };
+    assert!(save(&file, one("job_a_1", 1)).is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{broken");
+    std::fs::remove_file(&file).unwrap();
+    save(&file, one("job_a_1", 1)).unwrap();
+    assert_eq!(save(&file, one("job_a_2", 2)).unwrap().len(), 2);
+    assert_eq!(load(&file).unwrap().len(), 2);
+}
