@@ -228,7 +228,8 @@ checks. A tool call cut off by a kill is not run again. Nothing is deleted by it
 - `--input-format` and `--output-format` are always `stream-json`; a prompt as an argument is an
   error.
 - `auto` differs from a tab's Sandbox mode: web tools and every forced delete still need their own allowance,
-  and on Linux and macOS `.git` in the working folder stays writable, hooks and config included.
+  and on Linux and macOS `.git` and project settings in the working folder stay writable, hooks and config
+  included, and sockets of services such as Docker's can be reached.
 - `acceptEdits` covers Write and Edit only, no file commands. `auto` is Claude Switch's sandbox, not a
   model that judges calls.
 - `Bash(cargo test)` without `:*` is an error, since rules compare first words. `--disallowedTools`

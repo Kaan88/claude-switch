@@ -1031,7 +1031,7 @@ fn auto_mode_rows_for(
                 if auto {
                     rows.push(
                         Row::toggle(AUTO_NETWORK_TAB, "Allow network access in auto mode", network)
-                            .help("Lets sandboxed commands connect to the network and localhost."),
+                            .help("Commands reach the network and localhost, and web tools run unasked."),
                     );
                 }
             }
