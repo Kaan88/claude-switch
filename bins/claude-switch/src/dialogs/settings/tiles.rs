@@ -132,6 +132,17 @@ pub(super) fn covers(form: &Form, x: f32, y: f32) -> bool {
         && lines(form).any(|l| l.rect.contains(x, y))
 }
 
+/// Where the form is told the pointer is. On a grid line's own row that is just under it, on the
+/// empty row that makes room for the cards: the form would light its row, and the fill would show
+/// beside the scrollbar, where the cards' cover stops. The bar still sees the pointer.
+pub(super) fn hover_point(form: &Form, x: f32, y: f32) -> (f32, f32) {
+    if form.popup_open() || !form.body_rect().contains(x, y) {
+        return (x, y);
+    }
+    let row = lines(form).find(|l| l.rect.contains(x, y) && y < l.rect.y + ROW_H);
+    (x, row.map_or(y, |l| l.rect.y + ROW_H + 1.0))
+}
+
 /// Scrolls the focused grid line wholly into view: the form reveals only its first row.
 pub(super) fn reveal(form: &mut Form) {
     let Some(id) = form.focus_id() else { return };

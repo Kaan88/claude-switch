@@ -259,15 +259,8 @@ impl AppState {
             }
             Event::Wheel { dy, .. } => {
                 let (x, y) = self.mouse;
-                if let Some(p) = &mut self.palette {
-                    if !p.edit_menu_open() {
-                        p.wheel(dy);
-                    }
-                } else if self.accounts_dd.is_open() {
-                    // The event's `dy` is positive upwards; the list's is towards the end.
-                    self.accounts_dd.wheel(x, y, -dy);
-                } else if let Some((_, menu)) = &mut self.menu {
-                    menu.scroll_by(-dy);
+                if self.list_wheel(x, y, dy) {
+                    // An open list over everything else has it.
                 } else if self.dialog.is_some() {
                     dialogs::wheel(self, x, y, dy);
                 } else if self.usage.popup.open {

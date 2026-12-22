@@ -118,6 +118,8 @@ pub struct Settings {
     /// The Appearance page's palette swatch under the pointer, and the one pressed.
     swatch_hover: Option<(u32, usize)>,
     swatch_pressed: Option<(u32, usize)>,
+    /// The form was given a press that has not ended: it may hold a drag.
+    form_held: bool,
     layout: Layout,
     /// The page being left, until the next frame draws it once more for the switch.
     leaving: Option<(usize, Form)>,
@@ -142,6 +144,7 @@ impl Settings {
             pressed: None,
             swatch_hover: None,
             swatch_pressed: None,
+            form_held: false,
             layout: Layout::default(),
             leaving: None,
             switch: PageTransition::new("settings-page").with_timing(SWITCH, fluent::DECELERATE),
@@ -478,6 +481,7 @@ impl Settings {
             return SettingsEvent::Form(Outcome::None);
         }
         let outcome = press(&mut self.form);
+        self.form_held = true;
         if self.layout.rail.contains(x, y) && outcome == Outcome::Closed {
             // The native form dismisses its open dropdown or picker first, returning
             // Redraw (or a reverted colour), not Closed. Do not click through them.
@@ -493,6 +497,7 @@ impl Settings {
     }
 
     pub(crate) fn release(&mut self, x: f32, y: f32) -> SettingsEvent {
+        self.form_held = false;
         if self.end_peek(peek::By::Mouse) {
             return SettingsEvent::Form(Outcome::Redraw);
         }
@@ -517,6 +522,7 @@ impl Settings {
     pub(crate) fn cancel(&mut self) -> SettingsEvent {
         self.pressed = None;
         self.swatch_pressed = None;
+        self.form_held = false;
         self.cancel_peek();
         SettingsEvent::Form(self.form.cancel())
     }
@@ -531,6 +537,7 @@ impl Settings {
         let swatch = self.swatch_at(x, y);
         let swatch_changed = std::mem::replace(&mut self.swatch_hover, swatch) != swatch;
         let changed = (std::mem::replace(&mut self.hover, hover) != hover) | swatch_changed;
+        let (x, y) = if self.has_palettes() && !self.form_held { tiles::hover_point(&self.form, x, y) } else { (x, y) };
         self.form.pointer_move(x, y) || changed || peek_changed
     }
 
@@ -561,6 +568,7 @@ impl Settings {
 
     /// The button went up on a held text drag.
     pub(crate) fn text_release(&mut self, x: f32, y: f32, now: Instant, gfx: &mut Gfx) -> SettingsEvent {
+        self.form_held = false;
         SettingsEvent::Form(self.form.pointer_release((x, y), now, gfx))
     }
 

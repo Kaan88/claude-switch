@@ -28,6 +28,24 @@ impl Layer {
 }
 
 impl AppState {
+    /// The wheel over an open list that covers the window: the palette, the accounts or a menu.
+    /// The event's `dy` is positive upwards; the toolkit's lists take it positive towards their
+    /// end. False when none is open.
+    pub(super) fn list_wheel(&mut self, x: f32, y: f32, dy: f32) -> bool {
+        if let Some(p) = &mut self.palette {
+            if !p.edit_menu_open() {
+                p.wheel(-dy);
+            }
+        } else if self.accounts_dd.is_open() {
+            self.accounts_dd.wheel(x, y, -dy);
+        } else if let Some((_, menu)) = &mut self.menu {
+            menu.scroll_by(-dy);
+        } else {
+            return false;
+        }
+        true
+    }
+
     fn pointer_layer(&self) -> Layer {
         if self.palette.is_some() {
             Layer::Palette
@@ -495,6 +513,37 @@ mod tests {
         assert!(palette.edit_menu_open());
         app.pointer_lost();
         assert!(!app.palette.unwrap().edit_menu_open());
+    }
+
+    /// Turning the wheel towards you (negative `dy`) goes down each open list, and away goes back.
+    #[test]
+    fn the_wheel_scrolls_the_palette_and_the_accounts_the_right_way_round() {
+        let mut app = AppState::new(Source::Demo, None, Default::default());
+        let pal = *app.pal();
+        let (mut gfx, mut bitmap) = (mdshared_ui::gfx::Gfx::new(), mdshared_text::Bitmap::new(900, 600));
+        let mut p = mdshared_ui::gfx::Painter::new(&mut bitmap, &mut gfx, 1.0);
+
+        app.open_palette();
+        app.palette.as_mut().unwrap().draw(&mut p, &pal, Rect::new(0.0, 0.0, 900.0, 600.0), TITLE_H, true);
+        assert!(app.list_wheel(450.0, 300.0, -40.0));
+        assert_eq!(app.palette.as_ref().unwrap().scroll(), 40.0);
+        app.list_wheel(450.0, 300.0, 40.0);
+        assert_eq!(app.palette.as_ref().unwrap().scroll(), 0.0);
+        app.palette = None;
+
+        let options = (0..40).map(|i| (format!("account-{i}"), format!("Account {i}")));
+        app.accounts_dd = mdshared_ui::dropdown::Dropdown::new(options.collect::<Vec<_>>(), 0);
+        app.accounts_dd
+            .open_menu(Bar::layout(900.0).account)
+            .unwrap()
+            .place_in(&mut p, Rect::new(0.0, 0.0, 900.0, 600.0));
+        let menu = app.accounts_dd.menu().unwrap();
+        let (x, y, at_rest) = (menu.rect().cx(), menu.rect().cy(), menu.row_rect(0).y);
+        let top = |app: &AppState| app.accounts_dd.menu().unwrap().row_rect(0).y;
+        assert!(app.list_wheel(x, y, -40.0));
+        assert_eq!(top(&app), at_rest - 40.0);
+        app.list_wheel(x, y, 40.0);
+        assert_eq!(top(&app), at_rest);
     }
 
     #[test]
