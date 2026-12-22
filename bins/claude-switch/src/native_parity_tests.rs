@@ -3680,11 +3680,16 @@ fn step4_exact_command_match_kind_stored_and_honored_without_guessing() {
     // 1. `would_save_with_kind` explicitly tags unknown 1-word tools and full commands as `Exact`,
     //    and known safe prefixes (`cargo test`) as `Prefix`.
     assert_eq!(
-        Rules::would_save_with_kind(&proj, Shell::Bash, "Bash", &serde_json::json!({"command": "my-custom-tool"})),
+        Rules::default().would_save_with_kind(
+            &proj,
+            Shell::Bash,
+            "Bash",
+            &serde_json::json!({"command": "my-custom-tool"})
+        ),
         vec![("my-custom-tool".into(), NativeCommandMatch::Exact)]
     );
     assert_eq!(
-        Rules::would_save_with_kind(
+        Rules::default().would_save_with_kind(
             &proj,
             Shell::Bash,
             "Bash",
@@ -3693,7 +3698,12 @@ fn step4_exact_command_match_kind_stored_and_honored_without_guessing() {
         vec![("my-custom-tool --status".into(), NativeCommandMatch::Exact)]
     );
     assert_eq!(
-        Rules::would_save_with_kind(&proj, Shell::Bash, "Bash", &serde_json::json!({"command": "cargo test --lib"})),
+        Rules::default().would_save_with_kind(
+            &proj,
+            Shell::Bash,
+            "Bash",
+            &serde_json::json!({"command": "cargo test --lib"})
+        ),
         vec![("cargo test".into(), NativeCommandMatch::Prefix)]
     );
 
