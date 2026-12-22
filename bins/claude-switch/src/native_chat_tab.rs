@@ -4,6 +4,7 @@
 
 pub(crate) mod fork;
 mod keys;
+pub(crate) mod model_refresh;
 pub(crate) mod worktree;
 
 mod goals;
@@ -365,11 +366,11 @@ pub(crate) fn agent_config_at(
     };
     c.endpoint_name = Some(e.name.clone());
     c.endpoint_id = Some(e.identity_fingerprint());
-    c.context_window = e.models.iter().find(|m| m.id == model).and_then(|m| m.context_window);
+    c.context_window = e.window_of(model);
     // A subagent may run on another model of the same endpoint (E10).
     c.subagent_models = e.models.iter().map(|m| m.id.clone()).filter(|m| m != model).collect();
-    c.subagent_windows =
-        e.models.iter().filter(|m| m.id != model).filter_map(|m| Some((m.id.clone(), m.context_window?))).collect();
+    c.subagent_windows = e.other_windows(model);
+    c.subagent_efforts = e.efforts();
     c.effort = effort.and_then(claude_switch_agent::Effort::from_wire);
     c.default_efforts = e
         .models
@@ -929,7 +930,7 @@ impl AppState {
             return Err("The demo keeps one model.".into());
         }
         let endpoint = self.endpoint(&m.provider)?;
-        if !endpoint.models.iter().any(|x| x.id == m.id) {
+        if !mcp_only && !endpoint.models.iter().any(|x| x.id == m.id) {
             return Err(format!("{} has no model {} now.", endpoint.name, m.id));
         }
         let session = self.native_session(id).ok_or("The tab is still getting ready.")?;
@@ -2204,6 +2205,13 @@ fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<Resolv
     let model =
         if input.verify_recorded_endpoint { rec_model.or(input.model_hint) } else { input.model_hint.or(rec_model) };
     let endpoints = &input.endpoints;
+    // A model the endpoint lists, or its first without one. The service can stop listing the model
+    // of a written conversation: that one stays, on the endpoint the history proves (`written`).
+    let chosen_model = |e: &Endpoint, written: bool| match model.as_deref().filter(|m| !m.is_empty()) {
+        Some(m) if written || e.models.iter().any(|x| x.id == m) => Some(m.to_owned()),
+        Some(_) => None,
+        None => e.models.first().map(|x| x.id.clone()),
+    };
 
     if endpoints.is_empty() {
         if input.roots.is_none() {
@@ -2274,12 +2282,7 @@ fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<Resolv
             } else {
                 rec_id.as_deref() == Some(e.identity_fingerprint().as_str())
             };
-            let chosen_model = match model.as_deref() {
-                Some(m) if e.models.iter().any(|x| x.id == m) => Some(m.to_owned()),
-                None => e.models.first().map(|x| x.id.clone()),
-                Some(_) => None,
-            };
-            if id_matches && let Some(m) = chosen_model {
+            if id_matches && let Some(m) = chosen_model(e, input.verify_recorded_endpoint) {
                 return Ok(ResolvedNativeOpen {
                     file: exact_file,
                     stamp,
@@ -2322,23 +2325,18 @@ fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<Resolv
 
     // Unwritten new draft (or empty 0-turn metadata-only file / demo): explicit endpoint allowed.
     if let Some(explicit) = input.explicit_endpoint {
-        if let Some(e) = endpoints.iter().find(|e| e.name == explicit) {
-            let chosen_model = match model.as_deref() {
-                Some(m) if e.models.iter().any(|x| x.id == m) => Some(m.to_owned()),
-                None => e.models.first().map(|x| x.id.clone()),
-                Some(_) => None,
-            };
-            if let Some(m) = chosen_model {
-                return Ok(ResolvedNativeOpen {
-                    file: exact_file,
-                    stamp,
-                    folder,
-                    endpoint: e.name.clone(),
-                    model: m,
-                    keep_folder_grants,
-                    history: loaded_history,
-                });
-            }
+        if let Some(e) = endpoints.iter().find(|e| e.name == explicit)
+            && let Some(m) = chosen_model(e, false)
+        {
+            return Ok(ResolvedNativeOpen {
+                file: exact_file,
+                stamp,
+                folder,
+                endpoint: e.name.clone(),
+                model: m,
+                keep_folder_grants,
+                history: loaded_history,
+            });
         }
         return Err(ask(
             format!("Endpoint \u{201c}{explicit}\u{201d} is no longer configured. Choose an endpoint:"),
@@ -3299,6 +3297,7 @@ impl AppState {
                     variant: native.effort.clone(),
                 };
                 let models = self.native_models();
+                let models_note = self.native_model_refresh_note();
                 let sessions = self.native_lister(&resolved.folder);
                 let history_file = session.history_path().or(resolved.file.clone());
                 let had_history =
@@ -3308,7 +3307,7 @@ impl AppState {
                 let live = Live::from_session(&session, meter.clone(), Some(endpoint.clone()), saved_key, None);
                 let port = crate::native_chat::NativePort::new(session, model, window, meter.clone(), wake.clone())
                     .with_unsent(unsent)
-                    .with_models(models)
+                    .with_models_and_note(models, models_note)
                     .with_sessions(sessions)
                     .with_mcp_waiting(waiting_mcp);
                 let attach = Attach {
@@ -4091,10 +4090,12 @@ impl AppState {
             .filter(DraftText::has_content)
             .or_else(|| crate::opencode_chat::types::Unsent::take_draft(&mut unsent));
         let models = self.native_models();
+        let models_note = self.native_model_refresh_note();
         let sessions = self.native_lister(folder);
         let waiting: Vec<_> = waiting.into_iter().map(|s| (s.name.clone(), s.shown(), s.fingerprint())).collect();
         let model = opening_model.clone();
         let opening_models: Vec<_> = models.iter().map(|(_, _, m)| m.clone()).collect();
+        let opening_note = models_note.clone();
         let opened = native.clone();
         let port_meter = meter.clone();
         let port_wake = wake.clone();
@@ -4143,7 +4144,7 @@ impl AppState {
                 port_wake.clone(),
             )
             .with_unsent(unsent.clone())
-            .with_models(models.clone())
+            .with_models_and_note(models.clone(), models_note.clone())
             .with_sessions(sessions.clone())
             .with_mcp_waiting(waiting.clone()))
         };
@@ -4154,6 +4155,7 @@ impl AppState {
                 meter.clone(),
                 opening_model,
                 opening_models,
+                opening_note,
                 opening_unsent,
                 move || again(None, None),
             )
@@ -5212,22 +5214,39 @@ impl AppState {
         let mut offer = Vec::new();
         let mut compact = Vec::new();
         let mut waiting = Vec::new();
+        let mut idle_windows: Vec<(u64, Option<u64>)> = Vec::new();
         for (id, live) in &self.native_lives {
             let endpoint = self.bound_endpoint(live).ok();
             if live.meter.endpoint_changed.swap(endpoint.is_none(), Ordering::AcqRel) != endpoint.is_none() {
                 self.opencode_chat_wake()();
             }
+            let Some(tab) = self.tabs.get(*id) else { continue };
+            let Some(native) = &tab.native else { continue };
+            let window = effective_context_window(endpoint, live.endpoint.as_ref(), &native.model);
+            // A busy tab too: the subagents it starts from now on run with what Settings says now.
+            if let (Some(endpoint), Some(session)) = (endpoint, live.meter.session()) {
+                let mut others = endpoint.other_windows(&native.model);
+                // A model the list leaves out for a while keeps the window the tab opened with, as
+                // the tab's own model does.
+                for (id, opened) in live.endpoint.iter().flat_map(|e| e.other_windows(&native.model)) {
+                    if !endpoint.models.iter().any(|m| m.id == id) {
+                        let window = endpoint.window_of(&id).unwrap_or(opened);
+                        others.insert(id, window);
+                    }
+                }
+                session.set_subagent_windows(window, others);
+            }
             if live.writing()
                 || !live.meter.idle.load(Ordering::Relaxed)
-                || live.meter.session().is_none_or(|s| s.has_active_children())
+                || live.meter.session().is_none_or(|s| !live.meter.session_at_rest() || s.has_active_children())
             {
                 continue;
             }
+            idle_windows.push((*id, window));
             if live.meter.history_changed.load(Ordering::Relaxed) {
                 live.meter.compact.store(false, Ordering::Relaxed);
                 continue;
             }
-            let Some(tab) = self.tabs.get(*id) else { continue };
             if tab.opencode_chat.as_ref().and_then(|p| p.attention_status()).is_some_and(|s| s.revert.is_some()) {
                 continue;
             }
@@ -5240,12 +5259,8 @@ impl AppState {
             if (live.offered && prefs.auto != AutoHandover::Automatic) || live.meter.limit.lock().unwrap().waiting() {
                 continue;
             }
-            let Some(native) = &tab.native else { continue };
             // The wait of the endpoint the tab is on now: moved to another, it waits that one's.
             let cold = endpoint.map(Endpoint::cold_wait).unwrap_or_default();
-            let window = endpoint
-                .or(live.endpoint.as_ref())
-                .and_then(|e| e.models.iter().find(|m| m.id == native.model).and_then(|m| m.context_window));
             let tokens = live.meter.tokens.load(Ordering::Relaxed);
             let full = live.meter.full.load(Ordering::Relaxed);
             let point = threshold(tab.auto.effective_point(prefs.auto_point), window);
@@ -5293,6 +5308,14 @@ impl AppState {
                 AutoHandover::Automatic | AutoHandover::Off => {}
             }
         }
+        for (id, window) in idle_windows {
+            if let Some(session) = self.native_session(id)
+                && session.set_context_window(window)
+                && let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut())
+            {
+                pane.sync_native_context_window(window);
+            }
+        }
         for live in self.native_lives.values_mut() {
             live.cold_at = None;
         }
@@ -5326,12 +5349,41 @@ impl AppState {
             .min()
     }
 
+    /// Pushes the live config's model list and refresh note into one open native tab.
+    pub(crate) fn sync_native_tab_models(&mut self, tab_id: u64) -> bool {
+        if !self.tabs.get(tab_id).is_some_and(|t| t.is_native()) {
+            return false;
+        }
+        let models = self.native_models();
+        let note = self.native_model_refresh_note();
+        self.tabs
+            .get_mut(tab_id)
+            .and_then(|t| t.opencode_chat.as_mut())
+            .is_some_and(|pane| pane.sync_native_models(models, note))
+    }
+
+    /// Pushes the live config's model list and refresh note into every open native tab.
+    pub(crate) fn sync_open_native_models(&mut self) -> bool {
+        let models = self.native_models();
+        let note = self.native_model_refresh_note();
+        let mut changed = false;
+        for tab in &mut self.tabs.list {
+            if tab.is_native()
+                && let Some(pane) = tab.opencode_chat.as_mut()
+            {
+                changed |= pane.sync_native_models(models.clone(), note.clone());
+            }
+        }
+        changed
+    }
+
     /// Settings' endpoints are not as they were (`before`): the native tabs' points are judged
-    /// again now. A tab whose wait grew shorter than its idle time is compacted at once, not at the
-    /// wake its old deadline asked for, and one whose wait grew longer gets a later deadline for
-    /// the window's next timer.
+    /// again now, and open native tabs get the updated model list. A tab whose wait grew shorter
+    /// than its idle time is compacted at once, not at the wake its old deadline asked for, and
+    /// one whose wait grew longer gets a later deadline for the window's next timer.
     pub(crate) fn native_endpoints_changed(&mut self, before: &[Endpoint]) {
         if self.config.native_agent.endpoints != before {
+            self.sync_open_native_models();
             self.check_native_points(Instant::now());
         }
     }
@@ -5468,6 +5520,18 @@ fn auto_menu(
         Item::new(NATIVE_NOTE_NETWORK, "Commands can then send what they read and accept connections.").enabled(false),
     ]);
     items
+}
+
+/// Effective context window for `model`: when `model` is still listed on `endpoint`, uses its
+/// live value (including `None` when cleared on purpose); falls back to `live_endpoint`'s window
+/// only when `model` itself disappeared from `endpoint`.
+fn effective_context_window(endpoint: Option<&Endpoint>, live_endpoint: Option<&Endpoint>, model: &str) -> Option<u64> {
+    if let Some(ep) = endpoint
+        && ep.models.iter().any(|m| m.id == model)
+    {
+        return ep.window_of(model);
+    }
+    live_endpoint.and_then(|e| e.window_of(model))
 }
 
 /// The tokens at `point` in a window of `window` tokens; `None` when the point needs the window

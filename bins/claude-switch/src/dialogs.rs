@@ -30,9 +30,14 @@ pub(crate) use settings::cc_updates::refresh as refresh_updates;
 pub(crate) use settings::peek::{PEEK_TIP, PeekInput};
 pub(crate) use settings::{
     AutoCheckError, AutoCheckRequest, CLAUDE_CODE, CcPage, CcRead, MCP_SERVERS, McpRead, NATIVE_AGENT, NativeRead,
-    OPENCODE, TERMINAL, finish_key_jobs, native_global, refresh_helper_rows, refresh_native_endpoint_rows,
-    refresh_native_page, refresh_sessions_page, settings, settings_event, settings_page, start_key_jobs,
-    take_claude_code_jobs,
+    OPENCODE, TERMINAL, finish_key_jobs, merge_native_models, native_global, refresh_helper_rows,
+    refresh_native_endpoint_rows, refresh_native_page, refresh_sessions_page, settings, settings_event, settings_page,
+    start_key_jobs, take_claude_code_jobs,
+};
+#[cfg(test)]
+pub(crate) use settings::{
+    close_settings, native_settings_key_env, native_settings_read_models, native_settings_take_job,
+    native_settings_test_endpoint, native_settings_typed_models, native_settings_url, open_native_settings,
 };
 
 pub const OK: u32 = 1;

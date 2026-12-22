@@ -59,6 +59,23 @@ fn a_model_the_catalogue_knows_gets_its_window() {
 }
 
 #[test]
+fn an_id_with_an_effort_at_its_end_gets_its_models_window() {
+    let model = FakeModel::start(vec![]);
+    let read = |ids: &[&str]| {
+        let data: Vec<_> = ids.iter().map(|id| json!({"id": id, "type": "model"})).collect();
+        model.set_models(200, json!({"data": data}));
+        probe::models(&config(Format::OpenAi, &model.url)).unwrap()
+    };
+    // `sonnet[1m]`-like names aside, the catalogue does not know these ids themselves.
+    let base = read(&["claude-opus-4-5"])[0].window;
+    assert!(base.is_some());
+    for end in ["low", "medium", "high", "xhigh"] {
+        assert_eq!(read(&[&format!("claude-opus-4-5-{end}")])[0].window, base, "{end}");
+    }
+    assert_eq!(read(&["gateway-only-name-high"])[0].window, None, "nothing is guessed");
+}
+
+#[test]
 fn a_chatgpt_sign_ins_list_is_read() {
     let model = FakeModel::start(vec![]);
     model.set_models(
@@ -68,6 +85,28 @@ fn a_chatgpt_sign_ins_list_is_read() {
     );
     let models = probe::models(&config(Format::Responses, &model.url)).unwrap();
     assert_eq!(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["gpt-6.2-sol"]);
+}
+
+/// The list of a ChatGPT sign-in names the levels in fields of its own. Those a native tab does not
+/// have (`ultra`) are left out.
+#[test]
+fn a_chatgpt_sign_ins_list_gives_the_effort_levels() {
+    let level = |name: &str| json!({"effort": name, "description": "How long it thinks"});
+    let levels = ["low", "medium", "high", "xhigh", "max", "ultra"].map(level);
+    let model = FakeModel::start(vec![]);
+    model.set_models(
+        200,
+        json!({"models": [
+            {"slug": "gpt-6.2-sol", "visibility": "list", "default_reasoning_level": "low",
+             "supported_reasoning_levels": levels},
+            {"slug": "gpt-plain", "visibility": "list", "default_reasoning_level": null,
+             "supported_reasoning_levels": []}]}),
+    );
+    let models = probe::models(&config(Format::Responses, &model.url)).unwrap();
+    assert_eq!(models[0].efforts, ["low", "medium", "high", "xhigh", "max"]);
+    // `default_reasoning_level` is what Codex sends by itself, not what the service does without one.
+    assert_eq!(models[0].default_effort, None);
+    assert_eq!((models[1].efforts.len(), models[1].default_effort.as_deref()), (0, None));
 }
 
 #[test]

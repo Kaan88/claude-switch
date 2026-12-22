@@ -3703,6 +3703,8 @@ impl Chat {
             native_goal: None,
             native_switch_waiting: false,
             native_handover_waiting: false,
+            native_model_unlisted: false,
+            native_models_note: None,
             native_busy: None,
             client_commands: None,
             sessions: self.sessions.clone(),

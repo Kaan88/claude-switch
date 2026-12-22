@@ -26,19 +26,39 @@ pub struct Listed {
     pub default_effort: Option<String>,
 }
 
+/// Result of reading an endpoint's model list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelRead {
+    pub models: Vec<Listed>,
+    /// True when the live inventory request failed and static catalogue/definition data was returned.
+    pub fallback: bool,
+}
+
 /// The models the endpoint lists at `/v1/models`, in its order. `config.model` is not used.
 pub fn models(config: &Config) -> Result<Vec<Listed>, String> {
     models_named(config, &[])
 }
 
 pub fn models_named(config: &Config, named: &[String]) -> Result<Vec<Listed>, String> {
+    models_named_checked(config, named).map(|read| read.models)
+}
+
+/// Like [`models_named`], also reporting whether static fallback data was returned after a live
+/// discovery failure.
+pub fn models_named_checked(config: &Config, named: &[String]) -> Result<ModelRead, String> {
     if let Some(choice) = &config.provider {
-        let client = crate::provider::build(config).map_err(|e| clean(config, &e.to_string()))?;
+        let client = crate::providers::build_for_models(config, choice).map_err(|e| clean(config, &e.to_string()))?;
         let preset = crate::providers::find(&choice.id).ok_or("The provider is not known.")?;
-        let listed = crate::runtime::get().block_on(crate::providers::list(&client, preset, config, named));
-        return listed.map_err(|e| clean(config, &e.to_string()));
+        let read = crate::runtime::get().block_on(crate::providers::list(&client, preset, config, named));
+        return read.map_err(|e| clean(config, &e.to_string()));
     }
-    crate::runtime::get().block_on(models_async(config))
+    crate::runtime::get().block_on(models_async(config)).map(|models| ModelRead { models, fallback: false })
+}
+
+/// Whether `model`, as OpenAI lists it for a ChatGPT sign-in, takes effort `level`:
+/// `supported_reasoning_levels` holds `{"effort": "low", ...}` for each.
+fn for_sign_in(model: &Value, level: &str) -> bool {
+    model["supported_reasoning_levels"].as_array().is_some_and(|all| all.iter().any(|one| one["effort"] == level))
 }
 
 pub async fn models_async(config: &Config) -> Result<Vec<Listed>, String> {
@@ -98,13 +118,22 @@ pub async fn models_async(config: &Config) -> Result<Vec<Listed>, String> {
         let window = given.or_else(|| model_info_for_provider_model(catalogue, id).context_limit.map(|w| w as u64));
         let efforts = ["low", "medium", "high", "xhigh", "max"]
             .iter()
-            .filter(|level| m["capabilities"]["effort"][**level]["supported"] == true)
+            .filter(|level| m["capabilities"]["effort"][**level]["supported"] == true || for_sign_in(m, level))
             .map(|level| (*level).to_owned())
             .collect();
         // The gateway names the model's own default level, or null when it publishes none.
+        // A sign-in's `default_reasoning_level` is not that: Codex sends it, and Switch sends nothing.
         let default_effort =
             m["default_effort"].as_str().and_then(Effort::from_wire).map(|effort| effort.wire().to_owned());
         out.push(Listed { id: id.to_owned(), window, live_window: given.is_some(), efforts, default_effort });
+    }
+    // An id with an effort at its end has the window of the model it stands for. A listed one's is
+    // read where it is used, so that one the user types there holds too.
+    let listed: std::collections::HashSet<String> = out.iter().map(|m| m.id.clone()).collect();
+    for m in out.iter_mut().filter(|m| m.window.is_none()) {
+        if let Some(base) = claude_switch_core::config::effort_base(&m.id).filter(|base| !listed.contains(*base)) {
+            m.window = model_info_for_provider_model(catalogue, base).context_limit.map(|w| w as u64);
+        }
     }
     Ok(out)
 }

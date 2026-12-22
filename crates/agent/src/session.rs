@@ -328,6 +328,8 @@ struct Inner {
     handover: Mutex<Option<BoundHandover>>,
     id: String,
     config: Config,
+    /// Live context window updated only while the session is idle.
+    context_window: Arc<Mutex<Option<u64>>>,
     /// Filesystem directory identity of `config.cwd` captured when this session opened (Blocker 7).
     cwd_id: Option<String>,
     /// The key in use and the client made for it (`keys`).
@@ -788,6 +790,10 @@ impl Budget {
     pub(crate) fn usage(&self, usage: &ProviderUsage) {
         self.events.push([Event::OtherUsage(Usage::from_provider(usage, 1))]);
     }
+
+    pub(crate) fn warn(&self, text: String) {
+        self.events.push([Event::Warning(text)]);
+    }
 }
 
 impl Observer for Events {
@@ -999,6 +1005,7 @@ impl Session {
             unsaved,            // carried: copied to replacement session below
             ask_reasons: _,     // dropped: rebuilt from pending asks in with_store
             calls,              // carried: shared call budget and Stop flag via config.calls
+            context_window: _,  // dropped: replacement session takes the incoming config's context_window
         } = &*self.inner;
         let file = file.as_ref().ok_or_else(|| anyhow::anyhow!("The session has no history file."))?;
         config.calls = Some(calls.clone());
@@ -1217,8 +1224,10 @@ impl Session {
             crate::news::legacy(&mut history, &mut records);
         }
         let policy = config.compaction.clone();
-        let window = config.context_window;
+        let context_window = Arc::new(Mutex::new(config.context_window));
+        let store_window = context_window.clone();
         let store = Store::new(id.clone(), history, Arc::new(events.clone()), file.clone(), move || {
+            let window = *store_window.lock().unwrap();
             crate::compaction::running_point(policy.as_ref().map(|p| p.point()).unwrap_or_default(), window)
         });
         let temp_undo = file.is_none();
@@ -1306,7 +1315,7 @@ impl Session {
             ))
         });
         if let Some(s) = &subagents {
-            tools = tools.with_subagents(s.clone(), &config.subagent_models, s.agents());
+            tools = tools.with_subagents(s.clone(), &config, s.agents());
         }
         tools = tools.with_skills(skills);
         tools = tools.with_search(config.search.clone());
@@ -1370,6 +1379,7 @@ impl Session {
         let inner = Arc::new(Inner {
             id,
             config,
+            context_window,
             cwd_id,
             keys: Mutex::new(crate::session::keys::Keys {
                 capture: client.clone().map(|client| Arc::new(crate::compaction::Capture::new(client, used.clone()))),
@@ -2728,6 +2738,45 @@ impl Session {
         !self.inner.state.lock().unwrap().asking.is_empty()
     }
 
+    /// Current context window used by turns, side questions, compaction, and default-model subagents.
+    pub fn context_window(&self) -> Option<u64> {
+        *self.inner.context_window.lock().unwrap()
+    }
+
+    /// Current context window configured for a subagent running on `model`.
+    pub fn subagent_window(&self, model: &str) -> Option<u64> {
+        self.inner.subagents.as_ref()?.window_for(model)
+    }
+
+    /// Updates the windows subagents start and go on with: `parent` for one on this session's model.
+    /// Also in the middle of a turn, since a subagent reads its window only when it is sent a prompt.
+    pub fn set_subagent_windows(&self, parent: Option<u64>, others: std::collections::HashMap<String, u64>) {
+        if let Some(subagents) = &self.inner.subagents {
+            subagents.set_windows(parent, others);
+        }
+    }
+
+    /// Updates the session's own context window while idle (never mid-turn).
+    /// Returns `true` when applied, `false` if a turn, permission prompt, or subagent is active.
+    pub fn set_context_window(&self, window: Option<u64>) -> bool {
+        if self.is_running() || self.is_asking() || self.has_active_children() {
+            return false;
+        }
+        let changed = {
+            let mut slot = self.inner.context_window.lock().unwrap();
+            let changed = *slot != window;
+            *slot = window;
+            changed
+        };
+        if changed {
+            // Rebuild the cached client on the next turn so ModelConfig::context_limit updates too.
+            let mut keys = self.inner.keys.lock().unwrap();
+            keys.client = None;
+            keys.capture = None;
+        }
+        true
+    }
+
     /// The window is moving the tab to another model (`pending`): automatic work waits for it.
     pub fn switching(&self, pending: bool) {
         let wake = {
@@ -3735,7 +3784,11 @@ impl Inner {
                     })
                 },
                 file: file.path().to_owned(),
-                config: self.config.clone(),
+                config: {
+                    let mut config = self.config.clone();
+                    config.context_window = *self.context_window.lock().unwrap();
+                    config
+                },
                 policy: policy.clone(),
                 budget: budget.clone(),
                 used: self.used.clone(),
