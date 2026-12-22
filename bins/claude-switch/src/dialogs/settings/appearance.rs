@@ -229,7 +229,7 @@ mod tests {
             let win = Rect::new(0.0, 0.0, 760.0, 480.0);
             let mut page = super::super::Settings::new(&st, index);
             let theme = format!("{}-{theme}", ["appearance", "terminal"][index]);
-            let mut crossed = 0;
+            let (mut crossed, mut pressed) = (0, 0);
             for step in 0..6 {
                 let mut bmp = Bitmap::new(760, 480);
                 let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
@@ -259,12 +259,20 @@ mod tests {
                 if let Some(dir) = &shots {
                     p.bmp.write_png(&dir.join(format!("bar-{theme}-{step}.png"))).unwrap();
                 }
-                // The track beside a line is not the line's: no card is under it.
-                let line = tiles::cards(&page.form).into_iter().map(|c| c.3).next().unwrap();
-                assert!(!tiles::covers(&page.form, body.right() - 4.0, line.cy()), "{theme} step {step}");
+                // Where the track lies over a line (which ends 4 px before the body), a press is the
+                // bar's; just left of the track it is the line's.
+                let track_x = body.right() - 8.0;
+                for line in tiles::cards(&page.form).into_iter().map(|c| c.3) {
+                    if line.contains(track_x, line.cy()) && body.contains(track_x, line.cy()) {
+                        assert!(!tiles::covers(&page.form, track_x, line.cy()), "{theme} step {step}: the bar's");
+                        assert!(tiles::covers(&page.form, body.right() - 14.0, line.cy()), "{theme} step {step}");
+                        pressed += 1;
+                    }
+                }
                 page.form.wheel(body.cx(), body.cy(), 120.0);
             }
             assert!(crossed > 0, "{theme}: the bar crossed a palette line at some scroll");
+            assert!(pressed > 0, "{theme}: the track lay over a palette line at some scroll");
         }
     }
 
