@@ -33,9 +33,13 @@ impl Sum {
         Sum { len: bytes.len() as u64, hash }
     }
 
-    /// The file's sum; `None` when there is no file.
-    fn of(path: &Path) -> Option<Sum> {
-        std::fs::read(path).ok().map(|b| Sum::of_bytes(&b))
+    /// The file's sum; `None` when there is no file. One that cannot be read is an error, not "no file".
+    fn of(path: &Path) -> std::io::Result<Option<Sum>> {
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(Some(Sum::of_bytes(&bytes))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     fn to_json(s: Option<Sum>) -> Value {
@@ -117,13 +121,23 @@ pub struct Undo {
     dir: PathBuf,
     state: Mutex<State>,
     pub(crate) edits: Mutex<()>,
+    /// Tests: runs before each file is put back.
+    #[cfg(test)]
+    before_put: Mutex<Option<BeforePut>>,
 }
+
+#[cfg(test)]
+type BeforePut = Box<dyn FnMut(&Path) + Send>;
 
 impl std::fmt::Debug for Undo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Undo").finish_non_exhaustive()
     }
 }
+
+/// What an undo does to a file it does not keep: the file's sum when that was planned, and what to
+/// put there.
+type Change = (Option<Sum>, Vec<u8>);
 
 #[derive(Default)]
 struct State {
@@ -164,7 +178,11 @@ impl Undo {
                 };
                 let path = PathBuf::from(path);
                 let after = Sum::from_json(&v["after"]);
-                match state.entries.iter_mut().find(|e| e.anchor == anchor && e.path == path) {
+                let of_turn = |e: &Entry| e.anchor == anchor;
+                let at = state.entries.iter().position(|e| of_turn(e) && e.path == path);
+                // Earlier versions logged a write under the spelling it was given.
+                let at = at.or_else(|| state.entries.iter().position(|e| of_turn(e) && same_file(&e.path, &path)));
+                match at.map(|at| &mut state.entries[at]) {
                     Some(e) => {
                         e.after = after;
                         e.intervening_edit |= v["intervening_edit"].as_bool().unwrap_or(false);
@@ -213,7 +231,13 @@ impl Undo {
         if can_prune && (no_staged || state.staged.is_some()) {
             prune_blobs(&dir, &state);
         }
-        Undo { dir, state: Mutex::new(state), edits: Mutex::default() }
+        Undo {
+            dir,
+            state: Mutex::new(state),
+            edits: Mutex::default(),
+            #[cfg(test)]
+            before_put: Mutex::default(),
+        }
     }
 
     pub fn dir(undo: &Undo) -> &Path {
@@ -238,6 +262,13 @@ impl Undo {
 
     pub(crate) fn staged_message_id(&self) -> Option<String> {
         self.state.lock().unwrap().staged.as_ref().map(|staged| staged.message_id.clone())
+    }
+
+    #[cfg(test)]
+    fn run_before_put(&self, path: &Path) {
+        if let Some(run) = self.before_put.lock().unwrap().as_mut() {
+            run(path);
+        }
     }
 
     fn blob_path(&self, name: &str) -> PathBuf {
@@ -292,12 +323,15 @@ impl Undo {
         Ok(())
     }
 
-    /// After a tool changed `path`: how the turn left it.
-    pub fn after_change(&self, anchor: &str, path: &Path) {
+    /// After a tool wrote `written` to `path`: how the turn left it. The file is not read again: a
+    /// save of the user's may have come since.
+    pub fn after_change(&self, anchor: &str, path: &Path, written: &[u8]) {
         let mut state = self.state.lock().unwrap();
-        let after = Sum::of(path);
-        let _ = self.log(&json!({"anchor": anchor, "path": path, "after": Sum::to_json(after)}));
-        if let Some(e) = state.entries.iter_mut().find(|e| e.anchor == anchor && same_file(&e.path, path)) {
+        let after = Some(Sum::of_bytes(written));
+        let entry = state.entries.iter_mut().find(|e| e.anchor == anchor && same_file(&e.path, path));
+        let logged = entry.as_ref().map_or(path, |e| &e.path);
+        let _ = self.log(&json!({"anchor": anchor, "path": logged, "after": Sum::to_json(after)}));
+        if let Some(e) = entry {
             e.after = after;
         }
     }
@@ -314,7 +348,7 @@ impl Undo {
         if state.staged.is_some() {
             return Err("An undo is already staged: redo it or send a new prompt first.".into());
         }
-        let mut plan: Vec<(StagedFile, Option<Vec<u8>>)> = Vec::new();
+        let mut plan: Vec<(StagedFile, Option<Change>)> = Vec::new();
         if files {
             // Each file once: back to before the earliest undone turn that touched it, if it is as
             // the latest left it and nobody changed it between the undone turns either.
@@ -392,7 +426,7 @@ impl Undo {
                 let left = target.as_deref().map(Sum::of_bytes);
                 plan.push((
                     StagedFile { path, change, additions, deletions, redo, left, intervening_edit: false },
-                    Some(target.unwrap_or_default()),
+                    Some((last.after, target.unwrap_or_default())),
                 ));
             }
         }
@@ -401,10 +435,12 @@ impl Undo {
         self.save_staged(Some(&staged))?;
         let mut failed = false;
         for (i, (f, target)) in plan.iter().enumerate() {
-            let Some(target) = target else { continue };
+            let Some((now, target)) = target else { continue };
+            #[cfg(test)]
+            self.run_before_put(&f.path);
             let bytes = (f.change != FileChange::Removed).then_some(target.as_slice());
-            if put(&f.path, bytes).is_err() {
-                // Not put back: the file still holds the turn's version, so Redo has nothing to do.
+            if !matches!(put(&f.path, *now, bytes), Ok(true)) {
+                // Not put back, or changed since the plan was made: Redo has nothing to do.
                 let file = &mut staged.files[i];
                 if let Some(name) = file.redo.take() {
                     let _ = std::fs::remove_file(self.blob_path(&name));
@@ -462,7 +498,7 @@ impl Undo {
         let mut kept = Vec::new();
         if restore_files {
             for f in staged.files.iter().filter(|f| f.change != FileChange::Kept) {
-                if Sum::of(&f.path) != f.left {
+                if !is_still(&f.path, f.left) {
                     kept.push(f.path.clone());
                     continue;
                 }
@@ -470,7 +506,11 @@ impl Undo {
                     Some(name) => Some(std::fs::read(self.blob_path(name)).map_err(io)?),
                     None => None,
                 };
-                put(&f.path, bytes.as_deref())?;
+                #[cfg(test)]
+                self.run_before_put(&f.path);
+                if !put(&f.path, f.left, bytes.as_deref())? {
+                    kept.push(f.path.clone());
+                }
             }
         }
         self.save_staged(None)?;
@@ -496,9 +536,11 @@ impl Undo {
             .iter()
             .filter(|e| !undone.contains(&e.anchor))
             .map(|e| {
-                let mut line =
-                    json!({"anchor": e.anchor, "path": e.path, "before": e.before, "after": Sum::to_json(e.after)})
-                        .to_string();
+                let mut line = json!({
+                    "anchor": e.anchor, "path": e.path, "before": e.before, "after": Sum::to_json(e.after),
+                    "intervening_edit": e.intervening_edit,
+                })
+                .to_string();
                 line.push('\n');
                 line
             })
@@ -533,6 +575,11 @@ fn same_file(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
+    // Two names are two files: said without asking the system about their folders.
+    let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    if name(a) != name(b) {
+        return false;
+    }
     let key = |p: &Path| -> PathBuf {
         let parent = p
             .parent()
@@ -548,15 +595,22 @@ fn same_file(a: &Path, b: &Path) -> bool {
     key(a) == key(b)
 }
 
-/// Writes `bytes` to `path`, or removes it for `None`.
-fn put(path: &Path, bytes: Option<&[u8]>) -> Result<(), String> {
+/// Whether the file is as `expected`. One that cannot be read may hold a change, so it is not.
+fn is_still(path: &Path, expected: Option<Sum>) -> bool {
+    Sum::of(path).is_ok_and(|now| now == expected)
+}
+
+/// Writes `bytes` to `path`, or removes it for `None`. `false`: the file is no longer as `expected`,
+/// and is left as it is.
+fn put(path: &Path, expected: Option<Sum>, bytes: Option<&[u8]>) -> Result<bool, String> {
     match bytes {
-        Some(b) => crate::tools::write_atomic(path, b),
+        Some(b) => crate::tools::write_atomic_if(path, b, || is_still(path, expected)),
+        None if !is_still(path, expected) => Ok(false),
         None => match std::fs::remove_file(path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 Err(format!("Undo could not remove {}: {e}", path.display()))
             }
-            _ => Ok(()),
+            _ => Ok(true),
         },
     }
 }
@@ -575,4 +629,172 @@ fn lines_changed(from: &[u8], to: &[u8]) -> (u32, u32) {
     let deletions: i64 = count.values().filter(|&&n| n > 0).sum();
     let additions: i64 = -count.values().filter(|&&n| n < 0).sum::<i64>();
     (additions as u32, deletions as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(p: &Path) -> Option<String> {
+        std::fs::read_to_string(p).ok()
+    }
+
+    /// One Write of the agent's in the turn of `anchor`.
+    fn agent(undo: &Undo, anchor: &str, path: &Path, text: &str) {
+        undo.before_change(anchor, path).unwrap();
+        std::fs::write(path, text).unwrap();
+        undo.after_change(anchor, path, text.as_bytes());
+    }
+
+    /// The user saves `mine` once the plan is made, just before that file is put back.
+    fn save_before_put(undo: &Undo, mine: &Path) {
+        let mine = mine.to_path_buf();
+        *undo.before_put.lock().unwrap() = Some(Box::new(move |path| {
+            if path == mine {
+                std::fs::write(path, "mine").unwrap();
+            }
+        }));
+    }
+
+    #[test]
+    fn a_hand_edit_inside_a_turn_is_kept_after_a_later_undo_is_final() {
+        let dir = tempfile::tempdir().unwrap();
+        let (f, g) = (dir.path().join("f.txt"), dir.path().join("g.txt"));
+        let undo = Undo::open(dir.path().join("u"));
+        std::fs::write(&f, "a").unwrap();
+        agent(&undo, "A", &f, "b");
+        std::fs::write(&f, "by hand").unwrap();
+        agent(&undo, "A", &f, "by hand, and c");
+        agent(&undo, "B", &g, "made");
+        undo.stage("B", &["B".into()], true).unwrap();
+        undo.commit(&["B".into()]).unwrap();
+        drop(undo);
+        let undo = Undo::open(dir.path().join("u"));
+        let staged = undo.stage("A", &["A".into()], true).unwrap();
+        assert_eq!((staged.files[0].change, staged.files[0].intervening_edit), (FileChange::Kept, true));
+        assert_eq!(read(&f).as_deref(), Some("by hand, and c"));
+    }
+
+    #[test]
+    fn a_file_saved_while_the_undo_runs_is_kept() {
+        for made in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (f, g) = (dir.path().join("f.txt"), dir.path().join("g.txt"));
+            let undo = Undo::open(dir.path().join("u"));
+            std::fs::write(&f, "a").unwrap();
+            if !made {
+                std::fs::write(&g, "a").unwrap();
+            }
+            agent(&undo, "A", &f, "b");
+            agent(&undo, "A", &g, "b");
+            save_before_put(&undo, &g);
+            let staged = undo.stage("A", &["A".into()], true).unwrap();
+            assert_eq!(read(&g).as_deref(), Some("mine"), "made: {made}");
+            assert_eq!(read(&f).as_deref(), Some("a"));
+            let changes: Vec<_> = staged.files.iter().map(|f| f.change).collect();
+            assert_eq!(changes, [FileChange::Restored, FileChange::Kept]);
+            // Saved so too, and Redo leaves it.
+            let undo = Undo::open(dir.path().join("u"));
+            assert_eq!(undo.staged(), Some(staged));
+            undo.redo(true).unwrap();
+            assert_eq!((read(&f).as_deref(), read(&g).as_deref()), (Some("b"), Some("mine")));
+        }
+    }
+
+    #[test]
+    fn a_file_saved_while_the_redo_runs_is_kept() {
+        for made in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (f, g) = (dir.path().join("f.txt"), dir.path().join("g.txt"));
+            let undo = Undo::open(dir.path().join("u"));
+            std::fs::write(&f, "a").unwrap();
+            if !made {
+                std::fs::write(&g, "a").unwrap();
+            }
+            agent(&undo, "A", &f, "b");
+            agent(&undo, "A", &g, "b");
+            undo.stage("A", &["A".into()], true).unwrap();
+            save_before_put(&undo, &g);
+            assert_eq!(undo.redo(true).unwrap(), std::slice::from_ref(&g), "made: {made}");
+            assert_eq!((read(&f).as_deref(), read(&g).as_deref()), (Some("b"), Some("mine")));
+            assert!(undo.staged().is_none());
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn two_spellings_of_one_file_are_one_entry_when_the_log_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (f, other) = (dir.path().join("f.txt"), dir.path().join("F.TXT"));
+        let undo = Undo::open(dir.path().join("u"));
+        std::fs::write(&f, "a").unwrap();
+        agent(&undo, "A", &f, "b");
+        agent(&undo, "A", &other, "c");
+        drop(undo);
+        let undo = Undo::open(dir.path().join("u"));
+        let staged = undo.stage("A", &["A".into()], true).unwrap();
+        assert_eq!(staged.files.len(), 1);
+        assert_eq!(staged.files[0].change, FileChange::Restored);
+        assert_eq!(read(&f).as_deref(), Some("a"));
+    }
+
+    /// Logs of earlier versions: each write under the spelling it was given, and, once an undo was
+    /// final, the two entries that made of one file.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn an_older_log_with_two_spellings_can_be_undone() {
+        let sum = |text: &str| Sum::to_json(Some(Sum::of_bytes(text.as_bytes())));
+        for rewritten in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (f, other) = (dir.path().join("f.txt"), dir.path().join("F.TXT"));
+            std::fs::write(&f, "c").unwrap();
+            let u = dir.path().join("u");
+            std::fs::create_dir_all(u.join("blobs")).unwrap();
+            std::fs::write(u.join("blobs").join("0"), "a").unwrap();
+            let mut last = json!({"anchor": "A", "path": other, "after": sum("c")});
+            if rewritten {
+                last["before"] = Value::Null;
+            }
+            let first = json!({"anchor": "A", "path": f, "before": "0", "after": sum("b")});
+            std::fs::write(u.join("log.jsonl"), format!("{first}\n{last}\n")).unwrap();
+            let staged = Undo::open(u).stage("A", &["A".into()], true).unwrap();
+            assert_eq!(staged.files.len(), 1);
+            assert_eq!(staged.files[0].change, FileChange::Restored, "rewritten: {rewritten}");
+            assert_eq!(read(&f).as_deref(), Some("a"));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn redo_keeps_a_file_it_cannot_read() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("f.txt");
+        let undo = Undo::open(dir.path().join("u"));
+        agent(&undo, "A", &f, "made");
+        undo.stage("A", &["A".into()], true).unwrap();
+        assert_eq!(read(&f), None);
+        std::fs::write(&f, "mine").unwrap();
+        // Others may replace or remove the file (FILE_SHARE_DELETE), not read it.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(4).open(&f).unwrap();
+        let kept = undo.redo(true);
+        drop(held);
+        assert_eq!(kept.unwrap(), std::slice::from_ref(&f));
+        assert_eq!(read(&f).as_deref(), Some("mine"));
+    }
+
+    #[test]
+    fn a_save_right_after_the_agents_write_is_the_users() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("f.txt");
+        let undo = Undo::open(dir.path().join("u"));
+        std::fs::write(&f, "a").unwrap();
+        undo.before_change("A", &f).unwrap();
+        std::fs::write(&f, "b").unwrap();
+        std::fs::write(&f, "mine").unwrap();
+        undo.after_change("A", &f, b"b");
+        let staged = undo.stage("A", &["A".into()], true).unwrap();
+        assert_eq!(staged.files[0].change, FileChange::Kept);
+        assert_eq!(read(&f).as_deref(), Some("mine"));
+    }
 }

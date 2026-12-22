@@ -71,7 +71,7 @@ impl Edit {
         cx.check_write_boundary(rule_authorized, raw_path, &path)?;
         cx.before_change(&path)?;
         write_atomic(&path, &out)?;
-        cx.after_change(&path);
+        cx.after_change(&path, &out);
         cx.note_read(&path);
         Ok(if count == 1 {
             format!("Edited {}.", shown(&path))

@@ -47,7 +47,7 @@ pub use read::Read;
 pub use search::{SearchKind, SearchProvider, WebSearch};
 pub use todo::TodoWrite;
 pub use write::Write;
-pub(crate) use write::write_atomic;
+pub(crate) use write::{write_atomic, write_atomic_if};
 
 /// Output of one call. `Err` is shown to the model as the call's error.
 pub type Output = std::result::Result<String, String>;
@@ -494,11 +494,11 @@ impl Context {
         }
     }
 
-    /// After Write or Edit changed `path`.
-    pub fn after_change(&self, path: &Path) {
+    /// After Write or Edit wrote `written` to `path`.
+    pub fn after_change(&self, path: &Path, written: &[u8]) {
         let anchor = self.anchor.lock().unwrap().clone();
         if let (Some(undo), Some(anchor)) = (&self.undo, anchor) {
-            undo.after_change(&anchor, path);
+            undo.after_change(&anchor, path, written);
         }
     }
 

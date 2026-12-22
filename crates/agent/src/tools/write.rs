@@ -64,7 +64,7 @@ impl Write {
         cx.check_write_boundary(rule_authorized, raw_path, &path)?;
         cx.before_change(&path)?;
         write_atomic(&path, &bytes)?;
-        cx.after_change(&path);
+        cx.after_change(&path, &bytes);
         cx.note_read(&path);
         Ok(if existed {
             format!("Wrote {} ({} lines).", shown(&path), content.lines().count())
@@ -88,11 +88,16 @@ pub fn check_read(cx: &Context, path: &std::path::Path) -> Result<(), String> {
 
 /// Writes beside the target and renames over it, so a reader never sees half a file.
 pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    write_atomic_if(path, bytes, || true).map(|_| ())
+}
+
+/// [`write_atomic`], when `still` says so just before the file is replaced. `false`: it did not.
+pub fn write_atomic_if(path: &std::path::Path, bytes: &[u8], still: impl Fn() -> bool) -> Result<bool, String> {
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
     std::fs::create_dir_all(dir).map_err(|e| format!("Cannot make the folder {}: {e}", shown(dir)))?;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
-    let result = (|| -> std::io::Result<()> {
+    let result = (|| -> std::io::Result<bool> {
         use std::io::Write as _;
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
@@ -100,26 +105,47 @@ pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> 
         if let Ok(meta) = std::fs::metadata(path) {
             let _ = std::fs::set_permissions(&tmp, meta.permissions());
         }
-        rename(&tmp, path)
+        rename(&tmp, path, still)
     })();
-    if result.is_err() {
+    if !matches!(result, Ok(true)) {
         let _ = std::fs::remove_file(&tmp);
     }
     result.map_err(|e| format!("Cannot write {}: {e}", shown(path)))
 }
 
 /// A rename that tries again for a moment: on Windows a scanner may hold a file just written.
-fn rename(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+fn rename(from: &std::path::Path, to: &std::path::Path, still: impl Fn() -> bool) -> std::io::Result<bool> {
     let mut tries = 0;
     loop {
+        if !still() {
+            return Ok(false);
+        }
         match std::fs::rename(from, to) {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(true),
             Err(e) if cfg!(windows) && tries < 10 && e.kind() == std::io::ErrorKind::PermissionDenied => {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(50 * tries));
             }
             Err(e) => return Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_file_that_changes_while_its_replacement_is_written_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.txt");
+        std::fs::write(&path, "a").unwrap();
+        let replaced = super::write_atomic_if(&path, b"b", || {
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "asked once the new text is written");
+            std::fs::write(&path, "mine").unwrap();
+            false
+        });
+        assert_eq!(replaced, Ok(false));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "nothing is left beside it");
     }
 }
 

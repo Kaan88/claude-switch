@@ -200,11 +200,11 @@ fn a_hand_edit_between_two_undone_turns_is_kept() {
     std::fs::write(&f, "a\n").unwrap();
     undo.before_change("A", &f).unwrap();
     std::fs::write(&f, "b\n").unwrap();
-    undo.after_change("A", &f);
+    undo.after_change("A", &f, b"b\n");
     std::fs::write(&f, "by hand\n").unwrap();
     undo.before_change("B", &f).unwrap();
     std::fs::write(&f, "d\n").unwrap();
-    undo.after_change("B", &f);
+    undo.after_change("B", &f, b"d\n");
     let staged = undo.stage("A", &["A".into(), "B".into()], true).unwrap();
     assert_eq!(staged.files[0].change, FileChange::Kept);
     assert_eq!(read(&f).as_deref(), Some("d\n"), "the hand edit is not lost under the undo");
