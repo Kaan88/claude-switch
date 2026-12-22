@@ -19,7 +19,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use claude_switch_agent::fake::{self, Call, FakeModel, Recorded, Reply, Tokens};
-use claude_switch_agent::shown::ShownKind;
+use claude_switch_agent::history::History;
+use claude_switch_agent::redact::Redactor;
+use claude_switch_agent::shown::{self, Shown, ShownKind};
 use claude_switch_agent::tools::shells::ShellInfo;
 use claude_switch_agent::{Answer, Session};
 use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel};
@@ -759,18 +761,28 @@ impl TrackedShell {
 /// then told by that answer and not by a notice.
 fn stopped_unlisted(caller: &Session, listed: &[ShellInfo], sh: &TrackedShell) -> bool {
     let call = format!("{}_{}", if sh.from_child { "cb" } else { "bg" }, sh.tag);
-    let says_so = |session: &Session| {
-        session.shown().iter().any(|s| {
+    let says_so = |shown: Vec<Shown>| {
+        shown.iter().any(|s| {
             matches!(&s.kind, ShownKind::Tool { id, result: Some((text, true)), .. }
                 if *id == call && matches!(text.as_str(), "The command was stopped." | "The session is closed."))
         })
     };
     !listed.iter().any(|s| sh.is_titled(s))
         && if sh.from_child {
-            caller.children().iter().filter_map(|c| caller.child(&c.id)).any(|c| says_so(&c))
+            caller.children().iter().filter_map(|c| caller.child(&c.id)).any(|c| says_so(child_shown(&c)))
         } else {
-            says_so(caller)
+            says_so(caller.shown())
         }
+}
+
+/// What `child` shows. A closed one gives an empty conversation, so its file is read then, which
+/// waits for the close to have written it.
+fn child_shown(child: &Session) -> Vec<Shown> {
+    let shown = child.shown();
+    let Some(path) = child.history_path().filter(|path| shown.is_empty() && path.is_file()) else { return shown };
+    let (_, conversation) =
+        History::open_existing(&path, child.id(), Path::new("."), "", Redactor::default()).expect("a child's file");
+    shown::shown(&conversation)
 }
 
 /// Marks the commands that a close or a Stop ended before they were listed, and gives the tags of
@@ -2385,7 +2397,7 @@ fn run_sequence_inner(
                         std::thread::sleep(Duration::from_millis(5));
                     }
                 }
-                // What the model is told is in the reopened history; a child's is not reopened.
+                // What the model is told is in the reopened history; a child's is in the child's own.
                 let stopped = |sh: &TrackedShell| {
                     let caller = if sh.from_child { closed.as_ref() } else { Some(&reopened) };
                     caller.is_some_and(|session| stopped_unlisted(session, &reopened_shells, sh))
