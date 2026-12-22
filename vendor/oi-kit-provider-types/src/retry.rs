@@ -377,18 +377,13 @@ impl<P: Provider> ProviderRetry for P {
                         continue;
                     }
 
-                    if refused {
-                        match &mut error {
-                            // Not one of the short waits, whatever `Retry-After` says.
-                            ProviderError::RateLimitExceeded { retry_delay, .. } => {
-                                *retry_delay = None;
-                            }
-                            error if should_retry(error, &config) => {
-                                if let Some(details) = error.details_mut() {
-                                    details.push_str(&format!(" ({REFUSED})"));
-                                }
-                            }
-                            _ => {}
+                    if refused && should_retry(&error, &config) {
+                        // Not one of the short waits, whatever `Retry-After` says.
+                        if let ProviderError::RateLimitExceeded { retry_delay, .. } = &mut error {
+                            *retry_delay = None;
+                        }
+                        if let Some(details) = error.details_mut() {
+                            details.push_str(&format!(" ({REFUSED})"));
                         }
                     }
                     Err(error)

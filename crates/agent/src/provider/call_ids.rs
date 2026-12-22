@@ -17,8 +17,9 @@ use ring::digest::{SHA256, digest};
 /// Whose request it is.
 #[derive(Clone, Copy)]
 pub(crate) enum Asker<'a> {
-    /// A conversation, on this connection (the name of its provider) and model.
-    Conversation { provider: &'a str, model: &'a str },
+    /// A conversation, on this connection (the name of its provider) and model. Without a model, the
+    /// calls of every model on the connection are its own.
+    Conversation { provider: &'a str, model: Option<&'a str> },
     /// A request beside the conversation, such as a side question. It is no part of it, so the calls
     /// of the last round are not its own. The rounds before are over, and keep the names the
     /// conversation's cache begins with.
@@ -52,7 +53,8 @@ pub(crate) fn detached<'a>(messages: &'a [Message], asker: Asker) -> Cow<'a, [Me
     let foreign = |m: &Message| match asker {
         Asker::Aside => false,
         Asker::Conversation { provider, model } => {
-            m.metadata.inference.as_ref().is_some_and(|i| i.provider != provider || i.requested_model != model)
+            let other = |made: &str| model.is_some_and(|model| made != model);
+            m.metadata.inference.as_ref().is_some_and(|i| i.provider != provider || other(&i.requested_model))
         }
     };
     let mut others: HashSet<&str> = messages.iter().filter(|m| foreign(m)).flat_map(calls).collect();

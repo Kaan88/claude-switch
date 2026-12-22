@@ -1294,16 +1294,28 @@ fn a_summary_in_a_turn_waits_for_a_busy_gateway() {
 
 #[test]
 fn a_summary_refused_for_good_is_not_sent_again() {
-    let dir = Dir::new("refused-summary");
-    write_finding(&dir, 0);
-    let why = "the tool results belong to a different account, route or session";
-    let model = FakeModel::start(vec![read_step(0, 17_000), refused(409, "false", why)]);
-    let (s, rx) = own_job(&model, &dir, Format::Anthropic);
-    s.send("Read the file and keep the finding.");
-    let events = idle(&s, &rx);
-    let Some(Event::Idle(End::Failed { message, .. })) = events.last() else { panic!("{events:?}") };
-    assert!(message.contains(why), "{message}");
-    assert_eq!(model.model_requests().len(), 2);
+    for (status, why) in
+        [(409, "the tool results belong to a different account, route or session"), (429, "no more today")]
+    {
+        let dir = Dir::new("refused-summary");
+        write_finding(&dir, 0);
+        let model = FakeModel::start_dynamic({
+            let first = std::sync::atomic::AtomicBool::new(true);
+            move |_| {
+                if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    read_step(0, 17_000)
+                } else {
+                    refused(status, "false", why)
+                }
+            }
+        });
+        let (s, rx) = own_job(&model, &dir, Format::Anthropic);
+        s.send("Read the file and keep the finding.");
+        let events = idle(&s, &rx);
+        let Some(Event::Idle(End::Failed { message, .. })) = events.last() else { panic!("{events:?}") };
+        assert!(message.contains(why), "{status}: {message}");
+        assert_eq!(model.model_requests().len(), 2, "{status}");
+    }
 }
 
 #[test]

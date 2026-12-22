@@ -87,8 +87,19 @@ impl Provider for Identified {
         if !self.gateway {
             return self.inner.stream(model_config, system, messages, tools).await;
         }
-        let asker = Asker::Conversation { provider: &self.identity, model: &model_config.model_name };
-        self.inner.stream(model_config, system, &detached(messages, asker), tools).await
+        let named = |model| detached(messages, Asker::Conversation { provider: &self.identity, model });
+        let sent = named(Some(&model_config.model_name));
+        let answer = self.inner.stream(model_config, system, &sent, tools).await;
+        if !answer.as_ref().is_err_and(|e| e.to_string().contains(crate::retry::STILL_ANSWERS)) {
+            return answer;
+        }
+        // claude-workers up to 0.8.6 ends a run that waits for a stopped call only for a request that
+        // names the call. Without the name, the conversation is refused until the run times out.
+        let own = named(None);
+        if own == sent {
+            return answer;
+        }
+        self.inner.stream(model_config, system, &own, tools).await
     }
 
     async fn get_context_limit(&self, model: &str, override_limit: Option<usize>) -> usize {

@@ -642,7 +642,9 @@ those made on another connection or model, the last round a fork took over, and 
 side question. The rounds before keep their names, so the start of a side question comes from the
 conversation's cache. The saved conversation keeps the names the model gave, and going back to the first
 model uses them again.
-Providers from the list are sent the original names. claude-workers 0.8.5 still refuses the first
+Providers from the list are sent the original names. claude-workers up to 0.8.6 ends the stopped run only
+for a request that names its call. When it refuses the new names after a change of model on the same
+connection, Switch therefore asks once more with the original ones. Those versions still refuse the first
 message after stopping in a tool, asking another API format and coming back, until that run times out;
 pull request 69 ends the old run instead.
 

@@ -408,6 +408,56 @@ fn a_model_or_route_chosen_after_stop_is_not_refused_for_the_stopped_call() {
     }
 }
 
+/// claude-workers up to 0.8.6 ends the run of a stopped call for a request that names the call, also
+/// one of another model. A request that does not name it is refused for as long as the run waits.
+#[test]
+fn a_model_chosen_after_stop_ends_the_run_of_an_older_gateway() {
+    for format in [Format::Anthropic, Format::OpenAi] {
+        let dir = Dir::new("older");
+        let (go, gate) = mpsc::channel();
+        let model = FakeModel::start(vec![
+            calling(format, &[read("live-1")]),
+            Reply::Gate(gate, Box::new(answer(format, "never read"))),
+        ]);
+        let waits = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let run = waits.clone();
+        model.set_handler(move |r| {
+            if ids(format, r).1.iter().any(|id| id == "live-1") {
+                run.store(false, Ordering::SeqCst);
+            }
+            if run.load(Ordering::SeqCst) {
+                let why = "the tool results do not match the run that is waiting for them";
+                return refusal(format, 409, "tool_results_mismatch", why);
+            }
+            answer(format, "Went on.")
+        });
+        let tab = Tab::open(config(format, &model, &dir.0, "sonnet"), &dir.0);
+        tab.session.send("Read it");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while model.model_requests().len() < 2 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        tab.session.stop();
+        assert_eq!(end(&tab.until_idle()), End::Stopped);
+        let _ = go.send(());
+
+        let (wake, woke) = waker();
+        let next = tab.session.reopen_file(config(format, &model, &dir.0, "haiku"), wake, None).unwrap();
+        let tab = Tab { session: next, woke };
+        let events = tab.turn("Go on");
+        assert_eq!(end(&events), End::Done, "{format:?}: {events:?}");
+        assert!(!waits.load(Ordering::SeqCst));
+        assert_eq!(ids(format, model.model_requests().last().unwrap()).0, ["live-1"]);
+        // The run is over: from here on the calls have the names every gateway takes.
+        let before = model.model_requests().len();
+        assert_eq!(end(&tab.turn("And on")), End::Done);
+        let r = model.model_requests();
+        assert_eq!(r.len(), before + 1);
+        assert_ne!(ids(format, r.last().unwrap()).0, ["live-1"]);
+    }
+}
+
 /// The conversation's own calls keep their names over turns and reopening, or every request would
 /// look like a changed history and begin a new process.
 #[test]

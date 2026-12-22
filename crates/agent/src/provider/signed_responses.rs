@@ -330,7 +330,7 @@ impl Provider for Responses {
         } else {
             super::detached(
                 &history,
-                super::Asker::Conversation { provider: self.get_name(), model: &model.model_name },
+                super::Asker::Conversation { provider: self.get_name(), model: Some(&model.model_name) },
             )
         };
         let mut tools = tools.to_vec();

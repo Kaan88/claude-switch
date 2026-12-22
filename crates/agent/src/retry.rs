@@ -36,7 +36,7 @@ static FIRST_WAIT_MS: AtomicU64 = AtomicU64::new(1_000);
 pub(crate) const SETTLE: std::time::Duration = std::time::Duration::from_secs(15);
 /// claude-workers 0.8.5 then refuses the next one with these words, and for good. Later ones say
 /// that the session is busy.
-const STILL_ANSWERS: &str = "the tool results do not match the run";
+pub(crate) const STILL_ANSWERS: &str = "the tool results do not match the run";
 
 /// For tests: the waits grow from `ms`. A longer `Retry-After` still counts.
 #[cfg(any(test, feature = "fake"))]
