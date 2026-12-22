@@ -105,6 +105,8 @@ enum Fault {
     Rule1DropPrompt,
     Rule1WrongEndpoint,
     Rule2MissingNotice,
+    /// The Shells panel never shows a command that runs.
+    Rule2MissingFromPanel,
     Rule3DropAskOnClose,
     Rule4WakeAfterStop,
     Rule5DropHandover,
@@ -1378,46 +1380,34 @@ fn run_sequence_inner(
                 }
             }
         }
-        if let Some(session) = st.native_session(id) {
-            let has_running = session.shells().iter().any(|s| s.ended.is_none());
-            if has_running {
-                let panel_deadline = Instant::now() + Duration::from_secs(2);
-                while Instant::now() < panel_deadline {
-                    st.drain_opencode_chats(Instant::now());
-                    let cur_shells = st.native_session(id).map(|s| s.shells()).unwrap_or_default();
-                    let missing = st
-                        .tabs
-                        .get(id)
-                        .and_then(|t| t.opencode_chat.as_ref())
-                        .and_then(|p| p.attention_status())
-                        .is_some_and(|after| {
-                            cur_shells.iter().any(|s| {
-                                s.ended.is_none()
-                                    && !after.panels.shells.iter().any(|p| p.id == s.id && p.ended.is_none())
-                            })
-                        });
-                    if !missing {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                let cur_shells = st.native_session(id).map(|s| s.shells()).unwrap_or_default();
-                if let Some(after) =
-                    st.tabs.get(id).and_then(|t| t.opencode_chat.as_ref()).and_then(|p| p.attention_status())
-                {
-                    for s in &cur_shells {
-                        if s.ended.is_none() && !after.panels.shells.iter().any(|p| p.id == s.id && p.ended.is_none()) {
-                            fail(
-                                &format!(
-                                    "Rule 2: running shell {} missing from Shells panel: panel={:?} session_shells={cur_shells:?}",
-                                    s.id, after.panels.shells
-                                ),
-                                trace,
-                            );
-                        }
-                    }
-                }
+        // The panel follows the session's list by an event. Each look takes the list and the panel
+        // together, and a failure is about that look: a command listed since would be in no panel yet.
+        let panel_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let session_shells = st.native_session(id).map(|s| s.shells()).unwrap_or_default();
+            st.drain_opencode_chats(Instant::now());
+            let Some(after) = st.tabs.get(id).and_then(|t| t.opencode_chat.as_ref()).and_then(|p| p.attention_status())
+            else {
+                break;
+            };
+            let mut panel = after.panels.shells.clone();
+            if fault == Some(Fault::Rule2MissingFromPanel) {
+                panel.clear();
             }
+            let missing = session_shells
+                .iter()
+                .find(|s| s.ended.is_none() && !panel.iter().any(|p| p.id == s.id && p.ended.is_none()));
+            let Some(missing) = missing else { break };
+            if Instant::now() >= panel_deadline {
+                fail(
+                    &format!(
+                        "Rule 2: running shell {} missing from Shells panel: panel={panel:?} session_shells={session_shells:?}",
+                        missing.id
+                    ),
+                    trace,
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
     };
 
@@ -2890,6 +2880,12 @@ fn random_test_invariants_catch_every_deliberate_fault() {
             Fault::Rule2MissingNotice,
             vec![EventKind::BgShellStart, EventKind::BgShellEnd],
             "Rule 2:",
+        ),
+        (
+            "Rule 2 (a running command missing from the Shells panel)",
+            Fault::Rule2MissingFromPanel,
+            vec![EventKind::BgShellStart, EventKind::BgShellStart],
+            "missing from Shells panel",
         ),
         (
             "Rule 2 (a command that was refused a place in the list runs on)",
