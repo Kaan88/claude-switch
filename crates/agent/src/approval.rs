@@ -138,6 +138,9 @@ impl ToolApproval<Loaded> for Policy {
                                 continue;
                             }
                         };
+                        let session = self.bash.held().session.held().clone();
+                        let remembered =
+                            !allowed && rules.auto && self.unattended.is_none() && session.covers(&scope, &rules);
                         let mut approvals = self.bash.held();
                         if let Some(cx) = &self.own {
                             crate::panics::point(cx.session_id(), "approvals held");
@@ -159,7 +162,7 @@ impl ToolApproval<Loaded> for Policy {
                             decisions.push(ApprovalDecision::Allow);
                             continue;
                         }
-                        if rules.auto && self.unattended.is_none() && approvals.is_remembered(&scope) {
+                        if remembered {
                             approvals.ready.insert(r.id.clone(), crate::bash_approval::Ready::ByAnswer(scope));
                             self.set_reason(&r.id, None);
                             decisions.push(ApprovalDecision::Allow);

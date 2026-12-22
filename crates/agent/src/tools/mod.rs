@@ -304,8 +304,15 @@ impl Context {
         self.is_settings_private(path) || self.private_location_label(path).is_some()
     }
 
-    pub(crate) fn require_bash_approval(mut self) -> Self {
-        self.bash_approvals = Some(Arc::default());
+    #[cfg(test)]
+    pub(crate) fn require_bash_approval(self) -> Self {
+        self.with_session_approvals(Arc::default())
+    }
+
+    /// Commands need an approval, and `session` holds the ones for the whole session.
+    pub(crate) fn with_session_approvals(mut self, session: crate::bash_approval::SessionApprovals) -> Self {
+        let approvals = crate::bash_approval::Approvals { session, ..Default::default() };
+        self.bash_approvals = Some(Arc::new(std::sync::Mutex::new(approvals)));
         self
     }
 
@@ -428,6 +435,9 @@ impl Context {
             return Err(format!(
                 "{raw_path} now leads to a protected file (a link changed after it was allowed), so it was not written."
             ));
+        }
+        if crate::path_policy::is_dotenv_in_approved(&self.cwd, &valid_allowed, &root, &expanded) {
+            return Err(format!("{raw_path} is a .env file and cannot be written without the user's approval."));
         }
         if let Ok(meta) = std::fs::symlink_metadata(resolved_path)
             && meta.file_type().is_symlink()

@@ -902,7 +902,7 @@ impl Session {
             key_loader: _,      // dropped: replaced by incoming key_loader
             used: _,            // carried via file.replace_writer's merged redactor
             store: _,           // carried via history file reload
-            tools: old_tools,   // carried: running shells handed over + remembered bash approvals copied
+            tools: _,           // carried: running shells handed over
             events: _,          // dropped: old pane's event channel ends with old port
             turn: _,            // dropped: switch_model requires !state.running
             state: _,           // carried/waited for via switch_model's exhaustive State destructuring
@@ -922,6 +922,15 @@ impl Session {
         let file = file.as_ref().ok_or_else(|| anyhow::anyhow!("The session has no history file."))?;
         config.calls = Some(calls.clone());
         let cwd = config.cwd.clone();
+        // Blocker 7: carry what was allowed for this session ONLY when BOTH path AND the stored
+        // filesystem directory identity captured when the old session opened match the new folder
+        // (fail closed if identity is unavailable or if the directory at that path was replaced).
+        let same_folder = cwd == old_config.cwd
+            && old_cwd_id
+                .as_deref()
+                .zip(claude_switch_core::config::permission_folder_key(&cwd).as_deref())
+                .is_some_and(|(a, b)| a == b);
+        config.session_approvals = old_config.session_approvals.clone().filter(|_| same_folder);
         let model = config.model.clone();
         config.capture_scope.clone_from(&old_config.capture_scope);
         config.command_output.clone_from(&old_config.command_output);
@@ -953,20 +962,6 @@ impl Session {
                 .map_err(|e| e.to_string())
             })
             .map_err(anyhow::Error::msg)?;
-        // Blocker 7: carry in-memory remembered bash approvals ONLY when BOTH path AND the stored
-        // filesystem directory identity captured when the old session opened match the new folder
-        // (fail closed if identity is unavailable or if the directory at that path was replaced).
-        let same_folder = cwd == old_config.cwd
-            && old_cwd_id
-                .as_deref()
-                .zip(claude_switch_core::config::permission_folder_key(&cwd).as_deref())
-                .is_some_and(|(a, b)| a == b);
-        if same_folder {
-            let old = old_tools.cx.bash_approvals.as_ref().unwrap().held();
-            let mut new = session.inner.bash_approvals().held();
-            new.remembered = old.remembered.clone();
-            new.remembered_outside_prefixes = old.remembered_outside_prefixes.clone();
-        }
         *session.inner.unsaved.lock().unwrap() = unsaved.lock().unwrap().clone();
         // Section 5: persist explicit endpoint/model selection on switch so reopening after an
         // API error or undo stays on the selected service.
@@ -1166,7 +1161,7 @@ impl Session {
             .with_capture_scope(scope)
             .with_read_images(config.supports_pictures())
             .with_undo(undo.clone())
-            .require_bash_approval()
+            .with_session_approvals(config.session_approvals.get_or_insert_with(Default::default).clone())
             .with_wake(config.wake)
             .with_unattended(config.unattended.is_some());
         cx.bash_rules = Some(config.rules.clone());
@@ -1943,8 +1938,16 @@ impl Session {
         }
     }
 
-    pub fn answer_child_card(&self, child: &str, call: &str, policy: Option<&str>, answer: Answer) -> bool {
-        self.inner.subagents.as_ref().is_some_and(|s| s.answer_card(child, call, policy, answer))
+    /// [`Self::answer_card`] for a subagent's call.
+    pub fn answer_child_card(
+        &self,
+        child: &str,
+        call: &str,
+        policy: Option<&str>,
+        answer: Answer,
+        on_answer: impl FnOnce(),
+    ) -> bool {
+        self.inner.subagents.as_ref().is_some_and(|s| s.answer_card(child, call, policy, answer, on_answer))
     }
 
     pub fn allow_child_by_rule(&self, child: &str, call: &str) -> bool {
@@ -2267,7 +2270,7 @@ impl Session {
     }
 
     fn finish_card(&self, id: &str, policy: Option<&str>, answer: Answer, by: By, on_answer: impl FnOnce()) -> bool {
-        let by_rule = by == By::Rule;
+        let mut by_rule = by == By::Rule;
         let mut state = self.inner.state.lock().unwrap();
         let Some(at) = state.asking.iter().position(|a| a == id) else { return false };
         if by_rule && state.recovered.contains(id) {
@@ -2300,7 +2303,16 @@ impl Session {
                     &call.input,
                     server_fps.iter().map(|(s, fp)| (*s, fp.as_str())),
                 ) {
-                    return false;
+                    // The user allowed it for the session on another card, the chat's or a
+                    // subagent's: that is their answer to this one too.
+                    let (scope, session) = {
+                        let approvals = self.inner.bash_approvals().held();
+                        (approvals.waiting.get(id).cloned(), approvals.session.held().clone())
+                    };
+                    if !rules.auto || !scope.is_some_and(|scope| session.covers(&scope, &rules)) {
+                        return false;
+                    }
+                    by_rule = false;
                 }
                 if call.name == crate::tools::bash::NAME && policy.is_none() {
                     return false;
@@ -2321,7 +2333,13 @@ impl Session {
             {
                 return false;
             }
-            approvals.waiting.remove(id).map(|s| s.with_revision(rev))
+            let scope = approvals.waiting.remove(id).map(|s| s.with_revision(rev));
+            drop(approvals);
+            let prefixes = match &scope {
+                Some(scope) if answer == Answer::ForSession => scope.session_prefixes(&rules),
+                _ => Vec::new(),
+            };
+            scope.map(|scope| (scope, prefixes))
         };
         let approved_read_target = if matches!(answer, Answer::Once | Answer::ForSession) && !by_rule {
             crate::approval::pending(&self.inner.store.snapshot())
@@ -2380,16 +2398,16 @@ impl Session {
             self.inner.tools.cx.approved_reads().lock().unwrap().insert(id.to_owned(), target);
         }
         if matches!(answer, Answer::Once | Answer::ForSession)
-            && let Some(scope) = scope
+            && let Some((scope, prefixes)) = scope
         {
             let mut approvals = self.inner.bash_approvals().held();
             if answer == Answer::ForSession {
-                approvals.remember(scope.clone());
+                approvals.session.held().add(scope.clone(), prefixes);
             }
             use crate::bash_approval::Ready;
             approvals.ready.insert(id.to_owned(), if by_rule { Ready::ByRule(scope) } else { Ready::ByAnswer(scope) });
         } else if matches!(answer, Answer::Reject | Answer::RejectWith(_))
-            && let Some(scope) = scope
+            && let Some((scope, _)) = scope
             && scope.is_outside_in_auto()
         {
             self.inner.bash_approvals().held().declined_outside.insert(scope.key());
@@ -4100,16 +4118,16 @@ mod tests {
         };
         {
             let mut approvals = old.inner.bash_approvals().held();
-            approvals.remember(scope("windows-ci --wait test", true));
-            approvals.remember(scope("echo exact", false));
+            approvals.remember(scope("windows-ci --wait test", true), &rules);
+            approvals.remember(scope("echo exact", false), &rules);
         }
         let mut switched = config.clone();
         switched.model = "second".into();
         let new = old.reopen_file(switched, wake, None).unwrap();
         let approvals = new.inner.bash_approvals().held();
-        assert!(approvals.is_remembered(&scope("windows-ci status", true)), "the prefix");
-        assert!(approvals.is_remembered(&scope("echo exact", false)), "the exact command");
-        assert!(!approvals.is_remembered(&scope("linux-ci status", true)));
+        assert!(approvals.is_remembered(&scope("windows-ci status", true), &rules), "the prefix");
+        assert!(approvals.is_remembered(&scope("echo exact", false), &rules), "the exact command");
+        assert!(!approvals.is_remembered(&scope("linux-ci status", true), &rules));
     }
 
     #[test]

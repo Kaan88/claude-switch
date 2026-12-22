@@ -159,6 +159,21 @@ skills, and the tools of the tab's MCP servers.
 - **Always allow** saves a command prefix, all shell commands, a path pattern, one MCP tool
   or a whole MCP server for the tab's working folder. A `cd` in a command does not change
   which folder's rules apply. Remove saved rules in Settings › Native agent.
+- **Subagents** ask through the tab, on cards that name them and offer the same choices. Rules and
+  what you allow for this session are one for the chat and all its subagents, both ways, in the
+  same working folder and sandbox. They stay over a model switch and end with a handover or a move
+  to another folder. Waiting cards that an approval covers settle themselves.
+- **Edits in another folder.** The card of a file outside the working folder offers the git worktree
+  or repository around it, or the file's own folder where there is none. A home folder, a drive, a
+  private folder and what holds one are never offered. In an approved folder `.git`, `.claude` and
+  the other protected names, `.env` files and private places still ask, and links are followed again
+  just before the write.
+- **Scripts of several commands** joined by `;`, `&&` or `||` are covered when every command is. The
+  card lists the prefix of each. A plain `cd` or `Set-Location` into the working folder or an
+  approved folder needs no rule, and `git -C <that folder> commit` counts as `git commit`. A command
+  saved as this exact command holds in the working folder only. Pushes, deletions, shells,
+  interpreters and runners are never covered by a prefix, and scripts that cannot be split into
+  plain commands ask each time.
 - **Allow all tools in this folder** is a saved rule from before the modes. It still holds in Ask
   and Edits mode where it was saved; the tab's menu shows it there, to switch it off. It runs commands
   with your rights and without a sandbox — including redirections, variables, substitutions, loops,
@@ -193,8 +208,9 @@ skills, and the tools of the tab's MCP servers.
   incoming connections; turning auto mode off resets network access to off. Refusals report a
   structured platform-accurate explanation across foreground, background, timeout hand-over, and
   preparation errors without repeating the same refusal card in a loop; clicking **Always** on a
-  refusal card can save a separate "always run outside the sandbox" rule for one non-shell command
-  prefix (shown and removable in Settings). **Allow for this session** and **Always** say what they
+  refusal card can save a separate "always run outside the sandbox" rule for each non-shell command
+  prefix of the script (shown and removable in Settings). No other saved rule lets a command out of
+  the sandbox, on any system. **Allow for this session** and **Always** say what they
   cover: commands starting with a named prefix, or this exact command. `git push` is never covered
   by a prefix, so an approved push does not let a later `--force` through. An **Always** prefix also
   lets through a script whose every command starts with an allowed prefix. [Windows auto mode](NATIVE-WINDOWS-SANDBOX.md) remains

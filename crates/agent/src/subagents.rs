@@ -346,12 +346,20 @@ impl Subagents {
     /// The user's answer to child `child`'s call `call`.
     pub fn answer(&self, child: &str, call: &str, answer: Answer) {
         let policy = self.session(child).and_then(|session| session.bash_approval_label(call));
-        self.answer_card(child, call, policy, answer);
+        self.answer_card(child, call, policy, answer, || {});
     }
 
-    pub(crate) fn answer_card(&self, child: &str, call: &str, policy: Option<&str>, answer: Answer) -> bool {
-        self.finish_card(child, call, |session| session.answer_card(call, policy, answer, || {}))
+    pub(crate) fn answer_card(
+        &self,
+        child: &str,
+        call: &str,
+        policy: Option<&str>,
+        answer: Answer,
+        on_answer: impl FnOnce(),
+    ) -> bool {
+        self.finish_card(child, call, |session| session.answer_card(call, policy, answer, on_answer))
     }
+
     pub(crate) fn finish_card(&self, child: &str, call: &str, answer: impl FnOnce(&crate::Session) -> bool) -> bool {
         let Some(c) = self.find(child) else { return false };
         let Some(session) = c.session.get() else { return false };

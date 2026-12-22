@@ -1141,11 +1141,13 @@ fn saved_rules_and_always_stay_strict() {
     assert!(!prefix.allows(&cwd, Shell::Bash, "Bash", &json!({"command": "cargo test $(echo --lib)"})));
 
     // Always allow is never offered for protected files, private places, .env, dangerous, or unanalyzable.
-    assert!(Rules::would_save(&cwd, Shell::Bash, "Write", &json!({"file_path": ".mcp.json"})).is_empty());
-    assert!(Rules::would_save(&cwd, Shell::Bash, "Write", &json!({"file_path": ".git/config"})).is_empty());
-    assert!(Rules::would_save(&cwd, Shell::Bash, "Bash", &json!({"command": "cat ~/.ssh/id_rsa"})).is_empty());
-    assert!(Rules::would_save(&cwd, Shell::Bash, "Bash", &json!({"command": "cat .env"})).is_empty());
-    assert!(Rules::would_save(&cwd, Shell::Bash, "Bash", &json!({"command": "eval ls"})).is_empty());
+    assert!(Rules::default().would_save(&cwd, Shell::Bash, "Write", &json!({"file_path": ".mcp.json"})).is_empty());
+    assert!(Rules::default().would_save(&cwd, Shell::Bash, "Write", &json!({"file_path": ".git/config"})).is_empty());
+    assert!(
+        Rules::default().would_save(&cwd, Shell::Bash, "Bash", &json!({"command": "cat ~/.ssh/id_rsa"})).is_empty()
+    );
+    assert!(Rules::default().would_save(&cwd, Shell::Bash, "Bash", &json!({"command": "cat .env"})).is_empty());
+    assert!(Rules::default().would_save(&cwd, Shell::Bash, "Bash", &json!({"command": "eval ls"})).is_empty());
 
     let _ = std::fs::remove_dir_all(&root);
 }

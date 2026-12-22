@@ -58,11 +58,13 @@ pub fn description(wake: bool) -> String {
         "Runs a PowerShell command on Windows in the working folder (the tool keeps the name Bash). \
              Use PowerShell syntax, not bash. timeout is in milliseconds (default 120000, at most 600000). \
              Output over 50 KiB or 2000 lines is saved to a file. Use Read, Grep and Glob, not commands, to \
-             read and search files."
+             read and search files. Send plain commands, joined by ; at most: the user can approve those once \
+             for later, but not scripts with variables, pipes or substitutions."
     } else {
         "Runs a bash command in the working folder. timeout is in milliseconds (default 120000, at most \
              600000). Output over 50 KiB or 2000 lines is saved to a file. Use Read, Grep and Glob, not \
-             commands, to read and search files."
+             commands, to read and search files. Send plain commands, joined by && or ; at most: the user can \
+             approve those once for later, but not scripts with variables or substitutions."
     };
     // Said where a sandbox exists, the same in and out of auto mode, so the tool list stays
     // the same when the user flips it. On Windows this avoids probing MXC at startup.
