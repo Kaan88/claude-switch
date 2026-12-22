@@ -5208,7 +5208,16 @@ impl AppState {
             let window = effective_context_window(endpoint, live.endpoint.as_ref(), &native.model);
             // A busy tab too: the subagents it starts from now on run with what Settings says now.
             if let (Some(endpoint), Some(session)) = (endpoint, live.meter.session()) {
-                session.set_subagent_windows(window, endpoint.other_windows(&native.model));
+                let mut others = endpoint.other_windows(&native.model);
+                // A model the list leaves out for a while keeps the window the tab opened with, as
+                // the tab's own model does.
+                for (id, opened) in live.endpoint.iter().flat_map(|e| e.other_windows(&native.model)) {
+                    if !endpoint.models.iter().any(|m| m.id == id) {
+                        let window = endpoint.window_of(&id).unwrap_or(opened);
+                        others.insert(id, window);
+                    }
+                }
+                session.set_subagent_windows(window, others);
             }
             if live.writing()
                 || !live.meter.idle.load(Ordering::Relaxed)

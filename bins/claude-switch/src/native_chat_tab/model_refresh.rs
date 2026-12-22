@@ -642,6 +642,12 @@ mod tests {
                     default_effort: None,
                 },
                 NativeModel { id: "removed-model".into(), ..NativeModel::default() },
+                NativeModel {
+                    id: "away-model".into(),
+                    context_window: Some(77_000),
+                    manual_window: true,
+                    ..NativeModel::default()
+                },
             ],
         );
         let (mut st, roots, _scratch) = real_app("startup", vec![ep]);
@@ -664,6 +670,12 @@ mod tests {
                 manual_window: false,
                 efforts: vec!["low".into(), "high".into()],
                 default_effort: None,
+            },
+            NativeModel {
+                id: "away-model".into(),
+                context_window: Some(77_000),
+                manual_window: true,
+                ..NativeModel::default()
             },
         ];
         assert_eq!(st.config.native_agent.endpoints[0].models, expected);
@@ -1379,9 +1391,10 @@ mod tests {
         assert_eq!(ctx.percent, None);
 
         // Only when the model itself vanishes from the endpoint does it fall back to the opened window.
-        st.config.native_agent.endpoints[0].models.retain(|m| m.id != "main-model");
+        st.config.native_agent.endpoints[0].models.retain(|m| m.id == "helper-model-high");
         st.check_native_points(Instant::now());
         assert_eq!(session.context_window(), Some(100_000));
+        assert_eq!(session.subagent_window("helper-model"), Some(50_000), "a subagent's model too");
         assert_eq!(
             st.tabs.get(tab).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().panels.context.limit,
             Some(100_000)
