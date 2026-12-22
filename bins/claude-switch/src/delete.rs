@@ -61,6 +61,8 @@ pub struct DeleteGuard {
     /// files can change without either transcript changing.
     pub account_copy: Option<AccountCopyProof>,
     pub carry_copy: Option<CarryCopy>,
+    /// An account copy that Undo removes: it must hold no message this original lacks.
+    pub nothing_new_since: Option<PathBuf>,
     /// Verified handover coverage and successor delivery proof (rechecked under lock).
     pub handover_proof: Option<HandoverDeleteProof>,
 }
@@ -545,6 +547,11 @@ impl AppState {
                     if FileStamp::of_file(&f) != Some(expected) {
                         return Err("The original transcript changed before deletion. Nothing was deleted.".into());
                     }
+                }
+                if let Some(original) = &guard.nothing_new_since
+                    && !crate::copy_undo::nothing_new(original, &worker_file)
+                {
+                    return Err(crate::copy_undo::KEPT_USED.into());
                 }
                 if let Some(proof) = &guard.account_copy {
                     if !claude_switch_core::duplicates::sibling_folder_covered(&worker_file, &proof.copy) {

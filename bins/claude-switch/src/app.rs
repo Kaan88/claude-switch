@@ -95,6 +95,7 @@ impl AppState {
             self.opencode_chat_deadline(),
             self.oc_history.deadline(),
             self.undo_hide.as_ref().map(|u| u.until),
+            self.copy_undo_deadline(),
             self.marks_flush_at,
             self.memory_look,
             self.autosave.due,
@@ -266,6 +267,7 @@ impl AppState {
                 }
             }
             Target::UndoHide => self.undo_hidden(now),
+            Target::UndoCopy(tab) => self.undo_account_copy(now, tab),
             Target::SearchInConversations => self.toggle_conversation_search(now),
             Target::SearchField(field) => self.pick_field(field),
             Target::ShellCopy => {

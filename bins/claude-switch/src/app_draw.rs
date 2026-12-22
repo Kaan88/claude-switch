@@ -105,6 +105,7 @@ pub fn draw(st: &mut AppState, cx: &mut Cx<'_, Msg>, p: &mut Painter) {
 
     crate::resume_tabs::draw_toasts(st, cx, p, window);
     list::draw_undo(st, p, window);
+    crate::copy_undo::draw(st, p, window);
     // A dialog's tooltip is drawn above the dialog, with the overlays.
     if st.dialog.is_none() {
         windowlook::draw_tip(st, p, window);

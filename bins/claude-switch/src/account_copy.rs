@@ -79,7 +79,7 @@ impl Requested {
 }
 
 /// The largest transcript this reads; a larger one is never adopted (and so never deleted).
-const READ: usize = 64 * 1024 * 1024;
+pub(crate) const READ: usize = 64 * 1024 * 1024;
 
 #[derive(Default)]
 struct Facts {
@@ -292,6 +292,10 @@ impl AppState {
                     || self.marks.parent(&request.copy).is_some()
                 {
                     tab.resume_approval.as_mut().unwrap().account_copy = None;
+                    continue;
+                }
+                // While its note offers Undo, the original keeps its place.
+                if Self::copy_undo_stands(&self.copy_undos, tab.id) {
                     continue;
                 }
                 let pending = tab.resume_approval.as_mut().and_then(|a| a.account_copy.as_deref_mut()).unwrap();

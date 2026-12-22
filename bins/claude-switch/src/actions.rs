@@ -45,6 +45,19 @@ pub(crate) struct OpenIntent {
     pub(crate) approval: Option<ResumeApproval>,
 }
 
+/// Who picked the account a session opens as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenBy {
+    /// The user, by name: "Open as…".
+    Name,
+    /// "Open in CLI" or "Desktop": the window's current account, which the command does not name.
+    Current,
+    /// The folder's default.
+    Folder,
+    /// The session's owner.
+    Owner,
+}
+
 /// Carries the approved transcript owner to the handoff worker while the index keeps polling.
 /// Outcome of launching an external/tab target, keeping asynchronous Windows Desktop launches
 /// distinct from real launch failures (B11).
@@ -502,7 +515,7 @@ impl AppState {
                     (self.config.accounts.get((x - OPEN_JSON_AS_BASE) as usize), self.selected.clone())
                 {
                     let slug = a.slug.clone();
-                    self.open_json(now, &s, slug);
+                    self.open_json_with(now, &s, slug, true);
                 }
             }
             x if (OPEN_AS_BASE..OPEN_AS_BASE + 200).contains(&x) => {
@@ -517,7 +530,7 @@ impl AppState {
                 let app = if (x - OPEN_AS_BASE).is_multiple_of(2) { App::Cli } else { App::Desktop };
                 if let (Some(a), Some(s)) = (self.config.accounts.get(k), self.selected.clone()) {
                     let slug = a.slug.clone();
-                    self.open(now, &s, slug, app);
+                    self.open_with(now, &s, slug, app, OpenBy::Name);
                 }
             }
             x if (ACCOUNT_BASE..SESSION_BASE).contains(&x) => {
@@ -602,14 +615,20 @@ impl AppState {
     /// a relaunch follows the setting. A session open in a tab already shows that tab, whatever
     /// its engine. The checks are "Open in CLI"'s (running, cold cache, the desktop app's record).
     pub fn open_json(&mut self, now: Instant, id: &str, account: String) {
+        self.open_json_with(now, id, account, false);
+    }
+
+    /// `chosen`: the user picked `account` by name.
+    pub(crate) fn open_json_with(&mut self, now: Instant, id: &str, account: String, chosen: bool) {
         let (target, slug) = (id.to_owned(), account.clone());
         let key = Some(crate::launch_profiles::LaunchKey::Session(target.clone()));
-        if self.defer_for_launch(Some(&account), key, move |st, now| st.open_json(now, &target, slug)) {
+        if self.defer_for_launch(Some(&account), key, move |st, now| st.open_json_with(now, &target, slug, chosen)) {
             return;
         }
         let Some(&i) = self.by_id.get(id) else { return };
         let session = self.sessions[i].clone();
-        if self.focus_tab_of(now, id, &account) {
+        let picked = chosen.then(|| self.chosen_approval(id, &account));
+        if self.focus_tab_with_approval(now, id, &account, picked.clone().filter(foreign_resume)) {
             return;
         }
         if let Some(r) = self.running_of(id) {
@@ -619,7 +638,7 @@ impl AppState {
         }
         match self.resume_warning(&session, &account, App::Cli) {
             Some((title, text)) => {
-                let approval = self.resume_approval(id, &account, None);
+                let approval = picked.unwrap_or_else(|| self.resume_approval(id, &account, None));
                 if session.desktop_account.is_none()
                     && session.desktop_id.is_none()
                     && self.offer_account_copy(&approval, App::Cli, true, None, Some(&text))
@@ -629,7 +648,10 @@ impl AppState {
                 let then = Pending::OpenJson { approval };
                 self.dialog = Some(Dialog::Confirm { title, text, ok: "Continue".into(), then });
             }
-            None => self.open_json_now(now, id, &account),
+            None => match picked {
+                Some(approval) => self.open_json_approved(now, approval),
+                None => self.open_json_now(now, id, &account),
+            },
         }
     }
 
@@ -653,7 +675,8 @@ impl AppState {
         if let Err(error) = self.check_resume_approval(&approval) {
             return self.refused("Not opened", error);
         }
-        if self.focus_tab_of(now, id, account) {
+        let picked = Some(&approval).filter(|a| a.chosen && foreign_resume(a)).cloned();
+        if self.focus_tab_with_approval(now, id, account, picked) {
             return;
         }
         let mut session = session;
@@ -733,7 +756,7 @@ impl AppState {
 
     /// Opens a session: asks first for a cold cache or a Desktop record when opening in the CLI.
     pub fn open(&mut self, now: Instant, id: &str, account: String, app: App) {
-        self.open_with(now, id, account, app, false, false);
+        self.open_with(now, id, account, app, OpenBy::Current);
     }
 
     fn open_last(&mut self, now: Instant, id: &str) {
@@ -755,7 +778,8 @@ impl AppState {
         }
         match self.session_open_live(id) {
             Some(crate::folder_defaults::LiveOpen::Ready(account, app, by_owner)) => {
-                self.open_with(now, id, account, app, true, by_owner)
+                let by = if by_owner { OpenBy::Owner } else { OpenBy::Folder };
+                self.open_with(now, id, account, app, by)
             }
             Some(crate::folder_defaults::LiveOpen::Unverified { fallback, app, accounts }) => {
                 self.ask_unverified_owner_open(now, id, fallback, app, &accounts, None)
@@ -767,31 +791,22 @@ impl AppState {
         }
     }
 
-    pub(crate) fn open_with(
-        &mut self,
-        now: Instant,
-        id: &str,
-        account: String,
-        app: App,
-        automatic: bool,
-        by_owner: bool,
-    ) {
+    pub(crate) fn open_with(&mut self, now: Instant, id: &str, account: String, app: App, by: OpenBy) {
+        let (automatic, by_owner) = (matches!(by, OpenBy::Folder | OpenBy::Owner), by == OpenBy::Owner);
         let (target, slug) = (id.to_owned(), account.clone());
         let key = Some(crate::launch_profiles::LaunchKey::Session(target.clone()));
-        if self.defer_for_launch(Some(&account), key, move |st, now| {
-            st.open_with(now, &target, slug, app, automatic, by_owner)
-        }) {
+        if self.defer_for_launch(Some(&account), key, move |st, now| st.open_with(now, &target, slug, app, by)) {
             return;
         }
         let Some(&i) = self.by_id.get(id) else { return };
         let session = self.sessions[i].clone();
         let owner = by_owner.then_some(session.owner_uuid.as_deref()).flatten();
-        if self.focus_tab_with_approval(
-            now,
-            id,
-            &account,
-            owner.map(|owner| self.resume_approval(id, &account, Some(owner))),
-        ) {
+        let picked = (by == OpenBy::Name).then(|| self.chosen_approval(id, &account));
+        let approved = match owner {
+            Some(owner) => Some(self.resume_approval(id, &account, Some(owner))),
+            None => picked.clone().filter(foreign_resume),
+        };
+        if self.focus_tab_with_approval(now, id, &account, approved) {
             return;
         }
         if let Some(r) = self.running_of(id) {
@@ -801,7 +816,7 @@ impl AppState {
         }
         match self.resume_warning(&session, &account, app) {
             Some((title, text)) => {
-                let approval = self.resume_approval(id, &account, owner);
+                let approval = picked.unwrap_or_else(|| self.resume_approval(id, &account, owner));
                 // Fold the cold-cache warning into the account decision. Keep
                 // the separate concurrent-use safeguard for sessions in Desktop.
                 let desktop_warning =
@@ -819,7 +834,10 @@ impl AppState {
                 };
                 self.dialog = Some(Dialog::Confirm { title, text, ok: "Continue".into(), then });
             }
-            None => self.open_now(now, id, &account, app, automatic, by_owner),
+            None => match picked {
+                Some(approval) => self.open_now_approved(now, approval, app, false, false),
+                None => self.open_now(now, id, &account, app, automatic, by_owner),
+            },
         }
     }
 
@@ -1372,6 +1390,7 @@ impl AppState {
             transcript_owner: Some(owner.clone()),
             login,
             fallback_for: Some(owner),
+            chosen: false,
             account_copy: None,
         };
         let waiting_json = self
@@ -1594,7 +1613,8 @@ impl AppState {
         let prior = waiting.resume_approval.as_ref();
         let current = !waiting.resume_withdrawn && prior.is_some_and(|a| self.check_resume_approval(a).is_ok());
         if let Some(approved) = approval {
-            if approved.fallback_for.is_some()
+            if approved.chosen
+                || approved.fallback_for.is_some()
                 || current && (waiting.expected_owner.is_none() || waiting.expected_owner == approved.owner)
             {
                 self.approve_waiting_resume(now, tab, approved);
@@ -1657,7 +1677,17 @@ impl AppState {
             return;
         };
         if let Some(copy) = AccountCopy::new(&approval, App::Cli, true, None) {
-            return self.open_account_copy(now, copy);
+            // This tab would resume the original as the wrong account: it never does.
+            tab.resume_approval = None;
+            tab.resume_withdrawn = true;
+            let empty = tab.goal.is_none()
+                && tab.in_place.is_none()
+                && tab.pane.as_ref().is_none_or(|p| p.chat.draft().is_none() && !p.chat.holds_pictures());
+            // The copy takes its place, unless something unsent waits in it.
+            if self.open_account_copy(now, copy) && empty {
+                self.close_tab_now(id);
+            }
+            return self.autosave_soon(now);
         }
         tab.expected_owner.clone_from(&approval.owner);
         tab.resume_approval = Some(approval);
@@ -1770,7 +1800,7 @@ impl AppState {
         };
         let result = match started {
             Ok(tab) => {
-                if self.info.is_none() {
+                if self.info.is_none() && !done.is_empty() {
                     let done = if self.source.is_demo() { format!("{done} (demo: nothing started)") } else { done };
                     self.toast(done, now);
                 }
@@ -2393,7 +2423,7 @@ impl AppState {
                 let folder = folder.or_else(|| self.take_folder_choice_of(&id));
                 self.open_fallback(now, &id, &account, app, folder, (owner, login))
             }
-            Pending::AccountCopy(copy) => self.open_account_copy(now, *copy),
+            Pending::AccountCopy(copy) => drop(self.open_account_copy(now, *copy)),
             Pending::OpenJson { approval } => self.open_json_approved(now, approval),
             then @ Pending::Copy { .. } => self.resume_deferred_copy(now, then),
             Pending::Branch { tab, item, .. } => self.branch_at(now, tab, item),
