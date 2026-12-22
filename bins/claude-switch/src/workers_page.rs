@@ -42,6 +42,8 @@ const COPY_ADVICE: u32 = 9501;
 const LAST: u32 = COPY_ADVICE + Task::ALL.len() as u32;
 /// The most workers the page lists.
 const MAX: usize = 100;
+/// The age from which a plan's reading is said to be behind, in ms.
+const OLD_MS: u64 = 60 * 60_000;
 /// How long a test may take before it counts as failed.
 const TEST_LIMIT: Duration = Duration::from_secs(300);
 
@@ -184,14 +186,17 @@ fn plan_line(st: &AppState, k: &Known, w: &Worker, now: u64) -> String {
     };
     let reading = reading_of(st, k, w);
     let (room, Some(limit)) = advice::room(reading, w.model.as_deref(), now) else {
-        return format!("{plan}: Switch has no usage reading. {}", advice::Room::Unknown.advice());
+        return format!("{plan}: Switch has no current usage reading. {}", advice::Room::Unknown.advice());
     };
-    let age = crate::list::ago(now, reading.map_or(0, |r| r.read_at));
+    let read_at = reading.map_or(0, |r| r.read_at);
+    let age = crate::list::ago(now, read_at);
+    // Use only grows until the reset, so an old reading is the least it can be.
+    let old = if now.saturating_sub(read_at) > OLD_MS { " It may be more by now." } else { "" };
     let reset = limit.reset.map_or_else(String::new, |at| {
         let hours = ((at - (now / 1000) as i64).max(0) + 1800) / 3600;
         if hours >= 48 { format!(", resets in {} days", (hours + 12) / 24) } else { format!(", resets in {hours} h") }
     });
-    format!("{plan}: {} {:.0}% used, read {age}{reset}. {}", limit.label, limit.used, room.advice())
+    format!("{plan}: {} {:.0}% used, read {age}{reset}.{old} {}", limit.label, limit.used, room.advice())
 }
 
 /// "Before you start a job": a worker and effort per kind of job, each plan's state said once.
@@ -533,7 +538,7 @@ mod tests {
         load(&mut st);
         st.usage.seed_notification_demo();
         let now = claude_switch_core::usage::now_ms();
-        let labels = |st: &AppState| {
+        let labels_at = |st: &AppState, now: u64| {
             let (mut n, k) = (NOTE, known());
             let label = |r: Row| match r {
                 Row::Toggle { label, .. } | Row::Action { label, .. } => label,
@@ -542,24 +547,27 @@ mod tests {
             };
             advice_rows(st, &k, &mut n, now).into_iter().map(label).collect::<Vec<_>>().join("\n")
         };
+        let labels = |st: &AppState| labels_at(st, now);
         // The next account's plan is only known at launch: no reading, and the default stands.
         st.config.workers = WorkersUse::Other;
         let said = labels(&st);
         assert!(said.contains("Routine build: cc-fable, medium effort"), "{said}");
         assert!(said.contains("Review or hard problem: cc-fable, high effort"), "{said}");
-        assert_eq!(said.matches("no usage reading").count(), 1, "each plan once: {said}");
+        assert_eq!(said.matches("no current usage reading").count(), 1, "each plan once: {said}");
         // That account's week is 96% used: another worker is named, and its missing reading said.
         let main = st.config.accounts.iter().find(|a| a.slug == "main").expect("the demo's account").slug.clone();
         st.config.workers = WorkersUse::Account(main);
         let said = labels(&st);
         assert!(said.contains("Routine build: gpt-6.2-astra, medium effort"), "{said}");
-        assert!(said.contains("Codex's own plan: Switch has no usage reading"), "{said}");
+        assert!(said.contains("Codex's own plan: Switch has no current usage reading"), "{said}");
         assert_eq!(st.config.workers, WorkersUse::Account("main".into()), "nothing is switched");
         apply(&mut st, COPY_ADVICE);
         // Its week is 27% used: the default stands, with the reading's age and reset.
         st.config.workers = WorkersUse::Account("work".into());
         let said = labels(&st);
-        assert!(said.contains("Week 27% used, read just now, resets in 3 days"), "{said}");
+        assert!(said.contains("Week 27% used, read just now, resets in 3 days. Room"), "{said}");
+        let said = labels_at(&st, now + 5 * 3_600_000);
+        assert!(said.contains("read 5 h ago") && said.contains("It may be more by now."), "{said}");
     }
 
     #[test]
