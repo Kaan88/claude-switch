@@ -35,7 +35,7 @@ pub(crate) fn is_git_name(name: &str) -> bool {
 }
 
 /// Whether Git takes `dir` for a repository without a `.git`.
-fn is_bare(dir: &Path) -> bool {
+pub(super) fn is_bare(dir: &Path) -> bool {
     dir.join("commondir").exists() || (dir.join("objects").exists() && dir.join("refs").exists())
 }
 

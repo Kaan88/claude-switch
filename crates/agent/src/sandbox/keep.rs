@@ -22,8 +22,8 @@ pub(super) struct Kept {
     pub readonly: Vec<PathBuf>,
     /// Places where nothing is yet and nothing may come.
     pub absent: Vec<PathBuf>,
-    /// The folders above all these, below the roots. Moving one away would let a command put
-    /// another in its place.
+    /// The folders above all these, up to the outermost root; one root inside another is among them.
+    /// Moving one away would let a command put another in its place, or change what is in it there.
     pub above: Vec<PathBuf>,
 }
 
@@ -52,6 +52,19 @@ pub(super) fn innermost<'a>(roots: &'a [PathBuf], path: &Path) -> Option<&'a Pat
     around.max_by_key(|r| r.components().count())
 }
 
+/// Where `path` leads through all links, also where nothing is yet. `None` for links in a circle.
+fn leads_to(path: &Path, links: usize) -> Option<PathBuf> {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return Some(real);
+    }
+    let folder = leads_to(path.parent()?, links)?;
+    let here = folder.join(path.file_name()?);
+    match std::fs::read_link(&here) {
+        Ok(to) => leads_to(&crate::path_policy::normalize_lexical(&folder.join(to)), links.checked_sub(1)?),
+        Err(_) => Some(here),
+    }
+}
+
 pub(super) fn kept(sandbox: &Sandbox) -> Result<Kept, String> {
     let mut out = Kept::default();
     if !sandbox.guarded {
@@ -72,11 +85,10 @@ pub(super) fn kept(sandbox: &Sandbox) -> Result<Kept, String> {
     }
     let inside = |path: &Path| innermost(&out.roots, path);
     let mut readonly = Vec::new();
-    for path in places {
-        if let Ok(real) = std::fs::canonicalize(&path) {
-            readonly.push(real);
-            readonly.push(path);
-        } else if path.symlink_metadata().is_ok() {
+    // Each as it is named and where that leads: Git follows links, also to a file that is made later.
+    let named = places.into_iter().flat_map(|path| [leads_to(&path, 40).filter(|real| *real != path), Some(path)]);
+    for path in named.flatten() {
+        if path.symlink_metadata().is_ok() {
             readonly.push(path);
         } else if let Some(root) = inside(&path) {
             // The topmost folder that is missing: made with another name it would become this one.
@@ -101,12 +113,28 @@ pub(super) fn kept(sandbox: &Sandbox) -> Result<Kept, String> {
     }
     let mut above = Vec::new();
     for path in out.readonly.iter().chain(&out.absent) {
-        let folders = path.ancestors().skip(1);
-        let root = inside(path);
-        above.extend(folders.take_while(|f| root.is_some_and(|r| *f != r)).map(Path::to_path_buf));
+        above.extend(path.ancestors().skip(1).take_while(|f| inside(f).is_some()).map(Path::to_path_buf));
     }
     above.sort();
     above.dedup();
     out.above = above;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_that_is_between_two_projects_stays_where_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().canonicalize().unwrap().join("main");
+        let work = main.join("packages/app");
+        std::fs::create_dir_all(&work).unwrap();
+        let sandbox = Sandbox::for_folder_with_extra(&work, false, std::slice::from_ref(&main)).guarding(true);
+        let above = kept(&sandbox).unwrap().above;
+        for folder in [main.join("packages"), work] {
+            assert!(above.contains(&folder), "{}: {above:?}", folder.display());
+        }
+    }
 }

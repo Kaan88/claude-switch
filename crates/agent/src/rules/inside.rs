@@ -83,8 +83,13 @@ impl Rules {
         // `find` puts in what it found, all below the folders it is given.
         if targets.iter().any(|t| t == "{}") {
             targets.retain(|t| t != "{}");
-            let finds: Vec<_> =
-                all.iter().filter(|c| c.words.first().is_some_and(|w| program_name(w) == "find")).collect();
+            let (finds, others): (Vec<_>, Vec<_>) =
+                all.iter().partition(|c| c.words.first().is_some_and(|w| program_name(w) == "find"));
+            // `xargs` writes it too, and puts in whatever it reads. Then it is not known which one this is.
+            let of_find = |c: &AnalyzedCommand| finds.iter().any(|find| runs(find, &c.words));
+            if others.iter().any(|c| c.words.iter().any(|w| w.contains("{}")) && !of_find(c)) {
+                return false;
+            }
             for find in finds {
                 let folders: Vec<String> =
                     find.words[1..].iter().take_while(|w| !w.starts_with(['-', '(', '!'])).cloned().collect();
@@ -113,6 +118,15 @@ impl Rules {
                 && crate::sandbox::scan::look(&real).is_ok_and(|f| f.git.is_empty() && f.bare.is_empty())
         })
     }
+}
+
+/// Whether a `find` runs exactly the command `words` on what it found.
+fn runs(find: &AnalyzedCommand, words: &[String]) -> bool {
+    let execs =
+        find.words.iter().enumerate().filter(|(_, w)| matches!(w.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"));
+    execs.map(|(at, _)| &find.words[at + 1..]).any(|run| {
+        run.strip_prefix(words).is_some_and(|rest| rest.first().is_none_or(|end| matches!(end.as_str(), ";" | "+")))
+    })
 }
 
 /// Commands after which a relative path may mean another place: they change the folder, run a
@@ -408,6 +422,13 @@ mod tests {
             bash("find . -name x -exec rm -rf {} +"),
             bash("find -name x -exec rm -rf {} +"),
             bash("find target .. -name x -exec rm -rf {} +"),
+            // `xargs` puts in what it reads, wherever a `find` in the script looks.
+            bash("find backup -type f | sed 's|^backup/||' | xargs -I{} rm -f {}"),
+            bash("find dist -type f | wc -l; ls | xargs -I{} rm -rf {}"),
+            bash("find dist -type f | wc -l; ls | xargs -I {} rm -rf {}"),
+            bash("find dist -type f | wc -l; ls | xargs -i rm -rf {}"),
+            bash("find dist -exec rm -rf {} +; ls | xargs -I{} rm -rf {}"),
+            bash("ls | xargs -I{} find dist -exec rm -rf {} +"),
             ps("$d = 'target'; Remove-Item -Recurse -Force $d"),
             ps("Remove-Item -Recurse -Force ."),
             ps("Remove-Item -Recurse -Force *"),

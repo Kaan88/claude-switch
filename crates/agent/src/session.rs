@@ -643,7 +643,7 @@ struct Events {
     wake: Wake,
     /// Messages the running turn took between two steps and has not saved yet.
     steering: Arc<Mutex<VecDeque<event::Unsent>>>,
-    usage: Arc<std::sync::atomic::AtomicU64>,
+    usage: Arc<crate::compaction::Meter>,
     parts: Arc<crate::compaction::Progress>,
     /// Model calls of the running turn whose usage came as zeros, since the last real count.
     uncounted: Arc<std::sync::atomic::AtomicU32>,
@@ -781,11 +781,10 @@ impl Observer for Events {
             self.uncounted.fetch_add(1, Relaxed);
             return;
         }
-        let usage = Usage::from_provider(usage, 1 + self.uncounted.swap(0, Relaxed));
+        let mut usage = Usage::from_provider(usage, 1 + self.uncounted.swap(0, Relaxed));
         // What the running compaction measures its point against: the context after the newest of
         // these calls (their average when the gateway summed them).
-        let used = usage.context(self.usage.load(Ordering::Relaxed));
-        self.usage.store(used, Ordering::Relaxed);
+        self.usage.measure(&mut usage);
         self.push([Event::Usage(usage)]);
     }
 
@@ -1750,7 +1749,7 @@ impl Session {
         // model is told again after it, under the gate no ending can arrive between.
         let gate = shells.sealed.lock().unwrap();
         let note = crate::compaction::marker(&conversation, summary, &self.inner.config);
-        self.inner.events.usage.store(0, Ordering::Relaxed);
+        self.inner.events.usage.reset();
         let saved = self
             .inner
             .store
@@ -1799,6 +1798,12 @@ impl Session {
         if let Some(h) = &self.inner.file {
             h.fail_reopen_for_test(fail);
         }
+    }
+
+    /// The next `n` reads of the transcript for a background summary fall beside an append.
+    #[cfg(any(test, feature = "fake"))]
+    pub fn lose_part_reads_for_test(&self, n: usize) {
+        self.inner.events.parts.lost_reads.store(n, Ordering::SeqCst);
     }
 
     /// The session's background shells, oldest first. A subagent sees only its own entries;
@@ -2528,6 +2533,11 @@ impl Session {
     /// On the window's thread, so no folder is looked through: a card that depends on that keeps
     /// asking, for the reason it had.
     pub fn refresh_ask_reasons(&self) {
+        self.refresh_ask_reasons_after(|| {});
+    }
+
+    /// `looked` runs between the look at the waiting calls and the change of their reasons.
+    fn refresh_ask_reasons_after(&self, looked: impl FnOnce()) {
         let pending = crate::approval::pending(&self.inner.store.snapshot());
         // Which repositories are new does not follow from the rules. Taken before the reasons: the
         // approval step locks these two in that order.
@@ -2546,9 +2556,14 @@ impl Session {
                 fresh.insert(ask.id.clone(), why);
             }
         }
+        looked();
+        // A turn goes on meanwhile: a call that came since keeps its reason, and so does one that
+        // depends on a repository since.
+        let approvals = self.inner.bash_approvals().held();
+        let by_git = |id: &str| approvals.git.get(id).is_some_and(|git| !git.is_empty());
         let mut map = self.inner.ask_reasons.lock().unwrap();
-        map.retain(|id, _| git.contains(id));
-        map.extend(fresh);
+        map.retain(|id, _| by_git(id) || !pending.iter().any(|ask| ask.id == *id));
+        map.extend(fresh.into_iter().filter(|(id, _)| !by_git(id)));
     }
 
     fn approved_read_target_for_call(
@@ -3185,7 +3200,7 @@ impl Inner {
         };
         if let Some(at) = conversation.messages().iter().position(|m| m.id.as_deref() == Some(&staged.message_id)) {
             let kept = Conversation::new_unvalidated(conversation.messages()[..at].iter().cloned());
-            self.events.usage.store(0, Ordering::Relaxed);
+            self.events.usage.reset();
             self.store.cut(&staged.message_id, kept).map_err(|e| format!("Could not save the undo: {e}"))?;
             if let Some(children) = &self.subagents {
                 children.discard_from(at);
@@ -4230,6 +4245,20 @@ mod tests {
         let fork = s.fork_preview("fork".into(), &prompt.unwrap(), wake).unwrap();
         let shared = |s: &Session| s.inner.config.session_approvals.clone().unwrap();
         assert!(!Arc::ptr_eq(&shared(&s), &shared(&fork)));
+    }
+
+    #[test]
+    fn a_card_that_comes_while_the_reasons_are_renewed_keeps_its_repository_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = FakeModel::start(Vec::new());
+        let s = Session::open("s", config_in(dir.path(), &model), Conversation::empty(), Arc::new(|| ())).unwrap();
+        s.refresh_ask_reasons_after(|| {
+            // As the approval step does it for a Git call.
+            let unknown = crate::sandbox::trust::Unknown { not_whole: Some("too deep".into()), ..Default::default() };
+            s.inner.bash_approvals().held().git.insert("new".into(), unknown);
+            s.inner.ask_reasons.lock().unwrap().insert("new".into(), "repositories".into());
+        });
+        assert_eq!(s.ask_reason("new").as_deref(), Some("repositories"));
     }
 
     #[test]

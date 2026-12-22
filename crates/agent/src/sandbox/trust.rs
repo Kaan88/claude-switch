@@ -32,9 +32,8 @@ impl Unknown {
         self.repositories.is_empty() && self.not_whole.is_none()
     }
 
-    /// The line on the card.
+    /// The line on the card. The answer approves all of them, so it names all of them.
     pub fn reason(&self, cwd: &Path) -> String {
-        const SHOWN: usize = 5;
         let not_whole = self.not_whole.as_ref().map(|why| {
             format!("Git may run programs named by a repository in here, and Switch could not look: {why}.")
         });
@@ -50,15 +49,11 @@ impl Unknown {
                 Err(_) => path.display().to_string(),
             }
         };
-        let mut names: Vec<String> = self.repositories.iter().take(SHOWN).map(name).collect();
-        if self.repositories.len() > SHOWN {
-            names.push(format!("{} more", self.repositories.len() - SHOWN));
-        }
+        let names: Vec<String> = self.repositories.iter().map(name).collect();
         let named = format!(
             "Git repositories here that are new to Switch or changed, whose settings can run programs: {}.",
             names.join(", ")
         );
-        // The answer approves those named here, so they are named also then.
         not_whole.map_or(named.clone(), |more| format!("{named} {more}"))
     }
 }
@@ -267,6 +262,15 @@ mod tests {
         let both = Unknown { repositories: vec![found], not_whole: Some("/big holds too many files".into()) };
         let text = both.reason(cwd);
         assert!(text.contains("planted") && text.contains("/big"), "{text}");
+    }
+
+    #[test]
+    fn a_card_names_every_repository_that_its_answer_approves() {
+        let root = std::env::temp_dir().join("project");
+        let repository = |n: usize| Repository { path: root.join(format!("tree{n}/.git")), mark: String::new() };
+        let unknown = Unknown { repositories: (0..20).map(repository).collect(), not_whole: None };
+        let why = unknown.reason(&root);
+        assert!((0..20).all(|n| why.contains(&format!("tree{n}/"))), "{why}");
     }
 
     #[test]

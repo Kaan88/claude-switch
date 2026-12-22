@@ -5476,7 +5476,7 @@ fn auto_menu(
     }
     note(NATIVE_NOTE_AUTO_3, "Project config (.git, .claude, etc.) is read-only.");
     if claude_switch_agent::sandbox::TOP_FOLDER_CLOSED {
-        note(NATIVE_NOTE_AUTO_4, "New files only in subfolders of the project.");
+        note(NATIVE_NOTE_AUTO_4, "New folders only in subfolders of the project.");
     }
     let (all, off) = if claude_switch_agent::sandbox::SITE_LIST {
         ("Allow all network (no site list)", "Off: only package registries and Git hosts.")
