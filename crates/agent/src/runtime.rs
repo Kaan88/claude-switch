@@ -9,15 +9,38 @@ pub fn install_crypto() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-/// Made on first use and kept for the life of the process: 2 worker threads named `agent-rt`.
+/// The most threads for blocking work (file tools, a summary's writer, name lookups of requests):
+/// tokio's own default. They are made on need and end when idle. Only work that ends by itself may
+/// run on them: what lasts as long as a tab, such as reading an MCP server's output, has a thread
+/// of its own, so no number of open tabs uses these up.
+const BLOCKING: usize = 512;
+
+/// Worker threads for the chats' steps, which do short file work in between (saving a message,
+/// checking a path): one slow disk or network folder must not hold every chat.
+fn workers() -> usize {
+    std::thread::available_parallelism().map_or(4, usize::from).clamp(4, 16)
+}
+
+/// Runs `wait`, which may block for long (another thread's work, a lock, the credential store),
+/// so that on one of the runtime's workers the other chats go on: another thread takes the
+/// worker's place meanwhile. Elsewhere it is a plain call.
+pub(crate) fn waiting<T>(wait: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current() {
+        Ok(rt) if rt.runtime_flavor() == RuntimeFlavor::MultiThread => tokio::task::block_in_place(wait),
+        _ => wait(),
+    }
+}
+
+/// Made on first use and kept for the life of the process. Its threads are named `agent-rt`.
 pub fn get() -> Arc<tokio::runtime::Runtime> {
     static RT: OnceLock<Arc<tokio::runtime::Runtime>> = OnceLock::new();
     RT.get_or_init(|| {
         install_crypto();
         Arc::new(
             tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .max_blocking_threads(8)
+                .worker_threads(workers())
+                .max_blocking_threads(BLOCKING)
                 .thread_name("agent-rt")
                 .enable_all()
                 .build()
@@ -25,4 +48,37 @@ pub fn get() -> Arc<tokio::runtime::Runtime> {
         )
     })
     .clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+    use std::time::Duration;
+
+    /// More waits at once than there are workers, on them and on the blocking threads, and other
+    /// work still runs.
+    #[test]
+    fn waits_of_some_chats_leave_the_others_running() {
+        let rt = get();
+        let n = workers() * 2;
+        let gate = Arc::new(Barrier::new(2 * n + 1));
+        let held: Vec<_> = (0..n)
+            .flat_map(|_| {
+                let (a, b) = (gate.clone(), gate.clone());
+                [
+                    rt.spawn(async move { waiting(|| a.wait().is_leader()) }),
+                    rt.spawn_blocking(move || b.wait().is_leader()),
+                ]
+            })
+            .collect();
+        let other = rt.block_on(async {
+            let work = tokio::spawn(async { tokio::task::spawn_blocking(|| 7).await.unwrap() });
+            tokio::time::timeout(Duration::from_secs(10), work).await
+        });
+        // Every wait above is under way at once, or this one never ends.
+        gate.wait();
+        rt.block_on(futures::future::join_all(held)).into_iter().for_each(|done| assert!(done.is_ok()));
+        assert_eq!(other.expect("other work is held up").unwrap(), 7);
+    }
 }

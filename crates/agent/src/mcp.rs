@@ -592,9 +592,9 @@ async fn transport(
         return Err("its pipes could not be opened".into());
     };
     let said = last_words(stderr);
-    let pipes = || -> std::io::Result<_> {
-        Ok((tokio::process::ChildStdout::from_std(stdout)?, tokio::process::ChildStdin::from_std(stdin)?))
-    };
+    // A write uses a blocking thread only while it is under way; the read never ends before the
+    // server does (`output`).
+    let pipes = || -> std::io::Result<_> { Ok((output(stdout)?, tokio::process::ChildStdin::from_std(stdin)?)) };
     let pipes = pipes().map_err(|e| e.to_string())?;
     let ctx = ConnectContext {
         // Beyond every limit of ours: a call in the background may go on that long.
@@ -677,6 +677,53 @@ fn ordered(tool: &mut Tool) {
     if let Some(meta) = &mut tool.meta {
         meta.0 = in_key_order(std::mem::take(&mut meta.0));
     }
+}
+
+#[cfg(not(windows))]
+fn output(stdout: std::process::ChildStdout) -> std::io::Result<tokio::process::ChildStdout> {
+    tokio::process::ChildStdout::from_std(stdout)
+}
+
+/// How many threads read a server's output now.
+#[cfg(windows)]
+#[doc(hidden)]
+pub static READERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A server's output, read on a thread of its own. On Windows tokio reads a child's pipe on one of
+/// the runtime's blocking threads and holds it until the server writes something, so the idle
+/// servers of a few tabs would take the threads that every chat's tools run on. The thread ends
+/// when the server does, which `Connection` sees to, or when nobody reads any more.
+#[cfg(windows)]
+fn output(mut stdout: std::process::ChildStdout) -> std::io::Result<tokio::io::DuplexStream> {
+    use std::io::Read as _;
+    use tokio::io::AsyncWriteExt as _;
+    struct Reading;
+    impl Drop for Reading {
+        fn drop(&mut self) {
+            READERS.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    let (mut out, read) = tokio::io::duplex(64 * 1024);
+    let rt = tokio::runtime::Handle::current();
+    READERS.fetch_add(1, Ordering::Relaxed);
+    let reading = Reading;
+    std::thread::Builder::new().name("mcp-output".into()).spawn(move || {
+        let _reading = reading;
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if rt.block_on(out.write_all(&buf[..n])).is_err() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    })?;
+    Ok(read)
 }
 
 /// Reads a server's stderr to its end, so that it never waits for a reader, and gives the last of it.

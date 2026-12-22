@@ -832,7 +832,7 @@ impl History {
                 format!("The session's history file is no longer on disk: {}", path.display()),
             ));
         }
-        wait_for_close(path, CLOSE_WAIT);
+        crate::runtime::waiting(|| wait_for_close(path, CLOSE_WAIT));
         if strict_lock {
             let writer = LockedWriter::acquire_strict(path)?;
             return Self::open_locked(path, session_id, cwd, model, Writer::Active(writer), redactor, create);
@@ -970,7 +970,7 @@ impl History {
         let mut old = self.state.lock().unwrap();
         if matches!(old.writer, Writer::Busy(_)) {
             drop(old);
-            wait_for_close(&self.path, CLOSE_WAIT);
+            crate::runtime::waiting(|| wait_for_close(&self.path, CLOSE_WAIT));
             old = self.state.lock().unwrap();
         }
         match old.writer {
@@ -1160,7 +1160,7 @@ impl History {
             };
             // Once the comparison ended, look again; a file that could not be compared in time
             // counts as changed.
-            if !under_way.is_some_and(|done| done.wait(deadline).is_some()) {
+            if !under_way.is_some_and(|done| crate::runtime::waiting(|| done.wait(deadline)).is_some()) {
                 return false;
             }
         }
