@@ -191,7 +191,7 @@ impl Site {
             }
             "/tabs" => {
                 let tabs = Arc::clone(&self.view.lock().unwrap().tabs);
-                let list = snapshot::list(&tabs);
+                let list = snapshot::list(&tabs, &self.identity);
                 let mut hash = DefaultHasher::new();
                 list.hash(&mut hash);
                 let tag = format!("\"{}:{:x}\"", self.identity, hash.finish());

@@ -166,7 +166,7 @@ class Phone {
       const rows = Array.from(tabs, ([id, tab]) => ({
         id, title: tab.title, folder: "", model: "", state: "Running", activity: "",
       }));
-      body = JSON.stringify(rows);
+      body = JSON.stringify({ server: run, tabs: rows });
     } else {
       const tab = tabs.get(id);
       if (!tab) return reply(404);
@@ -401,4 +401,37 @@ test("a tab closed on the PC says so in the list", async () => {
   phone.tap("2");
   await phone.pass(100);
   assert.equal(phone.status(), "");
+});
+
+test("after a restart of Switch the same tab number is not taken for the same chat", async () => {
+  const phone = await reading(5);
+  phone.server.run = "run2";
+  phone.server.tabs.get("1").title = "Another chat";
+  phone.update();
+  await phone.pass(5000);
+  assert.deepEqual([phone.rows(), phone.shown(), phone.history.at], [["1", "2"], [], 0]);
+  assert.match(phone.status(), /restarted/);
+  // Forward would open the number of the old run.
+  phone.history.go(1);
+  await phone.pass(2000);
+  assert.deepEqual([phone.rows(), phone.shown()], [["1", "2"], []]);
+});
+
+test("a restart between two reads, or while signing in, is noticed too", async () => {
+  const phone = await reading(5);
+  const answer = phone.answer.bind(phone);
+  phone.answer = async (path, options) => {
+    if (path === "/tabs/1") phone.server.run = "run2";
+    return answer(path, options);
+  };
+  phone.say("1", 1);
+  phone.update();
+  await phone.pass(5000);
+  assert.deepEqual([phone.rows(), phone.shown()], [["1", "2"], []]);
+
+  const before = await reading(5);
+  before.server.run = "run2";
+  const reloaded = new Phone(before);
+  await reloaded.pass(2000);
+  assert.deepEqual([reloaded.rows(), reloaded.shown()], [["1", "2"], []]);
 });

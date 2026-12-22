@@ -26,6 +26,8 @@ let reading = false;
 let readAt = -Infinity;
 let pause;
 let list;
+/** The run of Switch that the tab numbers belong to. */
+let server = history.state?.server;
 let drawn;
 let pageTag;
 let signedOut = false;
@@ -186,7 +188,7 @@ function tabNode(tab) {
   button.append(state);
   button.addEventListener("click", () => {
     // The phone's own Back button then leads to the list.
-    history.pushState({ tab: tab.id }, "");
+    history.pushState({ tab: tab.id, server }, "");
     show(tab.id);
   });
   return button;
@@ -276,7 +278,13 @@ async function sync() {
 async function readChanges() {
   const opened = active;
   const newer = await read("/tabs", list?.tag);
-  if (newer) list = { tabs: newer.body, tag: newer.tag };
+  if (newer) list = { ...newer.body, tag: newer.tag };
+  if (list.server !== server) {
+    const another = server !== undefined;
+    server = list.server;
+    if (another && active !== null) leave("Claude Switch was restarted. Open the chat again.");
+    if (another) positions.clear();
+  }
   if (opened !== active) return;
   if (opened === null) {
     if (drawn !== list) renderTabs();
@@ -290,6 +298,11 @@ async function readChanges() {
   title.textContent = tab.title;
   const page = await read("/tabs/" + opened, pageTag);
   if (!page || opened !== active) return;
+  if (!page.body.generation.startsWith(server + ":")) {
+    // Switch restarted between the two reads: the next list says so.
+    dirty = true;
+    return;
+  }
   const place = generation === undefined ? positions.get(opened) ?? { atEnd: true } : position();
   merge(page.body);
   pageTag = page.tag;
@@ -353,7 +366,8 @@ function connect() {
 
 /** The chat the browser's history is at. */
 function here() {
-  return history.state?.tab ?? null;
+  const at = history.state;
+  return at && at.server === server ? at.tab : null;
 }
 
 back.addEventListener("click", () => history.back());

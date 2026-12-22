@@ -407,14 +407,16 @@ struct Summary {
     activity: String,
 }
 
-pub(super) fn list(tabs: &[Tab]) -> Vec<u8> {
+/// The tab list, with the server's `identity`: another run of Switch numbers its tabs from 1 again.
+pub(super) fn list(tabs: &[Tab], identity: &str) -> Vec<u8> {
     let mut tabs: Vec<_> = tabs.iter().filter(|tab| !tab.closed()).collect();
     tabs.sort_by_key(|tab| match tab.state {
         "Waiting" => 0,
         "Running" => 1,
         _ => 2,
     });
-    let mut json = vec![b'['];
+    let mut json = format!("{{\"server\":\"{identity}\",\"tabs\":[").into_bytes();
+    let start = json.len();
     for tab in tabs {
         let revision = tab.mask_revision();
         let tab_json = serde_json::to_vec(&tab.summary()).expect("summary serializes");
@@ -424,12 +426,12 @@ pub(super) fn list(tabs: &[Tab]) -> Vec<u8> {
         if json.len() + tab_json.len() + 2 > MAX_RESPONSE {
             break;
         }
-        if json.len() > 1 {
+        if json.len() > start {
             json.push(b',');
         }
         json.extend(tab_json);
     }
-    json.push(b']');
+    json.extend(b"]}");
     json
 }
 
@@ -656,10 +658,10 @@ mod tests {
         let tab = Tab { parent, ..Tab::sample(7) };
         assert_eq!(Arc::strong_count(&session), 1);
         assert!(String::from_utf8(tab.page(None, "test")).unwrap().contains("still here"));
-        assert!(String::from_utf8(list(std::slice::from_ref(&tab))).unwrap().contains("\"7\""));
+        assert!(String::from_utf8(list(std::slice::from_ref(&tab), "run")).unwrap().contains("\"7\""));
         drop(session);
         assert!(tab.page(None, "test").is_empty());
-        assert_eq!(list(&[tab]), b"[]");
+        assert_eq!(list(&[tab], "run"), br#"{"server":"run","tabs":[]}"#);
     }
 
     #[test]
@@ -688,6 +690,6 @@ mod tests {
         let full = String::from_utf8(tab.page(None, "test")).unwrap();
         assert!(full.contains("world"));
         assert!(!full.contains("fixture"));
-        assert!(!String::from_utf8(list(&[tab])).unwrap().contains("fixture"));
+        assert!(!String::from_utf8(list(&[tab], "run")).unwrap().contains("fixture"));
     }
 }
