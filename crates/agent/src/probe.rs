@@ -206,8 +206,24 @@ fn request(
 
 /// An error's text without the key, in case a server echoed it.
 fn clean(config: &Config, text: &str) -> String {
+    use crate::compaction::REFUSED;
     let text = redact(config.api_key.expose(), text);
-    text.chars().take(300).collect()
+    let mut short: String = text.chars().take(300).collect();
+    // It stands at the end, and says not to send the same again.
+    if text.contains(REFUSED) && !short.contains(REFUSED) {
+        short.push_str(&format!("... ({REFUSED})"));
+    }
+    short
+}
+
+#[cfg(test)]
+#[test]
+fn a_long_error_keeps_that_it_is_not_to_be_sent_again() {
+    use crate::compaction::REFUSED;
+    let config = Config::new(crate::Format::OpenAi, "http://127.0.0.1:1", crate::Secret::new("sk-test-key-0123"), "m");
+    let long = "x".repeat(400);
+    assert!(clean(&config, &format!("{long} ({REFUSED})")).ends_with(&format!("({REFUSED})")));
+    assert_eq!(clean(&config, &long).len(), 300);
 }
 
 pub(crate) fn redact(key: &str, text: &str) -> String {
