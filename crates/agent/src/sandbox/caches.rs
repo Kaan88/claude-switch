@@ -12,8 +12,9 @@ pub struct Cache {
     pub path: PathBuf,
 }
 
-/// What every offer of a cache says: other projects use it as well.
-pub const SHARED: &str = "Other projects use this folder too: a command could change what they build with.";
+/// What every offer of a cache says.
+pub const SHARED: &str = "This holds for every tab. Code that a command puts there can later run outside the sandbox, \
+     when you or another project build with it.";
 
 /// The caches that exist here and may be allowed ([`super::validate_extra_writable_folder`]).
 /// Looks at the disk.
@@ -27,6 +28,13 @@ pub fn build_caches() -> Vec<Cache> {
         }
     }
     out
+}
+
+/// Whether `path` is one of the build caches or inside one. What is in it is not protected.
+pub(crate) fn is_cache(path: &Path) -> bool {
+    let path = path_policy::resolve_path(Path::new(""), path);
+    let real = |c: &Cache| path_policy::resolve_path(Path::new(""), &c.path);
+    candidates(&EnvView::process()).iter().any(|c| path_policy::path_contains(&real(c), &path))
 }
 
 /// The one of `caches` that `folder` is in. `folder` may come from a command's output, so what is
@@ -67,22 +75,8 @@ fn candidates(env: &EnvView) -> Vec<Cache> {
     // Not the whole folder: npx runs programs from `_npx`.
     let npm = var("npm_config_cache").or_else(|| if cfg!(windows) { cached("npm-cache") } else { below(".npm") });
     add("npm downloads", npm.map(|p| p.join("_cacache")));
-    let pnpm = if cfg!(windows) {
-        cached("pnpm")
-    } else if cfg!(target_os = "macos") {
-        below("Library/pnpm")
-    } else {
-        var("XDG_DATA_HOME").or_else(|| below(".local/share")).map(|p| p.join("pnpm"))
-    };
-    add("pnpm store", pnpm.map(|p| p.join("store")));
     let pip = if cfg!(windows) { "pip/Cache" } else { "pip" };
     add("pip downloads", var("PIP_CACHE_DIR").or_else(|| cached(pip)));
-    let uv = if cfg!(windows) {
-        cached("uv/cache")
-    } else {
-        var("XDG_CACHE_HOME").or_else(|| below(".cache")).map(|p| p.join("uv"))
-    };
-    add("uv downloads", var("UV_CACHE_DIR").or(uv));
     add("Go builds", var("GOCACHE").or_else(|| cached("go-build")));
     let go = var("GOPATH").or_else(|| below("go"));
     add("Go modules", var("GOMODCACHE").or_else(|| go.map(|p| p.join("pkg").join("mod"))));
@@ -173,9 +167,10 @@ mod tests {
         let home = dir.path().to_string_lossy().into_owned();
         let env = EnvView::from_pairs([("USERPROFILE", &*home), ("HOME", &*home), ("LOCALAPPDATA", &*home)]);
         let found = candidates(&env);
-        for name in ["Cargo downloads", "npm downloads", "pnpm store", "pip downloads", "uv downloads", "Go builds"] {
+        for name in ["Cargo downloads", "npm downloads", "pip downloads", "Go builds"] {
             assert!(found.iter().any(|c| c.name == name), "{name}");
         }
+        assert!(!found.iter().any(|c| c.name.contains("uv") || c.name.contains("pnpm")), "programs run from there");
         for never in [".cargo", ".cargo/bin", ".gradle", ".gradle/init.d", ".npm/_npx", "npm-cache/_npx"] {
             let never = dir.path().join(never);
             assert!(!found.iter().any(|c| never.starts_with(&c.path)), "{}", never.display());
