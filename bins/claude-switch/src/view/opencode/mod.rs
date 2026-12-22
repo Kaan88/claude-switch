@@ -1486,6 +1486,9 @@ impl OpenCodePane {
                 1 => bubble_text.insert_str(0, "[Picture] "),
                 n => bubble_text.insert_str(0, &format!("[{n} pictures] ")),
             }
+            if item.text.unavailable {
+                bubble_text.insert_str(0, "[Picture unavailable] ");
+            }
             let effective_state = if self.has_pending_or_staged_take_back(&item.id) {
                 &SendState::Cancelling
             } else if self.staged_sends.iter().any(|s| s.record.id == item.id) {
@@ -1592,7 +1595,7 @@ impl OpenCodePane {
             let controls_h = if stacked { note_h + 4.0 + OUTGOING_BTN_H } else { note_h.max(OUTGOING_BTN_H) };
             let total_h = OUTGOING_BUBBLE_H + 5.0 + controls_h + 8.0;
             out.push(OutgoingRowLayout {
-                first_line: if item.text.pictures.is_empty() {
+                first_line: if item.text.pictures.is_empty() && !item.text.unavailable {
                     item.text.lines().next().unwrap_or_default().chars().take(OUTGOING_BUBBLE_CHARS).collect()
                 } else {
                     bubble_text.clone()

@@ -132,6 +132,9 @@ pub struct Attach {
 
 pub const MAX_PROMPT_BYTES: usize = 1024 * 1024;
 pub const MAX_PASTES: usize = 64;
+/// Why a waiting message whose picture is gone ([`PromptText::unavailable`]) is not sent.
+pub const PICTURE_GONE: &str =
+    "A picture of this message is missing. Take the message back and add the picture again before you send it.";
 
 /// The TUI expands its editor marks before submission. Keep the same single text
 /// field and remember our card boundaries in optional user metadata (UTF-8 bytes).

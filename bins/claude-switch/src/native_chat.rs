@@ -849,6 +849,10 @@ impl Inner {
     fn send_text(&mut self, id: String, text: PromptText, expected: Option<&RevertInfo>) -> bool {
         use claude_switch_agent::session::ActionError;
 
+        if text.unavailable {
+            self.picture_unsent(&id, text, crate::opencode_chat::types::PICTURE_GONE);
+            return true;
+        }
         self.meter.limit.lock().unwrap().clear();
         if self.changing_endpoint() {
             let generated = text.handover;

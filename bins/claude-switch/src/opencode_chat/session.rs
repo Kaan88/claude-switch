@@ -2818,6 +2818,10 @@ impl Chat {
                         Some("Check the conversation and take back the command before running it again.".to_owned());
                     return;
                 }
+                if self.outbox.entries.iter().any(|e| e.id == id && e.text.unavailable) {
+                    self.notice = Some(crate::opencode_chat::types::PICTURE_GONE.to_owned());
+                    return;
+                }
                 if let Some(reason) = self.sending_blocked_reason() {
                     self.notice = Some(reason);
                     return;

@@ -185,7 +185,7 @@
 - The native agent's ChatGPT sign-in check compares prompt caching at three sizes and reports the result after sign-out.
 
 - Pictures in an unsent message of a native tab are kept across a restart. They were lost before.
-- One missing or damaged saved picture no longer keeps every tab from being offered at start. The tabs come back with their text, and Switch says that a picture is missing.
+- One missing or damaged saved picture no longer keeps every tab from being offered at start. The tabs come back with their text, and Switch says that a picture is missing. A waiting message whose picture is gone says so and is not sent without it: take it back and add the picture again.
 - Switching tabs with the keyboard while the mouse button is down lets go of a divider or a text selection, so it no longer follows the mouse later. This includes the switch between Sessions and Workers.
 - In JSON mode, text typed for a question Claude withdrew is no longer in the next question's field.
 - Holding Enter on a question card's "Open terminal" no longer answers the question in the terminal.

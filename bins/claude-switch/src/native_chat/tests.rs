@@ -250,6 +250,48 @@ fn a_taken_back_native_prompt_leaves_the_saved_outbox() {
 }
 
 #[test]
+fn a_held_message_whose_picture_is_gone_is_not_sent_and_comes_back_whole() {
+    let dir = tempfile_dir("picture-gone");
+    let model = FakeModel::start(vec![answer("Sent.")]);
+    let mut pane = open(&model, &dir);
+    let kept = claude_switch_core::transcript::Picture::inline("image/png", vec![1]);
+    let text = |pictures: Vec<_>| PromptText {
+        full: "Compare these two".into(),
+        pictures: Arc::new(pictures),
+        unavailable: true,
+        ..Default::default()
+    };
+    let saved = [("some", text(vec![kept])), ("all", text(vec![]))].map(|(id, text)| Unsent {
+        id: id.into(),
+        text,
+        cancelling: false,
+    });
+    assert!(pane.port.send(Command::Adopt { operation: 1, unsent: saved.to_vec() }));
+    for Unsent { id, text, .. } in saved {
+        for command in [Command::SendNow { id: id.clone() }, Command::Resend { operation: 2, id: id.clone() }] {
+            assert!(pane.port.send(command));
+            pane.drain();
+            let row = pane.status.outgoing.iter().find(|o| o.id == id).expect("kept");
+            assert_eq!(row.state, SendState::Failed(crate::opencode_chat::types::PICTURE_GONE.into()));
+            assert_eq!(row.text, text);
+            assert_eq!(pane.status.notice.as_deref(), Some(crate::opencode_chat::types::PICTURE_GONE));
+            assert_eq!(pane.status.run, RunState::Idle);
+        }
+        assert!(pane.port.send(Command::TakeBack { operation: 3, id: id.clone() }));
+        let back = pane.port.drain().into_iter().find_map(|update| match update {
+            Update::PutBack { id: from, text } if from == id => Some(text),
+            _ => None,
+        });
+        assert_eq!(back, Some(text), "its words, the picture that is left, and the mark");
+    }
+    assert!(model.requests().is_empty(), "nothing went to the model");
+    // Sent from the box without the mark, it goes.
+    pane.send(4, "again", "Compare these two");
+    pane.until("sent", |p| p.status.run == RunState::Idle && p.status.outgoing.is_empty());
+    assert_eq!(model.model_requests().len(), 1);
+}
+
+#[test]
 fn takeover_returns_the_prompt_to_the_box_if_the_transcript_or_staged_undo_changed() {
     for stage_undo in [true, false] {
         let dir = crate::testing::Scratch::created("native-takeover-review");

@@ -2436,6 +2436,31 @@ fn finding_1_duplicate_send_id_is_noop_and_planned_session_probes_before_creatin
 }
 
 #[test]
+fn a_saved_message_whose_picture_is_gone_is_not_sent_again_and_can_be_taken_back() {
+    let mut unsent = Unsent::new("msg_gone", "Look at this");
+    unsent.text.unavailable = true;
+    let mut h = Harness::new(Attach { unsent: vec![unsent], ..attach_session("ses_gone") });
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    // Whether the check for it is still open or it was found nowhere.
+    for checked in [false, true] {
+        if checked {
+            h.reply_all_sync_empty("ses_gone");
+            while let Some((ticket, _)) = h.take_call(|r| matches!(r, Request::Message { .. })) {
+                h.reply(ticket, Err(RequestError::Refused { status: 404, tag: "NotFound".into(), message: "".into() }));
+            }
+        }
+        h.feed(Input::Command(Command::Resend { operation: 1, id: "msg_gone".into() }));
+        assert_eq!(h.status.outgoing[0].state, SendState::Uncertain);
+        assert_eq!(h.status.notice.as_deref(), Some(crate::opencode_chat::types::PICTURE_GONE));
+        assert_eq!(h.prompt_count(), 0);
+    }
+    h.feed(Input::Command(Command::TakeBack { operation: 2, id: "msg_gone".into() }));
+    assert!(h.status.outgoing.is_empty());
+    assert_eq!(h.put_backs, ["Look at this"]);
+    assert_eq!(h.prompt_count(), 0);
+}
+
+#[test]
 fn finding_3_adopt_reconciles_under_saved_ids_without_autosend_or_duplicates() {
     let mut h = Harness::new(attach_session("ses_adopt"));
     h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });

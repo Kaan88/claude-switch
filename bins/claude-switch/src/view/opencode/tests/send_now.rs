@@ -228,3 +228,43 @@ fn an_idle_send_now_says_it_is_sending_not_stopping() {
     let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
     assert_eq!(pane.measure_outgoing(&mut p, 600.0)[0].note, HELD_SENDING_NOTE);
 }
+
+#[test]
+fn a_waiting_message_whose_picture_is_gone_is_marked_and_comes_back_to_the_box_with_its_text() {
+    use crate::opencode_chat::types::PromptText;
+    let now = Instant::now();
+    let text = |pictures: Vec<claude_switch_core::transcript::Picture>| PromptText {
+        full: "Compare these".into(),
+        pictures: pictures.into(),
+        unavailable: true,
+        ..Default::default()
+    };
+    for (text, row) in [
+        (text(vec![]), "[Picture unavailable] Compare these"),
+        (text(vec![sample_picture()]), "[Picture unavailable] [Picture] Compare these"),
+    ] {
+        let mut st = queued(RunState::Idle, false);
+        st.outgoing = vec![Outgoing { id: "q1".into(), text: text.clone(), state: SendState::Held }];
+        let (mut pane, port) = pane_with(st, now);
+        let (mut gfx, mut bmp) = (Gfx::new(), Bitmap::new(900, 700));
+        let rows = pane.measure_outgoing(&mut Painter::new(&mut bmp, &mut gfx, 1.0), 600.0);
+        assert_eq!((rows[0].bubble_text.as_str(), rows[0].first_line.as_str()), (row, row));
+
+        let take = pane.outgoing_hit_rect(&OutgoingHit::TakeBack("q1".into())).expect("Take back");
+        click(&mut pane, take, now);
+        assert!(matches!(&port.take_commands()[..], [Command::TakeBack { id, .. }] if id == "q1"));
+        port.push(Update::PutBack { id: "q1".into(), text: text.clone() });
+        pane.drain();
+        assert_eq!(pane.composer.prompt(), text, "its words, the picture that is left, and the mark");
+        draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+        pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+        assert!(port.take_commands().is_empty(), "nor does the box send it with a picture missing");
+
+        draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+        let remove = pane.composer.hit_rect(ToolbarHit::RemovePicture(0)).expect("the missing picture's chip");
+        click(&mut pane, remove, now);
+        pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+        let Some(Command::Send { text: sent, .. }) = port.take_commands().pop() else { panic!("sent") };
+        assert_eq!(sent, PromptText { unavailable: false, ..text });
+    }
+}
