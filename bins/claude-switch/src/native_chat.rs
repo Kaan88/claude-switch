@@ -1174,7 +1174,7 @@ impl Inner {
                     .cloned()
                     .or_else(|| self.session.pending_mcp_offer(&ask.key.id));
                 let Some(offer) = offer.filter(|o| o.server == server) else { return };
-                if self.session.pending_mcp_is_current(&ask.key.id) == Some(false) {
+                if self.session.pending_mcp_is_current(&ask.key.id) != Some(true) {
                     return;
                 }
                 rules.mcp_servers.push((offer.server.clone(), offer.fingerprint.clone()));
@@ -1187,7 +1187,7 @@ impl Inner {
                     .cloned()
                     .or_else(|| self.session.pending_mcp_offer(&ask.key.id));
                 let Some(offer) = offer.filter(|o| o.server == server) else { return };
-                if self.session.pending_mcp_is_current(&ask.key.id) == Some(false) {
+                if self.session.pending_mcp_is_current(&ask.key.id) != Some(true) {
                     return;
                 }
                 let items: Vec<_> = ask
@@ -1200,6 +1200,7 @@ impl Inner {
                     .collect();
                 (NativeRuleKind::McpTool, items, Some(offer.fingerprint))
             }
+            _ if ask.action.starts_with(claude_switch_agent::mcp::PREFIX) => return,
             Some(NativeScope::Shell) if wide => {
                 rules.shell = true;
                 (NativeRuleKind::Shell, vec![("*".into(), NativeCommandMatch::Prefix)], None)
@@ -1304,29 +1305,24 @@ impl Inner {
         }
         let mcp_offer = if name.starts_with(claude_switch_agent::mcp::PREFIX) {
             if session == self.session.id() {
-                self.session.bind_pending_mcp(&id, &name)
+                self.session.pending_mcp_offer(&id)
             } else {
-                self.session.child(session).and_then(|s| s.bind_pending_mcp(&id, &name))
+                self.session.child(session).and_then(|s| s.pending_mcp_offer(&id))
             }
         } else {
             None
         };
-        let native_scope = if !masked && subagent.is_none() && name.starts_with(claude_switch_agent::mcp::PREFIX) {
-            let resolved = mcp_offer
-                .as_ref()
-                .and_then(|o| {
-                    claude_switch_agent::rules::mcp_call(&name, std::iter::once(o.server.as_str()))
-                        .map(|(server, tool)| (server.to_owned(), tool.to_owned()))
-                })
-                .or_else(|| {
-                    let live = self.session.mcp();
-                    claude_switch_agent::rules::mcp_call(&name, live.iter().map(|s| s.name.as_str()))
-                        .map(|(server, tool)| (server.to_owned(), tool.to_owned()))
-                });
-            resolved.map(|(server, tool)| {
-                save = vec![format!("{server}/{tool}")];
-                NativeScope::Mcp { server, tool }
-            })
+        let native_scope = if name.starts_with(claude_switch_agent::mcp::PREFIX) {
+            if !masked
+                && subagent.is_none()
+                && let Some(offer) = mcp_offer.as_ref()
+            {
+                save = vec![format!("{}/{}", offer.server, offer.tool)];
+                Some(NativeScope::Mcp { server: offer.server.clone(), tool: offer.tool.clone() })
+            } else {
+                save.clear();
+                None
+            }
         } else if name == claude_switch_agent::tools::bash::NAME
             && !save.is_empty()
             && !claude_switch_agent::tools::bash::outside(&input)

@@ -14,6 +14,19 @@ use crate::command_safety::Shell;
 use crate::store::Loaded;
 use crate::tools::{ASKING, bash};
 
+/// Operation-note key storing exact `{server, tool, fingerprint}` records for pending MCP
+/// permission questions on their `ToolConfirmation` message.
+pub(crate) const MCP_ASKS_NOTE: &str = "mcp_asks";
+
+/// Exact MCP server and tool identity recorded with a pending MCP permission question so reopen
+/// binds only to that exact `(server, fingerprint)` and never guesses from the wire tool name.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RecordedMcp {
+    pub server: String,
+    pub tool: String,
+    pub fingerprint: String,
+}
+
 /// What a call's result says where no tool runs.
 pub const REFUSED: &str = "This session does not run tools, so the call was not made.";
 
@@ -43,7 +56,7 @@ impl Policy {
     fn ask(&self, id: &str, name: &str, input: serde_json::Value) -> ApprovalDecision {
         let Some(unattended) = &self.unattended else { return ApprovalDecision::Ask { prompt: None } };
         let reason = (unattended.0)(name, &input);
-        (self.declined)(Pending { id: id.to_owned(), name: name.to_owned(), input });
+        (self.declined)(Pending { id: id.to_owned(), name: name.to_owned(), input, mcp: None });
         ApprovalDecision::Deny { reason }
     }
 
@@ -106,6 +119,14 @@ impl ToolApproval<Loaded> for Policy {
                     } else {
                         None
                     };
+                    if matches!(bound_mcp, Some(None)) {
+                        self.set_reason(&r.id, None);
+                        self.tools.release_bound_call(&r.id);
+                        decisions.push(ApprovalDecision::Deny {
+                            reason: "The MCP server for this tool changed or could not be confirmed.".into(),
+                        });
+                        continue;
+                    }
                     let live_servers = match bound_mcp {
                         Some(Some(pair)) => Some(vec![pair]),
                         Some(None) => Some(Vec::new()),
@@ -178,6 +199,9 @@ pub struct Pending {
     pub id: String,
     pub name: String,
     pub input: serde_json::Value,
+    /// Exact MCP server/tool/fingerprint recorded when the question was asked (`None` for
+    /// non-MCP tools or older session files written before this record existed).
+    pub mcp: Option<RecordedMcp>,
 }
 
 /// The calls waiting for an answer, in the order they were made. Only the current turn's, as the
@@ -203,16 +227,22 @@ pub fn pending(conversation: &Conversation) -> Vec<Pending> {
     }
     let mut out = Vec::new();
     for m in messages.iter().filter(|m| !crate::history::inherited(m)) {
+        let recorded_map = m.metadata.get_operation_note("native", MCP_ASKS_NOTE);
         for c in &m.content {
             if let MessageContent::ActionRequired(a) = c
                 && let ActionRequiredData::ToolConfirmation { id, tool_name, arguments, .. } = &a.data
                 && !answered.contains(id)
                 && !responded.contains(id)
             {
+                let mcp = recorded_map
+                    .and_then(|v| v.get(id))
+                    .and_then(|v| serde_json::from_value::<RecordedMcp>(v.clone()).ok())
+                    .filter(|r| !r.server.is_empty() && !r.tool.is_empty() && !r.fingerprint.is_empty());
                 out.push(Pending {
                     id: id.clone(),
                     name: tool_name.clone(),
                     input: serde_json::Value::Object(arguments.clone()),
+                    mcp,
                 });
             }
         }

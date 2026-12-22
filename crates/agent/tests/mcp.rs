@@ -305,6 +305,15 @@ fn restored_mcp_permission_card_approves_and_runs_tool_exactly_once() {
     let dir = std::env::temp_dir().join(format!("cs-mcp-restore-ok-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let history = dir.join("session.jsonl");
+    let call_log = dir.join("calls.log");
+    let secret_env = "SUPER_SECRET_MCP_TOKEN_987654";
+    let spec = ServerSpec {
+        env: vec![
+            ("FAKE_MCP_CALL_LOG".into(), call_log.to_string_lossy().into_owned()),
+            ("MCP_SECRET_TOKEN".into(), secret_env.into()),
+        ],
+        ..fake_server("fake")
+    };
 
     // First process: model asks to call a non-quiet MCP tool; leave it unanswered and close.
     {
@@ -315,7 +324,7 @@ fn restored_mcp_permission_card_approves_and_runs_tool_exactly_once() {
         )]);
         let mut config = Config::new(Format::Anthropic, &model1.url, Secret::new("k"), "sonnet");
         config.cwd = dir.clone();
-        config.mcp_servers = vec![fake_server("fake")];
+        config.mcp_servers = vec![spec.clone()];
         let (tx, wake) = mpsc::channel();
         let s1 = Session::open_file(
             "s-restore",
@@ -334,11 +343,27 @@ fn restored_mcp_permission_card_approves_and_runs_tool_exactly_once() {
         s1.close();
     }
 
-    // Second process: reopen the saved session before any inference runs (MCP server is Pending).
+    // History file must NEVER contain raw environment secrets, only server/tool/fingerprint.
+    let saved = std::fs::read_to_string(&history).unwrap();
+    assert!(!saved.contains(secret_env), "history file must never leak MCP env secrets");
+    assert!(saved.contains(&spec.fingerprint()), "history must persist server fingerprint for pending ask");
+
+    // Second reopen (close without answering once more) proves the record survives a second reopen.
+    {
+        let model_mid = FakeModel::start(vec![]);
+        let mut config_mid = Config::new(Format::Anthropic, &model_mid.url, Secret::new("k"), "sonnet");
+        config_mid.cwd = dir.clone();
+        config_mid.mcp_servers = vec![spec.clone()];
+        let s_mid = Session::open_file("s-restore", config_mid, &history, Arc::new(|| {})).unwrap();
+        assert!(s_mid.drain().iter().any(|e| matches!(e, Event::Ask { id, .. } if id == "c1")));
+        s_mid.close();
+    }
+
+    // Third open: reopen the saved session before any inference runs (MCP server is Pending).
     let model2 = FakeModel::start(vec![fake::anthropic_turn(&["All done."], &[], Tokens::default())]);
     let mut config2 = Config::new(Format::Anthropic, &model2.url, Secret::new("k"), "sonnet");
     config2.cwd = dir.clone();
-    config2.mcp_servers = vec![fake_server("fake")];
+    config2.mcp_servers = vec![spec];
     let (tx2, wake2) = mpsc::channel();
     let s2 = Session::open_file(
         "s-restore",
@@ -358,6 +383,7 @@ fn restored_mcp_permission_card_approves_and_runs_tool_exactly_once() {
     );
     assert_eq!(s2.mcp()[0].state, ServerState::Pending);
     assert!(model2.model_requests().is_empty());
+    assert!(!call_log.exists(), "server must not be called before approval");
 
     // Approving the restored card discovers the bound generation, validates the tool, and runs it once.
     s2.answer("c1", Answer::Once);
@@ -368,6 +394,11 @@ fn restored_mcp_permission_card_approves_and_runs_tool_exactly_once() {
         matches!(results[0], Event::ToolResult { output, is_error: false, .. } if output.contains("echo: restored-once")),
         "expected successful echo result, got {:?}",
         results[0]
+    );
+    assert_eq!(
+        std::fs::read_to_string(&call_log).unwrap_or_default(),
+        "echo\n",
+        "the MCP server itself must count exactly one call"
     );
     assert_eq!(model2.model_requests().len(), 1);
     assert!(model2.model_requests()[0].json()["messages"].to_string().contains("echo: restored-once"));
@@ -380,8 +411,22 @@ fn restored_mcp_permission_card_replaced_server_refuses_stale_approval_and_asks_
     let dir = std::env::temp_dir().join(format!("cs-mcp-restore-replaced-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let history = dir.join("session.jsonl");
-    let spec_a = ServerSpec { env: vec![("FAKE_MCP_DELAY_MS".into(), "1".into())], ..fake_server("fake") };
-    let spec_b = ServerSpec { env: vec![("FAKE_MCP_DELAY_MS".into(), "2".into())], ..fake_server("fake") };
+    let log_a = dir.join("calls-a.log");
+    let log_b = dir.join("calls-b.log");
+    let spec_a = ServerSpec {
+        env: vec![
+            ("FAKE_MCP_DELAY_MS".into(), "1".into()),
+            ("FAKE_MCP_CALL_LOG".into(), log_a.to_string_lossy().into_owned()),
+        ],
+        ..fake_server("fake")
+    };
+    let spec_b = ServerSpec {
+        env: vec![
+            ("FAKE_MCP_DELAY_MS".into(), "2".into()),
+            ("FAKE_MCP_CALL_LOG".into(), log_b.to_string_lossy().into_owned()),
+        ],
+        ..fake_server("fake")
+    };
 
     // First process: leave mcp__fake__echo waiting on disk.
     {
@@ -440,11 +485,7 @@ fn restored_mcp_permission_card_replaced_server_refuses_stale_approval_and_asks_
             if id == "c1" && output.contains("MCP server changed"))),
         "stale restored approval must be rejected when server changed: {ask2:?}"
     );
-    assert!(
-        !ask2.iter().any(|e| matches!(e, Event::ToolResult { id, output, .. }
-            if id == "c1" && output.contains("echo: old-server"))),
-        "replaced server must never execute a stale restored approval"
-    );
+    assert!(!log_a.exists() && !log_b.exists(), "neither old nor replacement server may execute stale approval");
     assert!(
         ask2.iter().any(|e| matches!(e, Event::Ask { id, name, .. } if id == "c2" && name == "mcp__fake__echo")),
         "new call against replaced server must ask again: {ask2:?}"
@@ -458,6 +499,283 @@ fn restored_mcp_permission_card_replaced_server_refuses_stale_approval_and_asks_
             if id == "c2" && output.contains("echo: new-server"))),
         "fresh approval on updated server must succeed: {done:?}"
     );
+    assert!(!log_a.exists(), "old server must still have 0 calls");
+    assert_eq!(
+        std::fs::read_to_string(&log_b).unwrap_or_default(),
+        "echo\n",
+        "replacement server runs fresh call once"
+    );
+    s2.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn restored_mcp_question_server_replaced_while_closed_runs_nothing_and_asks_again() {
+    let dir = std::env::temp_dir().join(format!("cs-mcp-replaced-closed-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let history = dir.join("session.jsonl");
+    let log_a = dir.join("calls-a.log");
+    let log_b = dir.join("calls-b.log");
+    let spec_a = ServerSpec {
+        env: vec![
+            ("FAKE_MCP_DELAY_MS".into(), "1".into()),
+            ("FAKE_MCP_CALL_LOG".into(), log_a.to_string_lossy().into_owned()),
+        ],
+        ..fake_server("fake")
+    };
+    let spec_b = ServerSpec {
+        env: vec![
+            ("FAKE_MCP_DELAY_MS".into(), "2".into()),
+            ("FAKE_MCP_CALL_LOG".into(), log_b.to_string_lossy().into_owned()),
+        ],
+        ..fake_server("fake")
+    };
+
+    // Session 1: Server A asks, then tab closes.
+    {
+        let model1 = FakeModel::start(vec![fake::anthropic_turn(
+            &[],
+            &[Call("c1", "mcp__fake__echo", json!({"text": "for-a"}))],
+            Tokens::default(),
+        )]);
+        let mut config = Config::new(Format::Anthropic, &model1.url, Secret::new("k"), "sonnet");
+        config.cwd = dir.clone();
+        config.mcp_servers = vec![spec_a];
+        let (tx, wake) = mpsc::channel();
+        let s1 = Session::open_file(
+            "s-closed",
+            config,
+            &history,
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        )
+        .unwrap();
+        s1.send("call echo");
+        assert!(settle(&s1, &wake).iter().any(|e| matches!(e, Event::Ask { id, .. } if id == "c1")));
+        s1.close();
+    }
+
+    // While closed, server "fake" was replaced by spec_b. Reopen directly with spec_b!
+    let model2 = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("c2", "mcp__fake__echo", json!({"text": "for-b"}))], Tokens::default()),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let mut config2 = Config::new(Format::Anthropic, &model2.url, Secret::new("k"), "sonnet");
+    config2.cwd = dir.clone();
+    config2.mcp_servers = vec![spec_b];
+    let (tx2, wake2) = mpsc::channel();
+    let s2 = Session::open_file(
+        "s-closed",
+        config2,
+        &history,
+        Arc::new(move || {
+            let _ = tx2.send(());
+        }),
+    )
+    .unwrap();
+    assert!(s2.drain().iter().any(|e| matches!(e, Event::Ask { id, .. } if id == "c1")));
+    assert_eq!(s2.pending_mcp_offer("c1"), None, "replaced server must not bind to old question");
+    assert_eq!(s2.pending_mcp_is_current("c1"), Some(false));
+
+    // Approving old c1 must NOT run server B; it returns a plain error and the model asks c2.
+    s2.answer("c1", Answer::Once);
+    let ask2 = settle(&s2, &wake2);
+    assert!(
+        ask2.iter().any(|e| matches!(e, Event::ToolResult { id, output, is_error: true, .. }
+            if id == "c1" && output.contains("changed or could not be confirmed"))),
+        "approving question for server replaced while closed must fail cleanly: {ask2:?}"
+    );
+    assert!(!log_a.exists() && !log_b.exists(), "neither server may be called on stale restored approval");
+    assert!(ask2.iter().any(|e| matches!(e, Event::Ask { id, .. } if id == "c2")));
+
+    // Approving fresh c2 runs server B once.
+    s2.answer("c2", Answer::Once);
+    let done = settle(&s2, &wake2);
+    assert!(done.iter().any(|e| matches!(e, Event::ToolResult { id, output, is_error: false, .. }
+        if id == "c2" && output.contains("echo: for-b"))));
+    assert!(!log_a.exists());
+    assert_eq!(std::fs::read_to_string(&log_b).unwrap_or_default(), "echo\n");
+    s2.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn restored_mcp_question_disambiguates_team_and_team_db_using_recorded_server() {
+    for (owner_is_team, team_tool, team_db_tool) in [(true, "db__read", "ping"), (false, "ping", "read")] {
+        let dir = std::env::temp_dir().join(format!("cs-mcp-ambig-{owner_is_team}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let history = dir.join("session.jsonl");
+        let log_team = dir.join("team.log");
+        let log_team_db = dir.join("team_db.log");
+        let spec_team = ServerSpec {
+            env: vec![
+                ("FAKE_MCP_TOOL".into(), team_tool.into()),
+                ("FAKE_MCP_CALL_LOG".into(), log_team.to_string_lossy().into_owned()),
+            ],
+            ..fake_server("team")
+        };
+        let spec_team_db = ServerSpec {
+            env: vec![
+                ("FAKE_MCP_TOOL".into(), team_db_tool.into()),
+                ("FAKE_MCP_CALL_LOG".into(), log_team_db.to_string_lossy().into_owned()),
+            ],
+            ..fake_server("team__db")
+        };
+
+        // Session 1: ask mcp__team__db__read and close.
+        {
+            let model1 = FakeModel::start(vec![fake::anthropic_turn(
+                &[],
+                &[Call("c1", "mcp__team__db__read", json!({"text": "rows"}))],
+                Tokens::default(),
+            )]);
+            let mut config = Config::new(Format::Anthropic, &model1.url, Secret::new("k"), "sonnet");
+            config.cwd = dir.clone();
+            config.mcp_servers = vec![spec_team.clone(), spec_team_db.clone()];
+            let (tx, wake) = mpsc::channel();
+            let s1 = Session::open_file(
+                "s-ambig",
+                config,
+                &history,
+                Arc::new(move || {
+                    let _ = tx.send(());
+                }),
+            )
+            .unwrap();
+            s1.send("read");
+            assert!(settle(&s1, &wake).iter().any(|e| matches!(e, Event::Ask { id, .. } if id == "c1")));
+            s1.close();
+        }
+
+        // Session 2: reopen with BOTH `team` and `team__db` Pending; approve c1.
+        let model2 = FakeModel::start(vec![fake::anthropic_turn(&["Done."], &[], Tokens::default())]);
+        let mut config2 = Config::new(Format::Anthropic, &model2.url, Secret::new("k"), "sonnet");
+        config2.cwd = dir.clone();
+        config2.mcp_servers = vec![spec_team, spec_team_db];
+        let (tx2, wake2) = mpsc::channel();
+        let s2 = Session::open_file(
+            "s-ambig",
+            config2,
+            &history,
+            Arc::new(move || {
+                let _ = tx2.send(());
+            }),
+        )
+        .unwrap();
+        assert!(s2.drain().iter().any(|e| matches!(e, Event::Ask { id, .. } if id == "c1")));
+        let offer = s2.pending_mcp_offer("c1").expect("recorded server must bind unambiguously");
+        if owner_is_team {
+            assert_eq!((offer.server.as_str(), offer.tool.as_str()), ("team", "db__read"));
+        } else {
+            assert_eq!((offer.server.as_str(), offer.tool.as_str()), ("team__db", "read"));
+        }
+
+        s2.answer("c1", Answer::Once);
+        let done = settle(&s2, &wake2);
+        assert!(done.iter().any(|e| matches!(e, Event::ToolResult { id, is_error: false, .. } if id == "c1")));
+        if owner_is_team {
+            assert_eq!(std::fs::read_to_string(&log_team).unwrap_or_default(), "db__read\n");
+            assert!(!log_team_db.exists(), "team__db must NOT be called when team was recorded");
+        } else {
+            assert_eq!(std::fs::read_to_string(&log_team_db).unwrap_or_default(), "read\n");
+            assert!(!log_team.exists(), "team must NOT be called when team__db was recorded");
+        }
+        s2.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn restored_mcp_question_old_session_without_record_cannot_be_approved_and_fresh_question_works() {
+    let dir = std::env::temp_dir().join(format!("cs-mcp-old-session-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let history = dir.join("session.jsonl");
+    let call_log = dir.join("calls.log");
+    let spec = ServerSpec {
+        env: vec![("FAKE_MCP_CALL_LOG".into(), call_log.to_string_lossy().into_owned())],
+        ..fake_server("fake")
+    };
+
+    // Create a pending MCP ask, then strip `mcp_asks` from disk to simulate an older session file.
+    {
+        let model1 = FakeModel::start(vec![fake::anthropic_turn(
+            &[],
+            &[Call("c1", "mcp__fake__echo", json!({"text": "legacy"}))],
+            Tokens::default(),
+        )]);
+        let mut config = Config::new(Format::Anthropic, &model1.url, Secret::new("k"), "sonnet");
+        config.cwd = dir.clone();
+        config.mcp_servers = vec![spec.clone()];
+        let (tx, wake) = mpsc::channel();
+        let s1 = Session::open_file(
+            "s-old",
+            config,
+            &history,
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        )
+        .unwrap();
+        s1.send("call echo");
+        assert!(settle(&s1, &wake).iter().any(|e| matches!(e, Event::Ask { id, .. } if id == "c1")));
+        s1.close();
+    }
+    let stripped: Vec<String> = std::fs::read_to_string(&history)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut v: serde_json::Value = serde_json::from_str(line).unwrap();
+            if let Some(notes) =
+                v.pointer_mut("/native/metadata/operation_notes/native").and_then(serde_json::Value::as_object_mut)
+            {
+                notes.remove("mcp_asks");
+            }
+            serde_json::to_string(&v).unwrap()
+        })
+        .collect();
+    std::fs::write(&history, stripped.join("\n") + "\n").unwrap();
+    assert!(!std::fs::read_to_string(&history).unwrap().contains("mcp_asks"));
+
+    // Reopen old session file: it still opens cleanly, old c1 cannot be approved, and fresh c2 works.
+    let model2 = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("c2", "mcp__fake__echo", json!({"text": "fresh"}))], Tokens::default()),
+        fake::anthropic_turn(&["All good."], &[], Tokens::default()),
+    ]);
+    let mut config2 = Config::new(Format::Anthropic, &model2.url, Secret::new("k"), "sonnet");
+    config2.cwd = dir.clone();
+    config2.mcp_servers = vec![spec];
+    let (tx2, wake2) = mpsc::channel();
+    let s2 = Session::open_file(
+        "s-old",
+        config2,
+        &history,
+        Arc::new(move || {
+            let _ = tx2.send(());
+        }),
+    )
+    .unwrap();
+    assert!(s2.drain().iter().any(|e| matches!(e, Event::Ask { id, .. } if id == "c1")));
+    assert_eq!(s2.pending_mcp_offer("c1"), None);
+    assert_eq!(s2.pending_mcp_is_current("c1"), Some(false));
+
+    // Attempting to approve c1 fails closed with plain message; 0 server calls; model asks c2.
+    s2.answer("c1", Answer::Once);
+    let ask2 = settle(&s2, &wake2);
+    assert!(
+        ask2.iter().any(|e| matches!(e, Event::ToolResult { id, output, is_error: true, .. }
+            if id == "c1" && output.contains("changed or could not be confirmed"))),
+        "old unrecorded MCP ask must fail closed: {ask2:?}"
+    );
+    assert!(!call_log.exists(), "old unrecorded MCP ask must not execute the server");
+    assert!(ask2.iter().any(|e| matches!(e, Event::Ask { id, .. } if id == "c2")));
+
+    // Fresh question c2 IS recorded and succeeds on approval (1 server call).
+    s2.answer("c2", Answer::Once);
+    let done = settle(&s2, &wake2);
+    assert!(done.iter().any(|e| matches!(e, Event::ToolResult { id, output, is_error: false, .. }
+        if id == "c2" && output.contains("echo: fresh"))));
+    assert_eq!(std::fs::read_to_string(&call_log).unwrap_or_default(), "echo\n");
     s2.close();
     let _ = std::fs::remove_dir_all(&dir);
 }

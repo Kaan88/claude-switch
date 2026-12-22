@@ -488,19 +488,20 @@ struct OfferedSnapshot {
     search: Option<ActiveSearch>,
 }
 
-/// Identity of the specific MCP server offered to the model for one tool call.
+/// Identity of the specific MCP server and tool offered to the model for one tool call.
 /// Used to bind initial approval, rule reconsideration, Always/AlwaysWide grants, and execution
 /// to that exact server definition and generation (B2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpOffer {
     pub server: String,
+    pub tool: String,
     pub fingerprint: String,
     pub generation: u64,
 }
 
 #[derive(Clone)]
 enum BoundCall {
-    Mcp(Option<crate::mcp::OfferedServer>),
+    Mcp(Option<(crate::mcp::OfferedServer, String)>),
     Search(Option<ActiveSearch>),
 }
 
@@ -707,38 +708,40 @@ impl Tools {
             let Some(mcp) = &self.mcp else {
                 return false;
             };
-            let offered = if snap.version > 0 {
-                snap.mcp.into_iter().find(|s| s.tool_name(call_name).is_some())
-            } else {
-                mcp.match_configured(call_name)
+            let candidates = if snap.version > 0 { snap.mcp } else { mcp.snapshot() };
+            let mut matched = candidates.into_iter().filter_map(|s| s.tool_name(call_name).map(|t| (t.to_owned(), s)));
+            // Require a unique server+tool match: ambiguous wire names (e.g. `team` + `team__db`
+            // both exposing `mcp__team__db__read`) fail closed instead of guessing.
+            let offered = match (matched.next(), matched.next()) {
+                (Some((tool, server)), None) => Some((server, tool)),
+                _ => None,
             };
             let quiet =
-                offered.as_ref().is_some_and(|s| s.is_quiet(call_name) && mcp.is_current(s.generation, &s.spec));
+                offered.as_ref().is_some_and(|(s, _)| s.is_quiet(call_name) && mcp.is_current(s.generation, &s.spec));
             self.bound_calls.lock().unwrap().insert(call_id.to_owned(), BoundCall::Mcp(offered));
             return quiet;
         }
         false
     }
 
-    /// Ensures a restored pending MCP call (from history before any inference ran in this process)
-    /// is bound once to the current matching server snapshot so subsequent Settings replacements
-    /// invalidate its pending authorization instead of silently switching servers (B2).
-    pub(crate) fn bind_pending_mcp_if_missing(&self, call_id: &str, call_name: &str) -> Option<McpOffer> {
-        if !call_name.starts_with(crate::mcp::PREFIX) {
-            return None;
-        }
+    /// Binds a restored pending MCP permission question strictly to the exact `(server,
+    /// fingerprint)` persisted with the question at ask time. If the record is missing (old
+    /// session) or no configured server matches that exact name and fingerprint, stores
+    /// `BoundCall::Mcp(None)` so approval fails closed and the model asks again.
+    pub(crate) fn bind_restored_mcp(
+        &self,
+        call_id: &str,
+        recorded: Option<&crate::approval::RecordedMcp>,
+    ) -> Option<McpOffer> {
         let mut map = self.bound_calls.lock().unwrap();
-        if let Some(BoundCall::Mcp(offer)) = map.get(call_id) {
-            return offer.as_ref().map(|s| McpOffer {
-                server: s.spec.name.clone(),
-                fingerprint: s.spec.fingerprint(),
-                generation: s.generation,
-            });
-        }
-        let mcp = self.mcp.as_ref()?;
-        let offered = mcp.match_configured(call_name);
-        let identity = offered.as_ref().map(|s| McpOffer {
+        let offered = recorded.and_then(|rec| {
+            let mcp = self.mcp.as_ref()?;
+            let server = mcp.match_exact(&rec.server, &rec.fingerprint)?;
+            Some((server, rec.tool.clone()))
+        });
+        let identity = offered.as_ref().map(|(s, tool)| McpOffer {
             server: s.spec.name.clone(),
+            tool: tool.clone(),
             fingerprint: s.spec.fingerprint(),
             generation: s.generation,
         });
@@ -746,13 +749,13 @@ impl Tools {
         identity
     }
 
-    /// Returns the offered MCP server's identity `(name, fingerprint, generation)` bound to
-    /// `call_id`, if any.
+    /// Returns the offered MCP server and tool identity bound to `call_id`, if any.
     pub(crate) fn bound_mcp_offer(&self, call_id: &str) -> Option<McpOffer> {
         let map = self.bound_calls.lock().unwrap();
         match map.get(call_id) {
-            Some(BoundCall::Mcp(Some(s))) => Some(McpOffer {
+            Some(BoundCall::Mcp(Some((s, tool)))) => Some(McpOffer {
                 server: s.spec.name.clone(),
+                tool: tool.clone(),
                 fingerprint: s.spec.fingerprint(),
                 generation: s.generation,
             }),
@@ -760,12 +763,22 @@ impl Tools {
         }
     }
 
+    /// Returns the persistable `{server, tool, fingerprint}` record for a bound MCP call so it
+    /// can be saved alongside its `ToolConfirmation` message in the history file.
+    pub(crate) fn bound_mcp_recorded(&self, call_id: &str) -> Option<crate::approval::RecordedMcp> {
+        self.bound_mcp_offer(call_id).map(|o| crate::approval::RecordedMcp {
+            server: o.server,
+            tool: o.tool,
+            fingerprint: o.fingerprint,
+        })
+    }
+
     /// Returns whether the MCP server bound to `call_id` is still the active live server
     /// (same generation and spec). Returns `None` if `call_id` is not bound to an MCP server.
     pub(crate) fn bound_mcp_is_current(&self, call_id: &str) -> Option<bool> {
         let map = self.bound_calls.lock().unwrap();
         match map.get(call_id) {
-            Some(BoundCall::Mcp(Some(s))) => {
+            Some(BoundCall::Mcp(Some((s, _)))) => {
                 Some(self.mcp.as_ref().is_some_and(|m| m.is_current(s.generation, &s.spec)))
             }
             Some(BoundCall::Mcp(None)) => Some(false),
@@ -775,12 +788,12 @@ impl Tools {
 
     /// For an MCP call bound to `call_id`, returns:
     /// - `Some(Some((name, fingerprint)))` if its offered server is still current,
-    /// - `Some(None)` if its offered server has changed or been removed,
+    /// - `Some(None)` if its offered server has changed, been removed, or was unconfirmed,
     /// - `None` if `call_id` has no MCP binding yet.
     pub(crate) fn bound_mcp_current_fingerprint(&self, call_id: &str) -> Option<Option<(String, String)>> {
         let map = self.bound_calls.lock().unwrap();
         match map.get(call_id) {
-            Some(BoundCall::Mcp(Some(s))) => Some(
+            Some(BoundCall::Mcp(Some((s, _)))) => Some(
                 self.mcp
                     .as_ref()
                     .is_some_and(|m| m.is_current(s.generation, &s.spec))
@@ -919,26 +932,30 @@ impl ToolProvider<Loaded> for Tools {
             let shells = self.cx.wake.then_some(&self.cx.shells);
             let bound = self.bound_calls.lock().unwrap().remove(request_id);
             return Ok(match bound {
-                Some(BoundCall::Mcp(Some(server))) => {
-                    mcp.call_bound(&server, &call.name, call.arguments, request_id, shells, session).await
+                Some(BoundCall::Mcp(Some((server, tool)))) => {
+                    mcp.call_bound(&server, &tool, call.arguments, request_id, shells, session).await
                 }
-                Some(BoundCall::Mcp(None)) => {
-                    CallToolResult::error(vec![ContentBlock::text(format!("No MCP tool named {}.", call.name))])
-                }
+                Some(BoundCall::Mcp(None)) => CallToolResult::error(vec![ContentBlock::text(
+                    "The MCP server for this tool changed or could not be confirmed. Ask again to use the current server.",
+                )]),
                 _ => {
                     let snap = self.offered.lock().unwrap().clone();
                     if snap.version > 0 {
-                        match snap.mcp.into_iter().find(|s| s.tool_name(&call.name).is_some()) {
-                            Some(server) => {
-                                mcp.call_bound(&server, &call.name, call.arguments, request_id, shells, session).await
+                        let mut matched =
+                            snap.mcp.into_iter().filter_map(|s| s.tool_name(&call.name).map(|t| (t.to_owned(), s)));
+                        match (matched.next(), matched.next()) {
+                            (Some((tool, server)), None) => {
+                                mcp.call_bound(&server, &tool, call.arguments, request_id, shells, session).await
                             }
-                            None => CallToolResult::error(vec![ContentBlock::text(format!(
-                                "No MCP tool named {}.",
+                            _ => CallToolResult::error(vec![ContentBlock::text(format!(
+                                "No unique MCP tool named {}.",
                                 call.name
                             ))]),
                         }
                     } else {
-                        mcp.call(&call.name, call.arguments, request_id, shells, session).await
+                        CallToolResult::error(vec![ContentBlock::text(
+                            "The MCP server for this tool changed or could not be confirmed. Ask again to use the current server.",
+                        )])
                     }
                 }
             });

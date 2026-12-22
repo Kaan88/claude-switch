@@ -3712,6 +3712,125 @@ fn replaced_mcp_server_never_inherits_pending_always_always_wide_or_rule_reconsi
 }
 
 #[test]
+fn restored_mcp_question_replaced_while_closed_never_runs_or_saves_always_grant() {
+    use crate::native_chat::{Meter, NativePort};
+    use crate::opencode_chat::types::{Ask, Command, Decision, ModelRef, Port, Update};
+    use claude_switch_agent::mcp::ServerSpec;
+    use claude_switch_agent::{Config, Format, Secret, Session};
+    use std::time::Duration;
+
+    let fake_mcp = fake_mcp_exe();
+    let dir = std::env::temp_dir().join(format!("cs-mcp-closed-always-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let history = dir.join("session.jsonl");
+    let log_a = dir.join("calls-a.log");
+    let log_b = dir.join("calls-b.log");
+    let spec_a = ServerSpec {
+        name: "demo".into(),
+        command: fake_mcp.to_string_lossy().into_owned(),
+        env: vec![
+            ("FAKE_MCP_DELAY_MS".into(), "1".into()),
+            ("FAKE_MCP_CALL_LOG".into(), log_a.to_string_lossy().into_owned()),
+        ],
+        ..ServerSpec::default()
+    };
+    let spec_b = ServerSpec {
+        name: "demo".into(),
+        command: fake_mcp.to_string_lossy().into_owned(),
+        env: vec![
+            ("FAKE_MCP_DELAY_MS".into(), "2".into()),
+            ("FAKE_MCP_CALL_LOG".into(), log_b.to_string_lossy().into_owned()),
+        ],
+        ..ServerSpec::default()
+    };
+
+    // Session 1: Server A asks, leave unanswered, close.
+    {
+        let model1 = FakeModel::start(vec![fake::anthropic_turn(
+            &[],
+            &[fake::Call("m1", "mcp__demo__echo", serde_json::json!({"text": "from-a"}))],
+            Tokens::default(),
+        )]);
+        let mut cfg = Config::new(Format::Anthropic, &model1.url, Secret::new("k"), "sonnet");
+        cfg.cwd = dir.clone();
+        cfg.mcp_servers = vec![spec_a];
+        let s1 = Session::open_file("s-closed-always", cfg, &history, Arc::new(|| {})).unwrap();
+        s1.send("call mcp");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !s1.is_asking() {
+            assert!(Instant::now() < deadline, "waiting for initial MCP ask");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        s1.close();
+    }
+
+    // While closed, server "demo" was replaced by spec_b. Reopen on NativePort with spec_b.
+    let model2 = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("m2", "mcp__demo__echo", serde_json::json!({"text": "from-b"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let mut cfg2 = Config::new(Format::Anthropic, &model2.url, Secret::new("k"), "sonnet");
+    cfg2.cwd = dir.clone();
+    cfg2.mcp_servers = vec![spec_b];
+    let meter = Arc::new(Meter::default());
+    let s2 = Session::open_file("s-closed-always", cfg2, &history, Arc::new(|| {})).unwrap();
+    let session = s2.handle();
+    let mut port = NativePort::new(
+        s2,
+        ModelRef { provider: "Demo".into(), id: "sonnet".into(), variant: None },
+        Some(200_000),
+        meter.clone(),
+        Arc::new(|| {}),
+    );
+
+    let wait_ask = |port: &mut NativePort, call_id: &str| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            for ev in port.drain() {
+                if let Update::Status(st) = ev
+                    && let Some(Ask::Permission(p)) =
+                        st.asks.iter().find(|a| matches!(a, Ask::Permission(p) if p.key.id == call_id))
+                {
+                    return p.clone();
+                }
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for permission card {call_id}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    let card_m1 = wait_ask(&mut port, "m1");
+    assert!(card_m1.save.is_empty(), "unconfirmed restored MCP card must not offer Always grant");
+    assert!(card_m1.native_scope.is_none(), "unconfirmed restored MCP card must have no MCP grant scope");
+
+    // Clicking Always on m1 must NOT execute server B and must NOT save any grant.
+    assert!(port.send(Command::Permission { key: card_m1.key.clone(), decision: Decision::Always, message: None }));
+    let card_m2 = wait_ask(&mut port, "m2");
+    assert!(!log_a.exists() && !log_b.exists(), "neither server A nor B may run for stale restored Always");
+    assert!(meter.always.lock().unwrap().is_empty(), "Always on stale restored card must save 0 grants");
+    assert!(
+        session.rules().read().unwrap().mcp_tools.is_empty() && session.rules().read().unwrap().mcp_servers.is_empty(),
+        "live rules must stay empty after stale restored Always"
+    );
+    assert!(card_m2.native_scope.is_some(), "fresh question m2 must bind to server B");
+
+    // Reject m2 cleanly and wait for turn end.
+    assert!(port.send(Command::Permission { key: card_m2.key.clone(), decision: Decision::Reject, message: None }));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while session.is_running() || session.is_asking() {
+        let _ = port.drain();
+        assert!(Instant::now() < deadline, "timed out waiting for turn end");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn opening_tab_and_running_subagent_take_live_tool_changes_on_next_request() {
     use crate::native_chat::{Meter, NativePort};
     use crate::opencode_chat::types::ModelRef;

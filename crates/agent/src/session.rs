@@ -1292,6 +1292,11 @@ impl Session {
         tools = tools.with_search(config.search.clone());
         tools = tools.without(&config.tools_without);
         let tools = Arc::new(tools);
+        {
+            // Weak: the tools' shells hold the store, so a strong handle here would keep both alive.
+            let tools_for_store = Arc::downgrade(&tools);
+            store.set_mcp_ask_lookup(move |call_id| tools_for_store.upgrade()?.bound_mcp_recorded(call_id));
+        }
         if config.wake && writable {
             tools.context().shells.restore(tools.context(), store.clone(), records, known, skip_live);
         }
@@ -1317,7 +1322,7 @@ impl Session {
             let mut reasons = ask_reasons.lock().unwrap();
             for ask in &asks {
                 if ask.name.starts_with(crate::mcp::PREFIX) {
-                    let _ = tools.bind_pending_mcp_if_missing(&ask.id, &ask.name);
+                    let _ = tools.bind_restored_mcp(&ask.id, ask.mcp.as_ref());
                 }
                 if ask.name == crate::tools::bash::NAME
                     && let Ok(scope) = crate::bash_approval::Scope::new_at(&config.cwd, &rules, rev, &ask.input)
@@ -1840,13 +1845,7 @@ impl Session {
         self.inner.tools.context().shells.end_all_for(self.inner.shell_owner_filter());
     }
 
-    /// Binds a restored pending MCP call to its matching live server if not yet bound, returning
-    /// the offered server's `(name, fingerprint, generation)` identity (B2).
-    pub fn bind_pending_mcp(&self, call_id: &str, call_name: &str) -> Option<crate::tools::McpOffer> {
-        self.inner.tools.bind_pending_mcp_if_missing(call_id, call_name)
-    }
-
-    /// The offered MCP server identity `(name, fingerprint, generation)` bound to `call_id` (B2).
+    /// The offered MCP server and tool identity bound to `call_id`, if confirmed.
     pub fn pending_mcp_offer(&self, call_id: &str) -> Option<crate::tools::McpOffer> {
         self.inner.tools.bound_mcp_offer(call_id)
     }
@@ -2503,6 +2502,10 @@ impl Session {
                 else {
                     return false;
                 };
+                if call.name.starts_with(crate::mcp::PREFIX) && self.inner.tools.bound_mcp_is_current(id) != Some(true)
+                {
+                    return false;
+                }
                 let bound_mcp = if call.name.starts_with(crate::mcp::PREFIX) {
                     self.inner.tools.bound_mcp_current_fingerprint(id)
                 } else {
@@ -2539,14 +2542,20 @@ impl Session {
             }
             approvals.waiting.remove(id).map(|s| s.with_revision(rev))
         };
-        // B2: if the offered MCP server was replaced or removed while this permission card waited,
-        // invalidate any approval instead of running the stale connection or saving a grant under a
-        // same-name replacement server.
+        // B2: if the offered MCP server was replaced, removed, or could not be confirmed from
+        // persisted ask metadata, invalidate any approval instead of running the wrong destination
+        // or saving a grant under a replacement server.
         let mcp_changed = matches!(answer, Answer::Once | Answer::ForSession)
-            && self.inner.tools.bound_mcp_is_current(id) == Some(false);
+            && match self.inner.tools.bound_mcp_is_current(id) {
+                Some(current) => !current,
+                // No binding at all: refuse only for an MCP call, never guess its server.
+                None => crate::approval::pending(&self.inner.store.snapshot())
+                    .iter()
+                    .any(|a| a.id == id && a.name.starts_with(crate::mcp::PREFIX)),
+            };
         let effective_answer = if mcp_changed {
             Answer::Error(
-                "The MCP server changed while waiting for permission. Ask again to use the updated server.".into(),
+                "The MCP server changed or could not be confirmed. Ask again to use the current server.".into(),
             )
         } else {
             answer
