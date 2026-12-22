@@ -1521,21 +1521,31 @@ for the user's Enter have a stationary indicator.
 **Hand over** reads a full sequential snapshot through the existing JSONL decoder with no
 subagent files. A local reducer collects prompts and timestamps, the latest known task list,
 Write/Edit paths, the last 15 shell calls, and six recent turns. A prompt is capped at 4,000 Unicode
-characters with a marker. User image blocks become `[picture]`. Only assistant text and fixed tool
-category names cross the OpenCode request boundary; the optional focus is data for emphasis only.
-Tool arguments, paths and commands are not copied out of tool records. The assistant's own prose
+characters with a marker. User image blocks become `[picture]`.
+
+Who writes the summary (`core::helpers::Writer`): **Claude (Haiku, on the session's account)** by
+default, through `naming::ask_claude_observed`'s isolation, with no question asked. An OpenCode
+model or an endpoint of the native agent is a choice of the user's and needs consent for that
+provider or endpoint. An automatic handover whose OpenCode writer fails goes on with Claude and
+says so (`helpers::handover_order`).
+
+To a writer outside (`Handover::make_consented`) only assistant text and fixed tool
+category names are sent; the optional focus is data for emphasis only.
+Tool arguments, paths, commands and the text of failed tool calls are not. A writer without that
+limit also gets the failed calls' text (at most 800 characters each, the first line and the last
+eight). The assistant's own prose
 and the focus may still contain sensitive text; review the provider choice accordingly.
 Raw prompts, transcription metadata, and the full task list are assembled locally. System/meta
 records, embedded reminders, sidechains, tool results, image bytes, and thinking are not sent.
 
 Every serialized request, including a merge, is capped at 60,000 characters. The worker emits
 parts one at a time, prefers turn boundaries and splits oversized turns. Adjacent summaries
-merge in bounded stages. Model replies supply only seven Markdown
-fields (goal, where it stands, in flight and promised, decisions, standing instructions, open
-items, not verified); the application renders the headings and all local evidence independently.
+merge in bounded stages. Model replies supply only eight Markdown
+fields (goal, where it stands, in flight and promised, decisions, standing instructions, errors and
+fixes, open items, not verified); the application renders the headings and all local evidence independently.
 Switch skips leading reasoning blocks and reads complete JSON objects with a summary key,
 including inside a code fence, surrounding prose, or one enclosing object. The object with the
-most of the seven keys is the answer, the later one on a tie: an illustrative object before the
+most of the eight keys is the answer, the later one on a tie: an illustrative object before the
 answer loses to it, and an object quoted after it with fewer keys (a config's `{"instructions":
 …}`, say) never replaces it. Missing, invalid and
 placeholder values such as `Unknown.` and `n/a` become `unknown`. A readable part or merge can be
@@ -1550,10 +1560,10 @@ dropped. Neither failure renders an answer, previews or saves a handover, opens 
 or sends `/clear`. The finished handover has line breaks as LF and no other control characters
 (verbatim prompts and commands can carry them): the first message's own check and the Chat
 gate's paste refuse those, and a refusal after `/clear` would leave the session cleared. A final summary with just one usable field gets a coverage notice (no specific
-field is required). The fixed prompt asks for at most 800 characters
-a field; a longer one is cut at the last line break before 1,500 characters and ends with a
+field is required). The fixed prompt asks for at most 700 characters
+a field (eight fields at 700 keep a merge of two summaries within one request); a longer one is cut at the last line break before 1,500 characters and ends with a
 visible `[cut]`. That marker does not make an otherwise empty field usable. The prompt tells the
-summarizer that it sees assistant text and tool categories only,
+summarizer what it sees (assistant text, tool categories and the text of failed calls),
 that the user's prompts are appended verbatim afterwards, and never to infer that a permission
 was given or a rule lifted; it defines "instructions" as the user's rules still in force (no
 tasks or next steps), and "in flight" as jobs, workers and reviews still running or unread with
@@ -1574,8 +1584,8 @@ makes it the user's own, which replaces the picked one. An empty focus file (the
 focus) counts as none. A transcript over 2 GiB (it is read as a stream; only prompts and answers are kept), or a record over 48 MiB,
 fails the handover rather than silently dropping a possible user turn.
 
-Native OpenCode V2 is discovered on `PATH`. `opencode models` is cached in memory, with manual
-refresh. Each request uses an empty temp working folder, disables project and Claude Code config
+With an OpenCode writer: native OpenCode V2 is discovered on `PATH`. `opencode models` is cached in
+memory, with manual refresh. Each request uses an empty temp working folder, disables project and Claude Code config
 discovery, and defines a text-only agent in a process-local OpenCode configuration override. The app uses
 `opencode run --standalone --archived --agent cs-handover-text-only --model <provider/model>
 --title "Claude Switch handover" --format json --log-level none`, with UTF-8 input on stdin. The agent
@@ -1583,14 +1593,18 @@ has a one-step budget and denies tools; additional policies deny tools, MCP, ski
 search. The CLI has no no-persistence flag; the run is archived, not deleted. OpenCode's installed
 configuration and provider retention policies still apply. The worker kills and reaps its active
 process on Cancel or after 120 seconds per request. Provider consent and the selected model are in
-`config.json`. A CLI invocation without prior provider consent refuses before reading the transcript.
-Both routes recheck persisted consent before sending each part or merge.
+`config.json`. A CLI invocation with an OpenCode writer and without prior consent for its provider
+refuses before reading the transcript. Both routes recheck persisted consent before sending each part or merge.
 
 The preview is editable, with characters and approximate tokens (characters / 4). Its text wraps at word
 boundaries (a word is cut only when it alone is longer than a row); End, Up/Down and a click past a
-row's end stay on that row. The review card is up to 760 px wide. Its footer has Back, Cancel, In
-OpenCode and Open in CLI (or Continue here) on the right and Copy and Save as… in a group on the left,
-which folds into **More ▾** (a menu with both) when the card is too narrow for the two groups. Any
+row's end stay on that row. The review card is up to 760 px wide (880 px with **Open in… ▾**). Its
+footer has Back, Cancel, In OpenCode and Open in CLI (or Continue here) on the right and Copy, Save
+as… and **Open in… ▾** in a group on the left, which folds into **More ▾** when the card is too
+narrow for the two groups. **Open in… ▾** lists only what is there (`elsewhere_actions`): **In Claude
+Desktop**, **In Codex CLI**, **In ChatGPT app** and **In native agent** (with a choice of model when
+several are set up; the note is the new native tab's first message, see [Native agent](NATIVE-AGENT.md)).
+For Claude Desktop the note is copied to the clipboard and the app opened as the chosen account. Any
 dialog's footer narrows its buttons toward their labels' width rather than run past the card. Previewing or
 canceling does not save a handover. Only an explicit Save As or Open writes the edited text.
 Local Markdown files live in `handover/<session-id>-<time>.md` beside config; the newest 20
@@ -1621,10 +1635,12 @@ failed spawn rolls both back); suggestions do not read it, as two sessions may s
 **Settings → Handovers** holds, in order: **Where it continues** (**This tab, fresh session**, the
 default, **This tab, same session**, or **A new tab**; `compact.continueIn` stays `"thisTab"` or
 `"newTab"` for backward compatibility with older builds, paired with `compact.compactInPlace`),
-**Summary written by**, **Default focus text**, **New chat starts as** (new tabs only: a session
+**Summary written by**, the three focus texts, **New chat starts as** (new tabs only: a session
 continued in place keeps its process and agent), then **Hand over automatically**, **Hand over at**
-(token steps from 150K to 1M, percentages 25–70 %, or **Just before Claude Code would compact**)
-and, read only, **Claude Code's own compaction**. **Default focus text**, **Focus for
+(token steps from 150K to 1M, percentages 25–70 %, or **Just before Claude Code would compact**),
+read only, **Claude Code's own compaction**, then **Automatic handover moment**, **Offer a handover
+after a long idle**, **Idle handover from**, **Remove a handed-over session once its successor is
+done** and **OpenCode provider consents** (**Forget consents**). **Default focus text**, **Focus for
 coordination** and **Focus for non-code work** are the three picked focus texts (see above); each
 is built in until edited, saved as typed (`compact.focus`, at most 4,000 characters, control
 characters dropped), and its **Reset**, an emptied box, or the built-in text itself go back to the
@@ -1656,9 +1672,10 @@ choice, not a text box: **None (plain Claude)** first, then the agents every acc
 `agents/` and its user-scope plugins (read when the page opens, local files only), each labelled
 with the accounts that have it when the accounts differ. A saved name that no account has is shown
 as “(missing)” until another is chosen. Saving goes through the handover settings lock and leaves
-provider consent alone. **Summary written by** names the OpenCode model (`compact.model`), with
-the models this window last listed. The two are separate settings: one is a Claude Code agent,
-the other the OpenCode model that writes the summary. **None** adds no flag. A configured name is
+provider consent alone. **Summary written by** offers Claude (Haiku) first and then the OpenCode
+models this window last listed; choosing one is the yes to OpenCode (`helpers.handover`, with the
+model in `compact.model`) and is tested with one short call. The two are separate settings: one is
+a Claude Code agent, the other who writes the summary. **None** adds no flag. A configured name is
 preselected but passed only if the target account and launch folder's catalog has it: the dialog
 and `compact --open` read that catalog before launching (the dialog even when its picker was
 never opened) and otherwise start plain Claude with a notice, instead of a launch that Claude
@@ -1929,9 +1946,9 @@ it ask first, since nothing else keeps its context in bounds. Sign-in tabs never
 A worker reads each watched tab's verified transcript tail (512 KiB, at most every 5 seconds and
 only when the file changed) for the last request's context size (input plus cache tokens, as the
 Chat view's context chip), the model and whether the turn has ended with no tool pending. The
-threshold, the hard point, is **Roll over at (of context)**: either a set percentage (40–90 %; a hand-edited
-value from 40 to 95 is kept) of **the model's whole context window** (owner, 2026-12-01, "make it
-simple"), or, by default, where Claude Code would have compacted, as far as Switch can read it.
+threshold, the hard point, is **Hand over at** (below): a token count, a percentage of **the model's
+whole context window** (owner, 2026-12-01, "make it simple"), or where Claude Code would have
+compacted, as far as Switch can read it.
 The whole context window is 1M for `[1m]` models and, per the model docs, Fable, Sonnet 5+, Haiku
 5.5+ and Opus 4.7+ (unless `CLAUDE_CODE_DISABLE_1M_CONTEXT` is enabled and the context has not
 passed 200K), 200K otherwise, and 1M once the context is past 200K or when a compaction window
@@ -2003,13 +2020,13 @@ to Switch.
 
 Once past the threshold and after the turn has ended, **Ask first** opens the handover dialog for
 that tab (same account preselected) with a notice, never over another dialog or menu (it asks
-again at the next poll). **Automatic** makes the handover with the configured summarizer
+again at the next poll). **Automatic** makes the handover with the configured writer
 (**Summary written by**) and the focus from the transcript or, without one, the picked focus, keeps it like any opened handover, and
 continues in the same Claude Code process by default. With **A new tab** it opens the chat beside
 the old tab in the same account, with the Settings default agent if that account and folder have
-it. It needs that provider's consent already recorded; otherwise it
-asks first and says so. Either way it happens once per session in a tab. If an automatic
-handover fails (OpenCode missing, the summary failing, the handover not opening or not
+it. An OpenCode writer needs that provider's consent already recorded; without it, or when it fails,
+Claude writes instead and the notice says why. Either way it happens once per session in a tab. If an
+automatic handover fails (the summary failing with every writer, the handover not opening or not
 continuing in place), the notice says why and that tab is watched again, asking with the dialog
 from then on instead of trying by itself. Before an automatic summary that would continue in
 place is paid for, Switch checks what only that tab shows and would hold its `/clear` (review
@@ -2206,7 +2223,7 @@ Where the band has no room (in practice a 200K window: Opus up to 4.6, Sonnet 4.
 5.5, or a tab with `CLAUDE_CODE_DISABLE_1M_CONTEXT` or a small configured window) the agent mode
 does not run (owner, 2026-12-01): that tab uses the fixed rule, with no ask, note, hints or forced
 stop, and says so once per tab, also across a sleeping tab's wake ("Automatic handover: this model's context
-is too small for the agent to choose the moment; this tab rolls over at the fixed point"). It is decided per sample from the same window
+is too small for the agent to choose the moment; this tab hands over at the fixed point"). It is decided per sample from the same window
 computation the trigger uses, so a model change counts at the next sample; a tab launched with the
 hooks that is now on a small window keeps them, silent (its hints are taken back). The setting's
 line says the agent mode needs a 1M-context model.
@@ -2220,8 +2237,7 @@ inside the window, once per session. The text above it is the agent's **handover
 8,000 characters (at a line break where one is near) so the whole handover stays one inline
 paste. A marker inside the window brings the handover forward; below the window it says nothing.
 
-At the threshold without a marker, and only where the handover runs by itself (Automatic, with
-the summary model's consent; Ask first opens the dialog at once as before), Switch asks the
+At the threshold without a marker, and only where the handover runs by itself (Automatic; Ask first opens the dialog at once as before), Switch asks the
 agent once for its note: one message, sent like a goal's reminder (the composer's own send,
 `echo_first`) once the session rests. For a new tab, sending also waits for open jobs.
 The message asks for progress, remaining work, the next step, and each running job's purpose
@@ -2318,7 +2334,7 @@ Decided after the rollover-with-running-work review (2026-12-04). Whether the ro
 in place is one answer (`auto_handover::rollover_in_place`: the setting, and whether the tab can
 continue in place) for the hook's line and ask, the composer's ask and its card; only the
 standing rule given at launch cannot follow a later change. While a new process's ask waits for
-open jobs, its card reads "Waiting for background work", not "Waiting for the agent's rollover
+open jobs, its card reads "Waiting for background work", not "Waiting for the agent’s handover
 note"; while Switch only scans the transcript the card reads "Checking for background work", and
 when the wait pauses with open work it names that work. A turn that runs meanwhile (a job's
 report starts one) leaves the wait and its two-minute pause clock running instead of starting
@@ -2356,7 +2372,8 @@ not held by `rollover::Chain`), its context is at or above the threshold, and th
 since `usage_ms` is at least the TTL, Switch shows a non-modal InfoBar at the top of the tab
 (in both Chat and terminal views): e.g. "This tab has been idle for 3 h and holds 240K tokens: the
 next message rewrites all of it to the cache. Hand over to a fresh session instead?" with **Hand
-over** and **Continue here**. In Chat, pressing Send for an ordinary message (not a slash command
+over** and **Continue here**. Where the tab continues in the same session, the bar offers to compact
+it in place instead (`rollover::idle_compact_offer_text`). In Chat, pressing Send for an ordinary message (not a slash command
 or shell command) while the offer is active holds the draft in the box so the user can choose
 before paying the rewrite.
 
