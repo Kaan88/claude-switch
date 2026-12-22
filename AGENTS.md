@@ -1,7 +1,7 @@
 # Guide for agents working in this repository
 
 Claude Switch. This file holds the rules for working on it with the shared toolkit; how to
-build and test it is in `README.md` and `.github/workflows/`.
+build and test it is in `README.md`, `CONTRIBUTING.md` and `.github/workflows/`.
 
 ## Using the shared toolkit (`Kaan88/markdown-shared-rs`)
 
