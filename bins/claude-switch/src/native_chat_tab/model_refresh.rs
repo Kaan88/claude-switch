@@ -49,6 +49,7 @@ struct InFlight {
     job: Job<Result<ModelRead, String>>,
 }
 
+#[derive(Clone)]
 struct FinishedRefresh {
     snapshot: Endpoint,
     generation: u64,
@@ -71,9 +72,27 @@ pub(crate) struct State {
     /// Completed background refreshes waiting for an outstanding config save or the open Native
     /// agent Settings page to finish.
     pending: Vec<FinishedRefresh>,
+    /// The refreshes the settings save under way holds, and nothing else: refused because another
+    /// window changed the endpoints meanwhile, they are applied again to that window's settings.
+    saving: Vec<FinishedRefresh>,
 }
 
 impl State {
+    /// A save of the settings ended. True when it was only of refreshes and another window's
+    /// change refused it: they wait again, and there is nothing to tell the user.
+    pub(crate) fn save_ended(&mut self, refused: bool) -> bool {
+        let saving = std::mem::take(&mut self.saving);
+        if !refused || saving.is_empty() {
+            return false;
+        }
+        for finished in saving {
+            if !self.pending.iter().any(|p| p.snapshot.name == finished.snapshot.name) {
+                self.pending.push(finished);
+            }
+        }
+        true
+    }
+
     fn alloc_generation(&mut self) -> u64 {
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
         self.next_generation
@@ -259,6 +278,8 @@ impl AppState {
         }
         let pending = std::mem::take(&mut self.native_model_refresh.pending);
         let before = self.config.native_agent.endpoints.clone();
+        // With other changes still to be saved, the save is not only of the refreshes.
+        let alone = if self.config_is_saved() { pending.clone() } else { Vec::new() };
         let mut config_changed = false;
         let mut state_changed = false;
         for finished in pending {
@@ -302,6 +323,7 @@ impl AppState {
         }
         if config_changed {
             if !self.config_damaged {
+                self.native_model_refresh.saving = alone;
                 self.save_config();
             }
             crate::dialogs::refresh_native_endpoint_rows(self, &before);
@@ -993,6 +1015,57 @@ mod tests {
         crate::dialogs::native_settings_read_models(&mut st, 0);
         wait_native_page_job(&mut st);
         assert!(!st.config.native_agent.endpoints[0].env_origin_unverified);
+    }
+
+    #[test]
+    fn a_refresh_refused_for_another_windows_change_is_applied_on_top_of_it() {
+        let server = FakeModel::start(Vec::new());
+        server.set_models(200, serde_json::json!({"data": [{"id": "fresh"}]}));
+        let name = unique_name("two-windows");
+        let old = vec![NativeModel { id: "old".into(), ..NativeModel::default() }];
+        let ep = gateway(&name, &server.url, old.clone());
+        let (mut st, roots, _scratch) = real_app("two-windows", vec![ep.clone()]);
+        // Another window adds an endpoint; this one has not read the file since.
+        let mut disk = claude_switch_core::config::load(&roots);
+        let added = gateway("Added elsewhere", "http://127.0.0.1:9", old);
+        disk.native_agent.endpoints.push(added.clone());
+        claude_switch_core::config::save(&roots, &disk).unwrap();
+
+        st.refresh_stale_native_models(Instant::now());
+        wait_refreshes(&mut st, Instant::now());
+        assert!(st.info.is_none(), "nobody asked for the refresh, so nothing is said");
+        let saved = claude_switch_core::config::load(&roots).native_agent.endpoints;
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].models[0].id, "fresh");
+        assert_eq!(saved[1], added);
+        assert_eq!(st.config.native_agent.endpoints, saved);
+    }
+
+    #[test]
+    fn an_edit_during_a_save_does_not_undo_another_windows_endpoint_change() {
+        let models = vec![NativeModel { id: "m".into(), ..NativeModel::default() }];
+        let kept = gateway("Kept", "http://127.0.0.1:9/a", models.clone());
+        let removed = gateway("Removed elsewhere", "http://127.0.0.1:9/b", models);
+        let (mut st, roots, _scratch) = real_app("carry-endpoints", vec![kept.clone(), removed]);
+        let _threaded = ThreadedSaveGuard::enter();
+        let gate = Arc::new(Mutex::new(()));
+        let held = gate.lock().unwrap();
+        let blocker = {
+            let gate = gate.clone();
+            crate::save_queue::submit(|| {}, move || drop(gate.lock()))
+        };
+        st.config.show_archived = !st.config.show_archived;
+        st.save_config();
+        let mut disk = claude_switch_core::config::load(&roots);
+        disk.native_agent.endpoints.pop();
+        claude_switch_core::config::save(&roots, &disk).unwrap();
+        st.config.native_agent.endpoints[0].cold_minutes = Some(45);
+        drop(held);
+        assert!(blocker.wait().is_some());
+        st.drain_config();
+        assert_eq!(claude_switch_core::config::load(&roots).native_agent.endpoints, vec![kept.clone()]);
+        assert_eq!(st.config.native_agent.endpoints, vec![kept]);
+        assert!(st.info.is_some(), "the edit that was not kept is said");
     }
 
     #[test]

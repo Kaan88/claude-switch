@@ -92,12 +92,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   6. **"Continue" or "Fresh with a brief"** before a large session goes on, from the last request's size, not the lifetime count.
      A hint only, and a small fix usually belongs in the same session. Needs 1. 2 to 3 days.
 
-- **A save that ends can undo another window's endpoint change** (found 2026-12-20 in the review of #166; older than it).
-  `crates/core/src/config.rs`, `carry_edits`, from `config_applied` in `bins/claude-switch/src/state/recovery.rs`: a save that did
-  not touch `nativeAgent` brings another window's endpoint change into its result; an endpoint edited here meanwhile is carried by
-  putting this window's whole `nativeAgent` on top, which brings back a removed endpoint or undoes that change, and the follow-up
-  save writes it. The carried group needs the field-by-field merge `save_changes` already does.
-
 - **Native tabs: everything that is left, for the next release** (owner, 2026-12-20: "do all items related to native tabs
   now"). The list by branch is in `docs/NATIVE-AGENT-ROADMAP.md`, M6. First of them: a long turn that fills the model's
   window fails, and nothing goes on by itself (`native_chat_tab.rs` `check_native_points` compacts only an idle tab).
@@ -683,6 +677,9 @@ Memory, CPU, sessions, first checks:
 
 ## Completed follow-ups
 
+- **A save that ends can undo another window's endpoint change** (2026-12-22). Edits made while a save runs are carried
+  over with the same field-by-field merge as the save itself. A field another window changed meanwhile keeps that
+  window's value, and the window says so.
 - **Native agent permission and turn ordering** (2026-12-20). Ask events and the paused
   state are published together. A new prompt can close an ask as soon as it is shown.
   Idle is queued after the state settles, and a view no longer owns a child session.

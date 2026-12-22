@@ -79,6 +79,11 @@ impl AppState {
         true
     }
 
+    /// Whether the settings hold no change that is still to be saved.
+    pub(crate) fn config_is_saved(&self) -> bool {
+        self.config == self.config_baseline
+    }
+
     pub(crate) fn has_saved_native_provider(&self, name: &str) -> bool {
         self.config_baseline.native_agent.endpoints.iter().any(|e| e.secret() == name)
     }
@@ -110,8 +115,12 @@ impl AppState {
                 // setting turned back would stay as this save left it, and a second new value
                 // would be refused.
                 let edited = self.config != *sent;
-                let config =
-                    if edited { self.source.carry_config_edits(&saved, sent, &self.config) } else { saved.clone() };
+                let (config, refused) = if edited {
+                    self.source.carry_config_edits(&saved, sent, sent, &self.config)
+                } else {
+                    (saved.clone(), None)
+                };
+                self.native_model_refresh.save_ended(false);
                 let workers_changed =
                     config.workers != self.config_baseline.workers || config.accounts != self.config_baseline.accounts;
                 if !config.show_usage {
@@ -123,6 +132,9 @@ impl AppState {
                 if workers_changed {
                     self.sync_worker_accounts();
                 }
+                if let Some(error) = refused {
+                    self.error("The settings were not saved", error.to_string());
+                }
                 if edited {
                     self.save_config();
                 }
@@ -133,18 +145,33 @@ impl AppState {
                 // A change made while the save ran is kept, on top of the file's settings, and
                 // saved with the next change; the failed save's own change shows as not saved.
                 // Not saved again at once, so a disk that keeps refusing does not loop.
-                let config = if !damaged && self.config != *sent {
-                    self.source.carry_config_edits(&file, sent, &self.config)
+                let edited = !damaged && self.config != *sent;
+                let (config, refused) = if edited {
+                    self.source.carry_config_edits(&file, &self.config_baseline, sent, &self.config)
                 } else {
-                    file.clone()
+                    (file.clone(), None)
                 };
+                // Refreshed model lists that met another window's change go on top of it below.
+                let other_window = !damaged
+                    && matches!(error, claude_switch_core::Refusal::Invalid(_))
+                    && file != self.config_baseline;
+                let again = self.native_model_refresh.save_ended(other_window);
                 self.config_baseline = file;
                 self.config = config;
                 self.cc_follow_base();
                 if !self.config.show_usage {
                     self.disable_usage();
                 }
-                self.error("The settings were not saved", error.to_string());
+                if again {
+                    if let Some(error) = refused {
+                        self.error("The settings were not saved", error.to_string());
+                    }
+                    if edited {
+                        self.save_config();
+                    }
+                } else {
+                    self.error("The settings were not saved", error.to_string());
+                }
             }
         }
         // A save can bring in another window's endpoints: the native tabs' waits are judged again.
