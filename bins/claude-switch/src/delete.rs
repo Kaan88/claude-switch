@@ -610,6 +610,8 @@ impl AppState {
                     }
                 }
                 if let Some(carry) = &guard.carry_copy {
+                    // Its last message alone does not tell that what came before it is there too.
+                    crate::account_copy::whole_copy(&worker_file, &carry.copy_file)?;
                     // Check every delete precondition and Recycle Bin acceptance BEFORE moving
                     // marks/pins to the copy so a refusal leaves marks untouched.
                     let plan = claude_switch_core::delete::plan(&worker_file, &worker_id).map_err(|e| e.to_string())?;
@@ -1007,7 +1009,7 @@ fn last_conversation_uuid(file: &std::path::Path) -> Option<String> {
 }
 
 /// The copy's transcript holds both a record with `sessionId == copy` and the source's last
-/// conversation message (`last_uuid`), proving the source history was copied completely.
+/// conversation message (`last_uuid`): it is written, and the worker can compare the two.
 fn copy_written(file: &std::path::Path, copy: &str, last_uuid: &str) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(file) else { return false };
     if !meta.is_file() || meta.file_type().is_symlink() {
