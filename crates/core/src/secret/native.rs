@@ -57,9 +57,22 @@ pub fn read_unbound(roots: &Roots, name: &str) -> io::Result<Option<String>> {
     Ok(super::read(roots, name)?.filter(|value| !value.starts_with(PREFIX)))
 }
 
+/// Takes a lock another window may hold for the moment its own change takes.
+fn in_turn(path: &Path) -> io::Result<util::Held> {
+    util::lock_beside_until(path, Instant::now() + super::LONGEST_WAIT, || true).map_err(|e| match e {
+        util::LockError::Busy => io::Error::other("Another window is changing the saved keys."),
+        util::LockError::Refused(e) => io::Error::other(e),
+    })
+}
+
+/// Whether a removal of the key is not done yet. Settings offers Remove for it again.
+pub fn removal_pending(roots: &Roots, name: &str) -> bool {
+    pending(&journal(roots)).is_ok_and(|names| names.contains(name))
+}
+
 pub fn save_at(roots: &Roots, name: &str, origin: Option<&str>, key: &str) -> io::Result<()> {
     let path = journal(roots);
-    let _held = util::lock_beside(&path.with_extension("work")).map_err(io::Error::other)?;
+    let _held = in_turn(&path.with_extension("work"))?;
     if pending(&path)?.contains(name) {
         return Err(io::Error::other("The key is waiting to be removed."));
     }
@@ -131,7 +144,7 @@ fn remove_pending(roots: &Roots, path: &Path, name: &str) -> io::Result<()> {
     if pending(path)?.contains(name) {
         // While its removal is pending the key is not used, so one that comes back does no harm.
         remove_for_good(|| super::remove(roots, name), || Ok(super::read(roots, name)?.is_some()), STAYS_AWAY)?;
-        let _held = util::lock_beside(path).map_err(io::Error::other)?;
+        let _held = in_turn(path)?;
         let mut names = pending(path)?;
         names.remove(name);
         keep(path, &names)?;
@@ -141,7 +154,7 @@ fn remove_pending(roots: &Roots, path: &Path, name: &str) -> io::Result<()> {
 
 pub fn remove_queued(roots: &Roots, name: &str) -> io::Result<()> {
     let path = journal(roots);
-    let _held = util::lock_beside(&path.with_extension("work")).map_err(io::Error::other)?;
+    let _held = in_turn(&path.with_extension("work"))?;
     remove_pending(roots, &path, name)
 }
 
@@ -180,7 +193,7 @@ mod tests {
                 looks.set(looks.get() + 1);
                 Ok(back.contains(&looks.get()))
             },
-            Duration::from_millis(40),
+            Duration::from_millis(500),
         );
         (result, removed.get())
     }
@@ -197,12 +210,28 @@ mod tests {
         assert!(result.is_err() && removed == 3, "{result:?}, removed {removed} times");
     }
 
+    /// Another window that is changing a key at the same moment is waited for.
+    #[test]
+    fn a_save_waits_for_another_windows_change() {
+        let temp = util::testing::TempDir::new("key-work-turn");
+        let roots = temp.roots();
+        let keys = super::super::testing::Keys::new(&roots);
+        let other = util::lock_beside(&journal(&roots).with_extension("work")).unwrap();
+        std::thread::scope(|scope| {
+            let save = scope.spawn(|| keys.save_at("A", Some("https://a.invalid"), "fixture"));
+            std::thread::sleep(Duration::from_millis(200));
+            drop(other);
+            save.join().unwrap().unwrap();
+        });
+        assert_eq!(keys.read_at("A", "https://a.invalid").unwrap().as_deref(), Some("fixture"));
+    }
+
     #[test]
     fn pending_removals_are_available_to_the_next_process() {
         let temp = util::testing::TempDir::new("key-removal-intent");
         let roots = temp.roots();
         queue_remove(&roots, "provider/test").unwrap();
-        assert!(pending(&journal(&roots)).unwrap().contains("provider/test"));
+        assert!(removal_pending(&roots, "provider/test") && !removal_pending(&roots, "provider/other"));
         assert!(read_at(&roots, "provider/test", "https://old.invalid").unwrap().is_none());
         assert!(save_at(&roots, "provider/test", Some("https://old.invalid"), "fixture").is_err());
         assert!(pending(&journal(&roots)).unwrap().contains("provider/test"));

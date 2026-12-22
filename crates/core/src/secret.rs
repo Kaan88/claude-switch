@@ -6,7 +6,9 @@
 use std::io;
 
 mod native;
-pub use native::{bind_endpoints, finish_removals, queue_remove, read_at, read_unbound, remove_queued, save_at};
+pub use native::{
+    bind_endpoints, finish_removals, queue_remove, read_at, read_unbound, removal_pending, remove_queued, save_at,
+};
 
 /// The credential store's name for an endpoint's key.
 pub fn target(endpoint: &str) -> String {
