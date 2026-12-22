@@ -1991,7 +1991,8 @@ from then on instead of trying by itself. When the tab's account is known to be 
 tab stopped on its limit, its usage reads 100% for the session or week, or Claude refused a summary
 for it), nothing is tried on it (`auto_handover/usage.rs`): the dialog opens with the signed-in
 account that has the most usage left, and only that one writes. An account known to be out is never
-chosen; with none left the handover waits. Before an automatic summary that would continue inplace is paid for, Switch checks what only that tab shows and would hold its `/clear` (review
+chosen; with none left the handover waits. Before an automatic summary that would continue in
+place is paid for, Switch checks what only that tab shows and would hold its `/clear` (review
 C1, 2026-12-03): a draft, a picture or a send in its message box (a JSON tab: a draft), a
 subagent's conversation open in it, and, after a handover there stopped for it, the tab showing
 its terminal (Chat off alone is no reason: the handover turns Chat on in its tab). While one is
