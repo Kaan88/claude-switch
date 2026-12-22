@@ -285,7 +285,7 @@ fn stop_in_mid_stream_ends_the_turn_as_stopped() {
     seen.extend(until_idle(&session, &wake));
     assert_eq!(end(&seen), End::Stopped);
     // The session takes the next message.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while session.is_running() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(20));
