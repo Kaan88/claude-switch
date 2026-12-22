@@ -601,6 +601,7 @@ fn windows_known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
 }
 
 fn all_home_roots(env: &EnvView) -> Vec<PathBuf> {
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut out = env.homes();
     #[cfg(windows)]
     if !env.is_isolated()
