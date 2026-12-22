@@ -413,11 +413,13 @@ impl AppState {
             cx.request_redraw_all();
         }
         let window_allows_writes = self.chat_window_allows_writes(minimized);
+        let only_minimized = minimized && self.chat_window_allows_writes(false);
+        self.release_automatic(now, window_allows_writes, only_minimized);
         let shown_reader = !minimized && self.session_visible(cx.size().0);
         if self.progress_chat_tabs_with_reader(now, window_allows_writes, shown_reader, !minimized) {
             cx.request_redraw_all();
         }
-        if self.handover_reads_tick(now, window_allows_writes) {
+        if self.handover_reads_tick(now, window_allows_writes || only_minimized) {
             cx.request_redraw_all();
         }
         if self.cli_rename_tick(now, window_allows_writes) {
@@ -501,6 +503,8 @@ impl AppState {
         let mut followed = false;
         for tab in &mut self.tabs.list {
             let shown = Some(tab.id) == active;
+            let window_allows_writes =
+                window_allows_writes || tab.in_place.as_ref().is_some_and(|job| job.seen.unattended);
             if let Some(pane) = &mut tab.pane
                 && let Some((_, until)) = pane.chat.layout_notice.as_mut()
             {

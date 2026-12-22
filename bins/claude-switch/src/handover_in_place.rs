@@ -109,6 +109,8 @@ pub(crate) struct Seen {
     /// Since when the step has not been able to run (`Held`, for whichever reason, also when
     /// the reason changes). That time does not count against the step's deadline.
     pub held: Option<Instant>,
+    /// An automatic one goes on although the window takes no writes (`release_automatic`).
+    pub unattended: bool,
     /// Whether the tab was in front at the job's last tick (`None` until the job was readied in
     /// its tab): a tab the user comes back to while the job runs gets the keyboard out of its
     /// drawer (`in_place_front`), where it may have stayed since the handover's skill was typed.
@@ -865,10 +867,9 @@ impl AppState {
         // on top of it was unwanted (owner, 2026-12-04).
         let automatic = job.pending_auto.is_some() || job.auto_basis.is_some() || job.seen.automatic_compact;
         let behind = self.tabs.active != Some(tab);
-        let blocker = crate::view::chat::visible_blocker(given).filter(|_| automatic && behind).or_else(|| {
-            // Counted against the session's retries: a tab that never comes to rest asks in the end.
-            crate::view::chat::rest_blocker(given).filter(|_| automatic && self.auto_count_try(tab, &job.from_session))
-        });
+        let blocker = crate::view::chat::visible_blocker(given)
+            .filter(|_| automatic && behind)
+            .or_else(|| crate::view::chat::rest_blocker(given).filter(|_| automatic));
         // The user's own Cancel: nothing to ask about or retry by itself (it would pop straight back).
         // A destination change cancels in-flight work and re-arms immediately for the new choice
         // without downgrading the tab to ask-first.
@@ -876,6 +877,9 @@ impl AppState {
         let cancelled = dest_changed
             || given == crate::handover_progress::CANCELLED
             || given == crate::handover_progress::COMPACT_CANCELLED;
+        if automatic {
+            self.log_not_landed(tab, &job.from_session, given, Instant::now());
+        }
         match blocker {
             Some((why, chat_off)) => self.auto_wait_after_blocker(tab, &job.from_session, why, chat_off),
             None if dest_changed => self.auto_retry(tab, &job.from_session),

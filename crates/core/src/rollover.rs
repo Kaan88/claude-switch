@@ -149,6 +149,14 @@ pub fn note(text: &str) -> Option<String> {
     Some(format!("{}\n\n[The note was cut at {NOTE_CHARS} characters.]", head.trim_end()))
 }
 
+/// Which of a session's notes (oldest first) are its current one: the newest complete note, and
+/// the short ones after it that only say what changed since. A note less than half as long as the
+/// longest is such a change, so that "nothing new" never replaces the note it adds to.
+pub fn current(notes: &[&str]) -> std::ops::Range<usize> {
+    let longest = notes.iter().map(|note| note.len()).max().unwrap_or(0);
+    notes.iter().rposition(|note| note.len() * 2 >= longest).unwrap_or(0)..notes.len()
+}
+
 /// The rollover's first message: the agent's own note (labelled as such and unverified) above the
 /// generated handover, and one closing line to check the state and go on. Without a note the
 /// handover goes as it is: no automatic continue (owner, 2026-12-01).

@@ -58,13 +58,15 @@ impl AppState {
                 }
                 let auto = job.pending_auto.as_ref().map(|pending| pending.cover());
                 match auto {
-                    Some(Cover::Changed) => return Step::RetryAuto,
+                    Some(Cover::Changed) => return Step::RetryAuto(crate::auto_handover::WENT_ON),
                     Some(Cover::Unsettled) => return Step::Wait,
                     _ => {}
                 }
                 match job.auto_basis.as_ref().map(|(file, stamp)| crate::auto_handover::coverage(file, *stamp)) {
                     // A summary kept from an earlier try, stale: sampled again (H3).
-                    Some(Cover::Changed) if job.reused => return Step::RetryAuto,
+                    Some(Cover::Changed) if job.reused => {
+                        return Step::RetryAuto(crate::auto_handover::WENT_ON);
+                    }
                     Some(Cover::Changed) => return Step::Fail(SAVED_CHANGED),
                     Some(Cover::Unsettled) => return Step::Wait,
                     _ => {}

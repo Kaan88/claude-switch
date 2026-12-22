@@ -10,6 +10,10 @@
 //! the user sent nothing since the handover was made. With a new tab chosen it opens the new
 //! chat in the same account instead. Either way the new session is linked to the old one
 //! (handover provenance), never forked, and the old session is marked handed over.
+mod landing;
+use landing::Landing;
+pub(crate) use landing::{LAND_AGAIN, WENT_ON};
+
 use crate::handover_progress::{Card, Phase as HandoverPhase};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -33,13 +37,6 @@ const POLL: Duration = Duration::from_secs(5);
 const TAIL: usize = 512 * 1024;
 const BACKGROUND_SCAN: Duration = Duration::from_secs(3);
 const BACKGROUND_WAIT: Duration = Duration::from_secs(120);
-const JOB_RETRY_DELAY: Duration = Duration::from_secs(30);
-/// The longest wait between summaries rebuilt because jobs keep reporting: the delay doubles from
-/// [`JOB_RETRY_DELAY`] with each rebuild for the session, so a job that reports often does not
-/// cost a summary every 30 seconds.
-const JOB_RETRY_MAX: Duration = Duration::from_secs(16 * 60);
-/// Paid retries for a changed session when the summary started with a clear journal.
-pub(crate) const AUTO_RETRIES: u8 = 2;
 /// The context window when nothing says otherwise, and the long-context one.
 const WINDOW: u64 = 200_000;
 const LONG_WINDOW: u64 = 1_000_000;
@@ -73,11 +70,8 @@ pub struct TabAuto {
     pub done: Option<String>,
     /// An automatic handover failed here: ask with the dialog from now on.
     pub ask: bool,
-    /// Summaries made for a session and then dropped because it changed before `/clear`.
-    retries: Option<(String, u8)>,
-    job_retry: JobRetry,
-    /// Summaries rebuilt for a session because its jobs reported (no budget is spent for them).
-    job_rebuilds: Option<(String, u32)>,
+    /// The session's finished summary, and the tries to continue from it.
+    landing: Landing,
     /// The rollovers started here, for the loop guard (`rollover::Chain`).
     pub(crate) chain: rollover::Chain,
     /// Where the agent's rollover note stands ([`rollover::Mode::Agent`]).
@@ -145,16 +139,6 @@ pub(crate) struct Kept {
     pub basis: u64,
     /// The old session's name and the continuation's.
     pub names: (String, String),
-}
-
-/// A report can close the last job before coverage is checked. Remember the journal from
-/// the start of the summary, then give other reports time to arrive before paying for another.
-#[derive(Default)]
-enum JobRetry {
-    #[default]
-    Ordinary,
-    JobsMayReport,
-    WaitUntil(Instant),
 }
 
 /// The agent's rollover note for one session ([`rollover::Mode::Agent`], owner 2026-12-01): at
@@ -240,12 +224,13 @@ struct Making {
     from: String,
     account: String,
     stamp: Stamp,
-    job: Job<Result<Option<(String, u64)>, String>>,
+    job: Job<Result<landing::End, String>>,
     /// Finished while the tab's identity was being rechecked: held since then.
     held: Option<Instant>,
-    partial: Option<Instant>,
-    /// The agent's own rollover note, put on top of the summary.
-    note: Option<String>,
+    /// The idle offer the user took, not a handover that started by itself.
+    asked: bool,
+    /// A summary was asked for: what the try costs.
+    paid: Arc<std::sync::atomic::AtomicBool>,
     /// The OpenCode model and why it failed, when Claude wrote this one instead: said and
     /// recorded once the job ends, never hidden.
     fell_back: Fallback,
@@ -417,9 +402,6 @@ pub(crate) enum Cover {
 /// once (it drops a paid summary, or stops a handover for good), and a record is written in far
 /// less than this. Once per state of the file, so a transcript left ending mid-record costs one
 /// wait, not one a check.
-/// How long a finished summary waits for a record still being written at the transcript's end.
-const UNSETTLED_HOLD: Duration = Duration::from_secs(5);
-const UNSETTLED_LOOK: Duration = Duration::from_secs(1);
 const PARTIAL_TRIES: u32 = 4;
 const PARTIAL_PAUSE: Duration = Duration::from_millis(10);
 
@@ -1028,8 +1010,6 @@ impl TabAuto {
         let floor = floor();
         self.attachment = Some(Attachment { session: session.to_owned(), floor, marker_floor: floor, file });
         self.attachment_epoch = self.attachment_epoch.wrapping_add(1);
-        self.job_retry = JobRetry::Ordinary;
-        self.job_rebuilds = None;
         self.stamp = None;
         self.background = None;
         if matches!(&self.note, Some(Note::Ready { session: of, .. }) if of != session) {
@@ -1082,10 +1062,12 @@ impl TabAuto {
     /// What the tab's mark says about an automatic handover of `session` that waits: for open
     /// background work (`background_status`), or for something only the tab shows (`blocked`).
     pub fn waiting_status(&self, session: Option<&str>) -> Option<(&'static str, &'static str)> {
-        self.background_status(session).or_else(|| {
-            let (of, why) = self.blocked.as_ref()?;
-            session.is_some_and(|s| s.eq_ignore_ascii_case(of)).then_some(("Automatic handover waiting", *why))
-        })
+        self.background_status(session)
+            .or_else(|| {
+                let (of, why) = self.blocked.as_ref()?;
+                session.is_some_and(|s| s.eq_ignore_ascii_case(of)).then_some(("Automatic handover waiting", *why))
+            })
+            .or_else(|| self.landing_status(session))
     }
 
     pub fn background_status(&self, session: Option<&str>) -> Option<(&'static str, &'static str)> {
@@ -1113,15 +1095,6 @@ impl TabAuto {
         let jobs_may_report = same_process && background.carries_in_place();
         let Some(why) = background.why().filter(|_| !jobs_may_report) else {
             self.background = None;
-            if same_process && matches!(self.job_retry, JobRetry::WaitUntil(until) if now < until) {
-                self.stamp = None;
-                return BackgroundGate::Wait;
-            }
-            self.job_retry = if jobs_may_report { JobRetry::JobsMayReport } else { JobRetry::Ordinary };
-            if !jobs_may_report {
-                // No job left to report: the next rebuild for reports starts the back-off afresh.
-                self.job_rebuilds = None;
-            }
             return BackgroundGate::Clear;
         };
         if self.background_status(Some(session)).is_none() {
@@ -1646,7 +1619,9 @@ fn leave_hints(
             auto.told = Some((session.to_owned(), stage));
         }
     }
-    let noted = auto.note.as_ref().is_some_and(|n| n.session().eq_ignore_ascii_case(session));
+    // With a summary ready to go, a turn past the hard limit is stopped although the note is in.
+    let ready = auto.landing.is_of(session) && auto.landing.finished.is_some();
+    let noted = !ready && auto.note.as_ref().is_some_and(|n| n.session().eq_ignore_ascii_case(session));
     if sample.ended || !automatic {
         withdraw(dir, session, Hint::Force);
         // Taken back, the force is free again: a later turn past the hard limit (the rollover
@@ -1689,7 +1664,11 @@ fn leave_hints(
         // run after a hook's stop).
         withdraw(dir, session, Hint::Ask);
         auto.hook_ask = None;
-        return Some(if compact_in_place {
+        return Some(if ready {
+            format!(
+                "Automatic handover: the context is at {percent}% and the turn runs on. Switch stops it after its next tool call, then hands over."
+            )
+        } else if compact_in_place {
             format!(
                 "Automatic compaction: the context is at {percent}% and the turn runs on. Switch stops it after its next tool call, then compacts in place."
             )
@@ -1898,11 +1877,6 @@ fn rollover_due(
     }
 }
 
-/// The wait before the `n`th summary rebuilt because jobs reported (from 1).
-fn job_retry_delay(n: u32) -> Duration {
-    JOB_RETRY_DELAY.saturating_mul(1 << n.saturating_sub(1).min(10)).min(JOB_RETRY_MAX)
-}
-
 /// Whether a rollover of `session` in this tab continues in the same process: the one answer
 /// the hook's line and ask, the composer's ask and its card all use (the standing rule given at
 /// launch cannot follow a later change). A demo pane stands for a running process.
@@ -2031,6 +2005,7 @@ impl AppState {
 
     pub fn auto_handover_tick(&mut self, cx: &mut Cx<'_, Msg>) {
         let now = cx.now();
+        self.forget_landed();
         for tab in &mut self.tabs.list {
             if let Some(session) = tab.resume_id.as_deref()
                 && let Some(pane) = tab.pane.as_ref()
@@ -2450,6 +2425,15 @@ impl AppState {
             if tab.auto.note.as_ref().is_some_and(|n| !n.session().eq_ignore_ascii_case(&sample.session)) {
                 tab.drop_rollover_note(now);
             }
+            if automatic
+                && !compact_in_place
+                && sample.context >= band.open
+                && let Source::Real(roots) = &self.source
+            {
+                tab.auto.recall_finished(roots, &sample.session, sample.prompt);
+            } else if sample.context < band.open {
+                tab.auto.landing.of(&sample.session).why = None;
+            }
             // Before anything reads the note: an overtaken one is gone for this sample's decision.
             if overtaken(tab, &sample) {
                 changed |= tab.drop_rollover_note(now);
@@ -2568,7 +2552,7 @@ impl AppState {
             && making.session.id == id
         {
             let mut card = making.card.clone();
-            if making.held.is_some() || making.partial.is_some() {
+            if making.held.is_some() {
                 card.waiting = Some("Waiting to verify the summary against the session");
             }
             return Some(card);
@@ -2653,6 +2637,14 @@ impl AppState {
             self.auto_wait_blocked(tab, session, why);
             return;
         }
+        let compact_in_place = in_place
+            && self
+                .tabs
+                .get(tab)
+                .is_some_and(|t| rollover_compact_in_place(self.config.compact.continue_in(), t, session));
+        if automatic && !compact_in_place && !self.landing_due(tab, session, Instant::now()) {
+            return;
+        }
         let Some(t) = self.tabs.get_mut(tab) else { return };
         (t.auto.blocked, t.auto.chat_off) = (None, None);
         t.auto.done = Some(session.to_owned());
@@ -2662,11 +2654,6 @@ impl AppState {
         {
             crate::rollover_hook::forget(&dir, session);
         }
-        let compact_in_place = in_place
-            && self
-                .tabs
-                .get(tab)
-                .is_some_and(|t| rollover_compact_in_place(self.config.compact.continue_in(), t, session));
         if automatic && compact_in_place {
             let Some(t) = self.tabs.get_mut(tab) else { return };
             t.auto.note = None;
@@ -2744,7 +2731,8 @@ impl AppState {
             }
             _ => (None, None),
         };
-        if note.is_none() {
+        // An agent that gave no note is not asked for one again at every try.
+        if note.is_none() && !matches!(&t.auto.note, Some(Note::Ready { .. })) {
             t.auto.note = None;
         }
         let decided = t.auto.decided.take().filter(|d| d.session.eq_ignore_ascii_case(&session.id));
@@ -2767,6 +2755,7 @@ impl AppState {
         if note.is_some() {
             card.done.push((HandoverPhase::Note, elapsed));
         }
+        let decided_hard = decided.as_ref().is_some_and(|d| d.context >= rollover::band(d.window, d.at).force);
         if let Some(wait) = decided.and_then(|d| d.background_wait) {
             card.done.push((HandoverPhase::Background, Some(wait)));
         }
@@ -2784,38 +2773,37 @@ impl AppState {
         let fell_back = Fallback::default();
         let noted = fell_back.clone();
         let from = self.title_of(&session).to_owned();
-        let data_session = session.clone();
-        let name = from.clone();
         let prefs = self.config.compact.clone();
         let goal = self.marks.goal(&session.id).map(str::to_owned);
+        let hard = decided_hard;
+        let Some(t) = self.tabs.get_mut(tab) else { return };
+        let brief = t.auto.landing.of(&session.id).brief(session.clone(), from.clone(), goal, note.clone(), hard);
+        // An idle offer the user took is written now, whatever failed before.
+        let brief = landing::Brief { may_pay: brief.may_pay || percent.is_none(), ..brief };
+        let paid = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let paying = paid.clone();
         let job = Job::start(self.wake_fn(), move |cancel, _| {
-            let file = data_session.file.clone();
-            if stamp(&file) != Some(sampled) {
-                return Ok(None);
-            }
-            let data = compact::Handover::read_cancel(data_session, name, || cancel.cancelled())
-                .map_err(|e| format!("Could not read the transcript: {e}"))?
-                .with_goal(goal.as_deref());
-            if data.basis() != sampled.1 || stamp(&file) != Some(sampled) {
-                return Ok(None);
-            }
-            // Read here, off the window's thread: the new tab's agent is then known (review M4).
-            let _ = claude_switch_core::sessions::agent_setting(&file);
-            let focus = data.chosen_focus(&prefs).1;
-            let opencode =
-                opencode_model.as_deref().and_then(|model| Some((crate::compact_runner::opencode().ok()?, model)));
-            let first = opencode.as_ref().map(|(program, model)| {
-                crate::compact_runner::make(&roots, program, model, &data, &focus, || cancel.cancelled())
-            });
-            let model = opencode.as_ref().map(|(_, model)| (*model).to_owned()).unwrap_or_default();
-            let claude_fallback = || {
-                let program = crate::compact_runner::claude()?;
-                crate::compact_runner::make_with_claude(&program, &owners, &data, &focus, || cancel.cancelled())
+            let cancelled = || cancel.cancelled();
+            let write = |data: compact::Handover| {
+                // Read here, off the window's thread: the new tab's agent is then known (review M4).
+                let _ = claude_switch_core::sessions::agent_setting(&brief.session.file);
+                let focus = data.chosen_focus(&prefs).1;
+                let data = data.defer_context();
+                let opencode =
+                    opencode_model.as_deref().and_then(|model| Some((crate::compact_runner::opencode().ok()?, model)));
+                let first = opencode.as_ref().map(|(program, model)| {
+                    crate::compact_runner::make(&roots, program, model, &data, &focus, cancelled)
+                });
+                let model = opencode.as_ref().map(|(_, model)| (*model).to_owned()).unwrap_or_default();
+                let claude_fallback = || {
+                    let program = crate::compact_runner::claude()?;
+                    crate::compact_runner::make_with_claude(&program, &owners, &data, &focus, cancelled)
+                };
+                write_in_order(first, Some(claude_fallback), cancel.cancelled(), |why| {
+                    *noted.lock().unwrap_or_else(|e| e.into_inner()) = Some((model, why))
+                })
             };
-            write_in_order(first, Some(claude_fallback), cancel.cancelled(), |why| {
-                *noted.lock().unwrap_or_else(|e| e.into_inner()) = Some((model, why))
-            })
-            .map(|text| Some((text, data.basis())))
+            landing::make(&brief, Some(&roots), write, &paying, &cancelled)
         });
         match job {
             Ok(job) => {
@@ -2836,8 +2824,8 @@ impl AppState {
                     stamp: sampled,
                     job,
                     held: None,
-                    partial: None,
-                    note,
+                    paid,
+                    asked: percent.is_none(),
                     fell_back,
                 });
                 self.toast(toast, Instant::now());
@@ -2864,6 +2852,7 @@ impl AppState {
         if !new {
             return;
         }
+        self.log_not_landed(tab, session, why, Instant::now());
         let name = self.by_id.get(session).and_then(|&i| self.sessions.get(i)).map(|s| self.title_of(s).to_owned());
         if behind {
             let name = name.unwrap_or_else(|| "a tab".into());
@@ -2917,6 +2906,7 @@ impl AppState {
     /// An automatic handover did not happen: say why and ask with the dialog next time, since the
     /// tab still runs with Claude Code's compaction off.
     fn auto_failed(&mut self, tab: u64, session: &str, why: &str) {
+        self.log_not_landed(tab, session, why, Instant::now());
         self.auto_ask_again(tab, session);
         let text = format!("{why} Compaction stays off in this tab, so Switch asks with the handover dialog instead.");
         self.stop_handover_card(tab, &text);
@@ -2960,66 +2950,6 @@ impl AppState {
         }
     }
 
-    /// Rebuild a stale summary. Delay the next in-place attempt if jobs could still report.
-    /// Other changes consume the session's retry budget. True when the watcher will retry.
-    pub(crate) fn auto_retry_changed(&mut self, tab: u64, session: &str, now: Instant) -> bool {
-        let Some(t) = self.tabs.get_mut(tab) else { return false };
-        if t.auto.done.as_deref() == Some(session) && matches!(t.auto.job_retry, JobRetry::JobsMayReport) {
-            let rebuilds = match &mut t.auto.job_rebuilds {
-                Some((of, n)) if of == session => {
-                    *n += 1;
-                    *n
-                }
-                other => {
-                    *other = Some((session.to_owned(), 1));
-                    1
-                }
-            };
-            t.auto.job_retry = JobRetry::WaitUntil(now + job_retry_delay(rebuilds));
-            self.auto_retry(tab, session);
-            self.auto_hold_until_grown(tab, session);
-            return true;
-        }
-        let tries = match &mut t.auto.retries {
-            Some((of, tries)) if of == session => {
-                *tries += 1;
-                *tries
-            }
-            other => {
-                *other = Some((session.to_owned(), 1));
-                1
-            }
-        };
-        if tries > AUTO_RETRIES {
-            self.auto_failed(
-                tab,
-                session,
-                &format!("The session kept changing while its summary was made ({tries} summaries were dropped)."),
-            );
-            return false;
-        }
-        self.auto_retry(tab, session);
-        self.auto_hold_until_grown(tab, session);
-        true
-    }
-
-    /// One more try of the session's automatic handover, counted with the summaries dropped
-    /// (`AUTO_RETRIES`): whether it is still within that budget.
-    pub(crate) fn auto_count_try(&mut self, tab: u64, session: &str) -> bool {
-        let Some(t) = self.tabs.get_mut(tab) else { return false };
-        let tries = match &mut t.auto.retries {
-            Some((of, tries)) if of == session => {
-                *tries += 1;
-                *tries
-            }
-            other => {
-                *other = Some((session.to_owned(), 1));
-                1
-            }
-        };
-        tries <= AUTO_RETRIES
-    }
-
     pub(crate) fn auto_retry(&mut self, tab: u64, session: &str) {
         if let Some(t) = self.tabs.get_mut(tab)
             && t.auto.done.as_deref() == Some(session)
@@ -3033,10 +2963,10 @@ impl AppState {
     /// running the normal completion handler, which would start a handover.
     pub(crate) fn keep_finished_auto_on_exit(&mut self) {
         if let Some(making) = self.compact.auto.making.take_if(|m| !m.job.running())
-            && let Some(Ok(Some((text, _)))) = making.job.take()
-            && coverage(&making.session.file, making.stamp) != Cover::Changed
+            && let Some(Ok(landing::End::Ready(done))) = making.job.take()
+            && coverage(&making.session.file, done.stamp) != Cover::Changed
         {
-            self.compact.unsaved.push((making.session.id, text));
+            self.compact.unsaved.push((making.session.id, done.text));
         }
     }
 
@@ -3047,22 +2977,13 @@ impl AppState {
         let unverified = self.tabs.get(making.tab).is_some_and(|t| {
             runs(t) && t.in_place.is_none() && t.pane.as_ref().is_some_and(|p| p.chat.identity_unverified)
         });
-        // A record Claude Code is still writing is no change yet: the paid summary waits a few
-        // seconds for it rather than being dropped (and counted as a retry) on that one look.
-        let unsettled = coverage(&making.session.file, making.stamp) == Cover::Unsettled;
-        for (active, start, hold, look) in [
-            (unverified, &mut making.held, IDENTITY_HOLD, POLL),
-            (unsettled, &mut making.partial, UNSETTLED_HOLD, UNSETTLED_LOOK),
-        ] {
-            if !active {
-                continue;
-            }
-            let since = *start.get_or_insert(now);
-            if now < since + hold {
-                return Some((now + look).min(since + hold));
+        if unverified {
+            let since = *making.held.get_or_insert(now);
+            if now < since + IDENTITY_HOLD {
+                return Some((now + POLL).min(since + IDENTITY_HOLD));
             }
         }
-        let Making { tab, in_place, session, from, account, stamp: sampled, job, note, card, fell_back, .. } =
+        let Making { tab, in_place, session, from, account, job, card, paid, asked, fell_back, .. } =
             self.compact.auto.making.take()?;
         // OpenCode failed and Claude was asked: said, and recorded so the next one goes to
         // Claude at once instead of waiting on that model again.
@@ -3077,44 +2998,36 @@ impl AppState {
         if let Some(t) = self.tabs.get_mut(tab) {
             t.handover_card = Some(card);
         }
-        let result = job.take().unwrap_or_else(|| Err("The handover worker stopped.".into()));
-        let result = result.map(|made| made.map(|(text, basis)| (rollover::compose(note.as_deref(), &text), basis)));
-        let result = match result {
-            // Nothing was summarized yet: sample again at no cost.
-            // A harmless sample again shows no card: a "stopped" card could stay for good if the
-            // retry never fires (the handover is no longer due).
-            Ok(None) => {
-                if let Some(t) = self.tabs.get_mut(tab) {
-                    t.handover_card = None;
-                }
-                self.auto_retry(tab, &session.id);
-                return None;
+        let end = job.take().unwrap_or_else(|| Err("The handover worker stopped.".into()));
+        // An idle offer the user took: a failure is said at once, not tried again by itself.
+        if let (true, Err(why)) = (asked, &end) {
+            self.auto_failed(tab, &session.id, why);
+            return None;
+        }
+        let paid = paid.load(std::sync::atomic::Ordering::Relaxed);
+        let Some(landing::Done { text, stamp: sampled, .. }) = self.landing_ended(tab, &session.id, paid, end) else {
+            // It is tried again: a "stopped" card could stay for good if the handover is no longer due.
+            if let Some(t) = self.tabs.get_mut(tab) {
+                t.handover_card = None;
             }
-            Ok(Some(_)) if !covers(&session.file, sampled) => {
-                // Only giving up after too many tries leaves a card (`auto_failed`).
-                if self.auto_retry_changed(tab, &session.id, now)
-                    && let Some(t) = self.tabs.get_mut(tab)
-                {
-                    t.handover_card = None;
-                }
-                return None;
-            }
-            Ok(Some((text, basis))) => {
-                if let Some(card) = self.tabs.get_mut(tab).and_then(|t| t.handover_card.as_mut()) {
-                    card.advance(HandoverPhase::Save, now);
-                }
-                match self.auto_blocked(tab, &session.id) {
-                    Some(why) => {
-                        self.auto_kept(tab, &session.id, why, &text);
-                        return None;
-                    }
-                    None => {
-                        self.open_auto_handover((tab, in_place), &session, (&from, &account), &text, basis, sampled)
-                    }
-                }
-            }
-            Err(why) => Err(why),
+            return None;
         };
+        // Written since: the summary stays, and the next try adds what came in.
+        if !covers(&session.file, sampled) {
+            if let Some(t) = self.tabs.get_mut(tab) {
+                t.handover_card = None;
+            }
+            self.auto_land_again(tab, &session.id, WENT_ON, LAND_AGAIN);
+            return None;
+        }
+        if let Some(card) = self.tabs.get_mut(tab).and_then(|t| t.handover_card.as_mut()) {
+            card.advance(HandoverPhase::Save, now);
+        }
+        if let Some(why) = self.auto_blocked(tab, &session.id) {
+            self.auto_kept(tab, &session.id, why, &text);
+            return None;
+        }
+        let result = self.open_auto_handover((tab, in_place), &session, (&from, &account), &text, sampled.1, sampled);
         match result {
             Ok(true) => {}
             Ok(false) => {
@@ -3133,7 +3046,14 @@ impl AppState {
     #[cfg(test)]
     pub(crate) fn finished_auto_summary(&mut self, tab: u64, session: Session, text: &str, sampled: Stamp) {
         let text = text.to_owned();
-        let job = Job::start(|| {}, move |_, _| Ok(Some((text, sampled.1)))).unwrap();
+        let job = Job::start(
+            || {},
+            move |_, _| {
+                let done = landing::Done { text, stamp: sampled, finished: None, fell_back: None };
+                Ok(landing::End::Ready(Box::new(done)))
+            },
+        )
+        .unwrap();
         while job.running() {
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -3152,8 +3072,8 @@ impl AppState {
             stamp: sampled,
             job,
             held: None,
-            partial: None,
-            note: None,
+            paid: Default::default(),
+            asked: false,
             fell_back: Default::default(),
         });
     }
@@ -3168,7 +3088,7 @@ impl AppState {
                 while !cancel.cancelled() {
                     std::thread::sleep(Duration::from_millis(2));
                 }
-                Ok(None)
+                Ok(landing::End::Moved(None))
             },
         )
         .unwrap();
@@ -3184,8 +3104,8 @@ impl AppState {
             stamp: sampled,
             job,
             held: None,
-            partial: None,
-            note: None,
+            paid: Default::default(),
+            asked: false,
             fell_back: Default::default(),
         });
     }
@@ -3196,16 +3116,25 @@ impl AppState {
     }
 
     #[cfg(test)]
-    pub(crate) fn auto_job_retry_until(&self, tab: u64) -> Option<Instant> {
-        match self.tabs.get(tab)?.auto.job_retry {
-            JobRetry::WaitUntil(until) => Some(until),
-            _ => None,
-        }
+    pub(crate) fn auto_lands_later(&self, tab: u64) -> Option<&'static str> {
+        self.tabs.get(tab)?.auto.landing.why
     }
 
+    /// A try with `body` as the finished summary of `file` as it is now (`None`: the one kept
+    /// from before), run to its end. For tests.
     #[cfg(test)]
-    pub(crate) fn auto_retries(&self, tab: u64) -> u8 {
-        self.tabs.get(tab).and_then(|t| t.auto.retries.as_ref()).map_or(0, |(_, n)| *n)
+    pub(crate) fn try_landing(&mut self, tab: u64, session: &Session, body: Option<&str>) {
+        let sampled = stamp(&session.file).unwrap();
+        let t = self.tabs.get_mut(tab).unwrap();
+        t.auto.done = Some(session.id.clone());
+        if let Some(body) = body {
+            let finished = compact::Finished::new(&session.id, &session.file, sampled.1, body.into(), None).unwrap();
+            t.auto.landing.of(&session.id).finished = Some(finished);
+        }
+        self.start_auto_handover(tab, session.clone(), "main".into(), Some(40), sampled, true);
+        while self.compact.auto.making.as_ref().is_some_and(|m| m.job.running()) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     /// Continues in place, or, if that cannot start (the tab's identity recheck failed, marks
@@ -3223,7 +3152,7 @@ impl AppState {
             if covers(&session.file, sampled) {
                 self.auto_kept(tab, &session.id, &why, text);
             } else {
-                self.auto_failed(tab, &session.id, &format!("{why}, and the session changed since the summary."));
+                self.auto_land_again(tab, &session.id, WENT_ON, LAND_AGAIN);
             }
         }
     }
@@ -3255,6 +3184,7 @@ impl AppState {
     /// A paid summary that still covers its session but cannot go on: saved, named, and the tab
     /// asks next time.
     fn auto_kept(&mut self, tab: u64, session: &str, why: &str, text: &str) {
+        self.log_not_landed(tab, session, why, Instant::now());
         self.auto_ask_again(tab, session);
         let saved = match &self.source {
             Source::Real(roots) => compact::save(roots, session, text).map_err(|e| e.to_string()),
@@ -5192,64 +5122,6 @@ ROLLOVER: READY",
     }
 
     #[test]
-    fn summaries_rebuilt_for_job_reports_wait_longer_each_time() {
-        use crate::{tabs::NewTab, term::Term};
-        assert_eq!(
-            (1..=7).map(|n| job_retry_delay(n).as_secs()).collect::<Vec<_>>(),
-            [30, 60, 120, 240, 480, 960, 960]
-        );
-        let mut st = AppState::new(Source::Demo, Some(false), Default::default());
-        let new = NewTab { label: "t".into(), color: [0; 3], session: Some("s".into()), account: None };
-        let tab = st.tabs.open(new, Term::empty((8, 4)));
-        let now = Instant::now();
-        for (session, wait) in [("s", 30), ("s", 60), ("s", 120), ("t", 30)] {
-            let t = st.tabs.get_mut(tab).unwrap();
-            t.auto.done = Some(session.into());
-            t.auto.job_retry = JobRetry::JobsMayReport;
-            assert!(st.auto_retry_changed(tab, session, now));
-            assert_eq!(st.auto_job_retry_until(tab), Some(now + Duration::from_secs(wait)), "{session}");
-            assert_eq!(st.auto_retries(tab), 0, "no paid retry is counted");
-        }
-        // Once no job is left to report, the back-off starts afresh.
-        let t = st.tabs.get_mut(tab).unwrap();
-        assert_eq!(t.auto.wait_for_background("t", Background::Clear, true, now), BackgroundGate::Wait);
-        assert_eq!(
-            t.auto.wait_for_background("t", Background::Clear, true, now + JOB_RETRY_MAX),
-            BackgroundGate::Clear
-        );
-        t.auto.done = Some("t".into());
-        t.auto.job_retry = JobRetry::JobsMayReport;
-        assert!(st.auto_retry_changed(tab, "t", now));
-        assert_eq!(st.auto_job_retry_until(tab), Some(now + Duration::from_secs(30)));
-    }
-
-    #[test]
-    fn dropped_summaries_retry_a_bounded_number_of_times_then_ask() {
-        use crate::{tabs::NewTab, term::Term};
-        let mut st = AppState::new(Source::Demo, Some(false), Default::default());
-        let new = NewTab { label: "t".into(), color: [0; 3], session: Some("s".into()), account: None };
-        let tab = st.tabs.open(new, Term::empty((8, 4)));
-        for retry in 1..=AUTO_RETRIES {
-            st.tabs.get_mut(tab).unwrap().auto.done = Some("s".into());
-            assert!(st.auto_retry_changed(tab, "s", Instant::now()), "retry {retry}");
-            let auto = &mut st.tabs.get_mut(tab).unwrap().auto;
-            assert!(auto.done.is_none() && !auto.ask);
-            // Never again at the same context (2026-12-04: three starts in eight minutes).
-            let points = (1_000_000, 250_000);
-            assert!(!auto.regrown("s", 300_000, points), "held at the context it stopped at");
-            assert!(!auto.regrown("s", 319_999, points));
-            assert!(auto.regrown("s", 320_000, points), "watched again once grown");
-        }
-        st.tabs.get_mut(tab).unwrap().auto.done = Some("s".into());
-        assert!(!st.auto_retry_changed(tab, "s", Instant::now()));
-        assert!(st.tabs.get(tab).unwrap().auto.ask, "asks with the dialog from now on");
-        assert!(st.info.as_ref().is_some_and(|i| i.message().contains("kept changing")));
-        // Another session starts counting afresh.
-        st.tabs.get_mut(tab).unwrap().auto = TabAuto { done: Some("t".into()), ..TabAuto::default() };
-        assert!(st.auto_retry_changed(tab, "t", Instant::now()));
-    }
-
-    #[test]
     fn a_manual_handover_blocks_an_automatic_one_without_consuming_its_trigger() {
         use crate::{dialogs::Dialog, tabs::NewTab, term::Term};
         let mut st = AppState::new(Source::Demo, Some(false), Default::default());
@@ -5370,8 +5242,8 @@ ROLLOVER: READY",
         assert!(!matches!(st.dialog, Some(crate::dialogs::Dialog::Compact(_))));
         // A manual handover's stop is not turned into an automatic one.
         assert_eq!(crate::view::chat::rest_blocker("something else"), None);
-        // Each such stop counts against the retries: a tab never at rest asks in the end.
-        for n in 2..=AUTO_RETRIES + 1 {
+        // However often: waiting costs nothing, and the summary is the next try's.
+        for n in 2..=6 {
             let t = st.tabs.get_mut(tab).unwrap();
             t.auto.done = Some(session.clone());
             t.in_place = Some(crate::handover_in_place::InPlace {
@@ -5395,8 +5267,7 @@ ROLLOVER: READY",
                 linked: None,
             });
             st.in_place_failed(tab, reason);
-            let asks = st.tabs.get(tab).unwrap().auto.ask;
-            assert_eq!(asks, n > AUTO_RETRIES, "stop {n}");
+            assert!(!st.tabs.get(tab).unwrap().auto.ask, "stop {n}");
         }
     }
 

@@ -7,10 +7,14 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::io;
 
+mod finished;
 mod focus;
+mod newest;
 mod parts;
 mod storage;
+pub use finished::Finished;
 pub use focus::{FOCUS_MAX, FocusKind, clean_focus};
+pub use newest::{NEWEST_READ, Newest, newest};
 pub use storage::{
     AUTO_PERCENT, AUTO_TOKENS, AutoHandover, ContinueIn, DEFAULT_IDLE_TOKENS, DEFAULT_TOKENS, HandoverMarker,
     HandoverNote, HardPoint, IDLE_TOKENS, Preferences, discard_unopened, export, list, mark_opened, mark_unopened,
@@ -144,6 +148,8 @@ pub struct Handover {
     source_digest: Option<crate::handed_over::SourceDigest>,
     /// The goal Claude Switch keeps for the session (`goal`), which the handover names.
     goal: Option<String>,
+    /// The newest messages word for word ([`newest`]), in place of the last turns' answers.
+    newest: Option<String>,
 }
 
 impl Handover {
@@ -255,6 +261,7 @@ impl Handover {
             basis,
             source_digest,
             goal: None,
+            newest: None,
             parts: None,
             summary_only: false,
             defer_context: false,
@@ -281,6 +288,12 @@ impl Handover {
     /// the goal is set again on the session it continues in.
     pub fn with_goal(mut self, goal: Option<&str>) -> Self {
         self.goal = goal.and_then(crate::goal::clean);
+        self
+    }
+
+    /// With the newest messages of the transcript as they were ([`newest`]).
+    pub fn with_newest(mut self, text: String) -> Self {
+        self.newest = Some(text);
         self
     }
 
@@ -576,9 +589,19 @@ impl Handover {
             let _ = writeln!(out, "### {}\n", time.as_deref().unwrap_or("unknown time"));
             verbatim(&mut out, prompt);
         }
+        if let Some(newest) = &self.newest {
+            out.push_str("\n## Newest messages (as they were; long tool results shortened)\n\n");
+            out.push_str(newest);
+            return out;
+        }
         out.push_str("\n## Last 6 turns (assistant text only)\n\n");
-        for turn in &self.turns[self.turns.len().saturating_sub(6)..] {
-            let answers = turn.answers();
+        let last = &self.turns[self.turns.len().saturating_sub(6)..];
+        // Only the current rollover note: a chat woken often ends every turn with another one.
+        let note = |text: &&str| crate::rollover::marker(text).is_some();
+        let notes: Vec<_> = last.iter().flat_map(Turn::answers).filter(note).collect();
+        let old = &notes[..crate::rollover::current(&notes).start];
+        for turn in last {
+            let answers = turn.answers().filter(|text| !old.iter().any(|o| std::ptr::eq(*o, *text)));
             if answers.clone().next().is_some() {
                 verbatim_parts(&mut out, answers);
             }
