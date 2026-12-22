@@ -28,7 +28,7 @@ pub enum Event {
     Calling,
     /// A model call failed and is made again ([`crate::retry::listen`]).
     Retry(crate::retry::Retry),
-    /// The gateway has too many runs at once: the model call waits this long and is made again.
+    /// The gateway is busy: the model call waits this long and is made again.
     /// `None` once it was taken.
     Busy(Option<std::time::Duration>),
     /// A call that would have asked was declined, where nobody answers (`Config::unattended`).

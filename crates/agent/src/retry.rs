@@ -22,8 +22,8 @@ pub struct Retry {
 
 type Told = Arc<dyn Fn(crate::Event) + Send + Sync>;
 
-/// How long a turn waits for a gateway that has too many runs at once. Its `Retry-After` is always
-/// a second, and a place comes free when another run ends, so the waits grow to half a minute, and
+/// How long a turn waits for a gateway that is busy, with too many runs at once or with an earlier
+/// request of the same session. Its `Retry-After` is always a second, and that ends when a run does, so the waits grow to half a minute, and
 /// there are up to ten minutes of them for one model call.
 const TRIES: usize = 24;
 const LONGEST_WAIT_MS: u64 = 30_000;

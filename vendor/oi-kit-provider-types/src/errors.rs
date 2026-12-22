@@ -85,7 +85,7 @@ impl ProviderError {
     }
 
     /// Claude Switch: the wait the service asks for when it refuses only for a moment, such as a
-    /// gateway with too many runs at once. `Retry-After` tells it from an account out of usage,
+    /// gateway that has too many runs or still answers this session. `Retry-After` tells it from an account out of usage,
     /// whose 429 has the same type and code: only a limit that passes by itself names a short
     /// wait. One that names none, or a longer one, or speaks of a usage limit, is not this.
     pub fn busy(&self) -> Option<Duration> {
