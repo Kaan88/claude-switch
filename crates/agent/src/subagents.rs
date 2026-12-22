@@ -174,6 +174,8 @@ pub struct Subagents {
     step: Mutex<Step>,
     parent: String,
     config: Config,
+    /// Live `(parent_window, subagent_windows)` updated only when the parent session is idle.
+    windows: Mutex<(Option<u64>, std::collections::HashMap<String, u64>)>,
     key_loader: Option<crate::KeyLoader>,
     /// Every key the parent used: kept out of a child's file and of what it shows too.
     used: Arc<Mutex<crate::redact::Redactor>>,
@@ -209,11 +211,13 @@ impl Subagents {
     ) -> Subagents {
         let agents = crate::agents::load(cx, config.claude_home.as_deref());
         let shells = cx.shells.clone();
+        let windows = Mutex::new((config.context_window, config.subagent_windows.clone()));
         Subagents {
             shells,
             step: Mutex::default(),
             parent: parent.to_owned(),
             config,
+            windows,
             key_loader,
             used,
             dir,
@@ -564,13 +568,20 @@ impl Subagents {
         result
     }
 
+    pub(crate) fn set_windows(&self, parent: Option<u64>, subagent_windows: std::collections::HashMap<String, u64>) {
+        *self.windows.lock().unwrap() = (parent, subagent_windows);
+    }
+
+    pub(crate) fn window_for(&self, model: &str) -> Option<u64> {
+        let (parent, subagent_windows) = &*self.windows.lock().unwrap();
+        if model == self.config.model { *parent } else { subagent_windows.get(model).copied() }
+    }
+
     async fn run_child(&self, child: &Child) -> Result<String, String> {
         let woke = &child.woke;
         if child.session.get().is_none() {
             let mut config = self.config.clone();
-            if child.model != config.model {
-                config.context_window = config.subagent_windows.get(&child.model).copied();
-            }
+            config.context_window = self.window_for(&child.model);
             config.model = child.model.clone();
             config.system_prompt = format!("{}{CHILD_PROMPT}", self.config.system_prompt);
             if let Some(agent) = &child.agent {

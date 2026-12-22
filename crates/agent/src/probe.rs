@@ -23,19 +23,33 @@ pub struct Listed {
     pub efforts: Vec<String>,
 }
 
+/// Result of reading an endpoint's model list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelRead {
+    pub models: Vec<Listed>,
+    /// True when the live inventory request failed and static catalogue/definition data was returned.
+    pub fallback: bool,
+}
+
 /// The models the endpoint lists at `/v1/models`, in its order. `config.model` is not used.
 pub fn models(config: &Config) -> Result<Vec<Listed>, String> {
     models_named(config, &[])
 }
 
 pub fn models_named(config: &Config, named: &[String]) -> Result<Vec<Listed>, String> {
+    models_named_checked(config, named).map(|read| read.models)
+}
+
+/// Like [`models_named`], also reporting whether static fallback data was returned after a live
+/// discovery failure.
+pub fn models_named_checked(config: &Config, named: &[String]) -> Result<ModelRead, String> {
     if let Some(choice) = &config.provider {
-        let client = crate::provider::build(config).map_err(|e| clean(config, &e.to_string()))?;
+        let client = crate::providers::build_for_models(config, choice).map_err(|e| clean(config, &e.to_string()))?;
         let preset = crate::providers::find(&choice.id).ok_or("The provider is not known.")?;
-        let listed = crate::runtime::get().block_on(crate::providers::list(&client, preset, config, named));
-        return listed.map_err(|e| clean(config, &e.to_string()));
+        let read = crate::runtime::get().block_on(crate::providers::list(&client, preset, config, named));
+        return read.map_err(|e| clean(config, &e.to_string()));
     }
-    crate::runtime::get().block_on(models_async(config))
+    crate::runtime::get().block_on(models_async(config)).map(|models| ModelRead { models, fallback: false })
 }
 
 pub async fn models_async(config: &Config) -> Result<Vec<Listed>, String> {

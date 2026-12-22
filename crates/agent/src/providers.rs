@@ -21,7 +21,7 @@ use std::sync::LazyLock;
 
 use oi_kit_providers::declarative::{DeclarativeProviderConfig, EnvVarConfig, ProviderEngine};
 
-pub(crate) use client::build;
+pub(crate) use client::{build, build_for_models};
 pub(crate) use models::{list, price, takes_pictures};
 
 /// What a session needs to know of the provider it runs on ([`crate::Config::provider`]).

@@ -459,17 +459,20 @@ fn models_come_from_the_provider_else_from_the_definition() {
     for status in [404, 400] {
         let server = FakeModel::start(vec![]);
         server.set_models(status, json!({"error": "no such thing"}));
-        let models = probe::models(&config(&server, "perplexity", &[], "")).unwrap();
-        assert!(ids(&models).iter().any(|id| id.starts_with("sonar")), "{status}: {models:?}");
+        let read = probe::models_named_checked(&config(&server, "perplexity", &[], ""), &[]).unwrap();
+        assert!(read.fallback, "{status} must report static catalogue fallback");
+        assert!(ids(&read.models).iter().any(|id| id.starts_with("sonar")), "{status}: {:?}", read.models);
     }
     // A wrong key is said, not hidden behind the definition's list.
     let server = FakeModel::start(vec![]);
     server.set_models(401, json!({"error": {"message": format!("bad key {KEY}")}}));
     let why = probe::models(&config(&server, "mistral", &[], "")).unwrap_err();
     assert!(!why.contains(KEY) && why.to_lowercase().contains("authentication"), "{why}");
-    // A definition that says its list is all there is: nothing is asked.
+    // A definition that says its list is all there is: nothing is asked and it is not a fallback.
     let server = FakeModel::start(vec![]);
-    let models = probe::models(&config(&server, "fireworks-ai", &[], "")).unwrap();
+    let read = probe::models_named_checked(&config(&server, "fireworks-ai", &[], ""), &[]).unwrap();
+    assert!(!read.fallback, "static-only provider is not a failed live fallback");
+    let models = read.models;
     assert!(models.len() >= 5 && server.requests().is_empty());
     assert!(models.iter().all(|m| m.window.is_some()), "{models:?}");
 }
