@@ -1076,7 +1076,13 @@ fn outside_rule_rows_for(outside: &[claude_switch_core::config::NativeOutsideRul
         return rows;
     }
     for (i, r) in outside.iter().enumerate().take(SHOWN_OUTSIDE_RULES) {
-        let what = format!("Commands starting with {} (outside sandbox)", r.pattern);
+        // `git push` gets no prefix any more: a rule saved by an earlier version does nothing.
+        let used = claude_switch_agent::rules::Rules::default().add_outside_command(&r.pattern);
+        let what = if used {
+            format!("Commands starting with {} (outside sandbox)", r.pattern)
+        } else {
+            format!("Commands starting with {} (no longer used)", r.pattern)
+        };
         let place = match &r.folder {
             Some(f) => format!("In {f}"),
             None => "In every folder".to_owned(),
@@ -1437,11 +1443,12 @@ pub(super) fn start(st: &mut AppState, i: usize, models: bool) {
             Ok(config) => config,
             Err(why) => return if models { Done::Models(Err(why)) } else { Done::Test(Err(why)) },
         };
-        config.effort = Some(claude_switch_agent::Effort::Low);
         if models {
+            config.effort = Some(claude_switch_agent::Effort::Low);
             let named = e.provider.as_ref().map_or(&[][..], |p| p.typed.as_slice());
             Done::Models(claude_switch_agent::probe::models_named(&config, named))
         } else {
+            // At "Default", as a new tab sends it: an endpoint that refuses that request shows here.
             Done::Test(claude_switch_agent::probe::test(&config))
         }
     });

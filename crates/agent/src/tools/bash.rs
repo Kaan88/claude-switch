@@ -1676,14 +1676,12 @@ mod failure_note_tests {
         rt.block_on(async {
             let dir = tempfile::tempdir().unwrap();
             let main_thread = std::thread::current().id();
-            let ran_on_blocking = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let flag = ran_on_blocking.clone();
+            // Told, not polled: on a loaded computer the worker may start after the deadline.
+            let (ran, ran_on_blocking) = std::sync::mpsc::channel();
 
             // Inject a slow sandbox launcher to prove preparation runs off the runtime thread and obeys deadline.
             let _sb = crate::sandbox::testing::SandboxOverride::ready_with_launcher(move |_sb, cmd| {
-                if std::thread::current().id() != main_thread {
-                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
+                let _ = ran.send(std::thread::current().id() != main_thread);
                 std::thread::sleep(std::time::Duration::from_millis(150));
                 Ok(crate::sandbox::PreparedCommand { command: cmd, launcher_status: None, container_record: None })
             });
@@ -1702,7 +1700,7 @@ mod failure_note_tests {
             .await;
             assert!(matches!(res, Err(super::PrepareError::TimedOut)), "slow prep must time out cleanly");
             assert!(
-                ran_on_blocking.load(std::sync::atomic::Ordering::SeqCst),
+                ran_on_blocking.recv_timeout(std::time::Duration::from_secs(30)).unwrap(),
                 "preparation must execute on a blocking worker thread, not the shared runtime thread"
             );
         });

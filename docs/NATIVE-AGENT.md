@@ -353,10 +353,19 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
 
 ## In the tab
 
-- Effort **Default** is the provider's own default for that model: no effort is sent, and Claude Code's
-  `effortLevel` has no say. Where the endpoint's model list names a `default_effort` (read with **Read
-  models**), the picker shows it, as in **Default (high)**. A Claude model on an OpenAI format is the one
-  exception: it is sent the advertised level, as the gateway otherwise runs it with thinking off.
+- Effort **Default** is the provider's own default for that model; Claude Code's `effortLevel` has no
+  say. Where the endpoint's model list names a `default_effort` (read with **Read models**), the picker
+  shows it, as in **Default (high)**. What is sent, per provider:
+  - an Anthropic endpoint of your own: no effort. A Claude name the catalogue does not know, such as
+    `sonnet[1m]` or `opus`, is also sent adaptive thinking, as the gateway otherwise thinks not at all.
+    A known model is asked for thinking as it takes it; a model that only takes a thinking budget, and
+    any other unknown name, is sent neither.
+  - an OpenAI Chat Completions or Responses endpoint of your own: no effort, except for a Claude model,
+    which the gateway would otherwise run without thinking: the advertised level, else `high`.
+  - a provider from the list: no effort. Claude models that can think adaptively keep doing so.
+  - a level written into a model's name (`o3-low`) is that model's default and is sent. A subagent
+    whose agent file names an effort uses it.
+  **Settings › Test** sends the request a tab on Default would.
 - `/model` and the model picker move the tab to another model or effort once its turn is over.
   A model picked while the tab opens is applied when the session is ready, including after
   **Try again**. The choice takes effect before a new tab sends its handover. A message already
