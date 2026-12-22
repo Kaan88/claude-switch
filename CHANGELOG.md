@@ -12,6 +12,11 @@
 - One approval can cover edits in a whole git worktree or repository. `.git`, `.claude`, `.env` and other protected or private files in it still ask.
 - Approving a script such as `cd <folder>; git add …; git commit …` lists the start of each command and later covers scripts made only of those. Changing into the chat's folder or an approved worktree, or `git -C` into it, needs no approval of its own.
 - Deletions are approved as the exact command only, like pushes. Saved rules for `rm` and `Remove-Item` are switched off, which Switch says once. On Linux and macOS a saved command rule no longer lets the command out of the sandbox; "always run outside the sandbox" does that.
+- Stop in a native tab works at once while Windows is still starting a command, and that command does not run. A command or MCP server whose process never gets started now ends at its time limit and holds up no other tab.
+- Grep and Glob in native tabs stop after two minutes and give what they found, marked as incomplete.
+- When a service does not answer for two minutes or more, the native tab says so with the minutes, also for a subagent.
+- A network folder that does not answer no longer holds up other native chats: the call that needs it ends after two minutes.
+- After an internal error the chat names the place in Switch's code, and a message waiting for the next turn comes back.
 - "Default" effort in native tabs is the provider's own default and no longer follows Claude Code's `effortLevel` setting.
 - A key in a saved goal is hidden even when the first attempt to save fails.
 - Native auto mode adds structured, platform-accurate sandbox refusal reporting (shared across foreground, background, timeout hand-over, and preparation errors without letting untrusted command output recommend widening permissions), extra user-chosen writable build-cache folders in Settings › Native agent, separate "always run outside the sandbox" prefix rules created only from refusal cards (never for shells or interpreters), Switch worktree support under `.claude/worktrees/`, non-blocking bounded process-tree shutdown, and resetting network access when auto mode is switched off. Windows auto mode remains off pending disposable-VM verification.

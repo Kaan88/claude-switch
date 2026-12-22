@@ -2479,7 +2479,16 @@ impl Inner {
     fn activity(&mut self) {
         let activity = if self.status.run == RunState::Running {
             let steps = self.running.clone();
-            Activity { writing: steps.is_empty() && !self.live.is_empty(), steps }
+            let mut waits = vec![(None, self.session.silence())];
+            for child in self.session.children() {
+                if matches!(child.state, SubState::Running)
+                    && let Some(session) = self.session.child(&child.id)
+                {
+                    let name = if child.title.is_empty() { child.kind } else { self.session.mask_text(&child.title) };
+                    waits.push((Some(name), session.silence()));
+                }
+            }
+            Activity { writing: steps.is_empty() && !self.live.is_empty(), steps, waits }
         } else {
             Activity::default()
         };

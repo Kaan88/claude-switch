@@ -548,19 +548,20 @@ impl Subagents {
         let this = self.clone();
         let started = child.clone();
         crate::runtime::get().spawn(async move {
-            let result = panics::caught(this.drive(&child)).await.unwrap_or_else(|_| {
+            let result = panics::caught(this.drive(&child)).await.unwrap_or_else(|fault| {
                 // Its turn may still run, with nobody left to read it.
                 if let Some(session) = child.session.get() {
                     let _ = panics::caught_now(|| session.stop());
                 }
-                Err(FAULT.into())
+                Err(fault.told(FAULT))
             });
             let clean = |text: String| {
                 panics::point(&child.id, "mask");
                 this.used.held().text(&text).into_owned()
             };
             // Without its words when they could not be masked.
-            let result = panics::caught_now(|| result.map(clean).map_err(clean)).unwrap_or_else(|_| Err(FAULT.into()));
+            let result =
+                panics::caught_now(|| result.map(clean).map_err(clean)).unwrap_or_else(|fault| Err(fault.told(FAULT)));
             // Publishing the ending briefly borrows the parent (and its writer).
             // Finish that callback before a reader sees the child as stopped
             // and can close and immediately reopen the session.

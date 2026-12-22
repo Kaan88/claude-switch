@@ -835,7 +835,8 @@ impl Background {
                 && gate.as_deref() == Some(&false)
                 && let Some(s) = &shells
             {
-                let _ = crate::panics::caught_now(|| s.save(self));
+                // Stop and close wait on `sealed`, as at the end of `finish_inner`.
+                let _ = crate::panics::caught_now(|| super::capture_budget::hurried(|| s.save(self)));
             }
             *self.published_end.held() = true;
         }
@@ -1046,8 +1047,7 @@ fn pipe_drained(done: &std::sync::mpsc::Receiver<()>, arrived: &AtomicU64, idle:
     }
 }
 
-/// Unified pre-launch gate checked right before process creation (`Tree::spawn`) with nothing
-/// blocking in between: enforces session close/seal, Stop cancellation and stop-epoch changes,
+/// Unified pre-launch gate, checked before a process is made and again before it runs: enforces session close/seal, Stop cancellation and stop-epoch changes,
 /// staged-undone child launches, and B6 effective-policy revalidation in one place.
 pub(crate) struct LaunchGate<'a> {
     cx: &'a Context,
@@ -1055,6 +1055,8 @@ pub(crate) struct LaunchGate<'a> {
     cancel: Option<&'a CancellationToken>,
     grant: Option<(&'a super::BashExecutionGrant, &'a JsonObject)>,
     undone_launch: Option<&'a str>,
+    /// When the command's own time is over, its start included.
+    until: Option<Instant>,
 }
 
 impl<'a> LaunchGate<'a> {
@@ -1065,11 +1067,22 @@ impl<'a> LaunchGate<'a> {
         grant: Option<(&'a super::BashExecutionGrant, &'a JsonObject)>,
         undone_launch: Option<&'a str>,
     ) -> Self {
-        Self { cx, spawn_epoch, cancel, grant, undone_launch }
+        Self { cx, spawn_epoch, cancel, grant, undone_launch, until: None }
+    }
+
+    pub(crate) fn until(self, until: Instant) -> Self {
+        Self { until: Some(until), ..self }
     }
 
     fn with_undone_launch<'b>(&'b self, undone_launch: Option<&'b str>) -> LaunchGate<'b> {
-        LaunchGate { cx: self.cx, spawn_epoch: self.spawn_epoch, cancel: self.cancel, grant: self.grant, undone_launch }
+        LaunchGate {
+            cx: self.cx,
+            spawn_epoch: self.spawn_epoch,
+            cancel: self.cancel,
+            grant: self.grant,
+            undone_launch,
+            until: self.until,
+        }
     }
 
     fn check_lifecycle(&self) -> Result<(), String> {
@@ -1093,12 +1106,41 @@ impl<'a> LaunchGate<'a> {
         self.check_lifecycle()?;
         if let Some((grant, input)) = self.grant {
             self.cx.recheck_bash_execution(grant, input)?;
-            // Re-check pure-memory lifecycle state after policy validation so nothing blocking
-            // sits between this check and `Tree::spawn`.
+            // Re-check pure-memory lifecycle state after policy validation, which may take a while.
             self.check_lifecycle()?;
         }
         Ok(())
     }
+}
+
+/// How often a command that is being started looks whether it was stopped.
+const START_LOOK: Duration = Duration::from_millis(10);
+
+/// Makes the process apart from this thread, checks the gate again and lets it run. Stop, a close
+/// and the command's time limit are heard while the system still makes it: it is ended then, once
+/// it is there, without having run.
+fn started(cmd: Command, sandboxed: bool, gate: &LaunchGate<'_>) -> Result<tree::Tree, String> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let failed = |e: std::io::Error| format!("Cannot start the shell: {e}");
+    let (made, arrives) = std::sync::mpsc::channel();
+    bash::create_apart(cmd, sandboxed, move |created| {
+        let _ = made.send(created);
+    })
+    .map_err(failed)?;
+    let created = loop {
+        match arrives.recv_timeout(START_LOOK) {
+            Ok(created) => break created.map_err(failed)?,
+            Err(RecvTimeoutError::Disconnected) => return Err("Cannot start the shell: its start failed.".into()),
+            Err(RecvTimeoutError::Timeout) => {
+                gate.check_lifecycle()?;
+                if gate.until.is_some_and(|until| Instant::now() >= until) {
+                    return Err("The system did not start the command within its time limit; it did not run.".into());
+                }
+            }
+        }
+    };
+    gate.check()?;
+    created.resume().map(|(tree, _)| tree).map_err(failed)
 }
 
 /// Starts `command`, not listed yet. `call` is the tool call's id.
@@ -1129,19 +1171,13 @@ pub(crate) fn spawn(
         }
     };
     cmd.stdout(writer).stderr(writer2);
-    // Single unified pre-launch check right before `Tree::spawn` (after `Capture::new` and pipes):
-    // nothing between this check and process creation can block.
-    if let Err(err) = gate.check() {
-        capture.discard();
-        drop(sandbox_run);
-        return Err(err);
-    }
     // Takes the command, and with it the pipe's write ends: only the child holds them now.
-    let (tree, _) = match tree::Tree::spawn(cmd, sandboxed) {
-        Ok(spawned) => spawned,
-        Err(e) => {
+    let tree = match off_runtime(|| gate.check().and_then(|()| started(cmd, sandboxed, gate))) {
+        Ok(tree) => tree,
+        Err(err) => {
             capture.discard();
-            return Err(format!("Cannot start the shell: {e}"));
+            drop(sandbox_run);
+            return Err(err);
         }
     };
     let title = description.map(str::trim).filter(|d| !d.is_empty()).unwrap_or(command).to_owned();
@@ -1983,7 +2019,7 @@ impl Shells {
             let answered = crate::panics::caught(answer).await;
             work.publishing(&shells, || {
                 crate::panics::point(&session, "call end");
-                let (text, is_error) = answered.unwrap_or_else(|_| (crate::panics::CALL.into(), true));
+                let (text, is_error) = answered.unwrap_or_else(|fault| (fault.told(crate::panics::CALL), true));
                 work.collect(text.as_bytes());
                 work.finish(Ending::Exit(i32::from(is_error)), &shells);
             });
@@ -3258,6 +3294,67 @@ mod tests {
         assert!(!text.contains(secret_val), "reopened command output must keep secrets masked: {text}");
         reopened.close();
         wait_closing(Duration::from_secs(5));
+    }
+
+    /// Runs `command` with its process made and then held back until the result is there, and gives
+    /// the result, how long it took and whether the command ran in the end.
+    fn while_it_is_made(timeout_ms: u64, stop: bool) -> (Output, Duration, bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let command = match cfg!(windows) {
+            true => format!("Set-Content -Path '{}' -Value 'ran'", marker.display()),
+            false => format!("sleep 1; touch '{}'", marker.display()),
+        };
+        let mut cx = Context::new(dir.path().to_path_buf());
+        cx.capture_root = Some(Capture::prepare_test_root(&dir.path().join("cap")));
+        let (made, is_made) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        bash::HOLD.set(Some(Arc::new(move || {
+            let _ = made.send(());
+            let _ = held.held().recv();
+        })));
+        let cancel = CancellationToken::new();
+        let stopping = cancel.clone();
+        let stopper = std::thread::spawn(move || {
+            is_made.recv().unwrap();
+            if stop {
+                stopping.cancel();
+            }
+        });
+        let input = json!({"command": command, "timeout": timeout_ms});
+        let started = Instant::now();
+        let result = crate::runtime::get().block_on(bash::run_in_step(
+            &cx,
+            "held",
+            input.as_object().unwrap(),
+            &[],
+            None,
+            Some(&cancel),
+        ));
+        let took = started.elapsed();
+        bash::HOLD.set(None);
+        stopper.join().unwrap();
+        // The process comes late: it must not run.
+        drop(release);
+        std::thread::sleep(Duration::from_millis(1500));
+        (result, took, marker.exists())
+    }
+
+    /// The system can take long over making a process: Stop is heard meanwhile, and the process that
+    /// comes later is ended without having run.
+    #[test]
+    fn stop_while_a_process_is_made_is_heard_and_the_late_process_does_not_run() {
+        let (result, _, ran) = while_it_is_made(600_000, true);
+        assert_eq!(result.unwrap_err(), "The command was stopped.");
+        assert!(!ran, "a stopped command ran");
+    }
+
+    #[test]
+    fn a_process_that_is_not_made_in_time_ends_the_call() {
+        let (result, took, ran) = while_it_is_made(1_000, false);
+        assert!(result.unwrap_err().contains("did not start the command within its time limit"));
+        assert!(took >= Duration::from_secs(1) && !ran, "{took:?}");
     }
 
     #[test]

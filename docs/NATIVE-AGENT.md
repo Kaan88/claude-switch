@@ -220,6 +220,13 @@ skills, and the tools of the tab's MCP servers.
 - **Commands run unattended.** Input is closed, PowerShell is noninteractive, and common pager,
   editor, Git and SSH credential prompts are disabled. Pass required input as arguments or through
   an explicit pipe or redirection.
+- **Nothing waits for ever.** A process is made apart from the turn. Stop, or the command's time
+  limit, is heard meanwhile; on Windows a process that comes late is ended before it runs, elsewhere
+  as soon as it is there. MCP servers have 30 seconds to start. Grep and Glob give what they found
+  after two minutes and say that it is incomplete. Checks of a call's folder have two minutes, so a
+  dead network drive ends that call only. When the service gives nothing for two minutes, the working
+  row says "No answer for N minutes", with the subagent's name if it is one; the retry limits are
+  unchanged. A fault in Switch ends the work and says in which source file and line it was.
 - **Long command output** shows the start and end, up to 50 KiB or 2,000 lines. Read can open the user-only
   cache log for seven days. At 200 MB per command, the log keeps the first and latest output
   and reports dropped bytes. Shell logs and background archives share one 2 GB user cache.

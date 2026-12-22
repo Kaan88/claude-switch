@@ -788,6 +788,9 @@ pub struct Activity {
     /// Nothing runs and the model writes its answer (the text shows it); otherwise, with no
     /// steps, the model thinks.
     pub writing: bool,
+    /// The model calls of a native tab and its subagents, each with the subagent's name: one that
+    /// is not answered for minutes is said.
+    pub waits: Vec<(Option<String>, claude_switch_agent::session::Silence)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

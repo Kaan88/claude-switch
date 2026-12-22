@@ -10,6 +10,7 @@ use oi_kit_agent::tool_approval::{ApprovalDecision, ToolApproval};
 use oi_kit_provider_types::conversation::Conversation;
 use oi_kit_provider_types::conversation::message::{ActionRequiredData, MessageContent, ToolRequest};
 
+use crate::bash_approval::{Ready, Scope};
 use crate::command_safety::Shell;
 use crate::panics::{Held as _, Mutex};
 use crate::store::Loaded;
@@ -87,105 +88,137 @@ impl ToolApproval<Loaded> for Policy {
         }
         let mut decisions = Vec::with_capacity(requests.len());
         for r in requests {
-            if self.unattended.is_none()
-                && let (Some(cx), Ok(call)) = (&self.own, &r.tool_call)
-                && let Some(reason) = cx.refuses_own_folder(&call.name, call.arguments.as_ref())
-            {
-                decisions.push(ApprovalDecision::Deny { reason });
-                continue;
-            }
-            let decision = match &r.tool_call {
-                Ok(call) if self.quiet.iter().any(|q| *q == call.name) => ApprovalDecision::Allow,
-                Ok(call) if matches!(call.name.as_ref(), "Read" | "Grep" | "Glob") => {
-                    let input = serde_json::Value::Object(call.arguments.clone().unwrap_or_default());
-                    let reason = self.rules.read().unwrap().ask_reason(&self.cwd, Shell::here(), &call.name, &input);
-                    if reason.is_some() {
-                        self.set_reason(&r.id, reason);
-                        self.ask(&r.id, &call.name, input)
-                    } else {
-                        self.set_reason(&r.id, None);
-                        ApprovalDecision::Allow
-                    }
-                }
-                Ok(call) if ASKING.contains(&call.name.as_ref()) || call.name.starts_with(crate::mcp::PREFIX) => {
-                    let input = serde_json::Value::Object(call.arguments.clone().unwrap_or_default());
-                    // B7: snapshot rules briefly and drop the shared lock BEFORE any filesystem walk.
-                    let (rules, rev) = {
-                        let guard = self.rules.read().unwrap();
-                        (guard.clone(), self.rules.revision())
-                    };
-                    let project_ready = if rules.auto && call.name == bash::NAME && !bash::outside(&input) {
-                        let cwd = self.cwd.clone();
-                        tokio::task::spawn_blocking(move || crate::rules::project_ready_for_auto(&cwd))
-                            .await
-                            .unwrap_or(false)
-                    } else {
-                        true
-                    };
-                    let (allowed, reason) = rules.decide_call_with_project_ready(
-                        &self.cwd,
-                        Shell::here(),
-                        &call.name,
-                        &input,
-                        self.servers.iter().map(|(s, fp)| (s.as_str(), fp.as_str())),
-                        project_ready,
-                    );
-                    if call.name == bash::NAME {
-                        let scope = match crate::bash_approval::Scope::new_at(&self.cwd, &rules, rev, &input) {
-                            Ok(scope) => scope,
-                            Err(reason) => {
-                                decisions.push(ApprovalDecision::Deny { reason });
-                                continue;
-                            }
-                        };
-                        let session = self.bash.held().session.held().clone();
-                        let remembered =
-                            !allowed && rules.auto && self.unattended.is_none() && session.covers(&scope, &rules);
-                        let mut approvals = self.bash.held();
-                        if let Some(cx) = &self.own {
-                            crate::panics::point(cx.session_id(), "approvals held");
-                        }
-                        approvals.ready.remove(&r.id);
-                        approvals.waiting.remove(&r.id);
-                        if scope.is_outside_in_auto() && approvals.declined_outside.contains(&scope.key()) {
-                            decisions.push(ApprovalDecision::Deny {
-                                reason: "The user already declined running this command outside the sandbox in this \
-                                         turn. Do not ask again; continue without it or explain what could not be \
-                                         done."
-                                    .to_owned(),
-                            });
-                            continue;
-                        }
-                        if allowed {
-                            approvals.ready.insert(r.id.clone(), crate::bash_approval::Ready::ByRule(scope));
-                            self.set_reason(&r.id, None);
-                            decisions.push(ApprovalDecision::Allow);
-                            continue;
-                        }
-                        if remembered {
-                            approvals.ready.insert(r.id.clone(), crate::bash_approval::Ready::ByAnswer(scope));
-                            self.set_reason(&r.id, None);
-                            decisions.push(ApprovalDecision::Allow);
-                            continue;
-                        }
-                        if self.unattended.is_none() {
-                            approvals.waiting.insert(r.id.clone(), scope);
-                        }
-                    }
-                    if allowed {
-                        self.folder_calls.lock().unwrap().insert(r.id.clone());
-                        self.set_reason(&r.id, None);
-                        ApprovalDecision::Allow
-                    } else {
-                        self.set_reason(&r.id, reason);
-                        self.ask(&r.id, &call.name, input)
-                    }
-                }
-                _ => ApprovalDecision::Allow,
-            };
-            decisions.push(decision);
+            decisions.push(match &r.tool_call {
+                Ok(call) => self.decide(&r.id, call).await,
+                Err(_) => ApprovalDecision::Allow,
+            });
         }
         Ok(decisions)
+    }
+}
+
+/// What a look at the disk finds out about one call.
+struct Found {
+    /// It names Switch's own folder: refused whatever the rules say.
+    own: Option<String>,
+    allowed: bool,
+    reason: Option<String>,
+    /// For a command: what it would run with.
+    scope: Option<Result<Scope, String>>,
+    /// The user allowed this command for the session.
+    remembered: bool,
+}
+
+impl Policy {
+    async fn decide(&self, id: &str, call: &rmcp::model::CallToolRequestParams) -> ApprovalDecision {
+        let name = call.name.to_string();
+        let reads = matches!(name.as_str(), "Read" | "Grep" | "Glob");
+        let quiet = self.quiet.contains(&name);
+        let asks = ASKING.contains(&name.as_str()) || name.starts_with(crate::mcp::PREFIX);
+        if !reads && !asks {
+            return ApprovalDecision::Allow;
+        }
+        let input = serde_json::Value::Object(call.arguments.clone().unwrap_or_default());
+        let found = {
+            // B7: the rules and approvals are copied, so no lock is held while the disk is looked at,
+            // and that is done off the workers: the window writes to the rules, and a network folder
+            // may not answer.
+            let (rules, rev) = {
+                let guard = self.rules.read().unwrap();
+                (guard.clone(), self.rules.revision())
+            };
+            let session = self.bash.held().session.held().clone();
+            let (cwd, servers, attended) = (self.cwd.clone(), self.servers.clone(), self.unattended.is_none());
+            let own = self.own.clone().filter(|_| attended);
+            let (name, call, input) = (name.clone(), call.clone(), input.clone());
+            crate::runtime::on_disk(move || {
+                let mut found = Found { own: None, allowed: true, reason: None, scope: None, remembered: false };
+                found.own = own.and_then(|cx| cx.refuses_own_folder(&name, call.arguments.as_ref()));
+                if found.own.is_some() || quiet {
+                    return found;
+                }
+                if reads {
+                    found.reason = rules.ask_reason(&cwd, Shell::here(), &name, &input);
+                    found.allowed = found.reason.is_none();
+                    return found;
+                }
+                let command = name == bash::NAME;
+                let project_ready =
+                    !(rules.auto && command && !bash::outside(&input)) || crate::rules::project_ready_for_auto(&cwd);
+                (found.allowed, found.reason) = rules.decide_call_with_project_ready(
+                    &cwd,
+                    Shell::here(),
+                    &name,
+                    &input,
+                    servers.iter().map(|(s, fp)| (s.as_str(), fp.as_str())),
+                    project_ready,
+                );
+                if command {
+                    let scope = Scope::new_at(&cwd, &rules, rev, &input);
+                    found.remembered = !found.allowed
+                        && rules.auto
+                        && attended
+                        && scope.as_ref().is_ok_and(|scope| session.covers(scope, &rules));
+                    found.scope = Some(scope);
+                }
+                found
+            })
+            .await
+        };
+        let found = match found {
+            Ok(found) => found,
+            Err(reason) => return ApprovalDecision::Deny { reason },
+        };
+        if let Some(reason) = found.own {
+            return ApprovalDecision::Deny { reason };
+        }
+        if quiet {
+            return ApprovalDecision::Allow;
+        }
+        let Some(scope) = found.scope else {
+            self.set_reason(id, found.reason);
+            if !found.allowed {
+                return self.ask(id, &name, input);
+            }
+            if !reads {
+                self.folder_calls.lock().unwrap().insert(id.to_owned());
+            }
+            return ApprovalDecision::Allow;
+        };
+        let scope = match scope {
+            Ok(scope) => scope,
+            Err(reason) => return ApprovalDecision::Deny { reason },
+        };
+        {
+            let mut approvals = self.bash.held();
+            if let Some(cx) = &self.own {
+                crate::panics::point(cx.session_id(), "approvals held");
+            }
+            approvals.ready.remove(id);
+            approvals.waiting.remove(id);
+            if scope.is_outside_in_auto() && approvals.declined_outside.contains(&scope.key()) {
+                return ApprovalDecision::Deny {
+                    reason: "The user already declined running this command outside the sandbox in this turn. Do not \
+                             ask again; continue without it or explain what could not be done."
+                        .to_owned(),
+                };
+            }
+            let ready = match (found.allowed, found.remembered) {
+                (true, _) => Some(Ready::ByRule(scope.clone())),
+                (_, true) => Some(Ready::ByAnswer(scope.clone())),
+                _ => None,
+            };
+            if let Some(ready) = ready {
+                approvals.ready.insert(id.to_owned(), ready);
+                self.set_reason(id, None);
+                return ApprovalDecision::Allow;
+            }
+            if self.unattended.is_none() {
+                approvals.waiting.insert(id.to_owned(), scope);
+            }
+        }
+        self.set_reason(id, found.reason);
+        self.ask(id, &name, input)
     }
 }
 

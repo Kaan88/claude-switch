@@ -374,6 +374,9 @@ struct State {
     cancel: Option<CancellationToken>,
     idle_summary: CancellationToken,
     queue: VecDeque<Submission>,
+    /// The message taken from `queue` for the next turn, until that turn has it: it comes back if a
+    /// fault falls in between.
+    next: Option<event::Unsent>,
     /// Calls waiting for the user's answer; the turn goes on when every one is answered.
     asking: Vec<String>,
     /// When a card gives up waiting (`Config::answer_within`), by call. A card reopened from the
@@ -537,6 +540,38 @@ struct Stream {
     /// the conversation holds them all.
     ids: Vec<String>,
     turn: Option<tokio::sync::mpsc::UnboundedReceiver<AgentEvent>>,
+    silence: Silence,
+}
+
+/// How long the service has not answered the model call under way, read when it is shown. Two are
+/// equal when they are of one session.
+#[derive(Clone, Default)]
+pub struct Silence(Arc<Mutex<Option<std::time::Instant>>>);
+
+impl Silence {
+    /// Since when nothing came. `None`: no model call is under way.
+    pub fn since(&self) -> Option<std::time::Instant> {
+        *self.0.lock().unwrap()
+    }
+
+    #[doc(hidden)]
+    pub fn set(&self, since: Option<std::time::Instant>) {
+        *self.0.lock().unwrap() = since;
+    }
+}
+
+impl PartialEq for Silence {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Silence {}
+
+impl std::fmt::Debug for Silence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "silent since {:?}", self.since())
+    }
 }
 
 /// Missing messages at one Idle boundary, before the next queued prompt.
@@ -548,6 +583,13 @@ pub struct TurnLoss {
 impl Stream {
     fn streamed(&mut self, e: AgentEvent) {
         if let AgentEvent::Message(m) = e {
+            // The arguments of a call come whole at its end, and tools run after it.
+            let calls = m.content.iter().any(|c| matches!(c, MessageContent::ToolRequest(_)));
+            if calls {
+                self.silence.set(None);
+            } else if m.role == rmcp::model::Role::Assistant && self.silence.since().is_some() {
+                self.silence.set(Some(std::time::Instant::now()));
+            }
             if let Some(id) = &m.id
                 && self.ids.last().is_none_or(|last| last != id)
             {
@@ -590,6 +632,8 @@ struct Events {
     parts: Arc<crate::compaction::Progress>,
     /// Model calls of the running turn whose usage came as zeros, since the last real count.
     uncounted: Arc<std::sync::atomic::AtomicU32>,
+    /// The same as the queue's.
+    silence: Silence,
 }
 
 fn has_pending_ask(events: &[Event], id: &str) -> bool {
@@ -699,6 +743,7 @@ impl Budget {
             anyhow::bail!(why);
         }
         crate::retry::new_call();
+        self.events.silence.set(Some(std::time::Instant::now()));
         self.events.push([Event::Calling]);
         Ok(())
     }
@@ -1118,9 +1163,11 @@ impl Session {
             None => Arc::new(std::sync::Mutex::new(crate::redact::Redactor::new(&config.api_key))),
         };
         calls.credentials.join(&used);
+        let silence = Silence::default();
         let events = Events {
             calls: calls.clone(),
-            queue: Arc::default(),
+            queue: Arc::new(Mutex::new(Stream { silence: silence.clone(), ..Stream::default() })),
+            silence,
             wake,
             steering: Arc::default(),
             uncounted: Arc::default(),
@@ -1798,6 +1845,7 @@ impl Session {
             running,              // waited for: checked below
             cancel: _,            // dropped: no turn is running
             idle_summary: _,      // waited for: window waits while live.writing()
+            next: _,              // none: no turn is running or about to
             queue: _,             // dropped: no turn is running / empty at rest
             asking,               // waited for: checked below
             deadlines: _,         // dropped: no call is asking
@@ -1955,6 +2003,11 @@ impl Session {
             .subagents
             .as_ref()
             .is_some_and(|s| s.finish_card(child, call, |session| session.allow_pending_by_rule(call)))
+    }
+
+    /// How long the service has not answered the model call under way.
+    pub fn silence(&self) -> Silence {
+        self.inner.events.silence.clone()
     }
 
     /// How many subagents may run at once.
@@ -3300,8 +3353,8 @@ impl Inner {
                         inner.run(cancel).await;
                     }
                 }
-                Err(_) => {
-                    inner.abandon_if(None, |state| !state.running && state.asking.is_empty() && !state.closed);
+                Err(fault) => {
+                    inner.abandon_if(None, &fault, |state| !state.running && state.asking.is_empty() && !state.closed);
                 }
             }
         });
@@ -3419,21 +3472,21 @@ impl Inner {
     /// The turn that `cancel` stops, and those that wait behind it. However it goes, the session does
     /// not stay running.
     async fn run(self: Arc<Self>, cancel: CancellationToken) {
-        if panics::caught(self.turns(cancel)).await.is_err() {
-            self.abandon(None);
+        if let Err(fault) = panics::caught(self.turns(cancel)).await {
+            self.abandon(None, &fault);
         }
     }
 
     /// A panic ended the turn's task outside the turn itself: settles what the task would have. The
     /// messages that wait come back, `lost` with them unless it is in the conversation.
-    fn abandon(&self, lost: Option<event::Unsent>) {
-        self.abandon_if(lost, |_| true);
+    fn abandon(&self, lost: Option<event::Unsent>, fault: &panics::Panicked) {
+        self.abandon_if(lost, fault, |_| true);
     }
 
     /// [`Self::abandon`] for work beside the turn, when `ours` says that no turn of another's runs.
     /// Asked and settled under one lock: a message sent meanwhile starts its turn before or after,
     /// and that turn is not taken for the one that ended.
-    fn abandon_if(&self, lost: Option<event::Unsent>, ours: impl FnOnce(&State) -> bool) {
+    fn abandon_if(&self, lost: Option<event::Unsent>, fault: &panics::Panicked, ours: impl FnOnce(&State) -> bool) {
         let mut state = self.state.lock().unwrap();
         if !ours(&state) {
             return;
@@ -3447,8 +3500,9 @@ impl Inner {
         if !taken.is_empty() {
             self.events.queue(Event::Unsent(taken));
         }
-        let lost = lost.filter(|message| !self.store.has_submission(&message.id));
-        let end = End::Failed { kind: event::Failure::Other, message: panics::TURN.into() };
+        let next = state.next.take();
+        let lost = lost.or(next).filter(|message| !self.store.has_submission(&message.id));
+        let end = End::Failed { kind: event::Failure::Other, message: fault.told(panics::TURN) };
         self.finish_held(&mut state, end, lost);
         drop(state);
         self.events.wake();
@@ -3471,9 +3525,12 @@ impl Inner {
     async fn begin(&self, submission: Option<Submission>) -> bool {
         let lost = submission.as_ref().map(|s| event::Unsent { id: s.id.clone(), text: s.prompt.text.clone() });
         match panics::caught(self.enter(submission)).await {
-            Ok(entered) => entered,
-            Err(_) => {
-                self.abandon(lost);
+            Ok(entered) => {
+                self.state.lock().unwrap().next = None;
+                entered
+            }
+            Err(fault) => {
+                self.abandon(lost, &fault);
                 false
             }
         }
@@ -3519,6 +3576,7 @@ impl Inner {
                 let next = match state.queue.pop_front() {
                     Some(text) if !cancel.is_cancelled() => {
                         state.quiet = false;
+                        state.next = Some(event::Unsent { id: text.id.clone(), text: text.prompt.text.clone() });
                         Some(Next::Prompt(text))
                     }
                     None if self.may_wake(&state) => Some(Next::News),
@@ -3540,6 +3598,7 @@ impl Inner {
                 }
                 next
             };
+            panics::point(&self.id, "next");
             self.events.wake();
             let prompt = match next {
                 Some(Next::Prompt(prompt)) => Some(prompt),
@@ -3684,7 +3743,8 @@ impl Inner {
         // The date and the branch may have changed while the turn ran, as long as it ran: told
         // again after the message, where a message that starts a turn has its note.
         let (store, cwd) = (self.store.clone(), self.config.cwd.clone());
-        let note: crate::steer::Note = Arc::new(move || crate::prompt::fresh_note(&store.snapshot(), &cwd));
+        let note: crate::steer::Note =
+            Arc::new(move || crate::runtime::waiting(|| crate::prompt::fresh_note(&store.snapshot(), &cwd)));
         let steps: Vec<Step<'static, Loaded, crate::store::Effect>> = vec![
             Step::Operation(Arc::new(ExitOnErrorOperation)),
             Step::Operation(Arc::new(approval)),
@@ -3730,13 +3790,17 @@ impl Inner {
             retried.push([Event::Retry(r)]);
         });
         let ran = panics::caught(crate::retry::telling(retried, machine.run(&self.store, &self.id, &emit))).await;
+        self.events.silence.set(None);
         drop(emit);
         drop(machine);
         self.events.parts.finish(&cancel).await;
         let _ = forward.await;
-        let Ok((result, reset)) = ran else {
-            self.settle_calls();
-            return Some(End::Failed { kind: event::Failure::Other, message: panics::TURN.into() });
+        let (result, reset) = match ran {
+            Ok(ran) => ran,
+            Err(fault) => {
+                self.settle_calls();
+                return Some(End::Failed { kind: event::Failure::Other, message: fault.told(panics::TURN) });
+            }
         };
 
         // Stopped only when nothing is left to want: an answer that could not be saved is a
