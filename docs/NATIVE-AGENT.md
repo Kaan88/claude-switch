@@ -389,6 +389,8 @@ Use **Pause**, **Edit goal…** or **Clear goal** above the toolbar or in the ta
 
 ## Usage limits
 
+A busy gateway is not a usage limit: it has too many runs at once, or still answers an earlier request of the same conversation (`session_busy`). It refuses with a 429 that names a short `Retry-After` (up to a minute), and Switch waits and makes the same model call again, for the chat, for subagents and for a summary in the middle of a turn: the waits grow from one second to half a minute, never shorter than the `Retry-After`, up to ten minutes in all. A line under the message box says so, and Stop ends the wait. A 429 without `Retry-After`, or one that speaks of a usage limit, quota or credit, counts as an account out of usage. A refusal with `x-should-retry: false`, such as the gateway's 409 and 400, is shown at once and not sent again (two exceptions, both for older gateways: "Through claude-workers' gateway"). An automatic summary refused so waits until the conversation has changed.
+
 After a usage limit, **Try again** continues the interrupted task. When the provider gives a reset time and Switch can identify the account, **Continue at HH:MM** schedules one continuation at that local time. The notice uses the provider’s time zone when given and local time otherwise. It shows the local date for another day. Past or unknown reset times and waits longer than eight days leave only Try again. Nothing is scheduled until you choose it. **Cancel**, Stop, sending a message or changing models cancels it. A repeated limit needs a new choice. A paused goal stays paused.
 
 The saved tab carries the choice across a restart. If the tab is more than 30 minutes late, it waits for you to choose **Try again**. Reopening a conversation separately does not schedule anything. Switch checks the session, last failed turn, folder, endpoint, model and sign-in or API key again. A changed credential invalidates the choice. Anonymous endpoints offer only **Try again**. For gateways, Switch can identify the gateway credential only. A gateway must keep that credential tied to the same upstream account.
@@ -647,23 +649,48 @@ a summary to its own model.
 
 ## Through claude-workers' gateway
 
-Each native conversation sends a `model-gateway-session` header, so the gateway can keep one
+Each native conversation on Messages or Chat Completions sends a `model-gateway-session` header (the gateway refuses it on Responses), so the gateway can keep one
 Claude process, and its cache, per conversation. A summary or handover changes the history sent to the model, so
 it starts that process again.
 
-Since claude-workers 0.8.5 the header also continues Antigravity conversations, for 30 idle minutes by
-default, without a process waiting between turns. The gateway continues one only when the history sent
-back matches exactly. **Measured 2026-12-22 with `gemini-helium`: native tabs do not get this yet.** The
-model's answers end in a line break, oi-kit removes it before sending the history back
-(`trim_assistant_text_whitespace`), and the gateway then starts again from the whole history:
+The gateway holds a run open while a tool works, and after Stop for up to half an hour. A request that
+holds that call's result but comes from another conversation, API format or kind of model is refused
+(409 `tool_results_scope_mismatch`). So Switch sends the calls that are only history for a request
+under other names (nine letters and digits, the call and its result alike; `provider/call_ids.rs`):
+those made on another connection or model, the last round a fork took over, and the last round before a
+side question. The rounds before keep their names, so the start of a side question comes from the
+conversation's cache. The saved conversation keeps the names the model gave, and going back to the first
+model uses them again.
+Providers from the list are sent the original names. claude-workers up to 0.8.6 ends the stopped run only
+for a request that names its call. When it refuses the new names after a change of model on the same
+connection, Switch therefore asks once more with the original ones. Those versions still refuse the first
+message after stopping in a tool, asking another API format or an Antigravity model and coming back,
+until that run times out; pull request 69 ends the old run instead.
 
-- Between turns, nothing was cached. The same requests with the line break kept read 82 to 92 % from the
-  cache in three of four follow-up turns; the fourth reported none.
-- Within a turn, a tool call with text before it also ends the waiting process, so each step is sent
-  again in full. Calls without text continue normally.
+A session answers one request at a time. A message ends the summary that is being written beside the
+conversation, automatic or asked for with `/compact`, since it could not be used any more. The gateway can
+take a moment to notice that a request was given up, by this or by Stop. Pull request 69 then answers 429
+`session_busy`, which Switch waits for. Versions up to 0.8.6 answer 409 with `x-should-retry: false`, so
+for 15 seconds after giving a request up Switch tries that one refusal again, up to three times.
+
+Each summary in the middle of a turn starts two new processes, one for the summary and one to go on
+from it. Both are read almost uncached; the calls after it use the cache again. **Measured 2026-12-22**
+with Claude Code 2.1.354, Haiku 5.5 and pull request 69's gateway (`0fb2535`), in a turn of eight files
+with a window of 24,000 and three summaries: requests of 9,700 to 11,800 tokens became 7,400 to 8,900,
+about 1,600 of them cached, and the next user message had 12,400 of 12,500 cached. The turn's usage
+added up to 122,000 input tokens. That is what it cost, not the context, which was about 12,400: the
+window shows the newest call's size. claude-workers 0.8.5 went through the same trial.
+
+Since claude-workers 0.8.5 the header also continues Antigravity conversations, for 30 idle minutes by
+default, without a process waiting between turns. 0.8.5 itself started again from the whole history for
+native tabs, because oi-kit removes the line break at the end of an answer (`trim_assistant_text_whitespace`)
+and the gateway compared exactly; 0.8.6 and later allow for it. **Measured 2026-12-22** on the same gateway
+with `gemini-helium` and `gemini-4-carbon`: 82 to 86 % of each follow-up turn came from the cache, and
+calls with text before them went on in the same run. Codex models were not measured.
+
 - `agy` cuts a very long message (seen with a request of about 320 KB: `<truncated 126462 bytes>`).
   A fresh start sends the whole history as one message, so in a long conversation the newest messages,
-  the question included, can be lost.
+  the question included, can be lost. 0.8.6 refuses such a request instead.
 
 It also sends `model-gateway-usage: response` in the Chat Completions format, so that a Codex or
 Antigravity model's answers are counted one by one. For Antigravity this needs claude-workers 0.8.5 and an

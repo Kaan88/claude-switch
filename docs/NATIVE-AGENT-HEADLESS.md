@@ -188,7 +188,7 @@ time limit is ended, and an MCP call is given up after 10 minutes.
 | 2 | The job could not start, or stdin held something that is not a prompt |
 | 3 | The session to resume is missing, in use, or belongs to another folder |
 | 4 | The time limit or the turn limit |
-| 5 | The endpoint's account is out of usage or credits, or kept answering 429 |
+| 5 | The endpoint's account is out of usage or credits, or kept answering 429 without a short `retry-after` |
 | 6 | Nobody reads stdout any more, or its reader had not taken everything 10 seconds after the end |
 | 130 | Cancelled: Ctrl+C, SIGTERM, SIGHUP, or the program that started the job has ended |
 
@@ -246,11 +246,13 @@ checks. A tool call cut off by a kill is not run again. Nothing is deleted by it
 
 ## Known gaps
 
-- A long conversation is compacted as in the window, but the summary is always written by the job's own
-  model at its own endpoint, never by the handover writer in Settings. When that does not make enough
-  room, the job ends with `context_full`.
-- A 429 whose `retry-after` is up to an hour is waited for, up to three times (oi-kit's rule); the
-  `api_retry` event shows the delay. `--timeout` bounds it.
+- Compaction uses the job's own model only; the handover writer of the window's settings is not here. A
+  conversation that still outgrows the model ends with `context_full`.
+- An answer with `x-should-retry: false` is not tried again.
+- A 429 whose `retry-after` is up to a minute, such as a gateway that is busy, is waited
+  for with growing waits, up to ten minutes for one model call; it then ends with `provider`, not
+  `usage_limit`. Any other 429 is tried again three times, after its `retry-after` of up to an hour
+  (oi-kit's rule). The `api_retry` event's `error` holds the `retry-after`. `--timeout` bounds both.
 - A background command a subagent leaves running is not waited for; it ends with the job.
 
 ## What the bridge needs to use it

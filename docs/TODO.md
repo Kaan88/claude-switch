@@ -280,13 +280,12 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
 ## Belongs elsewhere
 
 - claude-workers items (2026-12-14): closing lost jobs and cancelling a queued job are done there; the concurrency limit, a shared MCP bridge, same-account jobs as subagents (on hold for anthropics/claude-code#97074) and `codexCommand`'s labels are tracked in claude-workers' own `docs/TODO.md` (4b8a170). A queued job can be cancelled by writing `<WORKERS_STATE_DIR>/<job id>.cancel`.
-- The gateway continues no Antigravity conversation of a native tab (2026-12-22, claude-workers 0.8.5): the line break at the end of an answer is removed on Switch's side and the gateway compares the history exactly. To see it: `cache_trial --model gemini-helium --tokens 12000` reports 0 cached. The fix belongs in the gateway's comparison.
 
 ## Completed follow-ups
 
 - **This list checked against the code** (2026-12-22, at 562bfffc). Finished entries were moved here, shortened. The section
-  "Logged review findings" is closed: seven were already fixed, eight are faults a user can still meet and are now under
-  "Open", and the other 71 were dropped (OpenCode tabs only, unlikely, cosmetic or missing tests). The full text is in
+  "Logged review findings" is closed: seven were already fixed, ten are faults a user can still meet and are now under
+  "Open", and the other 69 were dropped (OpenCode tabs only, unlikely, cosmetic or missing tests). The full text is in
   `git show 562bfffc:docs/TODO.md`.
 - **"Owner's live checks" of 0.1.17 closed** (2026-12-22). The list held what had been built and tested offline but not seen in
   the running app. It has been in every release since, but its points were never ticked off one by one. The text is in the same
@@ -299,12 +298,13 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
   the Responses format and the ChatGPT sign-in (tried live by the owner). M5: compaction, handover into and out of native tabs,
   search and reading of web pages, skills. What only the owner's PC can show is under "Open", "Native tabs". The wiki was not
   updated.
-- **Native agent: the gateway session header** (2026-12-19). Every native session sends `model-gateway-session` with its id.
-  Measured for Antigravity only; its remaining fault is under "Belongs elsewhere".
 - **Research on OpenCode and our own optimizations** (Fable, 2026-12-20). What came out of it is in `docs/OPENCODE-BORROW.md`.
 - **Antigravity job output on the Workers tab** (#57, `crates/core/src/bridge/log/agy.rs`): messages, tool calls, command output and
   the final answer.
 - **The `fixed | agent` automatic handover setting stays** (owner, 2026-12-14), with "Chosen by the agent" as the default.
+- **Native agent: the gateway session header** (owner, 2026-12-19; closed 2026-12-22). Every native
+  session sends `model-gateway-session` with its id. Continuation measured for Claude and Antigravity models
+  on claude-workers pull request 69: `docs/NATIVE-AGENT.md`, "Through claude-workers' gateway".
 - **Native agent permission and turn ordering** (2026-12-20). Ask events and the paused
   state are published together. A new prompt can close an ask as soon as it is shown.
   Idle is queued after the state settles, and a view no longer owns a child session.
