@@ -722,6 +722,10 @@ pub fn error_for_type(error_type: Option<&str>, details: String) -> ProviderErro
             top_up_url: None,
         },
         Some("request_too_large") => ProviderError::ContextLengthExceeded(details),
+        // Claude Switch: Anthropic and the gateway have no type of its own for it.
+        Some("invalid_request_error") if details.to_lowercase().contains("prompt is too long") => {
+            ProviderError::ContextLengthExceeded(details)
+        }
         Some("api_error" | "overloaded_error") => ProviderError::ServerError(details),
         _ => ProviderError::RequestFailed(details),
     }

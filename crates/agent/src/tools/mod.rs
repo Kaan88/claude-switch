@@ -681,10 +681,12 @@ impl Tools {
     pub(crate) fn with_subagents(
         mut self,
         subagents: Arc<crate::subagents::Subagents>,
-        models: &[String],
+        config: &crate::Config,
         agents: &[crate::agents::AgentFile],
     ) -> Tools {
-        let Value::Object(schema) = crate::subagents::schema(models, self.cx.wake) else { unreachable!() };
+        let models = &config.subagent_models;
+        let efforts = crate::subagents::efforts(config);
+        let Value::Object(schema) = crate::subagents::schema(models, &efforts, self.cx.wake) else { unreachable!() };
         let at = self.definitions.iter().position(|t| t.name == bash::NAME).map_or(self.definitions.len(), |i| i + 1);
         self.definitions.insert(
             at,

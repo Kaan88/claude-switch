@@ -13,7 +13,7 @@ partners and is not what Switch needs.
 
 Eligible plans: ChatGPT Plus and Pro. On Plus, the five-hour limit is shared with every other app
 that uses the plan; on Pro it does not apply. The user sees and manages each app at
-`https://chatgpt.com/settings/usage`; Switch shows a "Manage usage" link there.
+`https://chatgpt.com/settings/usage`; Settings opens that page from "What Switch used of your plan".
 
 ## How it works (for A8 and A9)
 

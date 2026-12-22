@@ -4,6 +4,9 @@ Switch opens new OpenCode tabs in native chat by default. An explicit choice in 
 The full plan this was cut from is [OPENCODE-CHAT-PLAN.md](OPENCODE-CHAT-PLAN.md); where the two differ,
 this file wins.
 
+It works with OpenCode 2.5, and with other 2.x versions and numbered development builds when the server's
+answers have the expected shape. Any other version is named as unsupported.
+
 ## Compact timeline and Agents
 
 Click an activity summary to see the calls behind it. Edits, commands, reads, searches,
@@ -99,6 +102,15 @@ A plain chat view over OpenCode's own server API, in our GUI: new chats and the 
 again after a restart, live answers and reasoning, tool cards, message box and Stop, permissions,
 questions, model and agent choice, project session search, and the same session in OpenCode's terminal
 as the fallback. There is no web view or OpenCode crate dependency.
+
+## The message box
+
+- **/** lists commands: `/compact`, `/undo`, `/redo`, `/model`, `/agent`, `/sessions` and `/terminal`, then the
+  commands OpenCode itself offers for the folder.
+- `/undo` takes back the last message and restores the files through OpenCode, and `/redo` puts it back. The undo is
+  only staged until the next message is sent.
+- **Attach…** adds pictures, up to 20 MiB each, when the model takes them. A long paste shows as a card, also after a
+  reopen.
 
 ## Waiting for you
 
@@ -307,7 +319,7 @@ through `tools/opencode-record/live.py` only.
 |---|---|
 | The crash journal and the durable event log check | The unsent or uncertain message is saved with the tab's row |
 | Every form type | Text, one choice, several choices, yes/no; anything else points to the terminal |
-| A conversation display of its own | First a trial: can the transcript rows and painting of `view/ui` draw it without touching Claude's behaviour? |
+| A conversation display of its own | The transcript rows and painting of `view/ui` draw it (settled in stage 0, below) |
 
 ## What stage 0 settled (2026-12-16)
 
@@ -347,7 +359,7 @@ For the two offscreen views, set `OC_ACTIONS_SHOTS` to a folder outside the repo
 `cargo test -p claude-switch opencode_switch_shots -- --ignored`. The test writes
 `switch-chat.png` and `switch-terminal.png`.
 
-## Stages
+## Stages (all built)
 
-0. Record a throwaway session on a private server (`docs/OPENCODE-CHAT-CONTRACT.md`, fixtures), and the display trial. **Report to the owner before going on.**
+0. Record a throwaway session on a private server (`docs/OPENCODE-CHAT-CONTRACT.md`, fixtures), and the display trial.
 1. Connection, events, session state. 2. Sending and Stop. 3. Pane, tabs, restore. 4. Permissions, questions, pickers. 5. Checks against a real server, release gate.

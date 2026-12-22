@@ -410,6 +410,7 @@ impl<'a> Job<'a> {
                 }
             }
             Event::Calling => self.turn().calls += 1,
+            Event::Warning(text) => self.event_out("system", json!({"subtype": "warning", "message": text})),
             Event::Retry(r) => self.event_out(
                 "system",
                 json!({"subtype": "api_retry", "attempt": r.attempt, "max_retries": r.max, "error": r.error}),
@@ -422,7 +423,8 @@ impl<'a> Job<'a> {
                 self.turn().denied.push(denial);
             }
             // Nothing asks or wakes here (`setup::config`), and nobody names the session.
-            Event::Ask { .. } | Event::Children | Event::Title(_) | Event::Woke => {}
+            // A wait for a busy gateway is an `api_retry` too.
+            Event::Ask { .. } | Event::Children | Event::Title(_) | Event::Woke | Event::Busy(_) => {}
             Event::Idle(end) => {
                 self.flush();
                 // A background command's start or end that came with the turn's last step.

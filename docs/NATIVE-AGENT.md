@@ -3,8 +3,8 @@
 A native agent tab is a coding agent built into Claude Switch, in Rust, with no Node or Bun process
 behind it. It talks to a model endpoint you add in Settings, such as your own gateway, and uses
 the same chat pane as OpenCode tabs. It is meant to replace OpenCode's chat tabs for everyday work
-at a fraction of their memory. OpenCode stays as it is, and stays the default, until native tabs
-have proved themselves.
+at a fraction of their memory. OpenCode tabs stay as they are until native tabs have proved
+themselves.
 
 Open one from the ⋯ menu or the palette: **New native agent tab…**.
 
@@ -124,8 +124,9 @@ Left out of oi-kit's list: live voice, which is not a chat, and models run insid
 
 ## Tools
 
-Read, Write, Edit, Bash, Grep, Glob, WebFetch, TodoWrite, AskUserQuestion, BashOutput and
-KillShell, then WebSearch when a search provider is set, WebResearch when one is Brave with a key, Task for subagents, Skill when there are
+Read, Write, Edit, Bash, Grep, Glob, WebFetch, TodoWrite, AskUserQuestion, BashOutput, KillShell and
+SessionHistory, then WebSearch when a search provider is set, WebResearch when one is Brave with a
+key, Task for subagents, Skill when there are
 skills, and the tools of the tab's MCP servers.
 
 - **Permission mode**, one per tab, in the tab's `⋯` menu. A change holds at once, for the running
@@ -133,21 +134,29 @@ skills, and the tools of the tab's MCP servers.
   that have not started ask again if it no longer does. Worktree tabs and forks start in their
   tab's mode.
   - **Open** (the default): everything runs without asking, in any folder and without a sandbox.
-    That includes deletes, force pushes, `.git` and other protected files, WebFetch, WebSearch, WebResearch and
-    MCP tools. Only the file tools still ask: Read, Grep, Write and Edit for `.env` files (not
-    `.env.example`), and these with Glob for credential and private folders. In every mode, no file tool touches
+    That includes deletes, force pushes, `.git` and other protected files, WebFetch, WebSearch,
+    WebResearch and MCP tools. Only the file tools still ask: Read, Grep, Write and Edit for `.env` files (not the
+    `.example`, `.sample` and `.template` ones), and these with Glob for credential and private folders. In every mode, no file tool touches
     Switch's own settings folder, which holds its keys; only its AGENTS.md and skills are open to
     reading and to edits you approve. Commands are not checked for any of this.
-  - **Ask**: Write, Edit, Bash, WebFetch, WebSearch, WebResearch and every MCP tool ask before they run, unless
-    a saved rule covers the call.
-  - **Edits**: as Ask, but Write and Edit run without asking inside the tab's folder.
-  - **Sandbox**: auto mode, below, with network access as its option.
+  - **Ask**: Write, Edit, Bash, WebFetch, WebSearch, WebResearch and every MCP tool ask before they
+    run, unless
+    a saved rule covers the call. Reading runs, except for the `.env` files and private folders
+    named under Open.
+  - **Edits**: as Ask, but Write and Edit run without asking inside the tab's folder, `.env` files
+    there included. Protected project files (`.git`, `.claude`, `.mcp.json`, `.vscode`, `.cargo` and
+    the like) still ask.
+  - **Sandbox**: auto mode, below, with network access as its option. Commands run in a sandbox
+    without asking. Write and Edit run as in Edits, also in the temporary folders. The extra
+    folders of Settings are for commands only. WebFetch, WebSearch, WebResearch and MCP
+    tools ask as in Ask.
 
   Native tabs saved before there were modes move to Open, which the window says until you close
   the message. A mode you pick is kept with the conversation: opened again from the list, copied or
   handed over to a new native session, it stays. A call that waited when Switch closed waits again, in Open too, until you
   answer it, or change the mode or a rule in that tab so that it is allowed. Moving a tab to another folder, or finding another folder
-  at its path, sets Edits and Sandbox back to Ask. The headless agent has no modes and works as before.
+  at its path, sets Edits and Sandbox back to Ask. On Windows a saved Sandbox mode opens as Ask. The
+  headless agent has its own `--permission-mode` instead.
 - **Unanswered cards.** A permission nobody answers for five minutes is declined, and the model is
   told that nobody was there, to take a safer route that needs no permission, and to say at the end
   what it skipped. The same call does not ask again in that turn. A question is left to the model,
@@ -156,8 +165,9 @@ skills, and the tools of the tab's MCP servers.
   that comes back when Switch restarts counts from when you first open its tab. The card says when
   it will settle, and the conversation shows "nobody answered".
 - **No** can carry a reason, which the model reads.
-- **Always allow** saves a command prefix, all shell commands, a path pattern, one MCP tool
-  or a whole MCP server for the tab's working folder. A `cd` in a command does not change
+- **Always allow** saves a command prefix or this exact command, all shell commands, a path pattern,
+  one MCP tool or a whole MCP server, a web host, web search, or a folder outside the working one for
+  Write and Edit. A rule holds for the tab's working folder. A `cd` in a command does not change
   which folder's rules apply. Remove saved rules in Settings › Native agent.
 - **Subagents** ask through the tab, on cards that name them and offer the same choices. Rules and
   what you allow for this session are one for the chat and all its subagents, both ways, in the
@@ -188,25 +198,29 @@ skills, and the tools of the tab's MCP servers.
   and allowed folders, read a `.env` file (not `.env.example`), or cannot be analyzed (`eval`,
   `iex`, a command name from a variable, or malformed syntax). **Always allow** and saved command
   prefixes stay as strict plain-command rules.
-- **Auto mode approval.** When a Bash command needs approval, you can allow it once, allow the
-  exact command in the open session, save a rule if the existing safety checks allow it, or reject
-  it. Approval keeps the command, folder, sandbox and network access shown when it asked. The
+- **Auto mode approval.** When a Bash command needs approval in Sandbox mode, you can allow it once,
+  allow it for this session, save a rule if the existing safety checks allow it, or reject it. In
+  every mode that asks, a web host, web search and a folder outside the working one can be allowed
+  for this session too. Approval keeps the command, folder, sandbox and network access shown when it asked. The
   headless agent declines calls that need approval. On Linux, a sandboxed command can change
   the permissions of files you own outside the project. Landlock still blocks writes to their
   contents.
 - Git keeps its configured SSH command. Native Bash adds BatchMode to recognized OpenSSH commands inherited through GIT_SSH_COMMAND.
-- **Background commands** show in the Shells panel (see "Background work"). Agents combines subagents and worker jobs.
-  Both panels put active entries first and sort by recency. New entries above the visible cards
+- **Panels.** Agents combines subagents and worker jobs, and Shells has the background commands.
+  Both put active entries first and sort by recency. New entries above the visible cards
   keep the reader's place.
 - **CLI sign-in:** Commands run without provider key variables. If a CLI uses one of those variables
   to sign in, set up that CLI's own sign-in or credential mechanism before using it from a native tab.
 - **Sandbox mode** (auto mode) runs commands in a sandbox on supported Linux and macOS systems, picked per
-  tab in the tab's `⋯` menu or switched on in Settings › Native agent (off by default and off after restore on
-  Windows). On Linux and macOS, commands can read almost all your files, including browser profiles,
+  tab in the tab's `⋯` menu or switched on in Settings › Native agent for the tab shown. Linux needs kernel 6.2 or later. On Linux and macOS, commands can read almost all your files, including browser profiles,
   SSH files and Switch's own settings and sessions, and can write in the project and shared
   temporary folders (such as `/tmp`), plus any extra build-cache folders you explicitly allow in
   Settings › Native agent. If you allow network access, commands can send what they read and accept
-  incoming connections; turning auto mode off resets network access to off. Refusals report a
+  incoming connections; turning auto mode off resets network access to off. On these two systems
+  commands can also change `.git` and the project's settings, and reach the sockets of services such
+  as Docker's. A command asks first when it looks dangerous, starts a program that reaches past the
+  sandbox (`docker`, `systemctl`, `kill`, `osascript`), names Switch's settings folder, or is to run
+  outside the sandbox. An ordinary saved command rule answers that question, but the command still runs in the sandbox. Refusals report a
   structured platform-accurate explanation across foreground, background, timeout hand-over, and
   preparation errors without repeating the same refusal card in a loop; clicking **Always** on a
   refusal card can save a separate "always run outside the sandbox" rule for each non-shell command
@@ -242,6 +256,9 @@ skills, and the tools of the tab's MCP servers.
   session's own command logs and its subagents' logs.
   Seven-day retention starts once each command finishes.
 - **Undo** keeps a file if it was changed outside the tools between edits in the same turn.
+- **WebFetch** reads one page of text, up to 5 MiB, within 30 seconds, and gives the model at most
+  100,000 characters. It cannot sign in or run scripts. A redirect to another host is not followed:
+  the model is told the address and has to ask for it.
 - **Pictures and PDFs.** Read and the conversation history follow the same picture rules.
   Custom endpoints may send pictures to model aliases the catalogue does not know.
   Catalogue providers require confirmed picture support. Text-only models see an omission
@@ -254,6 +271,7 @@ skills, and the tools of the tab's MCP servers.
 up to 12,000 characters at a time, with an offset for the next page. It only sees this conversation
 and subagents registered in this session by their Task call ID. It takes no file path and never
 asks for permission. Search and read return only model-visible text with the endpoint key redacted. Undo removes access to discarded subagents. Retrieved text is untrusted data.
+
 ## Background work
 
 The agent need not wait for a long command, a long call of an MCP server or a worker's job. It goes
@@ -368,11 +386,13 @@ When a handover is ready, a separate notice brings the new session the results t
 
 Choose **Set goal…** in a native tab's menu. The tab starts work when idle. Each finished round gets a separate review. A missing result starts another round with what is missing. A blocker, a failed review, two rounds without progress or the round limit pauses the goal. The limit uses the goal setting in Settings › Chat (five by default, counting the first round).
 
-Use **Pause**, **Edit goal…** or **Clear goal** above the toolbar or in the tab menu. Pause leaves the current turn to finish. Stop pauses the goal, ends the turn and all subagents, and cancels any planned continuation. A command can finish in the background. Its result waits for your next message. Undo removes the subagents started in the undone turns. Questions and permissions wait for your answer as usual. Switch keeps the goal text in the session's marks and reopens it paused. Setting or resuming a goal after Stop starts a fresh round count and uses the remaining model calls. Work that ran when you stopped still waits for a message of your own, also inside the goal's rounds; work the goal starts itself is told as usual. While a goal is active, the title request waits for it. At the call limit, **Resume with fresh budget** starts a new allowance. The estimated cost includes reviews at the reviewer's price.
+Use **Pause**, **Edit goal…** or **Clear goal** above the toolbar or in the tab menu. Pause leaves the current turn to finish. Stop pauses the goal, ends the turn and all subagents, and cancels any planned continuation. A command can finish in the background. Its result waits for your next message. Undo removes the subagents started in the undone turns. Questions and permissions wait for your answer as usual. Switch keeps the goal text in the session's marks and reopens it paused. Setting or resuming a goal after Stop starts a fresh round count and uses the remaining model calls. Work that ran when you stopped still waits for a message of your own, also inside the goal's rounds; work the goal starts itself is told as usual. A handover takes an active goal along and pauses the original's, unless the new session has one already. While a goal is active, the title request waits for it. At the call limit, **Resume with fresh budget** starts a new allowance. The estimated cost includes reviews at the reviewer's price.
 
 **Settings › Native agent › Goal reviewer** defaults to the model, address and account the tab is using. A model change takes effect before the next round. Starting or resuming a goal uses the selected reviewer. It receives only the goal and bounded recent results as data in a separate request without tools.
 
 ## Usage limits
+
+A busy gateway is not a usage limit: it has too many runs at once, or still answers an earlier request of the same conversation (`session_busy`). It refuses with a 429 that names a short `Retry-After` (up to a minute), and Switch waits and makes the same model call again, for the chat, for subagents and for a summary in the middle of a turn: the waits grow from one second to half a minute, never shorter than the `Retry-After`, up to ten minutes in all. A line under the message box says so, and Stop ends the wait. A 429 without `Retry-After`, or one that speaks of a usage limit, quota or credit, counts as an account out of usage. A refusal with `x-should-retry: false`, such as the gateway's 409 and 400, is shown at once and not sent again (two exceptions, both for older gateways: "Through claude-workers' gateway"). An automatic summary refused so waits until the conversation has changed.
 
 After a usage limit, **Try again** continues the interrupted task. When the provider gives a reset time and Switch can identify the account, **Continue at HH:MM** schedules one continuation at that local time. The notice uses the provider’s time zone when given and local time otherwise. It shows the local date for another day. Past or unknown reset times and waits longer than eight days leave only Try again. Nothing is scheduled until you choose it. **Cancel**, Stop, sending a message or changing models cancels it. A repeated limit needs a new choice. A paused goal stays paused.
 
@@ -416,7 +436,7 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
   full, the gateway gone), the text stays on screen and the notice says it was not saved: copy it if you need it, as it
   is in no file. A turn that ends any other way saved what it streamed.
 - Custom commands come from Claude Code's folders, `~/.claude/commands` and the project's
-  `.claude/commands`; agents from `.claude/agents`; skills from `.claude/skills`. `$ARGUMENTS` and
+  `.claude/commands`; agents from both `.claude/agents`; skills from the places under "Skills". `$ARGUMENTS` and
   `$1` to `$9` work. Claude Code's `!` commands and `@` files stay plain text.
 - The native tab menu offers **New native tab in a worktree…**. Name the checkout or use the
   suggested name. Switch starts a new branch at this tab’s commit and uses the project’s worktree
@@ -425,7 +445,7 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
 - Right-click a sent prompt and choose **Fork from this prompt**. A new tab starts with the
   conversation before that prompt and puts the prompt in its message box. This also works across
   compaction. The new tab uses the same working folder and leaves project files as they are.
-  The fork starts with its permission switches off and has its own live jobs. Earlier notices belong to the source and do not count as reads in the fork.
+  The fork starts in its tab's permission mode and has its own live jobs. Earlier notices belong to the source and do not count as reads in the fork.
 - In the Files panel, open a diff and click a line. Shift-click extends the range. **Add comment**
   appends a quote with the file, line range, and comment to the draft. Repeat to collect more comments.
   If the diff changes while you write, select the lines again before adding the comment.
@@ -444,8 +464,8 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
 
 A native tab reads your instructions in the background when it opens and sends them with every
 request. Model and effort changes and `/mcp allow` keep the instructions the tab started with.
-The global file and the project's files are each read within three seconds. A part that takes
-longer is left out and the tab says so; the other part is kept, and a path that did not answer in
+The global file, the project's files and the project's memory are each read within three seconds. A
+part that takes longer is left out and the tab says so; the others are kept, and a path that did not answer in
 time is not asked again while the tab opens. A tab whose session could not be opened says what
 went wrong, with **Try again**.
 
@@ -457,6 +477,10 @@ went wrong, with **Try again**.
   none. At most 32 KiB of it is sent, whatever the project's files take.
 - **Project instructions:** the `AGENTS.md` (or, where there is none, `CLAUDE.md`) of the tab's
   folder and of each folder above it, nearest first, 64 KiB in all. They win over the global ones.
+- **Project memory:** the index Claude Code keeps for the folder,
+  `~/.claude/projects/<folder>/memory/MEMORY.md`, at most 25 KiB, when there is one. The tab says
+  that it was loaded. The notes it links to stay on disk until the agent reads one. It is left out
+  when Switch cannot tell that Claude's folder belongs to this project.
 
 A file that is both is sent once. Subagents get the same instructions. The tab says when a file was
 cut, missing, unreadable or left out, and again when a file that was read well at one opening is
@@ -482,25 +506,26 @@ first wins:
 
 None of them has to exist. A skill of the project may not lead out of the project (a link), and
 no skill is a private file: such a skill is not listed, and the Skill tool gives an error when a
-listed skill's file was changed into one. A command that names Switch's settings folder always
-asks, so running a script that comes with a skill kept there asks each time.
+listed skill's file was changed into one. Except in Open mode, a command that names Switch's settings
+folder asks each time, also to run a script that comes with a skill kept there.
 
 ## MCP servers and the browser
 
 Settings › Native agent has Switch's own list of MCP servers, which can copy OpenCode's once. A
-project's `.mcp.json` server runs only after `/mcp allow`, and asks again if its command changes.
+project's `.mcp.json` server runs only after `/mcp allow`, and waits again if its entry changes.
 If a server disconnects, its next tool call gets one connection attempt with a 30-second limit.
 A call interrupted by the disconnect is never replayed. The original tool list stays fixed for
 the session.
 
 **Chrome and Firefox in native tabs** turns on OpenCode Browse, when it is installed. Reading a
-page runs without asking; acting on one asks.
+page runs without asking; acting on one asks, except in Open mode.
 
 ## Web search
 
 Add a search provider in Settings › Native agent: SearXNG, Brave Search, Tavily or Exa. One is
-used at a time for WebSearch (the one marked, else the first). Brave, Tavily and Exa need a key,
-kept in the credential store. SearXNG needs its
+used at a time for WebSearch (the one marked, else the first), and a search gives 8 results unless the
+model asks for another number, up to 20. Brave, Tavily and Exa need a key, kept in the credential
+store. SearXNG needs its
 address, and answers only once its `settings.yml` lists `json` under `search.formats`:
 
 ```yaml
@@ -607,7 +632,7 @@ pauses. Reaching the handover point or getting a full-context error brings the n
 Compaction and handover wait for a staged undo to be resolved. If another window has continued the conversation,
 the tab asks you to close and reopen it before writing a summary.
 Late titles are safe. **Hand over to a new session** in the tab's
-menu goes on in a new session in the same tab; `/compact` and the menu's **Compact** keep their
+menu goes on in a new session in the same tab; `/compact` and the menu's **Compact this conversation** keep their
 short feedback.
 
 Before automatically sending a native handover, Switch checks the destination against the new
@@ -645,23 +670,48 @@ a summary to its own model.
 
 ## Through claude-workers' gateway
 
-Each native conversation sends a `model-gateway-session` header, so the gateway can keep one
+Each native conversation on Messages or Chat Completions sends a `model-gateway-session` header (the gateway refuses it on Responses), so the gateway can keep one
 Claude process, and its cache, per conversation. A summary or handover changes the history sent to the model, so
 it starts that process again.
 
-Since claude-workers 0.8.5 the header also continues Antigravity conversations, for 30 idle minutes by
-default, without a process waiting between turns. The gateway continues one only when the history sent
-back matches exactly. **Measured 2026-12-22 with `gemini-helium`: native tabs do not get this yet.** The
-model's answers end in a line break, oi-kit removes it before sending the history back
-(`trim_assistant_text_whitespace`), and the gateway then starts again from the whole history:
+The gateway holds a run open while a tool works, and after Stop for up to half an hour. A request that
+holds that call's result but comes from another conversation, API format or kind of model is refused
+(409 `tool_results_scope_mismatch`). So Switch sends the calls that are only history for a request
+under other names (nine letters and digits, the call and its result alike; `provider/call_ids.rs`):
+those made on another connection or model, the last round a fork took over, and the last round before a
+side question. The rounds before keep their names, so the start of a side question comes from the
+conversation's cache. The saved conversation keeps the names the model gave, and going back to the first
+model uses them again.
+Providers from the list are sent the original names. claude-workers up to 0.8.6 ends the stopped run only
+for a request that names its call. When it refuses the new names after a change of model on the same
+connection, Switch therefore asks once more with the original ones. Those versions still refuse the first
+message after stopping in a tool, asking another API format or an Antigravity model and coming back,
+until that run times out; pull request 69 ends the old run instead.
 
-- Between turns, nothing was cached. The same requests with the line break kept read 82 to 92 % from the
-  cache in three of four follow-up turns; the fourth reported none.
-- Within a turn, a tool call with text before it also ends the waiting process, so each step is sent
-  again in full. Calls without text continue normally.
+A session answers one request at a time. A message ends the summary that is being written beside the
+conversation, automatic or asked for with `/compact`, since it could not be used any more. The gateway can
+take a moment to notice that a request was given up, by this or by Stop. Pull request 69 then answers 429
+`session_busy`, which Switch waits for. Versions up to 0.8.6 answer 409 with `x-should-retry: false`, so
+for 15 seconds after giving a request up Switch tries that one refusal again, up to three times.
+
+Each summary in the middle of a turn starts two new processes, one for the summary and one to go on
+from it. Both are read almost uncached; the calls after it use the cache again. **Measured 2026-12-22**
+with Claude Code 2.1.354, Haiku 5.5 and pull request 69's gateway (`0fb2535`), in a turn of eight files
+with a window of 24,000 and three summaries: requests of 9,700 to 11,800 tokens became 7,400 to 8,900,
+about 1,600 of them cached, and the next user message had 12,400 of 12,500 cached. The turn's usage
+added up to 122,000 input tokens. That is what it cost, not the context, which was about 12,400: the
+window shows the newest call's size. claude-workers 0.8.5 went through the same trial.
+
+Since claude-workers 0.8.5 the header also continues Antigravity conversations, for 30 idle minutes by
+default, without a process waiting between turns. 0.8.5 itself started again from the whole history for
+native tabs, because oi-kit removes the line break at the end of an answer (`trim_assistant_text_whitespace`)
+and the gateway compared exactly; 0.8.6 and later allow for it. **Measured 2026-12-22** on the same gateway
+with `gemini-helium` and `gemini-4-carbon`: 82 to 86 % of each follow-up turn came from the cache, and
+calls with text before them went on in the same run. Codex models were not measured.
+
 - `agy` cuts a very long message (seen with a request of about 320 KB: `<truncated 126462 bytes>`).
   A fresh start sends the whole history as one message, so in a long conversation the newest messages,
-  the question included, can be lost.
+  the question included, can be lost. 0.8.6 refuses such a request instead.
 
 It also sends `model-gateway-usage: response` in the Chat Completions format, so that a Codex or
 Antigravity model's answers are counted one by one. For Antigravity this needs claude-workers 0.8.5 and an
@@ -740,10 +790,10 @@ conversation search, search by meaning, Quick Switcher, and command palette rega
 - Picture attachments use image parts. A path in message text stays text. Models known to take
   only text get an image omission marker in replayed history.
 - Goal reviews use the selected reviewer model on the tab’s endpoint.
-- WebFetch fetches the address the model asks for, after you allow it.
-- WebSearch sends the query to your search provider, and to the one that stands in for it when it fails
-  or finds nothing. WebResearch sends it to Brave, and to SearXNG when Brave does not answer. In Ask,
-  Edits and Sandbox they ask first, unless a saved rule allows them; in Open they do not.
+- WebFetch fetches the address the model asks for, and WebSearch sends the query to your search
+  provider, and to the one that stands in for it when it fails or finds nothing: at once in Open mode,
+  else after you allow it. WebResearch does the same with Brave, and with SearXNG when Brave does not
+  answer.
 - The handover writer in Settings receives assistant text, focus and tool categories. Only the
   session’s own model can also receive user text, arguments and results when it writes summaries.
 - Nothing else. Switch has no telemetry.

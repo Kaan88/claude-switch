@@ -19,7 +19,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use claude_switch_agent::fake::{self, Call, FakeModel, Recorded, Reply, Tokens};
-use claude_switch_agent::shown::ShownKind;
+use claude_switch_agent::history::History;
+use claude_switch_agent::redact::Redactor;
+use claude_switch_agent::shown::{self, Shown, ShownKind};
+use claude_switch_agent::tools::shells::ShellInfo;
 use claude_switch_agent::{Answer, Session};
 use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel};
 use claude_switch_core::{Roots, config as settings, secret};
@@ -104,11 +107,60 @@ enum Fault {
     Rule1DropPrompt,
     Rule1WrongEndpoint,
     Rule2MissingNotice,
+    /// The Shells panel never shows a command that runs.
+    Rule2MissingFromPanel,
     Rule3DropAskOnClose,
     Rule4WakeAfterStop,
     Rule5DropHandover,
     Rule6StrandedOutgoing,
     Rule7CorruptReopenHistory,
+    /// Not a fault, the run must pass: the tab closes while a command is between the start of its
+    /// process and its listing, before the command has written anything.
+    CloseBeforeListed,
+    /// The same for a subagent's command, whose turn to be listed comes only after the tab was
+    /// opened again.
+    ChildCloseBeforeListed,
+    /// The same with Stop.
+    StopBeforeListed,
+    /// As `CloseBeforeListed`, and the command that was refused a place in the list runs on.
+    Rule2UnlistedRunsOn,
+}
+
+impl Fault {
+    /// Holds a command back between its start and its listing (`hold_listing`).
+    fn holds_listing(self) -> bool {
+        matches!(
+            self,
+            Fault::CloseBeforeListed
+                | Fault::ChildCloseBeforeListed
+                | Fault::StopBeforeListed
+                | Fault::Rule2UnlistedRunsOn
+        )
+    }
+}
+
+/// The file that makes `bg_shell_command` say that it is up and wait before it writes `started_`.
+const HOLD: &str = "hold";
+/// The file that says that the closed tab is open again.
+const REOPENED: &str = "reopened";
+
+/// Lets the next command of `session` or of a subagent of it into the list only once it wrote
+/// `started_<tag>`, which it does when `go_<tag>` is there; with `after_reopen` also only some time
+/// after the tab was opened again.
+fn hold_listing(dir: &Path, session: &str, tag: &str, after_reopen: bool) {
+    std::fs::write(dir.join(HOLD), "1").unwrap();
+    let started = dir.join(format!("started_{tag}"));
+    let reopened = after_reopen.then(|| dir.join(REOPENED));
+    claude_switch_agent::tools::shells::before_listed(session, move || {
+        let until = Instant::now() + Duration::from_secs(30);
+        let held = || !started.exists() || reopened.as_ref().is_some_and(|r| !r.exists());
+        while held() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if after_reopen {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    });
 }
 
 #[derive(Default)]
@@ -126,10 +178,18 @@ fn bg_shell_command(dir: &Path, tag: &str) -> String {
     let extra_done = dir.join(format!("extra_done_{tag}"));
     let end = dir.join(format!("end_{tag}"));
     let escaped = dir.join(format!("escaped_{tag}"));
+    let hold = dir.join(HOLD).exists();
+    let (up, go) = (dir.join(format!("up_{tag}")), dir.join(format!("go_{tag}")));
     if cfg!(windows) {
         let q = |p: &Path| p.to_string_lossy().replace('\'', "''");
+        let held = format!(
+            "Set-Content -Path '{}' -Value '1'; while (-not (Test-Path '{}')) {{ Start-Sleep -Milliseconds 15 }}; ",
+            q(&up),
+            q(&go)
+        );
+        let held = if hold { held } else { String::new() };
         format!(
-            "Write-Output ('BG_OUT_' + '{tag}'); Set-Content -Path '{}' -Value '1'; \
+            "{held}Write-Output ('BG_OUT_' + '{tag}'); Set-Content -Path '{}' -Value '1'; \
              while (-not (Test-Path '{}')) {{ \
                if ((Test-Path '{}') -and (-not (Test-Path '{}'))) {{ \
                  Write-Output ('BG_EXTRA_' + '{tag}'); Set-Content -Path '{}' -Value '1' \
@@ -146,8 +206,10 @@ fn bg_shell_command(dir: &Path, tag: &str) -> String {
         )
     } else {
         let q = |p: &Path| p.to_string_lossy().replace('\'', "'\\''");
+        let held = format!("touch '{}'; while [ ! -f '{}' ]; do sleep 0.015; done; ", q(&up), q(&go));
+        let held = if hold { held } else { String::new() };
         format!(
-            "printf 'BG_OUT_%s\\n' '{tag}'; touch '{}'; \
+            "{held}printf 'BG_OUT_%s\\n' '{tag}'; touch '{}'; \
              while [ ! -f '{}' ]; do \
                if [ -f '{}' ] && [ ! -f '{}' ]; then \
                  printf 'BG_EXTRA_%s\\n' '{tag}'; touch '{}'; \
@@ -537,6 +599,7 @@ fn endpoint(name: &str, url: &str) -> Endpoint {
         format: NativeFormat::Anthropic,
         base_url: url.into(),
         key_env: None,
+        env_origin_unverified: false,
         chatgpt: false,
         models: vec![model_info("sonnet"), model_info("opus")],
         cold_minutes: None,
@@ -684,6 +747,80 @@ struct TrackedShell {
     observed_started: bool,
     /// Shell id assigned by the ledger once known (e.g. `bash_1`).
     shell_id: Option<String>,
+}
+
+impl TrackedShell {
+    /// Whether `listed` is this command: the model's description of it ends with its tag.
+    fn is_titled(&self, listed: &ShellInfo) -> bool {
+        listed.title.ends_with(&format!("bg_{}", self.tag))
+    }
+}
+
+/// Whether the command of `sh` was refused a place in the list because a close or a Stop came
+/// between the start of its process and its listing: it is not listed, and its call, which is in
+/// `caller` or for a child's command in a child of `caller`, says that it was stopped. Its end is
+/// then told by that answer and not by a notice.
+fn stopped_unlisted(caller: &Session, listed: &[ShellInfo], sh: &TrackedShell) -> bool {
+    let call = format!("{}_{}", if sh.from_child { "cb" } else { "bg" }, sh.tag);
+    let says_so = |shown: Vec<Shown>| {
+        shown.iter().any(|s| {
+            matches!(&s.kind, ShownKind::Tool { id, result: Some((text, true)), .. }
+                if *id == call && matches!(text.as_str(), "The command was stopped." | "The session is closed."))
+        })
+    };
+    !listed.iter().any(|s| sh.is_titled(s))
+        && if sh.from_child {
+            caller.children().iter().filter_map(|c| caller.child(&c.id)).any(|c| says_so(child_shown(&c)))
+        } else {
+            says_so(caller.shown())
+        }
+}
+
+/// What `child` shows. A closed one gives an empty conversation, so its file is read then, which
+/// waits for the close to have written it.
+fn child_shown(child: &Session) -> Vec<Shown> {
+    let shown = child.shown();
+    let Some(path) = child.history_path().filter(|path| shown.is_empty() && path.is_file()) else { return shown };
+    let (_, conversation) =
+        History::open_existing(&path, child.id(), Path::new("."), "", Redactor::default()).expect("a child's file");
+    shown::shown(&conversation)
+}
+
+/// Marks the commands that a close or a Stop ended before they were listed, and gives the tags of
+/// those that were not told to end: they must not reach their end by themselves.
+fn mark_stopped_unlisted(
+    shells: &mut [TrackedShell],
+    stopped: impl Fn(&TrackedShell) -> bool,
+    fault: Option<Fault>,
+    dir: &Path,
+) -> Vec<String> {
+    let mut tags = Vec::new();
+    for sh in shells.iter_mut().filter(|sh| !sh.killed_by_close_or_undo && !sh.recorded_lost_after_release) {
+        if !stopped(sh) {
+            continue;
+        }
+        if sh.released {
+            sh.recorded_lost_after_release = true;
+        } else {
+            sh.killed_by_close_or_undo = true;
+            tags.push(sh.tag.clone());
+        }
+    }
+    if !tags.is_empty() {
+        // The refused place and the end of the process are two steps.
+        claude_switch_agent::tools::shells::wait_closing(Duration::from_secs(5));
+        if fault == Some(Fault::Rule2UnlistedRunsOn) {
+            std::fs::write(dir.join(format!("escaped_{}", tags[0])), "1").unwrap();
+        }
+    }
+    tags
+}
+
+/// Lets the commands that `hold_listing` holds go on.
+fn let_go(dir: &Path, shells: &[TrackedShell]) {
+    for sh in shells {
+        std::fs::write(dir.join(format!("go_{}", sh.tag)), "1").unwrap();
+    }
 }
 
 struct TrackedMcp {
@@ -1262,46 +1399,34 @@ fn run_sequence_inner(
                 }
             }
         }
-        if let Some(session) = st.native_session(id) {
-            let has_running = session.shells().iter().any(|s| s.ended.is_none());
-            if has_running {
-                let panel_deadline = Instant::now() + Duration::from_secs(2);
-                while Instant::now() < panel_deadline {
-                    st.drain_opencode_chats(Instant::now());
-                    let cur_shells = st.native_session(id).map(|s| s.shells()).unwrap_or_default();
-                    let missing = st
-                        .tabs
-                        .get(id)
-                        .and_then(|t| t.opencode_chat.as_ref())
-                        .and_then(|p| p.attention_status())
-                        .is_some_and(|after| {
-                            cur_shells.iter().any(|s| {
-                                s.ended.is_none()
-                                    && !after.panels.shells.iter().any(|p| p.id == s.id && p.ended.is_none())
-                            })
-                        });
-                    if !missing {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                let cur_shells = st.native_session(id).map(|s| s.shells()).unwrap_or_default();
-                if let Some(after) =
-                    st.tabs.get(id).and_then(|t| t.opencode_chat.as_ref()).and_then(|p| p.attention_status())
-                {
-                    for s in &cur_shells {
-                        if s.ended.is_none() && !after.panels.shells.iter().any(|p| p.id == s.id && p.ended.is_none()) {
-                            fail(
-                                &format!(
-                                    "Rule 2: running shell {} missing from Shells panel: panel={:?} session_shells={cur_shells:?}",
-                                    s.id, after.panels.shells
-                                ),
-                                trace,
-                            );
-                        }
-                    }
-                }
+        // The panel follows the session's list by an event. Each look takes the list and the panel
+        // together, and a failure is about that look: a command listed since would be in no panel yet.
+        let panel_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let session_shells = st.native_session(id).map(|s| s.shells()).unwrap_or_default();
+            st.drain_opencode_chats(Instant::now());
+            let Some(after) = st.tabs.get(id).and_then(|t| t.opencode_chat.as_ref()).and_then(|p| p.attention_status())
+            else {
+                break;
+            };
+            let mut panel = after.panels.shells.clone();
+            if fault == Some(Fault::Rule2MissingFromPanel) {
+                panel.clear();
             }
+            let missing = session_shells
+                .iter()
+                .find(|s| s.ended.is_none() && !panel.iter().any(|p| p.id == s.id && p.ended.is_none()));
+            let Some(missing) = missing else { break };
+            if Instant::now() >= panel_deadline {
+                fail(
+                    &format!(
+                        "Rule 2: running shell {} missing from Shells panel: panel={panel:?} session_shells={session_shells:?}",
+                        missing.id
+                    ),
+                    trace,
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
     };
 
@@ -1405,6 +1530,11 @@ fn run_sequence_inner(
                     pool.shared.lock().unwrap().child_gates.insert(tag.clone(), rx);
                     subagents.push(TrackedSubagent { release: Some(tx), released: false });
                 }
+                let held = matches!(ev, EventKind::BgShellStart | EventKind::SubagentStartShell)
+                    && fault.is_some_and(Fault::holds_listing);
+                if held {
+                    hold_listing(&dir, &last_session_id, &tag, fault == Some(Fault::ChildCloseBeforeListed));
+                }
                 let had_staged_undo = st.native_session(id).is_some_and(|s| s.staged().is_some());
                 selection_invalid = st.native_meter(id).is_some_and(|m| m.is_selection_invalid());
                 let dispatched = if fault == Some(Fault::Rule1DropPrompt) && ev == EventKind::Send {
@@ -1457,12 +1587,18 @@ fn run_sequence_inner(
                             allowed.insert(chosen_url.clone());
                         }
                     }
-                    let wait_until = Instant::now() + Duration::from_millis(60);
-                    while Instant::now() < wait_until {
+                    // The check of the panel needs a command that is in the list and still runs.
+                    let listed = fault == Some(Fault::Rule2MissingFromPanel);
+                    let wait_until = Instant::now() + Duration::from_millis(if held || listed { 60_000 } else { 60 });
+                    while Instant::now() < wait_until && !(held && dir.join(format!("up_{tag}")).exists()) {
                         tick(&mut st);
                         auto_approve_bg_asks(&st, id);
+                        let running = || {
+                            st.native_session(id).is_some_and(|s| s.shells().iter().any(|shell| shell.ended.is_none()))
+                        };
                         if matches!(ev, EventKind::BgShellStart | EventKind::SubagentStartShell)
                             && dir.join(format!("started_{tag}")).exists()
+                            && (!listed || running())
                         {
                             break;
                         }
@@ -1936,6 +2072,9 @@ fn run_sequence_inner(
                     }
                     pane.send_stop();
                 }
+                if fault == Some(Fault::StopBeforeListed) {
+                    let_go(&dir, &shells);
+                }
                 stopped_quiet = true;
                 // Per-prompt model: ONLY prompts not yet answered become StoppedByUser!
                 if let Some(session) = st.native_session(id) {
@@ -1996,6 +2135,14 @@ fn run_sequence_inner(
                         ),
                         &trace,
                     );
+                }
+                if let Some(session) = &stop_session {
+                    let listed = session.shells();
+                    let stopped = |sh: &TrackedShell| stopped_unlisted(session, &listed, sh);
+                    // The checks after this step see one that is still there to be told to end.
+                    for tag in mark_stopped_unlisted(&mut shells, stopped, fault, &dir) {
+                        std::fs::write(dir.join(format!("end_{tag}")), "1").unwrap();
+                    }
                 }
                 // Rule 4: observe > 2x gather_delay after Stop; nothing automatic may be admitted.
                 // Count by client-side admission on the session Stop was actually sent to (captured
@@ -2098,7 +2245,8 @@ fn run_sequence_inner(
                     !s.is_running() && !s.is_asking() && s.staged().is_none() && !s.has_active_children()
                 });
                 let snap_before = idle_no_undo.then(|| snapshot_tab(&st, id)).flatten();
-                let running_shells_before: Vec<String> = shells
+                let closed = st.native_session(id);
+                let mut running_shells_before: Vec<String> = shells
                     .iter()
                     .filter(|s| {
                         !s.released && !s.killed_by_close_or_undo && dir.join(format!("started_{}", s.tag)).exists()
@@ -2132,6 +2280,9 @@ fn run_sequence_inner(
                     drop(st);
                     st = make_state();
                 }
+                if fault.is_some_and(Fault::holds_listing) {
+                    let_go(&dir, &shells);
+                }
 
                 for sh in &mut shells {
                     if !sh.released && running_shells_before.contains(&sh.tag) {
@@ -2164,6 +2315,9 @@ fn run_sequence_inner(
                     tick(&mut st);
                 }
                 let reopened = st.native_session(id).unwrap();
+                if fault == Some(Fault::ChildCloseBeforeListed) {
+                    std::fs::write(dir.join(REOPENED), "1").unwrap();
+                }
                 if let Err(err) = reopened.writer_status() {
                     fail(&format!("{ev:?}: immediate reopen ended read-only: {err}"), &trace);
                 }
@@ -2190,6 +2344,10 @@ fn run_sequence_inner(
                     if sh.ended.is_none() {
                         fail(&format!("Rule 2: {ev:?} shell {} still running after close+reopen", sh.id), &trace);
                     }
+                }
+                // One that was listed after the last look at the list has no ID here yet.
+                for sh in shells.iter_mut().filter(|sh| sh.shell_id.is_none()) {
+                    sh.shell_id = reopened_shells.iter().find(|s| sh.is_titled(s)).map(|s| s.id.clone());
                 }
                 for sh in &mut shells {
                     if let Some(sid) = &sh.shell_id
@@ -2227,6 +2385,25 @@ fn run_sequence_inner(
                         m.killed_by_close = true;
                     }
                 }
+                // The tab does not wait for its closed subagents before it opens again: a child's call
+                // has its answer once the child is over.
+                if let Some(closed) = &closed
+                    && shells.iter().any(|sh| sh.from_child && !sh.killed_by_close_or_undo)
+                {
+                    let over = Instant::now() + Duration::from_secs(15);
+                    while closed.has_active_children() {
+                        if Instant::now() >= over {
+                            fail(&format!("Rule 2: {ev:?} left a subagent running: {:?}", closed.children()), &trace);
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                // What the model is told is in the reopened history; a child's is in the child's own.
+                let stopped = |sh: &TrackedShell| {
+                    let caller = if sh.from_child { closed.as_ref() } else { Some(&reopened) };
+                    caller.is_some_and(|session| stopped_unlisted(session, &reopened_shells, sh))
+                };
+                running_shells_before.extend(mark_stopped_unlisted(&mut shells, stopped, fault, &dir));
                 for tag in &running_shells_before {
                     let _ = std::fs::write(dir.join(format!("end_{tag}")), "1");
                 }
@@ -2730,6 +2907,18 @@ fn random_test_invariants_catch_every_deliberate_fault() {
             "Rule 2:",
         ),
         (
+            "Rule 2 (a running command missing from the Shells panel)",
+            Fault::Rule2MissingFromPanel,
+            vec![EventKind::BgShellStart],
+            "missing from Shells panel",
+        ),
+        (
+            "Rule 2 (a command that was refused a place in the list runs on)",
+            Fault::Rule2UnlistedRunsOn,
+            vec![EventKind::BgShellStart, EventKind::TabCloseImmediateReopen, EventKind::Send],
+            "kept running after close",
+        ),
+        (
             "Rule 3 (dropped ask on close)",
             Fault::Rule3DropAskOnClose,
             vec![EventKind::PermissionAsk, EventKind::TabCloseImmediateReopen],
@@ -2766,6 +2955,23 @@ fn random_test_invariants_catch_every_deliberate_fault() {
             .or_else(|| err.downcast_ref::<&str>().copied())
             .unwrap_or("<non-string panic>");
         assert!(msg.contains(expected), "{label}: expected panic containing {expected:?}, got:\n{msg}");
+    }
+}
+
+/// A close or a Stop that comes between the start of a command's process and its listing: the
+/// command is ended, its call says so, and no notice is owed for it.
+#[test]
+fn a_command_stopped_before_it_is_listed_ends_and_owes_no_notice() {
+    let pool = WorkerPool::new(901);
+    for (idx, (fault, start, event)) in [
+        (Fault::CloseBeforeListed, EventKind::BgShellStart, EventKind::TabCloseImmediateReopen),
+        (Fault::StopBeforeListed, EventKind::BgShellStart, EventKind::Stop),
+        (Fault::ChildCloseBeforeListed, EventKind::SubagentStartShell, EventKind::TabCloseImmediateReopen),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        run_sequence_inner(&pool, 0xFACE_0002, idx, Some(vec![start, event, EventKind::Send]), Some(fault));
     }
 }
 
