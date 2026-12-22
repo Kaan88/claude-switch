@@ -306,6 +306,8 @@ fn closing_the_other_tabs_takes_their_chats_off_the_phone() {
     let sent = || input.pop().map(|tabs| tabs.iter().map(|tab| tab.id).collect::<Vec<_>>());
     app.publish_remote();
     assert_eq!(sent(), Some(vec![keep, other]));
+    app.drain_opencode_chats(Instant::now());
+    assert_eq!(sent(), None, "nothing changed");
     app.close_other_tabs(keep);
     assert_eq!(sent(), Some(vec![keep]));
 }
@@ -327,29 +329,50 @@ fn off_in_one_window_is_off_in_all_and_a_freed_port_is_taken() {
         app
     };
     let mut now = Instant::now();
-    let mut later = || {
-        now += 2 * CHECK;
+    let mut after = |wait: Duration| {
+        now += wait;
         now
     };
     let (mut first, mut second) = (window(), window());
     assert!(first.remote.server.is_some() && first.remote.error.is_none());
     assert!(second.remote.error.as_ref().unwrap().contains("in use"));
-    second.remote_tick(later());
+    second.remote_tick(after(2 * CHECK));
     assert!(second.remote.server.is_none(), "still in use");
 
     // The first window closes: the second serves the phone.
     first.remote.stop();
-    assert!(second.remote_tick(later()));
+    assert!(second.remote_tick(after(2 * CHECK)));
     assert!(second.remote.server.is_some() && second.remote.error.is_none());
 
     // Off in a window that does not serve ends it in the one that does.
     let mut third = window();
     third.config.remote.enabled = false;
     third.save_config();
-    assert!(second.remote_tick(later()));
+    assert!(second.remote_tick(after(2 * CHECK)));
     assert!(second.remote.server.is_none() && !second.config.remote.enabled);
-    assert_eq!(second.remote.deadline(), None, "nothing to check while it is off");
     assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok());
+
+    // On again elsewhere: a window that had it off notices, and serves when nobody else does.
+    third.config.remote.enabled = true;
+    third.save_config();
+    assert!(!second.remote_tick(after(CHECK)), "looked for less often while it is off");
+    assert!(second.remote_tick(after(CHECK_OFF)));
+    assert!(second.remote.server.is_some() && second.config.remote.enabled);
+
+    // Half of a name typed in the other window is never used here.
+    let host = |app: &AppState| app.remote.requested.as_ref().unwrap().hostname.clone();
+    let before = host(&second);
+    for typed in ["n", "new.exam", "new.example.test"] {
+        third.config.remote.hostname = typed.into();
+        third.save_config();
+        second.remote_tick(after(CHECK));
+        assert_eq!((second.config.remote.hostname.as_str(), host(&second)), (typed, before.clone()));
+    }
+    second.remote_tick(after(CHECK));
+    second.remote_tick(after(CHECK));
+    assert_eq!(host(&second), "new.example.test");
+    assert!(second.remote.server.is_some());
+    second.remote.stop();
 
     // A change made here while the file was read is not undone by it.
     third.config.remote.enabled = true;
@@ -359,7 +382,7 @@ fn off_in_one_window_is_off_in_all_and_a_freed_port_is_taken() {
     third.remote.saved = Some((third.config.remote.clone(), read));
     third.config.remote.emails = "second@example.test".into();
     third.save_config();
-    assert!(!third.take_saved_remote());
+    assert!(!third.take_saved_remote(Instant::now()));
     assert!(third.config.remote.enabled);
     assert_eq!(third.config.remote.emails, "second@example.test");
 }

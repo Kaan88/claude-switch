@@ -98,6 +98,9 @@ const TYPED: Duration = Duration::from_secs(1);
 /// How often the saved settings are read while Remote is on, so switching it off in one window
 /// ends it in all, and how often a port that was in use is tried again.
 const CHECK: Duration = Duration::from_secs(3);
+/// The same while it is off: a window that was open before Remote was turned on in another one
+/// must take over from it later.
+const CHECK_OFF: Duration = Duration::from_secs(30);
 
 struct Server {
     input: Arc<ArrayQueue<Vec<snapshot::Tab>>>,
@@ -142,7 +145,7 @@ pub(crate) struct Service {
     pub(crate) error: Option<String>,
     /// When what was typed in Settings is used.
     typed: Option<Instant>,
-    /// The next [`CHECK`]; none while Remote is off.
+    /// The next [`CHECK`] or [`CHECK_OFF`].
     check: Option<Instant>,
     /// The saved settings being read, and the ones here when that began.
     saved: Option<(Remote, Ticket<Option<Remote>>)>,
@@ -172,6 +175,7 @@ impl Service {
     fn configure(&mut self, settings: &Remote, allowed: bool) {
         if !allowed || !settings.enabled {
             self.stop();
+            self.check = allowed.then(|| Instant::now() + CHECK_OFF);
             return;
         }
         self.typed = None;
@@ -215,16 +219,17 @@ impl AppState {
             self.configure_remote();
         }
         if self.remote.check.is_some_and(|at| at <= now) {
-            if self.remote.server.is_none() && self.remote.typed.is_none() {
+            let enabled = self.config.remote.enabled;
+            if enabled && self.remote.server.is_none() && self.remote.typed.is_none() {
                 self.remote.requested = None;
                 self.configure_remote();
             }
-            self.remote.check = Some(now + CHECK);
+            self.remote.check = Some(now + if enabled { CHECK } else { CHECK_OFF });
             self.read_saved_remote();
             // Whatever closed or changed a tab without saying so here.
             self.publish_remote();
         }
-        let changed = self.take_saved_remote() | (self.remote.error != error);
+        let changed = self.take_saved_remote(now) | (self.remote.error != error);
         if changed {
             crate::dialogs::refresh_remote_rows(self);
         }
@@ -247,7 +252,10 @@ impl AppState {
     }
 
     /// Takes over what another window saved. An edit made here since the read began wins.
-    fn take_saved_remote(&mut self) -> bool {
+    ///
+    /// Settings saves every key typed, so a text may be half of one: it is used once the next
+    /// read finds it unchanged. Turning Remote on or off counts at once.
+    fn take_saved_remote(&mut self, now: Instant) -> bool {
         let Some((here, ticket)) = self.remote.saved.take() else { return false };
         let saved = match ticket.poll() {
             Poll::Pending => {
@@ -260,8 +268,13 @@ impl AppState {
         if saved == here || self.config.remote != here || !self.remote_is_saved() {
             return false;
         }
+        let typed = here.enabled && saved.enabled;
         self.adopt_saved_remote(saved);
-        self.configure_remote();
+        if typed {
+            self.remote.typed = Some(now + CHECK + TYPED);
+        } else {
+            self.configure_remote();
+        }
         true
     }
 

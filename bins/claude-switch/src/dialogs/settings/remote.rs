@@ -109,6 +109,7 @@ mod tests {
 
         apply(&mut st, HOSTNAME, text("other.example.test"));
         apply(&mut st, ENABLED, Value::Bool(false));
-        assert_eq!((st.remote.listening(), st.remote.deadline()), (None, None));
+        assert_eq!(st.remote.listening(), None);
+        assert!(st.remote.deadline().unwrap() > Instant::now() + Duration::from_secs(10), "the typed text is dropped");
     }
 }

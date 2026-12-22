@@ -12,6 +12,8 @@ const signIn = document.querySelector("#signin");
 const RETRY = 2500;
 /** The least time between two reads while a chat streams. */
 const PACE = 1000;
+/** The longest one read may take: a connection lost on the way may never say so. */
+const LIMIT = 30_000;
 const INTERRUPTED = "Connection interrupted. Retrying…";
 const ENDED = "Your sign-in has ended.";
 
@@ -124,11 +126,11 @@ function restore(place) {
   if (Math.abs(target - window.scrollY) >= 1) window.scrollTo(0, target);
 }
 
-/** Which of two keys, such as "12.0.1", comes first. */
+/** Which of two keys, such as "12.0.1", comes first. Notices have parts too large for a Number. */
 function order(a, b) {
-  const [left, right] = [a.split(".").map(Number), b.split(".").map(Number)];
+  const [left, right] = [a.split(".").map(BigInt), b.split(".").map(BigInt)];
   const at = left.findIndex((part, n) => part !== right[n]);
-  return at < 0 ? 0 : left[at] - right[at];
+  return at < 0 ? 0 : left[at] < right[at] ? -1 : 1;
 }
 
 /** Shows the newest page, and keeps the messages before it. */
@@ -209,11 +211,21 @@ function renderTabs() {
 
 /** What `path` has now with its tag, or null when there is nothing newer than `tag`. */
 async function read(path, tag) {
+  const abort = new AbortController();
+  const limit = setTimeout(() => abort.abort(), LIMIT);
+  try {
+    return await answer(path, tag, abort.signal);
+  } finally {
+    clearTimeout(limit);
+  }
+}
+
+async function answer(path, tag, signal) {
   // With this header Cloudflare answers 401 when the sign-in has ended. Without it, it sends the
   // request on to its login page, which looks like a broken connection from here.
   const headers = { "X-Requested-With": "XMLHttpRequest" };
   if (tag) headers["If-None-Match"] = tag;
-  const options = { cache: "no-store", credentials: "same-origin", redirect: "manual", headers };
+  const options = { cache: "no-store", credentials: "same-origin", redirect: "manual", headers, signal };
   const response = await fetch(path, options).catch(() => { throw new Error(INTERRUPTED); });
   if (response.status === 401 || response.status === 403 || response.type === "opaqueredirect") {
     signOut();

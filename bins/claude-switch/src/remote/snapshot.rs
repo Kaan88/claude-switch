@@ -291,13 +291,16 @@ impl Parent {
                 .map_or(end, |item| item.message + 1);
             if hidden.is_none_or(|start| offset <= start) {
                 let label = if piece.thought { "Reasoning" } else { "Assistant" };
-                push_whole(&mut items, (offset, usize::MAX / 4 + i), label, session.mask_stream_text(&piece.text));
+                push_whole(&mut items, (offset, usize::MAX / 4 + i), label, session.mask_ended_text(&piece.text));
             }
         }
         for (i, (at, notice)) in self.notices.iter().enumerate() {
             let at = at.map_or(end, |at| at as usize);
             if hidden.is_none_or(|start| at <= start) {
-                items.push(Item::new((at, usize::MAX / 2 + i, 0), "Notice", session.mask_stream_text(notice)));
+                // `new` may have cut a long one.
+                let cut = notice.len() >= MAX_TEXT - 3;
+                let text = if cut { session.mask_stream_text(notice) } else { session.mask_ended_text(notice) };
+                items.push(Item::new((at, usize::MAX / 2 + i, 0), "Notice", text));
             }
         }
         items.sort_by_key(|item| item.key);
@@ -675,6 +678,14 @@ mod tests {
         config.cwd = scratch.to_path_buf();
         let session = Arc::new(Session::open("remote-mask", config, Default::default(), Arc::new(|| {})).unwrap());
         session.protect_key(&secret);
+
+        for (notice, shown) in [
+            ("Read the file of f", "Read the file of f"),
+            ("It was fixture-secret-12345", "It was ********************"),
+            ("Stopped at fixture-sec", "Stopped at "),
+        ] {
+            assert_eq!(Parent::new(&session, &[], std::iter::once((None, notice))).items()[0].text, shown);
+        }
 
         let mut tab = Tab { title: "fixture-secret-12345".into(), ..Tab::sample(1) };
         tab.parent =

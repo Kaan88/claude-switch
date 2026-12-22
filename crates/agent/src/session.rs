@@ -1614,7 +1614,7 @@ impl Session {
         // preceding visible block, even after later turns have arrived.
         if !pieces.is_empty() {
             let history = store.snapshot();
-            let shown = crate::shown::shown(&history);
+            let shown = crate::shown::shown_with_pictures(&history, false);
             for piece in &mut pieces {
                 if let Some(at) = history.messages().iter().position(|m| m.id.as_ref() == Some(&piece.anchor))
                     && let Some(id) =
@@ -2290,6 +2290,12 @@ impl Session {
     /// Mask a growing buffer, keeping a possible partial key out until more text arrives.
     pub fn mask_stream_text(&self, text: &str) -> String {
         self.redactor().stream_prefix(text)
+    }
+
+    /// Mask text that will not grow, such as what a stopped turn left. A long part of a key at
+    /// its end is kept out.
+    pub fn mask_ended_text(&self, text: &str) -> String {
+        self.redactor().ended_text(text)
     }
 
     fn submit(&self, submission: Submission, confirmed: Option<&UndoBoundary>) -> Result<bool, ActionError> {

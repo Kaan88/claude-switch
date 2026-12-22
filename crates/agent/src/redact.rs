@@ -365,6 +365,18 @@ impl Redactor {
         String::from_utf8(ready).expect("redaction keeps UTF-8 text")
     }
 
+    /// For text that will not grow. A few last letters that could begin a key are kept; a part of
+    /// a key long enough to be one, left by a turn that was stopped inside it, is not.
+    pub(crate) fn ended_text(&self, text: &str) -> String {
+        let held = self.stream_prefix(text);
+        if text.len() - held.len() >= SHORTEST {
+            return held;
+        }
+        let mut text = text.to_owned();
+        self.output(&mut text);
+        text
+    }
+
     /// A persisted preview uses the same byte offsets as its archive.
     pub(crate) fn output(&self, text: &mut String) {
         if !self.is_empty() {

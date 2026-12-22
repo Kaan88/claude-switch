@@ -132,6 +132,7 @@ class Phone {
       history: this.history,
       location: { reload: () => { this.reloads += 1; } },
       EventSource,
+      AbortController,
       fetch: (path, options) => this.answer(path, options),
       Date: { now: () => this.now },
       setTimeout: (run, wait) => { this.timers.push({ run, at: this.now + wait }); return this.timers.at(-1); },
@@ -140,7 +141,7 @@ class Phone {
   }
 
   /** What Cloudflare and Switch answer. */
-  async answer(path, { headers = {}, redirect } = {}) {
+  async answer(path, { headers = {}, redirect, signal } = {}) {
     const request = { path, at: this.now };
     this.requests.push(request);
     const reply = (status, body = "", tag = null) => {
@@ -155,6 +156,9 @@ class Phone {
     };
     const { state, run, tabs } = this.server;
     if (state === "down") return reply(502);
+    if (state === "stuck") {
+      return new Promise((_, fail) => signal?.addEventListener("abort", () => fail(new Error("aborted"))));
+    }
     if (state === "signed out") {
       if (headers["X-Requested-With"] === "XMLHttpRequest") return reply(401);
       if (redirect === "manual") return { ...reply(0), type: "opaqueredirect" };
@@ -277,6 +281,34 @@ test("an ended sign-in clears the page and asks for a new one", async () => {
   assert.equal(phone.requests.length, asked, "nothing is tried again and again");
   phone.byId.signin.click();
   assert.equal(phone.reloads, 1);
+});
+
+test("a read that never ends is given up", async () => {
+  const phone = await reading(5);
+  phone.server.state = "stuck";
+  phone.update();
+  await phone.pass(5000);
+  phone.server.state = "up";
+  phone.say("1", 3);
+  phone.update();
+  await phone.pass(40_000);
+  assert.deepEqual(phone.shown(), range(1, 8));
+  assert.equal(phone.status(), "");
+});
+
+test("notices beside each other all stay when the page moves on", async () => {
+  const phone = await reading(5);
+  // As `snapshot.rs` numbers them: from half of the largest usize.
+  for (const block of ["9223372036854775807", "9223372036854775808"]) {
+    phone.server.tabs.get("1").items.push({ ...item(5, block, "Notice"), key: `5.${block}.0` });
+  }
+  phone.update();
+  await phone.pass(2000);
+  // The newest hundred now begin with the second notice.
+  phone.say("1", 99);
+  phone.update();
+  await phone.pass(2000);
+  assert.equal(phone.articles().length, 106);
 });
 
 test("new messages leave no gap after Earlier", async () => {
