@@ -491,12 +491,12 @@ impl AppState {
     /// Starts the calls that ask Claude Code what a silent tab does (`cli_state`).
     fn ask_cli_states(&mut self) {
         for at in 0..self.tabs.list.len() {
+            if !self.tabs.list[at].pane.as_ref().is_some_and(|pane| pane.chat.cli_state.unasked()) {
+                continue;
+            }
             let wake = self.wake_fn();
             let tab = &mut self.tabs.list[at];
             let Some(state) = tab.pane.as_mut().map(|pane| &mut pane.chat.cli_state) else { continue };
-            if !state.unasked() {
-                continue;
-            }
             let account = tab.account.as_ref().and_then(|slug| self.config.accounts.iter().find(|a| a.slug == *slug));
             match (account, &tab.session) {
                 (Some(account), Some(session)) => state.start(account.clone(), session.clone(), wake),
@@ -696,7 +696,9 @@ impl AppState {
             redraw |= shown
                 && (changed || catalog || suggested || reported || advanced || collected || recalled || queued || room);
         }
-        self.ask_cli_states();
+        if asks_cli {
+            self.ask_cli_states();
+        }
         let mut paired = Vec::new();
         for tab in &mut self.tabs.list {
             let Some(pane) = &mut tab.pane else { continue };
