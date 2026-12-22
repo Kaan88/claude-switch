@@ -3528,6 +3528,7 @@ fn native_goal_stays_quiet_while_background_shell_runs_and_handles_blocked_witho
         ),
     ]);
     let (mut st, id, _) = tab_with_endpoint("goal-bg-quiet", endpoint(&model.url));
+    st.set_native_mode(id, NativeMode::Ask);
     st.native_session(id).unwrap().history_file().unwrap().set_title("Goal bg quiet").unwrap();
     st.native_lives[&id].meter.prompt_suggestions.store(false, Ordering::Relaxed);
     st.set_goal(Instant::now(), id, "Run the background command");
@@ -3865,6 +3866,15 @@ fn replaced_mcp_server_never_inherits_pending_always_always_wide_or_rule_reconsi
     assert!(!session.allow_pending_by_rule("m1"), "stale rule for old server A must not auto-allow after replacement");
     session.rules().write().unwrap().mcp_servers.clear();
 
+    // The rules changed too, so the card is renewed: a click on it as it was does not count, and it
+    // offers no Always for a server that is gone.
+    assert!(port.send(Command::Permission { key: card_m1.key.clone(), decision: Decision::AlwaysWide, message: None }));
+    let old_key = card_m1.key;
+    let card_m1 = wait_ask(&mut port, "m1");
+    assert_ne!(card_m1.key, old_key);
+    assert_eq!((card_m1.save.len(), card_m1.native_scope), (0, None));
+    assert!(session.is_asking());
+
     // Scenario A: choosing AlwaysWide on stale card m1 must NOT save a grant for B and must
     // invalidate m1 so the model must ask again for B.
     assert!(port.send(Command::Permission { key: card_m1.key.clone(), decision: Decision::AlwaysWide, message: None }));
@@ -4188,6 +4198,7 @@ fn model_switch_succeeds_while_background_call_runs_and_new_model_receives_compl
         default_effort: None,
     });
     let (mut st, id, _) = tab_with_endpoint("switch-with-bg", ep);
+    st.set_native_mode(id, NativeMode::Ask);
     let conv_requests = || {
         model
             .model_requests()
@@ -4378,6 +4389,7 @@ fn native_goal_ignores_preexisting_background_server_and_completes() {
         fake::anthropic_turn(&[r#"{"verdict":"met","reason":"bug fixed","changed":true}"#], &[], Tokens::default()),
     ]);
     let (mut st, id, _) = tab_with_endpoint("goal-baseline-server", endpoint(&model.url));
+    st.set_native_mode(id, NativeMode::Ask);
     st.native_session(id).unwrap().history_file().unwrap().set_title("Baseline server").unwrap();
     st.native_lives[&id].meter.prompt_suggestions.store(false, Ordering::Relaxed);
 
@@ -4428,6 +4440,7 @@ fn native_goal_releases_wait_when_budget_blocks_automatic_wake() {
         ),
     ]);
     let (mut st, id, _) = tab_with_endpoint("goal-budget-blocks-wake", endpoint(&model.url));
+    st.set_native_mode(id, NativeMode::Ask);
     st.native_session(id).unwrap().history_file().unwrap().set_title("Budget wake").unwrap();
     st.native_lives[&id].meter.prompt_suggestions.store(false, Ordering::Relaxed);
 
@@ -4630,6 +4643,7 @@ fn model_switch_via_composer_succeeds_while_background_mcp_call_runs_and_new_mod
         ..Default::default()
     });
     let id = st.open_native_agent_tab(&dir, None, None).unwrap();
+    st.set_native_mode(id, NativeMode::Ask);
     opened(&mut st, id);
     st.native_session(id).unwrap().history_file().unwrap().set_title("MCP switch").unwrap();
     st.native_lives[&id].meter.prompt_suggestions.store(false, Ordering::Relaxed);

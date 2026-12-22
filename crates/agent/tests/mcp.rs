@@ -749,7 +749,7 @@ fn restored_mcp_question_old_session_without_record_cannot_be_approved_and_fresh
         .map(|line| {
             let mut v: serde_json::Value = serde_json::from_str(line).unwrap();
             if let Some(notes) =
-                v.pointer_mut("/native/metadata/operation_notes/native").and_then(serde_json::Value::as_object_mut)
+                v.pointer_mut("/native/metadata/operations/native").and_then(serde_json::Value::as_object_mut)
             {
                 notes.remove("mcp_asks");
             }
