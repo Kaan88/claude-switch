@@ -414,7 +414,13 @@ fn snowflake_host(account: &str) -> String {
 pub fn listed(id: &str, model: &str) -> crate::probe::Listed {
     match find(id) {
         Some(preset) => models::listed(preset, model.to_owned()),
-        None => crate::probe::Listed { id: model.to_owned(), window: None, live_window: false, efforts: Vec::new() },
+        None => crate::probe::Listed {
+            id: model.to_owned(),
+            window: None,
+            live_window: false,
+            efforts: Vec::new(),
+            default_effort: None,
+        },
     }
 }
 

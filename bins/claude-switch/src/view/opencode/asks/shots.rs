@@ -196,6 +196,7 @@ fn permission_shell_ask() -> Vec<Ask> {
             message: Some("Run the eviction benchmark".into()),
             native_scope: None,
             for_session: false,
+            covers: Default::default(),
             incomplete: false,
         }),
         Ask::Permission(PermissionAsk {
@@ -207,6 +208,7 @@ fn permission_shell_ask() -> Vec<Ask> {
             message: None,
             native_scope: None,
             for_session: false,
+            covers: Default::default(),
             incomplete: false,
         }),
         Ask::Form(FormAsk {
@@ -230,6 +232,7 @@ fn permission_200_resources() -> Ask {
         message: Some("Update module headers across the workspace.".into()),
         native_scope: None,
         for_session: false,
+        covers: Default::default(),
         incomplete: false,
     })
 }
@@ -248,6 +251,7 @@ fn permission_no_save_long_cmd() -> Ask {
         message: None,
         native_scope: None,
         for_session: false,
+        covers: Default::default(),
         incomplete: false,
     })
 }
@@ -347,6 +351,64 @@ fn form_terminal_only() -> Ask {
     })
 }
 
+fn command_scope_asks() -> Vec<(&'static str, Ask)> {
+    use crate::opencode_chat::types::{AskKey, Covers, NativeScope, SessionCommand};
+    let ask = |id: &str, command: &str, scope: Option<NativeScope>, save: &[&str], session, exact: &[bool]| {
+        Ask::Permission(PermissionAsk {
+            key: AskKey { session: "s1".into(), id: id.into(), revision: 1 },
+            subagent: None,
+            native_scope: scope,
+            action: "bash".into(),
+            resources: vec![command.into()],
+            save: save.iter().map(|s| (*s).to_owned()).collect(),
+            for_session: true,
+            covers: Covers { session: Some(session), exact: exact.to_vec() },
+            message: Some("Auto mode needs your approval to run this command.".into()),
+            incomplete: false,
+        })
+    };
+    let long = "some-very-long-build-tool-name subcommand";
+    vec![
+        (
+            "Outside: prefix",
+            ask(
+                "a",
+                "cargo test -p core",
+                Some(NativeScope::OutsideShell { prefix: "cargo test".into() }),
+                &["cargo test"],
+                SessionCommand::OutsidePrefix("cargo test".into()),
+                &[false],
+            ),
+        ),
+        (
+            "Outside: long prefix",
+            ask(
+                "b",
+                "some-very-long-build-tool-name subcommand --release",
+                Some(NativeScope::OutsideShell { prefix: long.into() }),
+                &[long],
+                SessionCommand::OutsidePrefix(long.into()),
+                &[false],
+            ),
+        ),
+        (
+            "Outside: git push",
+            ask("c", "git push origin feat", None, &[], SessionCommand::Exact { outside: true }, &[]),
+        ),
+        (
+            "Sandbox: exact and prefix",
+            ask(
+                "d",
+                "git status; git push origin feat",
+                Some(NativeScope::Shell),
+                &["git status", "git push origin feat"],
+                SessionCommand::Exact { outside: false },
+                &[false, true],
+            ),
+        ),
+    ]
+}
+
 #[test]
 #[ignore = "writes offscreen comparison pictures of OpenCode ask cards beside Claude's cards"]
 fn opencode_asks_shots() {
@@ -440,6 +502,17 @@ fn opencode_asks_shots() {
                 ],
             );
             grid.write_png(&dir.join(format!("timed-cards-{theme_name}-{size_name}.png"))).unwrap();
+            // 5. Command cards, whose choices say what they cover.
+            let cards: Vec<_> = command_scope_asks()
+                .into_iter()
+                .map(|(label, ask)| {
+                    let mut asks = Asks { test_clock: Some(t0), ..Default::default() };
+                    asks.set(&[ask]);
+                    (label, render_asks_card(&mut asks, pal, card_w))
+                })
+                .collect();
+            let grid = compose_grid(pal, &cards);
+            grid.write_png(&dir.join(format!("command-scopes-{theme_name}-{size_name}.png"))).unwrap();
         }
     }
     eprintln!("Wrote OpenCode ask card comparison pictures to: {}", dir.display());

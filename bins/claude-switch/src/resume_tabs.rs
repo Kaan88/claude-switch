@@ -4827,6 +4827,7 @@ mod tests {
             message: None,
             native_scope: None,
             for_session: false,
+            covers: Default::default(),
             incomplete: false,
         }));
         for (seen, reconnecting) in [(true, false), (true, true), (false, false)] {

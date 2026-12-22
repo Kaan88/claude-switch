@@ -522,7 +522,13 @@ fn make_handler(shared: Arc<Mutex<DynamicState>>) -> impl Fn(&Recorded) -> Reply
 }
 
 fn model_info(id: &str) -> NativeModel {
-    NativeModel { id: id.into(), context_window: Some(200_000), manual_window: true, efforts: Vec::new() }
+    NativeModel {
+        id: id.into(),
+        context_window: Some(200_000),
+        manual_window: true,
+        efforts: Vec::new(),
+        default_effort: None,
+    }
 }
 
 fn endpoint(name: &str, url: &str) -> Endpoint {

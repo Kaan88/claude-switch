@@ -84,6 +84,10 @@ pub struct Model {
     /// The effort levels the endpoint lists for it (`low` ... `max`), in its order; empty: the
     /// model picker offers none.
     pub efforts: Vec<String>,
+    /// The effort the endpoint reports as the model's own default (`default_effort` in its model
+    /// list), when it publishes one. Kept apart from an explicit choice: on "Default" no effort is
+    /// sent and the picker shows this level. `None`: the endpoint reports none (old files too).
+    pub default_effort: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -608,7 +612,9 @@ pub(super) fn read_models(v: &Value) -> Vec<Model> {
             .collect();
         // Older settings did not distinguish the two sources. Keep any existing cap.
         let manual_window = context_window.is_some() && m["manualWindow"].as_bool().unwrap_or(true);
-        models.push(Model { id: id.to_owned(), context_window, manual_window, efforts });
+        // Absent in old files; only a level the agent knows is kept.
+        let default_effort = m["defaultEffort"].as_str().filter(|e| EFFORTS.contains(e)).map(str::to_owned);
+        models.push(Model { id: id.to_owned(), context_window, manual_window, efforts, default_effort });
     }
     models
 }
@@ -618,7 +624,8 @@ pub(super) fn models_json(models: &[Model]) -> Value {
         .iter()
         .map(|m| {
             json!({
-                "id": m.id, "contextWindow": m.context_window, "manualWindow": m.manual_window, "efforts": m.efforts
+                "id": m.id, "contextWindow": m.context_window, "manualWindow": m.manual_window, "efforts": m.efforts,
+                "defaultEffort": m.default_effort
             })
         })
         .collect()
@@ -1024,6 +1031,7 @@ mod tests {
                         context_window: Some(1_000_000),
                         manual_window: true,
                         efforts: vec!["low".into(), "max".into()],
+                        default_effort: Some("high".into()),
                     }],
                     cold_minutes: Some(55),
                     provider: None,
@@ -1039,6 +1047,7 @@ mod tests {
                         context_window: None,
                         manual_window: false,
                         efforts: Vec::new(),
+                        default_effort: None,
                     }],
                     cold_minutes: None,
                     provider: None,
@@ -1079,7 +1088,13 @@ mod tests {
         assert_eq!(read.endpoints[0].cold_minutes, None, "outside 1 to 240 is unset");
         assert_eq!(
             read.endpoints[0].models,
-            vec![Model { id: "m".into(), context_window: None, manual_window: false, efforts: Vec::new() }]
+            vec![Model {
+                id: "m".into(),
+                context_window: None,
+                manual_window: false,
+                efforts: Vec::new(),
+                default_effort: None
+            }]
         );
     }
 

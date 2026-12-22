@@ -10,7 +10,9 @@ use mdshared_ui::theme::{DARK, LIGHT};
 use serde_json::json;
 
 use super::*;
-use crate::opencode_chat::types::{Ask, Choice, Command, Decision, Field, FieldKind, FormAsk, PermissionAsk};
+use crate::opencode_chat::types::{
+    Ask, Choice, Command, Covers, Decision, Field, FieldKind, FormAsk, PermissionAsk, SessionCommand,
+};
 
 fn paint_asks(asks: &mut Asks, area: Rect, now: Instant) -> Bitmap {
     paint_asks_with_visibility(asks, area, now, true)
@@ -91,6 +93,7 @@ fn sample_permission(id: &str, save: Vec<&str>) -> Ask {
         message: Some("Run the crate test suite.".into()),
         native_scope: None,
         for_session: false,
+        covers: Default::default(),
         incomplete: false,
     })
 }
@@ -763,6 +766,7 @@ fn very_long_command_and_200_resources_scroll_and_expand_without_hiding_anything
         message: None,
         native_scope: None,
         for_session: false,
+        covers: Default::default(),
         incomplete: false,
     });
     let mut asks = Asks::default();
@@ -810,6 +814,7 @@ fn very_long_command_and_200_resources_scroll_and_expand_without_hiding_anything
         message: None,
         native_scope: None,
         for_session: false,
+        covers: Default::default(),
         incomplete: false,
     });
     asks.set(&[ask_cmd]);
@@ -888,6 +893,7 @@ fn revision_or_session_change_under_held_press_cancels_and_dispatches_full_key()
         message: None,
         native_scope: None,
         for_session: false,
+        covers: Default::default(),
         incomplete: false,
     });
     let root_rev2 = Ask::Permission(PermissionAsk {
@@ -899,6 +905,7 @@ fn revision_or_session_change_under_held_press_cancels_and_dispatches_full_key()
         message: None,
         native_scope: None,
         for_session: false,
+        covers: Default::default(),
         incomplete: false,
     });
     let child_same_id = Ask::Permission(PermissionAsk {
@@ -910,6 +917,7 @@ fn revision_or_session_change_under_held_press_cancels_and_dispatches_full_key()
         message: None,
         native_scope: None,
         for_session: false,
+        covers: Default::default(),
         incomplete: false,
     });
 
@@ -992,6 +1000,7 @@ fn incomplete_permission_disables_approvals_escapes_control_and_bidi_and_lists_s
         message: None,
         native_scope: None,
         for_session: false,
+        covers: Default::default(),
         incomplete: true,
     });
     let mut asks = Asks::default();
@@ -2568,6 +2577,7 @@ fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
         resources: vec!["https://docs.rs/tokio".into()],
         save: vec!["docs.rs".into()],
         for_session: true,
+        covers: Default::default(),
         message: None,
         incomplete: false,
     };
@@ -2592,6 +2602,7 @@ fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
         resources: vec!["rust borrow checker".into()],
         save: vec!["*".into()],
         for_session: true,
+        covers: Default::default(),
         message: None,
         incomplete: false,
     };
@@ -2618,6 +2629,7 @@ fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
         resources: vec![r"C:\work\shared-lib\lib.rs".into()],
         save: vec![r"C:\work\shared-lib".into()],
         for_session: true,
+        covers: Default::default(),
         message: Some("Writes outside the working folder.".into()),
         incomplete: false,
     };
@@ -2642,6 +2654,7 @@ fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
         resources: vec!["windows-ci --wait test".into()],
         save: vec!["windows-ci".into()],
         for_session: true,
+        covers: Covers { session: Some(SessionCommand::OutsidePrefix("windows-ci".into())), exact: vec![false] },
         message: Some("Runs outside the sandbox with network access.".into()),
         incomplete: false,
     };
@@ -2652,12 +2665,50 @@ fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
         labels,
         vec![
             ("Allow once", Hit::AllowOnce),
-            ("Allow for this session", Hit::AllowForSession),
+            ("Allow commands starting with windows-ci outside the sandbox for this session", Hit::AllowForSession),
             ("Always allow commands starting with windows-ci outside the sandbox", Hit::AlwaysAllow),
             ("Reject", Hit::Reject),
         ]
     );
-    assert_eq!(choices.rows[2].desc, "For this project");
+    assert_eq!(
+        choices.rows[2].desc,
+        "For this project. Also scripts whose every command starts with an allowed prefix."
+    );
+
+    // A long prefix keeps "starting with" and is shown whole under both choices.
+    let prefix = "some-very-long-tool-name-here subcommand".to_owned();
+    let mut long = outside_shell.clone();
+    long.native_scope = Some(NativeScope::OutsideShell { prefix: prefix.clone() });
+    long.save = vec![prefix.clone()];
+    long.covers.session = Some(SessionCommand::OutsidePrefix(prefix.clone()));
+    let choices = layout::permission_choice_rows(&long, 440.0, 1.0);
+    assert!(choices.scope_complete);
+    for row in &choices.rows[1..3] {
+        assert!(row.label.contains("starting with") && row.label.contains("outside the sandbox"), "{}", row.label);
+        assert!(row.desc.contains(&prefix), "{}", row.desc);
+    }
+
+    // What is remembered or saved exactly is called exact.
+    for (outside, label) in [
+        (true, "Allow this exact command outside the sandbox for this session"),
+        (false, "Allow this exact command for this session"),
+    ] {
+        let mut exact = outside_shell.clone();
+        exact.native_scope = Some(NativeScope::Shell);
+        exact.save = vec!["git push origin feat".into()];
+        exact.covers = Covers { session: Some(SessionCommand::Exact { outside }), exact: vec![true] };
+        let choices = layout::permission_choice_rows(&exact, 440.0, 1.0);
+        assert_eq!(choices.rows[1].label, label);
+        assert_eq!(choices.rows[2].label, "Always allow this exact command");
+    }
+    let mut mixed = outside_shell.clone();
+    mixed.native_scope = Some(NativeScope::Shell);
+    mixed.save = vec!["git status".into(), "git push origin feat".into()];
+    mixed.covers = Covers { session: None, exact: vec![false, true] };
+    let choices = layout::permission_choice_rows(&mixed, 440.0, 1.0);
+    let always = choices.rows.iter().find(|r| r.hit == Hit::AlwaysAllow).unwrap();
+    assert_eq!(always.label, "Always allow commands starting with");
+    assert_eq!(always.desc.matches("(this exact command only)").count(), 1, "{}", always.desc);
 }
 
 #[test]
@@ -2671,6 +2722,7 @@ fn asks_set_deduplicates_duplicate_prompts_for_one_call() {
         resources: vec!["echo hi".into()],
         save: vec![],
         for_session: false,
+        covers: Default::default(),
         message: None,
         incomplete: false,
     });
@@ -2682,6 +2734,7 @@ fn asks_set_deduplicates_duplicate_prompts_for_one_call() {
         resources: vec!["echo hi".into()],
         save: vec![],
         for_session: false,
+        covers: Default::default(),
         message: None,
         incomplete: false,
     });
@@ -2693,6 +2746,7 @@ fn asks_set_deduplicates_duplicate_prompts_for_one_call() {
         resources: vec!["a.txt".into()],
         save: vec![],
         for_session: false,
+        covers: Default::default(),
         message: None,
         incomplete: false,
     });

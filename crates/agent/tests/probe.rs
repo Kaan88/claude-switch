@@ -46,7 +46,13 @@ fn a_model_the_catalogue_knows_gets_its_window() {
     let unknown = models.iter().find(|m| m.id == "gateway-only-name").unwrap();
     assert_eq!(
         unknown,
-        &Listed { id: "gateway-only-name".into(), window: None, live_window: false, efforts: Vec::new() }
+        &Listed {
+            id: "gateway-only-name".into(),
+            window: None,
+            live_window: false,
+            efforts: Vec::new(),
+            default_effort: None
+        }
     );
     let known = models.iter().find(|m| m.id == "claude-opus-4-5").unwrap();
     assert!(known.window.is_some_and(|w| w >= 100_000), "{known:?}");
@@ -71,9 +77,24 @@ fn a_window_the_endpoint_gives_wins() {
     let models = probe::models(&config(Format::OpenAi, &model.url)).unwrap();
     assert_eq!(
         models[0],
-        Listed { id: "sonnet[1m]".into(), window: Some(1_000_000), live_window: true, efforts: Vec::new() }
+        Listed {
+            id: "sonnet[1m]".into(),
+            window: Some(1_000_000),
+            live_window: true,
+            efforts: Vec::new(),
+            default_effort: None
+        }
     );
-    assert_eq!(models[1], Listed { id: "gpt-6".into(), window: Some(400_000), live_window: true, efforts: Vec::new() });
+    assert_eq!(
+        models[1],
+        Listed {
+            id: "gpt-6".into(),
+            window: Some(400_000),
+            live_window: true,
+            efforts: Vec::new(),
+            default_effort: None
+        }
+    );
 }
 
 #[test]
@@ -87,6 +108,19 @@ fn effort_levels_are_read_from_the_models_capabilities() {
     );
     let models = probe::models(&config(Format::Anthropic, &model.url)).unwrap();
     assert_eq!(models[0].efforts, ["low", "max"]);
+}
+
+#[test]
+fn an_advertised_default_effort_is_read_and_none_stays_none() {
+    let model = FakeModel::start(vec![]);
+    model.set_models(
+        200,
+        json!({"data": [{"id": "a", "default_effort": "high"}, {"id": "b", "default_effort": null}, {"id": "c"},
+            {"id": "d", "default_effort": "bogus"}]}),
+    );
+    let models = probe::models(&config(Format::Anthropic, &model.url)).unwrap();
+    let defaults: Vec<_> = models.iter().map(|m| m.default_effort.as_deref()).collect();
+    assert_eq!(defaults, [Some("high"), None, None, None]);
 }
 
 #[test]

@@ -537,8 +537,25 @@ pub enum NativeScope {
     WebSearch,
     OutsideFolder { folder: String, display: String },
 }
+/// What a command card's choices cover, as the session will match it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Covers {
+    /// "Allow for this session" on a command. `None`: not a command.
+    pub session: Option<SessionCommand>,
+    /// Beside `save`: the entry is matched as that exact command only.
+    pub exact: Vec<bool>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionCommand {
+    Exact {
+        outside: bool,
+    },
+    /// Every command starting with this, outside the sandbox.
+    OutsidePrefix(String),
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PermissionAsk {
+    pub covers: Covers,
     pub native_scope: Option<NativeScope>,
     pub key: AskKey,
     pub subagent: Option<String>,

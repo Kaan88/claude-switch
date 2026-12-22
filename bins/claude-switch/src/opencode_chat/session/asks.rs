@@ -663,6 +663,7 @@ fn parse_permission(root: Option<&str>, state: &AsksState, value: &Value) -> Opt
         message,
         native_scope: None,
         for_session: false,
+        covers: Default::default(),
         incomplete,
     })
 }

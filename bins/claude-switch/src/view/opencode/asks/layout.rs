@@ -237,12 +237,20 @@ fn scope_lines(
 
 /// Scope lines shown under "Always allow", one quoted pattern at a time.
 pub(super) fn save_scope_text(save: &[String], width: f32, scale: f32) -> (String, bool) {
+    scope_text("For this project:", save, &[], width, scale)
+}
+
+/// [`save_scope_text`] under another heading, marking the entries that cover only themselves.
+fn scope_text(header: &str, save: &[String], exact: &[bool], width: f32, scale: f32) -> (String, bool) {
     let pal = &mdshared_ui::theme::DARK;
     let marker_w = text_layout("␠", pal, pal.text, scale, width, NOTE_SIZE, false).width();
-    let mut out = String::from("For this project:");
+    let mut out = String::from(header);
     let mut complete = true;
-    for pattern in save {
-        let entry = format!("•\u{00A0}{}", scope_literal(pattern));
+    for (i, pattern) in save.iter().enumerate() {
+        let mut entry = format!("•\u{00A0}{}", scope_literal(pattern));
+        if exact.get(i) == Some(&true) {
+            entry.push_str(" (this exact command only)");
+        }
         let (lines, fitted) = scope_lines(&entry, width, marker_w, |wrap_w| {
             text_layout(&entry, pal, pal.text, scale, wrap_w, NOTE_SIZE, false).line_ranges().collect()
         });
@@ -366,29 +374,46 @@ pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: 
         rows.push(ChoiceRow { hit, focus, label, desc, metrics });
     };
     push(&mut rows, Hit::AllowOnce, FocusTarget::AllowOnce, "Allow once".into(), String::new());
+    let mut scope_complete = true;
     if perm.for_session {
-        let session_label = match &perm.native_scope {
-            Some(crate::opencode_chat::types::NativeScope::OutsideFolder { display, .. }) => {
+        use crate::opencode_chat::types::{NativeScope, SessionCommand};
+        let mut desc = String::new();
+        let session_label = match (&perm.native_scope, &perm.covers.session) {
+            (Some(NativeScope::OutsideFolder { display, .. }), _) => {
                 format!("Allow edits in {} for this session", escape_visible(display))
+            }
+            (_, Some(SessionCommand::Exact { outside: false })) => "Allow this exact command for this session".into(),
+            (_, Some(SessionCommand::Exact { outside: true })) => {
+                "Allow this exact command outside the sandbox for this session".into()
+            }
+            (_, Some(SessionCommand::OutsidePrefix(prefix))) if prefix.len() <= 24 => {
+                format!("Allow commands starting with {} outside the sandbox for this session", escape_visible(prefix))
+            }
+            (_, Some(SessionCommand::OutsidePrefix(prefix))) => {
+                let (scope, complete) = scope_text("Starting with:", std::slice::from_ref(prefix), &[], text_w, scale);
+                scope_complete = complete;
+                desc = scope;
+                "Allow commands starting with this, outside the sandbox, for this session".into()
             }
             _ => "Allow for this session".into(),
         };
-        push(&mut rows, Hit::AllowForSession, FocusTarget::AllowForSession, session_label, String::new());
+        push(&mut rows, Hit::AllowForSession, FocusTarget::AllowForSession, session_label, desc);
     }
-    let mut scope_complete = true;
     if let Some(native) = &perm.native_scope {
         use crate::opencode_chat::types::NativeScope;
         match native {
             NativeScope::Shell => {
-                let (scope, complete) = save_scope_text(&perm.save, text_w, scale);
-                scope_complete = complete;
-                push(
-                    &mut rows,
-                    Hit::AlwaysAllow,
-                    FocusTarget::AlwaysAllow,
-                    "Always allow commands starting with".into(),
-                    scope,
-                );
+                let exact = &perm.covers.exact;
+                let all_exact = !perm.save.is_empty() && exact.len() == perm.save.len() && !exact.contains(&false);
+                let marks: &[bool] = if all_exact { &[] } else { exact };
+                let (scope, complete) = scope_text("For this project:", &perm.save, marks, text_w, scale);
+                scope_complete &= complete;
+                let title = match (all_exact, perm.save.len()) {
+                    (true, 1) => "Always allow this exact command",
+                    (true, _) => "Always allow these exact commands",
+                    (false, _) => "Always allow commands starting with",
+                };
+                push(&mut rows, Hit::AlwaysAllow, FocusTarget::AlwaysAllow, title.into(), scope);
                 push(
                     &mut rows,
                     Hit::AlwaysWide,
@@ -398,7 +423,7 @@ pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: 
                 );
             }
             NativeScope::OutsideShell { prefix } => {
-                let (label, desc, complete) = if prefix.len() <= 24 {
+                let (label, mut desc, complete) = if prefix.len() <= 24 {
                     (
                         format!("Always allow commands starting with {} outside the sandbox", escape_visible(prefix)),
                         "For this project".into(),
@@ -406,9 +431,11 @@ pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: 
                     )
                 } else {
                     let (scope, complete) = save_scope_text(&perm.save, text_w, scale);
-                    ("Always allow commands outside the sandbox".into(), scope, complete)
+                    ("Always allow commands starting with this, outside the sandbox".into(), scope, complete)
                 };
-                scope_complete = complete;
+                desc.push_str(if prefix.len() <= 24 { ". " } else { "\n" });
+                desc.push_str("Also scripts whose every command starts with an allowed prefix.");
+                scope_complete &= complete;
                 push(&mut rows, Hit::AlwaysAllow, FocusTarget::AlwaysAllow, label, desc);
             }
             NativeScope::Mcp { server, tool } => {
@@ -436,7 +463,7 @@ pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: 
                     let (scope, complete) = save_scope_text(&perm.save, text_w, scale);
                     ("Always allow this domain".into(), scope, complete)
                 };
-                scope_complete = complete;
+                scope_complete &= complete;
                 push(&mut rows, Hit::AlwaysAllow, FocusTarget::AlwaysAllow, label, desc);
             }
             NativeScope::WebSearch => {
@@ -450,7 +477,7 @@ pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: 
             }
             NativeScope::OutsideFolder { display, .. } => {
                 let (scope, complete) = save_scope_text(&perm.save, text_w, scale);
-                scope_complete = complete;
+                scope_complete &= complete;
                 push(
                     &mut rows,
                     Hit::AlwaysAllow,
@@ -467,7 +494,7 @@ pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: 
             "Always allow"
         };
         let (scope, complete) = save_scope_text(&perm.save, text_w, scale);
-        scope_complete = complete;
+        scope_complete &= complete;
         push(&mut rows, Hit::AlwaysAllow, FocusTarget::AlwaysAllow, title.into(), scope);
     }
     push(&mut rows, Hit::Reject, FocusTarget::Reject, "Reject".into(), String::new());

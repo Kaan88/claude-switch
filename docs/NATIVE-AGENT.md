@@ -194,7 +194,10 @@ skills, and the tools of the tab's MCP servers.
   structured platform-accurate explanation across foreground, background, timeout hand-over, and
   preparation errors without repeating the same refusal card in a loop; clicking **Always** on a
   refusal card can save a separate "always run outside the sandbox" rule for one non-shell command
-  prefix (shown and removable in Settings). [Windows auto mode](NATIVE-WINDOWS-SANDBOX.md) remains
+  prefix (shown and removable in Settings). **Allow for this session** and **Always** say what they
+  cover: commands starting with a named prefix, or this exact command. `git push` is never covered
+  by a prefix, so an approved push does not let a later `--force` through. An **Always** prefix also
+  lets through a script whose every command starts with an allowed prefix. [Windows auto mode](NATIVE-WINDOWS-SANDBOX.md) remains
   unavailable pending disposable-VM verification and owner approval; its availability check runs
   off the window thread only when a user first switches it on.
 - **Background commands** show in the Shells panel (see "Background work").
@@ -350,6 +353,10 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
 
 ## In the tab
 
+- Effort **Default** is the provider's own default for that model: no effort is sent, and Claude Code's
+  `effortLevel` has no say. Where the endpoint's model list names a `default_effort` (read with **Read
+  models**), the picker shows it, as in **Default (high)**. A Claude model on an OpenAI format is the one
+  exception: it is sent the advertised level, as the gateway otherwise runs it with thinking off.
 - `/model` and the model picker move the tab to another model or effort once its turn is over.
   A model picked while the tab opens is applied when the session is ready, including after
   **Try again**. The choice takes effect before a new tab sends its handover. A message already

@@ -367,6 +367,11 @@ pub(crate) fn agent_config_at(
     c.subagent_windows =
         e.models.iter().filter(|m| m.id != model).filter_map(|m| Some((m.id.clone(), m.context_window?))).collect();
     c.effort = effort.and_then(claude_switch_agent::Effort::from_wire);
+    c.default_efforts = e
+        .models
+        .iter()
+        .filter_map(|m| Some((m.id.clone(), claude_switch_agent::Effort::from_wire(m.default_effort.as_deref()?)?)))
+        .collect();
     c
 }
 
@@ -804,21 +809,14 @@ impl AppState {
     /// Every model of every endpoint, as the model picker lists them: the endpoint is the
     /// provider, effort levels are the variants.
     pub(crate) fn native_models(&self) -> Vec<crate::native_chat::ModelLookupEntry> {
-        let claude_home = match &self.source {
-            crate::source::Source::Real(roots) => Some(roots.home.as_path()),
-            crate::source::Source::Demo => None,
-        };
-        let claude_effort = claude_switch_agent::config::claude_settings_effort(claude_home);
         let mut out = Vec::new();
         for e in &self.config.native_agent.endpoints {
             let mut plain = agent_config_at(e, String::new(), "", None);
-            plain.claude_home = claude_home.map(Path::to_path_buf);
             let catalogue = plain.catalogue().to_owned();
             let custom = plain.provider.is_none();
             for m in &e.models {
                 plain.model.clone_from(&m.id);
-                let default_variant =
-                    plain.resolved_default_effort_with_claude(claude_effort).map(|effort| effort.wire().to_owned());
+                let default_variant = plain.default_effort().map(|effort| effort.wire().to_owned());
                 out.push((
                     catalogue.clone(),
                     custom,

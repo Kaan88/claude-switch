@@ -1698,6 +1698,7 @@ mod tests {
                 window: Some(8192),
                 live_window: true,
                 efforts: Vec::new(),
+                default_effort: None,
             }]))
         })
         .unwrap();
@@ -1839,6 +1840,7 @@ mod tests {
                 context_window: Some(200_000),
                 manual_window: true,
                 efforts: Vec::new(),
+                default_effort: None,
             }],
             cold_minutes: None,
             provider: None,
@@ -2092,8 +2094,13 @@ mod tests {
     fn native_goal_reviewer_follows_the_tab_or_a_named_endpoint_and_model() {
         let mut st = demo();
         add_one(&mut st, "Review", "http://example.invalid", 1);
-        st.config.native_agent.endpoints[0].models =
-            vec![NativeModel { id: "small".into(), context_window: None, manual_window: false, efforts: Vec::new() }];
+        st.config.native_agent.endpoints[0].models = vec![NativeModel {
+            id: "small".into(),
+            context_window: None,
+            manual_window: false,
+            efforts: Vec::new(),
+            default_effort: None,
+        }];
         assert!(owns(GOAL_REVIEWER));
         assert!(st.config.native_agent.goal_reviewer.is_none());
         apply(&mut st, GOAL_REVIEWER, Some(Value::Choice(1)));
@@ -2111,6 +2118,7 @@ mod tests {
             context_window: None,
             manual_window: false,
             efforts: Vec::new(),
+            default_effort: None,
         }];
         apply(&mut st, id(0, MODEL), Some(Value::Text("1,000,000".into())));
         st.check_native_points(st.native_window_edit_deadline().unwrap());
@@ -2180,7 +2188,8 @@ mod tests {
                 id: "sonnet[1m]".into(),
                 context_window: Some(900_000),
                 manual_window: true,
-                efforts: Vec::new()
+                efforts: Vec::new(),
+                default_effort: None,
             }],
             "typed wins"
         );
