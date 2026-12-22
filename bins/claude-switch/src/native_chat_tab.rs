@@ -465,6 +465,7 @@ impl AppState {
                 claude_switch_agent::sandbox::cached_availability(),
                 claude_switch_agent::sandbox::Availability::Ready
             );
+        rules.sandbox_mode = rules.auto;
         rules.auto_network = native.network;
         rules.auto_writable = native_agent
             .auto_writable

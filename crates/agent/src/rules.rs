@@ -119,6 +119,10 @@ pub struct Rules {
     /// unasked inside the folder. A dangerous command, and one asked to run outside the sandbox,
     /// still ask.
     pub auto: bool,
+    /// `auto` is a tab's Sandbox mode, which asks for less: web tools run unasked with the network
+    /// on, deletes inside the writable folders do, and Git's own files are protected on every
+    /// system. The headless binary leaves it off. Never without `auto`.
+    pub sandbox_mode: bool,
     /// Open mode: every tool runs unasked, anywhere and never in the sandbox. Only the file tools
     /// still ask, for `.env` files and private locations ([`Rules::open_reason`]). The window sets
     /// it for a tab; never together with `auto`, and off by default (the headless binary).
@@ -1746,16 +1750,27 @@ impl Rules {
             "Read" | "Grep" | "Glob" => reason.is_none(),
             "WebFetch" => {
                 self.all_tools
+                    || self.web_in_sandbox()
                     || self.tools.iter().any(|t| t == "WebFetch")
                     || input["url"].as_str().is_some_and(|u| self.allows_web_fetch(u))
             }
-            "WebSearch" => self.all_tools || self.web_search || self.tools.iter().any(|t| t == "WebSearch"),
+            "WebSearch" => {
+                self.all_tools
+                    || self.web_in_sandbox()
+                    || self.web_search
+                    || self.tools.iter().any(|t| t == "WebSearch")
+            }
             _ if self.all_tools && name.starts_with(crate::mcp::PREFIX) => true,
             _ => self
                 .tools
                 .iter()
                 .any(|t| name.strip_prefix(t.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with("__"))),
         }
+    }
+
+    /// A sandboxed command may reach the network anyway.
+    fn web_in_sandbox(&self) -> bool {
+        self.auto && self.sandbox_mode && self.auto_network
     }
 
     /// What "Always" would save for this call: command patterns with explicit [`CommandMatch`]
@@ -2351,6 +2366,7 @@ fn path_candidates(word: &str, raw: &str) -> Vec<String> {
     out
 }
 
+mod inside;
 #[cfg(test)]
 mod scopes;
 
