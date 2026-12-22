@@ -61,8 +61,10 @@ class Phone {
   reloads = 0;
   server = { run: "run1", state: "up", tabs: new Map() };
 
-  constructor() {
+  /** With another phone: the same one after a reload of the page. */
+  constructor(before) {
     const phone = this;
+    if (before) this.server = before.server;
     const body = new Element("body");
     this.byId = {};
     const open = [body];
@@ -99,8 +101,8 @@ class Phone {
       },
     });
     this.history = {
-      entries: [null],
-      at: 0,
+      entries: before?.history.entries ?? [null],
+      at: before?.history.at ?? 0,
       get state() { return this.entries[this.at]; },
       pushState(state) { this.entries.splice(++this.at, Infinity, structuredClone(state)); },
       replaceState(state) { this.entries[this.at] = structuredClone(state); },
@@ -363,4 +365,28 @@ test("a tab list that changed behind an open chat is drawn on the way back", asy
   phone.byId.back.click();
   await phone.pass(3000);
   assert.deepEqual(phone.rows(), ["1", "2", "3"]);
+});
+
+test("the phone's Back button returns to the list, and Forward to the chat", async () => {
+  const phone = await reading(5);
+  assert.equal(phone.history.at, 1);
+  phone.history.back();
+  await phone.pass(100);
+  assert.deepEqual([phone.rows(), phone.shown()], [["1", "2"], []]);
+  phone.history.go(1);
+  await phone.pass(100);
+  assert.deepEqual(phone.shown(), range(1, 5));
+  phone.byId.back.click();
+  await phone.pass(100);
+  assert.equal(phone.history.at, 0, "the page's own button adds no step");
+  assert.deepEqual(phone.rows(), ["1", "2"]);
+});
+
+test("signing in again returns to the chat", async () => {
+  const phone = new Phone(await reading(5));
+  await phone.pass(2000);
+  assert.deepEqual(phone.shown(), range(1, 5));
+  phone.history.back();
+  await phone.pass(100);
+  assert.deepEqual(phone.rows(), ["1", "2"]);
 });

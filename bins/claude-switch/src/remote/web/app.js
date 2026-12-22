@@ -167,7 +167,11 @@ function tabNode(tab) {
   const state = element("span", [tab.state, tab.activity].filter(Boolean).join(" · "));
   state.className = "state";
   button.append(state);
-  button.addEventListener("click", () => show(tab.id));
+  button.addEventListener("click", () => {
+    // The phone's own Back button then leads to the list.
+    history.pushState({ tab: tab.id }, "");
+    show(tab.id);
+  });
   return button;
 }
 
@@ -264,6 +268,7 @@ async function readChanges() {
   const tab = list.tabs.find(tab => tab.id === opened);
   if (!tab) {
     show(null);
+    history.back();
     return;
   }
   title.textContent = tab.title;
@@ -330,9 +335,19 @@ function connect() {
   };
 }
 
-back.addEventListener("click", () => show(null));
+/** The chat the browser's history is at. */
+function here() {
+  return history.state?.tab ?? null;
+}
+
+back.addEventListener("click", () => history.back());
+window.addEventListener("popstate", () => {
+  if (!signedOut && here() !== active) show(here());
+});
 signIn.addEventListener("click", () => location.reload());
 document.addEventListener("visibilitychange", connect);
 window.addEventListener("online", connect);
 window.addEventListener("pageshow", connect);
+// After signing in again the page opens where it was.
+show(here());
 connect();
