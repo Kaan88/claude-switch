@@ -113,6 +113,9 @@ enum Fault {
     /// Not a fault, the run must pass: the tab closes while a command is between the start of its
     /// process and its listing, before the command has written anything.
     CloseBeforeListed,
+    /// The same for a subagent's command, whose turn to be listed comes only after the tab was
+    /// opened again.
+    ChildCloseBeforeListed,
     /// The same with Stop.
     StopBeforeListed,
     /// As `CloseBeforeListed`, and the command that was refused a place in the list runs on.
@@ -122,22 +125,36 @@ enum Fault {
 impl Fault {
     /// Holds a command back between its start and its listing (`hold_listing`).
     fn holds_listing(self) -> bool {
-        matches!(self, Fault::CloseBeforeListed | Fault::StopBeforeListed | Fault::Rule2UnlistedRunsOn)
+        matches!(
+            self,
+            Fault::CloseBeforeListed
+                | Fault::ChildCloseBeforeListed
+                | Fault::StopBeforeListed
+                | Fault::Rule2UnlistedRunsOn
+        )
     }
 }
 
 /// The file that makes `bg_shell_command` say that it is up and wait before it writes `started_`.
 const HOLD: &str = "hold";
+/// The file that says that the closed tab is open again.
+const REOPENED: &str = "reopened";
 
-/// Lets the next command of `session` into the list only once it wrote `started_<tag>`, which it
-/// does when `go_<tag>` is there.
-fn hold_listing(dir: &Path, session: &str, tag: &str) {
+/// Lets the next command of `session` or of a subagent of it into the list only once it wrote
+/// `started_<tag>`, which it does when `go_<tag>` is there; with `after_reopen` also only some time
+/// after the tab was opened again.
+fn hold_listing(dir: &Path, session: &str, tag: &str, after_reopen: bool) {
     std::fs::write(dir.join(HOLD), "1").unwrap();
     let started = dir.join(format!("started_{tag}"));
+    let reopened = after_reopen.then(|| dir.join(REOPENED));
     claude_switch_agent::tools::shells::before_listed(session, move || {
         let until = Instant::now() + Duration::from_secs(30);
-        while !started.exists() && Instant::now() < until {
+        let held = || !started.exists() || reopened.as_ref().is_some_and(|r| !r.exists());
+        while held() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(5));
+        }
+        if after_reopen {
+            std::thread::sleep(Duration::from_millis(200));
         }
     });
 }
@@ -1504,9 +1521,10 @@ fn run_sequence_inner(
                     pool.shared.lock().unwrap().child_gates.insert(tag.clone(), rx);
                     subagents.push(TrackedSubagent { release: Some(tx), released: false });
                 }
-                let held = ev == EventKind::BgShellStart && fault.is_some_and(Fault::holds_listing);
+                let held = matches!(ev, EventKind::BgShellStart | EventKind::SubagentStartShell)
+                    && fault.is_some_and(Fault::holds_listing);
                 if held {
-                    hold_listing(&dir, &last_session_id, &tag);
+                    hold_listing(&dir, &last_session_id, &tag, fault == Some(Fault::ChildCloseBeforeListed));
                 }
                 let had_staged_undo = st.native_session(id).is_some_and(|s| s.staged().is_some());
                 selection_invalid = st.native_meter(id).is_some_and(|m| m.is_selection_invalid());
@@ -2282,6 +2300,9 @@ fn run_sequence_inner(
                     tick(&mut st);
                 }
                 let reopened = st.native_session(id).unwrap();
+                if fault == Some(Fault::ChildCloseBeforeListed) {
+                    std::fs::write(dir.join(REOPENED), "1").unwrap();
+                }
                 if let Err(err) = reopened.writer_status() {
                     fail(&format!("{ev:?}: immediate reopen ended read-only: {err}"), &trace);
                 }
@@ -2347,6 +2368,19 @@ fn run_sequence_inner(
                             )
                     }) {
                         m.killed_by_close = true;
+                    }
+                }
+                // The tab does not wait for its closed subagents before it opens again: a child's call
+                // has its answer once the child is over.
+                if let Some(closed) = &closed
+                    && shells.iter().any(|sh| sh.from_child && !sh.killed_by_close_or_undo)
+                {
+                    let over = Instant::now() + Duration::from_secs(15);
+                    while closed.has_active_children() {
+                        if Instant::now() >= over {
+                            fail(&format!("Rule 2: {ev:?} left a subagent running: {:?}", closed.children()), &trace);
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
                     }
                 }
                 // What the model is told is in the reopened history; a child's is not reopened.
@@ -2908,18 +2942,15 @@ fn random_test_invariants_catch_every_deliberate_fault() {
 #[test]
 fn a_command_stopped_before_it_is_listed_ends_and_owes_no_notice() {
     let pool = WorkerPool::new(901);
-    for (idx, (fault, event)) in
-        [(Fault::CloseBeforeListed, EventKind::TabCloseImmediateReopen), (Fault::StopBeforeListed, EventKind::Stop)]
-            .into_iter()
-            .enumerate()
+    for (idx, (fault, start, event)) in [
+        (Fault::CloseBeforeListed, EventKind::BgShellStart, EventKind::TabCloseImmediateReopen),
+        (Fault::StopBeforeListed, EventKind::BgShellStart, EventKind::Stop),
+        (Fault::ChildCloseBeforeListed, EventKind::SubagentStartShell, EventKind::TabCloseImmediateReopen),
+    ]
+    .into_iter()
+    .enumerate()
     {
-        run_sequence_inner(
-            &pool,
-            0xFACE_0002,
-            idx,
-            Some(vec![EventKind::BgShellStart, event, EventKind::Send]),
-            Some(fault),
-        );
+        run_sequence_inner(&pool, 0xFACE_0002, idx, Some(vec![start, event, EventKind::Send]), Some(fault));
     }
 }
 

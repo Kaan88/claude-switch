@@ -2193,7 +2193,7 @@ impl std::fmt::Debug for Shells {
 }
 
 /// For tests: runs `work` once, between the start of the next background command of session
-/// `session` and its listing.
+/// `session`, or of a subagent of it, and its listing.
 #[cfg(any(test, feature = "fake"))]
 pub fn before_listed(session: &str, work: impl FnOnce() + Send + 'static) {
     BEFORE_LISTED.held().push((session.to_owned(), Box::new(work)));
@@ -2209,7 +2209,9 @@ static BEFORE_LISTED: Mutex<Vec<BeforeListed>> = Mutex::new(Vec::new());
 fn run_before_listed(session: &str) {
     let work = {
         let mut waiting = BEFORE_LISTED.held();
-        waiting.iter().position(|(id, _)| id == session).map(|at| waiting.remove(at).1)
+        let is_for =
+            |id: &str| session.strip_prefix(id).is_some_and(|rest| rest.is_empty() || rest.starts_with("-agent-"));
+        waiting.iter().position(|(id, _)| is_for(id)).map(|at| waiting.remove(at).1)
     };
     if let Some(work) = work {
         off_runtime(work);
