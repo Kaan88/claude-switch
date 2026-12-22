@@ -177,10 +177,12 @@ fn a_redirect_is_handed_back_and_leads_to_no_other_site() {
         let mut start = [0u8; 14];
         server.read_exact(&mut start).unwrap();
         assert_eq!(&start, b"GET / HTTP/1.1");
+        // It stays open until the server ends it: what came until then is all.
         let redirect = format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n");
         server.write_all(redirect.as_bytes()).unwrap();
         // On the connection that is open already, the next request goes nowhere.
         let _ = client.write_all(next.replace("{key}", &rig.key()).as_bytes());
+        server.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
         assert!(!all(&mut server).contains("evil.test"), "{location}");
         drop(server);
         assert_eq!(all(&mut client), redirect, "the proxy follows nothing by itself");

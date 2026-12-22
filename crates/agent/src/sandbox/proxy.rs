@@ -171,12 +171,24 @@ impl Drop for SiteProxy {
             let mut open = self.shared.open.held();
             open.ended = true;
             for socket in open.sockets.values().flatten() {
-                let _ = socket.shutdown(Shutdown::Both);
+                end(socket);
             }
         }
         // Wakes `accept`, which then ends. Not waited for: this may run on the window's thread.
         let listener = SocketAddr::from((Ipv4Addr::LOCALHOST, self.address.port));
         let _ = TcpStream::connect_timeout(&listener, Duration::from_millis(200));
+    }
+}
+
+/// Closes a connection, also for the threads that wait on it.
+fn end(stream: &TcpStream) {
+    let _ = stream.shutdown(Shutdown::Both);
+    // On Windows that alone leaves a read or write waiting for as long as the other side stays.
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket as _;
+        // SAFETY: the socket is open. Without a structure, all that waits on it is cancelled.
+        unsafe { windows_sys::Win32::System::IO::CancelIoEx(stream.as_raw_socket() as _, std::ptr::null()) };
     }
 }
 
@@ -477,8 +489,8 @@ fn plain(client: &TcpStream, shared: &Shared, entry: &Entry, head: &Head, rest: 
             moved.copy(&upstream, client);
         }
         // Ends the other direction, where a body is still awaited.
-        let _ = client.shutdown(Shutdown::Read);
-        let _ = upstream.shutdown(Shutdown::Both);
+        end(client);
+        end(&upstream);
     });
     Ok(())
 }
@@ -600,8 +612,8 @@ impl Moved {
                 }
                 Err(_) => {}
             }
-            let _ = from.shutdown(Shutdown::Both);
-            let _ = to.shutdown(Shutdown::Both);
+            end(from);
+            end(to);
             return;
         }
     }
