@@ -156,7 +156,7 @@ Updated 2026-12-22. Read `DESIGN.md` first. Line numbers under "Open" are those 
 
 - **Worker jobs through the gateway instead of the workers bridge** (owner, 2026-12-22, "if all well"). First one Sol job as a
   native subagent, checking: edits in a worktree without repeated questions, a long job, Stop, closing Switch, and whether a
-  read-only review can be enforced. Then all Sol and Astra jobs. Neon is the owner's decision. The bridge is switched off for
+  read-only review can be enforced. Then all Sol, Astra and Neon jobs (Neon: owner, 2026-12-22). The bridge is switched off for
   native tabs only when nothing needs it; Claude Code and OpenCode have their own entries, which stay.
 
 - **Spending limits well: six changes** (owner, 2026-12-20). From a study of the owner's own jobs; the full plans with risks and
