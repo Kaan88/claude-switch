@@ -1385,6 +1385,7 @@ impl Rules {
                         return Some("Contains a dangerous command.".into());
                     }
                     let leaves = match &checked.commands {
+                        _ if self.sandbox_mode => inside::leaves(shell, script, cwd, env),
                         Some(commands) => commands.iter().any(|words| leaves_sandbox(words)),
                         None => script
                             .split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '\\')))
@@ -1563,8 +1564,12 @@ impl Rules {
 
                 if self.auto {
                     let checked = command_safety::check(shell, script);
-                    let leaves = analysis.commands.iter().any(|cmd| leaves_sandbox(&cmd.words))
-                        || checked.commands.as_ref().is_some_and(|cmds| cmds.iter().any(|w| leaves_sandbox(w)));
+                    let leaves = if self.sandbox_mode {
+                        inside::leaves(shell, script, cwd, env)
+                    } else {
+                        analysis.commands.iter().any(|cmd| leaves_sandbox(&cmd.words))
+                            || checked.commands.as_ref().is_some_and(|cmds| cmds.iter().any(|w| leaves_sandbox(w)))
+                    };
                     if leaves && !self.covers_outside(cwd, shell, script, &[], env) {
                         return Some("Can reach outside the sandbox.".into());
                     }
