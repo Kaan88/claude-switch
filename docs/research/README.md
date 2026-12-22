@@ -1,5 +1,9 @@
 # Research: where it ended
 
+> **Status (2026-12-22): closed.** The one item under "What to do" is built (the handover offer after a
+> long idle, merged 2026-12-14, #63), and so is the handover-pair cleanup (0.1.24). The rest of this page
+> is as written on 2026-12-14.
+
 Read this page first. The folders below hold five studies (2026-12-13/14) on Claude plan usage and on Magic Context. They are kept as background; this page is what came out of them (owner, 2026-12-14).
 
 ## What to do
