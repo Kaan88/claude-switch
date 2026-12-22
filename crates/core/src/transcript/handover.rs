@@ -567,7 +567,7 @@ pub(crate) fn read(
                                     "Read" => "Read",
                                     "Bash" | "PowerShell" => "Shell",
                                     "Grep" | "Glob" => "Search",
-                                    "WebFetch" | "WebSearch" => "Web",
+                                    "WebFetch" | "WebSearch" | "WebResearch" => "Web",
                                     name if delegates(name) => "Delegate",
                                     _ => "Other",
                                 };

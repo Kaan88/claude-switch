@@ -264,9 +264,25 @@ pub(crate) fn search_provider(
     source: &crate::source::Source,
     agent: &claude_switch_core::config::NativeAgent,
 ) -> Option<claude_switch_agent::tools::SearchProvider> {
+    agent.search_provider().map(|p| search_one(source, p))
+}
+
+/// The providers WebSearch is not using, which it falls back to and which WebResearch's Brave
+/// comes from, each with its key as [`search_provider`] reads it.
+pub(crate) fn search_more(
+    source: &crate::source::Source,
+    agent: &claude_switch_core::config::NativeAgent,
+) -> Vec<claude_switch_agent::tools::SearchProvider> {
+    let used = agent.search_provider().map(|p| p.name.as_str());
+    agent.search.iter().filter(|p| Some(p.name.as_str()) != used).map(|p| search_one(source, p)).collect()
+}
+
+fn search_one(
+    source: &crate::source::Source,
+    p: &claude_switch_core::config::SearchProvider,
+) -> claude_switch_agent::tools::SearchProvider {
     use claude_switch_agent::tools::SearchKind as Kind;
     use claude_switch_core::config::SearchKind;
-    let p = agent.search_provider()?;
     let key = match (&p.key_env, source) {
         (Some(var), _) => std::env::var(var).ok(),
         (None, crate::source::Source::Real(roots)) => {
@@ -282,12 +298,12 @@ pub(crate) fn search_provider(
         SearchKind::Tavily => Kind::Tavily,
         SearchKind::Exa => Kind::Exa,
     };
-    Some(claude_switch_agent::tools::SearchProvider {
+    claude_switch_agent::tools::SearchProvider {
         name: p.name.clone(),
         kind,
         base_url: p.base_url.clone(),
         key: key.map(claude_switch_agent::Secret::new),
-    })
+    }
 }
 
 /// The agent's settings for `e` and `model` with its credentials: the key, or the ChatGPT
@@ -2944,6 +2960,7 @@ impl AppState {
                 })
                 .collect();
             config.search = search_provider(&source, &native_agent_cfg);
+            config.search_more = search_more(&source, &native_agent_cfg);
 
             let meter = Arc::new(crate::native_chat::Meter::for_endpoint(&endpoint, &native_agent_cfg.endpoints));
             let mut writer = Self::native_writer(&roots, true, meter.clone());
@@ -4048,6 +4065,7 @@ impl AppState {
             })
             .collect();
         config.search = search_provider(&self.source, &self.config.native_agent);
+        config.search_more = search_more(&self.source, &self.config.native_agent);
         let wake = self.opencode_chat_wake();
         let meter = Arc::new(crate::native_chat::Meter::for_endpoint(&endpoint, &self.config.native_agent.endpoints));
         let session_wake: claude_switch_agent::Wake = wake.clone();

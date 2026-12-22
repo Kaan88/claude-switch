@@ -1993,7 +1993,7 @@ pub fn tool_summary(name: &str, input: &Value) -> String {
         "Read" | "Write" | "Edit" => &["file_path", "path"],
         "Grep" | "Glob" => &["pattern"],
         "Agent" | "Task" => &["description"],
-        "WebSearch" => &["query"],
+        "WebSearch" | "WebResearch" => &["query"],
         "WebFetch" => &["url"],
         "Skill" => &["skill"],
         _ => &[],

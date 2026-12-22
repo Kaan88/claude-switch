@@ -1395,7 +1395,11 @@ impl Rules {
                     || self.tools.iter().any(|t| t == "WebFetch")
                     || input["url"].as_str().is_some_and(|u| self.allows_web_fetch(u))
             }
-            "WebSearch" => self.all_tools || self.web_search || self.tools.iter().any(|t| t == "WebSearch"),
+            // WebResearch is a search that also reads: it runs where WebSearch runs, and a rule for
+            // either name lets both through.
+            "WebSearch" | "WebResearch" => {
+                self.all_tools || self.web_search || self.tools.iter().any(|t| t == "WebSearch" || t == "WebResearch")
+            }
             _ if self.all_tools && name.starts_with(crate::mcp::PREFIX) => true,
             _ => self
                 .tools
@@ -2557,6 +2561,43 @@ mod tests {
         assert!(!rules.allows(&cwd, Shell::Bash, "WebSearch", &json!({"query": "rust"})));
         rules.web_search = true;
         assert!(rules.allows(&cwd, Shell::Bash, "WebSearch", &json!({"query": "rust"})));
+    }
+
+    /// WebResearch runs where WebSearch runs, in every mode, and by the same grants.
+    #[test]
+    fn web_research_follows_web_search_in_every_mode() {
+        let cwd = std::env::temp_dir();
+        let allows = |rules: &Rules, name: &str| rules.allows(&cwd, Shell::Bash, name, &json!({"query": "rust"}));
+        let with = |set: fn(&mut Rules)| {
+            let mut rules = Rules::default();
+            set(&mut rules);
+            rules
+        };
+        let asking = [
+            ("Ask", Rules::default()),
+            ("Edits", with(|r| r.folder_edits = true)),
+            ("Sandbox", with(|r| r.auto = true)),
+        ];
+        for (mode, rules) in &asking {
+            for name in ["WebSearch", "WebResearch"] {
+                assert!(!allows(rules, name), "{mode} asks for {name}");
+            }
+        }
+        let open = with(|r| r.open = true);
+        let granted = [
+            ("Open", open),
+            ("allow web search for the session", with(|r| r.web_search = true)),
+            ("allow all tools", with(|r| r.all_tools = true)),
+            ("a saved WebSearch rule", with(|r| r.tools.push("WebSearch".into()))),
+            ("a saved WebResearch rule", with(|r| r.tools.push("WebResearch".into()))),
+        ];
+        for (how, rules) in &granted {
+            for name in ["WebSearch", "WebResearch"] {
+                assert!(allows(rules, name), "{how} lets {name} run");
+            }
+        }
+        assert!(!allows(&with(|r| r.tools.push("WebFetch".into())), "WebResearch"), "WebFetch's rule is not its");
+        assert!(crate::tools::ASKING.contains(&"WebResearch"));
     }
 
     #[test]

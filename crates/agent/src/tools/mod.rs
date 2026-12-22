@@ -32,6 +32,7 @@ pub mod question;
 mod read;
 pub(crate) mod read_media;
 pub(crate) mod recall;
+pub mod research;
 pub(crate) mod sandbox_budget;
 pub mod search;
 pub mod shells;
@@ -44,6 +45,7 @@ pub use glob::Glob;
 pub use grep::Grep;
 pub use loads::{Folders, Open, Text};
 pub use read::Read;
+pub use research::WebResearch;
 pub use search::{SearchKind, SearchProvider, WebSearch};
 pub use todo::TodoWrite;
 pub use write::Write;
@@ -532,7 +534,7 @@ pub struct Tools {
 }
 
 /// The tools that change something, and so ask first (docs/NATIVE-AGENT-PLAN.md, section 5).
-pub const ASKING: [&str; 6] = ["Write", "Edit", bash::NAME, question::NAME, fetch::NAME, search::NAME];
+pub const ASKING: [&str; 7] = ["Write", "Edit", bash::NAME, question::NAME, fetch::NAME, search::NAME, research::NAME];
 
 impl Tools {
     pub fn new(cx: Arc<Context>, handlers: Vec<Arc<dyn Handler>>, shell: Option<Vec<String>>) -> Tools {
@@ -639,17 +641,28 @@ impl Tools {
         self
     }
 
-    /// Adds WebSearch, after WebFetch, when Settings choose a search provider (M5 L9).
-    pub(crate) fn with_search(mut self, provider: Option<search::SearchProvider>) -> Tools {
+    /// Adds WebSearch, after WebFetch, when Settings choose a search provider (M5 L9), and
+    /// WebResearch after it when one of the providers is Brave with a key.
+    pub(crate) fn with_search(mut self, provider: Option<search::SearchProvider>, more: &[SearchProvider]) -> Tools {
         let Some(provider) = provider else { return self };
-        if self.only.as_ref().is_some_and(|o| !o.iter().any(|n| n == search::NAME)) {
-            return self;
+        let plan = search::plan(&provider, more);
+        let offered = |name: &str| self.only.as_ref().is_none_or(|o| o.iter().any(|n| n == name));
+        let (search_on, research_on) = (offered(search::NAME), offered(research::NAME));
+        let mut at =
+            self.definitions.iter().position(|t| t.name == fetch::NAME).map_or(self.definitions.len(), |i| i + 1);
+        if search_on {
+            let handler = search::WebSearch::new(provider).with_fallback(plan.web_fallback);
+            let Value::Object(schema) = handler.schema() else { unreachable!() };
+            self.definitions.insert(at, Tool::new(search::NAME, handler.description(), Arc::new(schema)));
+            self.handlers.push(Arc::new(handler));
+            at += 1;
         }
-        let handler = search::WebSearch(provider);
-        let Value::Object(schema) = handler.schema() else { unreachable!() };
-        let at = self.definitions.iter().position(|t| t.name == fetch::NAME).map_or(self.definitions.len(), |i| i + 1);
-        self.definitions.insert(at, Tool::new(search::NAME, handler.description(), Arc::new(schema)));
-        self.handlers.push(Arc::new(handler));
+        if let Some((brave, fallback)) = plan.research.filter(|_| research_on) {
+            let handler = research::WebResearch::new(brave).with_fallback(fallback);
+            let Value::Object(schema) = handler.schema() else { unreachable!() };
+            self.definitions.insert(at, Tool::new(research::NAME, handler.description(), Arc::new(schema)));
+            self.handlers.push(Arc::new(handler));
+        }
         self
     }
 

@@ -472,7 +472,8 @@ page runs without asking; acting on one asks.
 ## Web search
 
 Add a search provider in Settings › Native agent: SearXNG, Brave Search, Tavily or Exa. One is
-used at a time. Brave, Tavily and Exa need a key, kept in the credential store. SearXNG needs its
+used at a time for WebSearch (the one marked, else the first). Brave, Tavily and Exa need a key,
+kept in the credential store. SearXNG needs its
 address, and answers only once its `settings.yml` lists `json` under `search.formats`:
 
 ```yaml
@@ -481,6 +482,19 @@ search:
     - html
     - json
 ```
+
+**Brave next to SearXNG.** With SearXNG as the provider and a Brave Search provider with a key in
+the list, WebSearch falls back to Brave's web search when SearXNG fails or finds nothing (once; the
+fallback does not fall back again), and the result begins with `[Answered by Brave Search. …]` and
+the reason. With Brave as the provider, SearXNG is its fallback. A Brave key also adds
+**WebResearch**, after WebSearch: it calls Brave's LLM context API
+(`/res/v1/llm/context`, `maximum_number_of_tokens=4096`) and returns the relevant text of the best
+pages, cut at 16,000 bytes, under a line saying it is text from third parties. The model is told to
+use it when it would otherwise open several pages. On HTTP 429, a rejected key, a timeout, broken
+JSON, an answer over 2 MB or no result it says why and answers with an ordinary search of SearXNG
+instead. WebResearch asks, and is allowed, exactly where WebSearch is, in every mode. The key
+travels only in the `X-Subscription-Token` header over https and is removed from anything the tools
+return. Settings reach a session when it opens, so a key saved now serves the next native session.
 
 ## Long conversations
 

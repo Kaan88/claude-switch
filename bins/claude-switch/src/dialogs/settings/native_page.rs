@@ -452,11 +452,16 @@ fn search_rows(st: &AppState) -> Vec<Row> {
             let secret = claude_switch_core::config::search_secret(&p.name);
             let saved = page.saved.get(&secret).copied().unwrap_or(false);
             let typed = page.typed_keys.get(&secret).cloned().unwrap_or_default();
+            let help = if p.kind == SearchKind::Brave {
+                format!("Kept in {}. Adds WebResearch; backs SearXNG up.", store_name())
+            } else {
+                format!("Kept in {}, not in settings.", store_name())
+            };
             rows.push(
                 Row::text(sid(S_KEY), "API key", typed)
                     .secret()
                     .placeholder(if saved { "Saved" } else { "Not set" })
-                    .help(format!("Kept in {}, not in settings.", store_name())),
+                    .help(help),
             );
             let key_state = match (&p.key_env, saved) {
                 (Some(var), _) => format!("Key: from {var}"),
@@ -486,7 +491,7 @@ fn search_rows(st: &AppState) -> Vec<Row> {
             .placeholder("http://searxng:8888")
             .help("Needed for SearXNG; optional for others."),
         Row::action(ADD_SEARCH, "The search provider above", "Add"),
-        Row::header("WebSearch asks before each search; native tabs use it from their next session"),
+        Row::header("WebSearch and WebResearch ask before each search; native tabs use them from their next session"),
     ]);
     rows
 }
@@ -2267,5 +2272,53 @@ mod tests {
         assert!(offered_saved.iter().any(|r| r.id() == Some(AUTO_WRITABLE_REMOVE)));
         assert!(offered_saved.iter().any(|r| r.id() == Some(AUTO_WRITABLE_ADD)));
         assert!(!outside_rule_rows_for(&[], true).is_empty());
+    }
+
+    /// The Brave row as the user sees it, light and dark: a masked key field, the help line that
+    /// says what the key adds. With CLAUDE_SWITCH_SEARCH_SHOTS set, the pictures go there.
+    #[test]
+    fn the_brave_key_row_is_masked_and_draws_in_both_themes() {
+        use mdshared_text::Bitmap;
+        use mdshared_ui::anim::Animator;
+        use mdshared_ui::gfx::{Gfx, Painter, Rect};
+
+        for (dark, theme) in [(false, "light"), (true, "dark")] {
+            let mut st = AppState::new(Source::Demo, Some(dark), Default::default());
+            apply(&mut st, NEW_SEARCH_NAME, Some(Value::Text("Home".into())));
+            apply(&mut st, NEW_SEARCH_KIND, Some(Value::Choice(0)));
+            apply(&mut st, NEW_SEARCH_URL, Some(Value::Text("http://nas:8888".into())));
+            apply(&mut st, ADD_SEARCH, None);
+            apply(&mut st, NEW_SEARCH_NAME, Some(Value::Text("Brave".into())));
+            apply(&mut st, NEW_SEARCH_KIND, Some(Value::Choice(1)));
+            apply(&mut st, ADD_SEARCH, None);
+            st.native_page.saved.insert(claude_switch_core::config::search_secret("Brave"), true);
+            let key = SEARCH_FIRST + SEARCH_STRIDE + S_KEY;
+            let row = rows(&st).into_iter().find(|r| r.id() == Some(key)).expect("Brave has a key row");
+            assert!(
+                matches!(&row, Row::Text { secret: true, help, .. } if help.contains("WebResearch")),
+                "the key is masked and the row says what it adds"
+            );
+            let super::super::Dialog::Settings(mut page) = super::super::settings_page(&mut st, Some(NATIVE_AGENT))
+            else {
+                panic!("Settings must be open")
+            };
+            page.form.focus_row(key);
+            let window = Rect::new(0.0, 0.0, 900.0, 640.0);
+            let (mut gfx, mut anim) = (Gfx::new(), Animator::new());
+            let mut bmp = Bitmap::new(window.w as u32, window.h as u32);
+            {
+                let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                p.fill(window, st.pal().page);
+                anim.begin_frame(Instant::now());
+                page.draw(&mut p, &st, window, 1.0, &mut anim);
+                anim.end_frame();
+            }
+            assert!(bmp.pixels.iter().any(|&b| b != 0));
+            if let Some(dir) = std::env::var_os("CLAUDE_SWITCH_SEARCH_SHOTS") {
+                let dir = std::path::PathBuf::from(dir);
+                let _ = std::fs::create_dir_all(&dir);
+                bmp.write_png(&dir.join(format!("settings-brave-{theme}.png"))).unwrap();
+            }
+        }
     }
 }

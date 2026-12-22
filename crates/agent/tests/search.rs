@@ -51,7 +51,7 @@ fn input(v: Value) -> serde_json::Map<String, Value> {
 }
 
 fn searxng(url: &str) -> WebSearch {
-    WebSearch(SearchProvider {
+    WebSearch::new(SearchProvider {
         name: "Home SearXNG".into(),
         kind: SearchKind::SearXng,
         base_url: url.into(),
@@ -91,11 +91,15 @@ fn a_searxng_without_json_says_how_to_turn_it_on() {
 #[test]
 fn a_provider_that_needs_a_key_says_so_before_any_request() {
     let cx = Context::new(std::env::temp_dir());
-    let brave =
-        WebSearch(SearchProvider { name: "Brave".into(), kind: SearchKind::Brave, base_url: String::new(), key: None });
+    let brave = WebSearch::new(SearchProvider {
+        name: "Brave".into(),
+        kind: SearchKind::Brave,
+        base_url: String::new(),
+        key: None,
+    });
     let err = brave.call(&cx, &input(json!({"query": "x"}))).unwrap_err();
     assert_eq!(err, "Brave has no key: add it in Settings › Native agent.");
-    let empty = WebSearch(SearchProvider {
+    let empty = WebSearch::new(SearchProvider {
         name: "Tavily".into(),
         kind: SearchKind::Tavily,
         base_url: String::new(),
@@ -131,7 +135,7 @@ fn a_session_with_a_provider_offers_websearch_after_webfetch_and_asks_before_it(
         Secret::new("k"),
         "sonnet",
     );
-    config.search = Some(searxng("http://127.0.0.1:9").0);
+    config.search = Some(searxng("http://127.0.0.1:9").provider);
     let (tx, rx) = std::sync::mpsc::channel();
     let tx = Mutex::new(tx);
     let s = claude_switch_agent::Session::open(

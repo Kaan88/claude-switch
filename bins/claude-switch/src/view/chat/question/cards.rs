@@ -682,7 +682,7 @@ fn tool_icon(kind: &ItemKind) -> &'static str {
         "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => glyph::EDIT,
         "Read" | "NotebookRead" => glyph::DOC,
         "Grep" | "Glob" => glyph::SEARCH,
-        "WebFetch" | "WebSearch" => glyph::GLOBE,
+        "WebFetch" | "WebSearch" | "WebResearch" => glyph::GLOBE,
         "Agent" | "Task" => look::AGENT,
         "ExitPlanMode" => glyph::TASK,
         _ => glyph::SLIDERS,

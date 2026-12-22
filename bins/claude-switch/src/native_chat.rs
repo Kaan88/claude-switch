@@ -1230,7 +1230,7 @@ impl Inner {
                 save = vec![domain.clone()];
                 NativeScope::WebFetch { domain }
             })
-        } else if !masked && subagent.is_none() && name == "WebSearch" {
+        } else if !masked && subagent.is_none() && matches!(name.as_str(), "WebSearch" | "WebResearch") {
             save = vec!["*".into()];
             Some(NativeScope::WebSearch)
         } else if !masked

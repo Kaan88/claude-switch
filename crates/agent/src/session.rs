@@ -1174,6 +1174,11 @@ impl Session {
         let command_output = config.command_output.get_or_insert_with(Default::default);
         command_output.include(&used.held());
         command_output.remember_key(&config.api_key);
+        // A search key is kept out of the file and of what is shown, as the endpoint's is.
+        for key in config.search.iter().chain(&config.search_more).filter_map(|p| p.key.as_ref()) {
+            calls.credentials.protect(key);
+            command_output.remember_key(key);
+        }
         cx.command_output = command_output.clone();
         if let Some((parent_undo, anchor)) = &config.parent_undo {
             cx = cx.with_parent_undo(parent_undo.clone(), anchor.clone());
@@ -1231,7 +1236,8 @@ impl Session {
             tools = tools.with_subagents(s.clone(), &config.subagent_models, s.agents());
         }
         tools = tools.with_skills(skills);
-        tools = tools.with_search(config.search.clone());
+        // A search key is kept out of the file and of what is shown, as the endpoint's is.
+        tools = tools.with_search(config.search.clone(), &config.search_more);
         tools = tools.without(&config.tools_without);
         let tools = Arc::new(tools);
         if config.wake && writable {
