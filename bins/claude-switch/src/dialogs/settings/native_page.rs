@@ -141,6 +141,8 @@ pub(crate) struct AutoCheckRequest {
 }
 
 type WindowEdits = HashMap<(usize, String), (Instant, Option<u64>)>;
+/// The model whose window a row holds, by the row's id. The row's label is only for reading.
+type ShownModels = HashMap<u32, String>;
 type AutoCheckJob = (AutoCheckRequest, Job<Result<(), AutoCheckError>>);
 
 /// The page's state that is not a setting.
@@ -150,6 +152,7 @@ pub(crate) struct Read {
     pub(super) origin_binding_failed: bool,
     next_endpoint_slot: usize,
     window_edits: WindowEdits,
+    shown_models: std::cell::RefCell<ShownModels>,
     /// Typed keys not saved yet, by their name in the credential store ([`Endpoint::secret`]).
     /// Never shown back, never written anywhere else.
     pub(super) typed_keys: HashMap<String, String>,
@@ -401,6 +404,7 @@ pub(super) fn model_rows(st: &AppState, i: usize, e: &Endpoint) -> Vec<Row> {
     };
     rows.push(Row::action(id(i, READ_MODELS), models, "Read models"));
     for (k, m) in e.models.iter().enumerate().take(64) {
+        page.shown_models.borrow_mut().insert(id(i, MODEL + k as u32), m.id.clone());
         rows.push(
             Row::text(
                 id(i, MODEL + k as u32),
@@ -1696,35 +1700,23 @@ pub(super) fn type_key_for_pictures(st: &mut AppState, endpoint: &str, key: &str
 fn refresh(st: &mut AppState) {
     sync_endpoint_rows(st);
     if matches!(&st.dialog, Some(Dialog::Settings(settings)) if settings.category() == NATIVE_AGENT) {
+        let old_models = st.native_page.shown_models.take();
         let mut rows = rows(st);
+        let models = st.native_page.shown_models.borrow().clone();
         if let Some(Dialog::Settings(settings)) = &mut st.dialog {
-            let focused_model = settings.form.focused_text_id().and_then(|fid| {
-                let (slot, role) = part(fid)?;
-                (MODEL..MODEL + 64).contains(&role).then(|| {
-                    settings.form.rows().iter().find_map(|r| match r {
-                        Row::Text { id, label, .. } if *id == fid => Some((slot, fid, label.clone())),
-                        _ => None,
-                    })
-                })?
-            });
+            let focused_model = settings
+                .form
+                .focused_text_id()
+                .and_then(|fid| Some((part(fid)?.0, fid, old_models.get(&fid)?.as_str())));
             keep_window_text(
-                &mut rows,
-                settings.form.rows(),
+                (&mut rows, &models),
+                (settings.form.rows(), &old_models),
                 settings.form.focused_text_id(),
                 &st.native_page.window_edits,
             );
             settings.form.set_rows(rows);
-            if let Some((slot, old_fid, old_label)) = focused_model {
-                let new_fid = settings.form.rows().iter().find_map(|r| match r {
-                    Row::Text { id, label, .. }
-                        if *label == old_label
-                            && part(*id).is_some_and(|(s, role)| s == slot && (MODEL..MODEL + 64).contains(&role)) =>
-                    {
-                        Some(*id)
-                    }
-                    _ => None,
-                });
-                match new_fid {
+            if let Some((slot, old_fid, model)) = focused_model {
+                match model_row(&models, slot, model) {
                     Some(new_fid) if new_fid != old_fid => {
                         settings.form.focus_row(new_fid);
                     }
@@ -1750,26 +1742,30 @@ fn parse_window(text: &str) -> Option<Option<u64>> {
     }
 }
 
-fn keep_window_text(rows: &mut [Row], old: &[Row], focused: Option<u32>, edits: &WindowEdits) {
+/// The row that holds the window of `model` of the endpoint at `slot`.
+fn model_row(models: &ShownModels, slot: usize, model: &str) -> Option<u32> {
+    models.iter().find(|(id, m)| *m == model && part(**id).is_some_and(|(s, _)| s == slot)).map(|(id, _)| *id)
+}
+
+/// Unfinished context-window text stays on its model, wherever that is in the new list and
+/// whatever its row is called there.
+fn keep_window_text(
+    (rows, models): (&mut [Row], &ShownModels),
+    (old, old_models): (&[Row], &ShownModels),
+    focused: Option<u32>,
+    edits: &WindowEdits,
+) {
     for row in old {
-        let Row::Text { id, label: old_label, value: typed, .. } = row else { continue };
-        let Some((slot, role)) = part(*id) else { continue };
-        if !(MODEL..MODEL + 64).contains(&role)
-            || (focused != Some(*id)
-                && parse_window(typed).is_some()
-                && !edits.keys().any(|(edit_slot, model)| *edit_slot == slot && model == old_label))
+        let Row::Text { id, value: typed, .. } = row else { continue };
+        let (Some((slot, _)), Some(model)) = (part(*id), old_models.get(id)) else { continue };
+        if focused != Some(*id)
+            && parse_window(typed).is_some()
+            && !edits.keys().any(|(edit_slot, edited)| *edit_slot == slot && edited == model)
         {
             continue;
         }
-        // Match by endpoint slot and model name (not list index) so a reordered list keeps
-        // unfinished context-window text on the same model.
-        if let Some(Row::Text { value, .. }) = rows.iter_mut().find(|r| match r {
-            Row::Text { id: new_id, label, .. } => {
-                label == old_label
-                    && part(*new_id).is_some_and(|(s, role)| s == slot && (MODEL..MODEL + 64).contains(&role))
-            }
-            _ => false,
-        }) {
+        let Some(new_id) = model_row(models, slot, model) else { continue };
+        if let Some(Row::Text { value, .. }) = rows.iter_mut().find(|r| r.id() == Some(new_id)) {
             value.clone_from(typed);
         }
     }
@@ -1849,28 +1845,43 @@ mod tests {
 
     #[test]
     fn a_refresh_keeps_the_unfinished_window_text_for_the_same_model() {
+        let shown = |models: &[&str]| -> ShownModels {
+            models.iter().enumerate().map(|(k, m)| (super::id(0, MODEL + k as u32), (*m).to_owned())).collect()
+        };
+        let text = |row: &Row| match row {
+            Row::Text { value, .. } => value.clone(),
+            _ => panic!("a text row"),
+        };
         let id = id(0, MODEL);
+        let model = shown(&["model"]);
         let old = vec![Row::text(id, "model", "8")];
         let mut fresh = vec![Row::text(id, "model", "128000")];
         // The key button can have focus by the time its job finishes.
-        keep_window_text(&mut fresh, &old, None, &WindowEdits::new());
-        assert!(matches!(&fresh[0], Row::Text { value, .. } if value == "8"));
+        keep_window_text((&mut fresh, &model), (&old, &model), None, &WindowEdits::new());
+        assert_eq!(text(&fresh[0]), "8");
         let mut replaced = vec![Row::text(id, "other", "4000")];
-        keep_window_text(&mut replaced, &old, Some(id), &WindowEdits::new());
-        assert!(matches!(&replaced[0], Row::Text { value, .. } if value == "4000"));
+        keep_window_text((&mut replaced, &shown(&["other"])), (&old, &model), Some(id), &WindowEdits::new());
+        assert_eq!(text(&replaced[0]), "4000");
         let old = vec![Row::text(id, "model", "8,192")];
         let edits = WindowEdits::from([((0, "model".into()), (Instant::now(), Some(8192)))]);
-        keep_window_text(&mut fresh, &old, None, &edits);
-        assert!(matches!(&fresh[0], Row::Text { value, .. } if value == "8,192"));
+        keep_window_text((&mut fresh, &model), (&old, &model), None, &edits);
+        assert_eq!(text(&fresh[0]), "8,192");
+        // The row's label says more than the model, and something else after the read.
+        let mut renamed = vec![Row::text(id, "Claude · model · images", "128000")];
+        keep_window_text((&mut renamed, &model), (&old, &model), None, &edits);
+        assert_eq!(text(&renamed[0]), "8,192");
 
-        // Reordered models keep unfinished text on the same model name, never on the old index.
-        let id0 = super::id(0, MODEL);
+        // Reordered models keep unfinished text on the same model, never on the old index.
         let id1 = super::id(0, MODEL + 1);
-        let old = vec![Row::text(id0, "alpha", "64000"), Row::text(id1, "beta", "32")];
-        let mut reordered = vec![Row::text(id0, "beta", "128000"), Row::text(id1, "alpha", "64000")];
-        keep_window_text(&mut reordered, &old, Some(id1), &WindowEdits::new());
-        assert!(matches!(&reordered[0], Row::Text { label, value, .. } if label == "beta" && value == "32"));
-        assert!(matches!(&reordered[1], Row::Text { label, value, .. } if label == "alpha" && value == "64000"));
+        let old = vec![Row::text(id, "alpha", "64000"), Row::text(id1, "beta", "32")];
+        let mut reordered = vec![Row::text(id, "beta", "128000"), Row::text(id1, "alpha", "64000")];
+        keep_window_text(
+            (&mut reordered, &shown(&["beta", "alpha"])),
+            (&old, &shown(&["alpha", "beta"])),
+            Some(id1),
+            &WindowEdits::new(),
+        );
+        assert_eq!((text(&reordered[0]), text(&reordered[1])), ("32".into(), "64000".into()));
     }
 
     #[test]
