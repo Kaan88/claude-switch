@@ -28,7 +28,7 @@ fn a_subagent_of_a_saved_endpoint_gets_its_models_saved_window() {
     let model = FakeModel::start(Vec::new());
     let settings = json!({"nativeAgent": {"endpoints": [
         {"name": NAME, "format": "anthropic", "baseUrl": model.url,
-         "models": [{"id": "big", "contextWindow": 200000}, {"id": "small", "contextWindow": 8192},
+         "models": [{"id": "big", "contextWindow": 200000, "efforts": ["low", "high"]}, {"id": "small", "contextWindow": 8192},
                     {"id": "nowindow"}, {"id": "small-high"}, {"id": "nowindow-low"},
                     {"id": "big-xhigh", "contextWindow": 100000}]}
     ]}})
@@ -47,5 +47,7 @@ fn a_subagent_of_a_saved_endpoint_gets_its_models_saved_window() {
     assert_eq!(config.context_window, Some(200_000), "the chosen model's");
     let known = [("small", 8_192), ("small-high", 8_192), ("big-xhigh", 100_000)];
     assert_eq!(config.subagent_windows, known.map(|(id, w)| (id.to_owned(), w)).into_iter().collect());
+    let efforts = [("big".to_owned(), vec!["low".to_owned(), "high".to_owned()])];
+    assert_eq!(config.subagent_efforts, efforts.into_iter().collect(), "what the Task tool may set");
     assert!(!config.subagent_windows.contains_key("nowindow"), "no window saved: none claimed");
 }

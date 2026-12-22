@@ -135,6 +135,11 @@ impl Endpoint {
             .collect()
     }
 
+    /// The effort levels of its models that name some, by id.
+    pub fn efforts(&self) -> std::collections::HashMap<String, Vec<String>> {
+        self.models.iter().filter(|m| !m.efforts.is_empty()).map(|m| (m.id.clone(), m.efforts.clone())).collect()
+    }
+
     /// Whether `self` and `other` are the same endpoint for a tab that opened on one of them: the
     /// name, the address, the format, the sign-in, the key's variable and the provider with what
     /// the user typed for it are equal. Its models and its cold wait may have changed. A tab's

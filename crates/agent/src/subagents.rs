@@ -67,7 +67,16 @@ pub fn description(models: &[String], agents: &[AgentFile], wake: bool) -> Strin
     text
 }
 
-pub fn schema(models: &[String], wake: bool) -> Value {
+/// The levels at least one model of the endpoint takes, low to max: what Task offers.
+pub(crate) fn efforts(config: &Config) -> Vec<&'static str> {
+    [Effort::Low, Effort::Medium, Effort::High, Effort::XHigh, Effort::Max]
+        .map(Effort::wire)
+        .into_iter()
+        .filter(|level| config.subagent_efforts.values().flatten().any(|l| l == level))
+        .collect()
+}
+
+pub fn schema(models: &[String], efforts: &[&str], wake: bool) -> Value {
     let mut model = json!({"type": "string", "description": "The model to run it on; yours if left out"});
     if !models.is_empty() {
         model["enum"] = json!(models);
@@ -83,6 +92,13 @@ pub fn schema(models: &[String], wake: bool) -> Value {
         "required": ["description", "prompt"],
         "additionalProperties": false
     });
+    if !efforts.is_empty() {
+        schema["properties"]["effort"] = json!({
+            "type": "string",
+            "enum": efforts,
+            "description": "How hard it thinks; yours if left out. A model takes only some of these."
+        });
+    }
     if wake {
         schema["properties"]["resume"] =
             json!({"type":"string","description":"A finished subagent ID from this session"});
@@ -500,7 +516,7 @@ impl Subagents {
             .filter(|k| !k.is_empty())
             .unwrap_or_else(|| "general-purpose".into());
         let agent = self.agents.iter().find(|a| a.name == kind).cloned();
-        let refused = (agent.is_none() && kind != "general-purpose").then(|| {
+        let mut refused = (agent.is_none() && kind != "general-purpose").then(|| {
             let names: Vec<&str> =
                 std::iter::once("general-purpose").chain(self.agents.iter().map(|a| a.name.as_str())).collect();
             format!("There is no agent named {kind}. These are: {}.", names.join(", "))
@@ -514,6 +530,22 @@ impl Subagents {
             .filter(|m| !m.is_empty())
             .or_else(|| crate::agents::resolve_model(agent.as_ref().and_then(|a| a.model.as_deref()), &models))
             .unwrap_or_else(|| self.config.model.clone());
+        let mut effort = agent.as_ref().and_then(|a| a.effort);
+        // One that goes on keeps its own, as it keeps its model.
+        let asked = text("effort");
+        if previous.is_none() && !asked.is_empty() {
+            let levels = self.config.subagent_efforts.get(&model).map(Vec::as_slice).unwrap_or_default();
+            match Effort::from_wire(&asked).filter(|e| levels.iter().any(|l| l == e.wire())) {
+                Some(level) => effort = Some(level),
+                None if levels.is_empty() => {
+                    refused.get_or_insert_with(|| format!("{model} has no effort levels to choose. Leave effort out."));
+                }
+                None => {
+                    let levels = levels.join(", ");
+                    refused.get_or_insert_with(|| format!("{model} has no effort {asked}. It takes: {levels}."));
+                }
+            }
+        }
         let child = Arc::new(Child {
             position,
             id: previous
@@ -527,7 +559,7 @@ impl Subagents {
             kind,
             title: text("description"),
             model,
-            effort: agent.as_ref().and_then(|a| a.effort),
+            effort,
             prompt: text("prompt"),
             agent,
             refused,

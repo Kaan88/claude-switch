@@ -1237,7 +1237,7 @@ impl Session {
             ))
         });
         if let Some(s) = &subagents {
-            tools = tools.with_subagents(s.clone(), &config.subagent_models, s.agents());
+            tools = tools.with_subagents(s.clone(), &config, s.agents());
         }
         tools = tools.with_skills(skills);
         tools = tools.with_search(config.search.clone());

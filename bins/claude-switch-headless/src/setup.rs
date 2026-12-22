@@ -33,6 +33,8 @@ pub struct Endpoint {
     pub models: Vec<String>,
     /// Their context windows as Settings has them.
     pub windows: HashMap<String, u64>,
+    /// The effort levels of the endpoint's models that name some.
+    pub efforts: HashMap<String, Vec<String>>,
     /// The variable it came from.
     pub variables: Vec<String>,
 }
@@ -58,6 +60,7 @@ pub fn endpoint(args: &Args, roots: Option<&Roots>) -> Result<Endpoint, Stop> {
                 context_window: args.context_window,
                 models: Vec::new(),
                 windows: HashMap::new(),
+                efforts: HashMap::new(),
                 variables,
             });
         }
@@ -108,6 +111,7 @@ pub fn endpoint(args: &Args, roots: Option<&Roots>) -> Result<Endpoint, Stop> {
         context_window: args.context_window.or_else(|| e.window_of(&args.model)),
         models: e.models.iter().map(|m| m.id.clone()).filter(|m| *m != args.model).collect(),
         windows: e.other_windows(&args.model),
+        efforts: e.efforts(),
         variables: e.key_env.iter().cloned().collect(),
     })
 }
@@ -186,6 +190,7 @@ pub fn config(
     c.subagent_models = endpoint.models.clone();
     // A subagent on another model of the endpoint runs in that model's window.
     c.subagent_windows = endpoint.windows.clone();
+    c.subagent_efforts = endpoint.efforts.clone();
     if let Some(n) = args.max_turns {
         c.max_turns = n;
     }
