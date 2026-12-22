@@ -189,8 +189,8 @@ place:
 
 - **Pinning oi-kit.** It is an alpha: any release may break the API. Use `=` versions so that
   `cargo update` cannot move it. Moving the pin is its own branch: read the three crates'
-  `CHANGELOG.md` between the pins, run the recorded-stream tests, and add a line to
-  `docs/FABLE-REVIEW.md` on what was read. If a needed fix is only on Goose's `main`, pin a git
+  `CHANGELOG.md` between the pins, run the recorded-stream tests, and say in the
+  pull request what was read. If a needed fix is only on Goose's `main`, pin a git
   revision instead and add it to `$reviewedGit`; go back to a release when one has it.
 - **Why copy from Codex and not depend on it.** The two crates are not published and drag in
   `codex-exec-server` and `codex-protocol`. What we want is about 400 lines in three files with no
