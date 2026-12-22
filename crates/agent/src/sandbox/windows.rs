@@ -2,7 +2,8 @@
 //! Policy, probe and inherited stdio adapted from OpenAI Codex, codex-rs/mxc-sandbox
 //! at 8aedba0c4f5e0f52abb8e49388d9cc8b1f84ec1e (Apache-2.0). Switch grants write access
 //! only to the project folder (relying on the container's own package AC\Temp for
-//! temporary files), uses no proxy and never falls back to an unsandboxed shell.
+//! temporary files), routes outbound traffic through a localhost filtering proxy when
+//! "Allow all network" is off (no proxy when on), and never falls back to an unsandboxed shell.
 //! See docs/NATIVE-WINDOWS-SANDBOX.md.
 
 use std::ffi::OsStr;
@@ -15,7 +16,7 @@ use mxc_sdk::mxc_telemetry::{IS_UTC_ROUTED, REQUIRED_COLLECTION_ELIGIBLE};
 use mxc_sdk::v1::configs::{ProcessContainerConfig, ProcessContainerUi, ProcessContainerUiIsolation};
 use mxc_sdk::v1::{
     self, ContainerRequest, Containment, FilesystemPolicy, NetworkAction, NetworkEgressPolicy, NetworkIngressPolicy,
-    NetworkPolicy, UiPolicy,
+    NetworkPolicy, NetworkRuntimeConfig, UiPolicy,
 };
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
@@ -47,6 +48,8 @@ struct LauncherRequest {
     parent_denied: Vec<String>,
     #[serde(default)]
     extra_writable: Vec<String>,
+    #[serde(default)]
+    proxy_url: Option<String>,
 }
 
 pub(super) const fn approved() -> bool {
@@ -529,17 +532,25 @@ fn align_sandbox_powershell_temp(argv: &mut [String]) {
 /// Both Bash and Shells use this wrapper. The original filtered environment
 /// travels to the launcher. Its request is never passed on to the workload.
 pub(super) fn command(sandbox: &Sandbox, cmd: Command) -> Result<Command> {
-    prepare_command_inner(sandbox, cmd, None, None)
+    prepare_command_inner(sandbox, cmd, None, None, None)
 }
 
 /// Like [`command`], attaching a trusted parent-owned status file under Switch's denied
-/// state folder and a parent-tracked recovery ledger path so launcher failures have verified
-/// provenance and cancelled/timed-out jobs can settle confirmed-gone container records.
+/// state folder, a parent-tracked recovery ledger path, and (when full network is off)
+/// Switch's localhost filtering proxy for auto mode's site list.
 pub(super) fn prepare_command(sandbox: &Sandbox, cmd: Command) -> Result<super::PreparedCommand> {
     let status_path = allocate_status_path();
     let record_path = recovery::allocate_record_path();
-    let command = prepare_command_inner(sandbox, cmd, status_path.as_deref(), record_path.as_deref())?;
-    Ok(super::PreparedCommand { command, launcher_status: status_path, container_record: record_path })
+    let proxy = if sandbox.network {
+        None
+    } else {
+        let allowlist = super::allowlist::Allowlist::with_extra(&sandbox.extra_sites)?;
+        Some(super::proxy::ProxyGuard::start(allowlist)?)
+    };
+    let proxy_url = proxy.as_ref().map(super::proxy::ProxyGuard::url);
+    let command =
+        prepare_command_inner(sandbox, cmd, status_path.as_deref(), record_path.as_deref(), proxy_url.as_deref())?;
+    Ok(super::PreparedCommand { command, launcher_status: status_path, container_record: record_path, proxy })
 }
 
 pub(super) fn settle_container_record(path: &Path) {
@@ -558,6 +569,7 @@ fn prepare_command_inner(
     cmd: Command,
     status_path: Option<&Path>,
     record_path: Option<&Path>,
+    proxy_url: Option<&str>,
 ) -> Result<Command> {
     recovery::check_health_for_launch()?;
     let [folder, extras @ ..] = sandbox.writable.as_slice() else {
@@ -609,6 +621,7 @@ fn prepare_command_inner(
         argv,
         parent_denied,
         extra_writable,
+        proxy_url: proxy_url.map(str::to_owned),
     })
     .map_err(|_| "Cannot encode the MXC request.")?;
     if request.encode_utf16().count() > 32_000 {
@@ -696,6 +709,7 @@ fn run() -> Result<i32> {
     let request = policy_with_parent_snapshot(
         &cwd,
         req.network,
+        req.proxy_url.as_deref(),
         &req.argv,
         &discovery_env,
         child_env,
@@ -844,9 +858,11 @@ pub(crate) fn is_secret_env_var(name: &str) -> bool {
     CONTAINS.iter().any(|needle| upper.contains(needle)) || upper.ends_with("_TOKEN") || upper.ends_with("_PAT")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn policy_with_parent_snapshot(
     cwd: &Path,
     network: bool,
+    proxy_url: Option<&str>,
     argv: &[String],
     discovery_env: &[(String, String)],
     child_env: Vec<(String, String)>,
@@ -864,7 +880,7 @@ fn policy_with_parent_snapshot(
             validated_extras.push(norm);
         }
     }
-    build_container_request(cwd, network, argv, child_env, merged, validated_extras)
+    build_container_request(cwd, network, proxy_url, argv, child_env, merged, validated_extras)
 }
 
 fn policy_with_roots(
@@ -875,8 +891,20 @@ fn policy_with_roots(
     roots: &private::KnownRoots,
     extra_denied: &[PathBuf],
 ) -> Result<ContainerRequest> {
+    policy_with_roots_and_proxy(cwd, network, None, argv, env, roots, extra_denied)
+}
+
+fn policy_with_roots_and_proxy(
+    cwd: &Path,
+    network: bool,
+    proxy_url: Option<&str>,
+    argv: &[String],
+    env: Vec<(String, String)>,
+    roots: &private::KnownRoots,
+    extra_denied: &[PathBuf],
+) -> Result<ContainerRequest> {
     let denied = private::denied_paths_for(cwd, roots, extra_denied)?;
-    build_container_request(cwd, network, argv, env, denied, Vec::new())
+    build_container_request(cwd, network, proxy_url, argv, env, denied, Vec::new())
 }
 
 /// Adds scoped `safe.directory` Git config entries via `GIT_CONFIG_*` ONLY for the
@@ -968,6 +996,7 @@ fn inject_sandbox_git_safe_directories(cwd: &Path, env: &mut Vec<(String, String
 fn build_container_request(
     cwd: &Path,
     network: bool,
+    proxy_url: Option<&str>,
     argv: &[String],
     mut env: Vec<(String, String)>,
     denied: Vec<String>,
@@ -975,6 +1004,16 @@ fn build_container_request(
 ) -> Result<ContainerRequest> {
     if argv.first().is_none_or(String::is_empty) {
         return Err("Missing MXC command.".into());
+    }
+    if network && proxy_url.is_some() {
+        return Err("Local proxy cannot be set when full network access is enabled.".into());
+    }
+    if let Some(url) = proxy_url {
+        let _ = super::proxy::validate_loopback_proxy_url(url)?;
+        // Set HTTP_PROXY/HTTPS_PROXY/ALL_PROXY (both cases) and NO_PROXY="" on the request
+        // environment. Note: MXC 1.3.0's BaseContainerRunner also strips inherited proxy vars
+        // and injects HTTP_PROXY/HTTPS_PROXY when runtime_config.network_proxy is set.
+        super::proxy::apply_proxy_env_pairs(&mut env, url);
     }
     inject_sandbox_git_safe_directories(cwd, &mut env);
     let command = cmdline_from_argv_for_context(argv, CommandLineContext::WindowsCreateProcess)
@@ -1004,7 +1043,38 @@ fn build_container_request(
     // Filter candidates right before launch, keeping every existing path and failing closed on
     // any path or parent that cannot be examined.
     let existing_denied = private::filter_existing_denied_paths(&denied)?;
-    let action = if network { NetworkAction::Allow } else { NetworkAction::Deny };
+    let network_policy = if network {
+        NetworkPolicy {
+            egress: Some(NetworkEgressPolicy { default: Some(NetworkAction::Allow), ..Default::default() }),
+            ingress: Some(NetworkIngressPolicy {
+                default: Some(NetworkAction::Allow),
+                host_loopback: Some(NetworkAction::Allow),
+            }),
+            ..Default::default()
+        }
+    } else if let Some(url) = proxy_url {
+        // MXC 1.3.0 ProcessContainer with an unpackaged localhost proxy requires
+        // egress.default = Deny (with no allow/deny rules), ingress.default = Allow,
+        // and host_loopback = Allow; PSEC omits internetClient and pins outbound
+        // loopback connections to the single 127.0.0.1:<port> endpoint in network_proxy.
+        NetworkPolicy {
+            egress: Some(NetworkEgressPolicy { default: Some(NetworkAction::Deny), ..Default::default() }),
+            ingress: Some(NetworkIngressPolicy {
+                default: Some(NetworkAction::Allow),
+                host_loopback: Some(NetworkAction::Allow),
+            }),
+            runtime_config: Some(NetworkRuntimeConfig { network_proxy: Some(url.to_owned()) }),
+        }
+    } else {
+        NetworkPolicy {
+            egress: Some(NetworkEgressPolicy { default: Some(NetworkAction::Deny), ..Default::default() }),
+            ingress: Some(NetworkIngressPolicy {
+                default: Some(NetworkAction::Deny),
+                host_loopback: Some(NetworkAction::Deny),
+            }),
+            ..Default::default()
+        }
+    };
     let mut config = ProcessContainerConfig::default();
     config.capabilities = vec!["registryRead".into()];
     let mut ui = ProcessContainerUi::default();
@@ -1023,11 +1093,7 @@ fn build_container_request(
             denied_paths: existing_denied,
             ..Default::default()
         }),
-        network: Some(NetworkPolicy {
-            egress: Some(NetworkEgressPolicy { default: Some(action), ..Default::default() }),
-            ingress: Some(NetworkIngressPolicy { default: Some(action), host_loopback: Some(action) }),
-            ..Default::default()
-        }),
+        network: Some(network_policy),
         // PowerShell needs Win32k. Keep the clipboard and input restrictions.
         ui: Some(UiPolicy { disable: false, ..Default::default() }),
         containment: Containment::ProcessContainer(config),

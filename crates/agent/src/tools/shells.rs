@@ -120,6 +120,7 @@ pub(crate) struct SandboxRun {
     pub cwd: std::path::PathBuf,
     pub command: String,
     pub budget_lease: Option<super::sandbox_budget::BudgetLease>,
+    pub proxy: Option<crate::sandbox::proxy::ProxyGuard>,
 }
 
 impl SandboxRun {
@@ -737,6 +738,7 @@ impl Background {
         // outside `Shells::sealed`.
         if let Some(run) = self.sandbox_run.lock().unwrap().as_mut() {
             run.budget_lease = None;
+            run.proxy = None;
         }
         if killed {
             self.release_capture();
@@ -2634,6 +2636,7 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             command: "git commit -m test".into(),
             budget_lease: None,
+            proxy: None,
         });
         b.record_sandbox_outcome(125, None);
         b.finish(Ending::Exit(125), &Arc::downgrade(&shells));

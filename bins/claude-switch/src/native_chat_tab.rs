@@ -433,6 +433,11 @@ impl AppState {
             .iter()
             .filter_map(|p| claude_switch_agent::sandbox::validate_extra_writable_folder(Path::new(p)).ok())
             .collect();
+        rules.auto_extra_sites = native_agent
+            .auto_extra_sites
+            .iter()
+            .filter_map(|s| claude_switch_agent::sandbox::allowlist::validate_site_entry(s).ok())
+            .collect();
         rules.private = private_folders.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         rules.readable = private_folders
             .iter()
@@ -570,6 +575,59 @@ impl AppState {
     pub(crate) fn remove_auto_writable_folder(&mut self, index: usize) {
         if index < self.config.native_agent.auto_writable.len() {
             self.config.native_agent.auto_writable.remove(index);
+            self.save_config();
+            self.sync_native_rules();
+        }
+    }
+
+    /// Adds one or more user-entered extra sites (host or `*.suffix`, host per line) for auto
+    /// mode's network site list after strict validation.
+    pub(crate) fn add_auto_extra_sites(&mut self, raw: &str) -> bool {
+        let parsed = match claude_switch_agent::sandbox::allowlist::parse_extra_sites(raw) {
+            Ok(sites) if sites.is_empty() => {
+                self.note(
+                    "Site cannot be added",
+                    "Enter a host name such as registry.example.com or *.example.com.".into(),
+                );
+                return false;
+            }
+            Ok(sites) => sites,
+            Err(why) => {
+                self.note("Site cannot be added", why);
+                return false;
+            }
+        };
+        let mut added = false;
+        for site in parsed {
+            if self.config.native_agent.auto_extra_sites.contains(&site) {
+                continue;
+            }
+            if self.config.native_agent.auto_extra_sites.len()
+                >= claude_switch_agent::sandbox::allowlist::MAX_EXTRA_SITES
+            {
+                self.note(
+                    "Site cannot be added",
+                    format!(
+                        "At most {} extra sites can be saved.",
+                        claude_switch_agent::sandbox::allowlist::MAX_EXTRA_SITES
+                    ),
+                );
+                break;
+            }
+            self.config.native_agent.auto_extra_sites.push(site);
+            added = true;
+        }
+        if added {
+            self.save_config();
+            self.sync_native_rules();
+        }
+        added
+    }
+
+    /// Removes a saved extra auto-mode site by index.
+    pub(crate) fn remove_auto_extra_site(&mut self, index: usize) {
+        if index < self.config.native_agent.auto_extra_sites.len() {
+            self.config.native_agent.auto_extra_sites.remove(index);
             self.save_config();
             self.sync_native_rules();
         }
@@ -5273,8 +5331,8 @@ const NATIVE_NOTE_ALL_TOOLS_1: u32 = 100_050;
 const NATIVE_NOTE_ALL_TOOLS_2: u32 = 100_051;
 const NATIVE_NOTE_AUTO_1: u32 = 100_052;
 const NATIVE_NOTE_AUTO_2: u32 = 100_053;
+#[cfg(windows)]
 const NATIVE_NOTE_AUTO_3: u32 = 100_054;
-const NATIVE_NOTE_AUTO_4: u32 = 100_055;
 const NATIVE_NOTE_NETWORK: u32 = 100_056;
 
 fn auto_menu(
@@ -5291,42 +5349,29 @@ fn auto_menu(
     if let Availability::Unavailable(reason) = availability {
         return vec![Item::new(NATIVE_AUTO, reason).enabled(false).sep()];
     }
-    let mut items =
-        vec![Item::new(NATIVE_AUTO, "Auto mode runs sandboxed commands without asking").checked(auto).sep()];
-    if cfg!(windows) {
+    let mut items = vec![Item::new(NATIVE_AUTO, "Auto mode (sandboxed commands)").checked(auto).sep()];
+    #[cfg(windows)]
+    items.extend([
+        Item::new(NATIVE_NOTE_AUTO_1, "Writes: project, container temp, allowed caches.").enabled(false),
+        Item::new(NATIVE_NOTE_AUTO_2, "Reads local files except credentials and Switch.").enabled(false),
+        Item::new(NATIVE_NOTE_AUTO_3, "Project config (.git, .claude, etc.) is read-only.").enabled(false),
+    ]);
+    #[cfg(not(windows))]
+    items.extend([
+        Item::new(NATIVE_NOTE_AUTO_1, "Writes: project and shared temporary folders.").enabled(false),
+        Item::new(NATIVE_NOTE_AUTO_2, "Reads almost all local files, including secrets.").enabled(false),
+    ]);
+    if cfg!(any(windows, target_os = "macos")) {
         items.extend([
-            Item::new(
-                NATIVE_NOTE_AUTO_1,
-                "Commands can write only in the project, container temp, and allowed cache folders.",
-            )
-            .enabled(false),
-            Item::new(
-                NATIVE_NOTE_AUTO_2,
-                "Other local files stay readable, except listed credentials, browsers, SSH and Switch.",
-            )
-            .enabled(false),
-            Item::new(
-                NATIVE_NOTE_AUTO_3,
-                "Project metadata (.git, .claude, .mcp.json, .vscode, .cargo) stays read-only.",
-            )
-            .enabled(false),
-            Item::new(
-                NATIVE_NOTE_AUTO_4,
-                "Existing hard links in the project or extra writable folders pointing outside are not blocked.",
-            )
-            .enabled(false),
+            Item::new(NATIVE_NETWORK, "Allow all network (no site list)").checked(network).enabled(auto).sep(),
+            Item::new(NATIVE_NOTE_NETWORK, "Off: only package registries and Git hosts.").enabled(false),
         ]);
     } else {
         items.extend([
-            Item::new(NATIVE_NOTE_AUTO_1, "Commands can read almost all your files, including").enabled(false),
-            Item::new(NATIVE_NOTE_AUTO_2, "browser profiles, SSH files, Switch settings and sessions.").enabled(false),
-            Item::new(NATIVE_NOTE_AUTO_3, "They can write in the project and shared temporary folders.").enabled(false),
+            Item::new(NATIVE_NETWORK, "Allow all network").checked(network).enabled(auto).sep(),
+            Item::new(NATIVE_NOTE_NETWORK, "Off: no network. On: full network access.").enabled(false),
         ]);
     }
-    items.extend([
-        Item::new(NATIVE_NETWORK, "Allow network access").checked(network).enabled(auto).sep(),
-        Item::new(NATIVE_NOTE_NETWORK, "Commands can then send what they read and accept connections.").enabled(false),
-    ]);
     items
 }
 

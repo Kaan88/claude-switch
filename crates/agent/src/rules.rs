@@ -118,6 +118,8 @@ pub struct Rules {
     pub auto_network: bool,
     /// Extra folders (such as build caches) that auto mode may also write to.
     pub auto_writable: Vec<PathBuf>,
+    /// Extra allowed host patterns (`host` or `*.suffix`) for auto mode's network site list.
+    pub auto_extra_sites: Vec<String>,
     /// Folders auto mode asks before a command names: Switch's settings folder, which holds the
     /// keys on Linux (the sandbox does not stop reading).
     pub private: Vec<String>,

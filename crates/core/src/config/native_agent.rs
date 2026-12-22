@@ -447,6 +447,9 @@ pub struct NativeAgent {
     /// Extra folders (such as external build caches) that auto mode may also write to.
     /// Empty by default; each entry is validated before saving and before launch.
     pub auto_writable: Vec<String>,
+    /// Extra allowed host patterns (`host` or `*.suffix`) for auto mode's network site list.
+    /// Empty by default; each entry is validated before saving and before launch.
+    pub auto_extra_sites: Vec<String>,
     pub mcp: Vec<McpServer>,
     /// OpenCode's servers were read into `mcp` once; they are not read again.
     pub mcp_imported: bool,
@@ -746,6 +749,28 @@ impl NativeAgent {
                 auto_writable.push(raw.to_owned());
             }
         }
+        let mut auto_extra_sites: Vec<String> = Vec::new();
+        let push_site = |out: &mut Vec<String>, raw: &str| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.len() > 255 || out.len() >= 256 {
+                return;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if !out.contains(&lower) {
+                out.push(lower);
+            }
+        };
+        if let Some(arr) = v["autoExtraSites"].as_array() {
+            for entry in arr {
+                if let Some(s) = entry.as_str() {
+                    push_site(&mut auto_extra_sites, s);
+                }
+            }
+        } else if let Some(raw) = v["autoExtraSites"].as_str() {
+            for line in raw.lines() {
+                push_site(&mut auto_extra_sites, line);
+            }
+        }
         let mut outside_sandbox_rules: Vec<OutsideRule> = Vec::new();
         for r in v["outsideSandboxRules"].as_array().into_iter().flatten().take(MAX_RULES) {
             let Some(pattern) =
@@ -767,6 +792,7 @@ impl NativeAgent {
             rules,
             outside_sandbox_rules,
             auto_writable,
+            auto_extra_sites,
             mcp,
             mcp_imported: v["mcpImported"] == true,
             mcp_allowed,
@@ -935,7 +961,7 @@ impl NativeAgent {
             self.outside_sandbox_rules.iter().map(|r| json!({"folder": r.folder, "pattern": r.pattern})).collect();
         json!({
             "endpoints": endpoints, "rules": rules, "outsideSandboxRules": outside_rules,
-            "autoWritable": self.auto_writable, "mcp": mcp,
+            "autoWritable": self.auto_writable, "autoExtraSites": self.auto_extra_sites, "mcp": mcp,
             "mcpImported": self.mcp_imported, "mcpAllowed": allowed, "chatgptHostId": self.chatgpt_host_id,
             "search": search, "searchDefault": self.search_default, "goalReviewer": self.goal_reviewer,
         })
@@ -1453,5 +1479,19 @@ mod mcp_tests {
         assert!(is_browse(&s) && s.enabled);
         assert_eq!(s.args, ["mcp", "--tools", "plain"]);
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn auto_extra_sites_round_trips_and_accepts_multiline_string() {
+        let saved = NativeAgent {
+            auto_extra_sites: vec!["registry.corp.example".into(), "*.mirror.example.org".into()],
+            ..NativeAgent::default()
+        };
+        assert_eq!(NativeAgent::read(&saved.json()).auto_extra_sites, saved.auto_extra_sites);
+
+        let from_lines = NativeAgent::read(&json!({
+            "autoExtraSites": "Registry.Corp.Example\n*.mirror.example.org\nregistry.corp.example\n"
+        }));
+        assert_eq!(from_lines.auto_extra_sites, saved.auto_extra_sites);
     }
 }

@@ -1327,6 +1327,8 @@ mod tests {
                 native_page::GOAL_REVIEWER,
                 native_page::AUTO_TAB,
                 native_page::AUTO_WRITABLE_ADD,
+                native_page::AUTO_EXTRA_SITE_INPUT,
+                native_page::AUTO_EXTRA_SITE_ADD,
                 native_instructions::SOURCE,
                 native_instructions::CREATE,
                 native_instructions::SKILLS,
@@ -1370,7 +1372,15 @@ mod tests {
                         cfg!(windows) || ![SET_BACKDROP, terminal_appearance::OPACITY, SET_EMBEDDED].contains(id)
                     })
                     .filter(|id| shows_auto_tab || *id != native_page::AUTO_TAB)
-                    .filter(|id| shows_auto_writable || *id != native_page::AUTO_WRITABLE_ADD)
+                    .filter(|id| {
+                        shows_auto_writable
+                            || ![
+                                native_page::AUTO_WRITABLE_ADD,
+                                native_page::AUTO_EXTRA_SITE_INPUT,
+                                native_page::AUTO_EXTRA_SITE_ADD,
+                            ]
+                            .contains(id)
+                    })
                     .collect();
                 assert_eq!(form.rows().iter().filter_map(Row::id).collect::<Vec<_>>(), ids);
             }
@@ -1390,7 +1400,15 @@ mod tests {
                 .iter()
                 .copied()
                 .filter(|id| has_tab || *id != native_page::AUTO_TAB)
-                .filter(|id| has_add || *id != native_page::AUTO_WRITABLE_ADD)
+                .filter(|id| {
+                    has_add
+                        || ![
+                            native_page::AUTO_WRITABLE_ADD,
+                            native_page::AUTO_EXTRA_SITE_INPUT,
+                            native_page::AUTO_EXTRA_SITE_ADD,
+                        ]
+                        .contains(id)
+                })
                 .collect()
         };
         let native_ids = |st: &AppState, offered: bool| -> Vec<u32> {

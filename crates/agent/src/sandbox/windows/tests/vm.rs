@@ -2257,7 +2257,7 @@ fn session_stop_tab_close_and_background_handover_unit() {
 
     let _sb = crate::sandbox::testing::SandboxOverride::ready_with_launcher(|_sb, mut cmd| {
         cmd.stdin(Stdio::piped());
-        Ok(crate::sandbox::PreparedCommand { command: cmd, launcher_status: None, container_record: None })
+        Ok(crate::sandbox::PreparedCommand { command: cmd, launcher_status: None, container_record: None, proxy: None })
     });
     let root = tempfile::tempdir().unwrap();
     let cwd = root.path().join("project");

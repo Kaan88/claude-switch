@@ -31,19 +31,29 @@ pub fn outside(input: &Value) -> bool {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 const SANDBOX_NOTE: &str = " When the user has the tab in auto mode, commands run in a sandbox without asking: \
      only the working folder and the temporary folders can be written, and the network is off unless the user \
      allowed it. If a command fails because of the sandbox, run it again with outside_sandbox set to true and \
      say why in description; the user is asked first.";
 
+#[cfg(target_os = "macos")]
+const SANDBOX_NOTE: &str = " When the user has the tab in auto mode, commands run in a sandbox without asking: \
+     only the working folder and the temporary folders can be written, and outbound network goes through a proxy \
+     limited to auto mode's site list (package registries, Git hosts, and toolchains) unless the user allowed all \
+     network. If a command fails because of the sandbox (including a 403 saying a host is not on auto mode's site \
+     list), do not retry it unchanged: run it again with outside_sandbox set to true and say why in description; \
+     the user is asked first.";
+
 #[cfg(windows)]
 const SANDBOX_NOTE: &str = " When the user has the tab in auto mode, commands run in a sandbox without asking: \
      only the working folder and its temporary folder are writable, project metadata and config files (such as \
      .git, .claude, .mcp.json, .vscode, .cargo) are read-only, listed credential, browser and Switch folders are \
-     blocked, and the network is off unless the user allowed it. If a command fails because of the sandbox (for \
-     example git commit, a write outside the folder, or network off), do not retry it unchanged: run it again with \
-     outside_sandbox set to true and say why in description; the user is asked first.";
+     blocked, and outbound network goes through a proxy limited to auto mode's site list (package registries, Git \
+     hosts, and toolchains) unless the user allowed all network. If a command fails because of the sandbox (for \
+     example git commit, a write outside the folder, or a 403 saying a host is not on auto mode's site list), do \
+     not retry it unchanged: run it again with outside_sandbox set to true and say why in description; the user \
+     is asked first.";
 
 /// Added where the model hears of the end of background work.
 const WAKE_NOTE: &str = " A command still running at its timeout is not ended: it moves to the background. You are told \
@@ -194,6 +204,7 @@ pub(crate) async fn run_in_step(
         cwd: cwd.clone(),
         command: command.clone(),
         budget_lease,
+        proxy: prepared.proxy,
     });
     let about = string(input, "description");
     // Final unified pre-launch gate (closing, sealed, cancel, stop_epoch, undone child launch,
@@ -313,6 +324,9 @@ pub(crate) fn classify_sandbox_exit(
             "winhttp",
             "access a socket in a way forbidden",
             "wsaeacces",
+            "not on auto mode's site list",
+            "received http code 403 from proxy",
+            "connect tunnel failed, response 403",
         ]
         .iter()
         .any(|needle| lower.contains(needle))
@@ -487,7 +501,12 @@ fn prepared(
     }
     match sandbox {
         Some(s) => crate::sandbox::prepare_command(s, cmd),
-        None => Ok(crate::sandbox::PreparedCommand { command: cmd, launcher_status: None, container_record: None }),
+        None => Ok(crate::sandbox::PreparedCommand {
+            command: cmd,
+            launcher_status: None,
+            container_record: None,
+            proxy: None,
+        }),
     }
 }
 
@@ -1617,11 +1636,13 @@ mod failure_note_tests {
             "curl: (7) Failed to connect to 1.1.1.1 port 443",
             "SocketException: An attempt was made to access a socket in a way forbidden by its access permissions",
             "No such host is known",
+            "Blocked: example.com is not on auto mode's site list.",
+            "curl: (56) CONNECT tunnel failed, response 403",
         ] {
             let hint = classify_sandbox_exit(SandboxPlatform::Windows, false, 1, err, None).unwrap();
             assert_eq!(hint, SandboxRefusal::PossibleHint { category: SandboxHint::NetworkOff });
             let rendered = hint.render(SandboxPlatform::Windows, false, false, false);
-            assert!(rendered.contains("network access off") && !rendered.contains("outside_sandbox"), "{rendered}");
+            assert!(rendered.contains("site list") && !rendered.contains("outside_sandbox"), "{rendered}");
         }
         assert!(
             classify_sandbox_exit(SandboxPlatform::Windows, true, 7, "curl: (7) Failed to connect", None).is_none()
@@ -1685,7 +1706,12 @@ mod failure_note_tests {
                     flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(150));
-                Ok(crate::sandbox::PreparedCommand { command: cmd, launcher_status: None, container_record: None })
+                Ok(crate::sandbox::PreparedCommand {
+                    command: cmd,
+                    launcher_status: None,
+                    container_record: None,
+                    proxy: None,
+                })
             });
 
             let sb = crate::sandbox::Sandbox::for_folder(dir.path(), false);
@@ -1721,7 +1747,12 @@ mod failure_note_tests {
             let _sb = crate::sandbox::testing::SandboxOverride::ready_with_launcher(move |_sb, cmd| {
                 prep_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 std::thread::sleep(std::time::Duration::from_millis(120));
-                Ok(crate::sandbox::PreparedCommand { command: cmd, launcher_status: None, container_record: None })
+                Ok(crate::sandbox::PreparedCommand {
+                    command: cmd,
+                    launcher_status: None,
+                    container_record: None,
+                    proxy: None,
+                })
             });
 
             let shared_rules = crate::rules::SharedRules::default();

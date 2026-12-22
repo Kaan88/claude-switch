@@ -36,8 +36,10 @@ impl Scope {
     pub fn new_at(cwd: &Path, rules: &Rules, policy_revision: u64, input: &Value) -> Result<Self, String> {
         let command = input["command"].as_str().ok_or("command is required.")?.to_owned();
         let cwd = cwd.canonicalize().map_err(|_| "The working folder is unavailable.")?;
-        let sandbox = (rules.auto && !bash::outside(input))
-            .then(|| Sandbox::for_folder_with_extra(&cwd, rules.auto_network, &rules.auto_writable));
+        let sandbox = (rules.auto && !bash::outside(input)).then(|| {
+            Sandbox::for_folder_with_extra(&cwd, rules.auto_network, &rules.auto_writable)
+                .with_extra_sites(&rules.auto_extra_sites)
+        });
         Ok(Self {
             command,
             cwd,
@@ -56,11 +58,14 @@ impl Scope {
     pub fn tighten(mut self, rules: &Rules) -> Self {
         let network_tightened = self.asked_with_network && !rules.auto_network;
         if self.sandbox.is_some() || (rules.auto && !self.was_auto) || network_tightened {
-            self.sandbox = Some(Sandbox::for_folder_with_extra(
-                &self.cwd,
-                self.asked_with_network && rules.auto_network,
-                &rules.auto_writable,
-            ));
+            self.sandbox = Some(
+                Sandbox::for_folder_with_extra(
+                    &self.cwd,
+                    self.asked_with_network && rules.auto_network,
+                    &rules.auto_writable,
+                )
+                .with_extra_sites(&rules.auto_extra_sites),
+            );
         }
         self.was_auto = rules.auto;
         self.asked_with_network &= rules.auto_network;

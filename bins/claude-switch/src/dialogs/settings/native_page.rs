@@ -84,6 +84,10 @@ pub(super) const AUTO_NETWORK_TAB: u32 = 15099;
 pub(super) const AUTO_WRITABLE_ADD: u32 = 15420;
 pub(super) const AUTO_WRITABLE_REMOVE: u32 = 15421;
 const SHOWN_AUTO_WRITABLE: usize = 64;
+pub(super) const AUTO_EXTRA_SITE_INPUT: u32 = 15800;
+pub(super) const AUTO_EXTRA_SITE_ADD: u32 = 15801;
+pub(super) const AUTO_EXTRA_SITE_REMOVE: u32 = 15810;
+const SHOWN_AUTO_EXTRA_SITES: usize = 64;
 const SHOWN_ALLOWED: usize = 300;
 
 /// A search provider's rows (M5 L9): `SEARCH_FIRST + place * SEARCH_STRIDE + part`.
@@ -165,6 +169,8 @@ pub(crate) struct Read {
     new_search_url: String,
     /// The other global instructions file as typed, until it is used.
     pub(super) instructions_file: Option<String>,
+    /// Draft input for "Extra sites for auto mode", until Add site is clicked.
+    pub(super) typed_extra_sites: String,
     /// The global instructions part's files: what a job last found and the job running.
     pub(super) files: native_instructions::Files,
     /// The running read or test: the endpoint's name and its job.
@@ -203,7 +209,8 @@ pub(super) fn owns(id: u32) -> bool {
         || id >= FIRST
         || (RULE..RULE + SHOWN_RULES as u32).contains(&id)
         || (MCP_FIRST..=BROWSER).contains(&id)
-        || matches!(id, GOAL_REVIEWER | AUTO_TAB | AUTO_NETWORK_TAB)
+        || matches!(id, GOAL_REVIEWER | AUTO_TAB | AUTO_NETWORK_TAB | AUTO_EXTRA_SITE_INPUT | AUTO_EXTRA_SITE_ADD)
+        || (AUTO_EXTRA_SITE_REMOVE..AUTO_EXTRA_SITE_REMOVE + SHOWN_AUTO_EXTRA_SITES as u32).contains(&id)
         || (ALLOWED..ALLOWED + SHOWN_ALLOWED as u32).contains(&id)
         || (SEARCH_FIRST..=ADD_SEARCH).contains(&id)
         || native_instructions::owns(id)
@@ -932,6 +939,37 @@ fn auto_mode_rows(st: &AppState, auto_offered: bool) -> Vec<Row> {
         active,
     );
     rows.extend(auto_writable_rows_for(&st.config.native_agent.auto_writable, auto_offered));
+    rows.extend(auto_extra_sites_rows_for(
+        &st.config.native_agent.auto_extra_sites,
+        &st.native_page.typed_extra_sites,
+        auto_offered,
+    ));
+    rows
+}
+
+fn auto_extra_sites_rows_for(sites: &[String], typed: &str, offered: bool) -> Vec<Row> {
+    if !offered && sites.is_empty() {
+        return Vec::new();
+    }
+    let mut rows = vec![Row::header("Extra sites for auto mode")];
+    if sites.is_empty() {
+        rows.push(Row::header("None yet — defaults allow package registries, Git hosts, and language toolchains."));
+    } else {
+        for (i, site) in sites.iter().enumerate().take(SHOWN_AUTO_EXTRA_SITES) {
+            rows.push(Row::action(AUTO_EXTRA_SITE_REMOVE + i as u32, site.clone(), "Remove"));
+        }
+        if sites.len() > SHOWN_AUTO_EXTRA_SITES {
+            rows.push(Row::header(format!("{} more not shown", sites.len() - SHOWN_AUTO_EXTRA_SITES)));
+        }
+    }
+    if offered {
+        rows.push(
+            Row::text(AUTO_EXTRA_SITE_INPUT, "Extra sites for auto mode", typed)
+                .placeholder("registry.example.com or *.example.com")
+                .help("Host per line (or pasted), *. allowed. Rejects schemes, paths, ports, bare *, and IPs."),
+        );
+        rows.push(Row::action(AUTO_EXTRA_SITE_ADD, "Add to auto mode’s site list", "Add site"));
+    }
     rows
 }
 
@@ -981,9 +1019,14 @@ fn auto_mode_rows_for(
             Some((auto, _)) => {
                 let help = if cfg!(windows) {
                     "Off by default and off after restore. Switching it on runs a one-time sandbox check. \
-                     Existing hard links in the project or extra writable folders pointing outside are not blocked."
+                     Commands can write only to the project, container temp, and allowed cache folders; \
+                     project config (.git, .claude, .mcp.json, .vscode, .cargo) stays read-only and listed \
+                     credentials, browsers, SSH and Switch folders are blocked. Existing hard links in the \
+                     project or extra writable folders pointing outside are not blocked."
                 } else {
-                    "Off by default and off after restore. Switching it on runs a one-time sandbox check."
+                    "Off by default and off after restore. Switching it on runs a one-time sandbox check. \
+                     Commands can read almost all local files (including browser profiles, SSH files, and \
+                     Switch settings) and write in the project and shared temporary folders."
                 };
                 rows.push(Row::toggle(AUTO_TAB, "Auto mode for this tab", auto).help(help));
             }
@@ -995,16 +1038,31 @@ fn auto_mode_rows_for(
             Some((auto, network)) => {
                 let help = if cfg!(windows) {
                     "Runs commands in a sandbox without asking. Off by default and off after restore. \
-                     Existing hard links in the project or extra writable folders pointing outside are not blocked."
+                     Commands can write only to the project, container temp, and allowed cache folders; \
+                     project config (.git, .claude, .mcp.json, .vscode, .cargo) stays read-only and listed \
+                     credentials, browsers, SSH and Switch folders are blocked. Existing hard links in the \
+                     project or extra writable folders pointing outside are not blocked."
                 } else {
-                    "Runs commands in a sandbox without asking. Off by default and off after restore."
+                    "Runs commands in a sandbox without asking. Off by default and off after restore. \
+                     Commands can read almost all local files (including browser profiles, SSH files, and \
+                     Switch settings) and write in the project and shared temporary folders."
                 };
                 rows.push(Row::toggle(AUTO_TAB, "Auto mode for this tab", auto).help(help));
                 if auto {
-                    rows.push(
-                        Row::toggle(AUTO_NETWORK_TAB, "Allow network access in auto mode", network)
-                            .help("Lets sandboxed commands connect to the network and localhost."),
-                    );
+                    let (net_label, net_help) = if cfg!(any(windows, target_os = "macos")) {
+                        (
+                            "Allow all network in auto mode (no site list)",
+                            "Off: outbound network goes through Switch’s local proxy limited to package registries, \
+                             Git hosts, language toolchains, and your extra sites. On: unrestricted network and \
+                             localhost access.",
+                        )
+                    } else {
+                        (
+                            "Allow network access in auto mode",
+                            "Off: IP sockets are blocked in the sandbox. On: unrestricted network and localhost access.",
+                        )
+                    };
+                    rows.push(Row::toggle(AUTO_NETWORK_TAB, net_label, network).help(net_help));
                 }
             }
             None => {
@@ -1152,6 +1210,25 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
         }
         (id, None) if (AUTO_WRITABLE_REMOVE..AUTO_WRITABLE_REMOVE + SHOWN_AUTO_WRITABLE as u32).contains(&id) => {
             st.remove_auto_writable_folder((id - AUTO_WRITABLE_REMOVE) as usize);
+            refresh(st);
+            return;
+        }
+        (AUTO_EXTRA_SITE_INPUT, Some(Value::Text(t))) => {
+            st.native_page.typed_extra_sites = t;
+            return;
+        }
+        (AUTO_EXTRA_SITE_ADD, None) => {
+            let raw = st.native_page.typed_extra_sites.clone();
+            if st.add_auto_extra_sites(&raw) {
+                st.native_page.typed_extra_sites.clear();
+                refresh(st);
+            }
+            return;
+        }
+        (id, None)
+            if (AUTO_EXTRA_SITE_REMOVE..AUTO_EXTRA_SITE_REMOVE + SHOWN_AUTO_EXTRA_SITES as u32).contains(&id) =>
+        {
+            st.remove_auto_extra_site((id - AUTO_EXTRA_SITE_REMOVE) as usize);
             refresh(st);
             return;
         }
@@ -2252,5 +2329,38 @@ mod tests {
         assert!(offered_saved.iter().any(|r| r.id() == Some(AUTO_WRITABLE_REMOVE)));
         assert!(offered_saved.iter().any(|r| r.id() == Some(AUTO_WRITABLE_ADD)));
         assert!(!outside_rule_rows_for(&[], true).is_empty());
+    }
+
+    #[test]
+    fn auto_extra_sites_rows_hide_when_locked_and_apply_validates_entries() {
+        assert!(auto_extra_sites_rows_for(&[], "", false).is_empty());
+
+        let saved = vec!["registry.corp.example".to_owned()];
+        let locked_saved = auto_extra_sites_rows_for(&saved, "", false);
+        assert!(locked_saved.iter().any(|r| r.id() == Some(AUTO_EXTRA_SITE_REMOVE)));
+        assert!(!locked_saved.iter().any(|r| r.id() == Some(AUTO_EXTRA_SITE_INPUT)));
+        assert!(!locked_saved.iter().any(|r| r.id() == Some(AUTO_EXTRA_SITE_ADD)));
+
+        let offered_empty = auto_extra_sites_rows_for(&[], "", true);
+        assert!(offered_empty.iter().any(|r| r.id() == Some(AUTO_EXTRA_SITE_INPUT)));
+        assert!(offered_empty.iter().any(|r| r.id() == Some(AUTO_EXTRA_SITE_ADD)));
+
+        assert!(owns(AUTO_EXTRA_SITE_INPUT));
+        assert!(owns(AUTO_EXTRA_SITE_ADD));
+        assert!(owns(AUTO_EXTRA_SITE_REMOVE));
+
+        let mut st = demo();
+        apply(&mut st, AUTO_EXTRA_SITE_INPUT, Some(Value::Text("https://bad.example.com".into())));
+        apply(&mut st, AUTO_EXTRA_SITE_ADD, None);
+        assert!(st.config.native_agent.auto_extra_sites.is_empty());
+        assert_eq!(st.native_page.typed_extra_sites, "https://bad.example.com");
+
+        apply(&mut st, AUTO_EXTRA_SITE_INPUT, Some(Value::Text("*.corp.example.com".into())));
+        apply(&mut st, AUTO_EXTRA_SITE_ADD, None);
+        assert_eq!(st.config.native_agent.auto_extra_sites, vec!["*.corp.example.com"]);
+        assert!(st.native_page.typed_extra_sites.is_empty());
+
+        apply(&mut st, AUTO_EXTRA_SITE_REMOVE, None);
+        assert!(st.config.native_agent.auto_extra_sites.is_empty());
     }
 }
