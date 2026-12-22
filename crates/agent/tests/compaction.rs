@@ -261,9 +261,18 @@ fn full() -> fake::Reply {
     )
 }
 
+/// The same refusal once the answer's stream has begun, as the gateway gives it.
+fn full_in_stream() -> fake::Reply {
+    let error = serde_json::json!({"type": "error", "error": {"type": "invalid_request_error",
+        "message": "prompt is too long: the conversation is longer than the model's context window"}});
+    fake::Reply::Sse(vec![(Duration::ZERO, format!("event: error\ndata: {error}\n\n"))])
+}
+
 #[test]
 fn retry_only_the_rejected_call_once() {
-    for again in [true, false] {
+    for (again, full) in
+        [(true, full as fn() -> fake::Reply), (false, full), (true, full_in_stream), (false, full_in_stream)]
+    {
         let dir = Dir::new("rejected");
         let model = FakeModel::start(vec![
             step(1, 1000),
