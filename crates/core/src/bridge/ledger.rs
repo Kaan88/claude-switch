@@ -214,6 +214,8 @@ pub struct Facts {
     pub large: Option<Tokens>,
     /// Streams are still being read: the sums are not whole yet.
     pub reading: bool,
+    /// The job still runs, or waits to.
+    pub live: bool,
 }
 
 /// Reads and keeps what jobs used. Held by one thread at a time.
@@ -270,7 +272,8 @@ impl Book {
         if !self.dirty.is_empty() && (!more || self.saved.is_none_or(|at| at.elapsed() >= SAVE_EVERY)) {
             self.save();
         }
-        (self.facts(selected, more), more)
+        let live = by_key.get(selected).is_some_and(|job| job.live());
+        (self.facts(selected, more, live), more)
     }
 
     fn load(&mut self) {
@@ -393,7 +396,7 @@ impl Book {
         false
     }
 
-    fn facts(&self, selected: &Key, reading: bool) -> Option<Facts> {
+    fn facts(&self, selected: &Key, reading: bool, live: bool) -> Option<Facts> {
         let (key, job) = self.records.get_key_value(selected)?;
         let session = job.session.as_ref().map(|session| {
             let of: Vec<_> = self.records.iter().filter(|(_, r)| r.session.as_ref() == Some(session)).collect();
@@ -412,6 +415,7 @@ impl Book {
             branch,
             large: if reading { None } else { self.large(job) },
             reading,
+            live,
         })
     }
 

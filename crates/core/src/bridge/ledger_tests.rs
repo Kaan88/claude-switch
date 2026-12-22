@@ -93,7 +93,7 @@ fn a_running_job_counts_so_far_and_its_end_is_final() {
     let selected = key(&state, "job_a_1");
     let mut book = Book::new(None);
     let facts = book.refresh(&read(&state), &selected, FOREVER).0.unwrap();
-    assert_eq!((facts.own.tokens.total(), facts.own.live), (100, 1));
+    assert_eq!((facts.own.tokens.total(), facts.own.live, facts.live), (100, 1, true));
     assert_eq!(facts.branch, None, "not in a repository");
     put(&log, &stream("t1", 0, &[100, 30]));
     job(&state, "job_a_1", "cancelled", "s1", &dir.0, 200);
@@ -117,6 +117,9 @@ fn a_job_without_counters_is_said_to_be_missing_and_a_job_seen_twice_counts_once
     let facts = Book::new(None).refresh(&jobs, &key(&state, "job_a_1"), FOREVER).0.unwrap();
     let session = facts.session.unwrap();
     assert_eq!((session.jobs, session.uncounted, session.tokens.total()), (3, 2, 100));
+    // It ended and left no stream: not a job that has yet to report.
+    let gone = Book::new(None).refresh(&jobs, &key(&state, "job_a_3"), FOREVER).0.unwrap();
+    assert_eq!((gone.own.uncounted, gone.live, gone.job.counted_to), (1, false, None));
 }
 
 #[test]
@@ -164,6 +167,7 @@ fn a_damaged_file_is_not_written_over_and_two_windows_keep_each_others_jobs() {
     assert_eq!(save(&file, one("job_a_2", 2)).unwrap().len(), 2);
     assert_eq!(load(&file).unwrap().len(), 2);
 }
+
 #[test]
 fn only_the_end_of_a_large_session_is_worth_a_second_thought() {
     let dir = TempDir::new("ledger-large-session");

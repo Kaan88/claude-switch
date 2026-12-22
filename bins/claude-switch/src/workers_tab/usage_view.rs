@@ -165,9 +165,8 @@ pub(super) fn gaps(facts: &Facts) -> Vec<String> {
     if facts.reading {
         out.push("Still counting: the numbers will change.".to_owned());
     }
-    let running = facts.job.counted_to.is_none() && !facts.job.stopped;
     if !facts.reading && !known(&facts.own) {
-        out.push(if running {
+        out.push(if facts.live {
             "This job has reported no request yet.".into()
         } else {
             "This job's log has no token counts Switch can read.".into()
@@ -313,6 +312,7 @@ mod tests {
             branch: Some(("feat/one".into(), own)),
             large: None,
             reading: false,
+            live: false,
         }
     }
 
@@ -328,6 +328,11 @@ mod tests {
         assert_eq!(row(&f, "Total"), ["\u{2013}"; 3], "never a zero for what is not known");
         let said = gaps(&f).join(" ");
         assert!(said.contains("no token counts") && said.contains("Branch: not known"), "{said}");
+        // Ended with its log gone, so never counted: it has nothing left to report.
+        f.job.counted_to = None;
+        assert!(gaps(&f)[0].contains("no token counts"), "{:?}", gaps(&f));
+        f.live = true;
+        assert!(gaps(&f)[0].contains("no request yet"), "{:?}", gaps(&f));
     }
 
     #[test]
