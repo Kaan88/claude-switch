@@ -12,7 +12,8 @@ const MAX_TIME: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Found {
-    /// Each `.git`, folder or file.
+    /// Each `.git`, folder or file, also in a protected folder: a new one of those can be made with a
+    /// repository in it.
     pub git: Vec<PathBuf>,
     /// Folders that are a repository themselves, as Git takes one with these files in it.
     pub bare: Vec<PathBuf>,
@@ -38,8 +39,28 @@ fn is_bare(dir: &Path) -> bool {
     dir.join("commondir").exists() || (dir.join("objects").exists() && dir.join("refs").exists())
 }
 
+thread_local! {
+    static NO_LOOKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` without a look at a folder, which may take seconds: each gives `Err`, so what depends on
+/// it asks. For the window's thread, which only checks waiting cards again.
+pub(crate) fn without_looks<T>(f: impl FnOnce() -> T) -> T {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            NO_LOOKS.set(self.0);
+        }
+    }
+    let _back = Back(NO_LOOKS.replace(true));
+    f()
+}
+
 /// `Err` where the look could not be whole, with what stood in its way. Links are not followed.
 pub(crate) fn look(root: &Path) -> Result<Found, String> {
+    if NO_LOOKS.get() {
+        return Err(format!("{} is not looked through here", root.display()));
+    }
     look_up_to(root, MAX_ENTRIES, MAX_TIME)
 }
 
@@ -85,11 +106,10 @@ fn look_up_to(root: &Path, max_entries: usize, max_time: Duration) -> Result<Fou
             {
                 add(|f| &mut f.bare, folder.to_path_buf());
             }
-            if crate::path_policy::protected_name(entry.file_name()).is_some() {
-                if !entry.path().components().any(|c| c.as_os_str() == "node_modules") {
-                    add(|f| &mut f.protected, entry.into_path());
-                }
-                return ignore::WalkState::Skip;
+            if crate::path_policy::protected_name(entry.file_name()).is_some()
+                && !entry.path().components().any(|c| c.as_os_str() == "node_modules")
+            {
+                add(|f| &mut f.protected, entry.into_path());
             }
             ignore::WalkState::Continue
         })
@@ -144,6 +164,7 @@ mod tests {
             "x/y/.vscode",
             "node_modules/p/.vscode",
             "node_modules/p/.git",
+            "src/.vscode/x/.git",
             "plain/objects",
             "linked",
         ] {
@@ -153,9 +174,10 @@ mod tests {
             std::fs::write(root.join(file), "x").unwrap();
         }
         let found = look(root).unwrap();
-        assert_eq!(found.git, [root.join(".git"), root.join("a/b/.Git"), root.join("node_modules/p/.git")]);
+        let git = [".git", "a/b/.Git", "node_modules/p/.git", "src/.vscode/x/.git"].map(|p| root.join(p));
+        assert_eq!(found.git, git);
         assert_eq!(found.bare, [root.join("bare"), root.join("linked")]);
-        assert_eq!(found.protected, [root.join(".envrc"), root.join("x/y/.vscode")]);
+        assert_eq!(found.protected, [root.join(".envrc"), root.join("src/.vscode"), root.join("x/y/.vscode")]);
         assert!(look_up_to(root, 5, MAX_TIME).unwrap_err().contains("too many files"));
         assert!(look(&root.join("missing")).is_ok_and(|f| f == Found::default()));
     }
@@ -168,6 +190,13 @@ mod tests {
         for name in [".gitignore", "git", ".github", "git~10", ""] {
             assert!(!is_git_name(name), "{name:?}");
         }
+    }
+
+    #[test]
+    fn the_windows_thread_gets_no_look() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(without_looks(|| look(dir.path())).is_err());
+        assert!(look(dir.path()).is_ok());
     }
 
     /// `CS_LOOK_AT=<folder> cargo test … -- --ignored a_look_at_a_folder_takes` prints the cost.

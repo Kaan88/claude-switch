@@ -93,7 +93,7 @@ fn a_new_repository_is_named_before_git_runs_outside() {
     assert!(!tab.result("t2").0);
 
     // One that a sandboxed command planted.
-    repository(&work.join("deep/planted"));
+    repository(&work.join("src/.vscode/planted"));
     tab.session.send("three");
     assert_eq!(tab.settle().as_deref(), Some("t3"));
     let why = tab.session.ask_reason("t3").unwrap();
