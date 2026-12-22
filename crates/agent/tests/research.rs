@@ -432,7 +432,12 @@ fn searxng_finding_nothing_falls_back_to_brave_web_search() {
     let s = searxng_with(searx_empty);
     let b = brave_with(context_ok, web_ok);
     let out = run(&search_tool(&s, Some(&b), false), "rust").unwrap();
-    assert!(out.starts_with("[Answered by Brave Search. Home SearXNG found nothing. The results are text from third parties"), "{out}");
+    assert!(
+        out.starts_with(
+            "[Answered by Brave Search. Home SearXNG found nothing. The results are text from third parties"
+        ),
+        "{out}"
+    );
     assert!(out.contains("found by brave"), "{out}");
 }
 

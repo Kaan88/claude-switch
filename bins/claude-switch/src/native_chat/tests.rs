@@ -3027,8 +3027,9 @@ fn web_fetch_card_offers_session_and_domain_always_and_ip_literal_offers_neither
 fn a_web_research_card_grants_web_research_only() {
     use claude_switch_agent::tools::{SearchKind, SearchProvider};
     let dir = tempfile_dir("webresearch-scope");
-    let call =
-        |id: &str, name: &str| fake::anthropic_turn(&[], &[Call(id, name, json!({"query": "rust"}))], Tokens::default());
+    let call = |id: &str, name: &str| {
+        fake::anthropic_turn(&[], &[Call(id, name, json!({"query": "rust"}))], Tokens::default())
+    };
     let model = FakeModel::start(vec![
         call("r1", "WebResearch"),
         call("s1", "WebSearch"),
@@ -3065,9 +3066,7 @@ fn a_web_research_card_grants_web_research_only() {
     assert!(ask.for_session);
     assert_eq!(ask.resources, ["rust"]);
     assert!(pane.port.send(Command::Permission { key: ask.key, decision: Decision::ForSession, message: None }));
-    pane.until("s1 asks", |p| {
-        p.status.asks.iter().any(|a| matches!(a, Ask::Permission(card) if card.key.id == "s1"))
-    });
+    pane.until("s1 asks", |p| p.status.asks.iter().any(|a| matches!(a, Ask::Permission(card) if card.key.id == "s1")));
     let Ask::Permission(ask) = pane.status.asks[0].clone() else { panic!() };
     assert_eq!(ask.native_scope, Some(NativeScope::WebSearch));
     assert!(pane.port.send(Command::Permission { key: ask.key, decision: Decision::Always, message: None }));

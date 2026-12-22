@@ -1044,7 +1044,7 @@ fn rule_rows(st: &AppState, auto_offered: bool) -> Vec<Row> {
                 NativeRuleKind::Path => format!("Edits of {}", r.pattern),
                 NativeRuleKind::WebDomain => format!("Fetch from {}", r.pattern),
                 NativeRuleKind::WebSearch => "Web search".into(),
-        NativeRuleKind::WebResearch => "Web research".into(),
+                NativeRuleKind::WebResearch => "Web research".into(),
                 NativeRuleKind::WriteFolder => format!("Edits in {}", r.pattern),
             };
             let what = if r.disabled { format!("{base_what} (disabled)") } else { base_what };
@@ -2281,7 +2281,7 @@ mod tests {
     fn the_brave_key_row_is_masked_and_draws_in_both_themes() {
         use mdshared_text::Bitmap;
         use mdshared_ui::anim::Animator;
-        use mdshared_ui::gfx::{Gfx, Painter, Rect};
+        use mdshared_ui::gfx::{Face, Gfx, Painter, Rect};
 
         for (dark, theme) in [(false, "light"), (true, "dark")] {
             let mut st = AppState::new(Source::Demo, Some(dark), Default::default());
@@ -2294,6 +2294,7 @@ mod tests {
             apply(&mut st, ADD_SEARCH, None);
             st.native_page.saved.insert(claude_switch_core::config::search_secret("Brave"), true);
             let key = SEARCH_FIRST + SEARCH_STRIDE + S_KEY;
+            apply(&mut st, key, Some(Value::Text("typed-not-a-real-key".into())));
             let row = rows(&st).into_iter().find(|r| r.id() == Some(key)).expect("Brave has a key row");
             assert!(
                 matches!(&row, Row::Text { secret: true, help, .. } if help.contains("WebResearch")),
@@ -2303,8 +2304,7 @@ mod tests {
             else {
                 panic!("Settings must be open")
             };
-            page.form.focus_row(key);
-            let window = Rect::new(0.0, 0.0, 900.0, 640.0);
+            let window = Rect::new(0.0, 0.0, 900.0, 900.0);
             let (mut gfx, mut anim) = (Gfx::new(), Animator::new());
             let mut bmp = Bitmap::new(window.w as u32, window.h as u32);
             {
@@ -2312,9 +2312,19 @@ mod tests {
                 p.fill(window, st.pal().page);
                 anim.begin_frame(Instant::now());
                 page.draw(&mut p, &st, window, 1.0, &mut anim);
+                // The page is long: its rows have places only once it was drawn, then it scrolls.
+                let at = page.form.rows().iter().position(|r| r.id() == Some(key)).unwrap();
+                let body = page.form.body_rect();
+                page.form.wheel(body.cx(), body.cy(), page.form.control_rect(at).y - body.y - 260.0);
+                p.fill(window, st.pal().page);
+                page.draw(&mut p, &st, window, 1.0, &mut anim);
+                let control = page.form.control_rect(at);
+                assert!(control.y > body.y && control.bottom() < body.bottom(), "the key row is in view: {control:?}");
+                let room = control.x - page.form.rect_of_row(at).x - 28.0;
+                let Row::Text { help, .. } = &page.form.rows()[at] else { panic!("the key is a text row") };
+                assert!(p.measure(Face::Ui, 11.5, help) <= room, "{help} (room {room})");
                 anim.end_frame();
             }
-            assert!(bmp.pixels.iter().any(|&b| b != 0));
             if let Some(dir) = std::env::var_os("CLAUDE_SWITCH_SEARCH_SHOTS") {
                 let dir = std::path::PathBuf::from(dir);
                 let _ = std::fs::create_dir_all(&dir);
