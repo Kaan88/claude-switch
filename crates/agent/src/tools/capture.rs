@@ -924,7 +924,6 @@ pub(super) fn existing_roots() -> impl Iterator<Item = PathBuf> {
 
 /// Every output-storage root Switch may use (primary and fallback), from the exact production
 /// path functions, so the Windows sandbox deny list covers both even before creation.
-#[cfg(windows)]
 pub(crate) fn privacy_roots() -> Vec<PathBuf> {
     let mut out = Vec::new();
     let primary = root();

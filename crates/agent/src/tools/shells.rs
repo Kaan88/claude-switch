@@ -788,8 +788,9 @@ impl Background {
             let killed = final_ending == Ending::Killed;
             *self.end.held() = Some((final_ending, now_ms()));
             let listed = self.id.get().is_some() && gate.as_deref() == Some(&false);
+            // Stop and close wait on `sealed`: a busy output cache leaves the save queued.
             if listed && let Some(s) = &owner {
-                s.save(self);
+                super::capture_budget::hurried(|| s.save(self));
             }
             *self.published_end.held() = true;
             drop(gate);
@@ -1235,8 +1236,15 @@ pub(crate) fn spawn(
             } else {
                 waiting.cut.store(true, Ordering::Release);
             }
-            // The command itself ended: its exit code stands, whatever it left behind.
-            if matches!(end_result, super::bash::EndResult::TimedOut { child_reaped: true, .. }) && waited.is_ok() {
+            // The command itself ended: its exit code stands, whatever it left behind. One that was
+            // ended from here says that processes are still there.
+            let ended_from_here = [&waiting.killed, &waiting.expired, &waiting.interrupted]
+                .iter()
+                .any(|flag| flag.load(Ordering::SeqCst));
+            if matches!(end_result, super::bash::EndResult::TimedOut { child_reaped: true, .. })
+                && waited.is_ok()
+                && !ended_from_here
+            {
                 waiting.left_running.store(true, Ordering::Release);
             } else if let Some(err) = end_result.error_message() {
                 waiting.finish_failed(err, &shells);
@@ -2325,7 +2333,7 @@ impl BashOutput {
         if shell.ending().is_some() && shell.keep_archive() {
             let sealed = cx.shells.sealed.held();
             if !*sealed {
-                cx.shells.save(&shell);
+                super::capture_budget::hurried(|| cx.shells.save(&shell));
             }
         }
         // Status, range and receipt all refer to the same observation.
@@ -2889,6 +2897,26 @@ mod tests {
         let run = crate::tools::bash::run(&cx, "t", input.as_object().unwrap(), &[]);
         let answer = crate::runtime::get().block_on(run).unwrap();
         assert!(answer.contains("main-done") && answer.contains(LEFT_RUNNING), "{answer}");
+    }
+
+    #[test]
+    fn a_killed_command_whose_processes_outlive_the_drain_does_not_say_it_ended() {
+        let temp = tempfile::tempdir().unwrap();
+        let cx = Context::new(temp.path().to_owned());
+        *cx.shells.outlived.lock().unwrap() = true;
+        let command = if cfg!(windows) { "Start-Sleep -Seconds 2" } else { "sleep 2" };
+        let input = serde_json::json!({"command": command, "run_in_background": true});
+        let run = crate::tools::bash::run(&cx, "t", input.as_object().unwrap(), &[]);
+        crate::runtime::get().block_on(run).unwrap();
+        let work = cx.shells.find(&cx.shells.list()[0].id).unwrap();
+        // The mark alone: the command still exits by itself, as one that ends just before a kill.
+        work.killed.store(true, Ordering::SeqCst);
+        assert!(work.wait_ended());
+        assert!(
+            matches!(work.ending(), Some(Ending::Failed(why)) if why.contains("process tree")),
+            "{:?}",
+            work.ending()
+        );
     }
 
     /// A subagent's or MCP server's large result while the cache is busy: none of it is cut, and

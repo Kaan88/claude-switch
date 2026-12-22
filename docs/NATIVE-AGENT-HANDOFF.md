@@ -93,7 +93,7 @@ Each was built and tested on a Linux cloud machine with stand-ins; this PC is th
 | #47 | Each model's context window in `/v1/models` | closed |
 | #48 | Continue the same CLI session across a conversation's user turns | closed (#53) |
 | #49 | Per-response usage and Codex's own failures | closed |
-| #54 | Keep Codex (and optionally agy) conversations warm across user turns | open (Codex part done by #57; the optional agy part left open) |
+| #54 | Keep Codex (and optionally agy) conversations warm across user turns | Codex part done by #57, the agy part released in 0.8.5; native tabs do not benefit from the agy part yet (NATIVE-AGENT.md, "Through claude-workers' gateway") |
 | #55 | Keep session conversations idle for the agent's cache life, not `--followup-timeout` | closed (#56) |
 
 ## Decisions taken (2026-12-19)
