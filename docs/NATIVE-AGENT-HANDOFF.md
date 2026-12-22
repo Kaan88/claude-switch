@@ -1,8 +1,10 @@
 # Native agent: carrying on from the desktop
 
-Written 2026-12-19 for the owner, to pick the native agent up on his own PC. Where each roadmap
-item stands is in [NATIVE-AGENT-ROADMAP.md](NATIVE-AGENT-ROADMAP.md), section 1. How the tab works
-for a user is in [NATIVE-AGENT.md](NATIVE-AGENT.md). Nothing is released or tagged.
+Written 2026-12-19 for the owner, to pick the native agent up on his own PC; brought up to date
+2026-12-22. Where each roadmap item stands, and what is left, is in
+[NATIVE-AGENT-ROADMAP.md](NATIVE-AGENT-ROADMAP.md), section 1. How the tab works for a user is in
+[NATIVE-AGENT.md](NATIVE-AGENT.md). No released version has native tabs: 0.1.29, the last one, came
+before them.
 
 ## Prompt to paste into a new session
 
@@ -14,27 +16,30 @@ stands), docs/NATIVE-AGENT-PLAN.md, docs/TODO.md (its working rules), CLAUDE.md 
 Rules: one item per branch; short plain commit messages; merge only when CI is green on Windows,
 Ubuntu and macOS; a bug found on the way goes into docs/TODO.md, not into the branch; new git
 dependencies are audited in tools/write-third-party-notices.ps1; commit and push often. No release,
-no tag, no version bump: releases are my call after the Fable review. The API key and any tokens
-never go into config.json, logs, error text or saved tab rows. OpenCode stays the default and stays
-in the code until I say native tabs work as well or better.
+no tag, no version bump: releases are my call. The API key and any tokens never go into config.json,
+logs, error text or saved tab rows. OpenCode tabs stay as they are, and in the code, until I say
+native tabs work as well or better. Windows auto mode stays locked until I approve it.
 
 This machine is my PC, so start with the checks in the handoff's "Needs this PC" list, one at a
-time, and tell me what each shows. Then carry on with M6 (sandbox with auto mode) where its branch
-left off. Ask me before any decision the roadmap leaves open, with your suggested pick.
+time, and tell me what each shows. Then take the next item of "What is left" in the roadmap, after
+checking that no open branch has it. Ask me before any decision the roadmap leaves open, with your suggested pick.
 ```
 
 ## Where it stands
 
-- **Merged into `main`:** M1 (N0 to N9), M2, M3, M4 and M5, each item merged in order with its
-  own merge commit, after CI passed on all three systems for the whole set.
-- **Merged too:** M6's sandbox with auto mode on Linux and macOS, and the fixes from the Fable
-  review below.
-- **Windows sandbox:** [MXC ProcessContainer](NATIVE-WINDOWS-SANDBOX.md), disabled pending owner approval.
+- **Merged into `main`:** M1 to M5, M6's sandbox on Linux and macOS, the fixes from the Fable
+  review below, and the features added since: every provider, goals, background work that wakes the
+  agent, forks, worktrees, side questions, Switch's own instructions and skills. The roadmap names
+  the pull request of each, up to #187.
+- **Permission modes:** a new tab opens in Open mode (owner, 2026-12-22): most calls run without a
+  card. Ask, Edits and Sandbox are in the tab's menu.
+- **Windows sandbox:** [MXC ProcessContainer](NATIVE-WINDOWS-SANDBOX.md), built and locked until its
+  tests pass in the VM and the owner approves it.
 - **Built, not shipped:** M6's headless binary, `claude-switch-headless`
   ([NATIVE-AGENT-HEADLESS.md](NATIVE-AGENT-HEADLESS.md)). Left: a run against a real model, the
   bridge's side in claude-workers, and the owner's word on putting it in a release.
-- **Waits on the owner:** making native tabs the default and removing the OpenCode chat backend
-  (E7).
+- **Waits on the owner:** a release with native tabs, making them the default, and removing the
+  OpenCode chat backend (E7).
 
 ## Needs this PC
 
@@ -61,8 +66,8 @@ Each was built and tested on a Linux cloud machine with stand-ins; this PC is th
    Magic Context's cost, the same way: `cargo run -p claude-switch-agent --example opencode_usage`
    compares sessions with and without it (calls, input, cache writes and reads, output, its own
    runs from its `context.db`), read only; `-- --since YYYY-MM-DD` narrows it.
-6. **Auto mode (M6):** on Linux and macOS, the tab menu's "Auto mode: run commands in a sandbox
-   without asking", and "Let auto mode use the network". On Linux it needs kernel 6.2 or later.
+6. **Sandbox mode, or auto mode (M6):** on Linux and macOS, the tab menu's "Sandbox: commands run
+   sandboxed without asking", and "Allow network access". On Linux it needs kernel 6.2 or later.
    On Windows only the availability probe is approved on the owner's PC. Run MXC tests on a
    disposable VM or a hosted Windows runner. No elevated setup is needed.
 
@@ -104,7 +109,7 @@ Each was built and tested on a Linux cloud machine with stand-ins; this PC is th
 | E0 | Go on without waiting for the memory numbers |
 | E1 | Undo from copies of edited files (commands' changes are not undone) |
 | E2 | Compaction on Switch's own handover writer and handover model, plus an "Errors and fixes" field |
-| E3 | Always saves command prefixes and path patterns, plus a per-tab switch for edits in the folder; no allow-all for commands |
+| E3 | Always saves command prefixes and path patterns, plus a per-tab switch for edits in the folder; no allow-all for commands. In tabs, Open mode replaced the last part (owner, 2026-12-22); the headless binary keeps it |
 | E4 | Commands, agents and skills from Claude Code's folders |
 | E5 | Switch's own MCP list, one-time import from OpenCode, a project's `.mcp.json` per server once allowed |
 | E6 | No import feature; a one-off converter |
@@ -141,7 +146,7 @@ Four Fable reviewers read the critical parts at `9b85ecdf`. What they found, and
 | Undo | A failed or interrupted undo left files restored with no record | The plan is saved before any file changes; a file that cannot be put back is listed as kept |
 | Undo | A hand edit between two undone turns was lost | Each turn must start where the one before ended, or the file is kept |
 | Undo | A message sent another way than the usual send left a staged undo in place | Every send makes a staged undo final first |
-| Compaction | Undo across a compaction left the model with no context | No undo to before a compaction, and no compaction while an undo waits |
+| Compaction | Undo across a compaction left the model with no context | No undo to before a compaction, and no compaction while an undo waits. Since #174 undo works across summaries |
 | Handover | A handover to a new session could drop a message sent while it was written | It continues only if the conversation is idle and unchanged, and tries again otherwise |
 | Handover | A turned-down compaction stopped automatic compaction for the tab | It is tried again at the next idle |
 | Handover | Summaries included undone turns and left out messages sent mid-turn | The `replace` record is read; mid-turn messages are unwrapped |
@@ -171,7 +176,5 @@ Four Fable reviewers read the critical parts at `9b85ecdf`. What they found, and
 - A native tab cannot pick an agent for itself (it would change the system prompt and restart the
   gateway's kept process).
 - Gateway model names such as `sonnet[1m]` are not in oi-kit's price list, so cost shows "unknown".
-- Switch's transcript reader does not read the undo `replace` record, so a list row's first prompt
-  can be one that was undone.
 - The wiki (a separate repository) was not updated.
 - More in `docs/TODO.md`.
