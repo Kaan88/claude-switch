@@ -338,6 +338,25 @@ fn a_drag_in_the_answer_field_ends_when_the_tab_is_switched_from_the_keyboard() 
 }
 
 #[test]
+fn the_answer_field_menu_takes_the_keyboard_from_the_find_bar() {
+    use crate::fieldmouse::FieldId;
+    let (mut f, frame, now) = with_field();
+    f.app.open_find();
+    assert!(f.app.find_focused());
+    assert!(f.app.field_menu(frame.x + 8.0, frame.cy(), now));
+    f.app.menu = None;
+    assert!(!f.app.find_focused());
+    assert_eq!(f.app.focused_field(), Some(FieldId::Question));
+}
+
+#[test]
+fn the_answer_field_menu_lets_go_of_keys_held_for_a_shell() {
+    let (mut f, frame, now) = with_field();
+    f.chat().shell_keys_held = Some(false);
+    assert!(f.app.field_menu(frame.x + 8.0, frame.cy(), now));
+    assert!(!f.chat().hold_shell_key(), "typing goes to the field");
+}
+#[test]
 fn the_answer_field_takes_clicks_drags_shift_clicks_and_its_edit_menu() {
     use crate::fieldmouse::FieldId;
     let mut f = Fixture::tool("cargo test --workspace");
