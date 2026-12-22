@@ -123,6 +123,8 @@ pub trait Observer: Send + Sync {
     fn steered(&self, message: &Message);
 }
 
+type McpAskLookup = Box<dyn Fn(&str) -> Option<crate::approval::RecordedMcp> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct Store {
     delivery: Arc<Mutex<DeliveryCache>>,
@@ -139,7 +141,7 @@ pub struct Store {
     point: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
     /// Lookup for the exact `{server, tool, fingerprint}` bound to an MCP permission question
     /// when `ToolConfirmation` is persisted to history.
-    mcp_ask_lookup: Arc<std::sync::OnceLock<Arc<dyn Fn(&str) -> Option<crate::approval::RecordedMcp> + Send + Sync>>>,
+    mcp_ask_lookup: Arc<OnceLock<McpAskLookup>>,
 }
 
 impl Store {
@@ -170,7 +172,7 @@ impl Store {
         &self,
         lookup: impl Fn(&str) -> Option<crate::approval::RecordedMcp> + Send + Sync + 'static,
     ) {
-        let _ = self.mcp_ask_lookup.set(Arc::new(lookup));
+        let _ = self.mcp_ask_lookup.set(Box::new(lookup));
     }
 
     pub fn id(&self) -> &str {

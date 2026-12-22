@@ -284,7 +284,7 @@ pub fn pending(conversation: &Conversation) -> Vec<Pending> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for m in messages.iter().filter(|m| !crate::history::inherited(m)) {
-        let recorded_map = m.metadata.get_operation_note("native", MCP_ASKS_NOTE);
+        let recorded_map = m.metadata.operation_note("native", MCP_ASKS_NOTE);
         for c in &m.content {
             if let MessageContent::ActionRequired(a) = c
                 && let ActionRequiredData::ToolConfirmation { id, tool_name, arguments, .. } = &a.data

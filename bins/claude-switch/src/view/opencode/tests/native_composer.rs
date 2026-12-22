@@ -281,6 +281,7 @@ fn native_clear_asks_before_stopping_work_and_starts_fresh_session() {
             context_window: Some(200_000),
             manual_window: false,
             efforts: vec!["low".into(), "medium".into(), "high".into()],
+            default_effort: None,
         }],
         ..Default::default()
     });
@@ -419,6 +420,62 @@ fn native_mode_button_opens_mains_tab_mode_menu() {
     }
 }
 
+/// There is one mode per tab: after a change from the bar or from the tab's menu, the button's word
+/// is that of the one row checked in the menu.
+#[test]
+fn the_bar_and_the_tab_menu_show_the_same_mode_after_a_change_from_either() {
+    use crate::native_chat_tab::{NATIVE_ASK, NATIVE_AUTO, NATIVE_EDITS, NATIVE_OPEN};
+    use crate::opencode_chat_tab::{ChatPane, HostAction};
+
+    let _sb = claude_switch_agent::sandbox::testing::SandboxOverride::availability(
+        claude_switch_agent::sandbox::Availability::Ready,
+    );
+    let dir = crate::testing::Scratch::created("cs-native-one-mode");
+    let mut st = crate::state::AppState::new(crate::source::Source::Demo, Some(true), Default::default());
+    let t = crate::tabs::NewTab { label: "Native".into(), color: [0; 3], session: None, account: None };
+    let id = st.tabs.open(t, crate::term::Term::empty((10, 10)));
+    let tab = st.tabs.get_mut(id).unwrap();
+    tab.folder = Some(dir.to_path_buf());
+    tab.native = Some(crate::native_chat_tab::NativeTab {
+        scheduled: None,
+        session: "sess-one-mode".into(),
+        endpoint: "Demo".into(),
+        model: "claude-sonnet-5-5".into(),
+        effort: None,
+        mode: NativeMode::NEW_TAB,
+        network: false,
+    });
+    st.tabs.active = Some(id);
+
+    let (mut pane, _port) = make_native_pane(native_status());
+    let mut same = |st: &crate::state::AppState, word: &str| {
+        // As the window does before it draws the pane.
+        ChatPane::sync_composer_prefs(&mut pane, st.native_composer_prefs(st.tabs.get(id).unwrap()));
+        let bar = pane.composer.mode_button_text().trim_end_matches(" ▾").to_owned();
+        let modes = [NATIVE_ASK, NATIVE_EDITS, NATIVE_OPEN, NATIVE_AUTO];
+        let menu: Vec<String> = st
+            .native_tab_menu_items(id)
+            .iter()
+            .filter(|row| row.checked && modes.contains(&row.id))
+            .map(|row| row.label.split(':').next().unwrap().to_owned())
+            .collect();
+        assert_eq!((bar.as_str(), menu), (word, vec![word.to_owned()]));
+    };
+    same(&st, "Open");
+    let now = Instant::now();
+    for (mode, word) in [(NativeMode::Edits, "Edits"), (NativeMode::Ask, "Ask"), (NativeMode::Open, "Open")] {
+        let pick = vec![HostAction::PickMode(mode)];
+        st.apply_opencode_actions_with(id, now, pick, |_| false, |_| Ok(()));
+        same(&st, word);
+    }
+    for (row, word) in [(NATIVE_EDITS, "Edits"), (NATIVE_OPEN, "Open"), (NATIVE_ASK, "Ask")] {
+        st.tab_menu_chosen(now, id, row);
+        same(&st, word);
+    }
+    // The sandbox, once its check is through.
+    st.put_native_mode(id, NativeMode::Sandbox);
+    same(&st, "Sandbox");
+}
 #[test]
 fn permissions_command_sets_the_tabs_one_mode_and_the_newest_choice_wins() {
     // The sandbox counts as available here, also on Windows, where it stays locked.
@@ -446,7 +503,7 @@ fn permissions_command_sets_the_tabs_one_mode_and_the_newest_choice_wins() {
         let native = st.tabs.get(id).unwrap().native.as_ref().unwrap();
         let rules = st.native_rules(&dir, native);
         assert!(!rules.all_tools && st.config.native_agent.rules.is_empty(), "a mode saves no rule");
-        (native.mode, native.network, (rules.auto, rules.edits, rules.open))
+        (native.mode, native.network, (rules.auto, rules.folder_edits, rules.open))
     };
     assert_eq!(state(&st), (NativeMode::Sandbox, true, (true, false, false)));
     // Another mode takes the sandbox's place, its network access included.
@@ -1016,6 +1073,7 @@ fn native_goal_commands_in_composer_context_menu_and_command_palette() {
             context_window: Some(200_000),
             manual_window: false,
             efforts: vec!["low".into(), "medium".into(), "high".into()],
+            default_effort: None,
         }],
         ..Default::default()
     }];
@@ -1079,6 +1137,7 @@ fn native_pasted_text_cards_survive_sending_and_reopen() {
                 context_window: Some(200_000),
                 manual_window: false,
                 efforts: Vec::new(),
+                default_effort: None,
             }],
             ..Default::default()
         };
@@ -1981,6 +2040,7 @@ fn native_clear_warns_on_attachments_pending_pictures_unfinished_answers_and_rec
             context_window: Some(200_000),
             manual_window: false,
             efforts: vec!["medium".into()],
+            default_effort: None,
         }],
         ..Default::default()
     });

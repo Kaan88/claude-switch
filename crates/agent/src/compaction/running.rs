@@ -234,7 +234,7 @@ pub(crate) struct Running {
     pub cancel: CancellationToken,
     pub retried: AtomicBool,
     pub overflow_recoveries: std::sync::atomic::AtomicU32,
-    pub effective_window: Arc<std::sync::Mutex<crate::session::WindowState>>,
+    pub effective_window: Arc<crate::panics::Mutex<crate::session::WindowState>>,
     pub budget: Arc<crate::session::Budget>,
     pub check_point: AtomicU64,
 }

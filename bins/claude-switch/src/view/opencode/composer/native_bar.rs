@@ -207,6 +207,11 @@ pub(super) fn build_overflow_cascade(
 }
 
 impl Composer {
+    #[cfg(test)]
+    pub(in crate::view::opencode) fn mode_button_text(&self) -> &'static str {
+        mode_label(self.native_prefs.mode)
+    }
+
     fn plan_native_chips(&self, p: &mut Painter, status: &Status) -> Vec<PlannedChip> {
         let has_effort = self.native_prefs.chips.contains(&Control::Effort);
         let mut out = Vec::with_capacity(self.native_prefs.chips.len() + self.native_prefs.own_commands.len());

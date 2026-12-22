@@ -3069,7 +3069,7 @@ pub(super) fn model_chip_label(status: &Status) -> String {
 }
 
 /// The model on the bar, as the provider's list has it.
-pub(super) fn current_model_info(status: &Status) -> Option<&ModelInfo> {
+pub(super) fn current_model_info(status: &Status) -> Option<&crate::opencode_chat::types::ModelInfo> {
     let cur = status.model.as_ref()?;
     status.models.iter().find(|m| m.provider == cur.provider && m.id == cur.id)
 }

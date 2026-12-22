@@ -4180,7 +4180,13 @@ fn model_switch_succeeds_while_background_call_runs_and_new_model_receives_compl
         fake::anthropic_turn(&["Got background result on new model."], &[], Tokens::default()),
     ]);
     let mut ep = endpoint(&model.url);
-    ep.models.push(NativeModel { id: "opus".into(), context_window: None, manual_window: false, efforts: Vec::new() });
+    ep.models.push(NativeModel {
+        id: "opus".into(),
+        context_window: None,
+        manual_window: false,
+        efforts: Vec::new(),
+        default_effort: None,
+    });
     let (mut st, id, _) = tab_with_endpoint("switch-with-bg", ep);
     let conv_requests = || {
         model
@@ -4237,8 +4243,20 @@ fn undo_history_scroll_find_panel_and_cost_survive_model_change_and_reopen() {
     )]);
     let mut ep = endpoint(&model.url);
     ep.models = vec![
-        NativeModel { id: "claude-sonnet-4-5".into(), context_window: None, manual_window: false, efforts: Vec::new() },
-        NativeModel { id: "claude-opus-4-6".into(), context_window: None, manual_window: false, efforts: Vec::new() },
+        NativeModel {
+            id: "claude-sonnet-4-5".into(),
+            context_window: None,
+            manual_window: false,
+            efforts: Vec::new(),
+            default_effort: None,
+        },
+        NativeModel {
+            id: "claude-opus-4-6".into(),
+            context_window: None,
+            manual_window: false,
+            efforts: Vec::new(),
+            default_effort: None,
+        },
     ];
     let (mut st, id, _) = tab_with_endpoint("state-survival", ep);
     let folder = st.tabs.get(id).unwrap().folder.clone().unwrap();
@@ -4455,7 +4473,13 @@ fn model_switch_during_inflight_goal_review_keeps_valid_review_without_duplicate
         ),
     ]);
     let mut ep = endpoint(&model.url);
-    ep.models.push(NativeModel { id: "opus".into(), context_window: None, manual_window: false, efforts: Vec::new() });
+    ep.models.push(NativeModel {
+        id: "opus".into(),
+        context_window: None,
+        manual_window: false,
+        efforts: Vec::new(),
+        default_effort: None,
+    });
     let (mut st, id, _) = tab_with_endpoint("goal-switch-review", ep);
     st.config.chat.prompt_suggestions = false;
     st.native_session(id).unwrap().history_file().unwrap().set_title("Review switch").unwrap();
@@ -4587,7 +4611,13 @@ fn model_switch_via_composer_succeeds_while_background_mcp_call_runs_and_new_mod
         say("Received worker completion on opus."),
     ]);
     let mut ep = endpoint(&model.url);
-    ep.models.push(NativeModel { id: "opus".into(), context_window: None, manual_window: false, efforts: Vec::new() });
+    ep.models.push(NativeModel {
+        id: "opus".into(),
+        context_window: None,
+        manual_window: false,
+        efforts: Vec::new(),
+        default_effort: None,
+    });
     let (mut st, id, _) = tab_with_endpoint("switch-mcp-call", ep);
     let dir = st.tabs.get(id).unwrap().folder.clone().unwrap();
     st.close_tab_now(id);
@@ -4878,6 +4908,7 @@ fn b4_reopen_via_worker_reconciles_learned_window_mcp_search_suggestions_ui_memo
             context_window: Some(1_000_000),
             manual_window: false,
             efforts: Vec::new(),
+            default_effort: None,
         }],
         ..Default::default()
     };
@@ -5027,6 +5058,7 @@ fn renamed_folder_with_same_identity_asks_again_for_project_mcp_on_both_open_pat
             context_window: Some(200_000),
             manual_window: false,
             efforts: Vec::new(),
+            default_effort: None,
         }],
         ..Default::default()
     };

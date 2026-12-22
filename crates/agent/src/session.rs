@@ -2743,7 +2743,7 @@ impl Session {
         } else {
             None
         };
-        let unanswered = (answer == Answer::Unanswered)
+        let unanswered = (effective_answer == Answer::Unanswered)
             .then(|| crate::approval::pending(&self.inner.store.snapshot()).into_iter().find(|a| a.id == id))
             .flatten();
         state.asking.remove(at);
