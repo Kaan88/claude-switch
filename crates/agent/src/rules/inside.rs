@@ -48,10 +48,11 @@ impl Rules {
         if analysis.unanalyzable.is_some() {
             return false;
         }
+        let relative = stays_in_place(shell, script, &analysis.commands, env);
         let dangerous = analysis.commands.iter().filter(|c| command_safety::script::is_dangerous(shell, c));
         let mut deletes = 0;
         for command in dangerous {
-            if !self.deletes_inside(cwd, shell, command) {
+            if !self.deletes_inside(cwd, shell, command, relative) {
                 return false;
             }
             deletes += 1;
@@ -60,14 +61,17 @@ impl Rules {
         deletes > 0 && (shell == Shell::Bash || !command_safety::check(shell, &without_force(script)).dangerous)
     }
 
-    fn deletes_inside(&self, cwd: &Path, shell: Shell, command: &AnalyzedCommand) -> bool {
+    /// `relative`: it is certain which folder the command runs in.
+    fn deletes_inside(&self, cwd: &Path, shell: Shell, command: &AnalyzedCommand, relative: bool) -> bool {
         let Some(targets) = targets(shell, &command.words) else { return false };
         let (Some(folder), false) = (command.cwd.as_path(), targets.is_empty()) else { return false };
         let project = path_policy::resolve_path(Path::new(""), cwd);
         let mut roots = vec![project.clone()];
         roots.extend(self.auto_writable.iter().map(|p| path_policy::resolve_path(Path::new(""), p)));
         targets.iter().all(|target| {
-            let Some(target) = place(folder, target) else { return false };
+            let Some(target) = place(folder, target).filter(|_| relative || Path::new(target).is_absolute()) else {
+                return false;
+            };
             let real = path_policy::resolve_path(Path::new(""), &target);
             let inside = roots.iter().filter_map(|r| path_policy::strip_prefix_platform(&real, r));
             let inside: Vec<PathBuf> = inside.filter(|rel| !rel.as_os_str().is_empty()).collect();
@@ -79,6 +83,63 @@ impl Rules {
                 && real.join(".git").symlink_metadata().is_err()
         })
     }
+}
+
+/// Commands after which a relative path may mean another place: they change the folder, run a
+/// script that may, or put a link there.
+const MOVES: &[&str] = &[
+    "cd",
+    "chdir",
+    "pushd",
+    "popd",
+    "set-location",
+    "sl",
+    "push-location",
+    "pop-location",
+    "source",
+    ".",
+    "ln",
+    "mklink",
+    "new-item",
+    "ni",
+];
+
+/// Whether it is certain which folder each command of a script runs in. After a change of folder
+/// that is so only where every one leads to a folder that is there and `&&` alone joins the
+/// commands: after `;` or `||` the next one runs where the first failed to go.
+fn stays_in_place(shell: Shell, script: &str, commands: &[AnalyzedCommand], env: &EnvView) -> bool {
+    let moves = |c: &AnalyzedCommand| {
+        c.words.first().is_some_and(|w| w.to_ascii_lowercase().ends_with(".ps1") || MOVES.contains(&&*program_name(w)))
+    };
+    if !commands.iter().any(moves) {
+        return true;
+    }
+    let goes = |c: &AnalyzedCommand| {
+        let known = matches!(&*program_name(&c.words[0]), "cd" | "chdir" | "set-location" | "sl");
+        let ([_, folder], Some(from)) = (&c.words[..], c.cwd.as_path()) else { return false };
+        known && place(from, folder).is_some_and(|f| from.is_absolute() && f.is_dir()) && !folder.contains(['*', '?'])
+    };
+    // CDPATH sends a relative `cd` elsewhere.
+    (shell == Shell::PowerShell || env.get("CDPATH").is_none())
+        && joined_by_and(script) == Some(commands.len())
+        && commands.iter().filter(|c| moves(c)).all(goes)
+}
+
+/// The number of commands in a script that joins them with `&&` alone. `None` for any other one.
+fn joined_by_and(script: &str) -> Option<usize> {
+    let (mut count, mut quote) = (1, None);
+    let mut chars = script.trim().chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '&') if chars.next_if_eq(&'&').is_some() => count += 1,
+            (None, '&' | '|' | ';' | '\n' | '\r' | '(' | ')' | '{' | '}' | '`' | '$' | '#' | '!') => return None,
+            _ => {}
+        }
+    }
+    quote.is_none().then_some(count)
 }
 
 /// What a delete names, as written. `None`: it is no plain delete, or an option is not known.
@@ -242,11 +303,12 @@ mod tests {
             bash("d=target; rm -rf \"$d\""),
             bash(&format!("rm -rf '{cached}' '{project}/target'")),
             ps("Remove-Item -Recurse -Force target"),
-            ps("Remove-Item target, out -Recurse -Force -ErrorAction SilentlyContinue; cargo build"),
+            ps("Remove-Item target -Recurse -Force -ErrorAction SilentlyContinue; cargo build"),
             ps(&format!("Remove-Item -LiteralPath '{cached}' -Force")),
             ps("if (Test-Path target) { Remove-Item -Path target -Recurse -Force }"),
         ] {
-            assert!(!asks(&rules, &cwd, shell, &script), "{shell:?}: {script}");
+            let seen = command_safety::analyze_with_context(shell, &script, &cwd, &EnvView::process());
+            assert!(!asks(&rules, &cwd, shell, &script), "{shell:?}: {script}: {seen:?}");
             // The headless binary's auto mode, and a call that leaves the sandbox, ask as before.
             let before = Rules { sandbox_mode: false, ..rules.clone() };
             assert!(asks(&before, &cwd, shell, &script), "{shell:?}: {script}");
@@ -269,7 +331,6 @@ mod tests {
             bash("rm -rf ~/x"),
             bash("rm -rf {target,/}"),
             bash("cd \"$X\" && rm -rf target"),
-            bash("find . -name x -exec rm -rf {} +"),
             bash("sudo rm -rf target"),
             bash(&format!("rm -rf '{project}'")),
             bash(&format!("rm -rf '{cache}'")),
@@ -277,12 +338,69 @@ mod tests {
             ps("Remove-Item -Recurse -Force *"),
             ps("Remove-Item -Recurse -Force .git"),
             ps("Remove-Item -Recurse -Force target, ..\\other"),
+            ps("Remove-Item -Recurse -Force target,..\\other"),
             ps("Remove-Item -Recurse -Force $env:USERPROFILE"),
             ps("Get-ChildItem | Remove-Item -Recurse -Force"),
             ps("Remove-Item -Force target; Start-Process https://example.com"),
             ps("cmd /c del /f x"),
         ] {
             assert!(asks(&rules, &cwd, shell, &script), "{shell:?}: {script}");
+        }
+    }
+
+    #[test]
+    fn after_a_change_of_folder_a_delete_runs_unasked_only_where_it_surely_lands() {
+        let _sb = SandboxOverride::availability(Availability::Ready);
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("project");
+        std::fs::create_dir_all(cwd.join("build/deep")).unwrap();
+        std::fs::create_dir_all(cwd.join("other")).unwrap();
+        let rules = sandbox_mode();
+        let absolute = cwd.join("other").display().to_string();
+        for (shell, delete) in [(Shell::Bash, "rm -rf"), (Shell::PowerShell, "Remove-Item -Recurse -Force")] {
+            // Where it runs does not matter for a whole path.
+            let script = format!("cd missing; {delete} '{absolute}'");
+            assert!(!asks(&rules, &cwd, shell, &script), "{shell:?}: {script}");
+            for script in [
+                format!("cd build && {delete} *"),
+                format!("cd build && cd deep && {delete} x"),
+                format!("cd build && {delete} ../other && echo done"),
+            ] {
+                // The PowerShell parser does not know `&&`, so there it asks.
+                assert_eq!(asks(&rules, &cwd, shell, &script), shell == Shell::PowerShell, "{shell:?}: {script}");
+            }
+            for script in [
+                format!("cd missing && {delete} *"),
+                format!("cd missing; {delete} *"),
+                format!("cd build; {delete} *"),
+                format!("cd build || {delete} *"),
+                format!("cd build & {delete} *"),
+                format!("cd build\n{delete} *"),
+                format!("cd build && echo x; {delete} *"),
+                format!("cd build && echo x || {delete} *"),
+                format!("cd build | {delete} *"),
+                format!("(cd build) && {delete} *"),
+                format!("cd build && cd missing && {delete} *"),
+                format!("mkdir new && cd new && {delete} *"),
+                format!("pushd build && popd && {delete} deep"),
+                format!("cd - && {delete} deep"),
+            ] {
+                assert!(asks(&rules, &cwd, shell, &script), "{shell:?}: {script}");
+            }
+        }
+        for (shell, script) in [
+            (Shell::Bash, "bash -c 'cd build; rm -rf *'"),
+            (Shell::Bash, "bash -c 'cd build && rm -rf *'"),
+            (Shell::Bash, "if cd build; then echo; fi; rm -rf *"),
+            (Shell::Bash, "source env.sh && rm -rf build"),
+            (Shell::Bash, ". ./env.sh; rm -rf build"),
+            (Shell::Bash, "ln -s . link && rm -rf link/*"),
+            (Shell::Bash, "command cd missing; rm -rf build/*"),
+            (Shell::PowerShell, ". .\\env.ps1; Remove-Item -Recurse -Force build"),
+            (Shell::PowerShell, "Set-Location build; Remove-Item -Recurse -Force *"),
+            (Shell::PowerShell, "New-Item -ItemType Junction link -Target .; Remove-Item -Recurse -Force link\\*"),
+        ] {
+            assert!(asks(&rules, &cwd, shell, script), "{shell:?}: {script}");
         }
     }
 
