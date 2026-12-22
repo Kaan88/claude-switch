@@ -735,10 +735,35 @@ impl Compact {
     /// What the dialog says about the writer under its choice (Claude is named where it is used).
     pub(crate) fn refresh_note(&mut self, st: &AppState) {
         self.note = self.models.get(self.model).filter(|m| *m == CLAUDE_ENTRY).map(|_| {
+            if let Some((_, name)) = self.accounts.get(self.account).filter(|_| self.writes_elsewhere(st)) {
+                return format!("Claude writes the summary with Haiku as {name}, whose plan pays.");
+            }
             st.config.helpers.why_claude(&st.config.compact).unwrap_or_else(|| {
                 "Claude writes the summary with Haiku on the account that owns the session (your plan pays).".into()
             })
         });
+    }
+
+    /// The accounts Claude writes on, in order: the one the session's tab runs as, then the one it
+    /// opens as ("Hand over to X": the account at its limit may not answer). One known to be out
+    /// of usage is not asked.
+    pub(crate) fn writers(&self, st: &AppState) -> Vec<claude_switch_core::Account> {
+        let runs_as = self.source_tab.and_then(|tab| st.tabs.get(tab)?.account.clone());
+        let runs_as = runs_as.filter(|_| !self.writes_elsewhere(st));
+        let opens_as = self.accounts.get(self.account).map_or(st.config.current.clone(), |a| a.0.clone());
+        claude_switch_core::helpers::writer_accounts(&st.config, runs_as.as_deref(), &opens_as)
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    /// The tab's account is out of usage and another one is chosen: only that one is asked to write.
+    fn writes_elsewhere(&self, st: &AppState) -> bool {
+        self.source_tab.is_some_and(|tab| {
+            let runs_as = st.tabs.get(tab).and_then(|t| t.account.as_deref());
+            let opens_as = self.accounts.get(self.account).map(|a| a.0.as_str());
+            runs_as.is_some() && runs_as != opens_as && st.tab_out_of_usage(tab)
+        })
     }
 
     fn error(&mut self, text: String) {
@@ -958,14 +983,7 @@ impl Compact {
         }
         let Some(data) = self.data.clone() else { return };
         let Source::Real(roots) = &st.source else { return };
-        // The account the session's tab runs as, then the one it opens as ("Hand over to X":
-        // the account at its limit may not answer).
-        let runs_as = self.source_tab.and_then(|tab| st.tabs.get(tab)?.account.clone());
-        let opens_as = self.accounts.get(self.account).map_or(st.config.current.clone(), |a| a.0.clone());
-        let accounts: Vec<_> = claude_switch_core::helpers::writer_accounts(&st.config, runs_as.as_deref(), &opens_as)
-            .into_iter()
-            .cloned()
-            .collect();
+        let accounts = self.writers(st);
         self.phase = Phase::Setup;
         let cli_dir = self
             .accounts

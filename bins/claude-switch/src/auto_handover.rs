@@ -10,6 +10,8 @@
 //! the user sent nothing since the handover was made. With a new tab chosen it opens the new
 //! chat in the same account instead. Either way the new session is linked to the old one
 //! (handover provenance), never forked, and the old session is marked handed over.
+mod usage;
+
 use crate::handover_progress::{Card, Phase as HandoverPhase};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -2423,6 +2425,8 @@ impl AppState {
                 tab.auto.ask = true;
             }
             let automatic = self.auto_can_run(sample.tab);
+            // An account out of usage cannot answer the ask for a note either.
+            let out_of_usage = automatic && self.tab_out_of_usage(sample.tab);
             let Some(tab) = self.tabs.get_mut(sample.tab) else { continue };
             if !watching(tab)
                 || tab.resume_id.as_deref() != Some(sample.session.as_str())
@@ -2478,7 +2482,7 @@ impl AppState {
                     tab.auto.hook_ask.as_deref() == Some(sample.session.as_str())
                         && !crate::rollover_hook::waiting(dir, &sample.session, rollover::Hint::Ask)
                 });
-            let (due, asked) = if compact_in_place {
+            let (due, asked) = if compact_in_place || out_of_usage {
                 match decided {
                     rollover::Decision::Roll { percent, .. } | rollover::Decision::AskNote { percent } => {
                         (Some(percent), false)
@@ -2643,6 +2647,9 @@ impl AppState {
             t.auto.stamp = None;
             return;
         };
+        if self.due_out_of_usage(tab, session, automatic) {
+            return;
+        }
         // Before a summary is paid for: an in-place handover would only wait at `/clear` for what
         // the tab alone shows (a draft, a subagent's view, its terminal), and in a tab behind the
         // user would not see why (review C1, 2026-12-03). It waits here instead, saying so.
@@ -2917,6 +2924,9 @@ impl AppState {
     /// An automatic handover did not happen: say why and ask with the dialog next time, since the
     /// tab still runs with Claude Code's compaction off.
     fn auto_failed(&mut self, tab: u64, session: &str, why: &str) {
+        if self.failed_out_of_usage(tab, session, why) {
+            return;
+        }
         self.auto_ask_again(tab, session);
         let text = format!("{why} Compaction stays off in this tab, so Switch asks with the handover dialog instead.");
         self.stop_handover_card(tab, &text);
@@ -3455,6 +3465,9 @@ impl AppState {
             || self.compact.jobs.of(&offer.session).is_some()
         {
             self.toast("A handover is already in progress.".into(), now);
+            return;
+        }
+        if self.idle_out_of_usage(now, tab_id, (&offer.session, offer.usage_ms)) {
             return;
         }
         let Some(tab) = self.tabs.get(tab_id) else { return };
