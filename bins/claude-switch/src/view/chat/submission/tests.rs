@@ -593,4 +593,12 @@ fn a_message_reads_back_as_claude_code_draws_it() {
         let screen = shown(other);
         assert!(!screen::shows_line(&screen, typed) && !screen::shows_lines(&screen, typed), "{typed} is not {other}");
     }
+    // A tab shows as a blank, also behind a symbol of one cell.
+    let mut rows = mdshared_term::Screen::new(60, 5, 0);
+    rows.feed(format!("{rule}\r\n❯\u{a0}\u{2713} one\r\n\r\n{rule}\x1b[3;1H  \u{2713} two").as_bytes());
+    assert!(screen::shows_lines(&rows, "\u{2713}\tone\n\u{2713}\ttwo"));
+    assert!(!screen::shows_lines(&rows, "\u{2713}\tone\n\u{2713}\tten"));
+    // A message of which nothing is drawn is not an empty input.
+    let empty = shown("");
+    assert!(!screen::shows_line(&empty, "\u{200b}") && !screen::shows_lines(&empty, "\u{200b}"));
 }

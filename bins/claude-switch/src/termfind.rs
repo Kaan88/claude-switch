@@ -145,7 +145,10 @@ impl Matcher {
                 while i + n <= text.len() {
                     let here = text[i..i + n].iter().zip(needle).all(|(c, m)| fold(*c, *match_case) == *m);
                     let bounded = || {
-                        !whole_word || (i == 0 || !is_word(text[i - 1])) && text.get(i + n).is_none_or(|c| !is_word(*c))
+                        // Before it, what joins a character counts as that character does.
+                        let before = || text[..i].iter().rev().find(|c| !joins(**c));
+                        !whole_word
+                            || before().is_none_or(|c| !is_word(*c)) && text.get(i + n).is_none_or(|c| !is_word(*c))
                     };
                     if here && bounded() {
                         out.push((i, i + n - 1));

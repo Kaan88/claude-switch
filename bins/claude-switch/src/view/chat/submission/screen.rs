@@ -451,7 +451,8 @@ fn input_rows(screen: &Screen) -> Option<Vec<String>> {
 /// (2.1.355). So accents are composed here, and what only joins the character before it is left
 /// out: marks without a cell, a skin tone, the emoji after a zero-width joiner, the halves of flags
 /// after the first (the halves of two cut flags look like one flag); and blanks after a symbol of
-/// one cell. Only for messages: a rename and a command must read back exactly.
+/// one cell. For what the user sends; a rename and the handover's own commands must read back
+/// exactly.
 fn as_drawn(text: &str) -> std::borrow::Cow<'_, str> {
     use unicode_normalization::UnicodeNormalization;
     if text.is_ascii() {
@@ -483,7 +484,9 @@ fn as_drawn(text: &str) -> std::borrow::Cow<'_, str> {
 
 /// The input shows `expected`, a message of a single line, on one row or wrapped over several.
 pub(in crate::view::chat) fn shows_line(screen: &Screen, expected: &str) -> bool {
-    prompt(screen).is_some_and(|shown| as_drawn(&shown) == as_drawn(expected)) || shows_wrapped(screen, expected)
+    draws_something(expected)
+        && (prompt(screen).is_some_and(|shown| as_drawn(&shown) == as_drawn(expected))
+            || shows_wrapped(screen, expected))
 }
 
 /// The input shows `expected`, a single line too long for one row: its rows from the mark to the
@@ -701,7 +704,6 @@ pub(super) fn shows_picture_input(screen: &Screen, ids: &[u32], caption: &str, a
 
 fn shows_text(shown: &str, expected: &str, allow_paste_marker: bool) -> bool {
     // Compare the visible rendering separately from the bytes written to the terminal.
-    let (shown, expected) = (&*as_drawn(shown), &*as_drawn(expected));
     let rendered;
     let expected = if expected.contains('\r') {
         rendered = expected.replace("\r\n", "\n").replace('\r', "\n");
@@ -709,8 +711,15 @@ fn shows_text(shown: &str, expected: &str, allow_paste_marker: bool) -> bool {
     } else {
         expected
     };
-    shows_rendered_text(shown, expected, allow_paste_marker)
-        || expected.contains('\t') && shows_rendered_text(shown, &expected.replace('\t', " "), allow_paste_marker)
+    // The tab goes first: a blank behind a symbol of one cell is left out on both sides.
+    let shown = as_drawn(shown);
+    let shows = |text: &str| draws_something(text) && shows_rendered_text(&shown, &as_drawn(text), allow_paste_marker);
+    shows(expected) || expected.contains('\t') && shows(&expected.replace('\t', " "))
+}
+
+/// Not a text of invisible characters alone: that one would read as an empty input.
+fn draws_something(text: &str) -> bool {
+    text.trim().is_empty() || !as_drawn(text).trim().is_empty()
 }
 
 fn shows_rendered_text(shown: &str, expected: &str, allow_paste_marker: bool) -> bool {

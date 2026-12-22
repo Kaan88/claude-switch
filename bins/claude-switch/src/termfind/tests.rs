@@ -431,4 +431,8 @@ fn an_accent_does_not_end_a_word() {
     assert_eq!(found(&s, "cafe", word), [((0, 5), (0, 8))]);
     assert_eq!(found(&s, "cafe\u{301}", word), [((0, 0), (0, 3))]);
     assert_eq!(found(&s, "cafe", Options { regex: true, ..word }), [((0, 5), (0, 8))], "as a pattern does");
+    // What stands before the word counts by the character its marks joined: an emoji is no letter.
+    let s = screen(30, 1, "\u{26a0}\u{fe0f}Warning \u{1f44d}\u{1f3fd}ok e\u{301}ok".as_bytes());
+    assert_eq!(found(&s, "warning", word), [((0, 2), (0, 8))]);
+    assert_eq!(found(&s, "ok", word), [((0, 12), (0, 13))]);
 }
