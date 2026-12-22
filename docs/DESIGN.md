@@ -1,15 +1,24 @@
 # claude-switch: design
 
-A small Windows desktop app that knows the owner's Claude accounts, lists every Claude Code session on
+A small desktop app that knows the owner's Claude accounts, lists every Claude Code session on
 this computer with its working folder, and opens one with a click: in the Claude Code CLI or in the Claude
 desktop app, as the chosen account. A session can be carried to the other app or the other account.
+It is made for Windows first; Linux and macOS builds exist too, and what differs there is in
+`LINUX-PORT.md` and `MACOS-PORT.md`. Besides Claude Code it opens OpenCode tabs (`OPENCODE-CHAT.md`)
+and native tabs, Switch's own agent (`NATIVE-AGENT.md`).
 
 Built with the owner's toolkit (`markdown-shared-rs`: `mdshared-ui` with the `host` window loop,
-`mdshared-app`, `mdshared-term`, `mdshared-pty`). Two crates:
+`mdshared-app`, `mdshared-term`, `mdshared-pty`). The crates:
 
 - `crates/core` (`claude_switch_core`): everything that is not a window. Plain data and functions, tested
-  against temporary folders. No toolkit dependency. `serde_json` is its one dependency.
+  against temporary folders. No toolkit dependency.
+- `crates/claude-cli` (`claude-cli-compat`): the readers of Claude Code's terminal screens and
+  transcript conventions, shared with the Workers bridge. No process, account or network access.
+- `crates/stream`: Claude Code's JSON mode over pipes (`JSON-MODE.md`).
+- `crates/opencode` (`opencode-cli`): the OpenCode CLI client shared with other GUI clients.
+- `crates/agent`: the native agent (`NATIVE-AGENT.md`).
 - `bins/claude-switch`: the window.
+- `bins/claude-switch-headless`: the native agent without a window (`NATIVE-AGENT-HEADLESS.md`).
 
 The window's command line is read by `cli_args`. An unknown option, a stray word or a missing or
 unreadable value is refused with a short usage text and exit code 2, so a typo such as `--dmeo`
@@ -435,10 +444,14 @@ A reservation left by an interrupted process blocks for 60 seconds.
 Child CLI programs (including naming and debug shells) and Desktop use one environment rule:
 remove `ANTHROPIC_*`, `CLAUDE_*`, and `CLAUDECODE`, case-insensitively. This includes API/OAuth
 tokens, provider flags, base URLs, session/account IDs and the parent's `CLAUDE_CONFIG_DIR`.
+On Linux the AppImage runtime's own variables (`APPIMAGE`, `APPDIR`, `ARGV0`, `OWD`) go too.
 The Claude variables Switch sets back are `CLAUDE_CONFIG_DIR` for a secondary CLI account, and
 for a session of one whose `projects` is a link to the first account's also
 `CLAUDE_CODE_REMOTE_MEMORY_DIR` (see "Memory without asking");
-primary and direct Desktop launches receive neither. `--shell` and `--type` are debug-build
+primary and direct Desktop launches receive neither. A session Switch starts can also get
+`CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP` (**Keep background commands running**, on by default),
+`CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN` (the classic renderer), and in JSON mode the variables for
+file checkpointing and prompt suggestions. `--shell` and `--type` are debug-build
 switches; delayed input belongs only to the tab that switch opened.
 
 Desktop resume runs out of sight on a worker. The window shows pending until the CLI returns (or,
@@ -476,8 +489,11 @@ now the call is queued, the preview closes and the handover is marked opened (as
 Offering a refused handover again after a restart is deferred (TODO.md).
 
 **New session.** The toolbar button asks for a folder and account first. It starts with the selected
-session's folder (or home when none is selected) and the current account. Start or Enter checks that
-the folder exists; Cancel or Escape closes the dialog without starting anything. While Settings ›
+session's folder (or home when none is selected) and the current account. Start or Enter checks on a
+worker that the folder exists; for a missing one typed as a full path under an existing folder it
+offers to create it, and the next Start does. A relative path resolves against the folder the picker
+shows. Cancel or Escape closes the dialog without starting anything. New OpenCode, Codex and native
+agent tabs use the same dialog with the folder only. While Settings ›
 Chat talks to Claude Code through the terminal, the footer's left holds **Open in JSON mode** (for
 this opening only), a tick box off each time the dialog opens; see "Open in JSON mode, once".
 
@@ -672,7 +688,7 @@ one draw clipped to their individual squares. That draw preserves other animatio
 including the terminal cursor row. An overlay covering the strip pauses the timer until the
 strip is clear. Reduced motion holds a lit sphere or a full
 six-lobed star, distinct from the thin idle star; background work holds a smaller one, and a sphere
-lit half as much.
+lit half as much. A native tab shows Scout, the native agent's own animated icon (`scout_icon.rs`).
 
 - **The first tab** is "Sessions": the list and the details, always there, never closed.
 - **A terminal tab** holds the program in a pseudo-terminal (`mdshared-pty`, ConPTY), its screen with
@@ -751,6 +767,10 @@ does not create the session at startup (checked with `--standalone` in a scratch
 whether a later first message keeps that id could only be seen with a model request, so it is not
 relied on.
 A folder that is gone is listed in the "Tabs not reopened" notice.
+
+**Native tabs.** **New native agent tab…** (marked experimental) in the same menu and the palette
+opens Switch's own agent in a folder, with no Claude account; see [Native agent](NATIVE-AGENT.md).
+Its row in `terminal-tabs.json` is `"kind": "native"`.
 
 **Codex tabs.** The palette's **New Codex tab…** opens the same folder-only picker ("New Codex tab",
 `NewSession::folder_only` with `FolderOnly::Codex`) and starts the owner's normal Codex CLI there
@@ -938,7 +958,8 @@ restart of Switch opens it running.
 
 It wakes when it is shown, or when something of Switch's is to go to it (a goal resumed from the
 tab's menu, a rename or a handover set for it): the session is resumed in the same tab by the
-launch that reopens a session (`prepare_resume`, the launch reservation, `relaunch_tab`), with a new
+launch that reopens a session (`prepare_resume_mode`, the launch reservation, then
+`relaunch_terminal_tab`, or `try_relaunch_stream_tab` for a JSON tab), with a new
 pane as a reopened tab gets; the message box's draft and the Chat layout are carried over. The new
 Claude Code is sent nothing before its prompt is idle, as for any reopened tab (a message sent
 meanwhile waits in the gate). A wake that fails leaves the tab asleep with its pane and draft and is
@@ -965,7 +986,10 @@ the session changed or the item is missing. OpenCode resolves its server message
 the new pane's local offsets. Both readers request up to ten earlier pages if needed,
 one at a time. Explicit transcript navigation cancels restoration, including while a
 history request is in flight.
-Sleeping asks Claude Code to leave first: `/exit` is typed at its idle prompt, Enter a second
+A JSON tab sleeps by the same rules plus its own (`sleep_hold`: a background task of its process, a
+Stop not yet answered): its stdin is closed and the process followed until it has gone, and the
+permission mode it had is given to the wake (`Asleep::carry`). In a terminal tab,
+sleeping asks Claude Code to leave first: `/exit` is typed at its idle prompt, Enter a second
 later, and the program is dropped when it has gone or 8 seconds after the Enter (closing the tab's
 own TerminateProcess ending only as the fallback), so its SessionEnd hook and its saves run. Both
 keys go through the gate's write and checks, read just before each (verification V3-N1): `/exit`
