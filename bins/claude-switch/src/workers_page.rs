@@ -172,12 +172,17 @@ fn advised<'a>(st: &AppState, k: &'a Known, task: Task, now: u64) -> Option<Advi
     advice::suggest(task, &k.workers, |w| advice::room(reading_of(st, k, w), w.model.as_deref(), now).0)
 }
 
-/// What is known of the plan a worker's jobs go on, in one line.
-fn plan_line(st: &AppState, k: &Known, w: &Worker, now: u64) -> String {
+/// A name as a one-line row has room for it.
+fn short(name: &str) -> String {
+    if name.chars().count() <= 26 { name.to_owned() } else { name.chars().take(25).chain(['\u{2026}']).collect() }
+}
+
+/// What is known of the plan a worker's jobs go on, in lines short enough for a note each.
+fn plan_lines(st: &AppState, k: &Known, w: &Worker, now: u64) -> Vec<String> {
     let plan = match &w.runs {
         Runs::Claude => match claude_plan(st) {
-            Some((name, _)) => format!("Claude plan of {name}"),
-            None => format!("Claude plan of {}", account_words(st)),
+            Some((name, _)) => format!("Claude plan of {}", short(&name)),
+            None => format!("Claude plan of {}", short(&account_words(st))),
         },
         Runs::Codex => "Codex's own plan".into(),
         Runs::Antigravity => "Antigravity's own plan".into(),
@@ -186,45 +191,44 @@ fn plan_line(st: &AppState, k: &Known, w: &Worker, now: u64) -> String {
     };
     let reading = reading_of(st, k, w);
     let (room, Some(limit)) = advice::room(reading, w.model.as_deref(), now) else {
-        return format!("{plan}: Switch has no current usage reading. {}", advice::Room::Unknown.advice());
+        return vec![format!("{plan}: no current usage reading in Switch."), advice::Room::Unknown.advice().into()];
     };
     let read_at = reading.map_or(0, |r| r.read_at);
-    let age = crate::list::ago(now, read_at);
-    // Use only grows until the reset, so an old reading is the least it can be.
-    let old = if now.saturating_sub(read_at) > OLD_MS { " It may be more by now." } else { "" };
     let reset = limit.reset.map_or_else(String::new, |at| {
         let hours = ((at - (now / 1000) as i64).max(0) + 1800) / 3600;
         if hours >= 48 { format!(", resets in {} days", (hours + 12) / 24) } else { format!(", resets in {hours} h") }
     });
-    format!("{plan}: {} {:.0}% used, read {age}{reset}.{old} {}", limit.label, limit.used, room.advice())
+    // Use only grows until the reset, so an old reading is the least it can be.
+    let old = if now.saturating_sub(read_at) > OLD_MS { " It may be more by now." } else { "" };
+    vec![
+        format!("{plan}: {} {:.0}% used.", limit.label, limit.used),
+        format!("Read {}{reset}.{old}", crate::list::ago(now, read_at)),
+        room.advice().into(),
+    ]
 }
 
 /// "Before you start a job": a worker and effort per kind of job, each plan's state said once.
 fn advice_rows(st: &AppState, k: &Known, n: &mut u32, now: u64) -> Vec<Row> {
     let mut rows = Vec::new();
-    let mut plans: Vec<String> = Vec::new();
+    let mut plans: Vec<Vec<String>> = Vec::new();
     for (i, task) in Task::ALL.into_iter().enumerate() {
         let Some(a) = advised(st, k, task, now) else { continue };
         let effort = a.effort.map_or_else(|| "its own effort".to_owned(), |e| format!("{e} effort"));
-        rows.push(Row::action(
-            COPY_ADVICE + i as u32,
-            format!("{}: {}, {effort}", task.label(), a.worker.name),
-            "Copy",
-        ));
-        let line = plan_line(st, k, a.worker, now);
-        if !plans.contains(&line) {
-            plans.push(line);
+        let label = format!("{}: {}, {effort}", task.label(), short(&a.worker.name));
+        rows.push(Row::action(COPY_ADVICE + i as u32, label, "Copy"));
+        let lines = plan_lines(st, k, a.worker, now);
+        if !plans.contains(&lines) {
+            plans.push(lines);
         }
     }
     if rows.is_empty() {
         return rows;
     }
     rows.insert(0, Row::header("Before you start a job"));
-    rows.extend(plans.into_iter().map(|line| note(n, line)));
+    rows.extend(plans.into_iter().flatten().map(|line| note(n, line)));
     rows.push(note(n, "A suggestion: Switch starts nothing and changes no worker or account."));
     rows
 }
-
 fn advice_text(a: &Advice) -> String {
     let effort = a.effort.map(|e| format!("\neffort: {e}")).unwrap_or_default();
     format!("worker: {}{effort}", a.worker.name)
@@ -553,21 +557,22 @@ mod tests {
         let said = labels(&st);
         assert!(said.contains("Routine build: cc-fable, medium effort"), "{said}");
         assert!(said.contains("Review or hard problem: cc-fable, high effort"), "{said}");
-        assert_eq!(said.matches("no current usage reading").count(), 1, "each plan once: {said}");
+        assert_eq!(said.matches("no current usage reading in Switch").count(), 1, "each plan once: {said}");
         // That account's week is 96% used: another worker is named, and its missing reading said.
         let main = st.config.accounts.iter().find(|a| a.slug == "main").expect("the demo's account").slug.clone();
         st.config.workers = WorkersUse::Account(main);
         let said = labels(&st);
         assert!(said.contains("Routine build: gpt-6.2-astra, medium effort"), "{said}");
-        assert!(said.contains("Codex's own plan: Switch has no current usage reading"), "{said}");
+        assert!(said.contains("Codex's own plan: no current usage reading in Switch."), "{said}");
         assert_eq!(st.config.workers, WorkersUse::Account("main".into()), "nothing is switched");
         apply(&mut st, COPY_ADVICE);
         // Its week is 27% used: the default stands, with the reading's age and reset.
         st.config.workers = WorkersUse::Account("work".into());
         let said = labels(&st);
-        assert!(said.contains("Week 27% used, read just now, resets in 3 days. Room"), "{said}");
+        assert!(said.contains("Week 27% used.\nRead just now, resets in 3 days.\nRoom for a job."), "{said}");
         let said = labels_at(&st, now + 5 * 3_600_000);
-        assert!(said.contains("read 5 h ago") && said.contains("It may be more by now."), "{said}");
+        assert!(said.contains("Read 5 h ago, resets in 3 days. It may be more by now."), "{said}");
+        assert_eq!(short("an-account-with-a-very-long-name"), "an-account-with-a-very-lo\u{2026}");
     }
 
     #[test]
