@@ -115,6 +115,25 @@ fn lost_press_on_a_terminal_divider_keeps_its_position() {
 }
 
 #[test]
+fn a_tab_switch_from_the_keyboard_lets_go_of_what_the_mouse_holds() {
+    let (mut st, id, window) = app();
+    st.split_pane(Instant::now(), id, Axis::Right);
+    let other = NewTab { label: "Other".into(), color: [0; 3], session: None, account: None };
+    let other = st.tabs.open(other, term("$ other"));
+    st.show_tab(id);
+    st.layout_terminals(window, window, 1.0);
+    let x = st.tabs.shown().unwrap().panes.rects[0].1.right() + GAP / 2.0;
+    assert!(st.press_divider(x, window.cy()));
+    let split = &mut st.session_view.splitter;
+    let grip = split.rects(window, mdshared_ui::splitter::Axis::Horizontal).1;
+    assert!(split.press(window, mdshared_ui::splitter::Axis::Horizontal, grip.cx(), grip.cy()));
+    st.show_tab(other);
+    assert!(!st.session_view.splitter.dragging(), "the divider beside the transcript");
+    st.show_tab(id);
+    assert!(!st.divider_dragging() && !st.drag_divider(x - 40.0, window.cy()), "the divider between terminals");
+}
+
+#[test]
 fn a_new_pane_starts_in_the_tabs_folder_takes_the_keys_and_a_press_gives_them_back() {
     let (mut st, id, window) = app();
     st.split_pane(Instant::now(), id, Axis::Right);

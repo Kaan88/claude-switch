@@ -1195,10 +1195,23 @@ impl AppState {
         if let Some(reader) = &mut self.details_reader {
             reader.pointer_lost();
         }
+        self.tab_pointer_lost(self.tabs.active);
+    }
+
+    /// What the mouse holds in tab `id` ends where it got to, as the tab leaves the front with the
+    /// button down (Ctrl+Tab): the release goes to the tab shown then, or to none.
+    pub(crate) fn tab_pointer_lost(&mut self, id: Option<u64>) {
         if self.session_view.splitter.release() {
             self.save_window();
         }
-        let panel = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()).and_then(|pane| {
+        let Some(tab) = id.and_then(|id| self.tabs.get_mut(id)) else { return };
+        tab.panes.drag = None;
+        tab.term.stop_pointer();
+        for (_, term) in &mut tab.panes.extra {
+            term.stop_pointer();
+        }
+        let panel = tab.pane.as_mut().and_then(|pane| {
+            pane.chat.end_drag(None);
             pane.ui.pointer_lost();
             pane.ui.take_panel_change()
         });

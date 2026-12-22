@@ -311,6 +311,31 @@ fn the_other_field_menu_takes_the_keyboard_from_the_open_drawer() {
     assert_eq!(f.app.focused_field(), Some(FieldId::QuestionForm(0)));
 }
 
+/// A question card with its answer field drawn at the rectangle returned.
+fn with_field() -> (Fixture, Rect, Instant) {
+    let mut f = Fixture::new(vec![question(false)]);
+    f.sync();
+    let frame = Rect::new(10.0, 10.0, 200.0, 30.0);
+    f.chat().question.rect = Rect::new(0.0, 0.0, 400.0, 300.0);
+    f.chat().question.hit = Some(FieldHit { area: frame.inset(6.0), face: Face::Ui, size: 12.0, scale: 1.0 });
+    f.app.hits = vec![(frame, Target::Chat(Control::Question(Hit::Field)))];
+    (f, frame, Instant::now() + Duration::from_secs(5))
+}
+
+#[test]
+fn a_drag_in_the_answer_field_ends_when_the_tab_is_switched_from_the_keyboard() {
+    use crate::fieldmouse::FieldId;
+    let (mut f, frame, now) = with_field();
+    let first = f.tab;
+    let new = NewTab { label: "Q2".into(), color: [0; 3], session: None, account: None };
+    let other = f.app.tabs.open(new, Term::empty((70, 24)));
+    f.app.tabs.active = Some(first);
+    assert!(f.app.field_press(frame.x + 8.0, frame.cy(), Mods::default(), now));
+    assert_eq!(f.app.field_mouse.held(), Some(FieldId::Question));
+    f.app.show_tab(other);
+    assert_eq!(f.app.field_mouse.held(), None, "else it goes on in the next tab's field");
+}
+
 #[test]
 fn the_answer_field_takes_clicks_drags_shift_clicks_and_its_edit_menu() {
     use crate::fieldmouse::FieldId;

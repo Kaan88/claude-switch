@@ -986,19 +986,11 @@ impl AppState {
         self.folder_scroll_cancel();
         self.list_bar.cancel();
         self.tabs.drag = None;
-        self.chat_end_drag(None);
         self.opencode_chat_press_lost();
         if self.splitter.release() {
             self.save_window();
         }
         self.session_pointer_lost();
-        self.release_divider();
-        if let Some(tab) = self.tabs.shown_mut() {
-            tab.term.stop_pointer();
-            for (_, term) in &mut tab.panes.extra {
-                term.stop_pointer();
-            }
-        }
         if let Some(p) = &mut self.palette {
             p.cancel();
         }

@@ -176,6 +176,7 @@
 
 - Pictures in an unsent message of a native tab are kept across a restart. They were lost before.
 - One missing or damaged saved picture no longer keeps every tab from being offered at start. The tabs come back with their text, and Switch says that a picture is missing.
+- Switching tabs with the keyboard while the mouse button is down lets go of a divider or a text selection, so it no longer follows the mouse later.
 ## 0.1.29 (2026-12-18)
 
 - With Claude Workers in CLI mode, the Claude Code update check now also checks the Workers bridge copy OpenCode runs (`bridge\opencode-v1\workers-bridge.exe`, registered as `cliworkers` in OpenCode's config): it must carry the reader checked with the new version, as the Claude bridges must, or the update waits and the notice names it. Not registered, or Print JSON mode, is not checked.
