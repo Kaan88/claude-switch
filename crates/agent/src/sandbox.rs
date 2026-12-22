@@ -90,11 +90,27 @@ pub enum SandboxRefusal {
     PossibleHint { category: SandboxHint },
 }
 
+/// The way on that keeps the command in the sandbox.
+const ALLOW_FOLDER: &str = " Write inside the working folder instead if the tool can. If this is a trusted build cache \
+     folder, the user can allow it under Settings › Native agent › Folders that commands may also write to in auto \
+     mode, and the command then runs in the sandbox.";
+
 impl SandboxRefusal {
     /// Formats this structured outcome using the exact policy text of `platform`.
     /// Untrusted command output (`PossibleHint`) never recommends widening permissions.
     pub fn render(&self, platform: SandboxPlatform, network: bool, unattended: bool, repeated: bool) -> String {
         let sys = platform.label();
+        if let (Self::PossibleHint { category: SandboxHint::FilesystemAccess { folder: Some(folder) } }, false) =
+            (self, unattended)
+            && folder.split(['/', '\\']).any(|part| part.eq_ignore_ascii_case(".git"))
+        {
+            return format!(
+                "Note: this command ran in the {sys} sandbox, where .git is read-only. The output mentions a \
+                 permission error for \"{folder}\", which may come from the sandbox or from the command itself. \
+                 .git cannot be allowed there: run the rest of the command in the sandbox and leave its Git part for \
+                 a command of its own."
+            );
+        }
         match self {
             Self::Preparation { reason } => {
                 let tail = if unattended {
@@ -138,8 +154,7 @@ impl SandboxRefusal {
                             } else if repeated {
                                 " Do not retry this command in a loop."
                             } else {
-                                " If this is a trusted build cache folder, the user can allow it under Settings › \
-                                 Native agent › Folders that commands may also write to in auto mode."
+                                ALLOW_FOLDER
                             }
                         );
                     }
@@ -164,7 +179,7 @@ impl SandboxRefusal {
                             } else if repeated {
                                 " Do not retry this command in a loop."
                             } else {
-                                ""
+                                ALLOW_FOLDER
                             }
                         );
                     }
@@ -188,7 +203,7 @@ impl SandboxRefusal {
                             } else if repeated {
                                 " Do not retry this command in a loop."
                             } else {
-                                ""
+                                ALLOW_FOLDER
                             }
                         );
                     }
