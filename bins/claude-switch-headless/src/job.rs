@@ -410,6 +410,7 @@ impl<'a> Job<'a> {
                 }
             }
             Event::Calling => self.turn().calls += 1,
+            Event::Warning(text) => self.event_out("system", json!({"subtype": "warning", "message": text})),
             Event::Retry(r) => self.event_out(
                 "system",
                 json!({"subtype": "api_retry", "attempt": r.attempt, "max_retries": r.max, "error": r.error}),

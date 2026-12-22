@@ -2908,6 +2908,33 @@ fn stop_in_the_pane_cancels_a_background_summary_and_does_not_restart() {
 }
 
 #[test]
+fn a_tab_shows_that_its_models_window_is_not_known() {
+    use claude_switch_agent::compaction::Policy;
+    let dir = tempfile_dir("window-not-known");
+    let model = FakeModel::start(vec![answer("done")]);
+    let (tx, woke) = mpsc::channel();
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    let mut c = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    c.endpoint_name = Some("Claude".into());
+    c.system_prompt = "fixed ".repeat(12_750);
+    c.cwd = dir.clone();
+    c.compaction = Some(Policy::local(Default::default()));
+    let s = Session::open_file("s", c, &dir.join("s.jsonl"), wake.clone()).unwrap();
+    let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    let port = NativePort::new(s, model_ref, None, Default::default(), wake);
+    let mut pane = Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: vec![], resets: 0 };
+    pane.send(1, "p", "work");
+    pane.until("the note and the answer", |p| {
+        let note = |i: &Item| matches!(&i.kind, ItemKind::Notice { kind: NoticeKind::Info, text } if text.contains("The context window of sonnet is not known"));
+        p.status.run == RunState::Idle
+            && p.items.values().filter(|i| note(i)).count() == 1
+            && p.items.values().any(|i| matches!(&i.kind, ItemKind::Assistant { markdown, .. } if markdown.contains("done")))
+    });
+}
+
+#[test]
 fn failed_handover_client_build_holds_the_original_submission_without_taking_it() {
     let dir = tempfile_dir("handover-build");
     let (tx, woke) = mpsc::channel();

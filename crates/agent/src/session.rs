@@ -708,6 +708,10 @@ impl Budget {
     pub(crate) fn usage(&self, usage: &ProviderUsage) {
         self.events.push([Event::OtherUsage(Usage::from_provider(usage, 1))]);
     }
+
+    pub(crate) fn warn(&self, text: String) {
+        self.events.push([Event::Warning(text)]);
+    }
 }
 
 impl Observer for Events {

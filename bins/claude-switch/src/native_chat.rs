@@ -1918,6 +1918,13 @@ impl Inner {
                 self.status_changed = true;
             }
             Event::Calling | Event::Retry(_) | Event::Declined { .. } => {}
+            Event::Warning(text) => {
+                self.take_instruction_notices();
+                let mut notices = self.meter.notices.lock().unwrap();
+                notices.instructions.get_or_insert_default().push(Notice::new(text));
+                drop(notices);
+                self.notices_changed = true;
+            }
             Event::Usage(u) | Event::OtherUsage(u) => {
                 let context = &mut self.status.panels.context;
                 if matches!(e, Event::Usage(_)) {
@@ -2328,9 +2335,7 @@ impl Inner {
             self.status_changed = true;
         }
         if self.built.is_none() {
-            self.meter.notices.lock().unwrap().instructions.get_or_insert_with(|| {
-                self.session.take_instruction_notes().iter().map(|n| Notice::new(n.text())).collect()
-            });
+            self.take_instruction_notices();
         }
         if let Some(resolved) = self.model_lookup.as_ref().and_then(ModelLookup::finished) {
             self.model_lookup = None;
@@ -2671,6 +2676,13 @@ impl Inner {
         }
         self.meter.notices.lock().unwrap().mcp = lines.into_iter().map(Notice::new).collect();
         self.notices_changed = true;
+    }
+
+    /// What was cut or left out of the instruction files, read once for the tab.
+    fn take_instruction_notices(&self) {
+        self.meter.notices.lock().unwrap().instructions.get_or_insert_with(|| {
+            self.session.take_instruction_notes().iter().map(|n| Notice::new(n.text())).collect()
+        });
     }
 
     /// Reads the custom commands again; the slash menu offers them.
