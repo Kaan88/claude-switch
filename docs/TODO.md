@@ -201,6 +201,16 @@ Updated 2026-12-22. Read `DESIGN.md` first. Line numbers under "Open" are those 
   tabs, OpenCode tabs or native tabs is hard to tell, and Settings › Native agent grows long (endpoints and all providers,
   search, rules, MCP servers, instructions, skills, waits).
 
+- **A native tab's notification says nothing useful** (owner, 2026-12-22: "notification description seems irrelevant with native
+  tabs"). It shows the chat's name and always "Waiting for you" (`bins/claude-switch/src/attention.rs`, `attention_tick`),
+  whether the agent asks for permission, asks a question, failed or simply finished. The name can be stale too: the owner's
+  chat still had the name of its first task hours later. To do:
+  - Say what happened, from the tab's own status (`opencode_chat/types.rs`, `Status`): the question, the command or tool that
+    needs approval, the error, or the first words of the final answer. Without markdown, cut to one or two lines.
+  - While background commands or subagents of the chat still run, say so ("Answered, 3 agents still running").
+  - Keep keys masked as the tab does. Offer a setting that hides the text, since Windows can show it on the lock screen.
+  - Name a chat again when its subject has clearly changed, but never one the user named.
+
 ### Claude Code 2.1.332 to 2.1.353
 
 What Switch does not handle yet (read 2026-12-20, checked again in the code 2026-12-22; not seen in the running app):
