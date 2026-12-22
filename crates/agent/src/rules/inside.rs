@@ -47,6 +47,8 @@ pub(crate) fn runs_other_programs(program: &str) -> bool {
 impl Rules {
     /// Whether all that is dangerous in a script is deleting things inside the writable folders.
     pub(super) fn deletes_only_inside(&self, cwd: &Path, shell: Shell, script: &str, env: &EnvView) -> bool {
+        let joined = (shell == Shell::PowerShell).then(|| joined_lists(script));
+        let script = joined.as_deref().unwrap_or(script);
         let analysis = command_safety::analyze_with_context(shell, script, cwd, env);
         if analysis.unanalyzable.is_some() {
             return false;
@@ -55,7 +57,7 @@ impl Rules {
         let dangerous = analysis.commands.iter().filter(|c| command_safety::script::is_dangerous(shell, c));
         let mut deletes = 0;
         for command in dangerous {
-            if !self.deletes_inside(cwd, shell, command, relative) {
+            if !self.deletes_inside(cwd, shell, command, relative, &analysis.commands) {
                 return false;
             }
             deletes += 1;
@@ -64,9 +66,34 @@ impl Rules {
         deletes > 0 && (shell == Shell::Bash || !command_safety::check(shell, &without_force(script)).dangerous)
     }
 
-    /// `relative`: it is certain which folder the command runs in.
-    fn deletes_inside(&self, cwd: &Path, shell: Shell, command: &AnalyzedCommand, relative: bool) -> bool {
-        let Some(targets) = targets(shell, &command.words) else { return false };
+    /// `relative`: it is certain which folder the command runs in. `all`: the script's commands.
+    fn deletes_inside(
+        &self,
+        cwd: &Path,
+        shell: Shell,
+        command: &AnalyzedCommand,
+        relative: bool,
+        all: &[AnalyzedCommand],
+    ) -> bool {
+        // A variable may have been set by a part of the script that did not run, or by none.
+        if command.raw_words.iter().any(|w| w.contains('$') && !w.eq_ignore_ascii_case("-confirm:$false")) {
+            return false;
+        }
+        let Some(mut targets) = targets(shell, &command.words) else { return false };
+        // `find` puts in what it found, all below the folders it is given.
+        if targets.iter().any(|t| t == "{}") {
+            targets.retain(|t| t != "{}");
+            let finds: Vec<_> =
+                all.iter().filter(|c| c.words.first().is_some_and(|w| program_name(w) == "find")).collect();
+            for find in finds {
+                let folders: Vec<String> =
+                    find.words[1..].iter().take_while(|w| !w.starts_with(['-', '(', '!'])).cloned().collect();
+                if folders.is_empty() || find.raw_words.iter().any(|w| w.contains('$')) {
+                    return false;
+                }
+                targets.extend(folders);
+            }
+        }
         let (Some(folder), false) = (command.cwd.as_path(), targets.is_empty()) else { return false };
         let project = path_policy::resolve_path(Path::new(""), cwd);
         let mut roots = vec![project.clone()];
@@ -128,6 +155,32 @@ fn stays_in_place(shell: Shell, script: &str, commands: &[AnalyzedCommand], env:
         && commands.iter().filter(|c| moves(c)).all(goes)
 }
 
+/// A PowerShell script with `a, b` written as `a,b`, which is the same and which its parser here
+/// reads.
+fn joined_lists(script: &str) -> String {
+    if script.contains("@'") || script.contains("@\"") {
+        return script.to_owned();
+    }
+    let (mut out, mut quote, mut after_comma) = (String::with_capacity(script.len()), None, false);
+    for c in script.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            None if matches!(c, '\'' | '"') => quote = Some(c),
+            None if after_comma && c == ' ' => continue,
+            _ => {}
+        }
+        after_comma = quote.is_none() && c == ',';
+        out.push(c);
+    }
+    out
+}
+
+/// Whether a script has a forced delete that only the whole analysis sees (`find -exec rm -rf`).
+pub(super) fn hides_a_delete(shell: Shell, script: &str, cwd: &Path, env: &EnvView) -> bool {
+    let analysis = command_safety::analyze_with_context(shell, script, cwd, env);
+    analysis.unanalyzable.is_none() && analysis.commands.iter().any(|c| command_safety::script::is_dangerous(shell, c))
+}
+
 /// The number of commands in a script that joins them with `&&` alone. `None` for any other one.
 fn joined_by_and(script: &str) -> Option<usize> {
     let (mut count, mut quote) = (1, None);
@@ -183,7 +236,12 @@ fn targets(shell: Shell, words: &[String]) -> Option<Vec<String>> {
             _ => return None,
         }
     }
-    let split = out.iter().flat_map(|t| t.split(',')).map(|t| t.trim().to_owned());
+    // Each of a list keeps its quotes. A quote left over is one around a comma, and asks.
+    let plain = |t: &str| {
+        let quoted = |q: char| t.strip_prefix(q).and_then(|t| t.strip_suffix(q)).filter(|t| !t.contains(q));
+        quoted('\'').or_else(|| quoted('"')).unwrap_or(t).to_owned()
+    };
+    let split = out.iter().flat_map(|t| t.split(',')).map(|t| plain(t.trim()));
     Some(split.filter(|t| !t.is_empty()).collect())
 }
 
@@ -304,9 +362,10 @@ mod tests {
             bash("rm -rf ./target node_modules && cargo build > log.txt"),
             bash("cd sub && rm -rf ../target out"),
             bash("rm -f target/*.log"),
-            bash("d=target; rm -rf \"$d\""),
             bash(&format!("rm -rf '{cached}' '{project}/target'")),
             ps("Remove-Item -Recurse -Force target"),
+            ps("Remove-Item target, out -Recurse -Force"),
+            ps("Remove-Item 'target', \"a b\" -Recurse -Force"),
             ps("Remove-Item target -Recurse -Force -ErrorAction SilentlyContinue; cargo build"),
             ps(&format!("Remove-Item -LiteralPath '{cached}' -Force")),
             ps("if (Test-Path target) { Remove-Item -Path target -Recurse -Force }"),
@@ -319,6 +378,8 @@ mod tests {
             let outside = json!({"command": script, "outside_sandbox": true});
             assert!(!rules.allows(&cwd, shell, "Bash", &outside), "{shell:?}: {script}");
         }
+        // The plain list of dangerous commands does not see into `find`.
+        assert!(!asks(&rules, &cwd, Shell::Bash, "find target sub -name x -exec rm -rf {} +"));
         for (shell, script) in [
             bash("rm -rf ."),
             bash("rm -rf *"),
@@ -340,6 +401,14 @@ mod tests {
             bash("sudo rm -rf target"),
             bash(&format!("rm -rf '{project}'")),
             bash(&format!("rm -rf '{cache}'")),
+            // What the variable holds depends on what ran before.
+            bash("d=target; rm -rf \"$d\""),
+            bash("OUT=.; [ -d dist ] && OUT=dist; rm -rf \"$OUT\"/*"),
+            bash("OUT=target; read OUT; rm -rf $OUT/*"),
+            bash("find . -name x -exec rm -rf {} +"),
+            bash("find -name x -exec rm -rf {} +"),
+            bash("find target .. -name x -exec rm -rf {} +"),
+            ps("$d = 'target'; Remove-Item -Recurse -Force $d"),
             ps("Remove-Item -Recurse -Force ."),
             ps("Remove-Item -Recurse -Force *"),
             ps("Remove-Item -Recurse -Force .git"),
