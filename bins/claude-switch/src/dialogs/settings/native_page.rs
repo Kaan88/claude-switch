@@ -1044,6 +1044,7 @@ fn rule_rows(st: &AppState, auto_offered: bool) -> Vec<Row> {
                 NativeRuleKind::Path => format!("Edits of {}", r.pattern),
                 NativeRuleKind::WebDomain => format!("Fetch from {}", r.pattern),
                 NativeRuleKind::WebSearch => "Web search".into(),
+        NativeRuleKind::WebResearch => "Web research".into(),
                 NativeRuleKind::WriteFolder => format!("Edits in {}", r.pattern),
             };
             let what = if r.disabled { format!("{base_what} (disabled)") } else { base_what };

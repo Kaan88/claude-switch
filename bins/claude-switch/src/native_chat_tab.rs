@@ -469,6 +469,7 @@ impl AppState {
                     rules.add_web_domain(&r.pattern);
                 }
                 NativeRuleKind::WebSearch => rules.web_search |= r.pattern == "*",
+                NativeRuleKind::WebResearch => rules.web_research |= r.pattern == "*",
                 NativeRuleKind::WriteFolder => {
                     rules.add_allowed_folder(Path::new(&r.pattern));
                 }
@@ -578,6 +579,7 @@ impl AppState {
                     rules.add_web_domain(&r.pattern);
                 }
                 NativeRuleKind::WebSearch => rules.web_search |= r.pattern == "*",
+                NativeRuleKind::WebResearch => rules.web_research |= r.pattern == "*",
                 NativeRuleKind::WriteFolder => {
                     rules.add_allowed_folder(Path::new(&r.pattern));
                 }

@@ -1307,6 +1307,18 @@ fn always_is_kept_for_the_folder_and_reaches_its_other_tabs() {
     };
     assert_eq!(st.config.native_agent.rules, vec![rule]);
     assert!(allows(&st, b, "Bash", &build), "the other tab in the folder has it");
+    // A saved web search rule is not one for WebResearch, nor the other way round.
+    let query = serde_json::json!({"query": "rust"});
+    let web = |st: &AppState| (allows(st, b, "WebSearch", &query), allows(st, b, "WebResearch", &query));
+    for (kind, then) in [(NativeRuleKind::WebSearch, (true, false)), (NativeRuleKind::WebResearch, (true, true))] {
+        let any = vec![("*".into(), NativeCommandMatch::Prefix)];
+        st.native_lives[&a].meter.always.lock().unwrap().push((kind, any, None));
+        st.check_native_points(Instant::now());
+        assert_eq!(web(&st), then, "{kind:?}");
+    }
+    st.config.native_agent.rules.retain(|r| r.kind != NativeRuleKind::WebSearch);
+    st.sync_native_rules(RulesFrom::Settings);
+    assert_eq!(web(&st), (false, true));
     let elsewhere = folder("always-elsewhere");
     let c = st.open_native_agent_tab(&elsewhere, None, None).unwrap();
     st.set_native_mode(c, NativeMode::Ask);

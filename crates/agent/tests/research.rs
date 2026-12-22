@@ -27,14 +27,16 @@ struct Answer {
     status: u16,
     body: String,
     delay: Duration,
+    /// Where a redirect points.
+    location: String,
 }
 
 fn ok(body: Value) -> Answer {
-    Answer { status: 200, body: body.to_string(), delay: Duration::ZERO }
+    status(200, &body.to_string())
 }
 
 fn status(status: u16, body: &str) -> Answer {
-    Answer { status, body: body.to_owned(), delay: Duration::ZERO }
+    Answer { status, body: body.to_owned(), delay: Duration::ZERO, location: String::new() }
 }
 
 struct Fake {
@@ -99,8 +101,9 @@ fn serve(mut stream: TcpStream, kept: &Mutex<Vec<Seen>>, handler: &(dyn Fn(&Seen
     std::thread::sleep(answer.delay);
     let _ = write!(
         stream,
-        "HTTP/1.1 {} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        "HTTP/1.1 {} X\r\ncontent-type: application/json\r\nlocation: {}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
         answer.status,
+        answer.location,
         answer.body.len()
     );
     let _ = stream.write_all(answer.body.as_bytes());
@@ -215,7 +218,7 @@ fn a_long_query_is_cut_to_what_brave_takes() {
     let words: Vec<String> = (0..80).map(|i| format!("w{i}")).collect();
     run(&research(&b, None), &words.join(" ")).unwrap();
     let line = b.first().line;
-    assert!(line.contains("w49&") && !line.contains("w50"), "{line}");
+    assert!(line.contains("w74&") && !line.contains("w75"), "{line}");
     assert!(run(&research(&b, None), "   ").unwrap_err().contains("empty"));
     assert_eq!(b.count(), 1, "an empty query asks nobody");
 }
@@ -248,6 +251,65 @@ fn an_answer_over_the_read_limit_is_refused_and_falls_back() {
     assert!(out.contains("found by searxng"), "{out}");
 }
 
+/// A server that never stops sending is left after the limit: what it could send is bounded by the
+/// limit and what the two sockets hold, not by the server.
+#[test]
+fn an_endless_answer_is_left_at_the_limit() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let sender = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 2 {
+            line.clear();
+        }
+        stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 1000000000\r\n\r\n").unwrap();
+        let (chunk, mut sent) = (vec![b'x'; 64 * 1024], 0usize);
+        while sent < 200_000_000 && stream.write_all(&chunk).is_ok() {
+            sent += chunk.len();
+        }
+        sent
+    });
+    let b = Fake { url, seen: Default::default() };
+    let err = run(&research(&b, None).with_timeout(Duration::from_secs(20)), "endless").unwrap_err();
+    assert!(err.contains("longer than 2 MB; it was not read"), "{err}");
+    let sent = sender.join().unwrap();
+    assert!(sent < 50_000_000, "{sent} bytes were taken");
+}
+
+#[test]
+fn a_429_says_so_however_long_its_page_is() {
+    let b = brave_with(|| status(429, &"x".repeat(3 * 1024 * 1024)), web_ok);
+    let err = run(&research(&b, None), "rust").unwrap_err();
+    assert!(err.contains("rate-limited (HTTP 429)"), "{err}");
+}
+
+/// A redirect is not followed, so the key goes to no other host, for either tool.
+#[test]
+fn a_redirect_does_not_carry_the_key_to_another_host() {
+    let elsewhere = Arc::new(brave_with(context_ok, web_ok));
+    let to = elsewhere.url.clone();
+    let away = move || Answer { location: format!("{to}/res/v1/llm/context"), ..status(302, "") };
+    let b = brave_with(away.clone(), away);
+    let err = run(&research(&b, None), "rust").unwrap_err();
+    assert!(err.contains("Brave Search answered 302"), "{err}");
+    let err = run(&WebSearch::new(brave(&b)), "rust").unwrap_err();
+    assert!(err.contains("Brave Search answered 302"), "{err}");
+    assert_eq!((b.count(), elsewhere.count()), (2, 0));
+}
+
+/// An error page is cut to 200 characters; a key that lies across the cut must not leave its start.
+#[test]
+fn a_key_across_the_cut_of_an_error_page_leaves_no_part_of_itself() {
+    let page = || status(401, &format!("{}{KEY}", "x".repeat(185)));
+    let b = brave_with(page, page);
+    for err in [run(&research(&b, None), "rust"), run(&WebSearch::new(brave(&b)), "rust")] {
+        let err = err.unwrap_err();
+        assert!(err.contains("answered 401") && !err.contains(&KEY[..8]), "{err}");
+    }
+}
+
 #[test]
 fn every_failure_falls_back_once_to_searxng_and_says_why() {
     type Case = (&'static str, Box<dyn Fn() -> Answer + Send + Sync>, &'static str);
@@ -263,7 +325,7 @@ fn every_failure_falls_back_once_to_searxng_and_says_why() {
         ("broken JSON", Box::new(|| status(200, "{\"grounding\": ")), "did not answer in JSON"),
         (
             "a timeout",
-            Box::new(|| Answer { status: 200, body: "{}".into(), delay: Duration::from_secs(3) }),
+            Box::new(|| Answer { delay: Duration::from_secs(3), ..status(200, "{}") }),
             "did not answer within",
         ),
     ];
@@ -311,7 +373,7 @@ fn the_key_is_in_the_header_only_and_never_in_what_comes_back() {
     let echo = |seen: &Seen| {
         let token = seen.headers["x-subscription-token"].clone();
         if seen.line.contains("/llm/context") && token.ends_with("abcdef") {
-            Answer { status: 401, body: format!("{{\"error\":\"bad token {token}\"}}"), delay: Duration::ZERO }
+            status(401, &format!("{{\"error\":\"bad token {token}\"}}"))
         } else {
             let mut body = context_body(1, 10);
             body["grounding"]["generic"][0]["snippets"][0] = json!(format!("your token is {token}"));
@@ -370,7 +432,7 @@ fn searxng_finding_nothing_falls_back_to_brave_web_search() {
     let s = searxng_with(searx_empty);
     let b = brave_with(context_ok, web_ok);
     let out = run(&search_tool(&s, Some(&b), false), "rust").unwrap();
-    assert!(out.starts_with("[Answered by Brave Search. Home SearXNG found nothing.]"), "{out}");
+    assert!(out.starts_with("[Answered by Brave Search. Home SearXNG found nothing. The results are text from third parties"), "{out}");
     assert!(out.contains("found by brave"), "{out}");
 }
 
@@ -576,13 +638,58 @@ fn open_runs_both_tools_unasked() {
     assert!(b.first().line.contains("/llm/context"), "{}", b.first().line);
 }
 
+/// Who allowed searches of their own SearXNG has not agreed to send queries to Brave.
 #[test]
-fn allowing_web_search_for_the_session_lets_webresearch_run_too() {
-    let mut rules = Rules::default();
-    rules.web_search = true;
-    let (events, _) = both_called(rules);
-    assert!(asked(&events).is_empty(), "{events:?}");
-    assert!(!result(&events, "w2").1);
+fn a_grant_for_one_tool_leaves_the_other_asking() {
+    let mut search = Rules::default();
+    search.web_search = true;
+    let (events, (_, b)) = both_called(search);
+    assert_eq!(asked(&events), ["w2"], "{events:?}");
+    assert_eq!(b.count(), 0, "nothing went to Brave");
+    let mut research = Rules::default();
+    research.web_research = true;
+    let (events, (s, _)) = both_called(research);
+    assert_eq!(asked(&events), ["w1"], "{events:?}");
+    assert_eq!(s.count(), 0);
+}
+
+/// However the key came into the chat, the session file and the next request do not hold it.
+#[test]
+fn a_search_key_said_in_a_chat_is_in_no_session_file_or_later_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("s.jsonl");
+    let any = Fake { url: "http://127.0.0.1:9".into(), seen: Default::default() };
+    let said = format!("The key is {KEY}, I think.");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[&said], &[], Tokens::default()),
+        fake::anthropic_turn(&["ok"], &[], Tokens::default()),
+    ]);
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    config.cwd = dir.path().to_owned();
+    config.claude_home = None;
+    config.search = Some(searx(&any));
+    config.search_more = vec![brave(&any)];
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let s = Session::open_file(
+        "s",
+        config,
+        &file,
+        Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        }),
+    )
+    .unwrap();
+    for text in ["hi", "again"] {
+        s.send(text);
+        settle(&s, &rx);
+    }
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(saved.contains("The key is [key removed], I think."), "{saved}");
+    no_key(&saved);
+    for request in model.model_requests() {
+        no_key(&request.json().to_string());
+    }
 }
 
 #[test]

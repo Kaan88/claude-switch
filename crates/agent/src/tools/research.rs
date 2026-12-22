@@ -14,7 +14,7 @@
 //! the whole default. Brave's number is approximate, so the text is also cut here at [`CAP`] bytes.
 //!
 //! A failed call (429, a bad key, a timeout, broken JSON, nothing found) falls back once to an
-//! ordinary search of another provider (SearXNG first) and says why. That search never comes back
+//! ordinary search of SearXNG, when there is one, and says why. That search never comes back
 //! here, so there is no loop.
 
 use std::time::Duration;
@@ -32,9 +32,9 @@ const TOKENS: u32 = 4096;
 pub const CAP: usize = 16_000;
 /// A source cut short is worth keeping only when this much of it fits.
 const WORTH: usize = 1000;
-/// Brave takes 400 characters and 50 words.
-const MAX_QUERY_CHARS: usize = 400;
-const MAX_QUERY_WORDS: usize = 50;
+/// Brave takes 600 characters and 75 words.
+const MAX_QUERY_CHARS: usize = 600;
+const MAX_QUERY_WORDS: usize = 75;
 const MAX_SOURCES: usize = 50;
 
 pub struct WebResearch {
@@ -89,7 +89,7 @@ impl Handler for WebResearch {
             "type": "object",
             "properties": {
                 "query": {"type": "string",
-                          "description": "What to find out, in up to 50 words (a longer one is cut)"}
+                          "description": "What to find out, in up to 75 words (a longer one is cut)"}
             },
             "required": ["query"],
             "additionalProperties": false
@@ -113,7 +113,7 @@ impl Handler for WebResearch {
     }
 }
 
-/// The query as Brave takes it: one line, at most 50 words and 400 characters.
+/// The query as Brave takes it: one line, at most 75 words and 600 characters.
 fn tidy(query: &str) -> String {
     let words: Vec<&str> = query.split_whitespace().take(MAX_QUERY_WORDS).collect();
     words.join(" ").chars().take(MAX_QUERY_CHARS).collect::<String>().trim().to_owned()

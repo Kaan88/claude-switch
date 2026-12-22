@@ -3022,6 +3022,65 @@ fn web_fetch_card_offers_session_and_domain_always_and_ip_literal_offers_neither
     );
 }
 
+/// A WebResearch card's choices are WebResearch's own: WebSearch still asks afterwards.
+#[test]
+fn a_web_research_card_grants_web_research_only() {
+    use claude_switch_agent::tools::{SearchKind, SearchProvider};
+    let dir = tempfile_dir("webresearch-scope");
+    let call =
+        |id: &str, name: &str| fake::anthropic_turn(&[], &[Call(id, name, json!({"query": "rust"}))], Tokens::default());
+    let model = FakeModel::start(vec![
+        call("r1", "WebResearch"),
+        call("s1", "WebSearch"),
+        call("r2", "WebResearch"),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let (tx, woke) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    // Nobody listens at these addresses: the calls fail at once, which is all this test needs.
+    let provider = |kind, base_url: &str, key: Option<&str>| SearchProvider {
+        name: format!("{kind:?}"),
+        kind,
+        base_url: base_url.into(),
+        key: key.map(Secret::new),
+    };
+    let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("k"), "sonnet");
+    config.claude_home = None;
+    config.cwd = dir.to_path_buf();
+    config.search = Some(provider(SearchKind::SearXng, "http://127.0.0.1:9", None));
+    config.search_more = vec![provider(SearchKind::Brave, "http://127.0.0.1:9", Some("a-brave-key"))];
+    let session = Session::open("native-1", config, Default::default(), wake.clone()).unwrap();
+    let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    let port = NativePort::new(session, model_ref, Some(200_000), Default::default(), wake);
+    let mut pane =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    pane.drain();
+    pane.send(1, "m1", "Look it up");
+    pane.until("r1 asks", |p| !p.status.asks.is_empty());
+    let Ask::Permission(ask) = pane.status.asks[0].clone() else { panic!() };
+    assert_eq!((ask.key.id.as_str(), &ask.native_scope), ("r1", &Some(NativeScope::WebResearch)));
+    assert!(ask.for_session);
+    assert_eq!(ask.resources, ["rust"]);
+    assert!(pane.port.send(Command::Permission { key: ask.key, decision: Decision::ForSession, message: None }));
+    pane.until("s1 asks", |p| {
+        p.status.asks.iter().any(|a| matches!(a, Ask::Permission(card) if card.key.id == "s1"))
+    });
+    let Ask::Permission(ask) = pane.status.asks[0].clone() else { panic!() };
+    assert_eq!(ask.native_scope, Some(NativeScope::WebSearch));
+    assert!(pane.port.send(Command::Permission { key: ask.key, decision: Decision::Always, message: None }));
+    // r2 runs by the session's grant, so nothing asks again.
+    pane.until("idle", |p| {
+        assert!(!p.status.asks.iter().any(|a| matches!(a, Ask::Permission(card) if card.key.id == "r2")));
+        p.status.run == RunState::Idle
+    });
+    let inner = pane.port.inner.lock().unwrap();
+    let any = || vec![("*".to_owned(), NativeCommandMatch::Prefix)];
+    assert_eq!(*inner.meter.session_only.lock().unwrap(), vec![(NativeRuleKind::WebResearch, any(), None)]);
+    assert_eq!(*inner.meter.always.lock().unwrap(), vec![(NativeRuleKind::WebSearch, any(), None)]);
+}
 #[test]
 fn outside_folder_edit_card_offers_session_and_always_and_skips_protected_files() {
     let root = tempfile_dir("outside-edit-card");

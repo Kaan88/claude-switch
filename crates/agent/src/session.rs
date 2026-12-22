@@ -1236,7 +1236,6 @@ impl Session {
             tools = tools.with_subagents(s.clone(), &config.subagent_models, s.agents());
         }
         tools = tools.with_skills(skills);
-        // A search key is kept out of the file and of what is shown, as the endpoint's is.
         tools = tools.with_search(config.search.clone(), &config.search_more);
         tools = tools.without(&config.tools_without);
         let tools = Arc::new(tools);

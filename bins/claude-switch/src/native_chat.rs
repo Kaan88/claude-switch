@@ -1055,6 +1055,10 @@ impl Inner {
                 rules.web_search = true;
                 (NativeRuleKind::WebSearch, vec![("*".into(), NativeCommandMatch::Prefix)], None)
             }
+            Some(NativeScope::WebResearch) => {
+                rules.web_research = true;
+                (NativeRuleKind::WebResearch, vec![("*".into(), NativeCommandMatch::Prefix)], None)
+            }
             Some(NativeScope::OutsideFolder { folder, .. }) => {
                 let Some(canonical) = rules.add_allowed_folder(Path::new(&folder)) else { return };
                 let text = canonical.to_string_lossy().into_owned();
@@ -1111,6 +1115,10 @@ impl Inner {
             Some(NativeScope::WebSearch) => {
                 rules.web_search = true;
                 (NativeRuleKind::WebSearch, vec![("*".into(), NativeCommandMatch::Prefix)], None)
+            }
+            Some(NativeScope::WebResearch) => {
+                rules.web_research = true;
+                (NativeRuleKind::WebResearch, vec![("*".into(), NativeCommandMatch::Prefix)], None)
             }
             Some(NativeScope::OutsideFolder { folder, .. }) => {
                 let Some(canonical) = rules.add_allowed_folder(Path::new(&folder)) else { return };
@@ -1232,7 +1240,7 @@ impl Inner {
             })
         } else if !masked && subagent.is_none() && matches!(name.as_str(), "WebSearch" | "WebResearch") {
             save = vec!["*".into()];
-            Some(NativeScope::WebSearch)
+            Some(if name == "WebSearch" { NativeScope::WebSearch } else { NativeScope::WebResearch })
         } else if !masked
             && subagent.is_none()
             && matches!(name.as_str(), "Write" | "Edit")
@@ -1262,7 +1270,12 @@ impl Inner {
         let for_session = bash_for_session
             || matches!(
                 native_scope,
-                Some(NativeScope::WebFetch { .. } | NativeScope::WebSearch | NativeScope::OutsideFolder { .. })
+                Some(
+                    NativeScope::WebFetch { .. }
+                        | NativeScope::WebSearch
+                        | NativeScope::WebResearch
+                        | NativeScope::OutsideFolder { .. }
+                )
             );
         let session_covers = bash_for_session.then(|| {
             let outside = claude_switch_agent::tools::bash::outside(&input);
