@@ -8,3 +8,8 @@ conversion. Replace this patch when oi-kit offers the same behavior upstream.
 `formats/anthropic.rs`: with no thinking effort set, an adaptive Claude model keeps thinking
 adaptive and no `output_config.effort` is sent (upstream sends `thinking: disabled`, or effort
 `high` for always-on models). Switch's "Default" effort is the model's own default.
+
+`retry.rs`, `errors.rs`, `conversation/message.rs`: a service that refuses only for a moment (429 with
+a short `Retry-After`, `ProviderError::busy`) is waited for with growing waits inside a turn
+(`retry::patient`), and the failure that is left says so. Everything else is tried again as upstream
+does. Switch reads the log lines of `retry.rs` (`crates/agent/src/retry.rs`).

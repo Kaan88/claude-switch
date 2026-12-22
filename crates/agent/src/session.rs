@@ -3707,9 +3707,11 @@ impl Inner {
         }));
         let retried = self.events.clone();
         let redact_retry = self.redactor();
-        let retried = Arc::new(move |mut r: crate::retry::Retry| {
-            r.error = redact_retry.debug_text(&r.error);
-            retried.push([Event::Retry(r)]);
+        let retried = Arc::new(move |mut e: Event| {
+            if let Event::Retry(r) = &mut e {
+                r.error = redact_retry.debug_text(&r.error);
+            }
+            retried.push([e]);
         });
         let ran = panics::caught(crate::retry::telling(retried, machine.run(&self.store, &self.id, &emit))).await;
         drop(emit);

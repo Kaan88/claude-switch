@@ -84,6 +84,25 @@ impl ProviderError {
         }
     }
 
+    /// Claude Switch: the wait the service asks for when it refuses only for a moment, such as a
+    /// gateway with too many runs at once. `Retry-After` tells it from an account out of usage,
+    /// whose 429 has the same type and code: only a limit that passes by itself names a short
+    /// wait. One that names none, or a longer one, or speaks of a usage limit, is not this.
+    pub fn busy(&self) -> Option<Duration> {
+        const SHORT: Duration = Duration::from_secs(60);
+        const USED_UP: [&str; 5] = ["usage limit", "usage_limit", "quota", "credit", "billing"];
+        match self {
+            ProviderError::RateLimitExceeded {
+                details,
+                retry_delay: Some(delay),
+            } if *delay <= SHORT => {
+                let details = details.to_lowercase();
+                (!USED_UP.iter().any(|words| details.contains(words))).then_some(*delay)
+            }
+            _ => None,
+        }
+    }
+
     /// Mutable access to the detail text, for annotating an error after it was built.
     pub fn details_mut(&mut self) -> Option<&mut String> {
         match self {

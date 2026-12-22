@@ -347,6 +347,8 @@ Use **Pause**, **Edit goal…** or **Clear goal** above the toolbar or in the ta
 
 ## Usage limits
 
+A gateway with too many runs at once is not a usage limit. It refuses with a 429 that names a short `Retry-After` (up to a minute), and Switch waits and makes the same model call again, for the chat and for subagents: the waits grow from one second to half a minute, never shorter than the `Retry-After`, up to ten minutes in all. A line under the message box says so, and Stop ends the wait. A 429 without `Retry-After`, or one that speaks of a usage limit, quota or credit, counts as an account out of usage.
+
 After a usage limit, **Try again** continues the interrupted task. When the provider gives a reset time and Switch can identify the account, **Continue at HH:MM** schedules one continuation at that local time. The notice uses the provider’s time zone when given and local time otherwise. It shows the local date for another day. Past or unknown reset times and waits longer than eight days leave only Try again. Nothing is scheduled until you choose it. **Cancel**, Stop, sending a message or changing models cancels it. A repeated limit needs a new choice. A paused goal stays paused.
 
 The saved tab carries the choice across a restart. If the tab is more than 30 minutes late, it waits for you to choose **Try again**. Reopening a conversation separately does not schedule anything. Switch checks the session, last failed turn, folder, endpoint, model and sign-in or API key again. A changed credential invalidates the choice. Anonymous endpoints offer only **Try again**. For gateways, Switch can identify the gateway credential only. A gateway must keep that credential tied to the same upstream account.

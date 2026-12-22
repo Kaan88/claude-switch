@@ -106,6 +106,45 @@ fn is_permanent_request_failure(message: &str) -> bool {
         || crate::formats::openai_responses::is_encrypted_reasoning_error(message)
 }
 
+/// Claude Switch: how long a call made under [`patient`] waits for a busy service.
+#[derive(Debug, Clone)]
+pub struct Patience {
+    /// The number of new tries and the growing waits between them. A longer `Retry-After` is kept.
+    pub tries: RetryConfig,
+    /// The most all the waits of one call may add up to.
+    pub total: Duration,
+}
+
+tokio::task_local! {
+    static PATIENCE: Patience;
+}
+
+/// Claude Switch: runs `calls` with a service that is busy ([`ProviderError::busy`]) waited for as
+/// `patience` says, instead of the few tries other failures get.
+pub async fn patient<F: Future>(patience: Patience, calls: F) -> F::Output {
+    PATIENCE.scope(patience, calls).await
+}
+
+/// The waits of one call for a busy service.
+#[derive(Default)]
+pub struct Waits {
+    tries: usize,
+    waited: Duration,
+}
+
+impl Waits {
+    /// How long to wait before the next try; `None` when the patience is used up.
+    pub fn next(&mut self, asked: Duration, patience: &Patience) -> Option<Duration> {
+        let delay = patience.tries.delay_for_attempt(self.tries + 1).max(asked);
+        if self.tries >= patience.tries.max_retries || self.waited + delay > patience.total {
+            return None;
+        }
+        self.tries += 1;
+        self.waited += delay;
+        Some(delay)
+    }
+}
+
 pub fn should_retry(error: &ProviderError, config: &RetryConfig) -> bool {
     match error {
         ProviderError::RateLimitExceeded { .. }
@@ -207,11 +246,33 @@ impl<P: Provider> ProviderRetry for P {
     {
         let mut attempts = 0;
         let mut auth_retried = false;
+        let patience = PATIENCE.try_with(Patience::clone).ok();
+        let mut waits = Waits::default();
 
         loop {
             return match operation().await {
-                Ok(result) => Ok(result),
+                Ok(result) => {
+                    if waits.tries > 0 {
+                        tracing::warn!("Request accepted after waiting");
+                    }
+                    Ok(result)
+                }
                 Err(error) => {
+                    if let (Some(patience), Some(asked)) = (&patience, error.busy()) {
+                        let Some(delay) = waits.next(asked, patience) else {
+                            return Err(error);
+                        };
+                        tracing::warn!(
+                            "Request failed, retrying ({}/{}, in {} ms): {:?}",
+                            waits.tries,
+                            patience.tries.max_retries,
+                            delay.as_millis(),
+                            error
+                        );
+                        sleep(delay).await;
+                        continue;
+                    }
+
                     // Auth retry is separate from transient-error retries: we get
                     // at most 1 credential refresh, independent of max_retries.
                     if matches!(error, ProviderError::Authentication(_)) && !auth_retried {

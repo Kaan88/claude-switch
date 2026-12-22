@@ -280,6 +280,10 @@ impl From<&crate::errors::ProviderError> for MessageErrorKind {
     }
 }
 
+/// Claude Switch: how the text of a [`crate::errors::ProviderError::busy`] failure begins. The kind
+/// is saved in histories that older versions read, so the text is what tells it.
+pub const BUSY: &str = "The gateway had too many runs at once and stayed busy.";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ErrorContent {
@@ -1301,6 +1305,9 @@ impl Message {
         }
 
         let text = match err {
+            ProviderError::RateLimitExceeded { details, .. } if err.busy().is_some() => {
+                format!("{BUSY} Your account is not out of usage. Try again in a while. It said: {details}")
+            }
             ProviderError::NetworkError(_) => {
                 format!("{err}\n\nPlease resend your message to try again.")
             }

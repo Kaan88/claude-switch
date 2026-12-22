@@ -4,8 +4,9 @@
 
 use std::fmt::{self, Write as _};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use oi_kit_provider_types::retry::{Patience, RetryConfig, patient};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Metadata, Subscriber, span};
 
@@ -19,7 +20,26 @@ pub struct Retry {
     pub error: String,
 }
 
-type Told = Arc<dyn Fn(Retry) + Send + Sync>;
+type Told = Arc<dyn Fn(crate::Event) + Send + Sync>;
+
+/// How long a turn waits for a gateway that has too many runs at once. Its `Retry-After` is always
+/// a second, and a place comes free when another run ends, so the waits grow to half a minute, and
+/// there are up to ten minutes of them for one model call.
+const TRIES: usize = 24;
+const LONGEST_WAIT_MS: u64 = 30_000;
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(600);
+static FIRST_WAIT_MS: AtomicU64 = AtomicU64::new(1_000);
+
+/// For tests: the waits grow from `ms`. A longer `Retry-After` still counts.
+#[cfg(any(test, feature = "fake"))]
+pub fn first_wait_ms(ms: u64) {
+    FIRST_WAIT_MS.store(ms, Ordering::Relaxed);
+}
+
+fn patience() -> Patience {
+    let first = FIRST_WAIT_MS.load(Ordering::Relaxed);
+    Patience { tries: RetryConfig::new(TRIES, first, 2.0, LONGEST_WAIT_MS.min(first * 30)), total: PATIENCE }
+}
 
 tokio::task_local! {
     /// The session whose turn the running task is.
@@ -45,12 +65,12 @@ pub(crate) fn new_call() {
     let _ = RESET.try_with(|r| r.take());
 }
 
-/// Runs a turn with `told` hearing of its retries.
+/// Runs a turn with `told` hearing of its retries and of its waits for a busy gateway.
 pub(crate) async fn telling<T>(told: Told, turn: impl Future<Output = T>) -> (T, Option<String>) {
     use tracing::instrument::WithSubscriber;
     RESET
         .scope(Default::default(), async {
-            let result = TOLD.scope(told, turn.with_subscriber(Listener)).await;
+            let result = TOLD.scope(told, patient(patience(), turn).with_subscriber(Listener)).await;
             (result, RESET.with(|r| r.take()))
         })
         .await
@@ -124,6 +144,7 @@ struct Listener;
 
 const TARGET: &str = "oi_kit_provider_types::retry";
 const START: &str = "Request failed, retrying (";
+const ACCEPTED: &str = "Request accepted after waiting";
 
 #[derive(Default)]
 struct Message(String);
@@ -152,21 +173,33 @@ impl Subscriber for Listener {
             let _ = RESET.try_with(|r| r.replace(reset_field(&message.0)));
             return;
         }
-        if RETRIES.load(Ordering::Acquire)
-            && let Some(retry) = parse(&message.0)
-        {
-            let _ = TOLD.try_with(|told| told(retry));
+        if message.0 == ACCEPTED {
+            let _ = TOLD.try_with(|told| told(crate::Event::Busy(None)));
+        } else if let Some((retry, wait)) = parse(&message.0) {
+            let _ = TOLD.try_with(|told| {
+                if RETRIES.load(Ordering::Acquire) {
+                    told(crate::Event::Retry(retry));
+                }
+                if wait.is_some() {
+                    told(crate::Event::Busy(wait));
+                }
+            });
         }
     }
     fn enter(&self, _: &span::Id) {}
     fn exit(&self, _: &span::Id) {}
 }
 
-/// `Request failed, retrying (1/3): ServerError("...")`
-fn parse(line: &str) -> Option<Retry> {
+/// `Request failed, retrying (1/3): ServerError("...")`, and with the wait when the gateway is busy:
+/// `Request failed, retrying (1/24, in 1000 ms): RateLimitExceeded { ... }`
+fn parse(line: &str) -> Option<(Retry, Option<std::time::Duration>)> {
     let (count, error) = line.strip_prefix(START)?.split_once("): ")?;
     let (attempt, max) = count.split_once('/')?;
-    Some(Retry { attempt: attempt.parse().ok()?, max: max.parse().ok()?, error: error.to_owned() })
+    let (max, wait) = match max.split_once(", in ") {
+        Some((max, wait)) => (max, Some(std::time::Duration::from_millis(wait.strip_suffix(" ms")?.parse().ok()?))),
+        None => (max, None),
+    };
+    Some((Retry { attempt: attempt.parse().ok()?, max: max.parse().ok()?, error: error.to_owned() }, wait))
 }
 
 #[cfg(test)]
@@ -181,9 +214,47 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_gateway_is_waited_for_longer_each_time_and_not_for_ever() {
+        use oi_kit_provider_types::retry::Waits;
+        use std::time::Duration;
+        let patience = patience();
+        let mut waits = Waits::default();
+        let all: Vec<_> = std::iter::from_fn(|| waits.next(Duration::from_secs(1), &patience)).collect();
+        assert!(all.iter().all(|w| *w >= Duration::from_secs(1)), "{all:?}");
+        assert!(all[3] > all[0] && all[5] > all[3], "{all:?}");
+        let total: Duration = all.iter().sum();
+        assert!(total <= PATIENCE && total > PATIENCE / 2, "{total:?}");
+        // What the gateway asks for is kept when it is longer than the wait would be.
+        let asked = Duration::from_secs(45);
+        assert_eq!(Waits::default().next(asked, &patience), Some(asked));
+    }
+
+    #[test]
+    fn only_a_short_named_wait_is_busy() {
+        use oi_kit_provider_types::errors::ProviderError;
+        use std::time::Duration;
+        let limit = |details: &str, secs: Option<u64>| {
+            ProviderError::RateLimitExceeded { details: details.into(), retry_delay: secs.map(Duration::from_secs) }
+                .busy()
+        };
+        let runs = "this key has as many runs as it may have; try again shortly";
+        assert_eq!(limit(runs, Some(1)), Some(Duration::from_secs(1)));
+        assert_eq!(limit("tokens per minute", Some(60)), Some(Duration::from_secs(60)));
+        assert_eq!(limit(runs, None), None);
+        assert_eq!(limit("try again later", Some(3600)), None);
+        let login = "the rate or usage limit of the gateway's Claude login is reached; try again later";
+        assert_eq!(limit(login, None), None);
+        assert_eq!(limit(login, Some(1)), None);
+        assert_eq!(ProviderError::ServerError(runs.into()).busy(), None);
+    }
+
+    #[test]
     fn the_log_line_reads_as_a_retry() {
-        let r = parse("Request failed, retrying (2/3): ServerError(\"busy (1/2): x\")").unwrap();
+        let (r, wait) = parse("Request failed, retrying (2/3): ServerError(\"busy (1/2): x\")").unwrap();
         assert_eq!((r.attempt, r.max, r.error.as_str()), (2, 3, "ServerError(\"busy (1/2): x\")"));
+        assert_eq!(wait, None);
+        let (r, wait) = parse("Request failed, retrying (5/24, in 16000 ms): RateLimitExceeded").unwrap();
+        assert_eq!((r.attempt, r.max, wait), (5, 24, Some(std::time::Duration::from_secs(16))));
         assert_eq!(parse("Request failed"), None);
     }
 }
