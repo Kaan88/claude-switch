@@ -120,3 +120,21 @@ pub(super) fn kept(sandbox: &Sandbox) -> Result<Kept, String> {
     out.above = above;
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_that_is_between_two_projects_stays_where_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().canonicalize().unwrap().join("main");
+        let work = main.join("packages/app");
+        std::fs::create_dir_all(&work).unwrap();
+        let sandbox = Sandbox::for_folder_with_extra(&work, false, std::slice::from_ref(&main)).guarding(true);
+        let above = kept(&sandbox).unwrap().above;
+        for folder in [main.join("packages"), work] {
+            assert!(above.contains(&folder), "{}: {above:?}", folder.display());
+        }
+    }
+}
