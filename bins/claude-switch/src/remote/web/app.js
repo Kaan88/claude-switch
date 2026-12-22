@@ -25,6 +25,8 @@ let source;
 let generation;
 let cursor;
 let maskRevision;
+/** The tool calls without a result, by the newest page. */
+let waiting = [];
 let olderPending = false;
 let dirty = false;
 let urgent = false;
@@ -139,6 +141,12 @@ function order(a, b) {
   return at < 0 ? 0 : left[at] < right[at] ? -1 : 1;
 }
 
+/** What to show of the messages before the newest page. A result goes into its call, so a call shown
+    as running that has its result by now goes, with all before it: Earlier loads them again. */
+function current(nodes) {
+  return nodes.slice(nodes.findLastIndex(node => node.dataset.pending && !waiting.includes(node.dataset.key)) + 1);
+}
+
 /** Shows the newest page, and keeps the messages before it. */
 function merge(page) {
   const same = page.generation === generation && page.mask === maskRevision;
@@ -146,13 +154,10 @@ function merge(page) {
   const keys = new Set(page.items.map(item => item.key));
   // Without a message in both, others are missing in between: Earlier loads them again.
   const joined = same && old.some(node => keys.has(node.dataset.key));
-  let before = joined ? old.filter(node => order(node.dataset.key, page.items[0].key) < 0) : [];
-  // A result goes into its call, which this page no longer covers: Earlier loads it again.
-  const done = before.findLastIndex(node => node.dataset.pending && !page.waiting.includes(node.dataset.key));
-  if (done >= 0) {
-    before = before.slice(done + 1);
-    cursor = before[0]?.dataset.key;
-  }
+  const kept = joined ? old.filter(node => order(node.dataset.key, page.items[0].key) < 0) : [];
+  waiting = page.waiting;
+  const before = current(kept);
+  if (before.length < kept.length) cursor = before[0]?.dataset.key;
   if (!before.length) cursor = page.earlier;
   generation = page.generation;
   maskRevision = page.mask;
@@ -362,8 +367,11 @@ earlier.addEventListener("click", async () => {
     const place = position();
     const known = new Set(Array.from(items.children, node => node.dataset.key));
     const missing = page.items.filter(item => !known.has(item.key));
-    items.prepend(...nodesFor(items, missing, item => item.key, itemNode));
-    cursor = page.earlier;
+    const nodes = nodesFor(items, missing, item => item.key, itemNode);
+    // This page may be older than the newest one.
+    const shown = current(nodes);
+    items.prepend(...shown);
+    cursor = shown.length < nodes.length ? shown[0]?.dataset.key ?? boundary : page.earlier;
     earlier.hidden = cursor === null;
     restore({ ...place, atEnd: false });
   } catch (error) {

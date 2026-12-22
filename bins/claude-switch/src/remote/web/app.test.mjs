@@ -184,6 +184,7 @@ class Phone {
         items: tab.items.slice(start, end),
       });
     }
+    if (before) await this.held;
     const tag = `"${createHash("sha1").update(body).digest("hex")}"`;
     return headers["If-None-Match"] === tag ? reply(304, "", tag) : reply(200, body, tag);
   }
@@ -348,6 +349,29 @@ test("notices beside each other all stay when the page moves on", async () => {
   phone.update();
   await phone.pass(2000);
   assert.equal(phone.articles().length, 106);
+});
+
+test("a tool that finishes while Earlier is on its way is not shown as running", async () => {
+  const phone = await reading(150);
+  const { items } = phone.server.tabs.get("1");
+  items[4] = { ...item(5, "Bash", "Tool"), pending: true };
+  phone.update();
+  await phone.pass(2000);
+  let arrive;
+  phone.held = new Promise(done => { arrive = done; });
+  phone.byId.earlier.click();
+  await phone.settle();
+  items[4] = item(5, "Bash with its result", "Tool");
+  phone.update();
+  await phone.pass(2000);
+  arrive();
+  await phone.settle();
+  assert.deepEqual(phone.shown(), range(6, 150), "nothing from before the result");
+  phone.byId.earlier.click();
+  await phone.settle();
+  assert.deepEqual(phone.shown(), range(1, 150));
+  assert(phone.articles()[4].textContent.includes("Bash with its result"));
+  assert(phone.byId.earlier.hidden);
 });
 
 test("new messages leave no gap after Earlier", async () => {

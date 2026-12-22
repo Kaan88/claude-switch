@@ -241,8 +241,7 @@ impl AppState {
             self.remote.check = Some(now + if enabled { CHECK } else { CHECK_OFF });
             self.read_saved_remote();
             // Whatever closed or changed a tab without saying so here.
-            self.remote.published = Some(now);
-            self.publish_remote();
+            self.publish_remote_soon(now);
         }
         if self.remote.publish.is_some_and(|at| at <= now) {
             self.remote.published = Some(now);
