@@ -128,8 +128,14 @@ impl ToolApproval<Loaded> for Policy {
                             });
                             continue;
                         }
-                        if allowed || (rules.auto && self.unattended.is_none() && approvals.is_remembered(&scope)) {
+                        if allowed {
                             approvals.ready.insert(r.id.clone(), crate::bash_approval::Ready::ByRule(scope));
+                            self.set_reason(&r.id, None);
+                            decisions.push(ApprovalDecision::Allow);
+                            continue;
+                        }
+                        if rules.auto && self.unattended.is_none() && approvals.is_remembered(&scope) {
+                            approvals.ready.insert(r.id.clone(), crate::bash_approval::Ready::ByAnswer(scope));
                             self.set_reason(&r.id, None);
                             decisions.push(ApprovalDecision::Allow);
                             continue;

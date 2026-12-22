@@ -131,8 +131,11 @@ impl Scope {
     }
 
     fn matches_remembered(&self, other: &Self) -> bool {
-        self.command == other.command
-            && self.cwd == other.cwd
+        self.command == other.command && self.same_context(other)
+    }
+
+    fn same_context(&self, other: &Self) -> bool {
+        self.cwd == other.cwd
             && self.sandbox == other.sandbox
             && self.was_auto == other.was_auto
             && self.asked_with_network == other.asked_with_network
@@ -144,6 +147,9 @@ pub(crate) struct Approvals {
     pub waiting: HashMap<String, Scope>,
     pub ready: HashMap<String, Ready>,
     pub remembered: Vec<Scope>,
+    /// Validated command prefixes remembered for this session after "Allow for this session"
+    /// on an outside-sandbox prompt in auto mode.
+    pub remembered_outside_prefixes: Vec<(Vec<String>, Scope)>,
     /// Commands the user already declined to run outside the sandbox in the current turn.
     pub declined_outside: HashSet<(PathBuf, String)>,
     /// Sandboxed commands whose refusal was already reported in the current turn.
@@ -163,18 +169,36 @@ impl Approvals {
         for scope in self.waiting.values_mut() {
             *scope = scope.clone().tighten(rules).with_revision(revision);
         }
-        self.remembered.retain(|scope| {
+        let still_valid = |scope: &Scope| {
             let tightened = scope.clone().tighten(rules);
             tightened.same_decision(scope) && rules.auto == scope.was_auto
-        });
+        };
+        self.remembered.retain(still_valid);
+        self.remembered_outside_prefixes.retain(|(_, scope)| still_valid(scope));
     }
 
     pub fn is_remembered(&self, scope: &Scope) -> bool {
-        self.remembered.iter().any(|r| r.matches_remembered(scope))
+        if self.remembered.iter().any(|r| r.matches_remembered(scope)) {
+            return true;
+        }
+        scope.is_outside_in_auto()
+            && self.remembered_outside_prefixes.iter().any(|(prefix, remembered)| {
+                remembered.same_context(scope)
+                    && Rules::matches_outside_prefix_command(Shell::here(), &scope.command, prefix)
+            })
     }
 
     pub fn remember(&mut self, scope: Scope) {
-        if !self.is_remembered(&scope) {
+        if scope.is_outside_in_auto()
+            && let Some(prefix) = Rules::outside_prefix_words(Shell::here(), &scope.command)
+            && !self
+                .remembered_outside_prefixes
+                .iter()
+                .any(|(existing, remembered)| existing == &prefix && remembered.same_context(&scope))
+        {
+            self.remembered_outside_prefixes.push((prefix, scope.clone()));
+        }
+        if !self.remembered.iter().any(|r| r.matches_remembered(&scope)) {
             self.remembered.push(scope);
         }
     }
@@ -378,5 +402,60 @@ mod tests {
         tightened_rules.auto_network = false;
         app.on_rules_changed(&tightened_rules, 2);
         assert!(!app.is_remembered(&rem_scope), "stale remembered approval must be dropped on policy change");
+    }
+
+    #[test]
+    fn outside_sandbox_session_approval_covers_same_prefix_and_refuses_blocked_runners() {
+        let dir = tempfile::tempdir().unwrap();
+        let other_dir = tempfile::tempdir().unwrap();
+        let mut rules = Rules::default();
+        rules.auto = true;
+        rules.auto_network = true;
+
+        let make = |cwd: &Path, cmd: &str| {
+            Scope::new(cwd, &rules, &serde_json::json!({"command": cmd, "outside_sandbox": true})).unwrap()
+        };
+
+        let mut app = Approvals::default();
+        // Safe non-shell tool prefix: "windows-ci" covers new command texts with the same prefix.
+        app.remember(make(dir.path(), "windows-ci --wait test -p claude-switch-core"));
+        assert!(app.is_remembered(&make(dir.path(), "windows-ci --wait clippy --workspace")));
+        assert!(app.is_remembered(&make(dir.path(), "windows-ci --wait fmt --check")));
+        // Different command, suffix trick, compound command, or different folder must NOT match.
+        assert!(!app.is_remembered(&make(dir.path(), "windows-ci2 --wait test")));
+        assert!(!app.is_remembered(&make(dir.path(), "linux-ci --wait test")));
+        assert!(!app.is_remembered(&make(dir.path(), "windows-ci --wait test && whoami")));
+        assert!(!app.is_remembered(&make(other_dir.path(), "windows-ci --wait clippy")));
+
+        // Safe subcommand tool prefix: "cargo test" covers other `cargo test ...` calls only.
+        app.remember(make(dir.path(), "cargo test -p core"));
+        assert!(app.is_remembered(&make(dir.path(), "cargo test --locked -p agent")));
+        assert!(!app.is_remembered(&make(dir.path(), "cargo build")));
+        assert!(!app.is_remembered(&make(dir.path(), "cargo run -- evil")));
+
+        // Refused prefixes (bare shells, interpreters with -c/-e, runner subcommands) must NEVER
+        // create a prefix session grant; a different command text with the same program asks again.
+        for (approved, different) in [
+            ("bash -c 'echo one'", "bash -c 'echo two'"),
+            ("python -c 'print(1)'", "python -c 'print(2)'"),
+            ("python3 -c 'print(1)'", "python3 -c 'print(2)'"),
+            ("node -e 'console.log(1)'", "node -e 'console.log(2)'"),
+            ("pwsh -Command echo 1", "pwsh -Command echo 2"),
+            ("cargo run -- one", "cargo run -- two"),
+            ("uv run pytest a", "uv run pytest b"),
+            ("docker exec box ls", "docker exec box id"),
+        ] {
+            app.remember(make(dir.path(), approved));
+            assert!(
+                !app.is_remembered(&make(dir.path(), different)),
+                "{approved} must not create a prefix session grant matching {different}"
+            );
+        }
+
+        // Tightening policy drops remembered outside prefix grants too.
+        let mut tighter = rules.clone();
+        tighter.auto_network = false;
+        app.on_rules_changed(&tighter, 2);
+        assert!(!app.is_remembered(&make(dir.path(), "windows-ci --wait clippy")));
     }
 }

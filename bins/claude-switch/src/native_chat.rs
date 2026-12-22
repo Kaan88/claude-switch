@@ -1202,6 +1202,8 @@ impl Inner {
             && !claude_switch_agent::tools::bash::outside(&input)
         {
             Some(NativeScope::Shell)
+        } else if auto_outside && !save.is_empty() {
+            Some(NativeScope::OutsideShell { prefix: save[0].clone() })
         } else if !masked && subagent.is_none() && name == "WebFetch" {
             input["url"].as_str().and_then(claude_switch_agent::rules::web_fetch_domain).map(|domain| {
                 save = vec![domain.clone()];
@@ -2070,6 +2072,9 @@ impl Inner {
                     && self.outside_asks.remove(&ask.key.id)
                 {
                     ask.save.clear();
+                    if matches!(ask.native_scope, Some(NativeScope::OutsideShell { .. })) {
+                        ask.native_scope = None;
+                    }
                 }
                 if matches!(ask.native_scope, Some(NativeScope::OutsideFolder { .. }))
                     && fresh_reason.as_deref() != Some("Writes outside the working folder.")

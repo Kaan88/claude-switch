@@ -322,13 +322,33 @@ const EXTRA_OUTSIDE_BLOCKED_RUNNERS: &[&str] = &[
     "pwsh-preview",
 ];
 
-/// Whether a command prefix names a shell, interpreter, or generic command runner as such,
-/// which must NEVER be saved as an "always run outside the sandbox" rule (C2).
+fn is_blocked_outside_program(name: &str) -> bool {
+    RUNNERS.contains(&name)
+        || EXTRA_OUTSIDE_BLOCKED_RUNNERS.contains(&name)
+        || name
+            .strip_prefix("python")
+            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '.'))
+}
+
+/// Whether a command prefix names a shell, interpreter, generic command runner, runner subcommand,
+/// or bare subcommand tool, which must NEVER be saved as an "always run outside the sandbox" rule
+/// (C2).
 pub fn is_shell_or_interpreter_prefix(prefix: &str) -> bool {
     let Some(words) = split_strict(prefix) else { return true };
     let Some(program) = words.first() else { return true };
     let name = program_name(program);
-    RUNNERS.contains(&name.as_str()) || EXTRA_OUTSIDE_BLOCKED_RUNNERS.contains(&name.as_str())
+    if is_blocked_outside_program(&name) {
+        return true;
+    }
+    if WITH_COMMANDS.contains(&name.as_str()) {
+        let Some(sub) = words.get(1) else { return true };
+        if !is_subcommand(sub)
+            || RUNNER_SUBCOMMANDS.iter().any(|(p, s)| *p == name && *s == sub.to_ascii_lowercase())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Programs whose subcommands execute arbitrary code/programs: saved ONLY as exact full commands
@@ -885,9 +905,38 @@ impl Rules {
         let Some(commands) = &checked.commands else { return false };
         !commands.is_empty()
             && commands.iter().all(|words| {
-                !words.first().is_none_or(|p| is_shell_or_interpreter_prefix(p))
+                outside_prefix_of(words).is_some()
                     && self.outside_commands.iter().any(|prefix| starts_with(shell, words, prefix))
             })
+    }
+
+    /// Validated command prefix words for an outside-sandbox command (session or persistent rule).
+    /// Returns `None` for dangerous commands, compound commands, unparseable scripts, shells,
+    /// interpreters, runner subcommands (`cargo run`, `uv run`, `docker exec`, ...), or bare
+    /// subcommand tools (`git`, `cargo`).
+    pub(crate) fn outside_prefix_words(shell: Shell, script: &str) -> Option<Vec<String>> {
+        let checked = command_safety::check(shell, script);
+        let commands = checked.commands.filter(|c| !checked.dangerous && c.len() == 1)?;
+        let prefix = outside_prefix_of(&commands[0])?;
+        let joined = join(&prefix);
+        (!is_shell_or_interpreter_prefix(&joined)).then_some(prefix)
+    }
+
+    /// Whether a single outside-sandbox command matches a validated session prefix without being
+    /// dangerous, compound, or invoking a blocked shell/interpreter/runner subcommand.
+    pub(crate) fn matches_outside_prefix_command(shell: Shell, script: &str, prefix: &[String]) -> bool {
+        if prefix.is_empty() {
+            return false;
+        }
+        let checked = command_safety::check(shell, script);
+        if checked.dangerous {
+            return false;
+        }
+        let Some(commands) = checked.commands.filter(|c| c.len() == 1) else {
+            return false;
+        };
+        let words = &commands[0];
+        outside_prefix_of(words).is_some() && starts_with(shell, words, prefix)
     }
 
     /// Why a call must still ask the user, even with "Allow all tools in this folder" or a broad
@@ -1311,22 +1360,14 @@ impl Rules {
 
     /// What "Always run outside the sandbox" would save from a refusal card: exactly one
     /// non-shell, non-interpreter command prefix (e.g. `windows-ci`, `linux-ci`, `cargo test`).
-    /// Empty for dangerous commands, compound pipelines, shells, or interpreters (C2).
+    /// Empty for dangerous commands, compound pipelines, shells, interpreters, or runner
+    /// subcommands (C2).
     pub fn would_save_outside(shell: Shell, input: &Value) -> Vec<String> {
         if !bash::outside(input) {
             return Vec::new();
         }
         let Some(script) = input["command"].as_str() else { return Vec::new() };
-        let checked = command_safety::check(shell, script);
-        let Some(commands) = checked.commands.filter(|c| !checked.dangerous && c.len() == 1) else {
-            return Vec::new();
-        };
-        let words = &commands[0];
-        if words.first().is_none_or(|p| is_shell_or_interpreter_prefix(p)) {
-            return Vec::new();
-        }
-        let prefix = join(&outside_prefix_of(words));
-        if is_shell_or_interpreter_prefix(&prefix) { Vec::new() } else { vec![prefix] }
+        Self::outside_prefix_words(shell, script).map(|p| vec![join(&p)]).unwrap_or_default()
     }
 
     /// What "Always" would save for this call: command patterns with explicit [`CommandMatch`]
@@ -1434,16 +1475,22 @@ const WITH_COMMANDS: &[&str] = &[
 /// - Known safe single-word tools (`SAFE_ONE_WORD`) and built-in PowerShell cmdlets keep `[prog]`
 ///   (`CommandMatch::Prefix`).
 /// - Everything UNKNOWN is ONLY saved as an exact full command (`CommandMatch::Exact`).
-fn outside_prefix_of(words: &[String]) -> Vec<String> {
-    let program = program_name(&words[0]);
-    if WITH_COMMANDS.contains(&program.as_str()) {
-        return match words.get(1) {
-            Some(sub) if is_subcommand(sub) => words[..2].to_vec(),
-            Some(_) => words.to_vec(),
-            None => words.to_vec(),
-        };
+fn outside_prefix_of(words: &[String]) -> Option<Vec<String>> {
+    let first = words.first()?;
+    let program = program_name(first);
+    if is_blocked_outside_program(&program) {
+        return None;
     }
-    words[..1].to_vec()
+    if WITH_COMMANDS.contains(&program.as_str()) {
+        let sub = words.get(1)?;
+        if !is_subcommand(sub)
+            || RUNNER_SUBCOMMANDS.iter().any(|(p, s)| *p == program && *s == sub.to_ascii_lowercase())
+        {
+            return None;
+        }
+        return Some(words[..2].to_vec());
+    }
+    Some(words[..1].to_vec())
 }
 
 fn prefix_of_kind(words: &[String]) -> (Vec<String>, CommandMatch) {
@@ -2140,23 +2187,42 @@ mod tests {
         let win_ci = json!({"command": "windows-ci --wait test -p claude-switch-agent", "outside_sandbox": true});
         let lin_ci = json!({"command": "linux-ci --wait test -p claude-switch-agent", "outside_sandbox": true});
 
-        // Refusal card proposes one prefix for non-shell tools.
+        // Refusal card proposes one prefix for non-shell tools and safe subcommand tools.
         assert_eq!(Rules::would_save_outside(shell, &win_ci), vec!["windows-ci"]);
         assert_eq!(Rules::would_save_outside(shell, &lin_ci), vec!["linux-ci"]);
+        assert_eq!(
+            Rules::would_save_outside(shell, &json!({"command": "cargo test -p core", "outside_sandbox": true})),
+            vec!["cargo test"]
+        );
+        assert_eq!(
+            Rules::would_save_outside(shell, &json!({"command": "git push origin feat", "outside_sandbox": true})),
+            vec!["git push"]
+        );
 
-        // Shells, interpreters, and compound commands NEVER get an outside-sandbox prefix.
+        // Shells, interpreters, runner subcommands, bare subcommand tools, and compound commands
+        // NEVER get an outside-sandbox prefix.
         for blocked in [
             "powershell -Command echo hi",
             "pwsh -Command echo hi",
             "cmd /c echo hi",
+            "bash",
             "bash -c 'echo hi'",
             "sh -c 'echo hi'",
             "python script.py",
             "python3 -c 'print(1)'",
+            "python3.11 -c 'print(1)'",
             "node app.js",
+            "node -e 'process.exit(0)'",
             "ruby run.rb",
-            "perl run.pl",
+            "perl -e 'print 1'",
             "wscript a.vbs",
+            "cargo",
+            "cargo run -- arg",
+            "uv run pytest",
+            "docker exec -it box sh",
+            "pnpm dlx cowsay hi",
+            "git",
+            "git -c core.sshCommand=evil status",
             "windows-ci --wait test && linux-ci --wait test",
         ] {
             let input = json!({"command": blocked, "outside_sandbox": true});
@@ -2164,7 +2230,7 @@ mod tests {
         }
 
         // Ordinary allow rules do NOT authorize leaving the Windows sandbox; only the separate
-        // outside-sandbox list does, and add_outside_command refuses shells/interpreters too.
+        // outside-sandbox list does, and add_outside_command refuses shells/interpreters/runners too.
         let mut rules = Rules::new(&["windows-ci".into()], &[], false);
         rules.auto = true;
         #[cfg(windows)]
@@ -2172,9 +2238,18 @@ mod tests {
 
         assert!(!rules.add_outside_command("powershell"));
         assert!(!rules.add_outside_command("python"));
+        assert!(!rules.add_outside_command("python3.11"));
         assert!(!rules.add_outside_command("bash -c"));
+        assert!(!rules.add_outside_command("cargo"));
+        assert!(!rules.add_outside_command("cargo run"));
+        assert!(!rules.add_outside_command("uv run"));
+        assert!(!rules.add_outside_command("docker exec"));
+        assert!(!rules.add_outside_command("git -c"));
         assert!(rules.add_outside_command("windows-ci"));
+        assert!(rules.add_outside_command("cargo test"));
         assert!(rules.allows(&cwd, shell, "Bash", &win_ci));
+        assert!(rules.allows(&cwd, shell, "Bash", &json!({"command": "cargo test --locked", "outside_sandbox": true})));
+        assert!(!rules.allows(&cwd, shell, "Bash", &json!({"command": "cargo run -- foo", "outside_sandbox": true})));
         assert!(!rules.allows(&cwd, shell, "Bash", &lin_ci));
     }
 

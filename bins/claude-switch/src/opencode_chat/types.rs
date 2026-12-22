@@ -531,6 +531,7 @@ pub struct AskKey {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NativeScope {
     Shell,
+    OutsideShell { prefix: String },
     Mcp { server: String, tool: String },
     WebFetch { domain: String },
     WebSearch,

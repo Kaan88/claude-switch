@@ -2601,4 +2601,29 @@ fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
             ("Reject", Hit::Reject),
         ]
     );
+
+    let outside_shell = PermissionAsk {
+        key: AskKey { session: "s1".into(), id: "os1".into(), revision: 1 },
+        subagent: None,
+        native_scope: Some(NativeScope::OutsideShell { prefix: "windows-ci".into() }),
+        action: "bash".into(),
+        resources: vec!["windows-ci --wait test".into()],
+        save: vec!["windows-ci".into()],
+        for_session: true,
+        message: Some("Runs outside the sandbox with network access.".into()),
+        incomplete: false,
+    };
+    let choices = layout::permission_choice_rows(&outside_shell, 440.0, 1.0);
+    assert!(choices.scope_complete);
+    let labels: Vec<(&str, Hit)> = choices.rows.iter().map(|r| (r.label.as_str(), r.hit)).collect();
+    assert_eq!(
+        labels,
+        vec![
+            ("Allow once", Hit::AllowOnce),
+            ("Allow for this session", Hit::AllowForSession),
+            ("Always allow commands starting with windows-ci outside the sandbox", Hit::AlwaysAllow),
+            ("Reject", Hit::Reject),
+        ]
+    );
+    assert_eq!(choices.rows[2].desc, "For this project");
 }

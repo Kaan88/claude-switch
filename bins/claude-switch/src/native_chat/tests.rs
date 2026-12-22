@@ -3005,3 +3005,74 @@ fn outside_folder_edit_card_offers_session_and_always_and_skips_protected_files(
     assert!(pane.port.send(Command::Permission { key: ask3.key, decision: Decision::Reject, message: None }));
     pane.until("idle", |p| p.status.run == RunState::Idle);
 }
+
+#[test]
+fn outside_sandbox_auto_prompt_offers_session_prefix_and_always_outside_and_refuses_shells() {
+    let dir = tempfile_dir("outside-auto-prefix");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("b1", "Bash", json!({"command": "echo one", "outside_sandbox": true}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(
+            &[],
+            &[Call("b2", "Bash", json!({"command": "echo two", "outside_sandbox": true}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(
+            &[],
+            &[Call("b3", "Bash", json!({"command": "bash -c 'echo nope'", "outside_sandbox": true}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(
+            &[],
+            &[Call("b4", "Bash", json!({"command": "whoami", "outside_sandbox": true}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(
+            &[],
+            &[Call("b5", "Bash", json!({"command": "whoami /user", "outside_sandbox": true}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let mut pane = open(&model, &dir);
+    {
+        let inner = pane.port.inner.lock().unwrap();
+        let mut rules = inner.session.rules().write().unwrap();
+        rules.auto = true;
+        rules.auto_network = true;
+    }
+    pane.send(1, "m1", "Run outside");
+    pane.until("b1 asks", |p| !p.status.asks.is_empty());
+    let Ask::Permission(ask1) = pane.status.asks[0].clone() else { panic!() };
+    assert_eq!(ask1.key.id, "b1");
+    assert_eq!(ask1.native_scope, Some(NativeScope::OutsideShell { prefix: "echo".into() }));
+    assert!(ask1.for_session);
+    assert_eq!(ask1.save, vec!["echo"]);
+
+    // "Allow for this session" covers `echo two` (different command text, same prefix) without asking!
+    assert!(pane.port.send(Command::Permission { key: ask1.key, decision: Decision::ForSession, message: None }));
+    pane.until("b3 asks (b2 ran via session prefix)", |p| {
+        p.status.asks.iter().any(|a| matches!(a, Ask::Permission(card) if card.key.id == "b3"))
+    });
+    let Ask::Permission(ask3) = pane.status.asks[0].clone() else { panic!() };
+    assert_eq!(ask3.native_scope, None, "bash -c must not offer an outside prefix rule");
+    assert!(ask3.save.is_empty(), "bash -c must have empty save list");
+
+    // Reject b3 so b4 runs and asks with OutsideShell { prefix: "whoami" }.
+    assert!(pane.port.send(Command::Permission { key: ask3.key, decision: Decision::Reject, message: None }));
+    pane.until("b4 asks", |p| p.status.asks.iter().any(|a| matches!(a, Ask::Permission(card) if card.key.id == "b4")));
+    let Ask::Permission(ask4) = pane.status.asks[0].clone() else { panic!() };
+    assert_eq!(ask4.native_scope, Some(NativeScope::OutsideShell { prefix: "whoami".into() }));
+    assert_eq!(ask4.save, vec!["whoami"]);
+
+    // "Always allow commands starting with whoami outside the sandbox" saves into always_outside
+    // (not ordinary always) and lets b5 (`whoami /user`) run without asking.
+    assert!(pane.port.send(Command::Permission { key: ask4.key, decision: Decision::Always, message: None }));
+    pane.until("idle after b5 ran via always_outside", |p| p.status.run == RunState::Idle);
+    let inner = pane.port.inner.lock().unwrap();
+    assert!(inner.meter.always.lock().unwrap().is_empty());
+    assert_eq!(*inner.meter.always_outside.lock().unwrap(), vec!["whoami".to_owned()]);
+}

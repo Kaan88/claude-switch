@@ -397,6 +397,20 @@ pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: 
                     String::new(),
                 );
             }
+            NativeScope::OutsideShell { prefix } => {
+                let (label, desc, complete) = if prefix.len() <= 24 {
+                    (
+                        format!("Always allow commands starting with {} outside the sandbox", escape_visible(prefix)),
+                        "For this project".into(),
+                        true,
+                    )
+                } else {
+                    let (scope, complete) = save_scope_text(&perm.save, text_w, scale);
+                    ("Always allow commands outside the sandbox".into(), scope, complete)
+                };
+                scope_complete = complete;
+                push(&mut rows, Hit::AlwaysAllow, FocusTarget::AlwaysAllow, label, desc);
+            }
             NativeScope::Mcp { server, tool } => {
                 let server = scope_literal(server);
                 let tool = scope_literal(tool);

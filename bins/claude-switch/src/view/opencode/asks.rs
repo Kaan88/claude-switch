@@ -1644,7 +1644,13 @@ impl Asks {
                     }
                     if !perm.save.is_empty() {
                         stops.push(FocusTarget::AlwaysAllow);
-                        if perm.native_scope.is_some() {
+                        if matches!(
+                            perm.native_scope,
+                            Some(
+                                crate::opencode_chat::types::NativeScope::Shell
+                                    | crate::opencode_chat::types::NativeScope::Mcp { .. }
+                            )
+                        ) {
                             stops.push(FocusTarget::AlwaysWide);
                         }
                     }
