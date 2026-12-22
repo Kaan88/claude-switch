@@ -252,6 +252,9 @@ fn ten_dense_files_in_pieces_with_zero_usage_on_a_32k_window() {
     }
 }
 
+/// Long enough that an error keeps the words the provider used (`probe::redact`).
+const KEY: &str = "sk-test-key-0123";
+
 fn full() -> fake::Reply {
     fake::error(
         true,
@@ -1882,7 +1885,7 @@ fn overflow_lowers_claimed_million_window_splits_only_refused_range_and_retries_
         fake::anthropic_turn(&["recovered"], &[], Tokens { input: 12_000, output: 100, ..Default::default() }),
     ]);
     let (tx, rx) = mpsc::channel();
-    let mut c = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet[1m]");
+    let mut c = Config::new(Format::Anthropic, &model.url, Secret::new(KEY), "sonnet[1m]");
     c.cwd = dir.0.clone();
     c.context_window = Some(1_000_000);
     c.compaction = Some(Policy::local(claude_switch_core::compact::Preferences {
@@ -1953,7 +1956,7 @@ fn non_anthropic_context_refusal_wording_triggers_lower_compact_and_retry() {
         fake::openai_turn(&["recovered-openai"], &[], Some(Tokens { input: 9_000, output: 20, ..Default::default() })),
     ]);
     let (tx, rx) = mpsc::channel();
-    let mut c = Config::new(Format::OpenAi, &model.url, Secret::new("k"), "gpt-test");
+    let mut c = Config::new(Format::OpenAi, &model.url, Secret::new(KEY), "gpt-test");
     c.cwd = dir.0.clone();
     c.context_window = Some(1_000_000);
     c.compaction = Some(counted(Default::default()));
@@ -1972,6 +1975,34 @@ fn non_anthropic_context_refusal_wording_triggers_lower_compact_and_retry() {
     let lowered = s.effective_window().expect("effective window lowered");
     assert!((1_024..=128_000).contains(&lowered), "lowered={lowered}");
     assert!(events.iter().any(|e| matches!(e, Event::ContextWindowLowered { window, .. } if *window == lowered)));
+}
+
+/// A gateway's limit on the bytes of a request comes back as HTTP 413. It gets one summary and one
+/// retry, but says nothing about the model's window.
+#[test]
+fn a_request_too_large_answer_compacts_and_retries_but_keeps_the_window() {
+    let dir = Dir::new("http-413");
+    let model = FakeModel::start(vec![
+        step(1, 25_000),
+        fake::error(true, 413, "request_too_large", "Request exceeds the maximum size"),
+        fake::anthropic_turn(&["recovered"], &[], Tokens { input: 9_000, output: 20, ..Default::default() }),
+    ]);
+    let (tx, rx) = mpsc::channel();
+    let mut c = Config::new(Format::Anthropic, &model.url, Secret::new(KEY), "sonnet");
+    c.cwd = dir.0.clone();
+    c.context_window = Some(200_000);
+    let summaries = Arc::new(AtomicUsize::new(0));
+    c.compaction = Some(counted(summaries.clone()));
+    let wake = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    let s = Session::open_file("http-413", c, &dir.0.join("http-413.jsonl"), wake).unwrap();
+    s.send("go");
+    let events = idle(&s, &rx);
+    assert!(matches!(events.last(), Some(Event::Idle(End::Done))), "{events:?}");
+    assert_eq!((summaries.load(Ordering::SeqCst), model.model_requests().len()), (1, 3));
+    assert_eq!(s.effective_window(), Some(200_000));
+    assert!(!events.iter().any(|e| matches!(e, Event::ContextWindowLowered { .. })), "{events:?}");
 }
 
 #[test]
@@ -2254,7 +2285,7 @@ fn a_learned_window_outlasts_the_same_settings_and_the_client_follows_a_new_one(
     let done = |text: &str| fake::anthropic_turn(&[text], &[], Tokens { input: 900, output: 20, ..Default::default() });
     let model = FakeModel::start(vec![step(1, 180_000), full(), done("recovered"), done("small")]);
     let (tx, rx) = mpsc::channel();
-    let mut c = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    let mut c = Config::new(Format::Anthropic, &model.url, Secret::new(KEY), "sonnet");
     c.cwd = dir.0.clone();
     c.context_window = Some(1_000_000);
     c.compaction = Some(counted(Default::default()));

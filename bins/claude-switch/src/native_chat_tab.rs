@@ -5375,6 +5375,11 @@ impl AppState {
         self.apply_native_window_edits(now);
         self.native_lives.retain(|id, _| self.tabs.get(*id).is_some_and(|t| t.native.is_some()));
         self.record_lowered_windows();
+        for live in self.native_lives.values() {
+            if live.meter.goal.lock().unwrap().as_mut().is_some_and(|goal| goal.end_hold(now)) {
+                self.opencode_chat_wake()();
+            }
+        }
         // Mirror each live native session's exact history path and written status onto its Tab
         // so saved-tab snapshots always know whether the file existed (Blocker 3, Blocker 4).
         for (&id, live) in &self.native_lives {
@@ -5542,7 +5547,8 @@ impl AppState {
         }
     }
 
-    /// When a native tab waiting for its cache to go cold reaches it, so the window wakes then.
+    /// When a native tab waiting for its cache to go cold reaches it, or a goal has waited long
+    /// enough for running work, so the window wakes then.
     pub(crate) fn native_cold_deadline(&self) -> Option<Instant> {
         self.native_lives
             .values()
@@ -5550,7 +5556,8 @@ impl AppState {
                 let limit_deadline = (!l.meter.is_suspended() && !l.writing() && l.meter.idle.load(Ordering::Relaxed))
                     .then(|| l.meter.limit.lock().unwrap().deadline)
                     .flatten();
-                l.cold_at.into_iter().chain(limit_deadline).min()
+                let goal_deadline = l.meter.goal.lock().unwrap().as_ref().and_then(|goal| goal.hold_until());
+                l.cold_at.into_iter().chain(limit_deadline).chain(goal_deadline).min()
             })
             .chain(self.native_window_edit_deadline())
             .min()

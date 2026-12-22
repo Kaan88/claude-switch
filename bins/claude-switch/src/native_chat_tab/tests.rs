@@ -3541,6 +3541,39 @@ fn prompt_too_long_refusal_remembers_lower_window_for_endpoint_and_model_and_not
 }
 
 #[test]
+fn a_request_too_large_answer_saves_no_lower_window() {
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("g1", "Glob", serde_json::json!({"pattern":"*.none"}))],
+            Tokens { input: 25_000, output: 50, ..Default::default() },
+        ),
+        fake::error(true, 413, "request_too_large", "Request exceeds the maximum size"),
+        fake::anthropic_turn(
+            &[r#"{"goal":"keep going","stands":"step 1 done","findings":"path=a.rs"}"#],
+            &[],
+            Tokens { input: 5_000, output: 100, ..Default::default() },
+        ),
+        fake::anthropic_turn(&["All done."], &[], Tokens { input: 8_000, output: 40, ..Default::default() }),
+    ]);
+    let mut ep = endpoint(&model.url);
+    ep.models[0].context_window = Some(200_000);
+    ep.models[0].manual_window = false;
+    let (mut st, id, _) = tab_with_endpoint("http-413", ep);
+    st.native_session(id).unwrap().send("Look at the screenshot.");
+    wait(&mut st, "summary and retry", |st| {
+        st.drain_opencode_chats(Instant::now());
+        st.check_native_points(Instant::now());
+        !st.native_session(id).unwrap().is_running() && model.model_requests().len() >= 4
+    });
+    st.drain_opencode_chats(Instant::now());
+    st.check_native_points(Instant::now());
+    let ep = &st.config.native_agent.endpoints[0];
+    assert_eq!(st.config.native_agent.learned_window(ep, &ep.models[0].id), None);
+    assert_eq!(st.native_session(id).unwrap().effective_window(), Some(200_000));
+}
+
+#[test]
 fn native_goal_asks_for_status_line_and_waits_quietly_without_spending_calls() {
     let model = FakeModel::start(vec![
         // Round 1: model says it is waiting on external work -> must stay quiet (0 review calls).
@@ -3598,16 +3631,20 @@ fn native_goal_asks_for_status_line_and_waits_quietly_without_spending_calls() {
 #[test]
 fn native_goal_stays_quiet_while_background_shell_runs_and_handles_blocked_without_review() {
     // Part A: background shell running holds the goal without spending review/continuation calls
-    // and without counting as "no concrete progress".
+    // and without counting as "no concrete progress", once the answer says that it waits.
     let sleep_cmd = if cfg!(windows) { "ping -n 4 127.0.0.1" } else { "sleep 1.5" };
     let model = FakeModel::start(vec![
-        // Round 1 starts a background shell and answers without any GOAL STATUS line.
+        // Round 1 starts a background shell and waits for it.
         fake::anthropic_turn(
             &[],
             &[fake::Call("sh1", "Bash", serde_json::json!({"command": sleep_cmd, "run_in_background": true}))],
             Tokens::default(),
         ),
-        fake::anthropic_turn(&["Command launched in background."], &[], Tokens::default()),
+        fake::anthropic_turn(
+            &["Command launched in background.\n\nGOAL STATUS: WAITING - the command"],
+            &[],
+            Tokens::default(),
+        ),
         // After the background shell finishes, the wake turn reports blocked -> pauses without review.
         fake::anthropic_turn(
             &["Saw the output, need user input.\n\nGOAL STATUS: BLOCKED - missing key"],
@@ -4510,6 +4547,59 @@ fn native_goal_ignores_preexisting_background_server_and_completes() {
         st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().native_goal.clone();
     assert!(goal_bar.as_ref().is_some_and(|g| g.title.contains("Met")), "{goal_bar:?}");
     st.close_tab_now(id);
+}
+
+/// The goal's own server never ends: it holds the goal only while the answer says that it waits,
+/// and then not longer than [`HOLD`](crate::native_chat::goal::HOLD).
+#[test]
+fn native_goal_is_reviewed_while_a_server_it_started_runs() {
+    let long_cmd = if cfg!(windows) { "ping -n 60 127.0.0.1" } else { "sleep 60" };
+    for waits in [false, true] {
+        let said = if waits { "Server started.\n\nGOAL STATUS: WAITING - the server" } else { "Server started." };
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(
+                &[],
+                &[fake::Call("srv1", "Bash", serde_json::json!({"command": long_cmd, "run_in_background": true}))],
+                Tokens::default(),
+            ),
+            fake::anthropic_turn(&[said], &[], Tokens::default()),
+            fake::anthropic_turn(
+                &[r#"{"verdict":"met","reason":"page works","changed":true}"#],
+                &[],
+                Tokens::default(),
+            ),
+        ]);
+        let (mut st, id, _) = tab_with_endpoint(&format!("goal-own-server-{waits}"), endpoint(&model.url));
+        st.set_native_mode(id, NativeMode::Ask);
+        st.native_session(id).unwrap().history_file().unwrap().set_title("Own server").unwrap();
+        st.native_lives[&id].meter.prompt_suggestions.store(false, Ordering::Relaxed);
+        st.set_goal(Instant::now(), id, "Check the page in the browser");
+        wait(&mut st, "server ask", |st| {
+            st.drain_opencode_chats(Instant::now());
+            st.native_session(id).unwrap().is_asking()
+        });
+        st.native_session(id).unwrap().answer("srv1", claude_switch_agent::Answer::Once);
+        if waits {
+            wait(&mut st, "the goal waits", |st| {
+                st.drain_opencode_chats(Instant::now());
+                st.native_cold_deadline().is_some()
+            });
+            let due = st.native_cold_deadline().unwrap();
+            st.check_native_points(due - Duration::from_secs(1));
+            st.drain_opencode_chats(Instant::now());
+            assert_eq!(model.model_requests().len(), 2, "quiet until the hold is over");
+            st.check_native_points(due);
+            assert_ne!(st.native_cold_deadline(), Some(due), "a time that is over must not wake the window again");
+        }
+        wait(&mut st, "the review", |st| {
+            st.drain_opencode_chats(Instant::now());
+            !st.native_goal_active(id)
+        });
+        assert!(st.native_session(id).unwrap().shells().iter().any(|s| s.ended.is_none()), "the server still runs");
+        assert_eq!(model.model_requests().len(), 3);
+        assert_eq!(st.native_goal_note(id).as_deref(), Some("Met"));
+        st.close_tab_now(id);
+    }
 }
 
 #[test]

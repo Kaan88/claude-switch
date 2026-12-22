@@ -1,10 +1,11 @@
 //! One bounded run of a native goal. A review belongs to one goal and one
 //! conversation version. Dropping it (pause, edit, Stop) discards late replies.
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
 use super::{Inner, ShownKind, Wake};
 use claude_switch_agent::{Config, Session};
-use claude_switch_core::goal::{STATUS_INSTRUCTION, Signal};
+use claude_switch_core::goal::{BACKGROUND_NUDGE_FIRST, STATUS_INSTRUCTION, Signal};
 use mdshared_app::job::Job;
 use serde_json::json;
 
@@ -64,6 +65,10 @@ fn evidence(text: &str, max: usize) -> String {
     text.chars().take(head).chain(marker.chars()).chain(text.chars().skip(n - (keep - head))).collect()
 }
 
+/// How long `GOAL STATUS: WAITING` holds a goal for work that still runs, as in Claude Code tabs.
+/// Then one review follows and that work counts as there before: a server never ends.
+pub(crate) const HOLD: Duration = BACKGROUND_NUDGE_FIRST;
+
 /// Snapshot of background work relevant to an active native goal.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct BackgroundWork {
@@ -80,8 +85,9 @@ struct BackgroundWork {
 enum Waiting {
     /// Quiet while specific tracked goal work IDs run (or a permitted wake turn is about to deliver
     /// their result). Remembers the conversation version of the answer that started the wait so
-    /// completion releases it once without re-parsing an old `GOAL STATUS: WAITING` line.
-    Work { reason: Option<String>, ids: BTreeSet<String>, answer_version: u64 },
+    /// completion releases it once without re-parsing an old `GOAL STATUS: WAITING` line. Work that
+    /// still runs holds it `until` then ([`HOLD`]), `None` once that time is over.
+    Work { reason: Option<String>, ids: BTreeSet<String>, answer_version: u64, until: Option<Instant> },
     /// Quiet because the model ended its reply with `GOAL STATUS: WAITING - <reason>` with no
     /// tracked work running; wakes when a new turn finishes.
     Signal { reason: String, answer_version: u64 },
@@ -103,8 +109,8 @@ pub(crate) struct Goal {
     /// Conversation version whose review was already started or completed (prevents duplicate
     /// review calls across a model switch).
     reviewed_version: Option<u64>,
-    /// Pre-existing long-running background shell IDs that were already running before this goal
-    /// started, so unrelated servers do not suppress review.
+    /// Long-running background shell IDs that do not hold this goal: those already running before
+    /// it started, and those it has waited for long enough.
     baseline_ids: BTreeSet<String>,
     /// Conversation version whose `GOAL STATUS: WAITING` line was already consumed when its waited
     /// work finished without a wake turn.
@@ -250,6 +256,22 @@ impl Goal {
         }
     }
 
+    /// When the hold on running work ends, so that the window wakes then.
+    pub fn hold_until(&self) -> Option<Instant> {
+        match &self.waiting {
+            Some(Waiting::Work { until, .. }) if self.active => *until,
+            _ => None,
+        }
+    }
+
+    /// Ends the hold whose time is over; the next [`Goal::advance`] reviews. True when it did.
+    pub fn end_hold(&mut self, now: Instant) -> bool {
+        match &mut self.waiting {
+            Some(Waiting::Work { until, .. }) => until.take_if(|at| *at <= now).is_some(),
+            _ => false,
+        }
+    }
+
     pub fn exhausted(&self) -> bool {
         self.needs_budget
     }
@@ -349,13 +371,14 @@ impl Goal {
             bg.running_ids.iter().filter(|id| !self.baseline_ids.contains(*id)).cloned().collect();
 
         match &self.waiting {
-            Some(Waiting::Work { ids, answer_version, .. }) => {
+            Some(Waiting::Work { ids, answer_version, until, .. }) => {
                 let still_running = ids.iter().any(|id| bg.running_ids.contains(id));
-                if still_running || bg.wake_pending {
+                if (still_running && until.is_some()) || bg.wake_pending {
                     return false;
                 }
-                // Every waited dependency finished and no permitted wake turn owns continuation:
-                // release the wait once and mark this answer's WAITING signal consumed so it never
+                self.baseline_ids.extend(ids.intersection(&bg.running_ids).cloned());
+                // Every waited dependency finished or was waited for long enough, and no permitted
+                // wake turn owns continuation: release the wait once and mark this answer's WAITING signal consumed so it never
                 // re-enters Waiting::Signal and hangs forever.
                 self.consumed_waiting_version = Some(*answer_version);
                 self.waiting = None;
@@ -363,7 +386,11 @@ impl Goal {
             }
             Some(Waiting::Signal { answer_version, .. }) => {
                 if *answer_version == version {
-                    return false;
+                    if !bg.unwoken_news {
+                        return false;
+                    }
+                    // Work ended since then, and no turn will come to say so.
+                    self.consumed_waiting_version = Some(version);
                 }
                 self.waiting = None;
                 self.due = true;
@@ -378,13 +405,17 @@ impl Goal {
                 return false;
             }
             let waiting_consumed = self.consumed_waiting_version == Some(version);
-            // An explicit MET signal is never suppressed by unrelated background servers.
-            if !matches!(signal, Some(Signal::Met)) && (!goal_work.is_empty() || bg.wake_pending) {
-                let reason = match signal {
-                    Some(Signal::Waiting(reason)) if !waiting_consumed => Some(reason),
-                    _ => None,
-                };
-                self.waiting = Some(Waiting::Work { reason, ids: goal_work, answer_version: version });
+            // Work that runs holds the goal only when the answer says that it waits: it can be a
+            // server the goal started, which never ends. An explicit MET is never held.
+            let reason = match &signal {
+                Some(Signal::Waiting(reason)) if !waiting_consumed => Some(reason.clone()),
+                _ => None,
+            };
+            if !matches!(signal, Some(Signal::Met)) && (bg.wake_pending || (reason.is_some() && !goal_work.is_empty()))
+            {
+                let ids = if reason.is_some() { goal_work } else { BTreeSet::new() };
+                let until = Some(Instant::now() + HOLD);
+                self.waiting = Some(Waiting::Work { reason, ids, answer_version: version, until });
                 self.due = false;
                 return false;
             }

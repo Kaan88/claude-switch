@@ -26,54 +26,7 @@ pub(crate) fn message_error_text(m: &Message) -> String {
 /// and rate-limit failures are explicitly excluded so they never lower a model's context window.
 pub(crate) fn is_context_too_long_text(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    if lower.is_empty() {
-        return false;
-    }
-    const EXCLUDE: &[&str] = &[
-        // Rate limits, quotas and billing
-        "rate limit",
-        "rate_limit",
-        "tokens per minute",
-        "requests per minute",
-        "per minute",
-        "tpm",
-        "rpm",
-        "quota",
-        "insufficient_quota",
-        "billing",
-        "credit balance",
-        "too many requests",
-        "status 429",
-        "http 429",
-        "error 429",
-        // HTTP / transport body-size and media-size limits (never context window exhaustion)
-        "payload too large",
-        "request entity too large",
-        "content too large",
-        "body too large",
-        "request body",
-        "entity too large",
-        "status 413",
-        "http 413",
-        "error 413",
-        "413 ",
-        "max_image_size",
-        "image exceeds",
-        "image too large",
-        "file too large",
-        "exceeds maximum size",
-        "size limit",
-        "mb limit",
-        "bytes",
-        // Output / completion token limits (not context-window length)
-        "max_tokens",
-        "max_output_tokens",
-        "max_completion_tokens",
-        "output token",
-        "output length",
-        "completion token",
-    ];
-    if EXCLUDE.iter().any(|p| lower.contains(p)) {
+    if lower.is_empty() || is_another_limit(&lower) {
         return false;
     }
     const PHRASES: &[&str] = &[
@@ -127,8 +80,80 @@ pub(crate) fn is_context_too_long_text(text: &str) -> bool {
             .any(|p| lower.contains(p))
 }
 
+/// Whether a refusal (lower case) names a limit that is not the model's context window.
+fn is_another_limit(lower: &str) -> bool {
+    const EXCLUDE: &[&str] = &[
+        // Rate limits, quotas and billing
+        "rate limit",
+        "rate_limit",
+        "tokens per minute",
+        "requests per minute",
+        "per minute",
+        "tpm",
+        "rpm",
+        "quota",
+        "insufficient_quota",
+        "billing",
+        "credit balance",
+        "too many requests",
+        "status 429",
+        "http 429",
+        "error 429",
+        // HTTP / transport body-size and media-size limits (never context window exhaustion)
+        "payload too large",
+        "request entity too large",
+        "content too large",
+        "body too large",
+        "request body",
+        "entity too large",
+        "status 413",
+        "http 413",
+        "error 413",
+        "413 ",
+        "max_image_size",
+        "image exceeds",
+        "image too large",
+        "file too large",
+        "exceeds maximum size",
+        "size limit",
+        "mb limit",
+        "bytes",
+        // Output / completion token limits (not context-window length)
+        "max_tokens",
+        "max_output_tokens",
+        "max_completion_tokens",
+        "output token",
+        "output length",
+        "completion token",
+    ];
+    EXCLUDE.iter().any(|p| lower.contains(p))
+}
+
+/// Whether the request is worth a summary and one more try.
 pub(crate) fn is_context_too_long(kind: Option<MessageErrorKind>, text: &str) -> bool {
     kind == Some(MessageErrorKind::ContextLengthExceeded) || is_context_too_long_text(text)
+}
+
+/// What the provider said, without the words oi-kit puts around every error of the kind
+/// `ContextLengthExceeded` (`Message::from_provider_error`).
+fn provider_words(text: &str) -> &str {
+    let text = text.trim();
+    let text = text.strip_suffix("The conversation is too long for the model's context window.").unwrap_or(text);
+    text.strip_prefix("Context length exceeded:").unwrap_or(text).trim()
+}
+
+/// Whether the refusal says something about the model's context window, so that a lower one may be
+/// remembered. The kind alone does not: oi-kit gives it to every HTTP 413, also to a gateway's
+/// limit on the bytes of a request.
+pub(crate) fn names_context_window(kind: Option<MessageErrorKind>, text: &str) -> bool {
+    let own = provider_words(text);
+    if is_context_too_long_text(own) {
+        return true;
+    }
+    let lower = own.to_ascii_lowercase();
+    kind == Some(MessageErrorKind::ContextLengthExceeded)
+        && !is_another_limit(&lower)
+        && ["context", "prompt length", "prompt token", "input length", "input token"].iter().any(|w| lower.contains(w))
 }
 
 pub(crate) fn is_provider_context_too_long(err: &ProviderError) -> bool {
@@ -229,6 +254,28 @@ mod tests {
             assert_eq!(reported_context_limit(msg), None, "must not parse limit from: {msg}");
         }
         assert_eq!(reported_context_limit("prompt is too long; gateway limit is 4096"), None);
+    }
+
+    /// The words oi-kit adds to the error speak of the context window whatever the provider said.
+    #[test]
+    fn only_the_providers_own_words_name_the_context_window() {
+        let named = |details: &str| {
+            let m = Message::from_provider_error(&ProviderError::ContextLengthExceeded(details.into()));
+            assert!(is_context_too_long(m.error_kind(), &message_error_text(&m)), "summary and retry: {details}");
+            names_context_window(m.error_kind(), &message_error_text(&m))
+        };
+        for size in
+            ["", "Request exceeds the maximum size", "413 Request Entity Too Large", "Request is too big (id 7)"]
+        {
+            assert!(!named(size), "a limit on the request's bytes: {size:?}");
+        }
+        for window in [
+            "prompt is too long: 215000 tokens > 200000 maximum",
+            "Responses API error: {\"code\":\"context_length_exceeded\"}",
+            "the request exceeds the available context size, try increasing it",
+        ] {
+            assert!(named(window), "the model's window: {window}");
+        }
     }
 
     #[test]

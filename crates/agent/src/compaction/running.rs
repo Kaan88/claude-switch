@@ -587,8 +587,10 @@ impl Inference<Loaded, Effect> for Running {
                             self.budget.usage(&u);
                         }
                         let rejected = size.max(sent);
-                        let next = super::overflow::lowered_window(start_window, rejected, &err_text);
-                        let effective = if let Some(applied) = self.lower_window(start_version, next) {
+                        let lowered = super::overflow::names_context_window(m.error_kind(), &err_text)
+                            .then(|| super::overflow::lowered_window(start_window, rejected, &err_text))
+                            .and_then(|next| self.lower_window(start_version, next));
+                        let effective = if let Some(applied) = lowered {
                             self.budget.window_lowered(applied, start_window, start_version);
                             applied
                         } else {
