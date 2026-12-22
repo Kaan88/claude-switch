@@ -32,7 +32,7 @@ fn path(file: &Path, hash: &str) -> PathBuf {
 }
 
 fn visit<E>(rows: &mut [Value], mut picture: impl FnMut(&mut Value) -> Result<(), E>) -> Result<(), E> {
-    for row in rows.iter_mut().filter(|r| r["kind"] == "opencode") {
+    for row in rows.iter_mut().filter(|r| r["kind"] == "opencode" || r["kind"] == "native") {
         let chat = if row["mode"] == "terminal" {
             let Some(parked) = row.get_mut("parkedChat") else { continue };
             parked
@@ -297,5 +297,30 @@ mod tests {
         assert_eq!(draft.full, "compare these");
         assert_eq!(*draft.pictures, [kept]);
         assert!(draft.unavailable, "the draft says that one is missing");
+    }
+
+    #[test]
+    fn pictures_of_a_native_tabs_draft_are_saved_with_it() {
+        use crate::opencode_chat::types::DraftText;
+        use crate::resume_tabs::{decode_with, encode_with, native_of, read_chat};
+        let dir = crate::testing::Scratch::created("native-picture-save");
+        let file = dir.join("tabs.json");
+        let pic = Picture::inline("image/png", vec![7; 64]);
+        let row = json!({"kind": "native", "folder": dir.to_str().unwrap(), "active": true, "mode": "open",
+            "session": "0f8fad5b-d9cb-469f-a165-70867728950e", "endpoint": "Claude", "model": "sonnet"});
+        let mut files = Files::new();
+        let mut entry = native_of(&row, &files).expect("a native row");
+        let mut chat = read_chat(&json!({}), &files);
+        let mut prompt = PromptText::from("what is this?");
+        prompt.pictures = vec![pic.clone()].into();
+        chat.draft = Some(DraftText { prompt, ..Default::default() });
+        entry.opencode_chat = Some(chat);
+        let text = encode_with([entry], &mut files);
+        disk::write(&file, &text, None, &files).unwrap();
+        let (saved, images) = disk::load(&file).unwrap();
+        let rows = decode_with(&saved, &images);
+        let draft = &rows[0].opencode_chat.as_ref().unwrap().draft.as_ref().unwrap().prompt;
+        assert!(!draft.unavailable, "the picture is there after a restart");
+        assert_eq!(*draft.pictures, [pic]);
     }
 }

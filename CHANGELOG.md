@@ -174,6 +174,7 @@
 - ChatGPT sign-in sends the native agent's system prompt in a form eligible for caching, with a fallback for models that refuse it.
 - The native agent's ChatGPT sign-in check compares prompt caching at three sizes and reports the result after sign-out.
 
+- Pictures in an unsent message of a native tab are kept across a restart. They were lost before.
 - One missing or damaged saved picture no longer keeps every tab from being offered at start. The tabs come back with their text, and Switch says that a picture is missing.
 ## 0.1.29 (2026-12-18)
 
