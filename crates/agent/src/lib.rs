@@ -25,6 +25,8 @@ mod machine;
 pub mod mcp;
 mod news;
 pub mod orphans;
+#[doc(hidden)]
+pub mod panics;
 pub mod path_policy;
 pub mod pdf_worker;
 mod pictures;
@@ -51,4 +53,4 @@ pub use approval::REFUSED;
 pub use btw::{SideAnswer, SideCancel, SideRequest};
 pub use config::{Config, Effort, Format, RequestGuard, Secret};
 pub use event::{End, Event, Failure, Usage};
-pub use session::{Answer, KeyLoader, Prompt, Session, Wake, declined_with};
+pub use session::{ANSWER_WITHIN, Answer, AnswerBy, KeyLoader, Prompt, Session, Wake, declined_with, was_unanswered};

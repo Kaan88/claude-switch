@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use oi_kit_provider_types::base::ModelInfo;
+use oi_kit_provider_types::canonical::maybe_get_canonical_model;
 use oi_kit_provider_types::model::ModelConfig;
 use oi_kit_providers::anthropic::{ANTHROPIC_API_VERSION, AnthropicProviderBuilder};
 use oi_kit_providers::api_client::{ApiClient, AuthMethod, DEFAULT_CONNECT_TIMEOUT_SECS, RequestBuilderDecorator};
@@ -183,6 +184,9 @@ pub(crate) fn root(base_url: &str) -> String {
     trimmed.strip_suffix("/v1").unwrap_or(trimmed).to_string()
 }
 
+/// The name of the client of an Anthropic endpoint of the user's own: what oi-kit looks a model up by.
+const ANTHROPIC_GATEWAY: &str = "gateway-anthropic";
+
 /// The provider and the model settings every request of a session is made with.
 pub struct Client {
     pub provider: Arc<dyn Provider>,
@@ -206,7 +210,7 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
     }
     let root = root(&config.base_url);
     let key = config.api_key.expose().to_string();
-    let effort = config.effort.wire();
+    let effort = config.effective_effort();
     let account: Vec<u8> = config.signed.as_ref().map_or_else(Vec::new, |signed| signed.registration.as_ref().to_vec());
     // Without it oi-kit puts a line of text in a picture's place. A model the catalogue does not
     // know gets the picture: the gateway's names often are not there, and its refusal says more
@@ -226,7 +230,12 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             }
             // A path of its own, not oi-kit's default: with the default, model names like gpt-6
             // are sent to the Responses API, and the gateway's Chat Completions route is wanted (D10).
-            model = model.with_merged_request_params(HashMap::from([("reasoning_effort".to_string(), json!(effort))]));
+            if let Some(effort) = effort {
+                model = model.with_merged_request_params(HashMap::from([(
+                    "reasoning_effort".to_string(),
+                    json!(effort.wire()),
+                )]));
+            }
             let inner = OpenAiProviderBuilder::new(guarded(config, client)?)
                 .base_path("chat/completions")
                 .name("gateway-openai")
@@ -244,10 +253,11 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             };
             let client = ApiClient::with_timeout_and_tls(format!("{root}/v1"), auth, READ_TIMEOUT, None)?
                 .with_same_origin_redirects()?;
-            model = model.with_merged_request_params(HashMap::from([
-                ("reasoning_effort".to_string(), json!(effort)),
-                ("store".to_string(), json!(false)),
-            ]));
+            let mut params = HashMap::from([("store".to_string(), json!(false))]);
+            if let Some(effort) = effort {
+                params.insert("reasoning_effort".to_string(), json!(effort.wire()));
+            }
+            model = model.with_merged_request_params(params);
             let identity = responses_identity("responses", config.endpoint_name.as_deref(), &root, &account);
             let inner =
                 OpenAiProviderBuilder::new(guarded(config, client)?).base_path("responses").name(identity).build();
@@ -276,14 +286,25 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             }
             // The effort goes as a declared request parameter: oi-kit sends its own only for models
             // its catalogue knows to reason, and the gateway's ids (`sonnet[1m]`) are often not there.
+            // On Default no effort is named, so the provider applies its own. For a model the
+            // catalogue knows, the formatter asks for thinking as that model takes it. A Claude
+            // name it does not know is the gateway's (`sonnet[1m]`, `opus`), which runs thinking
+            // off when a request names neither, so thinking is asked for. Any other unknown name
+            // is sent nothing: a server may refuse the field.
+            let gateways_own = crate::config::is_claude_model_name(&config.model)
+                && maybe_get_canonical_model(ANTHROPIC_GATEWAY, &config.model).is_none();
+            let field = match effort {
+                Some(effort) => Some(("output_config", json!({ "effort": effort.wire() }))),
+                None => gateways_own.then(|| ("thinking", json!({ "type": "adaptive", "display": "summarized" }))),
+            };
             let mut info = ModelInfo::new(&config.model);
             info.context_limit = config.context_window.map(|w| w as usize);
-            info.request_params = Some(HashMap::from([("output_config".to_string(), json!({ "effort": effort }))]));
+            info.request_params = field.map(|(name, value)| HashMap::from([(name.to_string(), value)]));
             model = model.with_max_tokens(Some(if session.is_some() { answer_limit(config) } else { MIN_MAX_TOKENS }));
             Arc::new(Identified::new(
                 Arc::new(
                     AnthropicProviderBuilder::new(guarded(config, client)?)
-                        .name("gateway-anthropic")
+                        .name(ANTHROPIC_GATEWAY)
                         .custom_models(Some(vec![info]))
                         .build(),
                 ),

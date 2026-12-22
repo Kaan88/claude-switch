@@ -470,7 +470,7 @@ pub struct Signed {
     /// Signed out: no more tokens, refreshes or saves.
     ended: std::sync::atomic::AtomicBool,
     pub(crate) budget: Option<Arc<InputBudget>>,
-    pub(crate) plain_responses: std::sync::Mutex<std::collections::HashSet<String>>,
+    pub(crate) plain_responses: crate::panics::Mutex<std::collections::HashSet<String>>,
 }
 
 const SIGNED_OUT: &str = "Signed out of ChatGPT. Sign in again in Settings › Native agent.";
@@ -559,7 +559,7 @@ impl Signed {
                 let (url, old) = (signed.token_url.clone(), grant.clone());
                 let new = tokio::task::spawn_blocking(move || refresh_blocking(&url, &old))
                     .await
-                    .map_err(|e| e.to_string())??;
+                    .map_err(|_| "The refresh failed")??;
                 if signed.is_ended() {
                     return Err(SIGNED_OUT.into());
                 }
@@ -569,7 +569,7 @@ impl Signed {
             Ok(grant.access.clone())
         })
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|_| "The refresh failed")?
     }
 
     /// Wait for any rotating refresh, then prevent new requests and return the latest grant.

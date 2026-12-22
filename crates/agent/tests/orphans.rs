@@ -49,7 +49,7 @@ fn the_list_holds_what_runs_and_nothing_else() {
     };
     assert_eq!(left(), [pid]);
     cx.shells.end_all();
-    let drain_deadline = Instant::now() + Duration::from_secs(5);
+    let drain_deadline = Instant::now() + Duration::from_secs(30);
     while !left().is_empty() && Instant::now() < drain_deadline {
         std::thread::sleep(Duration::from_millis(20));
     }

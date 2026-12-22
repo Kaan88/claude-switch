@@ -2,7 +2,7 @@
 //! call (`crate::rules`); reads run unasked (docs/NATIVE-AGENT-PLAN.md, section 5).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -11,6 +11,7 @@ use oi_kit_provider_types::conversation::Conversation;
 use oi_kit_provider_types::conversation::message::{ActionRequiredData, MessageContent, ToolRequest};
 
 use crate::command_safety::Shell;
+use crate::panics::{Held as _, Mutex};
 use crate::store::Loaded;
 use crate::tools::{ASKING, bash};
 
@@ -27,9 +28,13 @@ pub struct Policy {
     pub quiet: Vec<String>,
     /// `(server_name, server_fingerprint)` pairs of MCP servers configured for this session (B20).
     pub servers: Vec<(String, String)>,
-    pub(crate) bash: Arc<Mutex<crate::bash_approval::Approvals>>,
-    /// Where a Write or Edit a rule allowed is noted, so its path is checked again before it writes.
+    pub(crate) bash: Arc<std::sync::Mutex<crate::bash_approval::Approvals>>,
+    /// Where a call a rule allowed is noted (not commands, which have `bash`), so it is checked
+    /// again before it runs: the rules may have changed meanwhile, or a path's links.
     pub folder_calls: Arc<Mutex<HashSet<String>>>,
+    /// The tools' own context, which knows Switch's settings folder: a file tool on it is refused
+    /// here, without a card. Where nobody answers, the call is declined as any other that asks.
+    pub(crate) own: Option<Arc<crate::tools::Context>>,
     /// Cached one-line ask reason per waiting call id, reused by the window without re-analyzing.
     pub reasons: Arc<Mutex<HashMap<String, String>>>,
     /// Nobody is there to ask: what would ask is declined here, in the same step, with this reason,
@@ -40,7 +45,14 @@ pub struct Policy {
 
 impl Policy {
     fn ask(&self, id: &str, name: &str, input: serde_json::Value) -> ApprovalDecision {
-        let Some(unattended) = &self.unattended else { return ApprovalDecision::Ask { prompt: None } };
+        let Some(unattended) = &self.unattended else {
+            let mut approvals = self.bash.held();
+            if approvals.unanswered.contains(&crate::bash_approval::unanswered_key(name, &input)) {
+                approvals.waiting.remove(id);
+                return ApprovalDecision::Deny { reason: crate::session::UNANSWERED_AGAIN.to_owned() };
+            }
+            return ApprovalDecision::Ask { prompt: None };
+        };
         let reason = (unattended.0)(name, &input);
         (self.declined)(Pending { id: id.to_owned(), name: name.to_owned(), input });
         ApprovalDecision::Deny { reason }
@@ -67,11 +79,21 @@ impl ToolApproval<Loaded> for Policy {
         _conversation: &Conversation,
         requests: &[&ToolRequest],
     ) -> Result<Vec<ApprovalDecision>> {
+        if let Some(cx) = &self.own {
+            crate::panics::point(cx.session_id(), "approval");
+        }
         if self.refuse {
             return Ok(requests.iter().map(|_| ApprovalDecision::Deny { reason: REFUSED.to_owned() }).collect());
         }
         let mut decisions = Vec::with_capacity(requests.len());
         for r in requests {
+            if self.unattended.is_none()
+                && let (Some(cx), Ok(call)) = (&self.own, &r.tool_call)
+                && let Some(reason) = cx.refuses_own_folder(&call.name, call.arguments.as_ref())
+            {
+                decisions.push(ApprovalDecision::Deny { reason });
+                continue;
+            }
             let decision = match &r.tool_call {
                 Ok(call) if self.quiet.iter().any(|q| *q == call.name) => ApprovalDecision::Allow,
                 Ok(call) if matches!(call.name.as_ref(), "Read" | "Grep" | "Glob") => {
@@ -116,7 +138,10 @@ impl ToolApproval<Loaded> for Policy {
                                 continue;
                             }
                         };
-                        let mut approvals = self.bash.lock().unwrap();
+                        let mut approvals = self.bash.held();
+                        if let Some(cx) = &self.own {
+                            crate::panics::point(cx.session_id(), "approvals held");
+                        }
                         approvals.ready.remove(&r.id);
                         approvals.waiting.remove(&r.id);
                         if scope.is_outside_in_auto() && approvals.declined_outside.contains(&scope.key()) {
@@ -128,8 +153,14 @@ impl ToolApproval<Loaded> for Policy {
                             });
                             continue;
                         }
-                        if allowed || (rules.auto && self.unattended.is_none() && approvals.is_remembered(&scope)) {
+                        if allowed {
                             approvals.ready.insert(r.id.clone(), crate::bash_approval::Ready::ByRule(scope));
+                            self.set_reason(&r.id, None);
+                            decisions.push(ApprovalDecision::Allow);
+                            continue;
+                        }
+                        if rules.auto && self.unattended.is_none() && approvals.is_remembered(&scope) {
+                            approvals.ready.insert(r.id.clone(), crate::bash_approval::Ready::ByAnswer(scope));
                             self.set_reason(&r.id, None);
                             decisions.push(ApprovalDecision::Allow);
                             continue;
@@ -139,9 +170,7 @@ impl ToolApproval<Loaded> for Policy {
                         }
                     }
                     if allowed {
-                        if call.name == "Write" || call.name == "Edit" {
-                            self.folder_calls.lock().unwrap().insert(r.id.clone());
-                        }
+                        self.folder_calls.lock().unwrap().insert(r.id.clone());
                         self.set_reason(&r.id, None);
                         ApprovalDecision::Allow
                     } else {
@@ -187,12 +216,14 @@ pub fn pending(conversation: &Conversation) -> Vec<Pending> {
         }
     }
     let mut out = Vec::new();
+    let mut seen = HashSet::new();
     for m in messages.iter().filter(|m| !crate::history::inherited(m)) {
         for c in &m.content {
             if let MessageContent::ActionRequired(a) = c
                 && let ActionRequiredData::ToolConfirmation { id, tool_name, arguments, .. } = &a.data
                 && !answered.contains(id)
                 && !responded.contains(id)
+                && seen.insert(id.clone())
             {
                 out.push(Pending {
                     id: id.clone(),
@@ -226,6 +257,7 @@ mod tests {
                 rules: rules.clone(),
                 bash: Arc::default(),
                 folder_calls: Arc::default(),
+                own: None,
                 reasons: Arc::default(),
                 servers: Vec::new(),
                 quiet: Vec::new(),
@@ -280,5 +312,34 @@ mod tests {
             let decisions = check_handle.await.unwrap();
             assert!(matches!(decisions.as_slice(), [ApprovalDecision::Allow]));
         });
+    }
+
+    #[test]
+    fn pending_deduplicates_duplicate_tool_confirmations_for_one_call_id() {
+        use oi_kit_provider_types::conversation::message::Message;
+
+        let args = serde_json::json!({"command": "echo hi"}).as_object().unwrap().clone();
+        let ask1 = Message::assistant().with_content(MessageContent::action_required(
+            "call-dup".to_owned(),
+            "Bash".to_owned(),
+            args.clone(),
+            None,
+        ));
+        let ask2 = Message::assistant().with_content(MessageContent::action_required(
+            "call-dup".to_owned(),
+            "Bash".to_owned(),
+            args.clone(),
+            None,
+        ));
+        let other = Message::assistant().with_content(MessageContent::action_required(
+            "call-other".to_owned(),
+            "Write".to_owned(),
+            serde_json::json!({"file_path": "a.txt", "content": "x"}).as_object().unwrap().clone(),
+            None,
+        ));
+        let conv = Conversation::new_unvalidated([Message::user().with_text("go"), ask1, ask2, other]);
+        let found = pending(&conv);
+        let ids: Vec<&str> = found.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["call-dup", "call-other"]);
     }
 }

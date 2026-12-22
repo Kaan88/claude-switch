@@ -385,6 +385,16 @@ impl Marks {
     pub fn native_origin(&self, id: &str) -> Option<&Path> {
         self.data["sessions"][id]["nativeOrigin"].as_str().map(Path::new)
     }
+
+    /// The permission mode native session `id` had in its tab, as the window writes it.
+    pub fn native_mode(&self, id: &str) -> Option<&Value> {
+        self.data["sessions"][id].get("nativeMode").filter(|v| v.is_object())
+    }
+
+    pub fn set_native_mode(&mut self, id: &str, mode: Value) -> bool {
+        crate::native_lock::valid_native_id(id) && self.set("sessions", id, "nativeMode", mode)
+    }
+
     pub fn move_native(&mut self, id: &str, file: &Path, origin: &Path, folder: &Path) -> bool {
         self.session(id, file, "nativeOrigin", json!(origin));
         self.set_folder(id, file, folder)
