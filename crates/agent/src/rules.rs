@@ -342,9 +342,7 @@ pub fn is_shell_or_interpreter_prefix(prefix: &str) -> bool {
     }
     if WITH_COMMANDS.contains(&name.as_str()) {
         let Some(sub) = words.get(1) else { return true };
-        if !is_subcommand(sub)
-            || RUNNER_SUBCOMMANDS.iter().any(|(p, s)| *p == name && *s == sub.to_ascii_lowercase())
-        {
+        if !is_subcommand(sub) || RUNNER_SUBCOMMANDS.iter().any(|(p, s)| *p == name && *s == sub.to_ascii_lowercase()) {
             return true;
         }
     }

@@ -1120,6 +1120,9 @@ impl Inner {
     /// A call that waits for the user, the session's own (`subagent` none) or a subagent's: a
     /// form for questions, else a permission card.
     fn add_ask(&mut self, session: &str, id: String, name: String, input: Value, subagent: Option<String>) {
+        if self.status.asks.iter().any(|a| a.session() == session && a.id() == id) {
+            return;
+        }
         self.ask_revision += 1;
         let subagent = subagent.map(|label| self.session.mask_text(&label));
         let mut input = input;

@@ -633,7 +633,9 @@ impl Subagents {
                 match e {
                     Event::Ask { id, name, input } => {
                         let mut run = child.run.lock().unwrap();
-                        run.asks.push(ChildAsk { id, name, input });
+                        if !run.asks.iter().any(|a| a.id == id) {
+                            run.asks.push(ChildAsk { id, name, input });
+                        }
                         run.state = ChildState::Asking;
                         changed = true;
                     }

@@ -3076,3 +3076,35 @@ fn outside_sandbox_auto_prompt_offers_session_prefix_and_always_outside_and_refu
     assert!(inner.meter.always.lock().unwrap().is_empty());
     assert_eq!(*inner.meter.always_outside.lock().unwrap(), vec!["whoami".to_owned()]);
 }
+
+#[test]
+fn duplicate_pending_ask_for_same_tool_call_is_only_shown_once() {
+    let dir = tempfile_dir("dup-ask-once");
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Done."], &[], Tokens::default())]);
+    let pane = open(&model, &dir);
+    {
+        let mut inner = pane.port.inner.lock().unwrap();
+        let sid = inner.session.id().to_owned();
+        let bash_input = json!({"command": "echo once"});
+        inner.add_ask(&sid, "call-1".into(), "Bash".into(), bash_input.clone(), None);
+        inner.add_ask(&sid, "call-1".into(), "Bash".into(), bash_input, None);
+
+        let q_input = json!({
+            "questions": [{
+                "question": "Pick one?",
+                "header": "Choice",
+                "options": [
+                    {"label": "A", "description": "Option A"},
+                    {"label": "B", "description": "Option B"}
+                ],
+                "multiSelect": false
+            }]
+        });
+        inner.add_ask(&sid, "q-1".into(), "AskUserQuestion".into(), q_input.clone(), None);
+        inner.add_ask(&sid, "q-1".into(), "AskUserQuestion".into(), q_input, None);
+
+        let ids: Vec<&str> = inner.status.asks.iter().map(Ask::id).collect();
+        assert_eq!(ids, vec!["call-1", "q-1"]);
+        assert_eq!(inner.forms.len(), 1);
+    }
+}

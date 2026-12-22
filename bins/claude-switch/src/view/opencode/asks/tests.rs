@@ -2627,3 +2627,44 @@ fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
     );
     assert_eq!(choices.rows[2].desc, "For this project");
 }
+
+#[test]
+fn asks_set_deduplicates_duplicate_prompts_for_one_call() {
+    let mut asks = Asks::default();
+    let p1 = Ask::Permission(PermissionAsk {
+        key: AskKey { session: "s1".into(), id: "call-1".into(), revision: 1 },
+        subagent: None,
+        native_scope: None,
+        action: "bash".into(),
+        resources: vec!["echo hi".into()],
+        save: vec![],
+        for_session: false,
+        message: None,
+        incomplete: false,
+    });
+    let p1_dup = Ask::Permission(PermissionAsk {
+        key: AskKey { session: "s1".into(), id: "call-1".into(), revision: 2 },
+        subagent: None,
+        native_scope: None,
+        action: "bash".into(),
+        resources: vec!["echo hi".into()],
+        save: vec![],
+        for_session: false,
+        message: None,
+        incomplete: false,
+    });
+    let p2 = Ask::Permission(PermissionAsk {
+        key: AskKey { session: "s1".into(), id: "call-2".into(), revision: 3 },
+        subagent: None,
+        native_scope: None,
+        action: "write".into(),
+        resources: vec!["a.txt".into()],
+        save: vec![],
+        for_session: false,
+        message: None,
+        incomplete: false,
+    });
+    asks.set(&[p1, p1_dup, p2]);
+    let ids: Vec<&str> = asks.asks.iter().map(Ask::id).collect();
+    assert_eq!(ids, vec!["call-1", "call-2"]);
+}
