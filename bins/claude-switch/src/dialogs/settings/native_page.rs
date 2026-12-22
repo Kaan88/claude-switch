@@ -427,6 +427,9 @@ pub(super) fn cold_row(i: usize, e: &Endpoint) -> Row {
     Row::choice(id(i, COLD), "Wait for a cold cache", &labels, at).help("Match the gateway's idle time.")
 }
 
+/// One line: the page cuts a longer one.
+const SEARCH_FOOTER: &str = "The tab's mode decides if web tools ask; used from its next session";
+
 /// The search providers WebSearch can use (M5 L9, E8), and the form for a new one.
 fn search_rows(st: &AppState) -> Vec<Row> {
     let agent = &st.config.native_agent;
@@ -453,7 +456,7 @@ fn search_rows(st: &AppState) -> Vec<Row> {
             let saved = page.saved.get(&secret).copied().unwrap_or(false);
             let typed = page.typed_keys.get(&secret).cloned().unwrap_or_default();
             let help = if p.kind == SearchKind::Brave {
-                format!("Kept in {}. Adds WebResearch; backs SearXNG up.", store_name())
+                format!("In {}. Adds WebResearch.", store_name())
             } else {
                 format!("Kept in {}, not in settings.", store_name())
             };
@@ -491,7 +494,7 @@ fn search_rows(st: &AppState) -> Vec<Row> {
             .placeholder("http://searxng:8888")
             .help("Needed for SearXNG; optional for others."),
         Row::action(ADD_SEARCH, "The search provider above", "Add"),
-        Row::header("The tab's mode decides whether WebSearch and WebResearch ask; used from a tab's next session"),
+        Row::header(SEARCH_FOOTER),
     ]);
     rows
 }
@@ -2323,6 +2326,9 @@ mod tests {
                 let room = control.x - page.form.rect_of_row(at).x - 28.0;
                 let Row::Text { help, .. } = &page.form.rows()[at] else { panic!("the key is a text row") };
                 assert!(p.measure(Face::Ui, 11.5, help) <= room, "{help} (room {room})");
+                let footer = page.form.rows().iter().position(|r| matches!(r, Row::Header(h) if h == SEARCH_FOOTER));
+                let room = page.form.rect_of_row(footer.expect("the section ends with it")).w;
+                assert!(p.measure(Face::Semibold, 14.0, SEARCH_FOOTER) <= room, "{SEARCH_FOOTER} (room {room})");
                 anim.end_frame();
             }
             if let Some(dir) = std::env::var_os("CLAUDE_SWITCH_SEARCH_SHOTS") {
