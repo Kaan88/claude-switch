@@ -1,5 +1,8 @@
 # Plan usage research (2026-12-14)
 
+> **Status (2026-12-22):** "Nothing here is built yet" below is as of 2026-12-14. The one feature taken
+> from it, the handover offer after a long idle, is built (#63).
+
 > Where this ended and what is left to do: [`../README.md`](../README.md) (2026-12-14).
 
 How plan usage is counted and which Switch features would get the most work out of a Claude plan. The goal is fewer plan tokens per unit of useful work, not the best possible context.
