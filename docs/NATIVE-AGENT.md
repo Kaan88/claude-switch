@@ -585,7 +585,7 @@ is each endpoint's own: a tab uses the wait of the endpoint it is on now, and on
 endpoint by the model picker takes its token count and idle time along and waits that endpoint's
 wait. Left on **Default**, it follows the endpoint's format: 55 minutes for Anthropic, 28 for
 OpenAI-compatible and 30 for OpenAI Responses. These are estimates set just before the gateway
-gives an idle conversation up (claude-workers 0.8.1: 59 minutes for Claude, 30 for Codex), so its
+gives an idle conversation up (claude-workers 0.8.5: 59 minutes for Claude, 30 for Codex and Antigravity), so its
 cache has usually gone by then; a summary can still cost a fresh write of the cache. Set the wait
 to your gateway's idle time when yours differs. A change in Settings takes effect at once: a tab
 that has already waited longer than the new wait is compacted right away. An edited model context
@@ -605,9 +605,25 @@ Each native conversation sends a `model-gateway-session` header, so the gateway 
 Claude process, and its cache, per conversation. A summary or handover changes the history sent to the model, so
 it starts that process again.
 
-It also sends `model-gateway-usage: response` in the Chat Completions format, so that a Codex model's
-answers are counted one by one. Where the gateway still gives zeros for an answer with tool calls and
-the sum at the turn's end (Antigravity models), the tab shows the average of the turn's calls as the
+Since claude-workers 0.8.5 the header also continues Antigravity conversations, for 30 idle minutes by
+default, without a process waiting between turns. The gateway continues one only when the history sent
+back matches exactly. **Measured 2026-12-22 with `gemini-helium`: native tabs do not get this yet.** The
+model's answers end in a line break, oi-kit removes it before sending the history back
+(`trim_assistant_text_whitespace`), and the gateway then starts again from the whole history:
+
+- Between turns, nothing was cached. The same requests with the line break kept read 82 to 92 % from the
+  cache in three of four follow-up turns; the fourth reported none.
+- Within a turn, a tool call with text before it also ends the waiting process, so each step is sent
+  again in full. Calls without text continue normally.
+- `agy` cuts a very long message (seen with a request of about 320 KB: `<truncated 126462 bytes>`).
+  A fresh start sends the whole history as one message, so in a long conversation the newest messages,
+  the question included, can be lost.
+
+It also sends `model-gateway-usage: response` in the Chat Completions format, so that a Codex or
+Antigravity model's answers are counted one by one. For Antigravity this needs claude-workers 0.8.5 and an
+`agy` that reports usage per step (1.6.1 does); the context is then the newest call's own size. Where
+the gateway still gives zeros for an answer with tool calls and
+the sum at the turn's end (older versions), the tab shows the average of the turn's calls as the
 context, or the last known size if that is more (never after an undo, which takes its turns out of
 the conversation); its token breakdown is of one call too. A session reopened while a call waits for
 an answer still averages that way, including calls before a steering message and calls saved with
@@ -636,6 +652,9 @@ is 540,000 tokens, with a 9,000-token margin for the next request at the planned
 checks the budget before each attempt and follows no redirects. The endpoint supplies the actual token count after answering,
 so an underestimate can exceed the budget. An answer without an input count stops the run. The key
 is read from the variable you name.
+
+For Antigravity models use `--tokens 12000`: at the default size `agy` cuts the message, so the counts
+stay near 48,000 however long the conversation is and the model never reads the question.
 
 ```sh
 cargo run --release -p claude-switch-agent --example cache_trial -- \
