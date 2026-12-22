@@ -211,6 +211,18 @@ Updated 2026-12-22. Read `DESIGN.md` first. Line numbers under "Open" are those 
   - Keep keys masked as the tab does. Offer a setting that hides the text, since Windows can show it on the lock screen.
   - Name a chat again when its subject has clearly changed, but never one the user named.
 
+- **Steer a native tab without cutting off its work** (owner, 2026-12-23: "if possible, non distruptive steering support").
+  A message sent during a turn already reaches the model between two steps. While a long tool runs it waits for that tool,
+  and the only way past it, "Stop and send now", ends the tool: the owner's question cut off a trial of several minutes, whose
+  result came back as "Tool call was interrupted before completing". To do:
+  - Offer "Send without stopping" on a waiting message, before "Stop and send now". It moves the running command to the
+    background, as a command that reaches its timeout is moved already. The model gets that as the call's result, reads
+    the message in the next step and is told when the command ends. Claude Code does the same (Ctrl+X Ctrl+S).
+  - Do the same for a subagent the turn waits for. A call that cannot go to the background keeps running, and the
+    button says that the message waits for it.
+  - Say on "Stop and send now" what it will end.
+  - Test: the command finishes, its result arrives once, and the message arrives once and in order.
+
 ### Claude Code 2.1.332 to 2.1.353
 
 What Switch does not handle yet (read 2026-12-20, checked again in the code 2026-12-22; not seen in the running app):
