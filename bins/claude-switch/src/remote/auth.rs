@@ -12,6 +12,9 @@ const MAX_CERTS_BYTES: usize = 128 * 1024;
 const MAX_ASSERTION: usize = 16 * 1024;
 const KEY_LIFETIME: Duration = Duration::from_secs(900);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+/// A token is valid from the second of the sign-in, and this PC's clock may run behind
+/// Cloudflare's. How long it stays valid gets no such allowance.
+const CLOCK_BEHIND: u64 = 60;
 
 pub(super) struct Access {
     validation: Validation,
@@ -69,7 +72,7 @@ impl Access {
         validation.set_audience(&[&endpoint.audience]);
         validation.set_required_spec_claims(&["exp", "iss", "aud", "nbf"]);
         validation.validate_nbf = true;
-        validation.leeway = 0;
+        validation.leeway = CLOCK_BEHIND;
         Ok(Self {
             client,
             certs: format!("{}/cdn-cgi/access/certs", endpoint.issuer),
@@ -104,7 +107,7 @@ impl Access {
         // The Access policy may let in more people than the user meant to: a token proves who
         // signed in, and only the addresses named in Settings may read.
         let reader = self.readers.iter().any(|reader| reader.eq_ignore_ascii_case(&claims.email));
-        (reader && claims.exp > now && claims.nbf <= now && claims.iss == self.issuer).then_some(claims.exp)
+        (reader && claims.exp > now && claims.nbf <= now + CLOCK_BEHIND && claims.iss == self.issuer).then_some(claims.exp)
     }
 
     #[cfg(test)]

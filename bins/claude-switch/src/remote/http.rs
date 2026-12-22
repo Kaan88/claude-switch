@@ -25,6 +25,9 @@ const HEARTBEAT: Duration = Duration::from_secs(20);
 const COALESCE: Duration = Duration::from_millis(100);
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
 
+/// Every refusal reads the same, so it tells a stranger nothing.
+const REFUSED: &str = "This sign-in cannot read this page. Sign in again, or check Settings > Remote on the PC.";
+
 type Body = UnsyncBoxBody<Bytes, Infallible>;
 type Reply = Pin<Box<dyn Future<Output = Result<Response<Body>, Infallible>> + Send>>;
 
@@ -151,18 +154,18 @@ impl Site {
         if !single_header(request.headers(), HOST.as_str()).is_some_and(|host| host.eq_ignore_ascii_case(&self.host))
             || request.uri().authority().is_some()
         {
-            return empty(StatusCode::FORBIDDEN);
+            return refused();
         }
         let Some(assertion) = single_header(request.headers(), "cf-access-jwt-assertion") else {
-            return empty(StatusCode::FORBIDDEN);
+            return refused();
         };
         let Some(expires) = self.access.expires(assertion).await else {
-            return empty(StatusCode::FORBIDDEN);
+            return refused();
         };
         if request.method() != Method::GET {
-            let mut refused = empty(StatusCode::METHOD_NOT_ALLOWED);
-            refused.headers_mut().insert(ALLOW, Method::GET.as_str().parse().expect("static method"));
-            return refused;
+            let mut wrong = empty(StatusCode::METHOD_NOT_ALLOWED);
+            wrong.headers_mut().insert(ALLOW, Method::GET.as_str().parse().expect("static method"));
+            return wrong;
         }
         let response = match request.uri().path() {
             "/" => asset("text/html; charset=utf-8", include_bytes!("web/index.html")),
@@ -185,7 +188,7 @@ impl Site {
                 }
             }
         };
-        if expires <= unix_now() { empty(StatusCode::FORBIDDEN) } else { response }
+        if expires <= unix_now() { refused() } else { response }
     }
 
     async fn transcript(&self, id: u64, query: Option<&str>) -> Response<Body> {
@@ -268,6 +271,10 @@ fn stream(
 
 fn empty(status: StatusCode) -> Response<Body> {
     response(status, "text/plain; charset=utf-8", Full::new(Bytes::new()).boxed_unsync())
+}
+
+fn refused() -> Response<Body> {
+    response(StatusCode::FORBIDDEN, "text/plain; charset=utf-8", Full::from(REFUSED).boxed_unsync())
 }
 
 fn asset(mime: &'static str, data: &'static [u8]) -> Response<Body> {

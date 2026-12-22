@@ -138,6 +138,7 @@ async fn verifies_access_assertions_and_rotates_keys() {
         ("iss", json!([endpoint.issuer])),
         ("aud", json!(["another-app"])),
         ("exp", json!(now - 20)),
+        ("exp", json!(now)),
         ("nbf", json!(now + 120)),
         ("nbf", Value::Null),
     ] {
@@ -145,6 +146,10 @@ async fn verifies_access_assertions_and_rotates_keys() {
         invalid[field] = value;
         assert!(access.expires(&token("key-a", KEY_A, &invalid)).await.is_none(), "{field}");
     }
+    // Signed in a moment ago, on a PC whose clock runs behind Cloudflare's.
+    let mut early = good.clone();
+    early["nbf"] = json!(now + 30);
+    assert_eq!(access.expires(&token("key-a", KEY_A, &early)).await, Some(now + 120));
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let none = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","kid":"key-a"}"#);
     let body = URL_SAFE_NO_PAD.encode(good.to_string());
@@ -182,7 +187,7 @@ async fn protects_http_routes_and_tears_down_the_stream_and_listener() {
     for path in ["/", "/style.css", "/app.js", "/tabs", "/tabs/1", "/events", "/unknown"] {
         let response = client.get(format!("http://{addr}{path}")).header("Host", &endpoint.host).send().await.unwrap();
         assert_eq!(response.status(), 403, "{path}");
-        assert!(response.bytes().await.unwrap().is_empty());
+        assert!(response.text().await.unwrap().starts_with("This sign-in cannot read this page."));
     }
     let response =
         client.get(format!("http://{addr}/")).header("Cf-Access-Jwt-Assertion", &bearer).send().await.unwrap();
