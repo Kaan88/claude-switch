@@ -65,7 +65,7 @@ try {
 # (the toolkit's Wayland shadow margin, root Cargo.toml's [patch.crates-io]) are the crates.io
 # releases with one small patch each, their licences and licence files unchanged. New pins
 # require another audit.
-# This list says nothing about runtime behaviour: see docs/FABLE-REVIEW.md for what of a pin was read.
+# This list says nothing about runtime behaviour: what of a pin was read is in its pull request.
 $reviewedGit = @(
     'git+https://github.com/Kaan88/markdown-shared-rs?rev=137121c6a0006ad524cffc40ef4d29410dcb332f#137121c6a0006ad524cffc40ef4d29410dcb332f'
     'git+https://github.com/Kaan88/markdown-shared-rs?rev=48eb3cefb17f5025f3ac418f7a01b31b7a914779#48eb3cefb17f5025f3ac418f7a01b31b7a914779'

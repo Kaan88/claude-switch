@@ -34,6 +34,8 @@ tag again, and builds the AppImage on `ubuntu-22.04`, which sets the glibc floor
   `PATH` is used as on Windows.
 - **Settings import from Windows**, reading sessions from a mounted Windows drive, and carrying one
   session on across machines: not planned; import and compact instead (below).
+- **Input method preview in terminal tabs**: the text being composed is not shown there (`app/events.rs` drops it).
+- **SIGTERM**: the app has no handler for it, so it ends without its normal close.
 
 Claude Code on Linux keeps its login in `<cli_dir>/.credentials.json`; it is never copied or synced.
 Each machine keeps its own settings.
