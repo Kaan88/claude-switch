@@ -22,7 +22,7 @@ use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 use crate::panics::Mutex;
-use crate::tools::bash::{Pipes, tree::Tree};
+use crate::tools::bash::{Pipes, create_apart, tree::Tree};
 use crate::tools::shells::{CALL_MOVED_LIMIT, MOVED, Shells, WILL_HEAR};
 
 /// The prefix of every MCP tool's name.
@@ -498,7 +498,7 @@ impl Mcp {
 /// The answer of a call that goes on in the background. One that panics ends with an error like any
 /// other, or its work would stay listed as running and the model would wait for it.
 async fn told(answer: impl Future<Output = (String, bool)>) -> (String, bool) {
-    crate::panics::caught(answer).await.unwrap_or_else(|_| (crate::panics::CALL.into(), true))
+    crate::panics::caught(answer).await.unwrap_or_else(|fault| (fault.told(crate::panics::CALL), true))
 }
 
 /// A call under way, and what cancels it: a child of `parent` when background work owns it, so
@@ -565,33 +565,16 @@ fn embedded_pictures(result: &mut CallToolResult) {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+/// Starts a server, on a thread that never ends (`create_apart`): the system ties the death signal
+/// `transport` asks for on Linux to the thread, not to the process. When the caller gives up on it,
+/// the server ends as it is dropped.
 async fn start(command: std::process::Command) -> std::io::Result<(ReapedTree, Pipes)> {
-    Tree::spawn(command, false).map(|(tree, pipes)| (ReapedTree::new(tree), pipes))
-}
-
-/// Starts a server on the one thread that starts them all and never ends: the system ties the
-/// death signal `transport` asks for to the thread, not to the process.
-#[cfg(target_os = "linux")]
-async fn start(command: std::process::Command) -> std::io::Result<(ReapedTree, Pipes)> {
-    use std::sync::mpsc;
-    use tokio::sync::oneshot;
-    type Start = (std::process::Command, oneshot::Sender<std::io::Result<(ReapedTree, Pipes)>>);
-    static STARTER: std::sync::OnceLock<mpsc::Sender<Start>> = std::sync::OnceLock::new();
-    let starter = STARTER.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<Start>();
-        let _ = std::thread::Builder::new().name("mcp-start".into()).spawn(move || {
-            for (command, answer) in rx {
-                // Nobody waits any more (the start took too long): the server ends as it is dropped.
-                let _ = answer.send(Tree::spawn(command, false).map(|(tree, pipes)| (ReapedTree::new(tree), pipes)));
-            }
-        });
-        tx
-    });
-    let (answer, started) = oneshot::channel();
-    let gone = || std::io::Error::other("the thread that starts MCP servers is not running");
-    starter.send((command, answer)).map_err(|_| gone())?;
-    started.await.map_err(|_| gone())?
+    let (made, arrives) = tokio::sync::oneshot::channel();
+    create_apart(command, false, move |created| {
+        let _ = made.send(created);
+    })?;
+    let created = arrives.await.map_err(|_| std::io::Error::other("its start failed"))??;
+    created.resume().map(|(tree, pipes)| (ReapedTree::new(tree), pipes))
 }
 
 async fn transport(
@@ -602,12 +585,12 @@ async fn transport(
 ) -> Result<Arc<Connection>, String> {
     let mut command = std::process::Command::new(&spec.command);
     command.args(&spec.args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    if !cwd.is_dir() {
+    let folder = cwd.to_path_buf();
+    // Off the worker: a network folder may not answer, and the caller's time limit must still hold.
+    if !tokio::task::spawn_blocking(move || folder.is_dir()).await.unwrap_or(false) {
         return Err("The working folder is unavailable.".into());
     }
-    {
-        command.current_dir(cwd);
-    }
+    command.current_dir(cwd);
     for key in env_remove {
         command.env_remove(key);
     }
@@ -615,7 +598,7 @@ async fn transport(
     command.envs(env);
     #[cfg(target_os = "linux")]
     // SAFETY: one system call between the fork and the program. It asks for SIGTERM when the thread
-    // that starts the server ends, so that is one that lasts as long as the process (`start`):
+    // that starts the server ends, so that is one that lasts as long as this program (`start`):
     // a worker of the runtime may end earlier (`runtime::waiting`). It is what ends the servers of
     // a window that was killed: `orphans` is on in the headless binary only.
     unsafe {
@@ -789,6 +772,29 @@ fn last_words(mut stderr: std::process::ChildStderr) -> std::thread::JoinHandle<
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    /// A server whose process the system does not finish making fails at the time limit of its
+    /// start, and holds up no other start.
+    #[test]
+    fn a_held_up_start_fails_in_time_and_leaves_other_starts_alone() {
+        use crate::tools::bash::HOLD;
+        let shell = || crate::tools::bash::shell("exit 0");
+        // On this thread, as the hold is.
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        HOLD.set(Some(Arc::new(move || {
+            let _ = held.lock().unwrap_or_else(|e| e.into_inner()).recv();
+        })));
+        rt.block_on(async {
+            let late = tokio::time::timeout(Duration::from_millis(300), start(shell())).await;
+            assert!(late.is_err(), "the time limit holds");
+            HOLD.set(None);
+            let other = tokio::time::timeout(Duration::from_secs(60), start(shell())).await;
+            assert!(other.expect("held up by the first").is_ok());
+        });
+        drop(release);
+    }
 
     /// Every object's keys come in order of name, at every level; an array keeps its own order.
     #[test]

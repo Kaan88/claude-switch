@@ -531,7 +531,7 @@ pub struct AskKey {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NativeScope {
     Shell,
-    OutsideShell { prefix: String },
+    OutsideShell { prefixes: Vec<String> },
     Mcp { server: String, tool: String },
     WebFetch { domain: String },
     WebSearch,
@@ -550,8 +550,8 @@ pub enum SessionCommand {
     Exact {
         outside: bool,
     },
-    /// Every command starting with this, outside the sandbox.
-    OutsidePrefix(String),
+    /// Every script whose commands each start with one of these, outside the sandbox.
+    OutsidePrefixes(Vec<String>),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PermissionAsk {
@@ -792,6 +792,9 @@ pub struct Activity {
     /// Nothing runs and the model writes its answer (the text shows it); otherwise, with no
     /// steps, the model thinks.
     pub writing: bool,
+    /// The model calls of a native tab and its subagents, each with the subagent's name: one that
+    /// is not answered for minutes is said.
+    pub waits: Vec<(Option<String>, claude_switch_agent::session::Silence)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

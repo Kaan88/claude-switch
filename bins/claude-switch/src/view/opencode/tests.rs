@@ -3458,7 +3458,11 @@ mod history {
     }
 
     fn wait_ready(pane: &mut OpenCodePane) {
-        let deadline = Instant::now() + TEST_TIMEOUT;
+        wait_ready_within(pane, TEST_TIMEOUT);
+    }
+
+    fn wait_ready_within(pane: &mut OpenCodePane, limit: Duration) {
+        let deadline = Instant::now() + limit;
         loop {
             pane.drain();
             assert!(!pane.is_welcome());
@@ -3715,11 +3719,15 @@ mod history {
         panes[0].drain();
         check_blocked(&mut panes[0]);
         release.send(()).unwrap();
+        // The overflow case makes some 200 requests, one at a time, and a tab whose reads keep
+        // meeting a full queue is ready only near the end. At 60 ms a request, as on a loaded
+        // machine, that is over 12 s with nothing lost, so it has a limit of its own for a hang.
+        let limit = if capacity.is_some() { TEST_TIMEOUT * 6 } else { TEST_TIMEOUT };
         for pane in &mut panes {
-            wait_ready(pane);
+            wait_ready_within(pane, limit);
         }
         if capacity.is_some() {
-            let deadline = Instant::now() + TEST_TIMEOUT;
+            let deadline = Instant::now() + limit;
             for (i, pane) in panes.iter_mut().enumerate() {
                 loop {
                     pane.drain();

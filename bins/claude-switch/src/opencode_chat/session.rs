@@ -2416,7 +2416,8 @@ impl Chat {
 
     fn retry_session_metadata(&mut self, now: Instant) {
         self.notice = Some(SESSION_METADATA_RETRY.to_owned());
-        self.session_metadata_retry_at = Some(now + SESSION_METADATA_RETRY_DELAY);
+        // SESSION_METADATA_RETRY_DELAY in the app, where the unit is half a second.
+        self.session_metadata_retry_at = Some(now + self.read_retry_unit * 4);
     }
 
     fn clear_metadata_notice(&mut self) {
