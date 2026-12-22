@@ -451,7 +451,7 @@ pub fn get_usage(data: &Value) -> Result<Usage> {
 }
 
 pub fn response_to_streaming_message<S>(
-    mut stream: S,
+    stream: S,
 ) -> impl futures::Stream<Item = anyhow::Result<(Option<Message>, Option<ProviderUsage>)>> + 'static
 where
     S: futures::Stream<Item = anyhow::Result<String>> + Unpin + MaybeSend + 'static,
@@ -460,6 +460,7 @@ where
     use futures::StreamExt;
 
     try_stream! {
+        let mut stream = crate::alive::watched(stream);
         let mut final_usage: Option<ProviderUsage> = None;
         let mut last_signature: Option<String> = None;
         let stream_id = Uuid::new_v4().to_string();

@@ -314,7 +314,7 @@ fn a_childs_last_card_going_lets_the_parent_hear_its_news() {
         if expire {
             assert_eq!(s.child(&id).unwrap().expire_asks(later()), 1);
         } else {
-            assert!(s.answer_child_card(&id, "c1", None, Answer::Reject));
+            assert!(s.answer_child_card(&id, "c1", None, Answer::Reject, || {}));
         }
         until(&s, &wake, |e| e.iter().any(|e| matches!(e, Event::Text { text, .. } if text.contains("Heard"))));
         assert_eq!(s.children()[0].state, ChildState::Running, "it is still at work");

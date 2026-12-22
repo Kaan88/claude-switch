@@ -2649,12 +2649,15 @@ fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
     let outside_shell = PermissionAsk {
         key: AskKey { session: "s1".into(), id: "os1".into(), revision: 1 },
         subagent: None,
-        native_scope: Some(NativeScope::OutsideShell { prefix: "windows-ci".into() }),
+        native_scope: Some(NativeScope::OutsideShell { prefixes: vec!["windows-ci".into()] }),
         action: "bash".into(),
         resources: vec!["windows-ci --wait test".into()],
         save: vec!["windows-ci".into()],
         for_session: true,
-        covers: Covers { session: Some(SessionCommand::OutsidePrefix("windows-ci".into())), exact: vec![false] },
+        covers: Covers {
+            session: Some(SessionCommand::OutsidePrefixes(vec!["windows-ci".into()])),
+            exact: vec![false],
+        },
         message: Some("Runs outside the sandbox with network access.".into()),
         incomplete: false,
     };
@@ -2678,15 +2681,34 @@ fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
     // A long prefix keeps "starting with" and is shown whole under both choices.
     let prefix = "some-very-long-tool-name-here subcommand".to_owned();
     let mut long = outside_shell.clone();
-    long.native_scope = Some(NativeScope::OutsideShell { prefix: prefix.clone() });
+    long.native_scope = Some(NativeScope::OutsideShell { prefixes: vec![prefix.clone()] });
     long.save = vec![prefix.clone()];
-    long.covers.session = Some(SessionCommand::OutsidePrefix(prefix.clone()));
+    long.covers.session = Some(SessionCommand::OutsidePrefixes(vec![prefix.clone()]));
     let choices = layout::permission_choice_rows(&long, 440.0, 1.0);
     assert!(choices.scope_complete);
     for row in &choices.rows[1..3] {
         assert!(row.label.contains("starting with") && row.label.contains("outside the sandbox"), "{}", row.label);
         assert!(row.desc.contains(&prefix), "{}", row.desc);
     }
+
+    // Several prefixes are listed whole under both choices, and a subagent's card says whose they are.
+    let both = vec!["git add".to_owned(), "git commit".to_owned()];
+    let mut several = outside_shell.clone();
+    several.subagent = Some("worker".into());
+    several.native_scope = Some(NativeScope::OutsideShell { prefixes: both.clone() });
+    several.save = both.clone();
+    several.covers = Covers { session: Some(SessionCommand::OutsidePrefixes(both)), exact: vec![false, false] };
+    let choices = layout::permission_choice_rows(&several, 260.0, 1.0);
+    assert!(choices.scope_complete);
+    for row in &choices.rows[1..3] {
+        assert!(
+            row.label.contains("starting with these") && row.label.contains("outside the sandbox"),
+            "{}",
+            row.label
+        );
+        assert!(row.desc.contains("git add") && row.desc.contains("git commit"), "{}", row.desc);
+    }
+    assert!(choices.rows[1].desc.ends_with("For the chat and all its subagents."), "{}", choices.rows[1].desc);
 
     // What is remembered or saved exactly is called exact.
     for (outside, label) in [

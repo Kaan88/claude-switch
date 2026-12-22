@@ -1210,7 +1210,7 @@ fn sse_field_name(line: &str) -> Option<&str> {
 }
 
 pub fn responses_api_to_streaming_message<S>(
-    mut stream: S,
+    stream: S,
 ) -> impl Stream<Item = anyhow::Result<(Option<Message>, Option<ProviderUsage>)>> + 'static
 where
     S: Stream<Item = anyhow::Result<String>> + Unpin + MaybeSend + 'static,
@@ -1218,6 +1218,7 @@ where
     try_stream! {
         use futures::StreamExt;
 
+        let mut stream = crate::alive::watched(stream);
         let mut accumulated_text = String::new();
         let mut response_id: Option<String> = None;
         let mut model_name: Option<String> = None;
