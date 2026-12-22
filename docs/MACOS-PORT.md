@@ -4,10 +4,11 @@ Built on the Linux port ([LINUX-PORT.md](LINUX-PORT.md)): most of Switch's Unix 
 compiled for macOS, but parts of it read `/proc` or used Linux-only calls and would have failed
 quietly there. This port gives each of those a macOS half.
 
-**Status: type-checked only.** Checked with `cargo check` and `cargo clippy --all-targets -D warnings`
-for `aarch64-apple-darwin` from Linux. Nothing has run on a Mac yet. The new `macos` CI job
-(macos-latest: clippy, the workspace's tests, `tools/package-macos.sh`) is the first real build;
-expect fixes from its first runs.
+**Status: released since 0.1.20 (2026-12-09)** for Apple silicon, macOS 11 or newer, as a disk image and
+a zip. CI's `macos` job (clippy, `tools/package-macos.sh`, the workspace's tests) runs on `main` and on
+branches where CI is started by hand, not on pull requests; `release.yml` runs clippy and the tests
+again on the tag before anything is published. The owner checked the self-update on a real Mac
+(2026-12-14).
 
 ## What macOS uses
 
@@ -33,27 +34,24 @@ expect fixes from its first runs.
 
 ## Not done, or not known
 
-- **Never run on a Mac.** All of the above was compiled for macOS only. Check these by hand
-  first: the keys above, the menu bar icon and its menu, closing to the menu bar, a picture paste,
-  a Trash delete, and an update.
+- **By hand.** No record says that these were tried on a Mac: the keys above, the menu bar icon and
+  its menu, closing to the menu bar, a picture paste and a Trash delete.
 - **The process name of a native Claude Code.** `resume_tabs_process.rs` looks for `claude`
   or `node` by name. On macOS the name comes from `pbi_name`, the file that was run. The native
   installer's file is named after its version (`~/.local/share/claude/versions/X.Y.Z`), unless
   Claude Code renames its process. Check this with `ps -o comm` on a Mac.
 - **Gatekeeper.** The bundle has only an ad-hoc signature. A downloaded copy is quarantined, and
-  macOS refuses to open it until the person allows it (right-click, Open, or System Settings →
-  Privacy & Security). A Developer ID signature and notarization need the owner's Apple
+  macOS refuses to open it until the person allows it (System Settings › Privacy & Security; on
+  older versions also right-click, Open). A Developer ID signature and notarization need the owner's Apple
   account: `--sign IDENTITY` takes the identity, and `notarytool` is not wired in.
-- **Universal binary.** There is one zip per processor. CI builds Apple silicon only; build
+- **Universal binary.** There is one zip per processor. CI and releases build Apple silicon only; build
   `--arch x86_64` for Intel Macs.
 - **Claude Desktop.** Opening a session in it is still Windows-only (launch/desktop.rs). Claude
-  Desktop exists for macOS, so this is the next feature to port.
+  Desktop exists for macOS, so it could be ported.
 - **Notifications** need a macOS backend in the toolkit (markdown-shared-rs). Add it to that
   repository's roadmap; don't patch it here.
-- **Layout tests and fonts.** The layout tests measure text with the system's fonts. CI's Linux job
-  installs a Plasma desktop's fonts for this. On the macOS runner some width checks may fail until
-  the tests are set up for its fonts.
-- **Codex, OpenCode and the ChatGPT link** stay off, as on Linux.
+- **The ChatGPT app link** opens on Windows only. OpenCode and Codex CLI are as on Linux: not offered
+  by the welcome screen, used when found on `PATH`, not tried on a Mac.
 
 ## Releases
 
