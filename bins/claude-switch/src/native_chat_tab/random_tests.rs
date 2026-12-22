@@ -1574,12 +1574,18 @@ fn run_sequence_inner(
                             allowed.insert(chosen_url.clone());
                         }
                     }
-                    let wait_until = Instant::now() + Duration::from_millis(if held { 60_000 } else { 60 });
+                    // The check of the panel needs a command that is in the list and still runs.
+                    let listed = fault == Some(Fault::Rule2MissingFromPanel);
+                    let wait_until = Instant::now() + Duration::from_millis(if held || listed { 60_000 } else { 60 });
                     while Instant::now() < wait_until && !(held && dir.join(format!("up_{tag}")).exists()) {
                         tick(&mut st);
                         auto_approve_bg_asks(&st, id);
+                        let running = || {
+                            st.native_session(id).is_some_and(|s| s.shells().iter().any(|shell| shell.ended.is_none()))
+                        };
                         if matches!(ev, EventKind::BgShellStart | EventKind::SubagentStartShell)
                             && dir.join(format!("started_{tag}")).exists()
+                            && (!listed || running())
                         {
                             break;
                         }
@@ -2890,7 +2896,7 @@ fn random_test_invariants_catch_every_deliberate_fault() {
         (
             "Rule 2 (a running command missing from the Shells panel)",
             Fault::Rule2MissingFromPanel,
-            vec![EventKind::BgShellStart, EventKind::BgShellStart],
+            vec![EventKind::BgShellStart],
             "missing from Shells panel",
         ),
         (
