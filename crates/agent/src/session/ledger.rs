@@ -1629,3 +1629,38 @@ fn handover_after_eviction_keeps_the_preview_and_reports_the_gap() {
     assert!(lost > 0);
     assert_eq!(saved["at"], lost);
 }
+
+/// The publication gate is held for as long as a slow disk takes to save a record. Stop does not wait
+/// for it: the turn is cancelled before anything is saved.
+#[test]
+fn stop_cancels_the_turn_before_it_waits_for_the_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let (answer, held) = std::sync::mpsc::channel();
+    let model = FakeModel::start(vec![Reply::Gate(held, Box::new(ok(0)))]);
+    let s = opened("stop", &settings(&model, dir.path()));
+    s.send("start");
+    requested(&model, 1, "stop");
+    let ledger = s.inner.tools.context().shells.clone();
+    let b = ledger.fixture(false);
+    let cancel = s.inner.state.lock().unwrap().cancel.clone().unwrap();
+    let gate = ledger.sealed.lock().unwrap();
+    std::thread::scope(|scope| {
+        let stop = scope.spawn(|| s.stop());
+        let until = Instant::now() + Duration::from_secs(5);
+        while !cancel.is_cancelled() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (cancelled, saved) = (cancel.is_cancelled(), stop.is_finished());
+        drop(gate);
+        assert!(cancelled, "Stop waited for the disk");
+        assert!(!saved, "Stop returns once the record is saved");
+    });
+    drop(answer);
+    rested(&s, "stop");
+    let record = std::fs::read_to_string(s.history_path().unwrap()).unwrap();
+    let paused = |line: &str| {
+        serde_json::from_str::<Value>(line)
+            .is_ok_and(|row| row["item"]["id"] == b.id() && row["item"]["resume"].as_u64() > Some(0))
+    };
+    assert!(record.lines().any(paused), "what ran at Stop is held for the user: {record}");
+}

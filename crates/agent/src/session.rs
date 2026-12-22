@@ -2628,11 +2628,11 @@ impl Session {
     /// behind the turn come back as [`Event::Unsent`]. Work that runs then waits for the user's
     /// next saved message (`Shells::pause_running`); so does all automatic work (`Calls::stopped`).
     pub fn stop(&self) {
-        if self.inner.config.wake {
-            self.inner.tools.context().shells.pause_running();
-        }
-        let asking = {
+        let shells = &self.inner.tools.context().shells;
+        let (asking, paused) = {
             let mut state = self.inner.state.lock().unwrap();
+            // Before the turn hears of Stop, and under the lock a new turn or a handover needs.
+            let paused = self.inner.config.wake.then(|| shells.pause_running());
             if state.running || state.writes_summary() {
                 state.settle();
             }
@@ -2652,7 +2652,7 @@ impl Session {
             if !unsent.is_empty() {
                 self.inner.events.queue(Event::Unsent(unsent));
             }
-            asking
+            (asking, paused)
         };
         // Stop children AFTER cancelling `state.cancel` and setting `calls.stopped` so a
         // racing `Subagents::start` cannot slip in between `stop_all()` and `cancel.cancel()`.
@@ -2666,6 +2666,10 @@ impl Session {
                 inner.close_asks().await;
                 inner.finish(End::Stopped, None);
             });
+        }
+        // Last: a slow disk may hold this up.
+        if let Some(paused) = paused {
+            shells.save_paused(&paused);
         }
     }
 

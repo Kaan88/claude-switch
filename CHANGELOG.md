@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Undo and Redo in a native tab now also keep a file that you save while they run or right after the agent wrote it, one that Redo cannot read, and one that you changed between two edits of a turn when a later undo became final and the chat was opened again. Before, these changes of yours could be lost. On Windows and macOS a file the agent named in two spellings can be undone after a restart, also in existing chats.
+- Stop in a native tab with commands in the background ends the turn at once, also while the disk is slow.
 - On macOS, a background command of a native tab that ends just as you stop it or close its tab is no longer recorded as failed with "Operation not permitted".
 - The native agent can set a subagent's effort (`effort` in the Task tool), one of the levels its model lists. Left out, the subagent uses its agent file's effort or the tab's, as before.
 - A subagent on a model whose context window is not known is refused at once when the instructions and tools alone are too large for the 64,000 tokens assumed. It used to fail after two summaries. A native tab on such a model shows a note instead. Both say where to set the window.

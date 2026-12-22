@@ -67,7 +67,7 @@ pub struct Shells {
     pub(crate) sealed: Mutex<bool>,
     /// True once a real close has started; late registrations are refused and ended.
     closing: AtomicBool,
-    /// Incremented under `sealed` on each `pause_running()` snapshot: any work spawned before a
+    /// Incremented under `list` on each `pause_running()` snapshot: any work spawned before a
     /// Stop whose `register()` lands after `pause_running()` inherits the pause watermark, while
     /// new work started by a later automatic round (e.g. a resumed goal) does not.
     stop_epoch: AtomicU64,
@@ -1495,19 +1495,28 @@ impl Shells {
     }
 
     /// A new automatic round may start new work. Only an actual, saved
-    /// submission releases the executions in this snapshot.
-    pub(crate) fn pause_running(&self) {
+    /// submission releases the executions in this snapshot. Only in memory, so that Stop does not
+    /// wait for a disk: [`Self::save_paused`] saves what it returns.
+    pub(crate) fn pause_running(&self) -> Vec<Arc<Background>> {
+        let list = self.list.held();
+        let resume_at = self.users() + 1;
+        self.stop_epoch.fetch_add(1, Ordering::AcqRel);
+        list.iter()
+            .filter(|b| b.ending().is_none())
+            .filter(|b| b.resume_at.swap(resume_at, Ordering::AcqRel) != resume_at || b.capture.is_some())
+            .cloned()
+            .collect()
+    }
+
+    /// Saves the work a Stop paused. What ended since saved its own end, and a sealed ledger was
+    /// saved by what sealed it.
+    pub(crate) fn save_paused(&self, paused: &[Arc<Background>]) {
         let gate = self.sealed.held();
         if *gate {
             return;
         }
-        let resume_at = self.users() + 1;
-        self.stop_epoch.fetch_add(1, Ordering::AcqRel);
-        let running: Vec<_> = self.list.held().iter().filter(|b| b.ending().is_none()).cloned().collect();
-        for b in running {
-            if b.resume_at.swap(resume_at, Ordering::AcqRel) != resume_at || b.capture.is_some() {
-                self.save_work(&b, true);
-            }
+        for b in paused.iter().filter(|b| b.ending().is_none()) {
+            self.save_work(b, true);
         }
     }
 
@@ -1831,10 +1840,14 @@ impl Shells {
         if let Some(launch) = launch {
             let _ = shell.launch.set(launch);
         }
-        if self.stop_epoch.load(Ordering::Acquire) != shell.spawn_epoch {
-            shell.resume_at.fetch_max(self.users() + 1, Ordering::AcqRel);
+        {
+            // With the list held, a Stop either finds this work there or is seen here.
+            let mut list = self.list.held();
+            if self.stop_epoch.load(Ordering::Acquire) != shell.spawn_epoch {
+                shell.resume_at.fetch_max(self.users() + 1, Ordering::AcqRel);
+            }
+            list.push(shell.clone());
         }
-        self.list.held().push(shell.clone());
         self.save(shell);
         drop(gate);
         self.notify();
