@@ -11,7 +11,6 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use oi_kit_provider_types::conversation::message::{Message, MessageContent};
 use ring::digest::{SHA256, digest};
 
@@ -20,13 +19,23 @@ use ring::digest::{SHA256, digest};
 pub(crate) enum Asker<'a> {
     /// A conversation, on this connection (the name of its provider) and model.
     Conversation { provider: &'a str, model: &'a str },
-    /// A request beside the conversation, such as a side question: no call is its own.
+    /// A request beside the conversation, such as a side question. It is no part of it, so the calls
+    /// of the last round are not its own. The rounds before are over, and keep the names the
+    /// conversation's cache begins with.
     Aside,
 }
 
-/// 32 characters of what every service takes in an id.
+/// Nine letters and digits: what the strictest service takes in an id (Mistral takes nothing else).
 fn renamed(id: &str) -> String {
-    format!("earlier_{}", &URL_SAFE_NO_PAD.encode(digest(&SHA256, id.as_bytes()))[..24])
+    const LETTERS: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let hash = digest(&SHA256, id.as_bytes());
+    let mut n = hash.as_ref()[..8].iter().fold(0u64, |n, byte| n << 8 | u64::from(*byte));
+    let mut name = String::with_capacity(9);
+    for _ in 0..9 {
+        name.push(char::from(LETTERS[(n % 62) as usize]));
+        n /= 62;
+    }
+    name
 }
 
 fn calls(message: &Message) -> impl Iterator<Item = &str> {
@@ -41,14 +50,15 @@ fn calls(message: &Message) -> impl Iterator<Item = &str> {
 /// names, and so the start of the request its cache.
 pub(crate) fn detached<'a>(messages: &'a [Message], asker: Asker) -> Cow<'a, [Message]> {
     let foreign = |m: &Message| match asker {
-        Asker::Aside => true,
+        Asker::Aside => false,
         Asker::Conversation { provider, model } => {
             m.metadata.inference.as_ref().is_some_and(|i| i.provider != provider || i.requested_model != model)
         }
     };
     let mut others: HashSet<&str> = messages.iter().filter(|m| foreign(m)).flat_map(calls).collect();
-    let forked = |m: &Message| crate::history::inherited(m) && calls(m).next().is_some();
-    if let Some(last) = messages.iter().rposition(forked) {
+    let aside = matches!(asker, Asker::Aside);
+    let round = |m: &Message| (aside || crate::history::inherited(m)) && calls(m).next().is_some();
+    if let Some(last) = messages.iter().rposition(round) {
         // One answer can be stored in several pieces, one after the other.
         let answer = messages[..=last].iter().rev().take_while(|m| m.role == rmcp::model::Role::Assistant);
         others.extend(answer.flat_map(calls));

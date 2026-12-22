@@ -55,7 +55,10 @@ const NOT_SAVED: &str = "Not saved: what the model wrote is still on screen; cop
 pub enum CompactionOutcome {
     Applied,
     Discarded,
-    Failed,
+    /// `refused`: by the service, for good.
+    Failed {
+        refused: bool,
+    },
 }
 pub const ENDPOINT_CHANGED: &str =
     "This tab's endpoint changed. Choose a model again or restore the endpoint in Settings.";
@@ -2122,6 +2125,9 @@ impl Inner {
             }
             // Ended by Stop or by a message sent meanwhile: nothing failed.
             Err(why) if quiet && why.ends_with(": Stopped.") => return CompactionOutcome::Discarded,
+            Err(why) if why.ends_with(": Stopped.") => {
+                Err("The conversation was not compacted: it moved on while the summary was written.".into())
+            }
             Err(why) => Err(why),
         };
         match applied {
@@ -2146,7 +2152,7 @@ impl Inner {
                 } else {
                     self.notice(&why);
                 }
-                CompactionOutcome::Failed
+                CompactionOutcome::Failed { refused: why.contains(claude_switch_agent::compaction::REFUSED) }
             }
         }
     }

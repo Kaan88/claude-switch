@@ -242,7 +242,7 @@ checks. A tool call cut off by a kill is not run again. Nothing is deleted by it
 
 - Compaction uses the job's own model only; the handover writer of the window's settings is not here. A
   conversation that still outgrows the model ends with `context_full`.
-- An answer with `x-should-retry: false` is never tried again.
+- An answer with `x-should-retry: false` is not tried again.
 - A 429 whose `retry-after` is up to a minute, such as a gateway that is busy, is waited
   for with growing waits, up to ten minutes for one model call; it then ends with `provider`, not
   `usage_limit`. Any other 429 is tried again three times, after its `retry-after` of up to an hour

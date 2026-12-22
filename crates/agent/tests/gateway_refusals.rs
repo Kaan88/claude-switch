@@ -12,7 +12,7 @@ use claude_switch_agent::provider::SESSION_HEADER;
 use claude_switch_agent::{Config, End, Event, Failure, Format, Secret, Session};
 use serde_json::{Value, json};
 
-const BOTH: [Format; 2] = [Format::Anthropic, Format::OpenAi];
+const ALL: [Format; 3] = [Format::Anthropic, Format::OpenAi, Format::Responses];
 
 struct Dir(PathBuf);
 
@@ -104,17 +104,23 @@ fn refusal(format: Format, status: u16, code: &str, message: &str) -> Reply {
         _ => json!({"error": {"message": message, "type": kind, "param": null, "code": code}}),
     };
     if status == 429 {
-        Reply::status_with(status, &[("x-should-retry", "true"), ("retry-after", "1")], body)
+        // The gateway says 1; the tests do not wait for it.
+        Reply::status_with(status, &[("x-should-retry", "true"), ("retry-after", "0")], body)
     } else {
         Reply::status_with(status, &[("x-should-retry", "false")], body)
     }
+}
+
+/// The name a conversation's requests give it. The gateway takes none on the Responses route.
+fn named(format: Format, session: &str) -> Option<&str> {
+    (format != Format::Responses).then_some(session)
 }
 
 const SESSION_BUSY: &str = "this session is still answering an earlier request; try again shortly";
 
 #[test]
 fn a_request_the_service_says_not_to_repeat_is_sent_once() {
-    for format in BOTH {
+    for format in ALL {
         for (status, code, message) in [
             (409, "tool_results_mismatch", "the tool results do not match the run that is waiting for them"),
             (409, "tool_results_scope_mismatch", "the tool results belong to a different account, route or session"),
@@ -136,7 +142,7 @@ fn a_request_the_service_says_not_to_repeat_is_sent_once() {
 
 #[test]
 fn a_failure_the_service_says_nothing_of_is_still_tried_again() {
-    for format in BOTH {
+    for format in ALL {
         let dir = Dir::new("again");
         let model =
             FakeModel::start(vec![Reply::status(500, json!({"error": {"message": "x"}})), answer(format, "ok")]);
@@ -149,22 +155,91 @@ fn a_failure_the_service_says_nothing_of_is_still_tried_again() {
 /// `session_busy` is waited for: the same request again, no tool twice, no word of the account.
 #[test]
 fn a_busy_session_is_waited_for_and_is_no_account_out_of_usage() {
-    for format in BOTH {
+    claude_switch_agent::retry::first_wait_ms(5);
+    for format in ALL {
         let dir = Dir::new("busy");
-        let model = FakeModel::start(vec![
-            calling(format, &[Call("r1", "Read", json!({"file_path": "a.txt"}))]),
-            refusal(format, 429, "session_busy", SESSION_BUSY),
-            refusal(format, 429, "session_busy", SESSION_BUSY),
-            answer(format, "fine"),
-        ]);
+        let mut script = vec![calling(format, &[Call("r1", "Read", json!({"file_path": "a.txt"}))])];
+        // More than the three new tries other failures get.
+        script.extend((0..6).map(|_| refusal(format, 429, "session_busy", SESSION_BUSY)));
+        script.push(answer(format, "fine"));
+        let model = FakeModel::start(script);
         let tab = Tab::open(config(format, &model, &dir.0, "sonnet"), &dir.0);
         let events = tab.turn("hi");
         assert_eq!(end(&events), End::Done, "{events:?}");
         assert_eq!(events.iter().filter(|e| matches!(e, Event::ToolResult { .. })).count(), 1);
         let asked = model.model_requests();
-        assert_eq!(asked.len(), 4);
-        assert!(asked[2..].iter().all(|r| r.body == asked[1].body && r.header(SESSION_HEADER) == Some("s")));
+        assert_eq!(asked.len(), 8);
+        assert!(asked[2..].iter().all(|r| r.body == asked[1].body && r.header(SESSION_HEADER) == named(format, "s")));
         assert_eq!(tab.session.last_usage_stop(), None);
+    }
+}
+
+/// The line about the wait goes once the wait is over, also when the request then fails.
+#[test]
+fn a_wait_that_ends_in_a_refusal_is_told_to_be_over() {
+    claude_switch_agent::retry::first_wait_ms(5);
+    for format in ALL {
+        let dir = Dir::new("over");
+        let model = FakeModel::start(vec![
+            refusal(format, 429, "session_busy", SESSION_BUSY),
+            refusal(format, 409, "tool_results_scope_mismatch", "another session"),
+        ]);
+        let tab = Tab::open(config(format, &model, &dir.0, "sonnet"), &dir.0);
+        let events = tab.turn("hi");
+        assert!(matches!(end(&events), End::Failed { .. }), "{events:?}");
+        let waits: Vec<_> =
+            events.iter().filter_map(|e| if let Event::Busy(w) = e { Some(*w) } else { None }).collect();
+        assert!(waits.len() == 2 && waits[0].is_some() && waits[1].is_none(), "{format:?}: {waits:?}");
+        assert_eq!(model.model_requests().len(), 2);
+    }
+}
+
+#[test]
+fn a_429_not_to_be_repeated_is_not_called_a_busy_gateway() {
+    for format in ALL {
+        let dir = Dir::new("429-final");
+        let model = FakeModel::start_dynamic(|_| {
+            Reply::status_with(
+                429,
+                &[("x-should-retry", "false"), ("retry-after", "5")],
+                json!({"error": {"type": "rate_limit_error", "message": "no more today"}}),
+            )
+        });
+        let tab = Tab::open(config(format, &model, &dir.0, "sonnet"), &dir.0);
+        let events = tab.turn("hi");
+        let End::Failed { message, .. } = end(&events) else { panic!("{events:?}") };
+        assert!(!message.contains("busy") && !message.contains("not out of usage"), "{format:?}: {message}");
+        assert_eq!(model.model_requests().len(), 1);
+    }
+}
+
+/// claude-workers 0.8.5 takes a moment to notice that a request was given up, and refuses the next
+/// one meanwhile: with 409, for good, though it passes.
+#[test]
+fn a_message_right_after_stop_outlasts_the_request_that_was_given_up() {
+    let mismatch = "the tool results do not match the run that is waiting for them";
+    for format in ALL {
+        let dir = Dir::new("given-up");
+        let (go, gate) = mpsc::channel();
+        let model = FakeModel::start(vec![
+            Reply::Gate(gate, Box::new(answer(format, "never read"))),
+            refusal(format, 409, "tool_results_mismatch", mismatch),
+            refusal(format, 409, "tool_results_mismatch", mismatch),
+            answer(format, "Went on."),
+        ]);
+        let tab = Tab::open(config(format, &model, &dir.0, "sonnet"), &dir.0);
+        tab.session.send("One");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while model.model_requests().is_empty() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        tab.session.stop();
+        assert_eq!(end(&tab.until_idle()), End::Stopped);
+        let events = tab.turn("Two");
+        let _ = go.send(());
+        assert_eq!(end(&events), End::Done, "{format:?}: {events:?}");
+        assert_eq!(model.model_requests().len(), 4);
     }
 }
 
@@ -231,10 +306,11 @@ fn read(id: &str) -> Call<'_> {
 /// side question holds the first with its result, under no session.
 #[test]
 fn a_side_question_in_a_round_does_not_name_the_calls_the_round_waits_for() {
-    for format in [Format::Anthropic, Format::OpenAi, Format::Responses] {
+    for format in ALL {
         let dir = Dir::new("side");
         let (release, gate) = mpsc::channel();
         let model = FakeModel::start(vec![
+            calling(format, &[read("old-1")]),
             calling(format, &[read("live-1")]),
             // The round's next request is on its way: its run may not have taken the result yet.
             Reply::Gate(gate, Box::new(answer(format, "Main."))),
@@ -243,7 +319,7 @@ fn a_side_question_in_a_round_does_not_name_the_calls_the_round_waits_for() {
         let tab = Tab::open(config(format, &model, &dir.0, "sonnet"), &dir.0);
         tab.session.send("Read it");
         let deadline = Instant::now() + Duration::from_secs(20);
-        while model.model_requests().len() < 2 {
+        while model.model_requests().len() < 3 {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -251,12 +327,16 @@ fn a_side_question_in_a_round_does_not_name_the_calls_the_round_waits_for() {
         release.send(()).unwrap();
         assert_eq!(end(&tab.until_idle()), End::Done);
         let r = model.model_requests();
-        assert_eq!(ids(format, &r[1]), (vec!["live-1".into()], vec!["live-1".into()]), "{format:?}: the round's own");
-        assert_eq!(r[2].header(SESSION_HEADER), None);
-        let (calls, results) = ids(format, &r[2]);
-        assert_eq!((calls.len(), &calls), (1, &results), "{format:?}: the call and its result still belong together");
-        assert_ne!(calls[0], "live-1", "{format:?}");
-        assert!(String::from_utf8_lossy(&r[2].body).contains("alpha"), "{format:?}: the result itself is kept");
+        let own = vec!["old-1".to_owned(), "live-1".to_owned()];
+        assert_eq!(ids(format, &r[2]), (own.clone(), own), "{format:?}: the round's own");
+        assert_eq!(r[3].header(SESSION_HEADER), None);
+        let (calls, results) = ids(format, &r[3]);
+        assert_eq!((calls.len(), &calls), (2, &results), "{format:?}: a call and its result still belong together");
+        assert_eq!(calls[0], "old-1", "{format:?}: what is over keeps its name, and the request its cache");
+        assert_ne!(calls[1], "live-1", "{format:?}");
+        // What Mistral asks of an id, the strictest there is.
+        assert!(calls[1].len() == 9 && calls[1].bytes().all(|b| b.is_ascii_alphanumeric()), "{}", calls[1]);
+        assert!(String::from_utf8_lossy(&r[3].body).contains("alpha"), "{format:?}: the result itself is kept");
     }
 }
 
@@ -328,11 +408,11 @@ fn a_model_or_route_chosen_after_stop_is_not_refused_for_the_stopped_call() {
     }
 }
 
-/// The conversation's own calls keep their names over turns, reopening and a changed key, or every
-/// request would look like a changed history and begin a new process.
+/// The conversation's own calls keep their names over turns and reopening, or every request would
+/// look like a changed history and begin a new process.
 #[test]
 fn a_conversations_own_calls_keep_their_names() {
-    for format in BOTH {
+    for format in ALL {
         let dir = Dir::new("own");
         let model = FakeModel::start(vec![calling(format, &[read("own-1")]), answer(format, "One.")]);
         model.set_handler(move |_| answer(format, "More."));
@@ -346,7 +426,7 @@ fn a_conversations_own_calls_keep_their_names() {
         assert_eq!(r.len(), 4);
         for r in &r[1..] {
             assert_eq!(ids(format, r), (vec!["own-1".into()], vec!["own-1".into()]), "{format:?}");
-            assert_eq!(r.header(SESSION_HEADER), Some("s"));
+            assert_eq!(r.header(SESSION_HEADER), named(format, "s"));
         }
     }
 }

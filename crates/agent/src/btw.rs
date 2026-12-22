@@ -416,13 +416,13 @@ mod tests {
             "AQID",
             "tool_use",
             "tool_result",
-            "test-call",
             "tool-output-start",
             "recent-answer",
         ] {
             assert!(messages.contains(kept), "{kept}");
         }
-        for omitted in ["hidden-by-compaction", "old-turn-", "old-untorn-answer", "tool-output-tail"] {
+        // The last round's call goes under another name ([`crate::provider::detached`]).
+        for omitted in ["hidden-by-compaction", "old-turn-", "old-untorn-answer", "tool-output-tail", "test-call"] {
             assert!(!messages.contains(omitted), "{omitted}");
         }
     }

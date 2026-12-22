@@ -5,8 +5,9 @@
 use std::fmt::{self, Write as _};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
 
-use oi_kit_provider_types::retry::{Patience, RetryConfig, patient};
+use oi_kit_provider_types::retry::{Patience, RetryConfig, Settling, patient, patiently};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Metadata, Subscriber, span};
 
@@ -23,12 +24,19 @@ pub struct Retry {
 type Told = Arc<dyn Fn(crate::Event) + Send + Sync>;
 
 /// How long a turn waits for a gateway that is busy, with too many runs at once or with an earlier
-/// request of the same session. Its `Retry-After` is always a second, and that ends when a run does, so the waits grow to half a minute, and
-/// there are up to ten minutes of them for one model call.
+/// request of the same session. Its `Retry-After` is always a second, and that ends when a run does,
+/// so the waits grow to half a minute, and there are up to ten minutes of them for one model call.
 const TRIES: usize = 24;
 const LONGEST_WAIT_MS: u64 = 30_000;
 const PATIENCE: std::time::Duration = std::time::Duration::from_secs(600);
 static FIRST_WAIT_MS: AtomicU64 = AtomicU64::new(1_000);
+
+/// How long the gateway may take to notice that a request of the session was given up (Stop, or a
+/// message sent over a summary).
+pub(crate) const SETTLE: std::time::Duration = std::time::Duration::from_secs(15);
+/// claude-workers 0.8.5 then refuses the next one with these words, and for good. Later ones say
+/// that the session is busy.
+const STILL_ANSWERS: &str = "the tool results do not match the run";
 
 /// For tests: the waits grow from `ms`. A longer `Retry-After` still counts.
 #[cfg(any(test, feature = "fake"))]
@@ -36,9 +44,13 @@ pub fn first_wait_ms(ms: u64) {
     FIRST_WAIT_MS.store(ms, Ordering::Relaxed);
 }
 
-fn patience() -> Patience {
+fn patience(settling: Option<Instant>) -> Patience {
     let first = FIRST_WAIT_MS.load(Ordering::Relaxed);
-    Patience { tries: RetryConfig::new(TRIES, first, 2.0, LONGEST_WAIT_MS.min(first * 30)), total: PATIENCE }
+    Patience {
+        tries: RetryConfig::new(TRIES, first, 2.0, LONGEST_WAIT_MS.min(first * 30)),
+        total: PATIENCE,
+        settling: settling.map(|until| Settling { until, says: STILL_ANSWERS }),
+    }
 }
 
 tokio::task_local! {
@@ -65,12 +77,35 @@ pub(crate) fn new_call() {
     let _ = RESET.try_with(|r| r.take());
 }
 
-/// Runs a turn with `told` hearing of its retries and of its waits for a busy gateway.
-pub(crate) async fn telling<T>(told: Told, turn: impl Future<Output = T>) -> (T, Option<String>) {
+/// The turn's patience and its listener, for model calls the turn makes on another thread: what is
+/// task-local does not reach them.
+pub(crate) struct Carried(Option<Told>);
+
+impl Carried {
+    pub(crate) fn from_turn() -> Self {
+        Self(TOLD.try_with(Clone::clone).ok())
+    }
+
+    pub(crate) fn run<T>(self, calls: impl FnOnce() -> T) -> T {
+        let calls = || patiently(patience(None), || tracing::subscriber::with_default(Listener, calls));
+        match self.0 {
+            Some(told) => TOLD.sync_scope(told, calls),
+            None => calls(),
+        }
+    }
+}
+
+/// Runs a turn with `told` hearing of its retries and of its waits for a busy gateway. Until
+/// `settling` the gateway may still answer a request that was given up.
+pub(crate) async fn telling<T>(
+    told: Told,
+    settling: Option<Instant>,
+    turn: impl Future<Output = T>,
+) -> (T, Option<String>) {
     use tracing::instrument::WithSubscriber;
     RESET
         .scope(Default::default(), async {
-            let result = TOLD.scope(told, patient(patience(), turn).with_subscriber(Listener)).await;
+            let result = TOLD.scope(told, patient(patience(settling), turn).with_subscriber(Listener)).await;
             (result, RESET.with(|r| r.take()))
         })
         .await
@@ -144,7 +179,7 @@ struct Listener;
 
 const TARGET: &str = "oi_kit_provider_types::retry";
 const START: &str = "Request failed, retrying (";
-const ACCEPTED: &str = "Request accepted after waiting";
+const WAITED: &str = "The wait for a busy service is over";
 
 #[derive(Default)]
 struct Message(String);
@@ -173,7 +208,7 @@ impl Subscriber for Listener {
             let _ = RESET.try_with(|r| r.replace(reset_field(&message.0)));
             return;
         }
-        if message.0 == ACCEPTED {
+        if message.0 == WAITED {
             let _ = TOLD.try_with(|told| told(crate::Event::Busy(None)));
         } else if let Some((retry, wait)) = parse(&message.0) {
             let _ = TOLD.try_with(|told| {
@@ -217,7 +252,7 @@ mod tests {
     fn a_busy_gateway_is_waited_for_longer_each_time_and_not_for_ever() {
         use oi_kit_provider_types::retry::Waits;
         use std::time::Duration;
-        let patience = patience();
+        let patience = patience(None);
         let mut waits = Waits::default();
         let all: Vec<_> = std::iter::from_fn(|| waits.next(Duration::from_secs(1), &patience)).collect();
         assert!(all.iter().all(|w| *w >= Duration::from_secs(1)), "{all:?}");

@@ -113,7 +113,21 @@ pub struct Patience {
     pub tries: RetryConfig,
     /// The most all the waits of one call may add up to.
     pub total: Duration,
+    /// A refusal for good that may pass by itself.
+    pub settling: Option<Settling>,
 }
+
+/// Claude Switch: the caller has just given up a request, which the service may not have noticed.
+/// Until then a refusal that `says` this is tried again as other failures are.
+#[derive(Debug, Clone)]
+pub struct Settling {
+    pub until: std::time::Instant,
+    pub says: &'static str,
+}
+
+/// Claude Switch: ends the text of a failure that would have been tried again, had the service not
+/// refused the request for good. Whoever sends the same request later can tell by it.
+pub const REFUSED: &str = "The service asks not to send this again.";
 
 tokio::task_local! {
     static PATIENCE: Patience;
@@ -125,14 +139,19 @@ pub async fn patient<F: Future>(patience: Patience, calls: F) -> F::Output {
     PATIENCE.scope(patience, calls).await
 }
 
+/// Claude Switch: [`patient`] for `calls` that this thread makes and blocks on.
+pub fn patiently<T>(patience: Patience, calls: impl FnOnce() -> T) -> T {
+    PATIENCE.sync_scope(patience, calls)
+}
+
 tokio::task_local! {
-    static REFUSED: std::cell::Cell<bool>;
+    static FOR_GOOD: std::cell::Cell<bool>;
 }
 
 /// Claude Switch: the service said that the request being made must not be sent again
 /// (`x-should-retry: false`). `with_retry` then gives the failure back at once.
 pub fn refused_for_good() {
-    let _ = REFUSED.try_with(|refused| refused.set(true));
+    let _ = FOR_GOOD.try_with(|refused| refused.set(true));
 }
 
 /// The waits of one call for a busy service.
@@ -258,29 +277,43 @@ impl<P: Provider> ProviderRetry for P {
         let mut auth_retried = false;
         let patience = PATIENCE.try_with(Patience::clone).ok();
         let mut waits = Waits::default();
+        let mut waiting = false;
 
         loop {
             let call = operation();
-            let (tried, refused) = REFUSED
+            let (tried, refused) = FOR_GOOD
                 .scope(std::cell::Cell::new(false), async move {
                     let tried = call.await;
-                    (tried, REFUSED.with(std::cell::Cell::get))
+                    (tried, FOR_GOOD.with(std::cell::Cell::get))
                 })
                 .await;
-            return match tried {
-                Ok(result) => {
-                    if waits.tries > 0 {
-                        tracing::warn!("Request accepted after waiting");
-                    }
-                    Ok(result)
+            let settling = |error: &ProviderError| {
+                patience
+                    .as_ref()
+                    .and_then(|p| p.settling.as_ref())
+                    .is_some_and(|s| {
+                        std::time::Instant::now() < s.until && error.to_string().contains(s.says)
+                    })
+            };
+            let refused = refused && !tried.as_ref().is_err_and(settling);
+            let wait = match (&patience, &tried) {
+                (Some(patience), Err(error)) if !refused => {
+                    error.busy().map(|asked| waits.next(asked, patience))
                 }
-                Err(error) => {
-                    if let (Some(patience), Some(asked), false) =
-                        (&patience, error.busy(), refused)
-                    {
-                        let Some(delay) = waits.next(asked, patience) else {
+                _ => None,
+            };
+            if waiting && !matches!(wait, Some(Some(_))) {
+                waiting = false;
+                tracing::warn!("The wait for a busy service is over");
+            }
+            return match tried {
+                Ok(result) => Ok(result),
+                Err(mut error) => {
+                    if let (Some(patience), Some(delay)) = (&patience, wait) {
+                        let Some(delay) = delay else {
                             return Err(error);
                         };
+                        waiting = true;
                         tracing::warn!(
                             "Request failed, retrying ({}/{}, in {} ms): {:?}",
                             waits.tries,
@@ -344,6 +377,20 @@ impl<P: Provider> ProviderRetry for P {
                         continue;
                     }
 
+                    if refused {
+                        match &mut error {
+                            // Not one of the short waits, whatever `Retry-After` says.
+                            ProviderError::RateLimitExceeded { retry_delay, .. } => {
+                                *retry_delay = None;
+                            }
+                            error if should_retry(error, &config) => {
+                                if let Some(details) = error.details_mut() {
+                                    details.push_str(&format!(" ({REFUSED})"));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     Err(error)
                 }
             };

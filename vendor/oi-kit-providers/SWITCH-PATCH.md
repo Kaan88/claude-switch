@@ -7,4 +7,5 @@ sends a request that can never succeed three more times. Replace this patch when
 header itself.
 
 `api_client.rs`: the test module `native_tls_tests` is left out. It holds upstream's published test
-private keys, which key scanners refuse, and Switch does not build that feature.
+private keys, which key scanners refuse, and Switch does not build that feature. Four comments name the
+PEM labels without their header lines for the same reason.
