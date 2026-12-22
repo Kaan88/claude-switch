@@ -1030,7 +1030,7 @@ pub fn create_request_for_model(
 
 /// Process streaming response from Anthropic's API
 pub fn response_to_streaming_message<S>(
-    mut stream: S,
+    stream: S,
 ) -> impl futures::Stream<Item = anyhow::Result<(Option<Message>, Option<ProviderUsage>)>> + 'static
 where
     S: futures::Stream<Item = anyhow::Result<String>> + Unpin + MaybeSend + 'static,
@@ -1076,6 +1076,7 @@ where
             arguments: String,
         }
 
+        let mut stream = crate::alive::watched(stream);
         let mut accumulated_tool_calls: std::collections::HashMap<i32, StreamingToolCall> = std::collections::HashMap::new();
         let mut held = Vec::new();
         let mut final_usage: Option<ProviderUsage> = None;
