@@ -161,9 +161,10 @@ impl Endpoint {
 
     /// Stable destination identity for scoping learned context limits: wire format, sign-in mode,
     /// normalized address, and provider parameters (never the display name alone). Changing the
-    /// address, format or provider invalidates any previously learned limit.
+    /// address, format or provider invalidates any previously learned limit. One saved while the
+    /// path was lowercased too fits only an address that is lowercase; the others are pruned.
     pub fn window_identity(&self) -> String {
-        let url = self.base_url.trim().trim_end_matches('/').to_ascii_lowercase();
+        let url = normalize_endpoint_url(&self.base_url);
         let mut out = format!("{}|{}|{url}", self.format.name(), u8::from(self.chatgpt));
         if let Some(p) = &self.provider {
             out.push('|');
@@ -1191,6 +1192,30 @@ mod tests {
             assert_eq!(e.window_of(unknown), None, "{unknown}: nothing is guessed");
         }
         assert_eq!(e.other_windows("opus").len(), 2);
+    }
+
+    /// Paths that differ in case are two services; a scheme and a host are not. A limit saved under
+    /// the old, lowercased address stays only where the address is that.
+    #[test]
+    fn a_learned_window_belongs_to_one_path_and_any_case_of_the_host() {
+        let at = |url: &str| Endpoint { name: url.into(), base_url: url.into(), ..Endpoint::default() };
+        let (one, two) = (at("https://Gate.example/TeamA/v1"), at("https://gate.example/teama/v1"));
+        let mut agent = NativeAgent { endpoints: vec![one.clone(), two.clone()], ..NativeAgent::default() };
+        assert!(agent.set_learned_window(&one, "opus", 90_000));
+        assert_eq!(agent.learned_window(&two, "opus"), None);
+        assert_eq!(agent.learned_window(&at("HTTPS://GATE.example/TeamA/v1/"), "opus"), Some(90_000));
+
+        let old = |url: &str| LearnedWindow {
+            endpoint_identity: two.window_identity().replace("https://gate.example/teama/v1", url),
+            model: "sonnet".into(),
+            window: 70_000,
+        };
+        agent.learned_windows = vec![old("https://gate.example/teama/v1")];
+        assert_eq!(agent.learned_window(&two, "sonnet"), Some(70_000));
+        assert_eq!(agent.learned_window(&one, "sonnet"), None);
+        agent.endpoints = vec![one];
+        assert!(agent.prune_learned_windows());
+        assert!(agent.learned_windows.is_empty());
     }
 
     #[test]

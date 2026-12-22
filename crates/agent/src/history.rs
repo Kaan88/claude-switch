@@ -101,6 +101,7 @@ pub struct History {
     model: String,
     catalogue: Mutex<String>,
     cost: Mutex<RecordedCost>,
+    costs: Mutex<CostQueue>,
     endpoint_name: Option<String>,
     endpoint_id: Option<String>,
     state: Mutex<State>,
@@ -114,6 +115,20 @@ pub struct History {
     /// Writing a record that holds this fails, for tests.
     #[cfg(any(test, feature = "fake"))]
     pub(crate) broken: Mutex<Option<String>>,
+}
+
+/// The type of a record of extra cost. Not [`OWN_TYPE`]: older versions take an operation of that
+/// they do not know for damage, and skip any other type.
+const COST_TYPE: &str = "native-cost";
+
+/// Extra cost not written yet ([`History::queue_cost`]).
+#[derive(Default)]
+struct CostQueue {
+    nanos: u64,
+    /// A worker writes it.
+    writing: bool,
+    /// Some could not be written.
+    lost: bool,
 }
 
 #[derive(Default, Clone)]
@@ -409,7 +424,7 @@ impl FileEnd {
                 || (record["op"] == "work" && record["item"].is_object())
                 || (record["op"] == "cost" && record["nanos"].is_u64())
                 || (record["op"] == "initial-environment" && record["date"].is_string());
-            let harmless = matches!(record["type"].as_str(), Some("ai-title" | "custom-title"))
+            let harmless = matches!(record["type"].as_str(), Some("ai-title" | "custom-title" | COST_TYPE))
                 || (record["type"] == OWN_TYPE
                     && (!claude_switch_core::transcript::native_record_at(&record, end.len) || bookkeeping));
             if !harmless {
@@ -972,6 +987,7 @@ impl History {
             model: model.into(),
             catalogue: Mutex::new(String::new()),
             cost: Mutex::new(cost),
+            costs: Default::default(),
             endpoint_name: None,
             endpoint_id: None,
             state: Mutex::new(state),
@@ -1067,6 +1083,7 @@ impl History {
     ) -> anyhow::Result<T> {
         let mut old = self.state.lock().unwrap();
         old.writer.check()?;
+        self.write_costs(&mut old);
         #[cfg(any(test, feature = "fake"))]
         if self.broken.lock().unwrap().as_deref() == Some("reopen") {
             return Err(anyhow::anyhow!("simulated reopen failure"));
@@ -1088,7 +1105,9 @@ impl History {
     }
 
     pub(crate) fn close_writer(&self) {
-        self.state.lock().unwrap().writer = Writer::Closed;
+        let mut state = self.state.lock().unwrap();
+        self.write_costs(&mut state);
+        state.writer = Writer::Closed;
     }
 
     pub(crate) fn set_catalogue(&self, catalogue: &str) {
@@ -1098,24 +1117,52 @@ impl History {
     }
 
     /// Appends extra estimated cost (summary writer, goal reviewer, subagent, side question) so
-    /// the session's cumulative cost survives model changes and reopens.
-    pub fn record_cost(&self, nanos: u64) -> io::Result<()> {
-        if nanos == 0 {
-            return Ok(());
+    /// the session's cumulative cost survives model changes and reopens. Never waits for the file:
+    /// a worker writes it, or whoever closes or replaces the writer first. `failed` runs on the
+    /// worker when some of it could not be written ([`Self::take_lost_cost`]).
+    pub(crate) fn queue_cost(self: &Arc<Self>, nanos: u64, failed: impl FnOnce() + Send + 'static) {
+        let mut costs = self.costs.lock().unwrap();
+        costs.nanos = costs.nanos.saturating_add(nanos);
+        if costs.nanos == 0 || std::mem::replace(&mut costs.writing, true) {
+            return;
         }
-        let record = json!({
-            "type": OWN_TYPE,
-            "op": "cost",
-            "nanos": nanos,
-            "sessionId": self.session_id,
-            "timestamp": now(),
+        drop(costs);
+        let history = self.clone();
+        crate::runtime::get().spawn_blocking(move || {
+            loop {
+                history.write_costs(&mut history.state.lock().unwrap());
+                let mut costs = history.costs.lock().unwrap();
+                if costs.nanos == 0 {
+                    costs.writing = false;
+                    let lost = costs.lost;
+                    drop(costs);
+                    if lost {
+                        failed();
+                    }
+                    return;
+                }
+            }
         });
-        let mut state = self.state.lock().unwrap();
-        self.write(&mut state, record, false)?;
+    }
+
+    fn write_costs(&self, state: &mut State) {
+        let nanos = std::mem::take(&mut self.costs.lock().unwrap().nanos);
+        if nanos == 0 {
+            return;
+        }
+        let record = json!({"type": COST_TYPE, "nanos": nanos, "sessionId": self.session_id, "timestamp": now()});
+        if self.write(state, record, false).is_err() {
+            self.costs.lock().unwrap().lost = true;
+            return;
+        }
         let mut cost = self.cost.lock().unwrap();
         cost.nanos = cost.nanos.saturating_add(nanos);
         cost.estimated = true;
-        Ok(())
+    }
+
+    /// Whether extra cost was lost since the last call.
+    pub(crate) fn take_lost_cost(&self) -> bool {
+        std::mem::take(&mut self.costs.lock().unwrap().lost)
     }
 
     /// Aggregates legacy assistant usage records into `nanos` and `estimated` once (called on
@@ -1904,7 +1951,8 @@ fn read<R: Read + Seek>(
             work.push(item);
             continue;
         }
-        if record["type"] == OWN_TYPE && record["op"] == "cost" {
+        // The second form was written for a while before the first.
+        if record["type"] == COST_TYPE || (record["type"] == OWN_TYPE && record["op"] == "cost") {
             if let Some(nanos) = record["nanos"].as_u64() {
                 cost.nanos = cost.nanos.saturating_add(nanos);
                 cost.estimated = true;
@@ -2693,6 +2741,72 @@ mod admission_tests {
             publish_new_file(&tmp, &target, |_, _| Err(io::Error::new(io::ErrorKind::Unsupported, "no hard links")))
                 .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Versions before this one take a record of the agent's own type with an operation they do not
+    /// know for damage, and then refuse a model change and a compaction. Any other type they skip.
+    #[test]
+    fn an_extra_cost_is_a_record_older_versions_skip() {
+        let dir = std::env::temp_dir().join(format!("cs-cost-record-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ses_cost.jsonl");
+        let open = || History::open(&path, "ses_cost", &dir, "model-1", Default::default()).unwrap().0;
+        let history = open();
+        history.message(&Message::user().with_id("u1").with_text("First"), None).unwrap();
+        let history = Arc::new(history);
+        history.queue_cost(500, || panic!("the cost was lost"));
+        history.close_writer();
+        drop(history);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let line = text.lines().find(|l| l.contains("500")).unwrap();
+        let record: Value = serde_json::from_str(line).unwrap();
+        let kind = record["type"].as_str().unwrap();
+        assert!(![OWN_TYPE, "user", "assistant"].contains(&kind), "{line}");
+
+        // The form that was written for a while still counts, and changes no message.
+        let old = json!({"type": OWN_TYPE, "op": "cost", "nanos": 70, "sessionId": "ses_cost"});
+        OpenOptions::new().append(true).open(&path).unwrap().write_all(format!("{old}\n").as_bytes()).unwrap();
+        let history = open();
+        assert_eq!(history.recorded_cost(""), (570, Some(true)));
+        for record in [old, record] {
+            let line = format!("{record}\n");
+            OpenOptions::new().append(true).open(&path).unwrap().write_all(line.as_bytes()).unwrap();
+            assert!(history.is_current().unwrap(), "{line}");
+        }
+        drop(history);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Who reports a cost never waits for the file, and a model change or a close that comes before
+    /// the worker writes it first.
+    #[test]
+    fn queued_cost_is_written_before_the_writer_is_replaced_or_closed() {
+        let dir = std::env::temp_dir().join(format!("cs-cost-queue-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ses_cost.jsonl");
+        let first = Arc::new(History::open(&path, "ses_cost", &dir, "model-1", Default::default()).unwrap().0);
+        // The file is in use, so no worker can write yet.
+        let busy = first.state.lock().unwrap();
+        first.queue_cost(500, || {});
+        first.queue_cost(20, || {});
+        assert!(!std::fs::read_to_string(&path).unwrap().contains(COST_TYPE));
+        drop(busy);
+        let second = first.replace_writer("model-2", &dir, None, None, Default::default(), |h, _| Ok(h)).unwrap();
+        assert_eq!(second.recorded_cost(""), (520, Some(true)));
+        let second = Arc::new(second);
+        second.queue_cost(3, || {});
+        second.close_writer();
+        assert!(!second.take_lost_cost());
+        let third = History::open(&path, "ses_cost", &dir, "model-2", Default::default()).unwrap().0;
+        assert_eq!(third.recorded_cost(""), (523, Some(true)));
+
+        // A closed writer takes no more: whoever asked is told.
+        let (told, lost) = std::sync::mpsc::channel();
+        second.queue_cost(9, move || told.send(()).unwrap());
+        lost.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(second.take_lost_cost() && !second.take_lost_cost());
+        drop(third);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

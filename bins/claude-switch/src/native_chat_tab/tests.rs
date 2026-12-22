@@ -4921,14 +4921,13 @@ fn extra_cost_write_failure_surfaces_error_instead_of_silently_discarding() {
             .unwrap();
     let id2 = st.open_native_agent_tab(&folder, Some(saved), None).unwrap();
     wait(&mut st, "read-only tab ready", |st| st.native_lives[&id2].meter.idle.load(Ordering::Relaxed));
-    let session = st.native_session(id2).unwrap();
-    assert!(
-        session.record_cost_nanos(500_000).is_err(),
-        "extra cost persistence failure must return Err instead of being silently discarded"
-    );
-    // And NativePort must mark accounting incomplete (`estimated == Some(false)`) with a notice.
+    // NativePort must mark accounting incomplete (`estimated == Some(false)`) with a notice.
     st.native_lives[&id2].meter.writer.lock().unwrap().cost_nanos = 500_000;
-    st.drain_opencode_chats(Instant::now());
+    wait(&mut st, "the failure is known", |st| {
+        st.drain_opencode_chats(Instant::now());
+        let pane = st.tabs.get(id2).unwrap().opencode_chat.as_ref().unwrap();
+        pane.attention_status().is_some_and(|s| s.panels.context.estimated == Some(false))
+    });
     let status = st.tabs.get(id2).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
     assert_eq!(status.panels.context.estimated, Some(false));
     assert!(
@@ -5285,7 +5284,7 @@ fn b4_reopen_via_worker_reconciles_learned_window_mcp_search_suggestions_ui_memo
         cfg.endpoint_name = Some("B4GW".into());
         cfg.endpoint_id = Some(endpoint.identity_fingerprint());
         let s = claude_switch_agent::Session::open_file(session_id, cfg, &hist_file, Arc::new(|| {})).unwrap();
-        s.record_cost_nanos(500).unwrap();
+        s.queue_cost_nanos(500);
         s.close();
     }
 

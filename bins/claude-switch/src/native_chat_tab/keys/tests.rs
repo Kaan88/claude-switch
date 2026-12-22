@@ -2609,6 +2609,40 @@ fn a_pick_after_submission_cannot_redirect_a_checkpointed_prompt() {
     assert_eq!(f.asked(), 0);
 }
 
+/// A message sent for one model of the picked endpoint is not sent to another model or effort of it.
+#[test]
+fn another_model_or_effort_picked_on_the_same_endpoint_leaves_the_message_held() {
+    use super::super::tests::{dispatch_send, stage_send};
+    use crate::opencode_chat::types::SendState;
+    for (case, model, variant) in [("model", "other", None), ("effort", "sonnet", Some("high"))] {
+        let (finish, gate) = std::sync::mpsc::channel();
+        let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+        let first = fake::Reply::Gate(gate, Box::new(say("First done.")));
+        let mut f = fixture_with(&format!("repick-{case}"), vec![first, say(".")], script("."), &|_, _| {});
+        let id = f.id;
+        let pick = |f: &mut Fixture, id: &str, variant: Option<&str>| {
+            let m = ModelRef { provider: f.b_name.clone(), id: id.into(), variant: variant.map(str::to_owned) };
+            f.st.tabs.get_mut(f.id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(m);
+        };
+        f.say(id, "First");
+        wait(&mut f, "the turn runs", |f| f.asked() == 1);
+        pick(&mut f, "sonnet", None);
+        stage_send(&mut f.st, id, "For the first pick");
+        dispatch_send(&mut f.st, id);
+        pick(&mut f, model, variant);
+        finish.send(()).unwrap();
+        wait(&mut f, "the tab is on the last pick", |f| {
+            let native = f.st.tabs.get(id).unwrap().native.clone().unwrap();
+            native.endpoint == f.b_name && native.model == model && f.ready(id)
+        });
+        f.turn_ends(id);
+        let status = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+        assert_eq!(status.outgoing.len(), 1, "{case}");
+        assert_eq!(status.outgoing[0].state, SendState::Held, "{case}");
+        assert!(!f.b.model_requests().iter().any(|r| r.json().to_string().contains("For the first pick")), "{case}");
+    }
+}
+
 #[test]
 fn saved_replacement_survives_verification_error() {
     saved_replacement(false);

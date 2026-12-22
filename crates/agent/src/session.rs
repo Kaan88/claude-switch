@@ -2290,16 +2290,22 @@ impl Session {
         self.inner.file.as_ref().map_or((0, None), |f| f.recorded_cost(self.catalogue()))
     }
 
-    /// Appends extra estimated cost (writer, goal reviewer, subagent, side question, suggestions)
-    /// to the session's journal so it survives model changes and reopens. Returns an error if
-    /// persistence fails so the UI can mark the total incomplete instead of discarding it silently.
-    pub fn record_cost_nanos(&self, nanos: u64) -> Result<(), String> {
-        if nanos > 0
-            && let Some(f) = &self.inner.file
-        {
-            f.record_cost(nanos).map_err(|e| e.to_string())?;
+    /// Adds extra estimated cost (writer, goal reviewer, subagent, side question, suggestions) to
+    /// the session's journal so it survives model changes and reopens. Written on a worker; when
+    /// that fails the session wakes its window, and [`Self::take_lost_cost`] says so.
+    pub fn queue_cost_nanos(&self, nanos: u64) {
+        if let Some(file) = &self.inner.file {
+            let inner = Arc::downgrade(&self.inner);
+            file.queue_cost(nanos, move || {
+                if let Some(inner) = inner.upgrade() {
+                    inner.events.wake();
+                }
+            });
         }
-        Ok(())
+    }
+
+    pub fn take_lost_cost(&self) -> bool {
+        self.inner.file.as_ref().is_some_and(|f| f.take_lost_cost())
     }
 
     /// Asks the model, once, for a short title from the first prompt, with no tools, and saves

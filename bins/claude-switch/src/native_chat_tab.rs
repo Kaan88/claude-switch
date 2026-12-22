@@ -1092,7 +1092,7 @@ impl AppState {
                         .any(|o| o.id == id && o.state == crate::opencode_chat::types::SendState::Held)
                 }) || pane.port_is_held(id)
             };
-            sends.iter().any(|(id, _)| !held(id)) || pane.attach().unsent.iter().any(|u| !held(&u.id))
+            sends.iter().any(|sent| !held(sent.id())) || pane.attach().unsent.iter().any(|u| !held(&u.id))
         })
     }
 
@@ -3133,6 +3133,7 @@ impl AppState {
                 }
             };
             config.context_window = effective_window_from(&native_agent_cfg, &endpoint, &nat.model);
+            config.subagent_windows = subagent_windows(&native_agent_cfg, &endpoint, None, &nat.model);
             config.cwd = resolved.folder.clone();
             let (built_rules, uncertain_rules) =
                 Self::build_native_rules_from(&native_agent_cfg, &resolved.folder, &nat, &private_folders);
@@ -4198,6 +4199,7 @@ impl AppState {
             config_for(&self.source, &endpoint, &native.model, native.effort.as_deref())?
         };
         config.context_window = self.effective_window_for(&endpoint, &native.model);
+        config.subagent_windows = subagent_windows(&self.config.native_agent, &endpoint, None, &native.model);
         config.cwd = folder.to_path_buf();
         #[cfg(test)]
         {
@@ -5438,15 +5440,8 @@ impl AppState {
                 effective_context_window(&self.config.native_agent, endpoint, live.endpoint.as_ref(), &native.model);
             // A busy tab too: the subagents it starts from now on run with what Settings says now.
             if let (Some(endpoint), Some(session)) = (endpoint, live.meter.session()) {
-                let mut others = endpoint.other_windows(&native.model);
-                // A model the list leaves out for a while keeps the window the tab opened with, as
-                // the tab's own model does.
-                for (id, opened) in live.endpoint.iter().flat_map(|e| e.other_windows(&native.model)) {
-                    if !endpoint.models.iter().any(|m| m.id == id) {
-                        let window = endpoint.window_of(&id).unwrap_or(opened);
-                        others.insert(id, window);
-                    }
-                }
+                let others =
+                    subagent_windows(&self.config.native_agent, endpoint, live.endpoint.as_ref(), &native.model);
                 session.set_subagent_windows(window, others);
             }
             if live.writing()
@@ -5867,6 +5862,27 @@ fn effective_window_from(
         (None, Some(l)) => Some(l),
         (None, None) => None,
     }
+}
+
+/// The windows of `endpoint`'s models other than `model`, for the subagents that run on them. A
+/// model the list leaves out for a while keeps the window the tab `opened` with, as the tab's own
+/// model does.
+fn subagent_windows(
+    cfg: &claude_switch_core::config::NativeAgent,
+    endpoint: &Endpoint,
+    opened: Option<&Endpoint>,
+    model: &str,
+) -> std::collections::HashMap<String, u64> {
+    let listed = |id: &str| endpoint.models.iter().any(|m| m.id == id);
+    let now = endpoint.models.iter().map(|m| (endpoint, &m.id));
+    let gone = opened.into_iter().flat_map(|e| e.models.iter().map(move |m| (e, &m.id))).filter(|(_, id)| !listed(id));
+    now.chain(gone)
+        .filter(|(_, id)| *id != model)
+        .filter_map(|(from, id)| {
+            let from = if endpoint.window_of(id).is_some() { endpoint } else { from };
+            Some((id.clone(), effective_window_from(cfg, from, id)?))
+        })
+        .collect()
 }
 
 fn auto_menu(

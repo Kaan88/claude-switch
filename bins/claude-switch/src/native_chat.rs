@@ -60,6 +60,21 @@ pub enum CompactionOutcome {
         refused: bool,
     },
 }
+
+/// A message sent while a model change waits, for the model and effort picked then. Any other pick
+/// leaves it held for the user.
+pub(crate) struct SwitchSend {
+    id: String,
+    endpoint: claude_switch_core::config::Endpoint,
+    model: ModelRef,
+}
+
+impl SwitchSend {
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
 pub const ENDPOINT_CHANGED: &str =
     "This tab's endpoint changed. Choose a model again or restore the endpoint in Settings.";
 
@@ -134,7 +149,7 @@ pub struct Meter {
     pub(crate) switch_key: Mutex<Option<crate::native_chat_tab::SwitchKey>>,
     /// Only explicit submissions for the pending destination travel with it, bound to the
     /// endpoint identity they were meant for. The pane's normal held records own the text/pictures.
-    pub(crate) switch_sends: Mutex<Vec<(String, claude_switch_core::config::Endpoint)>>,
+    pub(crate) switch_sends: Mutex<Vec<SwitchSend>>,
     /// Servers of the folder's `.mcp.json` that `/mcp allow` let run; the window saves them in
     /// Settings and starts the tab's session again once its turn is over.
     /// Project servers allowed with `/mcp allow`: name and the mark of the entry as shown.
@@ -291,7 +306,7 @@ impl Meter {
                 }
                 *next.switch_sends.lock().unwrap() = std::mem::take(&mut *switch_sends.lock().unwrap())
                     .into_iter()
-                    .filter(|(_, target)| allowed_sends.as_ref().is_some_and(|ep| target.fits(ep)))
+                    .filter(|sent| allowed_sends.as_ref().is_some_and(|ep| sent.endpoint.fits(ep)))
                     .collect();
                 next.accepted_sends.lock().unwrap().append(&mut *accepted_sends.lock().unwrap());
                 next.title_waits.store(title_waits.swap(false, Ordering::AcqRel), Ordering::Release);
@@ -312,7 +327,7 @@ impl Meter {
                 }
                 *next.switch_sends.lock().unwrap() = std::mem::take(&mut *switch_sends.lock().unwrap())
                     .into_iter()
-                    .filter(|(_, target)| allowed_sends.as_ref().is_some_and(|ep| target.fits(ep)))
+                    .filter(|sent| allowed_sends.as_ref().is_some_and(|ep| sent.endpoint.fits(ep)))
                     .collect();
                 next.accepted_sends.lock().unwrap().append(&mut *accepted_sends.lock().unwrap());
                 next.title_waits.store(title_waits.swap(false, Ordering::AcqRel), Ordering::Release);
@@ -369,6 +384,12 @@ impl Meter {
             session.switching(true);
             session.selection_invalid(false);
         }
+    }
+
+    /// The endpoint a message sent now is for, with the model and effort picked there.
+    fn submission_target(&self, pending: bool) -> Option<(claude_switch_core::config::Endpoint, Option<ModelRef>)> {
+        let picked = self.switch.lock().unwrap().clone();
+        Some((self.submission_endpoint(pending)?, picked))
     }
 
     pub(crate) fn submission_endpoint(&self, pending: bool) -> Option<claude_switch_core::config::Endpoint> {
@@ -1031,10 +1052,7 @@ impl Inner {
     }
 
     fn record_extra_cost(&mut self, nanos: u64) {
-        if self.session.record_cost_nanos(nanos).is_err() {
-            self.status.panels.context.estimated = Some(false);
-            self.notice("Could not save extra session cost to history; reopened totals may be incomplete.");
-        }
+        self.session.queue_cost_nanos(nanos);
     }
 
     fn notice(&mut self, text: &str) {
@@ -1093,10 +1111,12 @@ impl Inner {
             if generated || self.session.is_selection_invalid() {
                 return true;
             }
-            if let Some(target) = self.meter.submission_endpoint(true) {
+            if let Some((endpoint, picked)) = self.meter.submission_target(true)
+                && let Some(model) = picked.or_else(|| self.status.model.clone())
+            {
                 let mut sends = self.meter.switch_sends.lock().unwrap();
-                if !sends.iter().any(|(sent, _)| sent == &id) {
-                    sends.push((id, target));
+                if !sends.iter().any(|sent| sent.id == id) {
+                    sends.push(SwitchSend { id, endpoint, model });
                 }
             }
             return true;
@@ -1764,7 +1784,7 @@ impl Inner {
                     self.notice("That message already went in, so it can't be taken back.");
                     return;
                 }
-                self.meter.switch_sends.lock().unwrap().retain(|(sent, _)| sent != &id);
+                self.meter.switch_sends.lock().unwrap().retain(|sent| sent.id != id);
                 let o = self.status.outgoing.remove(i);
                 self.waiting_for_pictures.retain(|(waiting, _)| *waiting != o.id);
                 self.early.push(Update::PutBack { id: o.id, text: o.text });
@@ -1970,7 +1990,7 @@ impl Inner {
                         .switch_sends
                         .lock()
                         .unwrap()
-                        .retain(|(_, target)| picked_endpoint.as_ref().is_some_and(|ep| target.fits(ep)));
+                        .retain(|s| s.model == m && picked_endpoint.as_ref().is_some_and(|ep| s.endpoint.fits(ep)));
                     if shown && (pending.is_some() || !rebinding) {
                         let had_pending = pending.take().is_some();
                         (false, had_pending)
@@ -2763,9 +2783,9 @@ impl Inner {
         {
             let endpoint_changed = self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed);
             let sends = std::mem::take(&mut *self.meter.switch_sends.lock().unwrap());
-            for (id, target) in sends {
-                if !endpoint_changed && self.meter.opened.as_ref().is_some_and(|opened| target.fits(opened)) {
-                    self.send_held(&id);
+            for sent in sends {
+                if !endpoint_changed && self.meter.opened.as_ref().is_some_and(|opened| sent.endpoint.fits(opened)) {
+                    self.send_held(&sent.id);
                 }
             }
         }
@@ -2799,6 +2819,10 @@ impl Inner {
         }
         self.refresh_bash_asks();
         self.refresh_ask_deadlines();
+        if self.session.take_lost_cost() {
+            self.status.panels.context.estimated = Some(false);
+            self.notice("Could not save extra session cost to history; reopened totals may be incomplete.");
+        }
         let writer = std::mem::take(&mut *self.meter.writer.lock().unwrap());
         if writer != Default::default() {
             let ctx = &mut self.status.panels.context;
