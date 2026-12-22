@@ -473,16 +473,15 @@ impl Item {
     fn render(&self, masked: &dyn Fn(&str) -> Option<String>) -> Rendered<'_> {
         let text = prefix(&self.text, MAX_TEXT);
         let tokens = if matches!(self.label, "Assistant" | "You" | "Compacted") {
-            let tokens = render::markdown(text);
-            // A key written with Markdown's escapes is whole only now.
-            let plain: String = tokens
-                .iter()
-                .filter_map(|t| if let render::Token::Text(text) = t { Some(&**text) } else { None })
-                .collect();
-            masked(&plain).map_or(tokens, |text| vec![render::Token::Text(text.into())])
+            render::markdown(text)
         } else {
             vec![render::Token::Text(text.into())]
         };
+        // A key written with Markdown's escapes is whole only now, or without its backslashes.
+        let plain = render::plain(&tokens);
+        let once = masked(&plain);
+        let bare = render::without_escapes(once.as_deref().unwrap_or(&plain));
+        let tokens = masked(&bare).or(once).map_or(tokens, |text| vec![render::Token::Text(text.into())]);
         Rendered { key: written(self.key), label: self.label, tokens, pending: self.pending }
     }
 }
@@ -735,6 +734,30 @@ mod tests {
                 serde_json::json!([{"kind": "text", "value": "It is [key], really."}])
             );
         }
+    }
+
+    /// WebFetch writes a page's text as Markdown, and a tool's text is shown as it is.
+    #[test]
+    fn a_key_with_markdown_escapes_is_hidden_in_a_tools_text() {
+        let hide = |text: &str| text.contains("gsk_abc_12345").then(|| text.replace("gsk_abc_12345", "[key]"));
+        let shown = |label, text: &str| {
+            let page = encode_page(&[Item::new((1, 0, 0), label, text.into())], None, "first", 0, &hide);
+            serde_json::from_slice::<serde_json::Value>(&page).unwrap()["items"][0]["tokens"].clone()
+        };
+        let text = |text: &str| serde_json::json!([{"kind": "text", "value": text}]);
+        assert_eq!(shown("Tool", r"It is gsk\_abc\_12345."), text("It is [key]."));
+        assert_eq!(shown("Tool", r#"{"text": "gsk\\_abc\\_12345"}"#), text(r#"{"text": "[key]"}"#));
+        assert_eq!(shown("Assistant", r"`gsk\_abc\_12345`"), text("[key]"));
+        assert_eq!(shown("Tool", r"C:\_work\-a\b"), text(r"C:\_work\-a\b"), "other text stays as it is");
+    }
+
+    #[test]
+    fn a_message_keeps_its_lines_when_a_key_is_hidden_in_it() {
+        let hide = |text: &str| text.contains("gsk_abc_12345").then(|| text.replace("gsk_abc_12345", "[key]"));
+        let text = "First.\n\n- one\n- two\n\nIt is gsk\\_abc\\_12345";
+        let page = encode_page(&[Item::new((1, 0, 0), "Assistant", text.into())], None, "first", 0, &hide);
+        let page: serde_json::Value = serde_json::from_slice(&page).unwrap();
+        assert_eq!(page["items"][0]["tokens"][0]["value"], "First.\none\ntwo\nIt is [key]");
     }
 
     #[test]

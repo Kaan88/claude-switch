@@ -46,6 +46,31 @@ pub(super) fn markdown(text: &str) -> Vec<Token<'_>> {
     tokens
 }
 
+/// The words of `tokens`, each block on lines of its own.
+pub(super) fn plain(tokens: &[Token]) -> String {
+    let mut plain = String::new();
+    let mut ended = false;
+    for token in tokens {
+        match token {
+            Token::Text(text) => {
+                if std::mem::take(&mut ended) && !plain.is_empty() && !plain.ends_with('\n') {
+                    plain.push('\n');
+                }
+                plain.push_str(text);
+            }
+            Token::Open(tag) | Token::Close(tag) => ended |= !matches!(*tag, "em" | "strong" | "s" | "code"),
+            Token::Break | Token::Rule => ended = true,
+        }
+    }
+    plain
+}
+
+/// `text` without the backslashes that Markdown, or JSON around it, puts before punctuation.
+pub(super) fn without_escapes(text: &str) -> String {
+    let mut next = text.chars().skip(1);
+    text.chars().filter(|&c| !next.next().is_some_and(|next| c == '\\' && next.is_ascii_punctuation())).collect()
+}
+
 fn name(tag: TagEnd) -> Option<&'static str> {
     Some(match tag {
         TagEnd::Paragraph => "p",

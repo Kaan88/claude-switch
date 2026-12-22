@@ -22,3 +22,6 @@ Keep Switch running and the PC awake while you use it.
 
 The phone shows conversation text, reasoning, tools and their results, and pending cards.
 Use **Earlier** to load more history. Answer questions and approve tools on the PC.
+
+The keys a tab uses itself (its endpoint's, also replaced ones, and its search key) are hidden on
+the phone. Any other key or password that a tool prints is shown, as it is on the PC.

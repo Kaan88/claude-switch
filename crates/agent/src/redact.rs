@@ -237,8 +237,9 @@ pub struct Redactor {
     keys: Vec<Secret>,
 }
 
-/// What Read, Grep and WebFetch write where they cut a text.
-const CUTS: [&str; 3] = [" [line cut]", "\n\n[Output cut: ", "\n\n[Cut: "];
+/// What Read, Grep and WebFetch write where they cut a text, and the mark after a shortened title
+/// or error.
+const CUTS: [&str; 4] = [" [line cut]", "\n\n[Output cut: ", "\n\n[Cut: ", "…"];
 
 /// Only a suffix that might still become a key remains private. A match
 /// beginning before that suffix can already cover some of it.

@@ -20,7 +20,8 @@ pub(super) struct Access {
     validation: Validation,
     cache: Mutex<Keys>,
     client: reqwest::Client,
-    certs: String,
+    /// Where Cloudflare publishes the keys its sign-ins are checked with.
+    jwks_url: String,
     issuer: String,
     readers: Vec<String>,
     #[cfg(test)]
@@ -86,7 +87,7 @@ impl Access {
         validation.leeway = CLOCK_BEHIND;
         Ok(Self {
             client,
-            certs: format!("{}/cdn-cgi/access/certs", endpoint.issuer),
+            jwks_url: format!("{}/cdn-cgi/access/certs", endpoint.issuer),
             validation,
             issuer: endpoint.issuer.clone(),
             readers: endpoint.readers.clone(),
@@ -143,7 +144,7 @@ impl Access {
         if let Some(fixtures) = &self.fixtures {
             return parse_keys(fixtures.lock().unwrap().pop_front()?);
         }
-        let mut response = self.client.get(&self.certs).send().await.ok()?;
+        let mut response = self.client.get(&self.jwks_url).send().await.ok()?;
         if !response.status().is_success() {
             return None;
         }
