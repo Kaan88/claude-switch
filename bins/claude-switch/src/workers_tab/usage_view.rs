@@ -35,6 +35,7 @@ impl Reads {
         Self { path: Some(path), ..Self::default() }
     }
 
+    #[cfg(test)]
     pub fn running(&self) -> bool {
         self.run.is_some()
     }

@@ -161,7 +161,7 @@ impl Worker {
     /// What a job of this worker can reach beyond its folder, when that is more than it seems.
     pub fn warning(&self) -> Option<&'static str> {
         (self.runs == Runs::Codex && self.network)
-            .then_some("Network on: can push and post with your GitHub sign-in even in read-only jobs.")
+            .then_some("Network on: can push and post as you, even in read-only jobs.")
     }
 }
 

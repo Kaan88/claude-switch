@@ -263,7 +263,7 @@ pub(crate) fn rows(st: &AppState) -> Vec<Row> {
         }
         rows.push(Row::text(VALUE + i as u32, name, w.engine()).help(help));
         if let Some(warning) = w.warning() {
-            rows.push(note(&mut n, format!("{}: {}", w.name, warning)));
+            rows.push(note(&mut n, format!("{}: {}", short(&w.name), warning)));
         }
         rows.push(Row::action(TEST + i as u32, st.worker_tests.line(&w.name), "Test"));
     }
