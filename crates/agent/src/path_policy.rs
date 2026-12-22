@@ -601,6 +601,7 @@ fn windows_known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
 }
 
 fn all_home_roots(env: &EnvView) -> Vec<PathBuf> {
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut out = env.homes();
     #[cfg(windows)]
     if !env.is_isolated()
@@ -1074,7 +1075,10 @@ pub fn expand_shell_path_partial(raw: &str, shell: Shell, cwd: &Path, env: &EnvV
             expanded = expanded.replace('\\', "/");
         }
     }
-    if (cfg!(windows) || env.is_isolated()) && shell == Shell::Bash {
+    // An isolated test off Windows maps only a `/tmp` the script itself spells: a value like
+    // `$HOME` may already name a real folder under `/tmp`, and remapping it would hide it.
+    let spells_tmp = trimmed == "/tmp" || trimmed.starts_with("/tmp/");
+    if (cfg!(windows) || (env.is_isolated() && spells_tmp)) && shell == Shell::Bash {
         // Git Bash / MSYS2 (and isolated tests) map `/tmp` to the configured temporary directory.
         let rest = if expanded == "/tmp" { Some("") } else { expanded.strip_prefix("/tmp/") };
         if let Some(rest) = rest {
