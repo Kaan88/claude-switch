@@ -343,9 +343,10 @@ impl Composer {
             }
         }
         if restored || matches!(outcome, Outcome::Edited) {
-            self.end_recall();
             self.cards.expanded.take();
             if !restored {
+                // Undo and Redo move within the drafts. Only a change of the text ends that.
+                self.end_recall();
                 let end = self.editor.caret().0;
                 let old_end = old - (self.editor.text().len() - end);
                 let at = start.min(end);

@@ -5,6 +5,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use mdshared_ui::textarea::TextArea;
+
 use claude_switch_core::transcript::ItemId;
 use mdshared_ui::gfx::{Painter, Rect};
 use mdshared_ui::keys::{KeyName, Mods};
@@ -18,35 +20,49 @@ use crate::view::chat::popups::{HEADER, Kind, Plan, ROW, rank_prompts};
 use crate::view::chat::recall::{prompt_text, step};
 use crate::view::model::Model;
 
-/// Complete live draft moved aside during Up/Down recall, Ctrl+R fill, or starter fill so
-/// restoring returns exact paste cards, undo history, attached files, deferred returns, and
-/// still-preparing picture tasks untouched.
+/// All that one draft is, moved out of the box and back as a whole: the editor with its undo and
+/// redo steps, the cards that follow those steps, attached files, deferred returns, and pictures
+/// that may still be preparing. A draft is in one place only: the box, or [`PromptRecall`].
 pub(super) struct SavedDraft {
-    text: String,
-    caret: usize,
+    editor: TextArea,
     cards: super::cards::Cards,
     pictures: Vec<super::pictures::Chip>,
     attached_files: Vec<PathBuf>,
     deferred_returns: Vec<PromptText>,
     durable: Arc<DraftText>,
+    /// Why a picture failed meanwhile, said once the draft is back in the box.
+    notice: Option<&'static str>,
 }
 
-/// Drafts kept for Ctrl+Z, and for Ctrl+Y after it.
-const KEPT_DRAFTS: usize = 4;
+/// Drafts kept for Ctrl+Z and Ctrl+Y together. Each comes from a prompt the user recalled and then
+/// edited or sent.
+const KEPT_DRAFTS: usize = 32;
 
 fn keep(drafts: &mut Vec<SavedDraft>, draft: SavedDraft) {
-    if draft.durable.has_content() || !draft.pictures.is_empty() {
-        if drafts.len() == KEPT_DRAFTS {
-            drafts.remove(0);
-        }
+    // Text that was taken out again is still in the editor's own steps.
+    if draft.durable.has_content() || !draft.pictures.is_empty() || draft.editor.can_undo() || draft.editor.can_redo() {
         drafts.push(draft);
     }
 }
 
 impl SavedDraft {
     fn refresh_durable(&mut self) {
-        self.durable =
-            Arc::new(self.cards.expand_all(&self.text, &self.pictures, &self.attached_files, &self.deferred_returns));
+        self.durable = Arc::new(self.cards.expand_all(
+            self.editor.text(),
+            &self.pictures,
+            &self.attached_files,
+            &self.deferred_returns,
+        ));
+    }
+
+    /// As the box does for the draft in it ([`Composer::collect_pictures`]).
+    fn collect_pictures(&mut self, wake: Option<&Wake>) -> bool {
+        let (changed, error) = super::pictures::collect(&mut self.pictures, &mut self.attached_files, wake);
+        self.notice = error.or(self.notice);
+        if changed {
+            self.refresh_durable();
+        }
+        changed
     }
 }
 
@@ -62,20 +78,24 @@ struct Browsing {
 pub(super) struct PromptRecall {
     browsing: Option<Browsing>,
     loading: Option<(u64, u64)>,
-    /// Drafts whose recalled prompt was edited or sent. Ctrl+Z brings the newest back once the
-    /// box has nothing else to undo.
-    aside: Vec<SavedDraft>,
-    /// What stood in the box when Ctrl+Z brought a draft back, for Ctrl+Y until the next edit.
-    undone: Vec<SavedDraft>,
+    /// Drafts whose recalled prompt was edited or sent, the nearest last. Ctrl+Z brings it back
+    /// once the box has nothing else to undo.
+    before: Vec<SavedDraft>,
+    /// What stood in the box when Ctrl+Z went on to a draft before it, the nearest last, for
+    /// Ctrl+Y once the box has nothing else to redo.
+    after: Vec<SavedDraft>,
 }
 
 impl PromptRecall {
-    /// The text now in the box is the draft. The one set aside for it is kept for Ctrl+Z.
+    /// The text now in the box is the draft: it was edited, or it is sent. What Ctrl+Y had goes to
+    /// Ctrl+Z with the draft set aside for this one, so nothing the user wrote is dropped.
     pub fn end(&mut self) {
-        self.undone.clear();
+        self.before.append(&mut self.after);
         if let Some(b) = self.browsing.take() {
-            keep(&mut self.aside, b.saved);
+            keep(&mut self.before, b.saved);
         }
+        let over = self.before.len().saturating_sub(KEPT_DRAFTS);
+        self.before.drain(..over);
         self.loading = None;
     }
 
@@ -117,18 +137,10 @@ impl PromptRecall {
         changed
     }
 
-    pub(super) fn collect_saved_pictures(&mut self, wake: Option<Wake>) -> bool {
-        let Some(b) = self.browsing.as_mut() else {
-            return false;
-        };
+    pub(super) fn collect_saved_pictures(&mut self, wake: Option<&Wake>) -> bool {
         let mut changed = false;
-        for chip in &mut b.saved.pictures {
-            if let Ok(true) = chip.poll(wake.clone()) {
-                changed = true;
-            }
-        }
-        if changed {
-            b.saved.refresh_durable();
+        for draft in self.browsing.iter_mut().map(|b| &mut b.saved).chain(&mut self.before).chain(&mut self.after) {
+            changed |= draft.collect_pictures(wake);
         }
         changed
     }
@@ -287,17 +299,23 @@ impl Composer {
         self.cards.invalidate();
     }
 
-    /// Moves the draft out of the box. The editor keeps its text, which the caller replaces.
+    /// Moves the draft out of the box, which is empty then.
     fn take_draft(&mut self) -> SavedDraft {
         let durable = self.saved_draft().clone();
+        // Nothing held in it may go on when it comes back.
+        self.editor.cancel();
+        self.editor.close_menu();
+        self.editor.set_preedit(None);
+        self.editor.end_undo_step();
+        self.context_menu = None;
         SavedDraft {
-            text: self.editor.text().to_owned(),
-            caret: self.editor.caret().0,
+            editor: std::mem::replace(&mut self.editor, super::new_editor()),
             cards: std::mem::take(&mut self.cards),
             pictures: std::mem::take(&mut self.pictures),
             attached_files: std::mem::take(&mut self.attached_files),
             deferred_returns: std::mem::take(&mut self.deferred_returns),
             durable,
+            notice: None,
         }
     }
 
@@ -322,13 +340,13 @@ impl Composer {
     /// Whether Undo and Redo go to a draft that a recalled prompt set aside: the editor has no
     /// step of its own left.
     pub(super) fn undoes_recall(&self) -> (bool, bool) {
-        let back = self.recall.active() || !self.recall.aside.is_empty();
-        let forth = !self.recall.undone.is_empty();
+        let back = self.recall.active() || !self.recall.before.is_empty();
+        let forth = !self.recall.after.is_empty();
         (self.native && back && !self.editor.can_undo(), self.native && forth && !self.editor.can_redo())
     }
 
     /// A recalled prompt took the place of a draft: Undo brings that draft back whole, with its
-    /// cards, files and pictures, and Redo what stood in the box then.
+    /// own steps, cards, files and pictures, and Redo what stood in the box then, just as whole.
     pub(super) fn undo_recall(&mut self, back: bool) -> bool {
         let (undoes, redoes) = self.undoes_recall();
         if !(if back { undoes } else { redoes }) {
@@ -338,10 +356,10 @@ impl Composer {
             self.cancel_recall();
             return true;
         }
-        let from = if back { &mut self.recall.aside } else { &mut self.recall.undone };
+        let from = if back { &mut self.recall.before } else { &mut self.recall.after };
         let Some(saved) = from.pop() else { return false };
         let now = self.take_draft();
-        keep(if back { &mut self.recall.undone } else { &mut self.recall.aside }, now);
+        keep(if back { &mut self.recall.after } else { &mut self.recall.before }, now);
         self.restore_saved_draft(saved);
         true
     }
@@ -370,15 +388,15 @@ impl Composer {
     /// Restores the exact live draft moved aside by [`enter_reversible_draft`], and keeps what came
     /// back meanwhile.
     fn restore_saved_draft(&mut self, saved: SavedDraft) {
-        self.limit_notice = None;
+        self.limit_notice = saved.notice.map(str::to_owned);
         self.slash.close();
         self.files.close();
         self.cards = saved.cards;
         self.pictures = saved.pictures;
         self.attached_files = saved.attached_files;
         self.deferred_returns.splice(0..0, saved.deferred_returns);
-        self.editor.set_text(&saved.text);
-        self.editor.set_caret(saved.caret.min(self.editor.text().len()));
+        self.editor = saved.editor;
+        self.context_menu = None;
         self.cards.invalidate();
     }
 

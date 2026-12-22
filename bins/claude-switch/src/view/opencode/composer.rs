@@ -307,16 +307,22 @@ pub(super) struct Composer {
     pub(super) model_picker_rebuilds: usize,
 }
 
+/// The box's editor, empty. Each draft has one of its own.
+fn new_editor() -> TextArea {
+    let mut editor = TextArea::new()
+        .undo_reports(true)
+        .line_height(LINE / TEXT_SIZE)
+        .caret_height(18.0 / TEXT_SIZE)
+        .tab_key(TabKey::MoveFocus)
+        .labels(EditLabels::ENGLISH)
+        .undo_labels("Undo", "Redo");
+    editor.set_context_menu(Some(editor_context_menu(None)));
+    editor
+}
+
 impl Composer {
     pub fn new(draft: DraftText) -> Self {
-        let mut editor = TextArea::new()
-            .undo_reports(true)
-            .line_height(LINE / TEXT_SIZE)
-            .caret_height(18.0 / TEXT_SIZE)
-            .tab_key(TabKey::MoveFocus)
-            .labels(EditLabels::ENGLISH)
-            .undo_labels("Undo", "Redo");
-        editor.set_context_menu(Some(editor_context_menu(None)));
+        let mut editor = new_editor();
         let cards = Cards::restore(&mut editor, &draft);
         let mut pictures: Vec<_> = draft.prompt.pictures.iter().map(pictures::Chip::restored).collect();
         if draft.prompt.unavailable {
@@ -2190,7 +2196,6 @@ impl Composer {
             Outcome::AppMenu(MENU_GOAL) => ComposerAction::OpenGoal { text: None, from_editor: false },
             Outcome::Edited => {
                 self.limit_notice = None;
-                self.end_recall();
                 self.sync_completions();
                 ComposerAction::Redraw
             }
@@ -2236,7 +2241,6 @@ impl Composer {
 
     fn inserted(&mut self) -> ComposerAction {
         self.limit_notice = None;
-        self.end_recall();
         self.sync_completions();
         ComposerAction::Inserted
     }

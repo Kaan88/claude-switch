@@ -18,6 +18,8 @@ use super::{FakePort, dark_pal, light_pal, ready_status};
 use crate::opencode_chat::types::{Command, LinkState, ModelInfo, ModelRef, RunState, Status, Update};
 use crate::view::chat::Control;
 
+mod drafts;
+
 fn native_status() -> Status {
     let mut status = ready_status();
     status.client_commands = Some(crate::native_chat::CLIENT_COMMANDS);

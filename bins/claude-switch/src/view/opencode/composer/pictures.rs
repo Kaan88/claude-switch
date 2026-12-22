@@ -289,6 +289,46 @@ impl Chip {
     }
 }
 
+/// Takes what the workers found out about `pictures`: a dropped file that is no picture moves to
+/// `files`, and one that cannot be used fails, with the reason. The box's own draft and those set
+/// aside go through here alike.
+pub(super) fn collect(
+    pictures: &mut Vec<Chip>,
+    files: &mut Vec<PathBuf>,
+    wake: Option<&Wake>,
+) -> (bool, Option<&'static str>) {
+    let (mut changed, mut failed) = (false, None);
+    let mut i = 0;
+    while i < pictures.len() {
+        let room = matches!(pictures[i].state, State::Classifying(..)).then(|| {
+            let used: usize = pictures.iter().enumerate().filter(|&(j, _)| j != i).map(|(_, p)| p.bytes).sum();
+            clipboard::MAX_DRAFT_BYTES.saturating_sub(used)
+        });
+        match pictures[i].poll_with_file(wake.cloned(), room) {
+            Ok((ready, Some(file))) => {
+                pictures.remove(i);
+                if !files.contains(&file) {
+                    files.push(file);
+                }
+                changed |= ready;
+            }
+            Ok((ready, None)) => {
+                changed |= ready;
+                i += 1;
+            }
+            Err(error) => {
+                pictures[i].state = State::Failed;
+                pictures[i].bytes = 0;
+                pictures[i].charge = None;
+                failed = Some(error);
+                changed = true;
+                i += 1;
+            }
+        }
+    }
+    (changed, failed)
+}
+
 impl Composer {
     fn append_chip(&mut self, chip: Chip) {
         self.end_recall();
@@ -417,37 +457,11 @@ impl Composer {
     }
 
     pub(in crate::view::opencode) fn collect_pictures(&mut self) -> bool {
-        let mut changed = self.recall.collect_saved_pictures(self.wake.clone());
-        let mut i = 0;
-        while i < self.pictures.len() {
-            let room = if matches!(self.pictures[i].state, State::Classifying(..)) {
-                let used: usize = self.pictures.iter().enumerate().filter(|&(j, _)| j != i).map(|(_, p)| p.bytes).sum();
-                Some(clipboard::MAX_DRAFT_BYTES.saturating_sub(used))
-            } else {
-                None
-            };
-            let poll_res = self.pictures[i].poll_with_file(self.wake.clone(), room);
-            match poll_res {
-                Ok((ready, Some(file_path))) => {
-                    self.pictures.remove(i);
-                    if !self.attached_files.contains(&file_path) {
-                        self.attached_files.push(file_path);
-                    }
-                    changed |= ready;
-                }
-                Ok((ready, None)) => {
-                    changed |= ready;
-                    i += 1;
-                }
-                Err(error) => {
-                    self.pictures[i].state = State::Failed;
-                    self.pictures[i].bytes = 0;
-                    self.pictures[i].charge = None;
-                    self.limit_notice = Some(error.into());
-                    changed = true;
-                    i += 1;
-                }
-            }
+        let mut changed = self.recall.collect_saved_pictures(self.wake.as_ref());
+        let (own, error) = collect(&mut self.pictures, &mut self.attached_files, self.wake.as_ref());
+        changed |= own;
+        if let Some(error) = error {
+            self.limit_notice = Some(error.into());
         }
         if changed {
             if self.limit_notice() == Some(LOADING) && self.picture_issue().is_none() {
