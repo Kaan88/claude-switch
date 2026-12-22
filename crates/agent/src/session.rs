@@ -1801,6 +1801,12 @@ impl Session {
         }
     }
 
+    /// The next `n` reads of the transcript for a background summary fall beside an append.
+    #[cfg(any(test, feature = "fake"))]
+    pub fn lose_part_reads_for_test(&self, n: usize) {
+        self.inner.events.parts.lost_reads.store(n, Ordering::SeqCst);
+    }
+
     /// The session's background shells, oldest first. A subagent sees only its own entries;
     /// the parent (and user panel) sees all.
     pub fn shells(&self) -> Vec<crate::tools::shells::ShellInfo> {
