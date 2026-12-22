@@ -15,6 +15,21 @@
 //! - The names it refuses hold for as long as a process of the command lives, also one that
 //!   outlives the command. When Switch goes, such calls fail.
 //!
+//! What it trusts, and why:
+//! - The kernel: that a command cannot take off the filter or Landlock, nor get at the end that
+//!   answers. That end is closed in the child before the command's program starts.
+//! - Of a call, its numbers, which the kernel copied. The name in the command's memory may change at
+//!   any time, so it is read once and only that copy is used. Whose memory, folder and umask it read
+//!   Switch knows by asking, after reading, whether the call still waits ([`IOCTL_ID_VALID`]).
+//! - [`Kept`], for what is protected. A folder made or put there since is not in it, so Switch does
+//!   nothing there.
+//! - Other programs of the user, not to work against it: Switch has the user's rights, as they have.
+//!   What they change between a look and the act can cost an ordinary file, as without Switch.
+//!
+//! What it does not see: limits that a command sets for its own children (its own Landlock rules, or
+//! a view in which the project is read-only). For ordinary files directly in a closed folder those
+//! do not hold here. This sandbox's own limits do.
+//!
 //! Folders stay out: what is in a new one needs a Landlock right, and none can be added to a
 //! command that runs. So the usual build folders are made before it starts ([`make_build_folders`]).
 
@@ -152,8 +167,16 @@ impl Handover {
     }
 }
 
-/// A closed folder's number, and the names in it that stay as they are ([`plain`]).
-type Folders = HashMap<(u64, u64), HashSet<String>>;
+/// Which folder this is, whatever its name. With the time it was made: once a folder is deleted, the
+/// next one made may get its number.
+type Number = (u64, u64, Option<std::time::SystemTime>);
+
+fn number(meta: &std::fs::Metadata) -> Number {
+    (meta.dev(), meta.ino(), meta.created().ok())
+}
+
+/// The closed folders, with the names in each that stay as they are ([`plain`]).
+type Folders = HashMap<Number, HashSet<String>>;
 
 /// Starts to answer the calls of one command, for as long as a process of it lives. `None` where
 /// there is nothing to answer for.
@@ -206,7 +229,7 @@ fn folders(kept: &Kept) -> Folders {
             continue;
         }
         let names = places.iter().filter_map(|p| p.strip_prefix(folder).ok()?.components().next());
-        out.entry((meta.dev(), meta.ino())).or_default().extend(names.map(|name| plain(name.as_os_str())));
+        out.entry(number(&meta)).or_default().extend(names.map(|name| plain(name.as_os_str())));
     }
     out
 }
@@ -444,15 +467,9 @@ impl Place {
             let base = open(libc::AT_FDCWD, base.as_bytes())?;
             if parent.is_empty() { base } else { open(base.as_raw_fd(), parent)? }
         };
-        // SAFETY: a zeroed structure that the call fills.
-        let number = unsafe {
-            let mut meta: libc::stat = std::mem::zeroed();
-            if libc::fstat(folder.as_raw_fd(), &mut meta) != 0 {
-                return None;
-            }
-            (meta.st_dev, meta.st_ino)
-        };
-        let at = At { folder, name: CString::new(name).ok()? };
+        let folder = std::fs::File::from(folder);
+        let number = number(&folder.metadata().ok()?);
+        let at = At { folder: folder.into(), name: CString::new(name).ok()? };
         match folders.get(&number) {
             Some(refused) => may_change(refused, OsStr::from_bytes(name)).then_some(Place::Closed(at)),
             None => Some(Place::Elsewhere(at)),
@@ -679,6 +696,24 @@ mod tests {
         }
         for name in ["package-lock.json", "sedAb12Cd", "Cargo.lock", ".gitignore", "a b", "\u{e4}.txt", "notes~"] {
             assert!(may_change(&refused, OsStr::new(name)), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_folder_that_got_the_number_of_a_deleted_one_is_not_taken_for_it() {
+        // Beside the test program: a temporary folder in memory gives no number twice.
+        let exe = std::env::current_exe().unwrap();
+        let dir = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+        let project = dir.path().canonicalize().unwrap().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let closed = folders(&Kept { roots: vec![project.clone()], ..Kept::default() });
+        assert!(closed.contains_key(&number(&project.metadata().unwrap())));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::remove_dir(&project).unwrap();
+        for i in 0..50 {
+            let other = dir.path().join(format!("other{i}"));
+            std::fs::create_dir(&other).unwrap();
+            assert!(!closed.contains_key(&number(&other.metadata().unwrap())), "{i}");
         }
     }
 
