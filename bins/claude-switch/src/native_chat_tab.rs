@@ -5,6 +5,7 @@
 pub(crate) mod composer;
 pub(crate) mod fork;
 mod keys;
+pub(crate) mod model_refresh;
 pub(crate) mod work;
 pub(crate) mod worktree;
 
@@ -146,6 +147,8 @@ struct Retry {
     /// How often it failed on the conversation as it is at `version`.
     tries: u32,
     version: u64,
+    /// The service refused it for good: not again while the conversation is at `version`.
+    refused: bool,
 }
 
 /// An automatic summary that fails this often on an unchanged conversation is left alone: each try
@@ -218,19 +221,22 @@ impl Live {
         self.writing_summary() || self.handover_waiting
     }
 
-    fn compaction_failed(&mut self, point: CompactionPoint, now: Instant) {
+    fn compaction_failed(&mut self, point: CompactionPoint, now: Instant, refused: bool) {
         let pause =
             self.retry.as_ref().map_or(Duration::from_secs(15), |r| (r.pause * 2).min(Duration::from_secs(300)));
         let version = self.meter.session().map_or(0, |s| s.version());
         let tries = self.retry.as_ref().filter(|r| r.version == version).map_or(0, |r| r.tries) + 1;
-        self.retry = Some(Retry { point, at: now + pause, pause, tries, version });
+        self.retry = Some(Retry { point, at: now + pause, pause, tries, version, refused });
+    }
+
+    /// Whether `retry` is of the conversation as it is now.
+    fn retry_is_current(&self, retry: &Retry) -> bool {
+        self.meter.session().is_some_and(|s| s.version() == retry.version)
     }
 
     /// Whether automatic summaries of the conversation as it is now have failed often enough.
     fn compaction_given_up(&self) -> bool {
-        self.retry.as_ref().is_some_and(|r| {
-            r.tries >= COMPACTION_TRIES && self.meter.session().is_some_and(|s| s.version() == r.version)
-        })
+        self.retry.as_ref().is_some_and(|r| r.tries >= COMPACTION_TRIES && self.retry_is_current(r))
     }
 }
 
@@ -388,11 +394,11 @@ pub(crate) fn agent_config_at(
     };
     c.endpoint_name = Some(e.name.clone());
     c.endpoint_id = Some(e.identity_fingerprint());
-    c.context_window = e.models.iter().find(|m| m.id == model).and_then(|m| m.context_window);
+    c.context_window = e.window_of(model);
     // A subagent may run on another model of the same endpoint (E10).
     c.subagent_models = e.models.iter().map(|m| m.id.clone()).filter(|m| m != model).collect();
-    c.subagent_windows =
-        e.models.iter().filter(|m| m.id != model).filter_map(|m| Some((m.id.clone(), m.context_window?))).collect();
+    c.subagent_windows = e.other_windows(model);
+    c.subagent_efforts = e.efforts();
     c.effort = effort.and_then(claude_switch_agent::Effort::from_wire);
     c.default_efforts = e
         .models
@@ -1099,7 +1105,7 @@ impl AppState {
             return Err("The demo keeps one model.".into());
         }
         let endpoint = self.endpoint(&m.provider)?;
-        if !endpoint.models.iter().any(|x| x.id == m.id) {
+        if !mcp_only && !endpoint.models.iter().any(|x| x.id == m.id) {
             return Err(format!("{} has no model {} now.", endpoint.name, m.id));
         }
         let session = self.native_session(id).ok_or("The tab is still getting ready.")?;
@@ -2423,6 +2429,13 @@ fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<Resolv
     let model =
         if input.verify_recorded_endpoint { rec_model.or(input.model_hint) } else { input.model_hint.or(rec_model) };
     let endpoints = &input.endpoints;
+    // A model the endpoint lists, or its first without one. The service can stop listing the model
+    // of a written conversation: that one stays, on the endpoint the history proves (`written`).
+    let chosen_model = |e: &Endpoint, written: bool| match model.as_deref().filter(|m| !m.is_empty()) {
+        Some(m) if written || e.models.iter().any(|x| x.id == m) => Some(m.to_owned()),
+        Some(_) => None,
+        None => e.models.first().map(|x| x.id.clone()),
+    };
 
     if endpoints.is_empty() {
         if input.roots.is_none() {
@@ -2493,12 +2506,7 @@ fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<Resolv
             } else {
                 rec_id.as_deref() == Some(e.identity_fingerprint().as_str())
             };
-            let chosen_model = match model.as_deref() {
-                Some(m) if e.models.iter().any(|x| x.id == m) => Some(m.to_owned()),
-                None => e.models.first().map(|x| x.id.clone()),
-                Some(_) => None,
-            };
-            if id_matches && let Some(m) = chosen_model {
+            if id_matches && let Some(m) = chosen_model(e, input.verify_recorded_endpoint) {
                 return Ok(ResolvedNativeOpen {
                     file: exact_file,
                     stamp,
@@ -2541,23 +2549,18 @@ fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<Resolv
 
     // Unwritten new draft (or empty 0-turn metadata-only file / demo): explicit endpoint allowed.
     if let Some(explicit) = input.explicit_endpoint {
-        if let Some(e) = endpoints.iter().find(|e| e.name == explicit) {
-            let chosen_model = match model.as_deref() {
-                Some(m) if e.models.iter().any(|x| x.id == m) => Some(m.to_owned()),
-                None => e.models.first().map(|x| x.id.clone()),
-                Some(_) => None,
-            };
-            if let Some(m) = chosen_model {
-                return Ok(ResolvedNativeOpen {
-                    file: exact_file,
-                    stamp,
-                    folder,
-                    endpoint: e.name.clone(),
-                    model: m,
-                    keep_folder_grants,
-                    history: loaded_history,
-                });
-            }
+        if let Some(e) = endpoints.iter().find(|e| e.name == explicit)
+            && let Some(m) = chosen_model(e, false)
+        {
+            return Ok(ResolvedNativeOpen {
+                file: exact_file,
+                stamp,
+                folder,
+                endpoint: e.name.clone(),
+                model: m,
+                keep_folder_grants,
+                history: loaded_history,
+            });
         }
         return Err(ask(
             format!("Endpoint \u{201c}{explicit}\u{201d} is no longer configured. Choose an endpoint:"),
@@ -3515,6 +3518,7 @@ impl AppState {
                     variant: native.effort.clone(),
                 };
                 let models = self.native_models();
+                let models_note = self.native_model_refresh_note();
                 let sessions = self.native_lister(&resolved.folder);
                 let history_file = session.history_path().or(resolved.file.clone());
                 let had_history =
@@ -3525,7 +3529,7 @@ impl AppState {
                 let live = Live::from_session(&session, meter.clone(), Some(endpoint.clone()), saved_key, None);
                 let port = crate::native_chat::NativePort::new(session, model, window, meter.clone(), wake.clone())
                     .with_unsent(unsent)
-                    .with_models(models)
+                    .with_models_and_note(models, models_note)
                     .with_sessions(sessions)
                     .with_mcp_waiting(waiting_mcp);
                 let attach = Attach {
@@ -4262,9 +4266,11 @@ impl AppState {
             .filter(DraftText::has_content)
             .or_else(|| crate::opencode_chat::types::Unsent::take_draft(&mut unsent));
         let models = self.native_models();
+        let models_note = self.native_model_refresh_note();
         let sessions = self.native_lister(folder);
         let model = opening_model.clone();
         let opening_models: Vec<_> = models.iter().map(|(_, _, m)| m.clone()).collect();
+        let opening_note = models_note.clone();
         let opened = native.clone();
         let port_meter = meter.clone();
         let port_wake = wake.clone();
@@ -4313,7 +4319,7 @@ impl AppState {
                 port_wake.clone(),
             )
             .with_unsent(unsent.clone())
-            .with_models(models.clone())
+            .with_models_and_note(models.clone(), models_note.clone())
             .with_sessions(sessions.clone())
             .with_mcp_waiting(waiting.clone());
             if let Some(cost) = carried_cost.clone() {
@@ -4328,6 +4334,7 @@ impl AppState {
                 meter.clone(),
                 opening_model,
                 opening_models,
+                opening_note,
                 opening_unsent,
                 move || again(None, None),
             )
@@ -4806,44 +4813,56 @@ impl AppState {
         let variable = self.bound_endpoint(live)?.key_env.clone();
         // Automatic summaries cancel on both Stop and Session::close; manual requested handovers
         // survive Stop (`stop_blocks_automatic_summaries_and_a_requested_handover_goes_on`) and
-        // cancel on close.
-        let signal = if automatic { owner.idle_summary_cancel() } else { owner.close_cancel() };
+        // cancel on close. A message ends every compaction in place: it could not land after it.
+        let signal = match (automatic, in_place) {
+            (true, _) => owner.idle_summary_cancel(),
+            (false, true) => owner.asked_summary_cancel(),
+            (false, false) => owner.close_cancel(),
+        };
         let guard = signal.clone();
         // Policy checks this immediately before each request, including retries.
         let writer = writer.while_current(move || !guard.is_cancelled());
         let job = Job::start(self.wake_fn(), move |cancel, _| {
             use claude_switch_agent::compaction::{SUMMARY_FAILED, WRITER_CHANGED};
             let stopped = || cancel.cancelled() || signal.is_cancelled();
-            for _ in 0..2 {
-                if stopped() {
-                    return Err("Stopped.".into());
+            let write = || {
+                for _ in 0..2 {
+                    if stopped() {
+                        return Err("Stopped.".into());
+                    }
+                    let session = claude_switch_core::sessions::read_transcript(&file)
+                        .ok_or("The conversation's file could not be read.")?;
+                    let data =
+                        claude_switch_core::compact::Handover::read_for_compaction(session, "native".into(), stopped)
+                            .map_err(|e| format!("The conversation's file could not be read: {e}"))?;
+                    let snapshot = owner.summary_snapshot()?;
+                    let mut own = snapshot.owner().clone();
+                    own.summary_cancel = Some(signal.clone());
+                    let mut attempt = writer.clone();
+                    // A changed environment key can see only the outside transcript.
+                    if let Some(var) = variable.clone() {
+                        let key = claude_switch_agent::Secret::new(
+                            std::env::var(&var).map_err(|_| format!("{var} is not set."))?,
+                        );
+                        owner.protect_key(&key);
+                        own.api_key = key.clone();
+                        attempt = attempt.while_current(move || std::env::var(&var).is_ok_and(|v| v == key.expose()));
+                    }
+                    let session = owner.clone();
+                    let data =
+                        data.native(in_place).with_parts(false, move |s| session.redactor().text(s).into_owned());
+                    match attempt.write(data, snapshot, Ok(&own), &stopped) {
+                        Err(why) if why == WRITER_CHANGED => continue,
+                        result => return result,
+                    }
                 }
-                let session = claude_switch_core::sessions::read_transcript(&file)
-                    .ok_or("The conversation's file could not be read.")?;
-                let data =
-                    claude_switch_core::compact::Handover::read_for_compaction(session, "native".into(), stopped)
-                        .map_err(|e| format!("The conversation's file could not be read: {e}"))?;
-                let snapshot = owner.summary_snapshot()?;
-                let mut own = snapshot.owner().clone();
-                own.summary_cancel = Some(signal.clone());
-                let mut attempt = writer.clone();
-                // A changed environment key can see only the outside transcript.
-                if let Some(var) = variable.clone() {
-                    let key = claude_switch_agent::Secret::new(
-                        std::env::var(&var).map_err(|_| format!("{var} is not set."))?,
-                    );
-                    owner.protect_key(&key);
-                    own.api_key = key.clone();
-                    attempt = attempt.while_current(move || std::env::var(&var).is_ok_and(|v| v == key.expose()));
-                }
-                let session = owner.clone();
-                let data = data.native(in_place).with_parts(false, move |s| session.redactor().text(s).into_owned());
-                match attempt.write(data, snapshot, Ok(&own), &stopped) {
-                    Err(why) if why == WRITER_CHANGED => continue,
-                    result => return result,
-                }
+                Err(SUMMARY_FAILED.into())
+            };
+            match write() {
+                // Whatever the reading and the writers made of it.
+                Err(_) if stopped() => Err("Stopped.".into()),
+                result => result,
             }
-            Err(SUMMARY_FAILED.into())
         })
         .map_err(|e| e.to_string())?;
         Ok(Some((job, basis)))
@@ -5021,7 +5040,7 @@ impl AppState {
                 if let Some(point) = point
                     && let Some(live) = self.native_lives.get_mut(&id)
                 {
-                    live.compaction_failed(point, now);
+                    live.compaction_failed(point, now, false);
                     live.cold_at = live.retry.as_ref().map(|r| r.at).filter(|_| !live.compaction_given_up());
                 }
                 self.error("The conversation was not compacted", why);
@@ -5085,7 +5104,9 @@ impl AppState {
                             live.offered = false;
                             live.retry = None;
                         }
-                        (Some(CompactionOutcome::Failed), Some(point)) => live.compaction_failed(point, now),
+                        (Some(CompactionOutcome::Failed { refused }), Some(point)) => {
+                            live.compaction_failed(point, now, refused);
+                        }
                         _ => {}
                     }
                 }
@@ -5396,22 +5417,40 @@ impl AppState {
         let mut offer = Vec::new();
         let mut compact = Vec::new();
         let mut waiting = Vec::new();
+        let mut idle_windows: Vec<(u64, Option<u64>)> = Vec::new();
         for (id, live) in &self.native_lives {
             let endpoint = self.bound_endpoint(live).ok();
             if live.meter.endpoint_changed.swap(endpoint.is_none(), Ordering::AcqRel) != endpoint.is_none() {
                 self.opencode_chat_wake()();
             }
+            let Some(tab) = self.tabs.get(*id) else { continue };
+            let Some(native) = &tab.native else { continue };
+            let window =
+                effective_context_window(&self.config.native_agent, endpoint, live.endpoint.as_ref(), &native.model);
+            // A busy tab too: the subagents it starts from now on run with what Settings says now.
+            if let (Some(endpoint), Some(session)) = (endpoint, live.meter.session()) {
+                let mut others = endpoint.other_windows(&native.model);
+                // A model the list leaves out for a while keeps the window the tab opened with, as
+                // the tab's own model does.
+                for (id, opened) in live.endpoint.iter().flat_map(|e| e.other_windows(&native.model)) {
+                    if !endpoint.models.iter().any(|m| m.id == id) {
+                        let window = endpoint.window_of(&id).unwrap_or(opened);
+                        others.insert(id, window);
+                    }
+                }
+                session.set_subagent_windows(window, others);
+            }
             if live.writing()
                 || !live.meter.idle.load(Ordering::Relaxed)
-                || live.meter.session().is_none_or(|s| s.has_active_children())
+                || live.meter.session().is_none_or(|s| !live.meter.session_at_rest() || s.has_active_children())
             {
                 continue;
             }
+            idle_windows.push((*id, window));
             if live.meter.history_changed.load(Ordering::Relaxed) {
                 live.meter.compact.store(false, Ordering::Relaxed);
                 continue;
             }
-            let Some(tab) = self.tabs.get(*id) else { continue };
             if tab.opencode_chat.as_ref().and_then(|p| p.attention_status()).is_some_and(|s| s.revert.is_some()) {
                 continue;
             }
@@ -5424,10 +5463,8 @@ impl AppState {
             if (live.offered && prefs.auto != AutoHandover::Automatic) || live.meter.limit.lock().unwrap().waiting() {
                 continue;
             }
-            let Some(native) = &tab.native else { continue };
             // The wait of the endpoint the tab is on now: moved to another, it waits that one's.
             let cold = endpoint.map(Endpoint::cold_wait).unwrap_or_default();
-            let window = endpoint.or(live.endpoint.as_ref()).and_then(|e| self.effective_window_for(e, &native.model));
             let tokens = live.meter.tokens.load(Ordering::Relaxed);
             let full = live.meter.full.load(Ordering::Relaxed);
             let point = threshold(tab.auto.effective_point(prefs.auto_point), window);
@@ -5465,19 +5502,25 @@ impl AppState {
                     if live.compaction_given_up() {
                         continue;
                     }
-                    if let Some(retry) = &live.retry
-                        && point <= retry.point
-                        && now < retry.at
-                    {
-                        waiting.push((*id, retry.at));
-                    } else {
-                        compact.push((*id, Some(point)));
+                    match live.retry.as_ref().filter(|retry| point <= retry.point) {
+                        Some(retry) if retry.refused && live.retry_is_current(retry) => {}
+                        Some(retry) if now < retry.at => waiting.push((*id, retry.at)),
+                        _ => compact.push((*id, Some(point))),
                     }
                 }
                 AutoHandover::Ask => offer.push(*id),
                 // Off: still said once when the model refuses the conversation as too long.
                 AutoHandover::Off if full => offer.push(*id),
                 AutoHandover::Automatic | AutoHandover::Off => {}
+            }
+        }
+        for (id, window) in idle_windows {
+            if let Some(session) = self.native_session(id)
+                && session.follow_context_window(window)
+                && let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut())
+            {
+                // Not `window`: a refusal can have taught the session a lower one.
+                pane.sync_native_context_window(session.effective_window());
             }
         }
         for live in self.native_lives.values_mut() {
@@ -5513,15 +5556,44 @@ impl AppState {
             .min()
     }
 
+    /// Pushes the live config's model list and refresh note into one open native tab.
+    pub(crate) fn sync_native_tab_models(&mut self, tab_id: u64) -> bool {
+        if !self.tabs.get(tab_id).is_some_and(|t| t.is_native()) {
+            return false;
+        }
+        let models = self.native_models();
+        let note = self.native_model_refresh_note();
+        self.tabs
+            .get_mut(tab_id)
+            .and_then(|t| t.opencode_chat.as_mut())
+            .is_some_and(|pane| pane.sync_native_models(models, note))
+    }
+
+    /// Pushes the live config's model list and refresh note into every open native tab.
+    pub(crate) fn sync_open_native_models(&mut self) -> bool {
+        let models = self.native_models();
+        let note = self.native_model_refresh_note();
+        let mut changed = false;
+        for tab in &mut self.tabs.list {
+            if tab.is_native()
+                && let Some(pane) = tab.opencode_chat.as_mut()
+            {
+                changed |= pane.sync_native_models(models.clone(), note.clone());
+            }
+        }
+        changed
+    }
+
     /// Settings' endpoints are not as they were (`before`): the native tabs' points are judged
-    /// again now. A tab whose wait grew shorter than its idle time is compacted at once, not at the
-    /// wake its old deadline asked for, and one whose wait grew longer gets a later deadline for
-    /// the window's next timer.
+    /// again now, and open native tabs get the updated model list. A tab whose wait grew shorter
+    /// than its idle time is compacted at once, not at the wake its old deadline asked for, and
+    /// one whose wait grew longer gets a later deadline for the window's next timer.
     pub(crate) fn native_endpoints_changed(&mut self, before: &[Endpoint]) {
         if self.config.native_agent.endpoints != before {
             if self.config.native_agent.prune_learned_windows() && !self.config_damaged {
                 self.save_config();
             }
+            self.sync_open_native_models();
             self.check_native_points(Instant::now());
         }
     }
@@ -5554,8 +5626,8 @@ impl AppState {
             meter.endpoint_changed.store(true, std::sync::atomic::Ordering::Release);
             session.selection_invalid(true);
         }
-        let ep_for_window = current_ep.as_ref().unwrap_or(opened);
-        let window = self.effective_window_for(ep_for_window, &native.model);
+        let window =
+            effective_context_window(&self.config.native_agent, current_ep.as_ref(), Some(opened), &native.model);
         let ver = session.set_context_window(window);
         meter.window_version.fetch_max(ver, std::sync::atomic::Ordering::AcqRel);
         *meter.window_override.lock().unwrap() = Some(window);
@@ -5772,11 +5844,11 @@ fn effective_window_from(
     endpoint: &Endpoint,
     model: &str,
 ) -> Option<u64> {
-    let entry = endpoint.models.iter().find(|m| m.id == model);
-    if entry.is_some_and(|m| m.manual_window) {
-        return entry.and_then(|m| m.context_window);
+    let entry = |id: &str| endpoint.models.iter().find(|m| m.id == id);
+    if let Some(typed) = entry(model).filter(|m| m.manual_window) {
+        return typed.context_window;
     }
-    let configured = entry.and_then(|m| m.context_window);
+    let configured = endpoint.window_of(model);
     let learned = cfg.learned_window(endpoint, model);
     match (configured, learned) {
         (Some(c), Some(l)) => Some(c.min(l)),
@@ -5836,6 +5908,20 @@ fn auto_menu(
         Item::new(NATIVE_NOTE_NETWORK, "Commands can then send what they read and accept connections.").enabled(false),
     ]);
     items
+}
+
+/// Effective context window for `model`: when `model` is still listed on `endpoint`, uses its
+/// live value (including `None` when cleared on purpose); falls back to `live_endpoint`'s window
+/// only when `model` itself disappeared from `endpoint`. A limit learned from a refusal caps both
+/// ([`effective_window_from`]).
+fn effective_context_window(
+    cfg: &claude_switch_core::config::NativeAgent,
+    endpoint: Option<&Endpoint>,
+    live_endpoint: Option<&Endpoint>,
+    model: &str,
+) -> Option<u64> {
+    let listed = endpoint.filter(|e| e.models.iter().any(|m| m.id == model));
+    listed.or(live_endpoint).and_then(|e| effective_window_from(cfg, e, model))
 }
 
 /// The tokens at `point` in a window of `window` tokens; `None` when the point needs the window

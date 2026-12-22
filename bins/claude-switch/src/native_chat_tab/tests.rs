@@ -186,6 +186,7 @@ fn endpoint(url: &str) -> Endpoint {
         format: NativeFormat::Anthropic,
         base_url: url.into(),
         key_env: None,
+        env_origin_unverified: false,
         chatgpt: false,
         models: vec![NativeModel {
             id: "sonnet".into(),
@@ -1490,6 +1491,7 @@ fn held_open_with(fake: FakeModel, fail_first: bool, handover: bool, restore: Op
             meter.clone(),
             model.clone(),
             st.native_models().into_iter().map(|(_, _, m)| m).collect(),
+            None,
             Vec::new(),
             {
                 let meter = meter.clone();
@@ -1895,6 +1897,7 @@ fn a_model_picked_while_a_handover_tab_opens_takes_its_first_message_with_its_ow
         format: NativeFormat::Anthropic,
         base_url: url.into(),
         key_env: None,
+        env_origin_unverified: false,
         provider: None,
         chatgpt: false,
         models: vec![NativeModel {
@@ -1942,6 +1945,7 @@ fn a_model_picked_while_a_handover_tab_opens_takes_its_first_message_with_its_ow
             meter.clone(),
             model.clone(),
             st.native_models().into_iter().map(|(_, _, m)| m).collect(),
+            None,
             Vec::new(),
             {
                 let (opened, on_a, roots, model) = (native.clone(), on_a.clone(), roots.clone(), model.clone());
@@ -3140,6 +3144,86 @@ fn stop_cancels_an_in_flight_idle_summary_before_the_server_replies() {
     wait(&mut st, "writer stopped", |s| !s.native_writing(id));
     release.send(()).unwrap();
     assert_eq!(model.model_requests().len(), 2);
+}
+
+/// The tab's own model writes the summary under the conversation's own name at the gateway, which
+/// then refuses the message sent meanwhile. The summary would be dropped anyway: the conversation
+/// moved on.
+#[test]
+fn a_message_ends_a_summary_by_the_tabs_own_model() {
+    for asked in [false, true] {
+        let (release, gate) = std::sync::mpsc::channel();
+        let reply = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+        let model = FakeModel::start(vec![
+            reply("Answer."),
+            reply("Second answer."),
+            fake::Reply::Gate(gate, Box::new(reply(r#"{"goal":"late"}"#))),
+            reply("Next answer."),
+        ]);
+        let (mut st, id, _, saved, _) = tab_with_a_turn(&format!("message-over-summary-{asked}"), &model, "work");
+        // The summary repeats the tab's newest request, so it needs one of this run.
+        seed_turn(&mut st, id, "more");
+        if asked {
+            st.config.compact.auto = AutoHandover::Off;
+            st.ask_native_compaction(id);
+        } else {
+            st.config.compact.auto = AutoHandover::Automatic;
+            st.native_lives[&id].meter.full.store(true, Ordering::Relaxed);
+            st.check_native_points(Instant::now());
+        }
+        wait(&mut st, "writer in flight", |_| model.model_requests().len() == 3);
+        live_session(&st, id).send("Next");
+        // The server still holds the summary's answer: only cancellation can end the job.
+        wait(&mut st, "writer stopped", |s| !s.native_writing(id));
+        wait(&mut st, "the message answered", |s| !live_session(s, id).is_running());
+        release.send(()).unwrap();
+        let requests = model.model_requests();
+        assert_eq!(requests.len(), 4);
+        for request in &requests {
+            assert_eq!(request.header("model-gateway-session"), Some(saved.session.as_str()));
+        }
+        // Said only of the one the user asked for.
+        let said = notice(&st, id).unwrap_or_default();
+        assert_eq!(said.contains("it moved on while the summary was written"), asked, "{said:?}");
+        assert!(asked || !said.contains("not compacted"), "{said:?}");
+    }
+}
+
+/// An automatic summary the service refuses for good is not sent every few minutes: it waits for the
+/// conversation to change.
+#[test]
+fn an_automatic_summary_refused_for_good_waits_for_the_conversation_to_change() {
+    let reply = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let refused = fake::Reply::status_with(
+        409,
+        &[("x-should-retry", "false")],
+        serde_json::json!({"type": "error", "error": {"type": "invalid_request_error", "message": "another session"}}),
+    );
+    let model = FakeModel::start(vec![
+        reply("Answer."),
+        reply("Second answer."),
+        refused,
+        reply("Third answer."),
+        reply(r#"{"goal":"finish the work"}"#),
+    ]);
+    let (mut st, id, _, _, _) = tab_with_a_turn("refused-summary", &model, "work");
+    seed_turn(&mut st, id, "more");
+    st.config.compact.auto = AutoHandover::Automatic;
+    st.native_lives[&id].meter.full.store(true, Ordering::Relaxed);
+    st.check_native_points(Instant::now());
+    wait(&mut st, "refused", |s| model.model_requests().len() == 3 && !s.native_writing(id));
+    let said = notice(&st, id).unwrap_or_default();
+    assert!(said.contains("another session"), "{said:?}");
+    let later = Instant::now() + std::time::Duration::from_secs(3600);
+    st.check_native_points(later);
+    assert!(!st.native_writing(id));
+    assert_eq!(model.model_requests().len(), 3);
+    seed_turn(&mut st, id, "and more");
+    st.native_lives[&id].meter.full.store(true, Ordering::Relaxed);
+    st.check_native_points(later);
+    wait(&mut st, "written after the conversation changed", |s| {
+        model.model_requests().len() == 5 && !s.native_writing(id)
+    });
 }
 
 #[test]

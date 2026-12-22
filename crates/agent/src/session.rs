@@ -381,11 +381,15 @@ struct BoundHandover {
 pub(crate) struct WindowState {
     pub value: Option<u64>,
     pub version: u64,
+    /// The window as Settings last gave it. `value` can be lower: learned from a refusal.
+    given: Option<u64>,
+    /// The window the cached client was made for.
+    client: Option<u64>,
 }
 
 impl WindowState {
     pub(crate) fn new(value: Option<u64>) -> Self {
-        Self { value, version: 0 }
+        Self { value, version: 0, given: value, client: value }
     }
 }
 
@@ -395,6 +399,7 @@ struct Inner {
     handover: Mutex<Option<BoundHandover>>,
     id: String,
     config: Config,
+
     /// Filesystem directory identity of `config.cwd` captured when this session opened (Blocker 7).
     cwd_id: Option<String>,
     /// The key in use and the client made for it (`keys`).
@@ -446,6 +451,11 @@ struct State {
     idle_summary: CancellationToken,
     suggestion_cancel: CancellationToken,
     stop_generation: u64,
+    /// The summary being written beside the conversation, automatic or asked for. A turn that starts
+    /// ends it.
+    summary_writer: Option<CancellationToken>,
+    /// Until then the gateway may still answer a request that was given up ([`crate::retry::SETTLE`]).
+    settling: Option<std::time::Instant>,
     queue: VecDeque<Submission>,
     /// The message taken from `queue` for the next turn, until that turn has it: it comes back if a
     /// fault falls in between.
@@ -483,8 +493,25 @@ impl State {
         self.switching || self.selection_invalid
     }
 
+    fn writes_summary(&self) -> bool {
+        self.summary_writer.as_ref().is_some_and(|w| !w.is_cancelled())
+    }
+
+    /// A request is given up now.
+    fn settle(&mut self) {
+        self.settling = Some(std::time::Instant::now() + crate::retry::SETTLE);
+    }
+
     /// Starts a turn: its cancel token.
     fn start(&mut self) -> CancellationToken {
+        // The conversation moves on, so the summary would be dropped. The tab's own model writes it
+        // under the conversation's name, which the gateway answers one request at a time.
+        if self.writes_summary() {
+            self.settle();
+        }
+        if let Some(writer) = self.summary_writer.take() {
+            writer.cancel();
+        }
         let cancel = CancellationToken::new();
         self.running = true;
         self.cancel = Some(cancel.clone());
@@ -855,6 +882,10 @@ impl Budget {
     pub(crate) fn window_lowered(&self, window: u64, previous: Option<u64>, version: u64) {
         self.events.push([Event::ContextWindowLowered { window, previous, version }]);
     }
+
+    pub(crate) fn warn(&self, text: String) {
+        self.events.push([Event::Warning(text)]);
+    }
 }
 
 impl Observer for Events {
@@ -1068,7 +1099,7 @@ impl Session {
             unsaved,              // carried: copied to replacement session below
             ask_reasons: _,       // dropped: rebuilt from pending asks in with_store
             calls,                // carried: shared call budget and Stop flag via config.calls
-            effective_window: _,  // recomputed for destination endpoint/model
+            effective_window: _,  // dropped: the replacement takes the incoming config's context_window
             suggested_version: _, // dropped: replacement recomputes suggestions for the new model
         } = &*self.inner;
         let file = file.as_ref().ok_or_else(|| anyhow::anyhow!("The session has no history file."))?;
@@ -1385,7 +1416,7 @@ impl Session {
             ))
         });
         if let Some(s) = &subagents {
-            tools = tools.with_subagents(s.clone(), &config.subagent_models, s.agents());
+            tools = tools.with_subagents(s.clone(), &config, s.agents());
         }
         tools = tools.with_skills(skills);
         tools = tools.with_search(config.search.clone());
@@ -1889,12 +1920,38 @@ impl Session {
     }
 
     /// Updates this open session's effective context window (for example after editing or clearing
-    /// it in Settings) and returns the new monotonic window version.
+    /// it in Settings) and returns the new monotonic window version. Also in the middle of a turn;
+    /// the client then follows with the next one.
     pub fn set_context_window(&self, window: Option<u64>) -> u64 {
-        let mut state = self.inner.effective_window.lock().unwrap();
-        state.value = window;
-        state.version = state.version.saturating_add(1);
-        state.version
+        let version = {
+            let mut state = self.inner.effective_window.lock().unwrap();
+            state.value = window;
+            state.given = window;
+            state.version = state.version.saturating_add(1);
+            state.version
+        };
+        if !self.is_running() && !self.is_asking() && !self.has_active_children() {
+            self.inner.fit_client();
+        }
+        version
+    }
+
+    /// Follows the window the settings have now, while idle (never mid-turn). A lower one learned
+    /// from a refusal stays until the settings say something else than before.
+    /// Returns `true` when applied, `false` if a turn, permission prompt, or subagent is active.
+    pub fn follow_context_window(&self, window: Option<u64>) -> bool {
+        if self.is_running() || self.is_asking() || self.has_active_children() {
+            return false;
+        }
+        {
+            let mut state = self.inner.effective_window.lock().unwrap();
+            if state.given != window {
+                state.given = window;
+                state.value = window;
+            }
+        }
+        self.inner.fit_client();
+        true
     }
 
     /// Current monotonic version of explicit window edits on this session.
@@ -2019,6 +2076,8 @@ impl Session {
             idle_summary: _,      // waited for: window waits while live.writing()
             suggestion_cancel: _, // dropped: old session's in-flight suggestion is cancelled below
             stop_generation: _,   // dropped: fresh stop generation on replacement
+            summary_writer: _,    // as `idle_summary`
+            settling,             // carried: the gateway knows the conversation by its name
             next: _,              // none: no turn is running or about to
             queue: _,             // dropped: no turn is running / empty at rest
             asking,               // waited for: checked below
@@ -2038,7 +2097,7 @@ impl Session {
         if self.has_active_children() {
             return Err("Wait for the subagents to finish.".into());
         }
-        let quiet = *quiet;
+        let (quiet, settling) = (*quiet, *settling);
         let shells = &self.inner.tools.context().shells;
         let mut sealed = shells.sealed.lock().unwrap();
         self.protect_key(incoming);
@@ -2069,7 +2128,11 @@ impl Session {
         // Redirect running work on the same history file while next.state.quiet is still true
         // and source is sealed, keeping launch identity, capture references, and read offsets.
         shells.redirect_running(next.inner.tools.context(), running_work);
-        next.inner.state.lock().unwrap().quiet = quiet;
+        {
+            let mut next = next.inner.state.lock().unwrap();
+            next.quiet = quiet;
+            next.settling = settling;
+        }
         *sealed = true;
         state.closed = true;
         std::mem::take(&mut state.suggestion_cancel).cancel();
@@ -2883,11 +2946,29 @@ impl Session {
         Some(message)
     }
 
-    /// An automatic idle writer can overlap a later turn. Stop cancels both,
-    /// even if a new prompt immediately reopens automatic admission.
+    /// What ends an automatic idle writer: Stop, even if a new prompt immediately reopens automatic
+    /// admission, and the next turn ([`State::start`]).
     pub fn idle_summary_cancel(&self) -> CancellationToken {
-        let state = self.inner.state.lock().unwrap();
-        if state.closed { self.inner.close_cancel.clone() } else { state.idle_summary.clone() }
+        self.summary_writer(|state| state.idle_summary.child_token())
+    }
+
+    /// What ends a compaction the user asked for: closing, and the next turn, after which it could
+    /// not be used. Not Stop.
+    pub fn asked_summary_cancel(&self) -> CancellationToken {
+        self.summary_writer(|_| self.inner.close_cancel.child_token())
+    }
+
+    fn summary_writer(&self, token: impl FnOnce(&State) -> CancellationToken) -> CancellationToken {
+        let mut state = self.inner.state.lock().unwrap();
+        if state.closed {
+            return self.inner.close_cancel.clone();
+        }
+        let writer = token(&state);
+        if state.running {
+            writer.cancel();
+        }
+        state.summary_writer = Some(writer.clone());
+        writer
     }
 
     /// Cancelled when this session closes (tab close, app exit, or replacement), so in-flight
@@ -2906,6 +2987,9 @@ impl Session {
         self.inner.tools.clear_bound_calls();
         let asking = {
             let mut state = self.inner.state.lock().unwrap();
+            if state.running || state.writes_summary() {
+                state.settle();
+            }
             std::mem::take(&mut state.idle_summary).cancel();
             std::mem::take(&mut state.suggestion_cancel).cancel();
             state.stop_generation = state.stop_generation.wrapping_add(1);
@@ -3012,6 +3096,19 @@ impl Session {
     /// Whether calls wait for an answer.
     pub fn is_asking(&self) -> bool {
         !self.inner.state.lock().unwrap().asking.is_empty()
+    }
+
+    /// Current context window configured for a subagent running on `model`.
+    pub fn subagent_window(&self, model: &str) -> Option<u64> {
+        self.inner.subagents.as_ref()?.window_for(model)
+    }
+
+    /// Updates the windows subagents start and go on with: `parent` for one on this session's model.
+    /// Also in the middle of a turn, since a subagent reads its window only when it is sent a prompt.
+    pub fn set_subagent_windows(&self, parent: Option<u64>, others: std::collections::HashMap<String, u64>) {
+        if let Some(subagents) = &self.inner.subagents {
+            subagents.set_windows(parent, others);
+        }
     }
 
     /// The window is moving the tab to another model (`pending`): automatic work waits for it.
@@ -3998,10 +4095,13 @@ impl Inner {
         let Turn { budget, verified } = self.turn.lock().unwrap().clone();
         let capture = match &verified {
             Some(capture) => capture.clone(),
-            None => match self.capture() {
-                Ok(capture) => capture,
-                Err(message) => return Some(End::Failed { kind: event::Failure::Other, message }),
-            },
+            None => {
+                self.fit_client();
+                match self.capture() {
+                    Ok(capture) => capture,
+                    Err(message) => return Some(End::Failed { kind: event::Failure::Other, message }),
+                }
+            }
         };
         let client = &capture.client;
         let request_provider: Arc<dyn oi_kit_providers::base::Provider> =
@@ -4036,7 +4136,11 @@ impl Inner {
                     })
                 },
                 file: file.path().to_owned(),
-                config: self.config.clone(),
+                config: {
+                    let mut config = self.config.clone();
+                    config.context_window = self.effective_window();
+                    config
+                },
                 policy: policy.clone(),
                 budget: budget.clone(),
                 used: self.used.clone(),
@@ -4161,12 +4265,15 @@ impl Inner {
         }));
         let retried = self.events.clone();
         let redact_retry = self.redactor();
-        let retried = Arc::new(move |mut r: crate::retry::Retry| {
-            r.error = redact_retry.debug_text(&r.error);
-            retried.push([Event::Retry(r)]);
+        let retried = Arc::new(move |mut e: Event| {
+            if let Event::Retry(r) = &mut e {
+                r.error = redact_retry.debug_text(&r.error);
+            }
+            retried.push([e]);
         });
         oi_kit_provider_types::alive::listen(answer_goes_on);
-        let run = crate::retry::telling(retried, machine.run(&self.store, &self.id, &emit));
+        let settling = self.state.lock().unwrap().settling;
+        let run = crate::retry::telling(retried, settling, machine.run(&self.store, &self.id, &emit));
         let ran = panics::caught(ANSWERING.scope(self.events.silence.clone(), run)).await;
         self.events.silence.set(None);
         drop(emit);

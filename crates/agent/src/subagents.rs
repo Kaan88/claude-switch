@@ -67,7 +67,16 @@ pub fn description(models: &[String], agents: &[AgentFile], wake: bool) -> Strin
     text
 }
 
-pub fn schema(models: &[String], wake: bool) -> Value {
+/// The levels at least one model of the endpoint takes, low to max: what Task offers.
+pub(crate) fn efforts(config: &Config) -> Vec<&'static str> {
+    [Effort::Low, Effort::Medium, Effort::High, Effort::XHigh, Effort::Max]
+        .map(Effort::wire)
+        .into_iter()
+        .filter(|level| config.subagent_efforts.values().flatten().any(|l| l == level))
+        .collect()
+}
+
+pub fn schema(models: &[String], efforts: &[&str], wake: bool) -> Value {
     let mut model = json!({"type": "string", "description": "The model to run it on; yours if left out"});
     if !models.is_empty() {
         model["enum"] = json!(models);
@@ -83,6 +92,13 @@ pub fn schema(models: &[String], wake: bool) -> Value {
         "required": ["description", "prompt"],
         "additionalProperties": false
     });
+    if !efforts.is_empty() {
+        schema["properties"]["effort"] = json!({
+            "type": "string",
+            "enum": efforts,
+            "description": "How hard it thinks; yours if left out. A model takes only some of these."
+        });
+    }
     if wake {
         schema["properties"]["resume"] =
             json!({"type":"string","description":"A finished subagent ID from this session"});
@@ -125,6 +141,8 @@ pub struct ChildInfo {
     pub started_ms: i64,
     pub ended_ms: Option<i64>,
     pub asks: Vec<ChildAsk>,
+    /// Its model call waits this long for a busy gateway ([`Event::Busy`]).
+    pub busy: Option<std::time::Duration>,
 }
 
 struct Child {
@@ -157,6 +175,7 @@ struct Run {
     ended_ms: Option<i64>,
     asks: Vec<ChildAsk>,
     result: Option<Result<String, String>>,
+    busy: Option<std::time::Duration>,
 }
 
 const FAULT: &str = "The subagent ended because of an internal fault in Switch.";
@@ -187,6 +206,8 @@ pub struct Subagents {
     step: Mutex<Step>,
     parent: String,
     config: Config,
+    /// Live `(parent_window, subagent_windows)`, read when a subagent starts or is resumed.
+    windows: Mutex<(Option<u64>, std::collections::HashMap<String, u64>)>,
     key_loader: Option<crate::KeyLoader>,
     /// Every key the parent used: kept out of a child's file and of what it shows too.
     used: Arc<std::sync::Mutex<crate::redact::Redactor>>,
@@ -227,11 +248,13 @@ impl Subagents {
         let agents = crate::agents::load(cx, config.claude_home.as_deref());
         let shells = cx.shells.clone();
         let search = Mutex::new(config.search.clone());
+        let windows = Mutex::new((config.context_window, config.subagent_windows.clone()));
         Subagents {
             shells,
             step: Mutex::default(),
             parent: parent.to_owned(),
             config,
+            windows,
             key_loader,
             used,
             dir,
@@ -335,6 +358,7 @@ impl Subagents {
                     started_ms: c.started_ms,
                     ended_ms: run.ended_ms,
                     asks: run.asks.clone(),
+                    busy: run.busy,
                 }
             })
             .collect()
@@ -517,7 +541,7 @@ impl Subagents {
             .filter(|k| !k.is_empty())
             .unwrap_or_else(|| "general-purpose".into());
         let agent = self.agents.iter().find(|a| a.name == kind).cloned();
-        let refused = (agent.is_none() && kind != "general-purpose").then(|| {
+        let mut refused = (agent.is_none() && kind != "general-purpose").then(|| {
             let names: Vec<&str> =
                 std::iter::once("general-purpose").chain(self.agents.iter().map(|a| a.name.as_str())).collect();
             format!("There is no agent named {kind}. These are: {}.", names.join(", "))
@@ -531,6 +555,22 @@ impl Subagents {
             .filter(|m| !m.is_empty())
             .or_else(|| crate::agents::resolve_model(agent.as_ref().and_then(|a| a.model.as_deref()), &models))
             .unwrap_or_else(|| self.config.model.clone());
+        let mut effort = agent.as_ref().and_then(|a| a.effort);
+        // One that goes on keeps its own, as it keeps its model.
+        let asked = text("effort");
+        if previous.is_none() && !asked.is_empty() {
+            let levels = self.config.subagent_efforts.get(&model).map(Vec::as_slice).unwrap_or_default();
+            match Effort::from_wire(&asked).filter(|e| levels.iter().any(|l| l == e.wire())) {
+                Some(level) => effort = Some(level),
+                None if levels.is_empty() => {
+                    refused.get_or_insert_with(|| format!("{model} has no effort levels to choose. Leave effort out."));
+                }
+                None => {
+                    let levels = levels.join(", ");
+                    refused.get_or_insert_with(|| format!("{model} has no effort {asked}. It takes: {levels}."));
+                }
+            }
+        }
         let child = Arc::new(Child {
             position,
             id: previous
@@ -544,7 +584,7 @@ impl Subagents {
             kind,
             title: text("description"),
             model,
-            effort: agent.as_ref().and_then(|a| a.effort),
+            effort,
             prompt: text("prompt"),
             agent,
             refused,
@@ -552,7 +592,13 @@ impl Subagents {
             anchor,
             session: previous.as_ref().map(|c| c.session.clone()).unwrap_or_default(),
             woke: previous.as_ref().map(|c| c.woke.clone()).unwrap_or_default(),
-            run: Mutex::new(Run { state: ChildState::Waiting, ended_ms: None, asks: Vec::new(), result: None }),
+            run: Mutex::new(Run {
+                state: ChildState::Waiting,
+                ended_ms: None,
+                asks: Vec::new(),
+                result: None,
+                busy: None,
+            }),
             stop: AtomicBool::new(false),
             finished: tokio::sync::Notify::new(),
         });
@@ -589,6 +635,7 @@ impl Subagents {
             };
             run.ended_ms = Some(now_ms());
             run.asks.clear();
+            run.busy = None;
             run.result = Some(result);
             drop(run);
             child.finished.notify_waiters();
@@ -624,15 +671,22 @@ impl Subagents {
         self.run_child(child).await
     }
 
+    pub(crate) fn set_windows(&self, parent: Option<u64>, subagent_windows: std::collections::HashMap<String, u64>) {
+        *self.windows.lock().unwrap() = (parent, subagent_windows);
+    }
+
+    pub(crate) fn window_for(&self, model: &str) -> Option<u64> {
+        let (parent, subagent_windows) = &*self.windows.lock().unwrap();
+        if model == self.config.model { *parent } else { subagent_windows.get(model).copied() }
+    }
+
     async fn run_child(&self, child: &Child) -> Result<String, String> {
         let woke = &child.woke;
         panics::point(&child.id, "child");
         if child.session.get().is_none() {
             let mut config = self.config.clone();
             config.search = self.search.lock().unwrap().clone();
-            if child.model != config.model {
-                config.context_window = config.subagent_windows.get(&child.model).copied();
-            }
+            config.context_window = self.window_for(&child.model);
             config.model = child.model.clone();
             config.system_prompt = format!("{}{CHILD_PROMPT}", self.config.system_prompt);
             if let Some(agent) = &child.agent {
@@ -666,7 +720,9 @@ impl Subagents {
         let session = child.session.get().unwrap();
         // Ensure a resumed or freshly created child sees the latest search configuration.
         session.update_search(self.search.lock().unwrap().clone());
-        // Resuming reuses the writer and conversation, but the saved key may have changed.
+        // Resuming reuses the writer and conversation, but the saved key and the model's window may
+        // have changed.
+        session.follow_context_window(self.window_for(&child.model));
         session.prepare_child()?;
         let child_keys = session.used_keys();
         let used = {
@@ -706,6 +762,7 @@ impl Subagents {
                     // Settled without this side: nobody answered the card in time.
                     Event::ToolResult { id, .. } => self.card_gone(child, &id),
                     Event::Idle(e) => end = Some(e),
+                    Event::Busy(wait) => child.run.lock().unwrap().busy = wait,
                     Event::Declined { id, name, input, .. } => {
                         if let Some(relay) = self.relay.get() {
                             relay(Event::Declined { id, name, input, parent: Some(child.call.clone()) });

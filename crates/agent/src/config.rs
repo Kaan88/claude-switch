@@ -202,6 +202,9 @@ pub struct Config {
     pub subagent_models: Vec<String>,
     /// Known windows for those other models.
     pub subagent_windows: std::collections::HashMap<String, u64>,
+    /// The effort levels each model of the endpoint takes, this one's too: what the Task tool may
+    /// set. A model that names none is left out.
+    pub subagent_efforts: std::collections::HashMap<String, Vec<String>>,
     /// A subagent's session: it has no Task tool of its own.
     pub child: bool,
     /// The model hears of the end of background work: a turn that runs reads it between two steps,
@@ -303,6 +306,7 @@ impl Config {
             rules: crate::rules::Rules::default().shared(),
             subagent_models: Vec::new(),
             subagent_windows: Default::default(),
+            subagent_efforts: Default::default(),
             child: false,
             wake: true,
             tools_only: None,

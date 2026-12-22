@@ -46,6 +46,53 @@ pub(crate) fn refresh_native_page(st: &mut AppState) {
     native_page::refresh_open(st);
 }
 
+pub(crate) fn merge_native_models(
+    endpoint: &claude_switch_core::config::Endpoint,
+    listed: Vec<claude_switch_agent::probe::Listed>,
+) -> Vec<claude_switch_core::config::NativeModel> {
+    native_providers::read_again(endpoint, listed)
+}
+
+#[cfg(test)]
+pub(crate) fn open_native_settings(st: &mut AppState) {
+    st.dialog = Some(settings_page(st, Some(NATIVE_AGENT)));
+}
+
+#[cfg(test)]
+pub(crate) fn close_settings(st: &mut AppState) {
+    settings_event(st, SettingsEvent::Form(Outcome::Closed));
+}
+
+#[cfg(test)]
+pub(crate) fn native_settings_url(st: &mut AppState, i: usize, url: &str) {
+    native_page::test_set_url(st, i, url);
+}
+
+#[cfg(test)]
+pub(crate) fn native_settings_key_env(st: &mut AppState, i: usize, name: &str) {
+    native_page::test_set_key_env(st, i, name);
+}
+
+#[cfg(test)]
+pub(crate) fn native_settings_typed_models(st: &mut AppState, i: usize, text: &str) {
+    native_page::test_set_typed_models(st, i, text);
+}
+
+#[cfg(test)]
+pub(crate) fn native_settings_read_models(st: &mut AppState, i: usize) {
+    native_page::start(st, i, true);
+}
+
+#[cfg(test)]
+pub(crate) fn native_settings_test_endpoint(st: &mut AppState, i: usize) {
+    native_page::start(st, i, false);
+}
+
+#[cfg(test)]
+pub(crate) fn native_settings_take_job(st: &mut AppState) -> bool {
+    native_page::take_job(st)
+}
+
 pub(crate) const TERMINAL: &str = "Terminal";
 pub(crate) const OPENCODE: &str = "OpenCode";
 pub(super) const HANDOVERS: &str = "Handovers";
@@ -353,10 +400,15 @@ pub(crate) fn settings_event(st: &mut AppState, event: SettingsEvent) {
             if let Some((name, _)) = pages().get(index)
                 && let Some(Dialog::Settings(mut settings)) = st.dialog.take_if(|d| matches!(d, Dialog::Settings(_)))
             {
+                let leaving_native = settings.category() == NATIVE_AGENT && *name != NATIVE_AGENT;
                 prepare_page(st, index);
                 settings.show_page(st, index);
                 st.settings_category = Some(name);
                 st.dialog = Some(Dialog::Settings(settings));
+                if leaving_native {
+                    st.flush_native_window_edits();
+                    st.apply_pending_native_model_refreshes();
+                }
             }
         }
     }
@@ -727,8 +779,10 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
     }
     match o {
         Outcome::Closed => {
+            // Before the refreshed lists: a window typed just now belongs to its model's row.
             st.flush_native_window_edits();
             st.dialog = None;
+            st.apply_pending_native_model_refreshes();
         }
         Outcome::Changed { id: SET_BUILD_FOLDERS, value: Value::Text(text) } if !st.config_damaged => {
             // Saved as typed; the page is not rebuilt, so the field keeps its caret.

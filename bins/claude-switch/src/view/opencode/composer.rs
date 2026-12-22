@@ -150,6 +150,16 @@ struct PickerMenu {
     filter_input: FieldInput,
     clear_held: bool,
     has_preedit: bool,
+    touched: bool,
+}
+
+fn picker_untouched(picker: &PickerMenu) -> bool {
+    !picker.touched
+        && !picker.has_preedit
+        && !picker.clear_held
+        && !picker.filter_input.menu_open()
+        && picker.cascade.menu(1).is_none()
+        && picker.cascade.menu(0).is_none_or(|root| root.hover.is_none() && root.query().is_empty())
 }
 
 /// How much of the composer draft a staged send or slash command owns and consumes.
@@ -196,6 +206,7 @@ pub(super) enum ComposerAction {
     ListSessions(u64),
     NewSession,
     CheckSession(u64, String),
+    OpenedModelPicker,
     PickModel(ModelRef),
     PickAgent(String),
     Copy(String),
@@ -272,6 +283,8 @@ pub(super) struct Composer {
     scale: f32,
     high_contrast: bool,
     mouse: (f32, f32),
+    #[cfg(test)]
+    pub(super) model_picker_rebuilds: usize,
 }
 
 impl Composer {
@@ -321,6 +334,8 @@ impl Composer {
             scale: 1.0,
             high_contrast: false,
             mouse: (-1.0, -1.0),
+            #[cfg(test)]
+            model_picker_rebuilds: 0,
         }
     }
 
@@ -1137,6 +1152,38 @@ impl Composer {
         [r.x.round() as i32, r.y.round() as i32, r.w.round() as i32, r.h.round() as i32]
     }
 
+    /// Rebuilds an open model picker from `status` only while the user has not touched it (no
+    /// hover/highlight, no open effort submenu, no search query, no scroll). Otherwise keeps the
+    /// shown rows frozen until the picker is opened again.
+    pub fn refresh_model_picker(&mut self, status: &Status) -> bool {
+        let Some(picker) = &mut self.picker else { return false };
+        if picker.kind != PickerKind::Model || !picker_untouched(picker) {
+            return false;
+        }
+        let anchor = self
+            .hits
+            .iter()
+            .rev()
+            .find_map(|(r, h)| (*h == ToolbarHit::Model).then_some(*r))
+            .unwrap_or_else(|| Rect::new(self.layout.toolbar.x, self.layout.toolbar.y, 120.0, CHIP_H));
+        let mut cascade = build_model_cascade(status, anchor);
+        cascade.set_high_contrast(self.high_contrast);
+        picker.filter_input.cancel();
+        picker.clear_held = false;
+        picker.has_preedit = false;
+        picker.cascade = cascade;
+        #[cfg(test)]
+        {
+            self.model_picker_rebuilds += 1;
+        }
+        true
+    }
+
+    /// Opens the model menu. A native tab's window also brings the lists up to date then.
+    fn open_model_picker(&mut self, status: &Status) -> ComposerAction {
+        self.open_picker(PickerKind::Model, status);
+        if self.native { ComposerAction::OpenedModelPicker } else { ComposerAction::Redraw }
+    }
     pub fn open_picker(&mut self, kind: PickerKind, status: &Status) -> bool {
         let hit = match kind {
             PickerKind::Attach => ToolbarHit::Attach,
@@ -1189,6 +1236,7 @@ impl Composer {
             filter_input,
             clear_held: false,
             has_preedit: false,
+            touched: false,
         });
         self.hover = None;
         self.notice_hover = None;
@@ -1320,6 +1368,9 @@ impl Composer {
             // for Enter, including when the pointer travels to the tab strip.
             let selected = picker.cascade.menu(0).and_then(|menu| menu.hover);
             let changed = picker.cascade.pointer(x, y, now);
+            if picker.cascade.menu(0).is_some_and(|menu| menu.hover.is_some()) || picker.cascade.menu(1).is_some() {
+                picker.touched = true;
+            }
             if picker.kind == PickerKind::Sessions
                 && let Some(index) = selected
                 && picker.cascade.menu(0).is_some_and(|menu| menu.hover.is_none())
@@ -1454,10 +1505,7 @@ impl Composer {
             }
             if let Some(hit) = self.hit_toolbar(x, y) {
                 match hit {
-                    ToolbarHit::Model => {
-                        self.open_picker(PickerKind::Model, status);
-                        return ComposerAction::Redraw;
-                    }
+                    ToolbarHit::Model => return self.open_model_picker(status),
                     ToolbarHit::Effort => {
                         self.open_picker(PickerKind::Effort, status);
                         return ComposerAction::Redraw;
@@ -1513,10 +1561,12 @@ impl Composer {
                     match hit {
                         Some(FramedHit::Clear) => {
                             picker.clear_held = true;
+                            picker.touched = true;
                             root.hover = None;
                             return ComposerAction::Redraw;
                         }
                         Some(FramedHit::Text) => {
+                            picker.touched = true;
                             root.hover = None;
                             if let Some(ff) = root.filter_field_mut() {
                                 let area = ff.input_area(rect, scale);
@@ -1553,6 +1603,9 @@ impl Composer {
             return ComposerAction::Redraw;
         }
         let outcome = picker.cascade.click(x, y);
+        if matches!(outcome, CascadeOutcome::Changed) {
+            picker.touched = true;
+        }
         self.apply_cascade_outcome(outcome, status)
     }
 
@@ -1737,10 +1790,14 @@ impl Composer {
         }
         if let Some(picker) = &mut self.picker {
             if picker.filter_input.menu_open() {
+                picker.touched = true;
                 let o = picker.filter_input.wheel((x, y), -dy);
                 return if o.redraw() { ComposerAction::Redraw } else { ComposerAction::Taken };
             }
             let moved = picker.cascade.wheel(x, y, dy);
+            if moved || dy != 0.0 {
+                picker.touched = true;
+            }
             return if moved { ComposerAction::Redraw } else { ComposerAction::Taken };
         }
         if let Some(area) = self.area {
@@ -1956,6 +2013,9 @@ impl Composer {
             }
         }
         let outcome = picker.cascade.key_typed(name, mods, text, repeat);
+        if matches!(outcome, CascadeOutcome::Changed) {
+            picker.touched = true;
+        }
         self.apply_cascade_outcome(outcome, status)
     }
 
@@ -1974,10 +2034,7 @@ impl Composer {
                     PickerChoice::Session(_) => ComposerAction::NewSession,
                     PickerChoice::Model(model) => ComposerAction::PickModel(model),
                     PickerChoice::Overflow(item) => match item {
-                        OverflowItem::Model => {
-                            self.open_picker(PickerKind::Model, status);
-                            ComposerAction::Redraw
-                        }
+                        OverflowItem::Model => self.open_model_picker(status),
                         OverflowItem::Effort => {
                             self.open_picker(PickerKind::Effort, status);
                             ComposerAction::Redraw
@@ -2023,6 +2080,7 @@ impl Composer {
                 picker.has_preedit = false;
                 let o = picker.filter_input.text(ff.field_mut(), text);
                 if o == FieldOutcome::Edited {
+                    picker.touched = true;
                     root.hover = None;
                 }
                 return if o.redraw() { ComposerAction::Redraw } else { ComposerAction::Taken };
@@ -2052,6 +2110,9 @@ impl Composer {
                 && let Some(ff) = root.filter_field_mut()
             {
                 picker.has_preedit = preedit.is_some();
+                if picker.has_preedit {
+                    picker.touched = true;
+                }
                 let o = picker.filter_input.preedit(ff.field_mut(), preedit);
                 return if o.redraw() { ComposerAction::Redraw } else { ComposerAction::Taken };
             }
@@ -2416,8 +2477,7 @@ impl Composer {
                 if from_editor {
                     self.clear_if_slash_token("/model");
                 }
-                self.open_picker(PickerKind::Model, status);
-                ComposerAction::Redraw
+                self.open_model_picker(status)
             }
             SlashDispatch::ModelPicked(model) => {
                 if from_editor {
@@ -2435,8 +2495,7 @@ impl Composer {
                 Err(ModelArgError::Ambiguous(msg)) => {
                     self.slash.close();
                     self.set_notice(msg);
-                    self.open_picker(PickerKind::Model, status);
-                    ComposerAction::Redraw
+                    self.open_model_picker(status)
                 }
                 Err(ModelArgError::NotFound(msg)) => {
                     self.slash.close();
@@ -2601,6 +2660,13 @@ impl Composer {
     }
 
     #[cfg(test)]
+    pub(super) fn model_picker_rows(&self) -> Option<Vec<(String, bool)>> {
+        let picker = self.picker.as_ref().filter(|p| p.kind == PickerKind::Model)?;
+        let menu = picker.cascade.menu(0)?;
+        Some(menu.items.iter().map(|i| (i.label.clone(), i.enabled)).collect())
+    }
+
+    #[cfg(test)]
     pub(super) fn picker_menu_items(&self, level: usize) -> Vec<(&str, bool)> {
         self.picker
             .as_ref()
@@ -2700,6 +2766,17 @@ fn resolve_effort_arg(arg: &str, status: &Status) -> Result<ModelRef, String> {
     Err(format!("Unsupported effort \"{q}\". Choose: {}.", variants.join(", ")))
 }
 
+/// `m` at the tab's effort, when it has that level. The tab's own model stays as it is when its
+/// endpoint no longer lists it: its levels are not known then.
+pub(super) fn model_with_effort(status: &Status, m: &crate::opencode_chat::types::ModelInfo) -> ModelRef {
+    let cur = status.model.as_ref();
+    if let Some(cur) = cur.filter(|c| status.native_model_unlisted && c.provider == m.provider && c.id == m.id) {
+        return cur.clone();
+    }
+    let variant = cur.and_then(|c| c.variant.as_ref()).filter(|v| m.variants.contains(v)).cloned();
+    ModelRef { provider: m.provider.clone(), id: m.id.clone(), variant }
+}
+
 enum ModelArgError {
     NotFound(String),
     Ambiguous(String),
@@ -2711,12 +2788,7 @@ fn resolve_model_arg(arg: &str, status: &Status) -> Result<ModelRef, ModelArgErr
     }
     let q = arg.trim();
     let lower = q.to_ascii_lowercase();
-    let cur_variant = status.model.as_ref().and_then(|m| m.variant.as_deref());
-    let build = |m: &crate::opencode_chat::types::ModelInfo| ModelRef {
-        provider: m.provider.clone(),
-        id: m.id.clone(),
-        variant: cur_variant.filter(|v| m.variants.iter().any(|x| x == v)).map(str::to_owned),
-    };
+    let build = |m: &crate::opencode_chat::types::ModelInfo| model_with_effort(status, m);
     let qualified = |m: &crate::opencode_chat::types::ModelInfo| format!("{}/{}", m.provider, m.id);
     let ambiguous_msg = |many: &[&crate::opencode_chat::types::ModelInfo]| {
         let names: Vec<String> = many.iter().take(4).map(|m| qualified(m)).collect();
@@ -3145,7 +3217,10 @@ fn build_model_cascade(status: &Status, anchor: Rect) -> Cascade<PickerChoice> {
         } else {
             "No models available"
         };
-        let nodes = vec![MarkedNode::new(Item::new(PickerChoice::Empty, msg).enabled(false))];
+        let mut nodes = vec![MarkedNode::new(Item::new(PickerChoice::Empty, msg).enabled(false))];
+        if let Some(note) = &status.native_models_note {
+            nodes.push(MarkedNode::new(Item::new(PickerChoice::Empty, note.clone()).enabled(false).sep()));
+        }
         return Cascade::new_marked(nodes, anchor).min_width(220.0).keys_cancel_wait(true);
     }
 
@@ -3168,7 +3243,14 @@ fn build_model_cascade(status: &Status, anchor: Rect) -> Cascade<PickerChoice> {
         for info in status.models.iter().filter(|m| m.provider == *provider) {
             let is_cur = status.model.as_ref().is_some_and(|m| m.provider == info.provider && m.id == info.id);
             let label = if info.name.is_empty() { info.id.clone() } else { info.name.clone() };
-            if info.variants.is_empty() {
+            if is_cur && status.native_model_unlisted {
+                let cur = status.model.as_ref().unwrap().clone();
+                let unlisted_label = match cur.variant.as_deref().filter(|v| !v.is_empty()) {
+                    Some(v) => format!("{label} ({v}, not listed)"),
+                    None => format!("{label} (not listed)"),
+                };
+                nodes.push(MarkedNode::new(Item::new(PickerChoice::Model(cur), unlisted_label).radio(true)));
+            } else if info.variants.is_empty() {
                 let choice = ModelRef { provider: info.provider.clone(), id: info.id.clone(), variant: None };
                 nodes.push(MarkedNode::new(Item::new(PickerChoice::Model(choice), label).radio(is_cur)));
             } else {
@@ -3199,6 +3281,9 @@ fn build_model_cascade(status: &Status, anchor: Rect) -> Cascade<PickerChoice> {
                 nodes.push(MarkedNode::submenu(item, children));
             }
         }
+    }
+    if let Some(note) = &status.native_models_note {
+        nodes.push(MarkedNode::new(Item::new(PickerChoice::Empty, note.clone()).enabled(false).sep()));
     }
 
     let mut cascade = Cascade::new_marked(nodes, anchor).min_width(240.0).keys_cancel_wait(true);

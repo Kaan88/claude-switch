@@ -311,7 +311,8 @@ Focus for this summary: {focus}"
                                 if transient < max_transient
                                     && !stopped()
                                     && !writer.summary_cancel.as_ref().is_some_and(|c| c.is_cancelled())
-                                    && !super::overflow::is_provider_context_too_long(&e) =>
+                                    && !super::overflow::is_provider_context_too_long(&e)
+                                    && !e.to_string().contains(super::REFUSED) =>
                             {
                                 transient += 1;
                                 // Retry only this single outstanding request under the shared budget (B7).

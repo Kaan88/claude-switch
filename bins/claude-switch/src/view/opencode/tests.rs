@@ -1710,6 +1710,172 @@ fn asks_keyboard_isolation_and_real_card_routing() {
     assert_eq!(pane.key(Some(&KeyName::Enter), Mods::default(), None, false, armed2), Some(PaneEvent::OpenTerminal));
 }
 
+#[test]
+fn touched_model_picker_stays_frozen_across_hover_highlight_submenu_search_and_scroll() {
+    let make_models = |ids: &[&str], with_variants: bool| -> Vec<ModelInfo> {
+        ids.iter()
+            .map(|id| ModelInfo {
+                provider: "Gateway".into(),
+                id: (*id).into(),
+                name: (*id).into(),
+                variants: if with_variants { vec!["low".into(), "high".into()] } else { Vec::new() },
+                default_variant: None,
+                images: None,
+            })
+            .collect()
+    };
+    let open_with = |models: Vec<ModelInfo>| -> (FakePort, OpenCodePane) {
+        let port = FakePort::new();
+        let mut st = ready_status();
+        st.model = Some(ModelRef { provider: "Gateway".into(), id: models[0].id.clone(), variant: None });
+        st.models = models;
+        port.push_status(st);
+        let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+        pane.set_native();
+        let now = Instant::now();
+        draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+        let chip = pane.composer.hit_rect(ToolbarHit::Model).expect("model chip");
+        pane.pointer_press(chip.cx(), chip.cy(), Button::Left, 1, Mods::default(), now);
+        draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+        assert_eq!(pane.composer.picker_kind(), Some(PickerKind::Model));
+        (port, pane)
+    };
+    let push_updated = |port: &FakePort, pane: &mut OpenCodePane, models: Vec<ModelInfo>| {
+        let mut st = pane.status.clone();
+        st.models = models;
+        port.push_status(st);
+        pane.drain();
+    };
+    let now = Instant::now();
+
+    // 0. Untouched picker rebuilds in place when fresh models arrive.
+    {
+        let (port, mut pane) = open_with(make_models(&["alpha", "beta"], false));
+        push_updated(&port, &mut pane, make_models(&["fresh-first", "alpha"], false));
+        assert_eq!(pane.composer.model_picker_rebuilds, 1);
+        assert_eq!(pane.composer.model_picker_rows().unwrap()[0].0, "fresh-first");
+    }
+
+    // 1. Hovered row freezes the open picker; clicking picks the exact shown model.
+    {
+        let (port, mut pane) = open_with(make_models(&["alpha", "beta"], false));
+        let (row_rect, label) = pane.composer.picker_row(1);
+        assert_eq!(label, "beta");
+        pane.pointer_move(row_rect.cx(), row_rect.cy(), now);
+        push_updated(&port, &mut pane, make_models(&["inserted-top", "alpha", "beta"], false));
+        assert_eq!(pane.composer.model_picker_rebuilds, 0, "hovered picker must not rebuild");
+        assert_eq!(pane.composer.picker_row(1).1, "beta");
+        pane.pointer_press(row_rect.cx(), row_rect.cy(), Button::Left, 1, Mods::default(), now);
+        assert_eq!(
+            port.take_commands(),
+            vec![Command::Model(ModelRef { provider: "Gateway".into(), id: "beta".into(), variant: None })]
+        );
+        // Next time the picker opens, it reads the fresh list.
+        let chip = pane.composer.hit_rect(ToolbarHit::Model).unwrap();
+        pane.pointer_press(chip.cx(), chip.cy(), Button::Left, 1, Mods::default(), now);
+        assert_eq!(pane.composer.model_picker_rows().unwrap()[0].0, "inserted-top");
+    }
+
+    // 2. Keyboard-highlighted row freezes the open picker; Enter picks the highlighted model.
+    {
+        let (port, mut pane) = open_with(make_models(&["alpha", "beta"], false));
+        pane.key(Some(&KeyName::Down), Mods::default(), None, false, now);
+        pane.key(Some(&KeyName::Down), Mods::default(), None, false, now);
+        push_updated(&port, &mut pane, make_models(&["inserted-top", "alpha", "beta"], false));
+        assert_eq!(pane.composer.model_picker_rebuilds, 0, "highlighted picker must not rebuild");
+        pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+        assert_eq!(
+            port.take_commands(),
+            vec![Command::Model(ModelRef { provider: "Gateway".into(), id: "beta".into(), variant: None })]
+        );
+    }
+
+    // 3. Open effort submenu freezes the open picker; Enter picks the highlighted effort.
+    {
+        let (port, mut pane) = open_with(make_models(&["alpha", "beta"], true));
+        pane.key(Some(&KeyName::Down), Mods::default(), None, false, now);
+        pane.key(Some(&KeyName::Right), Mods::default(), None, false, now);
+        push_updated(&port, &mut pane, make_models(&["inserted-top", "alpha"], true));
+        assert_eq!(pane.composer.model_picker_rebuilds, 0, "open effort submenu must not rebuild");
+        pane.key(Some(&KeyName::Down), Mods::default(), None, false, now);
+        pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+        assert_eq!(
+            port.take_commands(),
+            vec![Command::Model(ModelRef {
+                provider: "Gateway".into(),
+                id: "alpha".into(),
+                variant: Some("low".into()),
+            })]
+        );
+    }
+
+    // 4. Search text typed freezes the open picker.
+    {
+        let many = ["m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9", "target-model"];
+        let (port, mut pane) = open_with(make_models(&many, false));
+        assert!(pane.composer.has_model_filter());
+        pane.text("target", now);
+        assert_eq!(pane.composer.picker_query(), "target");
+        push_updated(&port, &mut pane, make_models(&["brand-new", "m1"], false));
+        assert_eq!(pane.composer.model_picker_rebuilds, 0, "filtered picker must not rebuild");
+        assert_eq!(pane.composer.picker_query(), "target");
+    }
+
+    // 5. Scrolling the open picker freezes it.
+    {
+        let many = ["m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9", "m10"];
+        let (port, mut pane) = open_with(make_models(&many, false));
+        let (row_rect, _) = pane.composer.picker_row(0);
+        pane.wheel(row_rect.cx(), row_rect.cy(), 0.0, -40.0, now);
+        push_updated(&port, &mut pane, make_models(&["brand-new", "m1"], false));
+        assert_eq!(pane.composer.model_picker_rebuilds, 0, "scrolled picker must not rebuild");
+    }
+}
+
+#[test]
+fn picture_metadata_update_never_rebuilds_open_model_picker() {
+    let port = FakePort::new();
+    let mut st = ready_status();
+    st.model = Some(ModelRef { provider: "Gateway".into(), id: "alpha".into(), variant: None });
+    st.models = vec![
+        ModelInfo {
+            provider: "Gateway".into(),
+            id: "alpha".into(),
+            name: "alpha".into(),
+            variants: Vec::new(),
+            default_variant: None,
+            images: None,
+        },
+        ModelInfo {
+            provider: "Gateway".into(),
+            id: "beta".into(),
+            name: "beta".into(),
+            variants: Vec::new(),
+            default_variant: None,
+            images: None,
+        },
+    ];
+    port.push_status(st.clone());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    pane.set_native();
+    let now = Instant::now();
+    draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+    let chip = pane.composer.hit_rect(ToolbarHit::Model).unwrap();
+    pane.pointer_press(chip.cx(), chip.cy(), Button::Left, 1, Mods::default(), now);
+    assert_eq!(pane.composer.picker_kind(), Some(PickerKind::Model));
+    assert_eq!(pane.composer.model_picker_rebuilds, 0);
+
+    // Picture-support lookup resolves `images` without changing model ids/names/variants.
+    let mut updated = st;
+    updated.models[0].images = Some(true);
+    updated.models[1].images = Some(false);
+    port.push_status(updated);
+    pane.drain();
+    assert_eq!(pane.composer.model_picker_rebuilds, 0, "picture metadata alone must never rebuild open picker");
+    assert_eq!(pane.status.models[0].images, Some(true));
+    assert_eq!(pane.status.models[1].images, Some(false));
+}
+
 // ---- Offscreen Pictures (ignored, inspected manually) -------------------------------------
 
 fn blit_side_by_side(left: &Bitmap, right: &Bitmap, pal: &Palette, label_l: &str, label_r: &str, scale: f32) -> Bitmap {

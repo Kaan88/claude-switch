@@ -864,7 +864,6 @@ fn native_arg_choices(action: ClientAction, status: &Status, sandbox_available: 
             .map(|v| (v.clone(), ArgValue::Text(v.clone())))
             .collect(),
         ClientAction::Model => {
-            let cur_variant = status.model.as_ref().and_then(|m| m.variant.as_deref());
             let short_of = |m: &crate::opencode_chat::types::ModelInfo| {
                 let raw = if m.name.is_empty() { m.id.as_str() } else { m.name.as_str() };
                 if raw.starts_with("claude-") || raw.starts_with("Demo ") {
@@ -884,9 +883,7 @@ fn native_arg_choices(action: ClientAction, status: &Status, sandbox_available: 
                             && (other.id.eq_ignore_ascii_case(&m.id) || short_of(other).eq_ignore_ascii_case(&short))
                     });
                     let label = if duplicate { format!("{} · {short}", m.provider) } else { short };
-                    let variant = cur_variant.filter(|v| m.variants.iter().any(|x| x == v)).map(str::to_owned);
-                    let picked = ModelRef { provider: m.provider.clone(), id: m.id.clone(), variant };
-                    (label, ArgValue::Model(picked))
+                    (label, ArgValue::Model(super::composer::model_with_effort(status, m)))
                 })
                 .collect()
         }
