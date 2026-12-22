@@ -79,19 +79,26 @@ pub(super) fn resolve(prompt: &mut PromptText, items: &Value, files: &Files) {
         prompt.load_files(items, true);
         return;
     }
-    let resolved: Option<Vec<Picture>> = parts
+    let resolved: Vec<Picture> = parts
         .iter()
-        .map(|item| {
+        .filter_map(|item| {
             let mut pic = files.get(item["pictureSha256"].as_str()?)?.clone();
             pic.media_type = item["mime"].as_str()?.to_owned();
             Some(pic)
         })
         .collect();
-    if let Some(resolved) = resolved {
-        prompt.pictures = resolved.into();
-    } else {
-        prompt.unavailable = true;
-    }
+    prompt.unavailable = resolved.len() < parts.len();
+    prompt.pictures = resolved.into();
+}
+
+/// Whether `text` names a picture [`restore`] left out.
+pub(super) fn missing(text: &str, files: &Files) -> bool {
+    let mut missing = false;
+    let _ = check(text, |hash, _, _| {
+        missing |= !files.contains_key(hash);
+        Ok(0)
+    });
+    missing
 }
 
 // Both directions charge every reference, even if multiple tabs share a file.
@@ -139,6 +146,10 @@ pub(super) fn stage(file: &Path, text: &str, files: &Files) -> Result<BTreeSet<S
     Ok(keep)
 }
 
+/// The saved pictures, without one whose file is gone or damaged: its draft or message comes
+/// back with its text and says that a picture is missing ([`resolve`]). A file that is there but
+/// cannot be read just now is an error, so the load is tried again: saved over without it, it
+/// would be removed.
 pub(super) fn restore(file: &Path, text: &str) -> io::Result<Files> {
     let mut files = Files::new();
     check(text, |hash, mime, limit| {
@@ -146,14 +157,17 @@ pub(super) fn restore(file: &Path, text: &str) -> io::Result<Files> {
             return Ok(pic.bytes().unwrap().len());
         }
         let p = path(file, hash);
-        if !fs::symlink_metadata(&p).map_err(io::Error::other)?.is_file() {
-            return Err(io::Error::other("Invalid saved picture"));
+        match fs::symlink_metadata(&p) {
+            Ok(meta) if meta.is_file() && meta.len() <= MAX_FILE as u64 => {}
+            Ok(_) => return Ok(0),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(io::Error::other(e)),
         }
         let bytes = read_bounded(&p, limit).map_err(io::Error::other)?;
         let len = bytes.len();
         let pic = Picture::inline(mime, bytes);
         if key(&pic) != hash {
-            return Err(io::Error::other("Saved picture changed"));
+            return Ok(0);
         }
         files.insert(hash.to_owned(), pic);
         Ok(len)
@@ -241,11 +255,47 @@ mod tests {
             disk::write(f, &text, None, &files).unwrap();
         }
         let blob = path(&file, &key(&pic));
+        let blank = |files: &Files| {
+            let rows = crate::resume_tabs::decode_with(&text, files);
+            let draft = rows[0].saved_chat().unwrap().1.unwrap().prompt;
+            assert!(draft.unavailable && draft.pictures.is_empty());
+            let queued = rows[1].parked().unwrap().0.unsent;
+            assert_eq!(queued[0].text.full, "another tab");
+            assert!(queued[0].text.unavailable && queued[0].text.pictures.is_empty());
+        };
         fs::write(&blob, b"b").unwrap();
-        assert!(disk::load(&file).is_err());
+        blank(&disk::load(&file).unwrap().1);
         fs::remove_file(&blob).unwrap();
-        assert_ne!(disk::load(&file).unwrap_err().kind(), io::ErrorKind::NotFound);
+        let (saved, images) = disk::load(&file).unwrap();
+        assert_eq!(saved, text);
+        assert!(missing(&saved, &images));
+        blank(&images);
         disk::remove_parts(&file);
-        assert_eq!(disk::read(&other).unwrap(), text);
+        let (saved, images) = disk::load(&other).unwrap();
+        assert_eq!(saved, text);
+        assert!(!missing(&saved, &images));
+    }
+
+    #[test]
+    fn one_missing_picture_leaves_the_others_and_the_text_of_its_draft() {
+        use crate::opencode_chat::types::DraftText;
+        use crate::resume_tabs::{Entry, decode_with, encode_with, read_chat};
+        let dir = crate::testing::Scratch::created("oc-picture-one-missing");
+        let file = dir.join("tabs.json");
+        let (gone, kept) = (Picture::inline("image/png", vec![1]), Picture::inline("image/png", vec![2]));
+        let mut files = Files::new();
+        let mut chat = read_chat(&json!({}), &files);
+        let mut prompt = PromptText::from("compare these");
+        prompt.pictures = vec![gone.clone(), kept.clone()].into();
+        chat.draft = Some(DraftText { prompt, ..Default::default() });
+        let text = encode_with([Entry::opencode_chat(dir.to_path_buf(), true, chat, 0)], &mut files);
+        disk::write(&file, &text, None, &files).unwrap();
+        fs::remove_file(path(&file, &key(&gone))).unwrap();
+        let (saved, images) = disk::load(&file).unwrap();
+        let rows = decode_with(&saved, &images);
+        let draft = rows[0].saved_chat().unwrap().1.unwrap().prompt;
+        assert_eq!(draft.full, "compare these");
+        assert_eq!(*draft.pictures, [kept]);
+        assert!(draft.unavailable, "the draft says that one is missing");
     }
 }
