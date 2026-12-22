@@ -559,7 +559,13 @@ impl At {
         // SAFETY: a zeroed structure that the call fills, and an open file.
         unsafe {
             let mut now: libc::stat = std::mem::zeroed();
-            if libc::fstat(file.as_raw_fd(), &mut now) != 0 || !plain(&now) {
+            if libc::fstat(file.as_raw_fd(), &mut now) != 0 {
+                return None;
+            }
+            // Without a name: removed since the look. The call alone could have got it like that too,
+            // and no protected place has it.
+            let removed = now.st_mode & libc::S_IFMT == libc::S_IFREG && now.st_nlink == 0;
+            if !plain(&now) && !removed {
                 return None;
             }
             if flags & libc::O_TRUNC != 0 && libc::ftruncate(file.as_raw_fd(), 0) != 0 {
@@ -701,20 +707,18 @@ mod tests {
 
     #[test]
     fn a_folder_that_got_the_number_of_a_deleted_one_is_not_taken_for_it() {
-        // Beside the test program: a temporary folder in memory gives no number twice.
-        let exe = std::env::current_exe().unwrap();
-        let dir = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let project = dir.path().canonicalize().unwrap().join("project");
         std::fs::create_dir(&project).unwrap();
         let closed = folders(&Kept { roots: vec![project.clone()], ..Kept::default() });
-        assert!(closed.contains_key(&number(&project.metadata().unwrap())));
+        let (device, inode, made) = number(&project.metadata().unwrap());
+        assert!(closed.contains_key(&(device, inode, made)));
         std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::remove_dir(&project).unwrap();
-        for i in 0..50 {
-            let other = dir.path().join(format!("other{i}"));
-            std::fs::create_dir(&other).unwrap();
-            assert!(!closed.contains_key(&number(&other.metadata().unwrap())), "{i}");
-        }
+        let later = dir.path().join("later");
+        std::fs::create_dir(&later).unwrap();
+        // When a number is given again is up to the file system, so it is put in here.
+        let (_, _, made) = number(&later.metadata().unwrap());
+        assert!(!closed.contains_key(&(device, inode, made)));
     }
 
     #[test]
