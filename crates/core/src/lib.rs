@@ -14,9 +14,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub mod accounts;
+pub mod agents_list;
 pub mod archive;
 pub mod branch;
-pub mod agents_list;
 pub mod bridge;
 pub mod cc_config;
 pub mod cc_status;

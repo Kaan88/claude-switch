@@ -204,8 +204,7 @@ mod tests {
             assert!(!check(&format!("{ended}\n{next}")), "{next}");
         }
         // A Code Mode script's own call and result after the turn's end start no turn.
-        let call =
-            r#"{"type":"assistant","isVirtual":true,"message":{"stop_reason":"tool_use","content":[{"type":"tool_use"}]}}"#;
+        let call = r#"{"type":"assistant","isVirtual":true,"message":{"stop_reason":"tool_use","content":[{"type":"tool_use"}]}}"#;
         let result = r#"{"type":"user","isVirtual":true,"message":{"content":[{"type":"tool_result"}]}}"#;
         assert!(check(&format!("{ended}\n{call}\n{result}")));
         let dir = TempDir::new("virtual-calls");

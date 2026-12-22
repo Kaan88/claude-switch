@@ -27,15 +27,15 @@ pub fn call(account: &Account) -> Call {
 /// listed twice with different ones, or says something else than is documented.
 pub fn status(list: &str, session: &str) -> Option<Status> {
     let list: Vec<Value> = serde_json::from_str(list.trim()).ok()?;
-    let mut found =
-        list.iter().filter(|entry| str_field(entry, "sessionId") == Some(session) && entry["pid"].is_u64()).map(
-            |entry| match str_field(entry, "status")? {
-                "busy" => Some(Status::Busy),
-                "idle" => Some(Status::Idle),
-                "waiting" => Some(Status::Waiting(str_field(entry, "waitingFor").unwrap_or_default().to_owned())),
-                _ => None,
-            },
-        );
+    let mut found = list
+        .iter()
+        .filter(|entry| str_field(entry, "sessionId") == Some(session) && entry["pid"].is_u64())
+        .map(|entry| match str_field(entry, "status")? {
+            "busy" => Some(Status::Busy),
+            "idle" => Some(Status::Idle),
+            "waiting" => Some(Status::Waiting(str_field(entry, "waitingFor").unwrap_or_default().to_owned())),
+            _ => None,
+        });
     let first = found.next()??;
     found.all(|other| other.as_ref() == Some(&first)).then_some(first)
 }
