@@ -196,9 +196,8 @@ mod tests {
     #[test]
     fn an_old_busy_does_not_hold_back_a_question_a_card_answers() {
         let mut f = silent();
-        let at = claude_switch_core::transcript::ItemId { offset: 500, block: 0 }.offset;
-        let pane = f.tab().pane.as_mut().unwrap();
-        pane.model.chat.pending = Some(at);
+        let at = 500;
+        f.tab().pane.as_mut().unwrap().model.chat.pending = Some(at);
         answer(&mut f, Some(Status::Busy));
         f.chat().question.answerable = Some(at);
         let (now, tab) = (f.now + SECOND * 5, f.tab());
