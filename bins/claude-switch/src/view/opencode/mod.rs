@@ -548,11 +548,11 @@ impl OpenCodePane {
                     if let Some(list) = &st.sessions {
                         self.composer.session_results(&st, list);
                     }
-                    let models_changed = self.status.models != st.models
+                    let picker_changed = !picker_models_equal(&self.status.models, &st.models)
                         || self.status.native_model_unlisted != st.native_model_unlisted
                         || self.status.native_models_note != st.native_models_note;
                     self.status = *st;
-                    if models_changed {
+                    if picker_changed {
                         self.composer.refresh_model_picker(&self.status);
                     }
                     self.side_question.apply_usage(&mut self.status.panels.context);
@@ -3520,6 +3520,16 @@ fn format_elapsed(age: u64) -> String {
     }
 }
 
+fn picker_models_equal(
+    a: &[crate::opencode_chat::types::ModelInfo],
+    b: &[crate::opencode_chat::types::ModelInfo],
+) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| x.provider == y.provider && x.id == y.id && x.name == y.name && x.variants == y.variants)
+}
+
 fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: bool) -> InputOutcome {
     let mut out =
         InputOutcome { handled: ev.is_some(), redraw: ev.is_some(), save, checkpoint_send, actions: Vec::new() };
@@ -3566,8 +3576,29 @@ impl ChatPane for OpenCodePane {
     }
     fn sync_native_models(&mut self, models: Vec<crate::native_chat::ModelLookupEntry>, note: Option<String>) -> bool {
         self.port.update_native_models(models.clone(), note.clone());
+        let before_models = self.status.models.clone();
+        let before_unlisted = self.status.native_model_unlisted;
+        let before_note = self.status.native_models_note.clone();
         let changed = crate::native_chat::apply_models_to_status(&mut self.status, &models, note);
-        self.composer.refresh_model_picker(&self.status) || changed
+        let picker_changed = !picker_models_equal(&before_models, &self.status.models)
+            || before_unlisted != self.status.native_model_unlisted
+            || before_note != self.status.native_models_note;
+        let rebuilt = if picker_changed { self.composer.refresh_model_picker(&self.status) } else { false };
+        rebuilt || changed
+    }
+    fn sync_native_context_window(&mut self, window: Option<u64>) -> bool {
+        self.port.update_native_context_window(window);
+        let ctx = &mut self.status.panels.context;
+        let percent = ctx
+            .tokens
+            .zip(window.filter(|w| *w > 0))
+            .map(|(tokens, w)| ((100 * tokens) as f64 / w as f64).round() as u32);
+        if ctx.limit == window && ctx.percent == percent {
+            return false;
+        }
+        ctx.limit = window;
+        ctx.percent = percent;
+        true
     }
     fn native_compaction(
         &mut self,

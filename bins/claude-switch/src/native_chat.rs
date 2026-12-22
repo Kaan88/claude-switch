@@ -779,6 +779,23 @@ impl Port for NativePort {
         }
     }
 
+    fn update_native_context_window(&self, window: Option<u64>) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.context_window == window && inner.status.panels.context.limit == window {
+            return;
+        }
+        inner.context_window = window;
+        let ctx = &mut inner.status.panels.context;
+        ctx.limit = window;
+        ctx.percent = ctx
+            .tokens
+            .zip(window.filter(|w| *w > 0))
+            .map(|(tokens, w)| ((100 * tokens) as f64 / w as f64).round() as u32);
+        inner.status_changed = true;
+        drop(inner);
+        (self.wake)();
+    }
+
     fn send(&self, command: Command) -> bool {
         self.inner.lock().unwrap().command(command);
         (self.wake)();

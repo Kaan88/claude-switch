@@ -949,6 +949,9 @@ pub trait Port: Send {
     /// Updates a native port's live model list and picker note from the current config.
     fn update_native_models(&self, _models: Vec<crate::native_chat::ModelLookupEntry>, _note: Option<String>) {}
 
+    /// Updates a native port's context window limit and percentage when idle.
+    fn update_native_context_window(&self, _window: Option<u64>) {}
+
     /// Queues `command` for the chat. Returns `false` if it could not be accepted (queue full or
     /// hub gone).
     #[must_use]

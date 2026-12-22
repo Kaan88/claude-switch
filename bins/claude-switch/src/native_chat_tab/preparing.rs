@@ -14,6 +14,7 @@ struct PreparingModels {
     shown: Vec<ModelInfo>,
     note: Option<String>,
     pending: Option<(Vec<ModelLookupEntry>, Option<String>)>,
+    pending_window: Option<Option<u64>>,
 }
 
 pub(super) struct Preparing {
@@ -51,7 +52,7 @@ impl Preparing {
             open,
             meter,
             model,
-            models: Mutex::new(PreparingModels { shown: models, note, pending: None }),
+            models: Mutex::new(PreparingModels { shown: models, note, pending: None, pending_window: None }),
             unsent,
             state: Mutex::new(State::Opening(job, true)),
         })
@@ -99,6 +100,14 @@ impl Port for Preparing {
         slot.shown = models.iter().map(|(_, _, m)| m.clone()).collect();
         slot.note = note.clone();
         slot.pending = Some((models, note));
+    }
+
+    fn update_native_context_window(&self, window: Option<u64>) {
+        if let State::Ready(port) = &*self.state.lock().unwrap() {
+            port.update_native_context_window(window);
+            return;
+        }
+        self.models.lock().unwrap().pending_window = Some(window);
     }
 
     fn send(&self, command: Command) -> bool {
@@ -152,8 +161,15 @@ impl Port for Preparing {
                 if let Some(result) = job.finished() {
                     match result.unwrap_or_else(|| Err("The startup job stopped early.".into())) {
                         Ok(port) => {
-                            if let Some((models, note)) = self.models.lock().unwrap().pending.take() {
+                            let (pending_models, pending_window) = {
+                                let mut slot = self.models.lock().unwrap();
+                                (slot.pending.take(), slot.pending_window.take())
+                            };
+                            if let Some((models, note)) = pending_models {
                                 port.update_native_models(models, note);
+                            }
+                            if let Some(window) = pending_window {
+                                port.update_native_context_window(window);
                             }
                             self.meter.opened_for_switch.store(true, Ordering::Relaxed);
                             *state = State::Ready(Box::new(port));
