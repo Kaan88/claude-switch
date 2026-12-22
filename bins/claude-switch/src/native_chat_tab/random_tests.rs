@@ -1005,9 +1005,15 @@ fn comes_late(st: &mut AppState, done: impl Fn(&AppState) -> bool) -> String {
     "did not come in 20 more seconds: stuck".into()
 }
 
+/// The most sequences of a run that may be slow. A computer that holds up the start of a process
+/// slows the two or so that run then; more of them have a cause of their own.
+const MOST_SLOW: usize = 3;
+static SLOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Past the tests' capture of output: a run that passes says so as well.
 fn report_slow(what: &str) {
     use std::io::Write as _;
+    SLOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let _ = writeln!(std::io::stderr(), "RANDOM TAB TEST: SLOW, not stuck: {what}");
 }
 
@@ -3028,6 +3034,12 @@ fn randomised_native_tab_lifecycle() {
     if let Some(p) = first_panic {
         std::panic::resume_unwind(p);
     }
+    let slow = SLOW.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        slow <= MOST_SLOW,
+        "{slow} of {sequences} sequences came to rest only after 15 s (at most {MOST_SLOW} may); the reports above say \
+         what each waited for (seed=0x{base_seed:016x})"
+    );
     eprintln!(
         "randomised_native_tab_lifecycle: {sequences}/{sequences} passed in {:.2}s (seed=0x{base_seed:016x}, threads={threads})",
         started.elapsed().as_secs_f64()
