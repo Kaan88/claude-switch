@@ -4,7 +4,7 @@
 //! - **Claude**: Claude Code on the web "Default allowed domains" (`Trusted` / `Limited` with
 //!   package managers), <https://code.claude.com/docs/en/cloud-environments.md#default-allowed-domains>
 //! - **Codex**: OpenAI Codex cloud "Common dependencies",
-//!   <https://developers.openai.com/codex/cloud/internet-access.md#common-dependencies>
+//!   <https://learn.chatgpt.com/docs/cloud/internet-access.md#common-dependencies>
 //!
 //! Kept: package and container registries, Git hosts, toolchains, distribution mirrors, schemas and
 //! fonts. Left out: whatever takes anyone's upload and gives it back (paste sites, gists, file hosts,
