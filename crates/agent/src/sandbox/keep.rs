@@ -46,6 +46,12 @@ fn look(root: &Path) -> Result<scan::Found, String> {
     Ok(found)
 }
 
+/// The root that `path` is in, the innermost where one is inside another.
+pub(super) fn innermost<'a>(roots: &'a [PathBuf], path: &Path) -> Option<&'a Path> {
+    let around = roots.iter().map(PathBuf::as_path).filter(|r| path != *r && path.starts_with(r));
+    around.max_by_key(|r| r.components().count())
+}
+
 pub(super) fn kept(sandbox: &Sandbox) -> Result<Kept, String> {
     let mut out = Kept::default();
     if !sandbox.guarded {
@@ -56,11 +62,15 @@ pub(super) fn kept(sandbox: &Sandbox) -> Result<Kept, String> {
     for root in &out.roots {
         let found = look(root)?;
         places.extend(crate::path_policy::PROTECTED_NAMES.iter().map(|name| root.join(name)));
-        places.extend(found.git.into_iter().chain(found.protected));
-        let git = super::git::places(root);
-        places.extend(git.git.into_iter().chain(git.hooks).chain(git.config));
+        places.extend(found.git.iter().cloned().chain(found.protected));
+        // Those that each repository names, with the root's own: it may have none yet.
+        let trees = found.git.iter().filter_map(|git| git.parent()).chain([root.as_path()]);
+        for tree in trees.collect::<std::collections::BTreeSet<_>>() {
+            let git = super::git::places(tree);
+            places.extend(git.git.into_iter().chain(git.hooks).chain(git.config));
+        }
     }
-    let inside = |path: &Path| out.roots.iter().find(|r| path != r.as_path() && path.starts_with(r));
+    let inside = |path: &Path| innermost(&out.roots, path);
     let mut readonly = Vec::new();
     for path in places {
         if let Ok(real) = std::fs::canonicalize(&path) {
@@ -70,28 +80,30 @@ pub(super) fn kept(sandbox: &Sandbox) -> Result<Kept, String> {
             readonly.push(path);
         } else if let Some(root) = inside(&path) {
             // The topmost folder that is missing: made with another name it would become this one.
-            let missing = path.ancestors().take_while(|p| p != root && p.symlink_metadata().is_err()).last();
+            let missing = path.ancestors().take_while(|p| *p != root && p.symlink_metadata().is_err()).last();
             out.absent.push(missing.unwrap_or(&path).to_path_buf());
         }
     }
     readonly.retain(|p| inside(p).is_some());
     readonly.sort();
     for path in readonly {
-        // Sorted, so what holds a path came before it.
-        if !out.readonly.iter().any(|r| path.starts_with(r)) {
+        // Sorted, so what holds a path came before it. A root inside a kept folder is writable again,
+        // so what is in that root stays by itself.
+        if !out.readonly.iter().any(|r| path.starts_with(r) && inside(r) == inside(&path)) {
             out.readonly.push(path);
         }
     }
     out.absent.sort();
     out.absent.dedup();
-    out.absent.retain(|a| !out.readonly.iter().any(|r| a.starts_with(r)));
+    out.absent.retain(|a| !out.readonly.iter().any(|r| a.starts_with(r) && inside(r) == inside(a)));
     if out.readonly.len() + out.absent.len() > MAX_PLACES {
         return Err("it holds too many repositories and protected files".into());
     }
     let mut above = Vec::new();
     for path in out.readonly.iter().chain(&out.absent) {
         let folders = path.ancestors().skip(1);
-        above.extend(folders.take_while(|f| inside(f).is_some()).map(Path::to_path_buf));
+        let root = inside(path);
+        above.extend(folders.take_while(|f| root.is_some_and(|r| *f != r)).map(Path::to_path_buf));
     }
     above.sort();
     above.dedup();

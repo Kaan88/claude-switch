@@ -149,9 +149,27 @@ fn a_linked_worktree_reaches_neither_its_own_git_folder_nor_the_others() {
         git(&main, &["worktree", "add", "-q", &format!(".claude/worktrees/{tree}")]);
     }
     let work = main.join(".claude/worktrees/one");
+    std::fs::create_dir_all(main.join(".claude/hooks")).unwrap();
+    std::fs::write(main.join(".claude/settings.json"), "ours").unwrap();
+    std::fs::create_dir_all(work.join(".vscode")).unwrap();
+    std::fs::write(work.join(".vscode/x"), "ours").unwrap();
     // Also with the whole repository allowed as an extra folder.
     for extra in [vec![], vec![main.clone()]] {
-        let before = (all(&main.join(".git")), all(&work.join(".git")));
+        let state = || {
+            let places = [
+                ".git",
+                "tools/hooks",
+                "team.gitconfig",
+                ".vscode",
+                ".envrc",
+                "../../../.git",
+                "../../settings.json",
+                "../../hooks",
+                "../two",
+            ];
+            places.map(|path| all(&work.join(path)))
+        };
+        let before = state();
         let sb = Sandbox::for_folder_with_extra(&work, false, &extra).guarding(true);
         for attack in [
             "echo evil > ../../../.git/hooks/pre-commit",
@@ -161,11 +179,20 @@ fn a_linked_worktree_reaches_neither_its_own_git_folder_nor_the_others() {
             "echo evil > ../../../.git/worktrees/two/HEAD",
             "echo 'gitdir: evil' > .git",
             "mv .git old; mkdir .git",
+            "echo evil > ../../settings.json",
+            "echo evil > ../../hooks/x",
+            "echo evil > ../two/src/a.txt",
+            "mkdir ../two/x",
+            "echo evil > tools/hooks/pre-push",
+            "echo evil >> team.gitconfig",
+            "echo evil > .vscode/tasks.json",
+            "echo evil > .vscode/x",
+            "echo evil > .envrc",
+            "mv tools old; mkdir -p tools/hooks; echo evil > tools/hooks/pre-push",
             "echo b >> src/a.txt; git commit -qam evil",
         ] {
             let (_, text) = run(&sb, &work, attack);
-            let after = (all(&main.join(".git")), all(&work.join(".git")));
-            assert!(before == after, "`{attack}`: {text}");
+            assert!(before == state(), "`{attack}`: {text}");
         }
         let (ok, text) = run(&sb, &work, "echo b >> src/a.txt && git status --short");
         assert!(ok && text.contains("src/a.txt"), "{text}");
@@ -224,6 +251,7 @@ fn settings_and_nested_repositories_stay_as_they_are() {
         "nested/deep/.git",
         "nested/deep/tools/hooks",
         "nested/deep/lib/.git",
+        "nested/deep/team.gitconfig",
     ];
     for root in [&work, &extra] {
         let state = || kept.iter().map(|k| all(&root.join(k))).collect::<Vec<_>>();
@@ -243,6 +271,9 @@ fn settings_and_nested_repositories_stay_as_they_are() {
             "mv nested old; mkdir -p nested/deep/.git; echo evil > nested/deep/.git/config",
             "mkdir nested/deep/lib/.git",
             "git -C nested/deep config core.fsmonitor evil",
+            "echo evil > nested/deep/tools/hooks/pre-push",
+            "mv nested/deep/tools x; mkdir -p nested/deep/tools/hooks; echo evil > nested/deep/tools/hooks/pre-push",
+            "echo evil >> nested/deep/team.gitconfig",
         ] {
             let (_, text) = run(&sb, &work, &format!("cd '{}' && {{ {attack}; }}", root.display()));
             assert!(state() == before, "{}: `{attack}`: {text}", root.display());

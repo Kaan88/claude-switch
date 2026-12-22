@@ -623,7 +623,7 @@ mod imp {
     use std::process::Command;
 
     use super::Sandbox;
-    use super::keep::{Kept, kept};
+    use super::keep::{Kept, innermost, kept};
 
     const SYS_CREATE_RULESET: libc::c_long = 444;
     const SYS_ADD_RULE: libc::c_long = 445;
@@ -740,6 +740,11 @@ mod imp {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if kept_places.contains(path.as_path()) || closed.contains(path.as_path()) {
+                    continue;
+                }
+                // A folder above an inner root may itself be in a kept place of the outer one.
+                let root = innermost(&kept.roots, &path);
+                if kept.readonly.iter().any(|k| path.starts_with(k) && innermost(&kept.roots, k) == root) {
                     continue;
                 }
                 match entry.file_type() {
@@ -874,7 +879,7 @@ mod imp {
     use std::process::Command;
 
     use super::Sandbox;
-    use super::keep::{Kept, kept};
+    use super::keep::{Kept, innermost, kept};
 
     const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
@@ -901,7 +906,7 @@ mod imp {
         );
         // The last rule that fits holds: a folder, what is kept in it, then a folder inside it.
         for root in &kept.roots {
-            let within = |path: &std::path::Path| path != root.as_path() && path.starts_with(root);
+            let within = |path: &std::path::Path| innermost(&kept.roots, path) == Some(root.as_path());
             if let Some(i) = sandbox.writable.iter().position(|w| w == root) {
                 p.push_str(&format!("(allow file-write* (subpath (param \"W{i}\")))\n"));
             }
