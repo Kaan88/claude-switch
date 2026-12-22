@@ -4589,6 +4589,64 @@ fn native_goal_ignores_preexisting_background_server_and_completes() {
     st.close_tab_now(id);
 }
 
+/// A goal set while a subagent works is told to the model at once. Only its review waits.
+#[test]
+fn a_goal_set_while_a_subagent_runs_is_sent_at_once() {
+    let (finish, gate) = std::sync::mpsc::channel();
+    let gate = std::sync::Mutex::new(Some(gate));
+    let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let model = FakeModel::start_dynamic(move |request| {
+        let body = request.json();
+        if body["system"].to_string().contains("Review progress only") {
+            return say(r#"{"verdict":"met","reason":"shipped","changed":true}"#);
+        }
+        let messages = body["messages"].as_array().unwrap();
+        if messages[0].to_string().contains("CHILD WORK") {
+            return match gate.lock().unwrap().take() {
+                Some(gate) => fake::Reply::Gate(gate, Box::new(say("Child done."))),
+                None => say("Child done."),
+            };
+        }
+        if messages.len() == 1 {
+            let task = serde_json::json!({"description": "review", "prompt": "CHILD WORK", "run_in_background": true});
+            return fake::anthropic_turn(&[], &[fake::Call("child", "Task", task)], Tokens::default());
+        }
+        say("Noted.")
+    });
+    let (mut st, id, _) = tab_with_endpoint("goal-beside-subagent", endpoint(&model.url));
+    st.native_session(id).unwrap().history_file().unwrap().set_title("Beside a subagent").unwrap();
+    st.native_lives[&id].meter.prompt_suggestions.store(false, Ordering::Relaxed);
+    let asked = |text: &str| model.model_requests().iter().filter(|r| r.json().to_string().contains(text)).count();
+
+    st.native_session(id).unwrap().send("Start a review.");
+    wait(&mut st, "the subagent runs and the turn is over", |st| {
+        st.drain_opencode_chats(Instant::now());
+        let session = st.native_session(id).unwrap();
+        session.has_active_children() && !session.is_running() && model.model_requests().len() >= 3
+    });
+    st.set_goal(Instant::now(), id, "Ship the parser");
+    wait(&mut st, "the goal reaches the model", |st| {
+        st.drain_opencode_chats(Instant::now());
+        asked("Ship the parser") > 0 && !st.native_session(id).unwrap().is_running()
+    });
+    assert!(st.native_session(id).unwrap().has_active_children(), "the subagent still runs");
+    for _ in 0..20 {
+        st.drain_opencode_chats(Instant::now());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(asked("Review progress only"), 0, "its review waits for the subagent");
+    assert!(st.native_goal_active(id));
+
+    finish.send(()).unwrap();
+    wait(&mut st, "the review", |st| {
+        st.drain_opencode_chats(Instant::now());
+        !st.native_goal_active(id)
+    });
+    assert_eq!(asked("Review progress only"), 1);
+    assert_eq!(st.native_goal_note(id).as_deref(), Some("Met"));
+    st.close_tab_now(id);
+}
+
 /// The goal's own server never ends: it holds the goal only while the answer says that it waits,
 /// and then not longer than [`HOLD`](crate::native_chat::goal::HOLD).
 #[test]

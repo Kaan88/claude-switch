@@ -272,6 +272,11 @@ impl Goal {
         }
     }
 
+    /// Whether the model has not been told the goal yet.
+    fn untold(&self) -> bool {
+        self.active && self.round == 0 && self.next.is_some()
+    }
+
     pub fn exhausted(&self) -> bool {
         self.needs_budget
     }
@@ -480,7 +485,8 @@ impl Goal {
 }
 
 impl Inner {
-    pub(super) fn advance_goal(&mut self, idle: bool) {
+    /// `children`: subagents work. A goal the model does not know yet does not wait for them.
+    pub(super) fn advance_goal(&mut self, idle: bool, children: bool) {
         let mut running_ids = BTreeSet::new();
         for s in self.session.shells() {
             if s.ended.is_none() {
@@ -503,6 +509,7 @@ impl Inner {
         let line = guard.as_mut().map(|goal| {
             goal.text = self.session.mask_text(&goal.text);
             if idle
+                && (!children || goal.untold())
                 && !self.meter.selection_invalid.load(std::sync::atomic::Ordering::Acquire)
                 && self.status.revert.is_none()
                 && !self.session.is_running()

@@ -2885,9 +2885,9 @@ impl Inner {
                 self.status_changed = true;
             }
         }
-        let idle = self.status.run == RunState::Idle
-            && self.status.asks.is_empty()
-            && !self.status.panels.children.iter().any(|c| c.state.active());
+        let own_idle = self.status.run == RunState::Idle && self.status.asks.is_empty();
+        let children = self.status.panels.children.iter().any(|c| c.state.active());
+        let idle = own_idle && !children;
         let switching = self.meter.switch.lock().unwrap().is_some();
         let waiting_for_summary = switching && self.meter.writing.load(std::sync::atomic::Ordering::Acquire);
         let waiting_for_children = switching
@@ -2916,7 +2916,8 @@ impl Inner {
             || self.session.is_suspended();
         self.advance_limit(idle && !suspended);
         self.advance_goal(
-            !suspended && idle && self.status.run == RunState::Idle && self.status.native_limit.is_none(),
+            !suspended && own_idle && self.status.run == RunState::Idle && self.status.native_limit.is_none(),
+            children,
         );
         if !self.meter.prompt_suggestions.load(std::sync::atomic::Ordering::Relaxed) {
             self.meter.suggest_waits.store(false, std::sync::atomic::Ordering::Relaxed);
