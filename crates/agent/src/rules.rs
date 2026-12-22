@@ -1381,7 +1381,7 @@ impl Rules {
                 // scripts, and non-plain scripts fall back to the word-level `LEAVE_SANDBOX` check.
                 if self.auto && !(self.all_tools || self.shell) {
                     let checked = command_safety::check_plain_legacy(shell, script);
-                    if checked.dangerous {
+                    if checked.dangerous && !(self.sandbox_mode && self.deletes_only_inside(cwd, shell, script, env)) {
                         return Some("Contains a dangerous command.".into());
                     }
                     let leaves = match &checked.commands {
@@ -1406,7 +1406,9 @@ impl Rules {
                 }
 
                 let analysis = command_safety::analyze_with_context(shell, script, cwd, env);
-                if let Some(why) = analysis.dangerous {
+                if let Some(why) = analysis.dangerous
+                    && !(self.auto && self.sandbox_mode && self.deletes_only_inside(cwd, shell, script, env))
+                {
                     return Some(why);
                 }
                 if let Some(why) = analysis.unanalyzable {

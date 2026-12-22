@@ -1,10 +1,11 @@
-//! What Sandbox mode runs unasked because the sandbox holds it: programs are looked for by name.
+//! What Sandbox mode runs unasked because the sandbox holds it: programs are looked for by name,
+//! and a forced delete runs where all it names is inside the writable folders.
 
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
-use super::{LEAVE_SANDBOX, RUNNERS, program_name};
-use crate::command_safety::{self, Shell};
-use crate::path_policy::EnvView;
+use super::{LEAVE_SANDBOX, RUNNERS, Rules, program_name};
+use crate::command_safety::{self, AnalyzedCommand, Shell};
+use crate::path_policy::{self, EnvView};
 
 /// Of [`super::LEAVE_SANDBOX`] what is also a program on Windows. There `kill` is PowerShell's
 /// own, which reaches no process outside the container.
@@ -40,9 +41,131 @@ pub(super) fn leaves(shell: Shell, script: &str, cwd: &Path, env: &EnvView) -> b
     programs.iter().any(runs_code) && any_word(EVERYDAY)
 }
 
+impl Rules {
+    /// Whether all that is dangerous in a script is deleting things inside the writable folders.
+    pub(super) fn deletes_only_inside(&self, cwd: &Path, shell: Shell, script: &str, env: &EnvView) -> bool {
+        let analysis = command_safety::analyze_with_context(shell, script, cwd, env);
+        if analysis.unanalyzable.is_some() {
+            return false;
+        }
+        let dangerous = analysis.commands.iter().filter(|c| command_safety::script::is_dangerous(shell, c));
+        let mut deletes = 0;
+        for command in dangerous {
+            if !self.deletes_inside(cwd, shell, command) {
+                return false;
+            }
+            deletes += 1;
+        }
+        // PowerShell's list also looks at a script as a whole: nothing else in it may be there.
+        deletes > 0 && (shell == Shell::Bash || !command_safety::check(shell, &without_force(script)).dangerous)
+    }
+
+    fn deletes_inside(&self, cwd: &Path, shell: Shell, command: &AnalyzedCommand) -> bool {
+        let Some(targets) = targets(shell, &command.words) else { return false };
+        let (Some(folder), false) = (command.cwd.as_path(), targets.is_empty()) else { return false };
+        let project = path_policy::resolve_path(Path::new(""), cwd);
+        let mut roots = vec![project.clone()];
+        roots.extend(self.auto_writable.iter().map(|p| path_policy::resolve_path(Path::new(""), p)));
+        targets.iter().all(|target| {
+            let Some(target) = place(folder, target) else { return false };
+            let real = path_policy::resolve_path(Path::new(""), &target);
+            let inside = roots.iter().filter_map(|r| path_policy::strip_prefix_platform(&real, r));
+            let inside: Vec<PathBuf> = inside.filter(|rel| !rel.as_os_str().is_empty()).collect();
+            !inside.is_empty()
+                && inside.iter().all(|rel| path_policy::match_protected_relative(rel).is_none())
+                && !path_policy::path_contains(&real, &project)
+                && !path_policy::matches_git_pointer_target(&project, &real)
+                // A repository of its own, with work that may be nowhere else.
+                && real.join(".git").symlink_metadata().is_err()
+        })
+    }
+}
+
+/// What a delete names, as written. `None`: it is no plain delete, or an option is not known.
+fn targets(shell: Shell, words: &[String]) -> Option<Vec<String>> {
+    let (program, args) = words.split_first()?;
+    let mut out = Vec::new();
+    if shell == Shell::Bash {
+        if program_name(program) != "rm" {
+            return None;
+        }
+        let mut options = true;
+        for word in args {
+            match word.as_str() {
+                "--" if options => options = false,
+                _ if options && word.len() > 1 && word.starts_with('-') => {}
+                _ => out.push(word.clone()),
+            }
+        }
+        return Some(out);
+    }
+    let program = program.to_ascii_lowercase();
+    if !matches!(program.as_str(), "remove-item" | "ri" | "rm" | "del" | "erase" | "rd" | "rmdir") {
+        return None;
+    }
+    let mut args = args.iter();
+    while let Some(word) = args.next() {
+        let Some(option) = word.strip_prefix('-') else {
+            out.push(word.clone());
+            continue;
+        };
+        let option = option.to_ascii_lowercase();
+        match option.as_str() {
+            "recurse" | "r" | "force" | "fo" | "verbose" | "confirm:$false" => {}
+            "path" | "literalpath" | "lp" => out.push(args.next()?.clone()),
+            "erroraction" | "ea" => {
+                args.next()?;
+            }
+            _ => return None,
+        }
+    }
+    let split = out.iter().flat_map(|t| t.split(',')).map(|t| t.trim().to_owned());
+    Some(split.filter(|t| !t.is_empty()).collect())
+}
+
+/// The path a target means, or the folder a pattern in it looks in. `None` where the script does
+/// not show it.
+fn place(folder: &Path, target: &str) -> Option<PathBuf> {
+    if target.is_empty()
+        || target.starts_with('~')
+        || target.contains(['$', '`', '(', ')', '{', '}', '[', ']', '@', '%', '"', '\''])
+    {
+        return None;
+    }
+    let path = Path::new(target);
+    let mut plain = PathBuf::new();
+    let mut pattern = false;
+    for part in path.components() {
+        match part {
+            Component::Normal(name) if pattern || name.to_string_lossy().contains(['*', '?']) => pattern = true,
+            // Above what a pattern found.
+            Component::ParentDir if pattern => return None,
+            part => plain.push(part),
+        }
+    }
+    let full = if plain.is_absolute() { plain } else { folder.join(plain) };
+    full.is_absolute().then_some(full)
+}
+
+/// A PowerShell script without the option that makes a delete a forced one.
+fn without_force(script: &str) -> String {
+    let lower = script.to_ascii_lowercase();
+    let mut out = String::with_capacity(script.len());
+    let mut from = 0;
+    for (at, found) in lower.match_indices("-force") {
+        let end = at + found.len();
+        let word = lower[end..].chars().next().is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '-' | '_' | ':')));
+        if word && lower[..at].chars().next_back().is_some_and(char::is_whitespace) {
+            out.push_str(&script[from..at]);
+            from = end;
+        }
+    }
+    out.push_str(&script[from..]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::super::Rules;
     use super::*;
     use crate::sandbox::Availability;
     use crate::sandbox::testing::SandboxOverride;
@@ -92,6 +215,74 @@ mod tests {
             (Shell::PowerShell, "if ($true) { kubectl get pods }"),
         ] {
             assert!(asks(&rules, dir.path(), shell, script), "{shell:?}: {script}");
+        }
+    }
+
+    #[test]
+    fn forced_deletes_run_where_all_they_name_is_inside_the_writable_folders() {
+        let _sb = SandboxOverride::availability(Availability::Ready);
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("project");
+        let cache = dir.path().join("cache");
+        let clone = cwd.join("clone");
+        std::fs::create_dir_all(clone.join(".git")).unwrap();
+        std::fs::create_dir_all(cwd.join("sub")).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        let mut rules = sandbox_mode();
+        rules.auto_writable = vec![cache.clone()];
+        let (cached, cache) = (cache.join("x").display().to_string(), cache.display().to_string());
+        let project = cwd.display().to_string();
+        let bash = |s: &str| (Shell::Bash, s.replace('\\', "/"));
+        let ps = |s: &str| (Shell::PowerShell, s.to_owned());
+        for (shell, script) in [
+            bash("rm -rf target"),
+            bash("rm -rf ./target node_modules && cargo build > log.txt"),
+            bash("cd sub && rm -rf ../target out"),
+            bash("rm -f target/*.log"),
+            bash("d=target; rm -rf \"$d\""),
+            bash(&format!("rm -rf '{cached}' '{project}/target'")),
+            ps("Remove-Item -Recurse -Force target"),
+            ps("Remove-Item target, out -Recurse -Force -ErrorAction SilentlyContinue; cargo build"),
+            ps(&format!("Remove-Item -LiteralPath '{cached}' -Force")),
+            ps("if (Test-Path target) { Remove-Item -Path target -Recurse -Force }"),
+        ] {
+            assert!(!asks(&rules, &cwd, shell, &script), "{shell:?}: {script}");
+            // The headless binary's auto mode, and a call that leaves the sandbox, ask as before.
+            let before = Rules { sandbox_mode: false, ..rules.clone() };
+            assert!(asks(&before, &cwd, shell, &script), "{shell:?}: {script}");
+            let outside = json!({"command": script, "outside_sandbox": true});
+            assert!(!rules.allows(&cwd, shell, "Bash", &outside), "{shell:?}: {script}");
+        }
+        for (shell, script) in [
+            bash("rm -rf ."),
+            bash("rm -rf *"),
+            bash("rm -rf ./*"),
+            bash("rm -rf sub/.."),
+            bash("rm -rf sub/*/../.."),
+            bash("rm -rf .git"),
+            bash("rm -rf sub/.git/hooks"),
+            bash("rm -rf clone"),
+            bash("rm -rf ../other"),
+            bash("rm -rf \"$BUILD_DIR\""),
+            bash("rm -rf \"$(pwd)\""),
+            bash("rm -rf target /"),
+            bash("rm -rf ~/x"),
+            bash("rm -rf {target,/}"),
+            bash("cd \"$X\" && rm -rf target"),
+            bash("find . -name x -exec rm -rf {} +"),
+            bash("sudo rm -rf target"),
+            bash(&format!("rm -rf '{project}'")),
+            bash(&format!("rm -rf '{cache}'")),
+            ps("Remove-Item -Recurse -Force ."),
+            ps("Remove-Item -Recurse -Force *"),
+            ps("Remove-Item -Recurse -Force .git"),
+            ps("Remove-Item -Recurse -Force target, ..\\other"),
+            ps("Remove-Item -Recurse -Force $env:USERPROFILE"),
+            ps("Get-ChildItem | Remove-Item -Recurse -Force"),
+            ps("Remove-Item -Force target; Start-Process https://example.com"),
+            ps("cmd /c del /f x"),
+        ] {
+            assert!(asks(&rules, &cwd, shell, &script), "{shell:?}: {script}");
         }
     }
 
