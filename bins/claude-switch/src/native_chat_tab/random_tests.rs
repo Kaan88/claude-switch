@@ -867,6 +867,84 @@ fn answer_open_ask(
     }
 }
 
+/// Whether what a failed check missed comes after all, so that the report tells a tab that is only
+/// slow from one that is stuck.
+fn comes_late(st: &mut AppState, done: impl Fn(&AppState) -> bool) -> String {
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_secs(20) {
+        tick(st);
+        if done(st) {
+            return format!("came {} ms later: slow, not stuck", since.elapsed().as_millis());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    "did not come in 20 more seconds: stuck".into()
+}
+
+/// Everything a tab at rest must be done with, for the report of one that is not.
+fn unrest(st: &AppState, id: u64, dir: &Path) -> String {
+    let mut out = String::new();
+    let mut say = |what: &str, value: String| out.push_str(&format!("  {what}: {value}\n"));
+    if let Some(s) = st.native_session(id) {
+        say(
+            "session",
+            format!(
+                "running={} asking={} stopped={} suspended={} automatic={:?} writer={:?} ready={:?}",
+                s.is_running(),
+                s.is_asking(),
+                s.is_stopped(),
+                s.is_suspended(),
+                s.automatic(),
+                s.writer_status(),
+                s.prepare_action().map_err(|e| e.to_string())
+            ),
+        );
+        say("staged", format!("{:?}", s.staged()));
+        for c in s.children() {
+            let child = s.child(&c.id).map(|c| (c.is_running(), c.is_asking()));
+            say("child", format!("{} {:?} (running, asking)={child:?} asks={:?}", c.title, c.state, c.asks));
+        }
+        for shell in s.shells() {
+            say("shell", format!("{shell:?}"));
+        }
+        let shown = s.shown();
+        for item in &shown[shown.len().saturating_sub(4)..] {
+            say("shown", format!("{:?}", item.kind).chars().take(300).collect());
+        }
+    } else {
+        say("session", "none".into());
+    }
+    if let Some(status) = st.tabs.get(id).and_then(|t| t.opencode_chat.as_ref()).and_then(|p| p.attention_status()) {
+        for o in &status.outgoing {
+            say("outgoing", format!("{:?} {:?}", o.state, o.text.full));
+        }
+        say("notice", format!("{:?} asks={}", status.notice, status.asks.len()));
+    }
+    // What the commands themselves did and when: one that wrote `escaped_` is over, whatever the
+    // session says of it.
+    for file in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = file.file_name().to_string_lossy().into_owned();
+        if ["started_", "end_", "escaped_"].iter().any(|kind| name.starts_with(kind)) {
+            let age = file.metadata().and_then(|m| m.modified()).ok().and_then(|at| at.elapsed().ok());
+            say("command", format!("{name} {} ms ago", age.unwrap_or_default().as_millis()));
+        }
+    }
+    if let Some(l) = st.native_lives.get(&id) {
+        say(
+            "tab",
+            format!(
+                "writing={} handover_waiting={} switch={:?} allow_mcp={} invalid={}",
+                l.writing(),
+                l.handover_waiting,
+                l.meter.switch.lock().unwrap(),
+                l.meter.allow_mcp.lock().unwrap().len(),
+                l.meter.is_selection_invalid()
+            ),
+        );
+    }
+    out
+}
+
 fn prompt_in_shown(session: &Session, tag: &str) -> bool {
     let needle = format!("[P:{tag}]");
     session.shown().into_iter().any(|s| matches!(s.kind, ShownKind::Prompt(p) if p.contains(&needle)))
@@ -2314,7 +2392,16 @@ fn run_sequence_inner(
             calm_since = None;
         }
         if Instant::now() >= rest_deadline {
-            fail("Rule 6: tab did not come to rest within 15s", &trace);
+            let before = unrest(&st, id, &dir);
+            let late = comes_late(&mut st, |st| {
+                st.native_session(id).is_some_and(|s| {
+                    !s.is_running()
+                        && !s.is_asking()
+                        && !s.has_active_children()
+                        && s.shells().iter().all(|sh| sh.ended.is_some())
+                })
+            });
+            fail(&format!("Rule 6: tab did not come to rest within 15s\n{before}  its work {late}"), &trace);
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -2492,9 +2579,13 @@ fn run_sequence_inner(
                     final_session.shown().into_iter().map(|s| format!("{:?}", s.kind)).collect();
                 let out_summary: Vec<String> =
                     final_outgoing.iter().map(|o| format!("{:?}:{}", o.state, o.text.full)).collect();
+                let before = unrest(&st, id, &dir);
+                let late = comes_late(&mut st, |st| {
+                    st.native_session(id).is_some_and(|s| count_bg_notices_in_session(&s, &marker) == 1)
+                });
                 fail(
                     &format!(
-                        "Rule 2: finished shell {} expected exactly 1 notice (including standalone <task-notification>), got {count} (shells={:?}, msgs={}, outgoing={out_summary:?}, shown={shown_summary:?})",
+                        "{before}  the notice {late}\nRule 2: finished shell {} expected exactly 1 notice (including standalone <task-notification>), got {count} (shells={:?}, msgs={}, outgoing={out_summary:?}, shown={shown_summary:?})",
                         sh.tag,
                         final_session.shells(),
                         final_session.conversation().messages().len()
@@ -2516,9 +2607,13 @@ fn run_sequence_inner(
             } else if count != 1 {
                 let out_summary: Vec<String> =
                     final_outgoing.iter().map(|o| format!("{:?}:{}", o.state, o.text.full)).collect();
+                let before = unrest(&st, id, &dir);
+                let late = comes_late(&mut st, |st| {
+                    st.native_session(id).is_some_and(|s| count_bg_notices_in_session(&s, &marker) == 1)
+                });
                 fail(
                     &format!(
-                        "Rule 2: finished MCP call {} ({}) expected exactly 1 notice, got {count} (shells={:?}, outgoing={out_summary:?})",
+                        "Rule 2: finished MCP call {} ({}) expected exactly 1 notice, got {count} (shells={:?}, outgoing={out_summary:?})\n{before}  the notice {late}",
                         m.job,
                         m.call_id,
                         final_session.shells(),
