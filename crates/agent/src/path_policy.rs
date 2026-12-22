@@ -485,6 +485,383 @@ fn inside_roots(
     None
 }
 
+/// Checks whether `path` is strictly inside one of `allowed_folders` (not `cwd` and not temps),
+/// returning `(root, rel_path)` when inside. Links and `..` are resolved canonically first.
+pub fn inside_only_folders(cwd: &Path, allowed_folders: &[PathBuf], path: &str) -> Option<(PathBuf, PathBuf)> {
+    let cwd_real = canonical_dir(cwd)?;
+    let full = if Path::new(path).is_absolute() { PathBuf::from(path) } else { cwd_real.join(path) };
+    let resolved = resolve_strict_for_write(&full)?;
+    for folder in allowed_folders {
+        let root_real = canonical_dir(folder).unwrap_or_else(|| normalize_lexical(folder));
+        if let Some(rel) = strip_prefix_platform(&resolved, &root_real)
+            && !rel.as_os_str().is_empty()
+        {
+            return Some((root_real, rel));
+        }
+    }
+    None
+}
+
+const SANDBOX_HOME_PRIVATE: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".azure",
+    ".kube",
+    ".docker",
+    ".git-credentials",
+    ".netrc",
+    "_netrc",
+    ".config/gh",
+    ".config/git/credentials",
+    ".config/claude-switch",
+    ".claude",
+    ".claude.json",
+    ".claude-accounts",
+    ".codex",
+    ".config/opencode",
+    ".local/share/opencode",
+    ".local/state/opencode",
+];
+
+const SANDBOX_ROAMING_PRIVATE: &[&str] = &[
+    "claude-switch",
+    "Claude",
+    "gnupg",
+    "GitHub CLI",
+    "opencode",
+    "Mozilla/Firefox",
+    "Microsoft/Credentials",
+    "Microsoft/Vault",
+    "Microsoft/Protect",
+    "Microsoft/Crypto",
+    "Microsoft/SystemCertificates",
+];
+
+const SANDBOX_LOCAL_PRIVATE: &[&str] = &[
+    "claude-switch",
+    "claude-switch-output",
+    "opencode",
+    "Google/Chrome/User Data",
+    "Google/Chrome Beta/User Data",
+    "Google/Chrome SxS/User Data",
+    "Microsoft/Edge/User Data",
+    "Microsoft/Edge Beta/User Data",
+    "Microsoft/Edge Dev/User Data",
+    "Microsoft/Edge SxS/User Data",
+    "Mozilla/Firefox",
+    "BraveSoftware/Brave-Browser/User Data",
+    "BraveSoftware/Brave-Browser-Beta/User Data",
+    "BraveSoftware/Brave-Browser-Nightly/User Data",
+    "Microsoft/Credentials",
+    "Microsoft/Vault",
+    "Microsoft/Protect",
+];
+
+const SANDBOX_XDG_CONFIG_PRIVATE: &[&str] = &["gh", "git/credentials", "opencode", "claude-switch"];
+const SANDBOX_XDG_DATA_PRIVATE: &[&str] = &["opencode", "claude-switch"];
+const SANDBOX_XDG_STATE_PRIVATE: &[&str] = &["opencode"];
+
+const SANDBOX_CUSTOM_PRIVATE_VARS: &[&str] = &[
+    "GNUPGHOME",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_CONFIG_FILE",
+    "AZURE_CONFIG_DIR",
+    "DOCKER_CONFIG",
+    "GH_CONFIG_DIR",
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "OPENCODE_CONFIG",
+    "OPENCODE_CONFIG_DIR",
+    "CLAUDE_SWITCH_CONFIG_DIR",
+    "CLAUDE_SWITCH_DATA_DIR",
+];
+
+#[cfg(windows)]
+fn windows_known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
+    let mut ptr = std::ptr::null_mut();
+    // SAFETY: `id` is a valid Known Folder GUID; on success `ptr` is freed via `CoTaskMemFree`.
+    let hr = unsafe { SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut ptr) };
+    if hr != 0 || ptr.is_null() {
+        return None;
+    }
+    let path = unsafe {
+        let mut len = 0usize;
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(ptr, len);
+        let text = String::from_utf16_lossy(slice);
+        CoTaskMemFree(ptr.cast());
+        PathBuf::from(text)
+    };
+    path.is_absolute().then_some(path)
+}
+
+fn all_home_roots(env: &EnvView) -> Vec<PathBuf> {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut out = env.homes();
+    #[cfg(windows)]
+    if !env.is_isolated()
+        && let Some(profile) = windows_known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Profile)
+    {
+        push_unique_path(&mut out, profile);
+    }
+    out
+}
+
+/// Every credential, browser, SSH, and Switch folder blocked by the sandbox lists (plus any
+/// extra private folders), used to refuse offering or honoring outside-folder write grants.
+pub fn blocked_write_folder_roots(extra_private: &[PathBuf], env: &EnvView) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = private_roots(extra_private, env).into_iter().map(|r| r.path).collect();
+    let mut add = |p: PathBuf| {
+        if p.as_os_str().is_empty() {
+            return;
+        }
+        let norm = normalize_lexical(&p);
+        let resolved = resolve_path(Path::new(""), &p);
+        push_unique_path(&mut out, norm);
+        push_unique_path(&mut out, resolved);
+    };
+
+    let homes = all_home_roots(env);
+    for home in &homes {
+        for rel in SANDBOX_HOME_PRIVATE {
+            add(home.join(rel));
+        }
+    }
+
+    let mut roaming = Vec::new();
+    if let Some(v) = env.get("APPDATA").filter(|s| !s.trim().is_empty()) {
+        push_unique_path(&mut roaming, PathBuf::from(v));
+    } else if cfg!(windows) {
+        for home in &homes {
+            push_unique_path(&mut roaming, home.join("AppData").join("Roaming"));
+        }
+    }
+    #[cfg(windows)]
+    if !env.is_isolated()
+        && let Some(dir) = windows_known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_RoamingAppData)
+    {
+        push_unique_path(&mut roaming, dir);
+    }
+    for dir in roaming {
+        for rel in SANDBOX_ROAMING_PRIVATE {
+            add(dir.join(rel));
+        }
+    }
+
+    let mut local = Vec::new();
+    if let Some(v) = env.get("LOCALAPPDATA").filter(|s| !s.trim().is_empty()) {
+        push_unique_path(&mut local, PathBuf::from(v));
+    } else if cfg!(windows) {
+        for home in &homes {
+            push_unique_path(&mut local, home.join("AppData").join("Local"));
+        }
+    }
+    #[cfg(windows)]
+    if !env.is_isolated()
+        && let Some(dir) = windows_known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData)
+    {
+        push_unique_path(&mut local, dir);
+    }
+    for dir in local {
+        for rel in SANDBOX_LOCAL_PRIVATE {
+            add(dir.join(rel));
+        }
+    }
+
+    if let Some(v) = env.get("XDG_CONFIG_HOME").filter(|s| !s.trim().is_empty()) {
+        let dir = PathBuf::from(v);
+        for rel in SANDBOX_XDG_CONFIG_PRIVATE {
+            add(dir.join(rel));
+        }
+    }
+    if let Some(v) = env.get("XDG_DATA_HOME").filter(|s| !s.trim().is_empty()) {
+        let dir = PathBuf::from(v);
+        for rel in SANDBOX_XDG_DATA_PRIVATE {
+            add(dir.join(rel));
+        }
+    }
+    if let Some(v) = env.get("XDG_STATE_HOME").filter(|s| !s.trim().is_empty()) {
+        let dir = PathBuf::from(v);
+        for rel in SANDBOX_XDG_STATE_PRIVATE {
+            add(dir.join(rel));
+        }
+    }
+    for var in SANDBOX_CUSTOM_PRIVATE_VARS {
+        if let Some(val) = env.get(var).filter(|s| !s.trim().is_empty()) {
+            add(PathBuf::from(val));
+        }
+    }
+    if let Some(val) = env.get("KUBECONFIG").filter(|s| !s.trim().is_empty()) {
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        for entry in val.split(sep).map(str::trim).filter(|s| !s.is_empty()) {
+            add(PathBuf::from(entry));
+        }
+    }
+    if !env.is_isolated() {
+        for root in crate::tools::capture::privacy_roots() {
+            add(root);
+        }
+    }
+    out
+}
+
+fn is_drive_or_fs_root(path: &Path) -> bool {
+    !path.components().any(|c| matches!(c, Component::Normal(_))) || path.parent().is_none()
+}
+
+/// Whether `path`, inside `root`, is a `.env` file in one of the user's approved folders, which are
+/// not the chat's own: it asks each time.
+pub fn is_dotenv_in_approved(cwd: &Path, approved: &[PathBuf], root: &Path, path: &Path) -> bool {
+    canonical_dir(cwd).is_none_or(|own| !paths_equal(&own, root))
+        && approved.iter().any(|folder| paths_equal(folder, root))
+        && is_dotenv_path(cwd, path)
+}
+
+/// Validates a folder for an outside-folder Write/Edit grant (both when offering and when
+/// honoring a saved or session grant). Returns the canonical resolved folder path when safe, or
+/// `None` if the folder is relative, unresolvable/dangling, a file, a drive/filesystem root, the
+/// user's home folder (or an ancestor of it), inside or an ancestor of any sandbox-blocked
+/// private/credential/browser/SSH/Switch folder, or touches any protected project directory name
+/// (`.git`, `.claude`, `.mcp.json`, `.vscode`, `.cargo`, etc.).
+pub fn validate_write_folder(folder: &Path, extra_private: &[PathBuf], env: &EnvView) -> Option<PathBuf> {
+    if !folder.is_absolute() {
+        return None;
+    }
+    let lexical = normalize_lexical(folder);
+    let resolved = resolve_strict_for_write(folder)?;
+    if let Ok(meta) = std::fs::metadata(&resolved)
+        && !meta.is_dir()
+    {
+        return None;
+    }
+    let candidates = [&resolved, &lexical];
+    for candidate in candidates {
+        // Named as a file in it, so that the root of `.claude/worktrees/<name>` is an ordinary folder.
+        if is_drive_or_fs_root(candidate) || match_protected_relative(&candidate.join("file")).is_some() {
+            return None;
+        }
+    }
+    for home in all_home_roots(env) {
+        let home_lex = normalize_lexical(&home);
+        let home_real = resolve_path(Path::new(""), &home);
+        for candidate in candidates {
+            if path_contains(candidate, &home_lex) || path_contains(candidate, &home_real) {
+                return None;
+            }
+        }
+    }
+    let blocked = blocked_write_folder_roots(extra_private, env);
+    for priv_root in &blocked {
+        for candidate in candidates {
+            if path_contains(priv_root, candidate) || path_contains(candidate, priv_root) {
+                return None;
+            }
+        }
+    }
+    Some(resolved)
+}
+
+/// [`validate_write_folder`] for a folder the user approved, kept as it was resolved then: one that
+/// leads elsewhere now, through a link put in its place, is not the folder the card named.
+pub fn validate_saved_folder(folder: &Path, extra_private: &[PathBuf], env: &EnvView) -> Option<PathBuf> {
+    validate_write_folder(folder, extra_private, env).filter(|valid| paths_equal(valid, &normalize_lexical(folder)))
+}
+
+/// Filters `allowed_folders` through [`validate_saved_folder`] so protected or private locations
+/// are never honored even if present in config or mutated directly.
+pub fn filter_valid_allowed_folders(
+    allowed_folders: &[PathBuf],
+    extra_private: &[PathBuf],
+    env: &EnvView,
+) -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(allowed_folders.len());
+    for folder in allowed_folders {
+        if let Some(valid) = validate_saved_folder(folder, extra_private, env) {
+            push_unique_path(&mut out, valid);
+        }
+    }
+    out
+}
+
+/// What an outside-folder Write/Edit prompt may offer to grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteFolder {
+    pub path: PathBuf,
+    pub kind: WriteFolderKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteFolderKind {
+    /// The file's own folder.
+    Folder,
+    /// A linked git worktree, whole.
+    Worktree,
+    /// A repository's main folder, whole.
+    Repository,
+}
+
+/// The nearest git worktree or repository around `file` that may be granted whole.
+fn enclosing_repository(file: &Path, extra_private: &[PathBuf], env: &EnvView) -> Option<WriteFolder> {
+    // The nearest one or none: one further out is another project.
+    let root = file.ancestors().skip(1).find(|dir| std::fs::symlink_metadata(dir.join(".git")).is_ok())?;
+    let git = root.join(".git");
+    // A linked worktree's folder in `.git` names the common one beside its own; a submodule's does not.
+    let (gitdir, kind) = match resolve_git_pointer_targets(&git).as_slice() {
+        [] => (git, WriteFolderKind::Repository),
+        [own] => (own.clone(), WriteFolderKind::Repository),
+        [own, ..] => (own.clone(), WriteFolderKind::Worktree),
+    };
+    if !gitdir.join("HEAD").is_file() {
+        return None;
+    }
+    Some(WriteFolder { path: validate_write_folder(root, extra_private, env)?, kind })
+}
+
+/// The folder that an outside-folder Write/Edit prompt may offer to grant: the git worktree or
+/// repository around the file, else its parent folder. `None` if the target file or that folder is
+/// protected, private, inside `cwd`, a home folder, a drive root, or unresolvable, and for a `.env`
+/// file, which asks each time.
+pub fn outside_write_folder_for_file(
+    cwd: &Path,
+    raw_path: &str,
+    extra_private: &[PathBuf],
+    env: &EnvView,
+) -> Option<WriteFolder> {
+    let tool_path = resolve_tool_path(cwd, raw_path, env);
+    let lexical = normalize_lexical(&tool_path);
+    let resolved_file = resolve_strict_for_write(&tool_path)?;
+    if match_protected_relative(&lexical).is_some() || match_protected_relative(&resolved_file).is_some() {
+        return None;
+    }
+    let blocked = blocked_write_folder_roots(extra_private, env);
+    for priv_root in &blocked {
+        if path_contains(priv_root, &resolved_file) || path_contains(priv_root, &lexical) {
+            return None;
+        }
+    }
+    if let Some(cwd_real) = canonical_dir(cwd)
+        && strip_prefix_platform(&resolved_file, &cwd_real).is_some()
+    {
+        return None;
+    }
+    if is_dotenv_path(cwd, &tool_path) {
+        return None;
+    }
+    let parent = resolved_file.parent()?;
+    if matches_git_pointer_target(parent, &resolved_file) {
+        return None;
+    }
+    enclosing_repository(&resolved_file, extra_private, env).or_else(|| {
+        let path = validate_write_folder(parent, extra_private, env)?;
+        Some(WriteFolder { path, kind: WriteFolderKind::Folder })
+    })
+}
+
 /// Resolves a path strictly for write checks (same semantics as `rules::inside`: a dangling
 /// symlink or `..` inside a non-existent suffix fails closed and returns `None`).
 fn resolve_strict_for_write(full: &Path) -> Option<PathBuf> {
@@ -698,7 +1075,10 @@ pub fn expand_shell_path_partial(raw: &str, shell: Shell, cwd: &Path, env: &EnvV
             expanded = expanded.replace('\\', "/");
         }
     }
-    if (cfg!(windows) || env.is_isolated()) && shell == Shell::Bash {
+    // An isolated test off Windows maps only a `/tmp` the script itself spells: a value like
+    // `$HOME` may already name a real folder under `/tmp`, and remapping it would hide it.
+    let spells_tmp = trimmed == "/tmp" || trimmed.starts_with("/tmp/");
+    if (cfg!(windows) || (env.is_isolated() && spells_tmp)) && shell == Shell::Bash {
         // Git Bash / MSYS2 (and isolated tests) map `/tmp` to the configured temporary directory.
         let rest = if expanded == "/tmp" { Some("") } else { expanded.strip_prefix("/tmp/") };
         if let Some(rest) = rest {

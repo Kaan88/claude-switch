@@ -59,6 +59,7 @@ fn open_budget_on(
     });
     let mut config = Config::new(format, format!("{}/v1", model.url), Secret::new("k"), id);
     config.max_turns = limit;
+    config.answer_within = Some(claude_switch_agent::ANSWER_WITHIN);
     config.claude_home = None;
     config.cwd = cwd.to_path_buf();
     config.system_prompt = "Test.".into();
@@ -80,6 +81,7 @@ fn a_native_tab_receives_picture_support_from_its_model_lookup() {
             id: "claude-sonnet-4-5".into(),
             name: "Claude Sonnet".into(),
             variants: vec![],
+            default_variant: None,
             images: None,
         },
     )]);
@@ -889,7 +891,7 @@ fn subagents_show_in_the_agents_panel_ask_through_the_tab_and_open_on_their_own(
     assert_eq!(child.state, ChildState::Running);
     let Ask::Permission(ask) = pane.status.asks[0].clone() else { panic!("a permission ask") };
     assert_eq!((ask.key.session.as_str(), ask.subagent.as_deref()), (child.id.as_str(), Some("Say hi fixture-later")));
-    assert!(ask.save.is_empty(), "no Always on a subagent's card");
+    assert_eq!(ask.save, [command.split(' ').next().unwrap()], "as on the chat's own card");
 
     // The very same approval stays pending across a replacement.
     let session = pane.port.inner.lock().unwrap().session.clone();
@@ -1382,6 +1384,86 @@ fn a_stale_bash_card_cannot_save_a_rule_or_approve_the_command() {
     assert!(pane.port.inner.lock().unwrap().meter.always.lock().unwrap().is_empty());
     assert!(pane.port.send(Command::Permission { key: new.key, decision: Decision::Reject, message: None }));
     pane.until("answered", |p| p.status.asks.is_empty() && p.status.run == RunState::Idle);
+}
+
+/// The card says when it gives up, the user's touch starts it again, and once nobody answered the
+/// card is gone, the turn runs on and the conversation says why the call did not run.
+#[test]
+fn a_card_nobody_answers_goes_and_the_conversation_says_so() {
+    let dir = tempfile_dir("unanswered-card");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[
+                Call("b1", "Bash", json!({"command": "echo sample"})),
+                Call("w1", "Write", json!({"file_path": "a.txt", "content": "a"})),
+            ],
+            Tokens::default(),
+        ),
+        answer("Went on without them."),
+    ]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "msg-1", "Echo");
+    pane.until("asked", |p| p.status.asks.len() == 2 && p.status.ask_deadlines.len() == 2);
+    let before = pane.status.ask_deadlines.clone();
+    assert!(before.iter().all(|d| d.at.is_some()), "they came up in an open tab: {before:?}");
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(pane.port.send(Command::KeepAsks));
+    pane.until("kept", |p| p.status.ask_deadlines.iter().zip(&before).all(|(new, old)| new.at > old.at));
+    let session = pane.port.inner.lock().unwrap().session.clone();
+    assert_eq!(session.expire_asks(Instant::now() + claude_switch_agent::ANSWER_WITHIN), 2);
+    pane.until("done", |p| {
+        p.status.run == RunState::Idle
+            && p.kinds().iter().any(|k| matches!(k, ItemKind::Assistant { markdown, .. } if markdown.contains("Went")))
+    });
+    assert!(pane.status.asks.is_empty() && pane.status.ask_deadlines.is_empty());
+    let denied = pane
+        .kinds()
+        .iter()
+        .filter(|k| {
+            matches!(k, ItemKind::Tool { denial: Some(d), state: ToolState::Failed, .. }
+                if d.kind == claude_switch_core::transcript::DenialKind::Unanswered)
+        })
+        .count();
+    assert_eq!(denied, 2);
+    assert!(!dir.join("a.txt").exists());
+}
+
+/// Going over to Open settles the waiting cards, a subagent's too, and leaves the ones it asks for.
+#[test]
+fn open_mode_settles_waiting_cards_of_the_tab_and_its_subagents() {
+    let dir = tempfile_dir("open-settles");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("t1", "Task", json!({"description": "Do", "prompt": "Do it"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&[], &[Call("c1", "Bash", json!({"command": "rm -rf gone"}))], Tokens::default()),
+        answer("Child done."),
+        fake::anthropic_turn(
+            &[],
+            &[Call("e1", "Write", json!({"file_path": ".env", "content": "A=1"}))],
+            Tokens::default(),
+        ),
+        answer("Done."),
+    ]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "msg-1", "Go");
+    pane.until("the subagent asked", |p| p.status.asks.len() == 1);
+    {
+        let inner = pane.port.inner.lock().unwrap();
+        inner.session.rules().write().unwrap().open = true;
+        inner.meter.rules_changed.store(true, std::sync::atomic::Ordering::Release);
+    }
+    pane.until(
+        "the .env card",
+        |p| matches!(&p.status.asks[..], [Ask::Permission(card)] if card.key.id == "e1" && card.subagent.is_none()),
+    );
+    let Ask::Permission(card) = pane.status.asks[0].clone() else { panic!() };
+    assert_eq!(card.message.as_deref(), Some("Writes a .env file."));
+    assert!(pane.port.send(Command::Permission { key: card.key, decision: Decision::Reject, message: None }));
+    pane.until("done", |p| p.status.asks.is_empty() && p.status.run == RunState::Idle);
 }
 
 #[test]
@@ -2256,9 +2338,8 @@ fn limit_tab() -> crate::native_chat_tab::NativeTab {
         session: "ses_test".into(),
         endpoint: "test".into(),
         model: "sonnet".into(),
-        auto: false,
         network: false,
-        edits: false,
+        mode: crate::native_chat_tab::NativeMode::Ask,
         effort: None,
         scheduled: None,
     }
@@ -2869,4 +2950,375 @@ fn failed_handover_client_build_holds_the_original_submission_without_taking_it(
     let inner = pane.port.inner.lock().unwrap();
     assert!(!inner.session.has_submission(&record.id));
     assert!(inner.session.conversation().messages().is_empty());
+}
+
+#[test]
+fn web_fetch_card_offers_session_and_domain_always_and_ip_literal_offers_neither() {
+    let dir = tempfile_dir("webfetch-scope");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("wf1", "WebFetch", json!({"url": "https://Docs.Invalid:443/tokio"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(
+            &[],
+            &[Call("wf2", "WebFetch", json!({"url": "https://docs.invalid/other"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(
+            &[],
+            &[Call("wf3", "WebFetch", json!({"url": "http://127.0.0.1:9/local"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(
+            &[],
+            &[Call("wf4", "WebFetch", json!({"url": "https://Example.Invalid/a"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "m1", "Fetch docs");
+    pane.until("wf1 asks", |p| !p.status.asks.is_empty());
+    let Ask::Permission(ask1) = pane.status.asks[0].clone() else { panic!() };
+    assert_eq!(ask1.native_scope, Some(NativeScope::WebFetch { domain: "docs.invalid".into() }));
+    assert!(ask1.for_session);
+    assert_eq!(ask1.resources, vec!["https://Docs.Invalid:443/tokio"]);
+    assert_eq!(ask1.save, vec!["docs.invalid"]);
+
+    // Click "Allow for this session": allows docs.invalid in this session without persisting to `always`.
+    assert!(pane.port.send(Command::Permission { key: ask1.key, decision: Decision::ForSession, message: None }));
+    // wf2 (same domain docs.invalid) must run without asking, so the next ask is wf3 (IP literal).
+    pane.until("wf3 asks", |p| {
+        p.status.asks.iter().any(|a| matches!(a, Ask::Permission(card) if card.key.id == "wf3"))
+    });
+    let Ask::Permission(ask3) = pane.status.asks[0].clone() else { panic!() };
+    assert_eq!(ask3.native_scope, None, "IP literal must not offer domain scope");
+    assert!(!ask3.for_session, "IP literal must not offer session domain scope");
+    assert!(ask3.save.is_empty());
+    {
+        let inner = pane.port.inner.lock().unwrap();
+        assert!(inner.meter.always.lock().unwrap().is_empty(), "ForSession must not persist to Settings");
+        assert_eq!(
+            *inner.meter.session_only.lock().unwrap(),
+            vec![(NativeRuleKind::WebDomain, vec![("docs.invalid".into(), NativeCommandMatch::Prefix)], None)]
+        );
+    }
+    assert!(pane.port.send(Command::Permission { key: ask3.key, decision: Decision::Reject, message: None }));
+
+    // wf4: click "Always allow example.invalid" -> persists as NativeRuleKind::WebDomain.
+    pane.until("wf4 asks", |p| {
+        p.status.asks.iter().any(|a| matches!(a, Ask::Permission(card) if card.key.id == "wf4"))
+    });
+    let Ask::Permission(ask4) = pane.status.asks[0].clone() else { panic!() };
+    assert_eq!(ask4.native_scope, Some(NativeScope::WebFetch { domain: "example.invalid".into() }));
+    assert!(pane.port.send(Command::Permission { key: ask4.key, decision: Decision::Always, message: None }));
+    pane.until("idle", |p| p.status.run == RunState::Idle);
+    let inner = pane.port.inner.lock().unwrap();
+    assert_eq!(
+        *inner.meter.always.lock().unwrap(),
+        vec![(NativeRuleKind::WebDomain, vec![("example.invalid".into(), NativeCommandMatch::Prefix)], None)]
+    );
+}
+
+#[test]
+fn outside_folder_edit_card_offers_session_and_always_and_skips_protected_files() {
+    let root = tempfile_dir("outside-edit-card");
+    let project = root.join("project");
+    let shared = root.join("shared-docs");
+    let sub = shared.join("nested");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&sub).unwrap();
+    let file_a = shared.join("a.txt");
+    let file_b = sub.join("b.txt");
+    let mcp_file = shared.join(".mcp.json");
+
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("w1", "Write", json!({"file_path": file_a.to_string_lossy(), "content": "one"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(
+            &[],
+            &[Call("w2", "Write", json!({"file_path": file_b.to_string_lossy(), "content": "two"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(
+            &[],
+            &[Call("w3", "Write", json!({"file_path": mcp_file.to_string_lossy(), "content": "{}"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let mut pane = open(&model, &project);
+    pane.send(1, "m1", "Write outside");
+    pane.until("w1 asks", |p| !p.status.asks.is_empty());
+    let Ask::Permission(ask1) = pane.status.asks[0].clone() else { panic!() };
+    let canonical_shared = claude_switch_agent::path_policy::strip_verbatim(shared.canonicalize().unwrap());
+    let canonical_str = canonical_shared.to_string_lossy().into_owned();
+    assert_eq!(
+        ask1.native_scope,
+        Some(NativeScope::OutsideFolder { folder: canonical_str.clone(), display: "shared-docs".into() })
+    );
+    assert!(ask1.for_session);
+    assert_eq!(ask1.save, vec![canonical_str.clone()]);
+
+    // Click "Allow edits in shared-docs for this session": w2 in nested subdir runs without asking;
+    // w3 (.mcp.json inside shared-docs) STILL asks and offers no OutsideFolder scope!
+    assert!(pane.port.send(Command::Permission { key: ask1.key, decision: Decision::ForSession, message: None }));
+    pane.until("w3 asks", |p| p.status.asks.iter().any(|a| matches!(a, Ask::Permission(card) if card.key.id == "w3")));
+    assert_eq!(std::fs::read_to_string(&file_a).unwrap(), "one");
+    assert_eq!(std::fs::read_to_string(&file_b).unwrap(), "two");
+    let Ask::Permission(ask3) = pane.status.asks[0].clone() else { panic!() };
+    assert_eq!(ask3.native_scope, None, ".mcp.json must not offer OutsideFolder");
+    assert!(!ask3.for_session);
+    {
+        let inner = pane.port.inner.lock().unwrap();
+        assert!(inner.meter.always.lock().unwrap().is_empty());
+        assert_eq!(
+            *inner.meter.session_only.lock().unwrap(),
+            vec![(NativeRuleKind::WriteFolder, vec![(canonical_str, NativeCommandMatch::Prefix)], None)]
+        );
+    }
+    assert!(pane.port.send(Command::Permission { key: ask3.key, decision: Decision::Reject, message: None }));
+    pane.until("idle", |p| p.status.run == RunState::Idle);
+}
+
+#[test]
+fn outside_sandbox_auto_prompt_offers_session_prefix_and_always_outside_and_refuses_shells() {
+    let dir = tempfile_dir("outside-auto-prefix");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("b1", "Bash", json!({"command": "echo one", "outside_sandbox": true}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(
+            &[],
+            &[Call("b2", "Bash", json!({"command": "echo two", "outside_sandbox": true}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(
+            &[],
+            &[Call("b3", "Bash", json!({"command": "bash -c 'echo nope'", "outside_sandbox": true}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(
+            &[],
+            &[Call("b4", "Bash", json!({"command": "whoami", "outside_sandbox": true}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(
+            &[],
+            &[Call("b5", "Bash", json!({"command": "whoami /user", "outside_sandbox": true}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let mut pane = open(&model, &dir);
+    {
+        let inner = pane.port.inner.lock().unwrap();
+        let mut rules = inner.session.rules().write().unwrap();
+        rules.auto = true;
+        rules.auto_network = true;
+    }
+    pane.send(1, "m1", "Run outside");
+    pane.until("b1 asks", |p| !p.status.asks.is_empty());
+    let Ask::Permission(ask1) = pane.status.asks[0].clone() else { panic!() };
+    assert_eq!(ask1.key.id, "b1");
+    assert_eq!(ask1.native_scope, Some(NativeScope::OutsideShell { prefixes: vec!["echo".into()] }));
+    assert!(ask1.for_session);
+    assert_eq!(ask1.save, vec!["echo"]);
+
+    // "Allow for this session" covers `echo two` (different command text, same prefix) without asking!
+    assert!(pane.port.send(Command::Permission { key: ask1.key, decision: Decision::ForSession, message: None }));
+    pane.until("b3 asks (b2 ran via session prefix)", |p| {
+        p.status.asks.iter().any(|a| matches!(a, Ask::Permission(card) if card.key.id == "b3"))
+    });
+    let Ask::Permission(ask3) = pane.status.asks[0].clone() else { panic!() };
+    assert_eq!(ask3.native_scope, None, "bash -c must not offer an outside prefix rule");
+    assert!(ask3.save.is_empty(), "bash -c must have empty save list");
+
+    // Reject b3 so b4 runs and asks with OutsideShell { prefixes: vec!["whoami"] }.
+    assert!(pane.port.send(Command::Permission { key: ask3.key, decision: Decision::Reject, message: None }));
+    pane.until("b4 asks", |p| p.status.asks.iter().any(|a| matches!(a, Ask::Permission(card) if card.key.id == "b4")));
+    let Ask::Permission(ask4) = pane.status.asks[0].clone() else { panic!() };
+    assert_eq!(ask4.native_scope, Some(NativeScope::OutsideShell { prefixes: vec!["whoami".into()] }));
+    assert_eq!(ask4.save, vec!["whoami"]);
+
+    // "Always allow commands starting with whoami outside the sandbox" saves into always_outside
+    // (not ordinary always) and lets b5 (`whoami /user`) run without asking.
+    assert!(pane.port.send(Command::Permission { key: ask4.key, decision: Decision::Always, message: None }));
+    pane.until("idle after b5 ran via always_outside", |p| p.status.run == RunState::Idle);
+    let inner = pane.port.inner.lock().unwrap();
+    assert!(inner.meter.always.lock().unwrap().is_empty());
+    assert_eq!(*inner.meter.always_outside.lock().unwrap(), vec!["whoami".to_owned()]);
+}
+
+/// Each subagent runs one command outside the sandbox and ends; the chat then runs `after`.
+fn two_subagents_and_the_chat(first: &'static str, second: &'static str, after: &'static str) -> FakeModel {
+    let outside = |command: &str| json!({"command": command, "outside_sandbox": true});
+    FakeModel::start_dynamic(move |request| {
+        let body = request.json();
+        let said = body["messages"].to_string();
+        let answered = said.matches("\"tool_result\"").count();
+        // Both subagents name their call the same.
+        let step = match (said.contains("Do the first"), said.contains("Do the second")) {
+            (true, false) if answered == 0 => Some(vec![Call("c1", "Bash", outside(first))]),
+            (false, true) if answered == 0 => Some(vec![Call("c1", "Bash", outside(second))]),
+            (false, false) => Some(vec![
+                Call("t1", "Task", json!({"description": "First", "prompt": "Do the first"})),
+                Call("t2", "Task", json!({"description": "Second", "prompt": "Do the second"})),
+            ]),
+            (true, true) if answered == 2 => Some(vec![Call("c1", "Bash", outside(after))]),
+            _ => None,
+        };
+        match step {
+            Some(calls) => fake::anthropic_turn(&[], &calls, Tokens::default()),
+            None => fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+        }
+    })
+}
+
+fn auto_mode(pane: &Pane) {
+    let inner = pane.port.inner.lock().unwrap();
+    let mut rules = inner.session.rules().write().unwrap();
+    rules.auto = true;
+    rules.auto_network = true;
+}
+
+fn cards(pane: &Pane) -> Vec<PermissionAsk> {
+    let cards = pane.status.asks.iter().filter_map(|a| match a {
+        Ask::Permission(card) => Some(card.clone()),
+        _ => None,
+    });
+    cards.collect()
+}
+
+/// A subagent's card names it and offers what the chat's would; "for this session" there covers the
+/// card of another subagent that waits, and the chat's own later command.
+#[test]
+fn a_session_approval_on_a_subagents_card_holds_for_the_chat_and_the_other_subagents() {
+    let dir = tempfile_dir("shared-approvals");
+    let model = two_subagents_and_the_chat("echo one", "echo two", "echo three");
+    let mut pane = open(&model, &dir);
+    auto_mode(&pane);
+    pane.send(1, "m1", "Go");
+    pane.until("both ask", |p| p.status.asks.len() == 2);
+    let shown = cards(&pane);
+    for card in &shown {
+        assert!(matches!(card.subagent.as_deref(), Some("First" | "Second")), "{:?}", card.subagent);
+        assert!(card.for_session);
+        assert_eq!(card.covers.session, Some(SessionCommand::OutsidePrefixes(vec!["echo".into()])));
+        assert_eq!(card.native_scope, Some(NativeScope::OutsideShell { prefixes: vec!["echo".into()] }));
+        assert_eq!(card.save, ["echo"]);
+    }
+    let key = shown[0].key.clone();
+    assert!(pane.port.send(Command::Permission { key, decision: Decision::ForSession, message: None }));
+    pane.until("all ran without another card", |p| p.status.run == RunState::Idle);
+    assert!(pane.status.asks.is_empty());
+    let last = model.model_requests().last().unwrap().json()["messages"].to_string();
+    assert!(last.contains("three") && !last.contains("declined"), "{last}");
+    let inner = pane.port.inner.lock().unwrap();
+    assert!(inner.meter.always_outside.lock().unwrap().is_empty() && inner.meter.always.lock().unwrap().is_empty());
+}
+
+/// Two subagents whose calls have one id: "Always" on each saves where its card says.
+#[test]
+fn always_on_two_subagents_cards_with_one_call_id_saves_both_for_outside_the_sandbox() {
+    let dir = tempfile_dir("one-call-id");
+    let model = two_subagents_and_the_chat("echo one", "hostname", "hostname");
+    let mut pane = open(&model, &dir);
+    auto_mode(&pane);
+    pane.send(1, "m1", "Go");
+    pane.until("both ask", |p| p.status.asks.len() == 2);
+    let echo = cards(&pane).into_iter().find(|c| c.save == ["echo"]).unwrap();
+    assert!(pane.port.send(Command::Permission { key: echo.key, decision: Decision::Always, message: None }));
+    pane.until("the other waits", |p| p.status.asks.len() == 1);
+    let host = cards(&pane).remove(0);
+    assert_eq!((host.key.id.as_str(), host.save.as_slice()), ("c1", ["hostname".to_owned()].as_slice()));
+    assert!(pane.port.send(Command::Permission { key: host.key, decision: Decision::Always, message: None }));
+    pane.until("idle", |p| p.status.run == RunState::Idle);
+    let inner = pane.port.inner.lock().unwrap();
+    assert_eq!(*inner.meter.always_outside.lock().unwrap(), ["echo", "hostname"]);
+    assert!(inner.meter.always.lock().unwrap().is_empty());
+}
+
+/// Ask mode: "Always" on a subagent's card for a script of several commands saves each part, and
+/// the chat's later script of the same parts does not ask. One more part does.
+#[test]
+fn always_on_a_subagents_script_saves_each_part_for_the_whole_chat() {
+    let dir = tempfile_dir("parts");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("t1", "Task", json!({"description": "Do", "prompt": "Do it"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(
+            &[],
+            &[Call("e1", "Bash", json!({"command": "cd sub; echo a; hostname"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Child done."], &[], Tokens::default()),
+        fake::anthropic_turn(
+            &[],
+            &[Call("e2", "Bash", json!({"command": "hostname; cd sub; echo b"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(
+            &[],
+            &[Call("e3", "Bash", json!({"command": "echo c; git push origin x"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "m1", "Go");
+    pane.until("the subagent asks", |p| !p.status.asks.is_empty());
+    let card = cards(&pane).remove(0);
+    assert_eq!((card.subagent.as_deref(), card.save.as_slice()), (Some("Do"), &["echo".into(), "hostname".into()][..]));
+    assert_eq!(card.covers.exact, [false, false]);
+    assert!(pane.port.send(Command::Permission { key: card.key, decision: Decision::Always, message: None }));
+    pane.until("the push asks", |p| cards(p).iter().any(|c| c.key.id == "e3"));
+    let push = cards(&pane).remove(0);
+    assert_eq!(push.save, ["echo", "git push origin x"]);
+    assert_eq!(push.covers.exact, [false, true]);
+    assert!(pane.port.send(Command::Permission { key: push.key, decision: Decision::Reject, message: None }));
+    pane.until("idle", |p| p.status.run == RunState::Idle);
+}
+
+#[test]
+fn duplicate_pending_ask_for_same_tool_call_is_only_shown_once() {
+    let dir = tempfile_dir("dup-ask-once");
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Done."], &[], Tokens::default())]);
+    let pane = open(&model, &dir);
+    {
+        let mut inner = pane.port.inner.lock().unwrap();
+        let sid = inner.session.id().to_owned();
+        let bash_input = json!({"command": "echo once"});
+        inner.add_ask(&sid, "call-1".into(), "Bash".into(), bash_input.clone(), None);
+        inner.add_ask(&sid, "call-1".into(), "Bash".into(), bash_input, None);
+
+        let q_input = json!({
+            "questions": [{
+                "question": "Pick one?",
+                "header": "Choice",
+                "options": [
+                    {"label": "A", "description": "Option A"},
+                    {"label": "B", "description": "Option B"}
+                ],
+                "multiSelect": false
+            }]
+        });
+        inner.add_ask(&sid, "q-1".into(), "AskUserQuestion".into(), q_input.clone(), None);
+        inner.add_ask(&sid, "q-1".into(), "AskUserQuestion".into(), q_input, None);
+
+        let ids: Vec<&str> = inner.status.asks.iter().map(Ask::id).collect();
+        assert_eq!(ids, vec!["call-1", "q-1"]);
+        assert_eq!(inner.forms.len(), 1);
+    }
 }

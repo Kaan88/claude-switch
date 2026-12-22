@@ -127,6 +127,7 @@ use crate::state::AppState;
 static ALLOCATOR: claude_switch_agent::pdf_worker::WorkerAllocator = claude_switch_agent::pdf_worker::WorkerAllocator;
 
 fn main() {
+    claude_switch_agent::panics::hide_words();
     #[cfg(windows)]
     if std::env::args_os().nth(1).is_some_and(|a| a == claude_switch_agent::sandbox::windows::FLAG) {
         std::process::exit(claude_switch_agent::sandbox::windows::entry());

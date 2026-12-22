@@ -8,6 +8,7 @@ use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::menu::{Item, MarkedItem, Menu};
 
 use crate::dialogs::{self, Dialog, NameFor, Pending};
+use crate::native_chat_tab::NativeMode;
 use crate::state::{AppState, MenuKind, Target};
 
 pub(crate) const RENAME: u32 = 0;
@@ -241,8 +242,10 @@ impl AppState {
             crate::native_chat_tab::NATIVE_HANDOVER => self.start_native_handover(id),
             crate::native_chat_tab::NATIVE_COMPACT => self.ask_native_compaction(id),
             crate::native_chat_tab::NATIVE_ALL_TOOLS => self.toggle_native_all_tools(id),
-            crate::native_chat_tab::NATIVE_EDITS => self.toggle_native_edits(id),
-            crate::native_chat_tab::NATIVE_AUTO => self.toggle_native_auto(id),
+            crate::native_chat_tab::NATIVE_ASK => self.set_native_mode(id, NativeMode::Ask),
+            crate::native_chat_tab::NATIVE_EDITS => self.set_native_mode(id, NativeMode::Edits),
+            crate::native_chat_tab::NATIVE_OPEN => self.set_native_mode(id, NativeMode::Open),
+            crate::native_chat_tab::NATIVE_AUTO => self.set_native_mode(id, NativeMode::Sandbox),
             crate::native_chat_tab::NATIVE_NETWORK => self.toggle_native_network(id),
             crate::native_chat_tab::NATIVE_WORKTREE => self.ask_native_worktree(id),
             crate::native_chat_tab::NATIVE_MOVE_FOLDER => {

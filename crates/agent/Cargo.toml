@@ -31,7 +31,7 @@ oi-kit-provider-types = { version = "=0.1.0-alpha.16", default-features = false,
 # rustls without a built-in provider: ring is installed as the process provider (runtime.rs).
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy", "http2", "charset"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-tokio = { version = "1.48", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tokio = { version = "1.48", features = ["rt-multi-thread", "sync", "time", "macros", "process", "io-util"] }
 tokio-util = "0.7"
 # Starting the MCP servers together (already in the build through oi-kit).
 futures = "0.3"

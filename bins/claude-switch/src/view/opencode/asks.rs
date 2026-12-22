@@ -55,7 +55,8 @@ use serde_json::Value;
 
 use crate::fieldmouse::with_gfx;
 use crate::opencode_chat::types::{
-    AnswerProgress, Ask, AskKey, AskKind, Command, Decision, Field, FieldKind, FormAsk, RequestLists, RequestOutcome,
+    AnswerProgress, Ask, AskDeadline, AskKey, AskKind, Command, Decision, Field, FieldKind, FormAsk, RequestLists,
+    RequestOutcome,
 };
 
 /// How long a newly appeared or moved card ignores clicks and keys, matching Claude's cards.
@@ -562,6 +563,12 @@ pub struct Asks {
     reviewed_through: Vec<f32>,
     reviewed_intro: f32,
     permission_review: PermissionReview,
+    /// When the cards give up (native agent); empty where they wait for ever.
+    deadlines: Vec<AskDeadline>,
+    /// The user typed, picked, scrolled or moved into the card since the last frame.
+    touched: bool,
+    /// The painted "Declined in 4 min" is out of date from then on.
+    note_until: Option<Instant>,
     #[cfg(test)]
     test_clock: Option<Instant>,
 }
@@ -708,13 +715,19 @@ impl Asks {
     /// for requests that remain in the list; cancels held presses and re-arms whenever the
     /// front request's full [`AskKey`] (session, id, or revision) changes.
     pub fn set(&mut self, asks: &[Ask]) {
+        let mut unique: Vec<Ask> = Vec::with_capacity(asks.len());
+        for ask in asks {
+            if !unique.iter().any(|existing| existing.session() == ask.session() && existing.id() == ask.id()) {
+                unique.push(ask.clone());
+            }
+        }
         let prev_front_key = self.asks.first().map(|a| a.key().clone());
-        let next_front_key = asks.first().map(|a| a.key().clone());
+        let next_front_key = unique.first().map(|a| a.key().clone());
         let prev_front_dkey = self.asks.first().map(draft_key);
-        let next_front_dkey = asks.first().map(draft_key);
+        let next_front_dkey = unique.first().map(draft_key);
 
-        let changed_scope = matches!(asks.first(), Some(Ask::Permission(_))) && asks.first() != self.asks.first();
-        self.asks = asks.to_vec();
+        let changed_scope = matches!(unique.first(), Some(Ask::Permission(_))) && unique.first() != self.asks.first();
+        self.asks = unique;
         for ask in &self.asks {
             match ask {
                 Ask::Form(FormAsk { key, title, description, fields: Some(fields), .. }) => {
@@ -775,6 +788,44 @@ impl Asks {
         self.notice = Some(("Could not send reply right now — try again.".into(), true));
     }
 
+    pub(super) fn set_deadlines(&mut self, deadlines: &[AskDeadline]) {
+        self.deadlines = deadlines.to_vec();
+    }
+
+    /// What the agent is to hear of the cards' time as the pane is drawn: that they are shown, or
+    /// that the user is at one. Not for each key of a word.
+    pub(super) fn time_command(&mut self, now: Instant) -> Option<Command> {
+        const WORTH_IT: Duration = Duration::from_secs(5);
+        let touched = std::mem::take(&mut self.touched);
+        if self.deadlines.iter().any(|d| d.at.is_none()) {
+            return Some(Command::AsksShown);
+        }
+        let at = self.front_deadline()?;
+        let whole = claude_switch_agent::ANSWER_WITHIN;
+        (touched && at.saturating_duration_since(now) + WORTH_IT <= whole).then_some(Command::KeepAsks)
+    }
+
+    fn front_deadline(&self) -> Option<Instant> {
+        let front = self.asks.first()?;
+        self.deadlines.iter().find(|d| d.session == front.session() && d.id == front.id())?.at
+    }
+
+    /// The quiet line that says what comes of the front card without an answer, and until when the
+    /// line holds.
+    fn deadline_note(&self) -> Option<(String, Option<Instant>)> {
+        const MINUTE: Duration = Duration::from_secs(60);
+        let at = self.front_deadline()?;
+        let minutes = at.saturating_duration_since(self.clock_now()).as_secs_f64() / MINUTE.as_secs_f64();
+        let minutes = minutes.ceil() as u32;
+        let time = if minutes > 1 { format!("in {minutes} min") } else { "in under a minute".into() };
+        let what = match self.asks.first()? {
+            Ask::Permission(_) => "Declined",
+            Ask::Form(_) => "The agent decides",
+        };
+        let next = (minutes > 1).then(|| at - MINUTE * (minutes - 1));
+        Some((format!("{what} {time} if nobody answers"), next))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.asks.is_empty()
     }
@@ -813,6 +864,7 @@ impl Asks {
             self.focus = Some(target);
             self.notice = None;
             self.scroll_focus_into_view(target, true);
+            self.touched = true;
             return true;
         }
         false
@@ -853,6 +905,7 @@ impl Asks {
             self.armed_at = Some(now + ARM_DELAY);
             self.pressed = None;
         }
+        self.note_until = self.deadline_note().and_then(|(_, until)| until);
         self.painted_gen = Some(self.card_gen);
         self.last_area = Some(area);
 
@@ -861,7 +914,7 @@ impl Asks {
 
     /// Next wake-up needed for safe-input arming, slow-reply caption, or text-field edge scroll / menu.
     pub fn deadline(&self) -> Option<Instant> {
-        let mut earliest = min_instant(self.armed_at, self.slow_at);
+        let mut earliest = min_instant(min_instant(self.armed_at, self.slow_at), self.note_until);
         if let Some(entry) = self.front_reject_entry() {
             earliest = min_instant(earliest, entry.input.deadline());
         }
@@ -944,6 +997,7 @@ impl Asks {
         if self.asks.is_empty() {
             return None;
         }
+        self.touched |= self.menu_open() || self.painted.area.contains(x, y);
         self.expire_timers(now);
 
         // An open field edit menu takes every press first (and dismisses on outside click).
@@ -1069,6 +1123,7 @@ impl Asks {
         if self.asks.is_empty() {
             return None;
         }
+        self.touched |= self.menu_open() || self.painted.area.contains(x, y);
         // Open edit menu takes the wheel first (scrolls overflowing menus and blocks card scroll).
         if let Some(slot) = self.open_menu_field() {
             if let Some(entry) = self.entry_mut(slot) {
@@ -1118,6 +1173,7 @@ impl Asks {
         if self.asks.is_empty() {
             return None;
         }
+        self.touched = true;
         self.expire_timers(now);
 
         // Open edit menu takes every key first (Escape closes it without dismissing the card).
@@ -1300,6 +1356,7 @@ impl Asks {
         if self.asks.is_empty() {
             return None;
         }
+        self.touched = true;
         self.expire_timers(now);
         if self.open_menu_field().is_some() {
             return Some(AskEvent::Redraw);
@@ -1339,6 +1396,7 @@ impl Asks {
         if self.asks.is_empty() {
             return None;
         }
+        self.touched |= preedit.is_some();
         if self.is_pending() || self.open_menu_field().is_some() {
             return self.clear_all_preedits().then_some(AskEvent::Redraw);
         }
@@ -1487,7 +1545,7 @@ impl Asks {
             let text = if self.slow_at.is_some() { "Sending…" } else { "Still sending…" };
             Some((text.into(), false))
         } else {
-            self.notice.clone()
+            self.notice.clone().or_else(|| Some((self.deadline_note()?.0, false)))
         }
     }
 
@@ -1502,6 +1560,10 @@ impl Asks {
         }
         if self.slow_at.is_some_and(|at| now >= at) {
             self.slow_at = None;
+            changed = true;
+        }
+        if self.note_until.is_some_and(|at| now >= at) {
+            self.note_until = None;
             changed = true;
         }
         changed
@@ -1644,7 +1706,13 @@ impl Asks {
                     }
                     if !perm.save.is_empty() {
                         stops.push(FocusTarget::AlwaysAllow);
-                        if perm.native_scope.is_some() {
+                        if matches!(
+                            perm.native_scope,
+                            Some(
+                                crate::opencode_chat::types::NativeScope::Shell
+                                    | crate::opencode_chat::types::NativeScope::Mcp { .. }
+                            )
+                        ) {
                             stops.push(FocusTarget::AlwaysWide);
                         }
                     }

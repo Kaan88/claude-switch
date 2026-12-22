@@ -12,6 +12,7 @@ use archive::{Archive, PREVIEW};
 use std::io::Read as _;
 use std::ops::Range;
 use std::process::Command;
+use std::sync::TryLockError;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -25,6 +26,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::bash::{self, tree};
+use super::capture::Unpoisoned as _;
 use super::capture::{Capture, CommandPreview, LivePreview, SavedCapture};
 use super::{Context, Handler, Output, string};
 
@@ -76,6 +78,12 @@ pub struct Shells {
     next: AtomicU64,
     /// Told when something starts or ends.
     notify: Mutex<Option<Notify>>,
+    /// Tests: how late a new command's output collector starts to read.
+    #[cfg(test)]
+    reader_delay: Mutex<Duration>,
+    /// Tests: a new command's leftover processes outlive the drain.
+    #[cfg(test)]
+    outlived: Mutex<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -177,6 +185,10 @@ pub(crate) struct Background {
     interrupted: AtomicBool,
     expired: AtomicBool,
     finishing: AtomicBool,
+    /// It ended, and processes it had started outlived the wait for them to end.
+    left_running: AtomicBool,
+    /// Its end is published with output still unread.
+    cut: AtomicBool,
     end: Mutex<Option<(Ending, i64)>>,
     ended: tokio::sync::Notify,
     published_end: Mutex<bool>,
@@ -414,6 +426,8 @@ impl Background {
             interrupted: AtomicBool::new(false),
             expired: AtomicBool::new(false),
             finishing: AtomicBool::new(false),
+            cut: AtomicBool::new(false),
+            left_running: AtomicBool::new(false),
             end: Mutex::default(),
             ended: tokio::sync::Notify::new(),
             published_end: Mutex::default(),
@@ -440,7 +454,7 @@ impl Background {
     }
 
     pub(crate) fn title(&self) -> String {
-        self.title.lock().unwrap().clone()
+        self.title.held().clone()
     }
 
     // The same IDs survive restoration, when there is no live child or tree.
@@ -453,15 +467,15 @@ impl Background {
     }
 
     pub(crate) fn ending(&self) -> Option<Ending> {
-        self.end.lock().unwrap().as_ref().map(|(e, _)| e.clone())
+        self.end.held().as_ref().map(|(e, _)| e.clone())
     }
 
     pub(crate) fn sandbox_refusal_note(&self) -> Option<String> {
-        self.sandbox_refusal.lock().unwrap().as_ref().map(|(_, note)| note.clone())
+        self.sandbox_refusal.held().as_ref().map(|(_, note)| note.clone())
     }
 
     fn record_sandbox_outcome(&self, code: i32, approvals: Option<&Weak<Mutex<crate::bash_approval::Approvals>>>) {
-        let mut run = self.sandbox_run.lock().unwrap();
+        let mut run = self.sandbox_run.held();
         let Some(run) = run.as_mut() else { return };
         let launcher_err = run.take_launcher_error();
         if code == 0 {
@@ -469,17 +483,16 @@ impl Background {
         }
         let text = self.output();
         if let Some(refusal) = bash::classify_sandbox_exit(run.platform, run.network, code, &text, launcher_err) {
-            let repeated = approvals
-                .and_then(Weak::upgrade)
-                .is_some_and(|a| a.lock().unwrap().record_refusal(&run.cwd, &run.command));
+            let repeated =
+                approvals.and_then(Weak::upgrade).is_some_and(|a| a.held().record_refusal(&run.cwd, &run.command));
             let rendered = refusal.render(run.platform, run.network, run.unattended, repeated);
-            *self.sandbox_refusal.lock().unwrap() = Some((refusal, rendered));
+            *self.sandbox_refusal.held() = Some((refusal, rendered));
         }
     }
 
     /// How long it ran; `None` while it runs.
     pub(crate) fn lasted(&self) -> Option<Duration> {
-        let (_, at) = self.end.lock().unwrap().clone()?;
+        let (_, at) = self.end.held().clone()?;
         Some(Duration::from_millis(u64::try_from(at - self.started_ms).unwrap_or(0)))
     }
 
@@ -489,7 +502,7 @@ impl Background {
             return wait.clone();
         }
         let Work::Call { server, tool, input, .. } = &self.work else { return None };
-        let (tool, input) = self.waiting.lock().unwrap().clone().unwrap_or_else(|| (tool.clone(), input.clone()));
+        let (tool, input) = self.waiting.held().clone().unwrap_or_else(|| (tool.clone(), input.clone()));
         Some((server.clone(), tool, input))
     }
 
@@ -497,8 +510,8 @@ impl Background {
     pub(crate) fn set_waiting(&self, shells: &Weak<Shells>, tool: &str, input: Value) {
         let Work::Call { server, .. } = &self.work else { return };
         let previous = shells.upgrade();
-        let gate = previous.as_ref().map(|s| s.sealed.lock().unwrap());
-        let next = self.destination.lock().unwrap().clone();
+        let gate = previous.as_ref().map(|s| s.sealed.held());
+        let next = self.destination.held().clone();
         if let Some(next) = next
             && !next.ptr_eq(shells)
         {
@@ -509,8 +522,8 @@ impl Background {
         if *sealed {
             return;
         }
-        *self.title.lock().unwrap() = crate::news::call_title(server, tool, &input);
-        *self.waiting.lock().unwrap() = Some((tool.to_owned(), input));
+        *self.title.held() = crate::news::call_title(server, tool, &input);
+        *self.waiting.held() = Some((tool.to_owned(), input));
         shells.save(self);
     }
 
@@ -551,31 +564,57 @@ impl Background {
         }
     }
 
+    /// The capture, if it can be had within [`CAPTURE_WAIT`]: its collector can hold it while it
+    /// waits for the shared cache, and no call's end waits on that.
+    fn capture_within(&self) -> Option<MutexGuard<'_, Capture>> {
+        let capture = self.capture.as_ref()?;
+        let deadline = Instant::now() + CAPTURE_WAIT;
+        loop {
+            let held = try_held(capture);
+            if held.is_some() || Instant::now() >= deadline {
+                return held;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The preview kept in memory, when the capture cannot be had.
+    fn keep_live_preview(&self, from: usize, running: bool) {
+        if let Some(live) = &self.live_preview {
+            let preview = live.held().preview(from, &self.keys(), running);
+            let mut saved = self.saved_preview.held();
+            *saved = Some(CommandPreview::retain(preview, saved.as_ref()));
+        }
+    }
+
     pub(crate) fn collect(&self, bytes: &[u8]) {
         self.release(bytes, false);
     }
 
     fn release(&self, bytes: &[u8], eof: bool) {
-        let hide = self.hide.lock().unwrap().clone();
+        let hide = self.hide.held().clone();
         if let Some(capture) = &self.capture {
             // Compute masked output under `out`, then drop `out` before acquiring `capture`
             // (which may touch disk and the shared capture quota lock).
             let ready = {
-                let mut out = self.out.lock().unwrap();
-                if let Some(hide) = hide { out.mask.release(&hide.lock().unwrap(), bytes, eof) } else { bytes.to_vec() }
+                let mut out = self.out.held();
+                if let Some(hide) = hide { out.mask.release(&hide.held(), bytes, eof) } else { bytes.to_vec() }
             };
             if let Some(live) = &self.live_preview {
-                live.lock().unwrap().push(&ready, eof);
+                live.held().push(&ready, eof);
             }
-            let mut capture = capture.lock().unwrap();
-            capture.push(&ready);
-            *self.saved_capture.lock().unwrap() = capture.saved();
+            // At the end the caller is publishing the result, and does not wait without limit.
+            let held = if eof { self.capture_within() } else { Some(capture.held()) };
+            if let Some(mut capture) = held {
+                capture.push(&ready);
+                *self.saved_capture.held() = capture.saved();
+            }
             return;
         }
-        let mut out = self.out.lock().unwrap();
+        let mut out = self.out.held();
         let ready;
         let bytes = if let Some(hide) = hide {
-            ready = out.mask.release(&hide.lock().unwrap(), bytes, eof);
+            ready = out.mask.release(&hide.held(), bytes, eof);
             ready.as_slice()
         } else {
             bytes
@@ -583,51 +622,76 @@ impl Background {
         out.push(bytes);
     }
 
+    /// Archives output too large for the ledger's record, if it is not yet: whether it was now.
+    /// A busy cache leaves it for the next try.
+    fn keep_archive(&self) -> bool {
+        if self.capture.is_some() {
+            return false;
+        }
+        let tail = {
+            let out = self.out.held();
+            (out.total > PREVIEW && out.at == 0 && out.archive.is_none()).then(|| out.tail.clone())
+        };
+        let Some(Ok(archive)) = tail.map(|tail| Archive::new(&tail)) else { return false };
+        let mut out = self.out.held();
+        let none = out.at == 0 && out.archive.is_none();
+        if none {
+            out.archive = Some(archive);
+        }
+        none
+    }
+
     fn record(&self, from: usize, checkpoint: bool) -> Record {
         let from = from.max(self.transferred_read.load(Ordering::Acquire));
-        let end = self.end.lock().unwrap().clone();
+        let end = self.end.held().clone();
         let capture = self
             .capture
             .as_ref()
             .and_then(|capture| {
                 // Never block a checkpoint (Stop/close) on a capture mutex currently doing disk
                 // or quota-lock work; fall back to the already-known saved capture + preview.
-                if let Ok(mut capture) = capture.try_lock() {
+                if let Some(mut capture) = try_held(capture) {
                     if end.is_none() && checkpoint {
                         self.update_preview(&mut capture, from, true);
                     }
                     let saved = capture.saved();
-                    *self.saved_capture.lock().unwrap() = saved.clone();
+                    *self.saved_capture.held() = saved.clone();
                     (end.is_some() || checkpoint).then_some(saved).flatten()
                 } else {
                     if (end.is_some() || checkpoint)
                         && let Some(live) = &self.live_preview
                     {
-                        let preview = live.lock().unwrap().preview(from, &self.keys(), end.is_none());
-                        let mut saved = self.saved_preview.lock().unwrap();
+                        let preview = live.held().preview(from, &self.keys(), end.is_none());
+                        let mut saved = self.saved_preview.held();
                         *saved = Some(CommandPreview::retain(preview, saved.as_ref()));
                     }
-                    (end.is_some() || checkpoint).then(|| self.saved_capture.lock().unwrap().clone()).flatten()
+                    (end.is_some() || checkpoint).then(|| self.saved_capture.held().clone()).flatten()
                 }
             })
             .or_else(|| self.restored_log.clone());
-        let mut command_preview = self.saved_preview.lock().unwrap().clone();
+        let mut command_preview = self.saved_preview.held().clone();
         if let Some(preview) = &mut command_preview {
             self.keys().output(&mut preview.text);
         }
-        let mut out = self.out.lock().unwrap();
+        let mut out = self.out.held();
         // Small answers fit in the end record. Larger ones leave a preview
         // and a reference to the full byte stream.
+        // Others may wait on this record (Stop, close), so the cache is not waited for here.
         if end.is_some() && out.total > PREVIEW && out.at == 0 && out.archive.is_none() {
-            out.archive = Archive::new(&out.tail).ok();
+            out.archive = super::capture_budget::hurried(|| Archive::new(&out.tail)).ok();
         }
         let mut output = String::new();
+        let mut at = out.at;
         if end.is_some() {
             let (range, bytes) = out.suffix(0, PREVIEW, &self.keys(), true);
             output = preview(&bytes);
-            let skip = range.start - out.at;
-            out.tail.drain(..skip);
-            out.at = range.start;
+            at = range.start;
+            // Without an archive the text stays whole here, and a later save keeps all of it.
+            if out.archive.is_some() {
+                let skip = at - out.at;
+                out.tail.drain(..skip);
+                out.at = at;
+            }
         }
         Record {
             id: self.id().into(),
@@ -638,7 +702,7 @@ impl Background {
             title: self.title(),
             start: self.started_ms,
             wait: self.waits_for().filter(|(_, tool, _)| tool == "result"),
-            at: out.at,
+            at,
             capture,
             preview: command_preview,
             file: out.archive.as_ref().filter(|_| end.is_some()).map(|_| uuid::Uuid::new_v4().to_string()),
@@ -658,14 +722,14 @@ impl Background {
     }
 
     fn finish_inner(&self, ending: Ending, preserve_failure: bool, shells: &Weak<Shells>) {
-        if self.end.lock().unwrap().is_some() || self.finishing.swap(true, Ordering::AcqRel) {
+        if self.end.held().is_some() || self.finishing.swap(true, Ordering::AcqRel) {
             return;
         }
         // Step 1: perform all capture/disk/archive work OUTSIDE `Shells::sealed` so blocked file
         // work (such as the capture quota lock) never stalls starts, Stop, or close.
         let mut target = shells.clone();
         loop {
-            let next = self.destination.lock().unwrap().clone();
+            let next = self.destination.held().clone();
             if let Some(next) = next
                 && !next.ptr_eq(&target)
             {
@@ -675,30 +739,29 @@ impl Background {
             break;
         }
         let pre_owner = target.upgrade();
-        self.release(&[], true);
-        if let Some(capture) = &self.capture {
-            let mut capture = capture.lock().unwrap();
+        // Output still being read is not flushed: a key may be cut where it stands.
+        let cut = self.cut.load(Ordering::Acquire);
+        if !cut {
+            self.release(&[], true);
+        }
+        if self.capture.is_some() {
             let from = pre_owner
                 .as_ref()
                 .and_then(|s| s.store.get())
                 .map_or(0, |store| store.answered().offset(self.id()))
                 .max(self.transferred_read.load(Ordering::Acquire));
-            self.update_preview(&mut capture, from, false);
-            capture.finish();
-            *self.saved_capture.lock().unwrap() = capture.saved();
-        } else {
-            let tail_for_archive = {
-                let out = self.out.lock().unwrap();
-                (out.total > PREVIEW && out.at == 0 && out.archive.is_none()).then(|| out.tail.clone())
-            };
-            if let Some(tail) = tail_for_archive
-                && let Ok(archive) = Archive::new(&tail)
-            {
-                let mut out = self.out.lock().unwrap();
-                if out.archive.is_none() {
-                    out.archive = Some(archive);
+            if let Some(mut capture) = self.capture_within() {
+                if cut {
+                    capture.mark_incomplete();
                 }
+                self.update_preview(&mut capture, from, false);
+                capture.finish();
+                *self.saved_capture.held() = capture.saved();
+            } else {
+                self.keep_live_preview(from, false);
             }
+        } else {
+            self.keep_archive();
         }
         drop(pre_owner);
 
@@ -706,8 +769,8 @@ impl Background {
         // is shown, nothing written after close), with zero capture/quota file locks.
         let (owner, listed, killed) = loop {
             let owner = target.upgrade();
-            let gate = owner.as_ref().map(|s| s.sealed.lock().unwrap());
-            let next = self.destination.lock().unwrap().clone();
+            let gate = owner.as_ref().map(|s| s.sealed.held());
+            let next = self.destination.held().clone();
             if let Some(next) = next
                 && !next.ptr_eq(&target)
             {
@@ -723,19 +786,20 @@ impl Background {
                 e => e,
             };
             let killed = final_ending == Ending::Killed;
-            *self.end.lock().unwrap() = Some((final_ending, now_ms()));
+            *self.end.held() = Some((final_ending, now_ms()));
             let listed = self.id.get().is_some() && gate.as_deref() == Some(&false);
+            // Stop and close wait on `sealed`: a busy output cache leaves the save queued.
             if listed && let Some(s) = &owner {
-                s.save(self);
+                super::capture_budget::hurried(|| s.save(self));
             }
-            *self.published_end.lock().unwrap() = true;
+            *self.published_end.held() = true;
             drop(gate);
             break (owner, listed, killed);
         };
 
         // Step 3: release sandbox budget lease and killed capture lease, then wake waiters/UI
         // outside `Shells::sealed`.
-        if let Some(run) = self.sandbox_run.lock().unwrap().as_mut() {
+        if let Some(run) = self.sandbox_run.held().as_mut() {
             run.budget_lease = None;
         }
         if killed {
@@ -748,6 +812,44 @@ impl Background {
         }
     }
 
+    /// Runs `publish`, which publishes this work's end. When it panics a failed end is published in its
+    /// place: whoever waits for the work, the model or a turn, hears of it.
+    fn publishing(&self, shells: &Weak<Shells>, publish: impl FnOnce()) {
+        if crate::panics::caught_now(publish).is_ok() {
+            return;
+        }
+        if let Work::Command(tree) = &self.work {
+            let _ = tree.request_end();
+        }
+        let shells = self.destination.held().clone().unwrap_or_else(|| shells.clone()).upgrade();
+        {
+            let gate = shells.as_ref().map(|s| s.sealed.held());
+            let mut end = self.end.held();
+            let first = end.is_none();
+            if first {
+                *end = Some((Ending::Failed("an internal fault in Switch".into()), now_ms()));
+            }
+            drop(end);
+            if first
+                && self.id.get().is_some()
+                && gate.as_deref() == Some(&false)
+                && let Some(s) = &shells
+            {
+                // Stop and close wait on `sealed`, as at the end of `finish_inner`.
+                let _ = crate::panics::caught_now(|| super::capture_budget::hurried(|| s.save(self)));
+            }
+            *self.published_end.held() = true;
+        }
+        if let Some(run) = self.sandbox_run.held().as_mut() {
+            run.budget_lease = None;
+        }
+        self.ended.notify_waiters();
+        self.published.notify_all();
+        if let Some(s) = shells {
+            let _ = crate::panics::caught_now(|| s.notify());
+        }
+    }
+
     /// Waits, without an async runtime, until the ending is published: the waiter does that once
     /// the process and its output are finished, so a caller that ends the work and at once reads
     /// its state does not find it running still. Gives up after half a minute.
@@ -757,19 +859,20 @@ impl Background {
 
     /// As [`Self::wait_ended`], giving up after `limit`.
     pub(crate) fn wait_ended_within(&self, limit: Duration) -> bool {
-        let end = self.published_end.lock().unwrap();
+        let end = self.published_end.held();
         let (end, _) = self.published.wait_timeout_while(end, limit, |end| !*end).unwrap_or_else(|e| e.into_inner());
         *end
     }
 
     /// Its process ended but its end is not published yet: its output may still be draining.
     pub(crate) fn draining(&self) -> bool {
-        matches!(&self.work, Work::Command(tree) if tree.has_exited()) && self.end.lock().unwrap().is_none()
+        matches!(&self.work, Work::Command(tree) if tree.has_exited()) && self.end.held().is_none()
     }
 
     fn release_capture(&self) {
-        if let Some(capture) = &self.capture {
-            capture.lock().unwrap().released_summary();
+        // Busy: dropping the work releases it.
+        if let Some(mut capture) = self.capture_within() {
+            capture.released_summary();
         }
     }
 
@@ -777,7 +880,7 @@ impl Background {
     pub(crate) async fn wait(&self) {
         loop {
             let ended = self.ended.notified();
-            if self.end.lock().unwrap().is_some() {
+            if self.end.held().is_some() {
                 return;
             }
             ended.await;
@@ -785,12 +888,12 @@ impl Background {
     }
 
     fn keys(&self) -> Redactor {
-        self.hide.lock().unwrap().as_ref().map(|h| h.lock().unwrap().clone()).unwrap_or_default()
+        self.hide.held().as_ref().map(|h| h.held().clone()).unwrap_or_default()
     }
 
     pub(crate) fn notice(&self, read: usize, max: usize) -> (String, usize, Range<usize>) {
         let eof = self.ending().is_some();
-        let out = self.out.lock().unwrap();
+        let out = self.out.held();
         let kept = out.archive.as_ref().map_or(0, Archive::kept);
         let lost = out.at.saturating_sub(read.max(kept));
         let (range, bytes) = out.suffix(read, max, &self.keys(), eof);
@@ -799,7 +902,7 @@ impl Background {
 
     fn part(&self, read: usize, max: usize) -> (String, usize, usize, usize) {
         let eof = self.ending().is_some();
-        self.out.lock().unwrap().page(read, max, &self.keys(), eof)
+        self.out.held().page(read, max, &self.keys(), eof)
     }
 
     pub(crate) fn command_preview(&self, read: usize) -> Option<(String, String, usize)> {
@@ -808,13 +911,19 @@ impl Background {
 
     fn update_preview(&self, capture: &mut Capture, from: usize, running: bool) {
         let pending = capture.pending(&self.keys(), running);
-        let mut saved = self.saved_preview.lock().unwrap();
+        let mut saved = self.saved_preview.held();
         *saved = Some(CommandPreview::retain(capture.ledger_preview(from, pending), saved.as_ref()));
     }
 
     fn read_command(&self, read: usize, filter: Option<&regex::Regex>) -> Option<(String, String, usize)> {
-        let (mut text, note, to) = self.command_parts(read, filter)?;
+        let (mut text, mut note, to) = self.command_parts(read, filter)?;
         self.keys().output(&mut text);
+        if self.left_running.load(Ordering::Acquire) {
+            if !note.is_empty() {
+                note.push(' ');
+            }
+            note.push_str(LEFT_RUNNING);
+        }
         Some((text, note, to))
     }
     fn command_parts(&self, read: usize, filter: Option<&regex::Regex>) -> Option<(String, String, usize)> {
@@ -822,13 +931,19 @@ impl Background {
         let running = self.ending().is_none();
         const NOTE: &str =
             "The full command log is unavailable here or its redaction keys are unknown. Showing the retained preview.";
-        let mut saved = self.saved_preview.lock().unwrap().clone();
+        let mut saved = self.saved_preview.held().clone();
         let keys = self.keys();
         if let Some(preview) = &mut saved {
             keys.output(&mut preview.text);
         }
-        if let Some(capture) = &self.capture {
-            let mut capture = capture.lock().unwrap();
+        if self.capture.is_some() {
+            let Some(mut capture) = self.capture_within() else {
+                if saved.is_none() {
+                    self.keep_live_preview(read, running);
+                    saved = self.saved_preview.held().clone();
+                }
+                return saved.map(|preview| preview.parts(read, filter, NOTE));
+            };
             let pending = capture.pending(&keys, running);
             let complete_log = saved.as_ref().is_none_or(|p| p.end() <= capture.total());
             let here = !self.imported.load(Ordering::Acquire);
@@ -856,12 +971,12 @@ impl Background {
             return output_with_note(text, &note);
         }
         let eof = self.ending().is_some();
-        self.out.lock().unwrap().whole(&self.keys(), eof).0
+        self.out.held().whole(&self.keys(), eof).0
     }
 
     #[cfg(test)]
     pub(crate) fn total(&self) -> usize {
-        self.out.lock().unwrap().total
+        self.out.held().total
     }
 
     /// For tests: work that ended as `ending` says, listed as `id`.
@@ -875,18 +990,64 @@ impl Background {
             None,
         ));
         let _ = b.id.set(id.to_owned());
-        *b.end.lock().unwrap() = Some((ending, b.started_ms));
+        *b.end.held() = Some((ending, b.started_ms));
         b
     }
 }
 
 /// Maximum time the waiter thread waits for a terminated process tree to drain.
 const END_DRAIN_LIMIT: Duration = Duration::from_secs(2);
-/// Maximum time the waiter thread waits for the output collector pipe to close after tree drain.
-const PIPE_DRAIN_LIMIT: Duration = Duration::from_secs(2);
+/// After the tree drain, how long the output pipe may stay open with nothing arriving from it, and
+/// how long in all while output still does. A loaded computer can be slow to run the collector.
+const PIPE_IDLE_LIMIT: Duration = Duration::from_secs(5);
+const PIPE_DRAIN_LIMIT: Duration = Duration::from_secs(20);
+/// How long a call's end waits for the capture before it shows what is kept in memory.
+const LEFT_RUNNING: &str = "Processes it left running had not ended when its result was taken.";
+const CAPTURE_WAIT: Duration = Duration::from_secs(2);
+/// Chunks read and not yet saved, before the pipe is left to fill.
+const UNSAVED_CHUNKS: usize = 256;
 
-/// Unified pre-launch gate checked right before process creation (`Tree::spawn`) with nothing
-/// blocking in between: enforces session close/seal, Stop cancellation and stop-epoch changes,
+/// Runs `work`, which may wait for a file lock, without holding up the runtime's other tasks.
+pub(crate) fn off_runtime<T>(work: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(work)
+        }
+        _ => work(),
+    }
+}
+
+/// The lock if it is free, poisoned or not.
+fn try_held<T>(lock: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match lock.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+/// Waits for the collector to save the output to the end of the pipe (`done`). Chunks still `arrived` give it
+/// another `idle`, up to `most` in all, so a process left holding the pipe never holds up the call.
+fn pipe_drained(done: &std::sync::mpsc::Receiver<()>, arrived: &AtomicU64, idle: Duration, most: Duration) -> bool {
+    use std::sync::mpsc::RecvTimeoutError;
+    let start = Instant::now();
+    let (mut seen, mut last) = (arrived.load(Ordering::Acquire), start);
+    loop {
+        let until = (last + idle).min(start + most);
+        match done.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(()) => return true,
+            Err(RecvTimeoutError::Disconnected) => return false,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        let now = arrived.load(Ordering::Acquire);
+        if now == seen || start.elapsed() >= most {
+            return false;
+        }
+        (seen, last) = (now, Instant::now());
+    }
+}
+
+/// Unified pre-launch gate, checked before a process is made and again before it runs: enforces session close/seal, Stop cancellation and stop-epoch changes,
 /// staged-undone child launches, and B6 effective-policy revalidation in one place.
 pub(crate) struct LaunchGate<'a> {
     cx: &'a Context,
@@ -894,6 +1055,8 @@ pub(crate) struct LaunchGate<'a> {
     cancel: Option<&'a CancellationToken>,
     grant: Option<(&'a super::BashExecutionGrant, &'a JsonObject)>,
     undone_launch: Option<&'a str>,
+    /// When the command's own time is over, its start included.
+    until: Option<Instant>,
 }
 
 impl<'a> LaunchGate<'a> {
@@ -904,15 +1067,26 @@ impl<'a> LaunchGate<'a> {
         grant: Option<(&'a super::BashExecutionGrant, &'a JsonObject)>,
         undone_launch: Option<&'a str>,
     ) -> Self {
-        Self { cx, spawn_epoch, cancel, grant, undone_launch }
+        Self { cx, spawn_epoch, cancel, grant, undone_launch, until: None }
+    }
+
+    pub(crate) fn until(self, until: Instant) -> Self {
+        Self { until: Some(until), ..self }
     }
 
     fn with_undone_launch<'b>(&'b self, undone_launch: Option<&'b str>) -> LaunchGate<'b> {
-        LaunchGate { cx: self.cx, spawn_epoch: self.spawn_epoch, cancel: self.cancel, grant: self.grant, undone_launch }
+        LaunchGate {
+            cx: self.cx,
+            spawn_epoch: self.spawn_epoch,
+            cancel: self.cancel,
+            grant: self.grant,
+            undone_launch,
+            until: self.until,
+        }
     }
 
     fn check_lifecycle(&self) -> Result<(), String> {
-        if self.cx.shells.is_closing() || *self.cx.shells.sealed.lock().unwrap() {
+        if self.cx.shells.is_closing() || *self.cx.shells.sealed.held() {
             return Err("The session is closed.".into());
         }
         if self.cancel.is_some_and(CancellationToken::is_cancelled)
@@ -921,7 +1095,7 @@ impl<'a> LaunchGate<'a> {
             return Err("The command was stopped.".into());
         }
         if let Some(launch) = self.undone_launch
-            && self.cx.shells.undone_launches.lock().unwrap().contains(launch)
+            && self.cx.shells.undone_launches.held().contains(launch)
         {
             return Err("The command was stopped.".into());
         }
@@ -932,12 +1106,41 @@ impl<'a> LaunchGate<'a> {
         self.check_lifecycle()?;
         if let Some((grant, input)) = self.grant {
             self.cx.recheck_bash_execution(grant, input)?;
-            // Re-check pure-memory lifecycle state after policy validation so nothing blocking
-            // sits between this check and `Tree::spawn`.
+            // Re-check pure-memory lifecycle state after policy validation, which may take a while.
             self.check_lifecycle()?;
         }
         Ok(())
     }
+}
+
+/// How often a command that is being started looks whether it was stopped.
+const START_LOOK: Duration = Duration::from_millis(10);
+
+/// Makes the process apart from this thread, checks the gate again and lets it run. Stop, a close
+/// and the command's time limit are heard while the system still makes it: it is ended then, once
+/// it is there, without having run.
+fn started(cmd: Command, sandboxed: bool, gate: &LaunchGate<'_>) -> Result<tree::Tree, String> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let failed = |e: std::io::Error| format!("Cannot start the shell: {e}");
+    let (made, arrives) = std::sync::mpsc::channel();
+    bash::create_apart(cmd, sandboxed, move |created| {
+        let _ = made.send(created);
+    })
+    .map_err(failed)?;
+    let created = loop {
+        match arrives.recv_timeout(START_LOOK) {
+            Ok(created) => break created.map_err(failed)?,
+            Err(RecvTimeoutError::Disconnected) => return Err("Cannot start the shell: its start failed.".into()),
+            Err(RecvTimeoutError::Timeout) => {
+                gate.check_lifecycle()?;
+                if gate.until.is_some_and(|until| Instant::now() >= until) {
+                    return Err("The system did not start the command within its time limit; it did not run.".into());
+                }
+            }
+        }
+    };
+    gate.check()?;
+    created.resume().map(|(tree, _)| tree).map_err(failed)
 }
 
 /// Starts `command`, not listed yet. `call` is the tool call's id.
@@ -952,7 +1155,7 @@ pub(crate) fn spawn(
 ) -> Result<Arc<Background>, String> {
     let sandboxed = sandbox_run.is_some();
     gate.check()?;
-    let capture = Capture::new(cx);
+    let capture = off_runtime(|| Capture::new(cx));
     let (mut reader, writer) = match std::io::pipe() {
         Ok(pipe) => pipe,
         Err(e) => {
@@ -968,90 +1171,137 @@ pub(crate) fn spawn(
         }
     };
     cmd.stdout(writer).stderr(writer2);
-    // Single unified pre-launch check right before `Tree::spawn` (after `Capture::new` and pipes):
-    // nothing between this check and process creation can block.
-    if let Err(err) = gate.check() {
-        capture.discard();
-        drop(sandbox_run);
-        return Err(err);
-    }
     // Takes the command, and with it the pipe's write ends: only the child holds them now.
-    let (tree, _) = match tree::Tree::spawn(cmd, sandboxed) {
-        Ok(spawned) => spawned,
-        Err(e) => {
+    let tree = match off_runtime(|| gate.check().and_then(|()| started(cmd, sandboxed, gate))) {
+        Ok(tree) => tree,
+        Err(err) => {
             capture.discard();
-            return Err(format!("Cannot start the shell: {e}"));
+            drop(sandbox_run);
+            return Err(err);
         }
     };
     let title = description.map(str::trim).filter(|d| !d.is_empty()).unwrap_or(command).to_owned();
     let mut bg = Background::new(title, call, cx.session_id().to_owned(), Work::Command(tree), Some(capture));
     bg.spawn_epoch = gate.spawn_epoch;
     let shell = Arc::new(bg);
-    *shell.hide.lock().unwrap() = cx.shells.keeps_out();
-    *shell.sandbox_run.lock().unwrap() = sandbox_run;
+    *shell.hide.held() = cx.shells.keeps_out();
+    *shell.sandbox_run.held() = sandbox_run;
     let approvals = cx.bash_approvals.as_ref().map(Arc::downgrade);
-    let (pipe_done_tx, pipe_done_rx) = std::sync::mpsc::channel();
-    let collect = {
-        let shell = shell.clone();
+    let (saved_tx, saved_rx) = std::sync::mpsc::channel();
+    let arrived = Arc::new(AtomicU64::new(0));
+    #[cfg(test)]
+    let delay = *cx.shells.reader_delay.held();
+    // Reading and saving are apart, so that a save that waits (the disk, the shared cache) does
+    // not hide that the output has ended.
+    let (chunks_tx, chunks_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(UNSAVED_CHUNKS);
+    let read = {
+        let arrived = arrived.clone();
         std::thread::spawn(move || {
+            #[cfg(test)]
+            std::thread::sleep(delay);
             let mut buf = [0u8; 8192];
             loop {
                 match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => shell.collect(&buf[..n]),
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => {
-                        shell.capture.as_ref().unwrap().lock().unwrap().mark_incomplete();
-                        break;
+                    Ok(0) => break true,
+                    Ok(n) => {
+                        arrived.fetch_add(1, Ordering::Release);
+                        if chunks_tx.send(buf[..n].to_vec()).is_err() {
+                            break false;
+                        }
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break false,
                 }
             }
-            let _ = pipe_done_tx.send(());
+        })
+    };
+    let collect = {
+        let (shell, arrived) = (shell.clone(), arrived.clone());
+        std::thread::spawn(move || {
+            let saved = crate::panics::caught_now(|| {
+                for chunk in &chunks_rx {
+                    crate::panics::point(&shell.owner, "collect");
+                    shell.collect(&chunk);
+                    arrived.fetch_add(1, Ordering::Release);
+                }
+            });
+            if saved.is_err() {
+                // The command goes on, and its end is told: only its output is cut here. Read on, or
+                // it would wait for ever to write.
+                shell.capture.as_ref().unwrap().held().mark_incomplete();
+                for _ in &chunks_rx {
+                    arrived.fetch_add(1, Ordering::Release);
+                }
+            }
+            if !read.join().unwrap_or(false) {
+                shell.capture.as_ref().unwrap().held().mark_incomplete();
+            }
+            // The end was published without it: nothing else closes the log.
+            if shell.cut.load(Ordering::Acquire) {
+                let mut capture = shell.capture.as_ref().unwrap().held();
+                capture.finish();
+                *shell.saved_capture.held() = capture.saved();
+            }
+            let _ = saved_tx.send(());
         })
     };
     let (waiting, shells) = (shell.clone(), Arc::downgrade(&cx.shells));
+    #[cfg(test)]
+    let outlived = *cx.shells.outlived.held();
     std::thread::spawn(move || {
-        let Work::Command(tree) = &waiting.work else { return };
-        let waited = tree.wait();
-        // What it left running ends with it, so the output pipe closes. Drained once here.
-        let end_result = tree.drain_end(END_DRAIN_LIMIT);
-        if end_result == super::bash::EndResult::Ended
-            && let Some(record) = waiting.sandbox_run.lock().unwrap().as_mut().and_then(|r| r.container_record.take())
-        {
-            crate::sandbox::settle_container_record(&record);
-        }
-        let pipe_drained = pipe_done_rx.recv_timeout(PIPE_DRAIN_LIMIT).is_ok();
-        if pipe_drained {
-            let _ = collect.join();
-        } else if let Some(capture) = &waiting.capture {
-            capture.lock().unwrap().mark_incomplete();
-        }
-        if let Some(err) = end_result.error_message() {
-            waiting.finish_failed(err, &shells);
-            return;
-        }
-        if !pipe_drained {
-            waiting.finish_failed(
-                format!("output pipe did not close within {} seconds", PIPE_DRAIN_LIMIT.as_secs()),
-                &shells,
-            );
-            return;
-        }
-        if let Ok(code) = &waited {
-            waiting.record_sandbox_outcome(*code, approvals.as_ref());
-        }
-        waiting.finish(waited.map_or_else(|e| Ending::Failed(e.to_string()), Ending::Exit), &shells);
+        waiting.publishing(&shells, || {
+            let Work::Command(tree) = &waiting.work else { return };
+            let waited = tree.wait();
+            crate::panics::point(&waiting.owner, "command end");
+            // What it left running ends with it, so the output pipe closes. Drained once here.
+            let end_result = tree.drain_end(END_DRAIN_LIMIT);
+            #[cfg(test)]
+            let end_result = if outlived {
+                super::bash::EndResult::TimedOut { active_processes: Some(1), child_reaped: true }
+            } else {
+                end_result
+            };
+            if end_result == super::bash::EndResult::Ended
+                && let Some(record) = waiting.sandbox_run.held().as_mut().and_then(|r| r.container_record.take())
+            {
+                crate::sandbox::settle_container_record(&record);
+            }
+            // A tree that ended says how the command went, whether or not all it wrote was read.
+            if pipe_drained(&saved_rx, &arrived, PIPE_IDLE_LIMIT, PIPE_DRAIN_LIMIT) {
+                let _ = collect.join();
+            } else {
+                waiting.cut.store(true, Ordering::Release);
+            }
+            // The command itself ended: its exit code stands, whatever it left behind. One that was
+            // ended from here says that processes are still there.
+            let ended_from_here = [&waiting.killed, &waiting.expired, &waiting.interrupted]
+                .iter()
+                .any(|flag| flag.load(Ordering::SeqCst));
+            if matches!(end_result, super::bash::EndResult::TimedOut { child_reaped: true, .. })
+                && waited.is_ok()
+                && !ended_from_here
+            {
+                waiting.left_running.store(true, Ordering::Release);
+            } else if let Some(err) = end_result.error_message() {
+                waiting.finish_failed(err, &shells);
+                return;
+            }
+            if let Ok(code) = &waited {
+                waiting.record_sandbox_outcome(*code, approvals.as_ref());
+            }
+            waiting.finish(waited.map_or_else(|e| Ending::Failed(e.to_string()), Ending::Exit), &shells);
+        });
     });
     Ok(shell)
 }
 
 impl Shells {
     pub fn set_notify(&self, notify: Notify) {
-        *self.notify.lock().unwrap() = Some(notify);
+        *self.notify.held() = Some(notify);
     }
 
     fn notify(&self) {
-        let notify = self.notify.lock().unwrap().clone();
+        let notify = self.notify.held().clone();
         if let Some(n) = notify {
             n();
         }
@@ -1063,8 +1313,7 @@ impl Shells {
 
     pub fn list_for(&self, owner: Option<&str>) -> Vec<ShellInfo> {
         self.list
-            .lock()
-            .unwrap()
+            .held()
             .iter()
             .filter(|b| !b.is_agent() && b.visible_to(owner))
             .map(|b| ShellInfo {
@@ -1072,7 +1321,7 @@ impl Shells {
                 title: b.title(),
                 is_call: b.is_call(),
                 started_ms: b.started_ms,
-                ended: b.end.lock().unwrap().clone(),
+                ended: b.end.held().clone(),
             })
             .collect()
     }
@@ -1083,7 +1332,7 @@ impl Shells {
     }
 
     pub(crate) fn find_for(&self, id: &str, owner: Option<&str>) -> Option<Arc<Background>> {
-        self.list.lock().unwrap().iter().find(|b| b.id() == id && b.visible_to(owner)).cloned()
+        self.list.held().iter().find(|b| b.id() == id && b.visible_to(owner)).cloned()
     }
 
     pub(super) fn saved_log_preview_for(&self, cx: &Context, path: &std::path::Path) -> String {
@@ -1091,12 +1340,11 @@ impl Shells {
         let note = "Redaction keys for this log are unknown. Showing the retained preview.";
         let owner = cx.shell_owner_filter();
         self.list
-            .lock()
-            .unwrap()
+            .held()
             .iter()
             .filter(|item| item.visible_to(owner))
             .find_map(|item| {
-                let saved = item.saved_preview.lock().unwrap();
+                let saved = item.saved_preview.held();
                 let preview = saved.as_ref().filter(|preview| preview.log.as_deref() == Some(path.as_str()))?;
                 let mut text = preview.show(0, None, note).0;
                 item.keys().output(&mut text);
@@ -1112,14 +1360,8 @@ impl Shells {
 
     /// Ends everything that still runs (or only entries owned by `owner` when scoped to a child).
     pub fn end_all_for(&self, owner: Option<&str>) {
-        let running: Vec<_> = self
-            .list
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|b| b.visible_to(owner) && b.end.lock().unwrap().is_none())
-            .cloned()
-            .collect();
+        let running: Vec<_> =
+            self.list.held().iter().filter(|b| b.visible_to(owner) && b.end.held().is_none()).cloned().collect();
         for shell in running {
             shell.kill();
         }
@@ -1152,7 +1394,7 @@ impl Shells {
         let mut bg = Background::new("work".into(), "launch", String::new(), work, None);
         bg.spawn_epoch = self.stop_epoch.load(Ordering::Acquire);
         let b = Arc::new(bg);
-        *b.hide.lock().unwrap() = self.keeps_out();
+        *b.hide.held() = self.keeps_out();
         b
     }
 
@@ -1228,7 +1470,7 @@ impl Shells {
     /// Holds the list, which closing takes under the gate to look for work that ended.
     #[cfg(test)]
     pub(crate) fn hold_list(&self) -> MutexGuard<'_, Vec<Arc<Background>>> {
-        self.list.lock().unwrap()
+        self.list.held()
     }
 
     fn save_work(&self, item: &Background, checkpoint: bool) {
@@ -1255,13 +1497,13 @@ impl Shells {
     /// A new automatic round may start new work. Only an actual, saved
     /// submission releases the executions in this snapshot.
     pub(crate) fn pause_running(&self) {
-        let gate = self.sealed.lock().unwrap();
+        let gate = self.sealed.held();
         if *gate {
             return;
         }
         let resume_at = self.users() + 1;
         self.stop_epoch.fetch_add(1, Ordering::AcqRel);
-        let running: Vec<_> = self.list.lock().unwrap().iter().filter(|b| b.ending().is_none()).cloned().collect();
+        let running: Vec<_> = self.list.held().iter().filter(|b| b.ending().is_none()).cloned().collect();
         for b in running {
             if b.resume_at.swap(resume_at, Ordering::AcqRel) != resume_at || b.capture.is_some() {
                 self.save_work(&b, true);
@@ -1273,7 +1515,7 @@ impl Shells {
     pub(crate) fn checkpoint_commands(&self) {
         let Some(store) = self.store.get() else { return };
         let scan = store.answered();
-        let work = self.list.lock().unwrap().clone();
+        let work = self.list.held().clone();
         for item in work {
             if item.capture.is_some() && item.ending().is_none() && !scan.told.contains(item.id()) {
                 self.save_work(&item, true);
@@ -1288,7 +1530,7 @@ impl Shells {
         let deadline = Instant::now() + limit;
         let mut gate = gate;
         while !*gate {
-            let ended = self.list.lock().unwrap().iter().find(|b| b.draining()).cloned();
+            let ended = self.list.held().iter().find(|b| b.draining()).cloned();
             let Some(ended) = ended else { break };
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -1296,7 +1538,7 @@ impl Shells {
             }
             drop(gate);
             ended.wait_ended_within(left);
-            gate = self.sealed.lock().unwrap();
+            gate = self.sealed.held();
         }
         gate
     }
@@ -1307,8 +1549,7 @@ impl Shells {
 
     pub(crate) fn pending_for(&self, scan: &Scan, delivery: Delivery, owner: Option<&str>) -> Vec<Arc<Background>> {
         self.list
-            .lock()
-            .unwrap()
+            .held()
             .iter()
             .filter(|b| {
                 b.visible_to(owner)
@@ -1344,8 +1585,7 @@ impl Shells {
     /// Running shell commands currently owned by this session (not MCP calls or subagents).
     pub(crate) fn running_commands(&self) -> Vec<Arc<Background>> {
         self.list
-            .lock()
-            .unwrap()
+            .held()
             .iter()
             .filter(|b| b.ending().is_none() && !b.is_call() && !matches!(b.work, Work::Agent))
             .cloned()
@@ -1354,7 +1594,7 @@ impl Shells {
 
     /// True if any background MCP/worker call is currently running on this ledger.
     pub(crate) fn has_running_calls(&self) -> bool {
-        self.list.lock().unwrap().iter().any(|b| b.is_call() && b.ending().is_none())
+        self.list.held().iter().any(|b| b.is_call() && b.ending().is_none())
     }
 
     pub(crate) fn restore(
@@ -1438,7 +1678,7 @@ impl Shells {
         if transfer {
             self.save(&b);
         }
-        self.list.lock().unwrap().push(Arc::new(b));
+        self.list.held().push(Arc::new(b));
     }
 
     /// Imported entries have no local launch call. Their output is still
@@ -1461,7 +1701,7 @@ impl Shells {
             record.resume_at = if self.paused(&b) { target.users() + 1 } else { 0 };
             // Masked before it is the destination's: of its file and of what it reads.
             if let Some(redactor) = target.keeps_out() {
-                redactor.lock().unwrap().output(&mut record.output);
+                redactor.held().output(&mut record.output);
             }
             if record.end.is_none() {
                 if let Some(store) = target.store.get() {
@@ -1485,19 +1725,19 @@ impl Shells {
         }
         for b in &running {
             if let Some(capture) = &b.capture {
-                capture.lock().unwrap().hand_over(&cx.command_output);
+                capture.held().hand_over(&cx.command_output);
             }
             if let Some(live) = &b.live_preview {
-                live.lock().unwrap().hand_over(&cx.command_output);
+                live.held().hand_over(&cx.command_output);
             }
-            if let Some(preview) = b.saved_preview.lock().unwrap().as_mut() {
+            if let Some(preview) = b.saved_preview.held().as_mut() {
                 preview.hide(&cx.command_output);
             }
-            *b.destination.lock().unwrap() = Some(Arc::downgrade(target));
-            *b.hide.lock().unwrap() = target.keeps_out();
+            *b.destination.held() = Some(Arc::downgrade(target));
+            *b.hide.held() = target.keeps_out();
         }
-        let mut source = self.list.lock().unwrap();
-        let mut dest = target.list.lock().unwrap();
+        let mut source = self.list.held();
+        let mut dest = target.list.held();
         for b in running {
             source.retain(|old| !Arc::ptr_eq(old, &b));
             dest.push(b);
@@ -1518,14 +1758,14 @@ impl Shells {
         }
         for b in &running {
             if let Some(capture) = &b.capture {
-                capture.lock().unwrap().hand_over(&cx.command_output);
+                capture.held().hand_over(&cx.command_output);
             }
             if let Some(live) = &b.live_preview {
-                live.lock().unwrap().hand_over(&cx.command_output);
+                live.held().hand_over(&cx.command_output);
             }
             // Its kept preview was masked with the source's keys. What the destination is told
             // of it, and saves from now on, hides its own keys too.
-            if let Some(preview) = b.saved_preview.lock().unwrap().as_mut() {
+            if let Some(preview) = b.saved_preview.held().as_mut() {
                 preview.hide(&cx.command_output);
             }
             if let Some(scan) = &answered {
@@ -1534,11 +1774,11 @@ impl Shells {
             let resume = if self.paused(b) { target.users() + 1 } else { 0 };
             b.resume_at.store(resume, Ordering::Release);
             b.imported.store(true, Ordering::Release);
-            *b.destination.lock().unwrap() = Some(Arc::downgrade(target));
-            *b.hide.lock().unwrap() = target.keeps_out();
+            *b.destination.held() = Some(Arc::downgrade(target));
+            *b.hide.held() = target.keeps_out();
         }
-        let mut source = self.list.lock().unwrap();
-        let mut dest = target.list.lock().unwrap();
+        let mut source = self.list.held();
+        let mut dest = target.list.held();
         for b in running {
             source.retain(|old| !Arc::ptr_eq(old, &b));
             dest.push(b);
@@ -1572,7 +1812,7 @@ impl Shells {
         explicit_launch: Option<String>,
         cancel: Option<&CancellationToken>,
     ) -> bool {
-        let gate = self.sealed.lock().unwrap();
+        let gate = self.sealed.held();
         if *gate || self.is_closing() || cancel.is_some_and(CancellationToken::is_cancelled) {
             drop(gate);
             close_items(vec![shell.clone()], true);
@@ -1580,21 +1820,21 @@ impl Shells {
         }
         let launch = explicit_launch.or_else(|| self.store.get().and_then(|s| s.launch_message(shell.call())));
         if shell.from_child.load(Ordering::Acquire)
-            && launch.as_ref().is_some_and(|l| self.undone_launches.lock().unwrap().contains(l))
+            && launch.as_ref().is_some_and(|l| self.undone_launches.held().contains(l))
         {
             drop(gate);
             close_items(vec![shell.clone()], true);
             return false;
         }
         let _ = shell.id.set(id);
-        *shell.hide.lock().unwrap() = self.keeps_out();
+        *shell.hide.held() = self.keeps_out();
         if let Some(launch) = launch {
             let _ = shell.launch.set(launch);
         }
         if self.stop_epoch.load(Ordering::Acquire) != shell.spawn_epoch {
             shell.resume_at.fetch_max(self.users() + 1, Ordering::AcqRel);
         }
-        self.list.lock().unwrap().push(shell.clone());
+        self.list.held().push(shell.clone());
         self.save(shell);
         drop(gate);
         self.notify();
@@ -1618,11 +1858,12 @@ impl Shells {
         let text = match answer {
             Ok(t) | Err(t) => t,
         };
-        work.collect(text.as_bytes());
-        work.finish(
-            if stopped { Ending::Killed } else { Ending::Exit(i32::from(answer.is_err())) },
-            &Arc::downgrade(self),
-        );
+        let shells = Arc::downgrade(self);
+        work.publishing(&shells, || {
+            crate::panics::point(&self.session_id(), "answered");
+            work.collect(text.as_bytes());
+            work.finish(if stopped { Ending::Killed } else { Ending::Exit(i32::from(answer.is_err())) }, &shells);
+        });
     }
 
     #[cfg(test)]
@@ -1724,7 +1965,7 @@ impl Shells {
             (output_with_note(text, &note), Some(0..to))
         } else {
             let eof = shell.ending().is_some();
-            shell.out.lock().unwrap().whole(&shell.keys(), eof)
+            shell.out.held().whole(&shell.keys(), eof)
         };
         // A middle cut leaves a gap, so the model still needs the full result.
         if let (Some(step), Some(range)) = (step, range)
@@ -1767,16 +2008,21 @@ impl Shells {
         );
         bg.spawn_epoch = self.stop_epoch.load(Ordering::Acquire);
         let work = Arc::new(bg);
-        *work.hide.lock().unwrap() = self.keeps_out();
+        *work.hide.held() = self.keeps_out();
         let Some(id) = self.add_with_launch(&work, Some(CALL_MOVED_LIMIT), None, Some(&cancel_check)) else {
             return String::new();
         };
         let shells = Arc::downgrade(self);
+        let session = self.session_id();
         let answer = answer(work.clone());
         crate::runtime::get().spawn(async move {
-            let (text, is_error) = answer.await;
-            work.collect(text.as_bytes());
-            work.finish(Ending::Exit(i32::from(is_error)), &shells);
+            let answered = crate::panics::caught(answer).await;
+            work.publishing(&shells, || {
+                crate::panics::point(&session, "call end");
+                let (text, is_error) = answered.unwrap_or_else(|fault| (fault.told(crate::panics::CALL), true));
+                work.collect(text.as_bytes());
+                work.finish(Ending::Exit(i32::from(is_error)), &shells);
+            });
         });
         id
     }
@@ -1804,7 +2050,7 @@ impl Shells {
     /// lookup. Never start a second request in the gap before it completes.
     pub(crate) fn answer_of(&self, server: &str, input: &Value, request: &str, scan: &mut Scan) -> Option<String> {
         use crate::news::ALREADY;
-        let list = self.list.lock().unwrap();
+        let list = self.list.held();
         let mut answered = Vec::new();
         let mut waiting = Vec::new();
         let mut unknown = Vec::new();
@@ -1869,7 +2115,7 @@ impl Shells {
     }
 
     pub(crate) fn terminate(&self, b: &Background) -> bool {
-        let sealed = self.sealed.lock().unwrap();
+        let sealed = self.sealed.held();
         if b.ending().is_some() {
             drop(sealed);
             b.release_capture();
@@ -1899,7 +2145,7 @@ impl Shells {
 
     /// The running calls of `server` over its connection `connection`.
     fn calls(&self, server: &str, connection: u64) -> Vec<Arc<Background>> {
-        let list = self.list.lock().unwrap();
+        let list = self.list.held();
         let of = |b: &&Arc<Background>| {
             b.ending().is_none()
                 && matches!(&b.work, Work::Call { server: s, connection: c, .. } if s == server && *c == connection)
@@ -1909,18 +2155,18 @@ impl Shells {
 
     /// Every unfinished item owned by this session, to end on a real close.
     pub(crate) fn running_for_close(&self) -> Vec<Arc<Background>> {
-        self.list.lock().unwrap().iter().filter(|b| b.ending().is_none()).cloned().collect()
+        self.list.held().iter().filter(|b| b.ending().is_none()).cloned().collect()
     }
 
     /// Running items whose process/call has not already exited, to interrupt during close
     /// before bounded draining. Already-exited (`draining`) commands are left to finish draining.
     pub(crate) fn running_to_interrupt(&self) -> Vec<Arc<Background>> {
-        self.list.lock().unwrap().iter().filter(|b| b.ending().is_none() && !b.draining()).cloned().collect()
+        self.list.held().iter().filter(|b| b.ending().is_none() && !b.draining()).cloned().collect()
     }
 
     /// Clears remembered undone launch identities when a staged undo is redone.
     pub(crate) fn clear_undone_launches(&self) {
-        self.undone_launches.lock().unwrap().clear();
+        self.undone_launches.held().clear();
     }
 
     /// Ends running background shells started by subagents whose launching prompt is being undone,
@@ -1944,14 +2190,13 @@ impl Shells {
         if launches.is_empty() && calls.is_empty() {
             return;
         }
-        let _gate = self.sealed.lock().unwrap();
+        let _gate = self.sealed.held();
         if !launches.is_empty() {
-            self.undone_launches.lock().unwrap().extend(launches.iter().cloned());
+            self.undone_launches.held().extend(launches.iter().cloned());
         }
         let doomed: Vec<Arc<Background>> = self
             .list
-            .lock()
-            .unwrap()
+            .held()
             .iter()
             .filter(|b| {
                 b.from_child.load(Ordering::Acquire)
@@ -1986,12 +2231,12 @@ static CLOSING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
 /// Runs a session-close continuation on a blocking worker tracked by [`wait_closing`],
 /// so tab close / app exit never blocks the window thread.
 pub(crate) fn run_closing(f: impl FnOnce() + Send + 'static) {
-    *CLOSING.0.lock().unwrap() += 1;
+    *CLOSING.0.held() += 1;
     crate::runtime::get().spawn_blocking(move || {
         struct Done;
         impl Drop for Done {
             fn drop(&mut self) {
-                let mut count = CLOSING.0.lock().unwrap();
+                let mut count = CLOSING.0.held();
                 *count = count.saturating_sub(1);
                 if *count == 0 {
                     CLOSING.1.notify_all();
@@ -2037,7 +2282,7 @@ pub(crate) fn close_items(items: Vec<Arc<Background>>, background: bool) {
 /// or [`Shells::drop`] to finish before process exit.
 pub fn wait_closing(limit: Duration) {
     let deadline = Instant::now() + limit;
-    let mut count = CLOSING.0.lock().unwrap();
+    let mut count = CLOSING.0.held();
     while *count > 0 {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -2119,6 +2364,13 @@ impl BashOutput {
             .ok_or_else(|| format!("No background shell has the ID {id}."))?;
         if cx.shells.paused(&shell) {
             return Err("The result waits for a message from the user.".into());
+        }
+        // Kept late, it goes into the ledger now.
+        if shell.ending().is_some() && shell.keep_archive() {
+            let sealed = cx.shells.sealed.held();
+            if !*sealed {
+                super::capture_budget::hurried(|| cx.shells.save(&shell));
+            }
         }
         // Status, range and receipt all refer to the same observation.
         let ending = shell.ending();
@@ -2584,6 +2836,204 @@ mod tests {
     }
 
     #[test]
+    fn a_pipe_that_still_gives_output_is_waited_for_and_no_longer_than_the_limit() {
+        let ms = Duration::from_millis;
+        for (chunks, closes, drained) in [(8, true, true), (0, false, false), (1000, false, false)] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let arrived = Arc::new(AtomicU64::new(0));
+            let (stop, count) = (Arc::new(AtomicBool::new(false)), arrived.clone());
+            let stopped = stop.clone();
+            // A chunk every 50 ms, then the end of the pipe or silence with it open.
+            let reader = std::thread::spawn(move || {
+                for _ in 0..chunks {
+                    if stopped.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(ms(50));
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+                if closes {
+                    let _ = tx.send(());
+                }
+                tx
+            });
+            let start = Instant::now();
+            assert_eq!(pipe_drained(&rx, &arrived, ms(300), ms(1200)), drained, "{chunks} chunks");
+            let took = start.elapsed();
+            assert!(took < ms(5000), "{took:?}");
+            // Longer than one idle wait where output went on.
+            assert!(chunks == 0 || took > ms(300), "{chunks} chunks: {took:?}");
+            stop.store(true, Ordering::SeqCst);
+            drop(reader.join());
+        }
+    }
+
+    #[test]
+    fn a_collector_that_lags_behind_an_ended_command_leaves_its_exit_code() {
+        let temp = tempfile::tempdir().unwrap();
+        let cx = Context::new(temp.path().to_owned());
+        // Far later than the wait, however slowly the command itself starts and ends.
+        *cx.shells.reader_delay.lock().unwrap() = Duration::from_secs(120);
+        let input = serde_json::json!({"command": "exit 3", "run_in_background": true});
+        let run = crate::tools::bash::run(&cx, "t", input.as_object().unwrap(), &[]);
+        crate::runtime::get().block_on(run).unwrap();
+        let work = cx.shells.find(&cx.shells.list()[0].id).unwrap();
+        assert!(work.wait_ended());
+        assert_eq!(work.ending(), Some(Ending::Exit(3)));
+        let (text, _) = work.capture.as_ref().unwrap().lock().unwrap().try_preview_at(0, None, 0).unwrap();
+        assert!(text.contains("could not be read to its end"), "{text}");
+    }
+
+    /// The cache's lock is held elsewhere throughout: the command runs, and its result comes back
+    /// without a saved log.
+    #[test]
+    fn a_held_cache_lock_does_not_hold_up_a_command() {
+        let temp = tempfile::tempdir().unwrap();
+        let cap = temp.path().join("cap");
+        let root = Capture::prepare_test_root(&cap);
+        let mut cx = Context::new(temp.path().to_owned());
+        cx.capture_root = Some(cap);
+        let _held = crate::tools::capture_budget::lock(&root).unwrap();
+        let start = Instant::now();
+        let input = serde_json::json!({"command": "echo held-lock"});
+        let run = crate::tools::bash::run(&cx, "t", input.as_object().unwrap(), &[]);
+        let answer = crate::runtime::get().block_on(run).unwrap();
+        assert!(answer.contains("held-lock") && answer.contains("busy"), "{answer}");
+        assert!(start.elapsed() < Duration::from_secs(60), "{:?}", start.elapsed());
+    }
+
+    /// Something holds the capture itself, as a collector does while it waits: the end is still
+    /// published, within the limit, with what is kept in memory.
+    #[test]
+    fn a_held_capture_does_not_hold_up_the_end_of_a_command() {
+        let temp = tempfile::tempdir().unwrap();
+        let cx = Context::new(temp.path().to_owned());
+        let (work, _) = Shells::fixture_command(&cx, temp.path(), true);
+        work.collect(b"seen before the stall");
+        let held = work.capture.as_ref().unwrap().lock().unwrap();
+        work.cut.store(true, Ordering::SeqCst);
+        let (done, finished) = std::sync::mpsc::channel();
+        let (ending, shells) = (work.clone(), Arc::downgrade(&cx.shells));
+        std::thread::spawn(move || {
+            ending.finish(Ending::Exit(0), &shells);
+            let _ = done.send(ending.output());
+        });
+        let text = finished.recv_timeout(Duration::from_secs(60)).expect("the end waited for the capture");
+        drop(held);
+        assert_eq!(work.ending(), Some(Ending::Exit(0)));
+        assert!(text.contains("seen before the stall"), "{text}");
+    }
+
+    #[test]
+    fn a_command_whose_leftovers_outlive_the_drain_reports_its_exit_code_and_a_note() {
+        let temp = tempfile::tempdir().unwrap();
+        let cx = Context::new(temp.path().to_owned());
+        *cx.shells.outlived.lock().unwrap() = true;
+        let input = serde_json::json!({"command": "echo main-done"});
+        let run = crate::tools::bash::run(&cx, "t", input.as_object().unwrap(), &[]);
+        let answer = crate::runtime::get().block_on(run).unwrap();
+        assert!(answer.contains("main-done") && answer.contains(LEFT_RUNNING), "{answer}");
+    }
+
+    #[test]
+    fn a_killed_command_whose_processes_outlive_the_drain_does_not_say_it_ended() {
+        let temp = tempfile::tempdir().unwrap();
+        let cx = Context::new(temp.path().to_owned());
+        *cx.shells.outlived.lock().unwrap() = true;
+        let command = if cfg!(windows) { "Start-Sleep -Seconds 2" } else { "sleep 2" };
+        let input = serde_json::json!({"command": command, "run_in_background": true});
+        let run = crate::tools::bash::run(&cx, "t", input.as_object().unwrap(), &[]);
+        crate::runtime::get().block_on(run).unwrap();
+        let work = cx.shells.find(&cx.shells.list()[0].id).unwrap();
+        // The mark alone: the command still exits by itself, as one that ends just before a kill.
+        work.killed.store(true, Ordering::SeqCst);
+        assert!(work.wait_ended());
+        assert!(
+            matches!(work.ending(), Some(Ending::Failed(why)) if why.contains("process tree")),
+            "{:?}",
+            work.ending()
+        );
+    }
+
+    /// A subagent's or MCP server's large result while the cache is busy: none of it is cut, and
+    /// it is archived once the cache is free.
+    #[test]
+    fn a_large_result_is_kept_whole_while_the_cache_is_busy_and_archived_later() {
+        use crate::tools::capture_budget::BUSY;
+        let temp = tempfile::tempdir().unwrap();
+        let cx = Context::new(temp.path().to_owned());
+        let work = cx.shells.unlisted_fixture(false);
+        cx.shells.add(&work, None).unwrap();
+        let text = "0123456789abcdef".repeat(8 * 1024);
+        work.collect(text.as_bytes());
+        BUSY.set(true);
+        work.finish(Ending::Exit(0), &Arc::downgrade(&cx.shells));
+        let record = work.record(0, false);
+        BUSY.set(false);
+        assert!(record.archive.is_none() && record.at == text.len() - PREVIEW, "{}", record.at);
+        let (page, lost, more, _) = work.part(0, PART);
+        assert_eq!((lost, page.len() + more), (0, text.len()), "cut without an archive");
+        assert!(work.keep_archive(), "not archived once the cache is free");
+        let archive = work.record(0, false).archive.unwrap();
+        assert_eq!(archive.range(0, 16).unwrap(), b"0123456789abcdef");
+    }
+
+    /// Waiting for a busy capture leaves the runtime's one worker to the other chats.
+    #[test]
+    fn news_of_a_command_with_a_busy_capture_leaves_the_runtime_running() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_time().build().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let cx = Context::new(temp.path().to_owned());
+        let (work, _) = Shells::fixture_command(&cx, temp.path(), true);
+        work.collect(b"output");
+        work.finish(Ending::Exit(0), &Arc::downgrade(&cx.shells));
+        let held = work.capture.as_ref().unwrap().lock().unwrap();
+        let waiting = work.clone();
+        let (telling, started) = std::sync::mpsc::channel();
+        let told = rt.spawn(async move {
+            telling.send(()).unwrap();
+            crate::news::message(&[waiting], false, &Scan::default()).as_concat_text()
+        });
+        started.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let start = Instant::now();
+        rt.block_on(rt.spawn(async {})).unwrap();
+        assert!(start.elapsed() < CAPTURE_WAIT / 2, "the worker was held: {:?}", start.elapsed());
+        assert!(rt.block_on(told).unwrap().contains("output"));
+        drop(held);
+    }
+
+    /// The log's file is gone when a last write comes, then the capture's lock is poisoned: the
+    /// command still finishes with its exit code and its output.
+    #[test]
+    fn a_late_write_and_a_poisoned_capture_leave_a_finished_command() {
+        for poisoned in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let cx = Context::new(temp.path().to_owned());
+            let (work, _) = Shells::fixture_command(&cx, temp.path(), false);
+            work.collect(b"before ");
+            if poisoned {
+                let held = work.clone();
+                let panicked = std::thread::spawn(move || {
+                    let _capture = held.capture.as_ref().unwrap().lock().unwrap();
+                    panic!("a panic with the capture held");
+                });
+                assert!(panicked.join().is_err() && work.capture.as_ref().unwrap().is_poisoned());
+            } else {
+                work.capture.as_ref().unwrap().lock().unwrap().finish();
+            }
+            work.collect(b"after");
+            work.finish(Ending::Exit(0), &Arc::downgrade(&cx.shells));
+            assert_eq!(work.ending(), Some(Ending::Exit(0)), "poisoned: {poisoned}");
+            let output = work.output();
+            assert!(output.contains("before after"), "poisoned: {poisoned}: {output}");
+            assert_eq!(output.contains("already closed"), !poisoned, "{output}");
+            let record = work.record(0, false);
+            assert!(record.preview.unwrap().text.contains("before after"));
+        }
+    }
+
+    #[test]
     fn finish_failed_is_preserved_even_when_killed_or_expired() {
         let (shells, b, _) = running();
         b.killed.store(true, Ordering::SeqCst);
@@ -2844,6 +3294,68 @@ mod tests {
         assert!(!text.contains(secret_val), "reopened command output must keep secrets masked: {text}");
         reopened.close();
         wait_closing(Duration::from_secs(5));
+    }
+
+    /// Runs `command` with its process made and then held back until the result is there, and gives
+    /// the result, how long it took and whether the command ran in the end.
+    fn while_it_is_made(timeout_ms: u64, stop: bool) -> (Output, Duration, bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let command = match cfg!(windows) {
+            true => format!("Set-Content -Path '{}' -Value 'ran'", marker.display()),
+            // It runs as soon as it is made here, so it must still be at it when it is ended.
+            false => format!("sleep 3; touch '{}'", marker.display()),
+        };
+        let mut cx = Context::new(dir.path().to_path_buf());
+        cx.capture_root = Some(Capture::prepare_test_root(&dir.path().join("cap")));
+        let (made, is_made) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        bash::HOLD.set(Some(Arc::new(move || {
+            let _ = made.send(());
+            let _ = held.held().recv();
+        })));
+        let cancel = CancellationToken::new();
+        let stopping = cancel.clone();
+        let stopper = std::thread::spawn(move || {
+            is_made.recv().unwrap();
+            if stop {
+                stopping.cancel();
+            }
+        });
+        let input = json!({"command": command, "timeout": timeout_ms});
+        let started = Instant::now();
+        let result = crate::runtime::get().block_on(bash::run_in_step(
+            &cx,
+            "held",
+            input.as_object().unwrap(),
+            &[],
+            None,
+            Some(&cancel),
+        ));
+        let took = started.elapsed();
+        bash::HOLD.set(None);
+        stopper.join().unwrap();
+        // The process comes late: it must not run.
+        drop(release);
+        std::thread::sleep(Duration::from_millis(if cfg!(windows) { 1500 } else { 3500 }));
+        (result, took, marker.exists())
+    }
+
+    /// The system can take long over making a process: Stop is heard meanwhile, and the process that
+    /// comes later is ended without having run.
+    #[test]
+    fn stop_while_a_process_is_made_is_heard_and_the_late_process_does_not_run() {
+        let (result, _, ran) = while_it_is_made(600_000, true);
+        assert_eq!(result.unwrap_err(), "The command was stopped.");
+        assert!(!ran, "a stopped command ran");
+    }
+
+    #[test]
+    fn a_process_that_is_not_made_in_time_ends_the_call() {
+        let (result, took, ran) = while_it_is_made(1_000, false);
+        assert!(result.unwrap_err().contains("did not start the command within its time limit"));
+        assert!(took >= Duration::from_secs(1) && !ran, "{took:?}");
     }
 
     #[test]

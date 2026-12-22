@@ -392,7 +392,7 @@ impl Preset {
     }
 
     /// The names its models go by in oi-kit's catalogue, the most exact first.
-    fn catalogues(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn catalogues(&self) -> impl Iterator<Item = &str> {
         let given = self.definition.as_ref().and_then(|d| d.catalog_provider_id.as_deref());
         given.into_iter().chain(std::iter::once(self.id.as_str()))
     }
@@ -414,7 +414,13 @@ fn snowflake_host(account: &str) -> String {
 pub fn listed(id: &str, model: &str) -> crate::probe::Listed {
     match find(id) {
         Some(preset) => models::listed(preset, model.to_owned()),
-        None => crate::probe::Listed { id: model.to_owned(), window: None, live_window: false, efforts: Vec::new() },
+        None => crate::probe::Listed {
+            id: model.to_owned(),
+            window: None,
+            live_window: false,
+            efforts: Vec::new(),
+            default_effort: None,
+        },
     }
 }
 

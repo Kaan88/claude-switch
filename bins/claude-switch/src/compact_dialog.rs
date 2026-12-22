@@ -1027,7 +1027,7 @@ impl Compact {
             Ok(c) => c,
             Err(why) => return self.error(why),
         };
-        config.effort = claude_switch_agent::Effort::Medium;
+        config.effort = Some(claude_switch_agent::Effort::Medium);
         self.phase = Phase::Setup;
         let set = self
             .source_tab

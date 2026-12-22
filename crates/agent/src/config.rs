@@ -16,8 +16,8 @@ pub enum Format {
     Responses,
 }
 
-/// How hard the model thinks. Always sent: the gateway runs Claude with thinking off when a
-/// request names no effort.
+/// How hard the model thinks. When `Config::effort` is `None` ("Default") the provider applies
+/// its own default for the model: Claude Code's settings and environment have no say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effort {
     Low,
@@ -30,7 +30,7 @@ pub enum Effort {
 impl Effort {
     /// The level a gateway name stands for (`low` ... `max`).
     pub fn from_wire(name: &str) -> Option<Effort> {
-        Some(match name {
+        Some(match name.trim().to_ascii_lowercase().as_str() {
             "low" => Effort::Low,
             "medium" => Effort::Medium,
             "high" => Effort::High,
@@ -47,6 +47,38 @@ impl Effort {
             Effort::High => "high",
             Effort::XHigh => "xhigh",
             Effort::Max => "max",
+        }
+    }
+}
+
+pub(crate) fn is_claude_model_name(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.contains("claude") {
+        return true;
+    }
+    let tail = lower.rsplit('/').next().unwrap_or(&lower);
+    let base = tail.split('[').next().unwrap_or(tail);
+    ["opus", "sonnet", "haiku", "fable"].iter().any(|family| {
+        base == *family
+            || base
+                .strip_prefix(family)
+                .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('.') || rest.starts_with('_'))
+    })
+}
+
+fn effort_from_thinking(effort: oi_kit_provider_types::thinking::ThinkingEffort, model: &str) -> Option<Effort> {
+    use oi_kit_provider_types::thinking::ThinkingEffort;
+    match effort {
+        ThinkingEffort::Off => None,
+        ThinkingEffort::Low => Some(Effort::Low),
+        ThinkingEffort::Medium => Some(Effort::Medium),
+        ThinkingEffort::High => Some(Effort::High),
+        ThinkingEffort::Max => {
+            if oi_kit_provider_types::formats::openai::is_openai_responses_model(model) {
+                Some(Effort::XHigh)
+            } else {
+                Some(Effort::Max)
+            }
         }
     }
 }
@@ -136,7 +168,11 @@ pub struct Config {
     pub summary_cancel: Option<tokio_util::sync::CancellationToken>,
     /// Only mid-turn summaries charge the running turn.
     pub(crate) summary_budget: Option<std::sync::Arc<crate::session::Budget>>,
-    pub effort: Effort,
+    /// Explicit effort choice (`None`: "Default", the provider's own).
+    pub effort: Option<Effort>,
+    /// The default levels the endpoint advertises (`default_effort`), by model id: what "Default"
+    /// shows. By id, so subagents and reviewers on another model find their own.
+    pub default_efforts: std::collections::HashMap<String, Effort>,
     /// Model calls since the last message the user wrote before a turn stops and asks
     /// (`budget`); a notice of background work does not start the count over. `0`: no limit.
     pub max_turns: u32,
@@ -178,6 +214,9 @@ pub struct Config {
     /// These tools, by name, are not offered (the headless binary's `--disallowedTools`, and the
     /// question form, which nobody answers there).
     pub tools_without: Vec<String>,
+    /// How long a card waits for the user before the model is told that nobody answered
+    /// ([`crate::Session::asks_shown`]); `None` waits for ever.
+    pub answer_within: Option<std::time::Duration>,
     /// Set where nobody answers (the headless binary): what would ask is declined at once.
     pub unattended: Option<Unattended>,
     /// No tool runs: every call is refused before anything happens and none asks, while the tools
@@ -197,6 +236,8 @@ pub struct Config {
     pub mcp_servers: Vec<crate::mcp::ServerSpec>,
     /// One counter shared by this session and all its subagents.
     pub(crate) calls: Option<std::sync::Arc<crate::session::Calls>>,
+    /// What the user allowed for this session, one for the chat and all its subagents.
+    pub(crate) session_approvals: Option<crate::bash_approval::SessionApprovals>,
     /// A subagent's: its parent's servers, shared.
     pub(crate) shared_mcp: Option<std::sync::Arc<crate::mcp::Mcp>>,
     /// A subagent's: its parent's background-work ledger, parent Task call id, and the Task
@@ -247,7 +288,8 @@ impl Config {
             summary_budget: None,
             endpoint_name: None,
             endpoint_id: None,
-            effort: Effort::High,
+            effort: None,
+            default_efforts: Default::default(),
             max_turns: DEFAULT_MAX_TURNS,
             wake_turns: DEFAULT_WAKE_TURNS,
             cwd: std::env::current_dir().unwrap_or_default(),
@@ -265,6 +307,7 @@ impl Config {
             wake: true,
             tools_only: None,
             tools_without: Vec::new(),
+            answer_within: None,
             unattended: None,
             refuse_tools: false,
             request_guard: None,
@@ -273,6 +316,7 @@ impl Config {
             own_folder: None,
             mcp_servers: Vec::new(),
             calls: None,
+            session_approvals: None,
             shared_mcp: None,
             child_shells: None,
             capture_scope: None,
@@ -303,6 +347,57 @@ impl Config {
             (None, Format::OpenAi | Format::Responses) => "openai",
         }
     }
+
+    /// True when this config targets a Claude model (gateway Anthropic endpoint, Anthropic preset,
+    /// or a Claude model id on another provider).
+    pub fn is_claude_model(&self) -> bool {
+        (self.provider.is_none() && self.format == Format::Anthropic)
+            || self.provider.as_ref().is_some_and(|p| p.id == "anthropic")
+            || is_claude_model_name(&self.model)
+    }
+
+    /// A level written into the model id (`o3-low`), which oi-kit reads as the model's.
+    fn named_effort(&self) -> Option<Effort> {
+        if self.is_claude_model() {
+            return None;
+        }
+        let mut mc = oi_kit_provider_types::model::ModelConfig::new(&self.model);
+        if let Some(choice) = &self.provider
+            && let Some(preset) = crate::providers::find(&choice.id)
+        {
+            if preset.family == crate::providers::Family::Azure {
+                mc.model_name.clone_from(&self.model);
+            }
+            for name in preset.catalogues() {
+                mc = mc.with_canonical_limits(name);
+            }
+        } else {
+            mc = mc.with_canonical_limits(self.catalogue());
+        }
+        mc.thinking_effort().and_then(|te| effort_from_thinking(te, &self.model))
+    }
+
+    /// The level Default stands for on a Claude model over an OpenAI format, on an endpoint of the
+    /// user's own: the gateway runs older models with thinking off when a request names no level,
+    /// and the format has no other way to ask. The advertised one, else `high`.
+    fn needed_effort(&self) -> Option<Effort> {
+        let needed = self.provider.is_none() && self.format != Format::Anthropic && self.is_claude_model();
+        needed.then(|| self.default_efforts.get(&self.model).copied().unwrap_or(Effort::High))
+    }
+
+    /// The level "Default" stands for, to show: the one in the model id, the one that has to be
+    /// sent, else the endpoint's advertised default. `None`: nobody says, and only "Default" is
+    /// shown.
+    pub fn default_effort(&self) -> Option<Effort> {
+        self.named_effort().or_else(|| self.needed_effort()).or_else(|| self.default_efforts.get(&self.model).copied())
+    }
+
+    /// The level an endpoint of the user's own is sent: the explicit choice, else the one in the
+    /// model id. On Default the field is otherwise left out, so the provider applies its own; the
+    /// exception is [`Self::needed_effort`].
+    pub fn effective_effort(&self) -> Option<Effort> {
+        self.effort.or_else(|| self.named_effort()).or_else(|| self.needed_effort())
+    }
 }
 
 #[cfg(test)]
@@ -315,5 +410,42 @@ mod tests {
         let text = format!("{config:?}");
         assert!(!text.contains("sk-live-123"), "{text}");
         assert!(text.contains("<hidden>"));
+    }
+
+    #[test]
+    fn default_effort_is_the_providers_own() {
+        // Claude Code's effortLevel has no say, whatever it is.
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".claude")).unwrap();
+        std::fs::write(tmp.path().join(".claude/settings.json"), r#"{"effortLevel":"medium"}"#).unwrap();
+        let mut claude = Config::new(Format::Anthropic, "http://gw", Secret::default(), "claude-opus-4-7");
+        claude.claude_home = Some(tmp.path().to_path_buf());
+        assert_eq!((claude.default_effort(), claude.effective_effort()), (None, None));
+
+        // An advertised default is shown, and left for the provider to apply.
+        claude.default_efforts.insert("claude-opus-4-7".into(), Effort::High);
+        assert_eq!((claude.default_effort(), claude.effective_effort()), (Some(Effort::High), None));
+        // It is the model's own, not the endpoint's.
+        claude.model = "sonnet".into();
+        assert_eq!(claude.default_effort(), None);
+
+        claude.effort = Some(Effort::Max);
+        assert_eq!(claude.effective_effort(), Some(Effort::Max));
+
+        // Claude on an OpenAI format: a level is sent, as nothing else turns thinking on.
+        for format in [Format::OpenAi, Format::Responses] {
+            let mut chat = Config::new(format, "http://gw", Secret::default(), "sonnet");
+            chat.claude_home = Some(tmp.path().to_path_buf());
+            assert_eq!((chat.default_effort(), chat.effective_effort()), (Some(Effort::High), Some(Effort::High)));
+            chat.default_efforts.insert("sonnet".into(), Effort::Low);
+            assert_eq!((chat.default_effort(), chat.effective_effort()), (Some(Effort::Low), Some(Effort::Low)));
+        }
+
+        let o3_low = Config::new(Format::OpenAi, "http://gw", Secret::default(), "o3-low");
+        assert_eq!((o3_low.default_effort(), o3_low.effective_effort()), (Some(Effort::Low), Some(Effort::Low)));
+        let mut gpt = Config::new(Format::OpenAi, "http://gw", Secret::default(), "gpt-6.2-sol");
+        assert_eq!((gpt.default_effort(), gpt.effective_effort()), (None, None));
+        gpt.default_efforts.insert("gpt-6.2-sol".into(), Effort::Medium);
+        assert_eq!((gpt.default_effort(), gpt.effective_effort()), (Some(Effort::Medium), None));
     }
 }

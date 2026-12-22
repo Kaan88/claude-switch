@@ -293,9 +293,13 @@ fn a_handover_after_an_undo_leaves_out_the_undone_turn() {
     s.stage_undo(&prompt_ids(&s)[1], false).unwrap();
     let file = dir.0.join("native").join("s.jsonl");
     let size = std::fs::metadata(&file).unwrap().len();
-    // The next message confirms the staged undo (the window's rule): what it saves is small.
+    // The next message confirms the staged undo (the window's rule): what it saves is small. The
+    // answer is held meanwhile, or its record is measured with it.
+    let (answer, held) = std::sync::mpsc::channel();
+    model.push(fake::Reply::Gate(held, Box::new(fake::anthropic_turn(&["Gone on."], &[], Tokens::default()))));
     s.try_send("Go on", s.undo_boundary().as_ref()).unwrap();
     assert!(std::fs::metadata(&file).unwrap().len() - size < 512);
+    answer.send(()).unwrap();
     idle(&s, &wake);
     assert!(s.staged().is_none());
     let session = claude_switch_core::sessions::read_transcript(&file).expect("a session");

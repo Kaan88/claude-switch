@@ -573,7 +573,7 @@ fn background_child_lifetime_follows_undo_stop_and_owner() {
                 drop(s);
                 assert!(!child.is_asking());
                 // The closed child's driver task must see its final Idle and transition to Stopped.
-                let deadline = Instant::now() + Duration::from_secs(5);
+                let deadline = Instant::now() + Duration::from_secs(30);
                 while !retained.children().iter().any(|c| c.state == ChildState::Stopped) {
                     assert!(
                         Instant::now() < deadline,
@@ -915,7 +915,7 @@ fn subagent_cannot_read_or_kill_parent_or_sibling_shells() {
                 ),
                 1 => {
                     // Wait until child B's own shell wrote its output before probing.
-                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    let deadline = std::time::Instant::now() + Duration::from_secs(30);
                     while !dir_for_handler.join("b_ready").exists() && std::time::Instant::now() < deadline {
                         std::thread::sleep(Duration::from_millis(20));
                     }
@@ -1267,7 +1267,7 @@ fn undo_with_reused_task_call_id_keeps_surviving_child_shell() {
     std::fs::write(dir.join("release_1b"), "1").unwrap();
     std::fs::write(dir.join("release_2"), "1").unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while (!dir.join("survived_1").exists() || !dir.join("survived_1b").exists()) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(25));
     }

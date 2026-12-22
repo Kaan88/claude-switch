@@ -8,6 +8,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use super::super::capture::Unpoisoned as _;
 use super::super::{capture, capture_budget as budget, capture_space};
 
 #[derive(Clone)]
@@ -74,7 +75,7 @@ impl Archive {
     }
 
     pub(super) fn append(&self, bytes: &[u8]) -> io::Result<()> {
-        let backing = self.0.lock().unwrap();
+        let backing = self.0.held();
         let Backing::Staging(staging) = &*backing else {
             return Err(io::Error::other("background output is read-only"));
         };
@@ -88,11 +89,11 @@ impl Archive {
     }
 
     pub(super) fn kept(&self) -> usize {
-        fs::metadata(self.0.lock().unwrap().path()).map_or(0, |metadata| metadata.len() as usize)
+        fs::metadata(self.0.held().path()).map_or(0, |metadata| metadata.len() as usize)
     }
 
     pub(super) fn range(&self, from: usize, len: usize) -> io::Result<Vec<u8>> {
-        let backing = self.0.lock().unwrap();
+        let backing = self.0.held();
         let mut file = File::open(backing.path())?;
         let n = (file.metadata()?.len() as usize).saturating_sub(from).min(len);
         if n == 0 {
@@ -120,7 +121,7 @@ impl Archive {
     }
 
     pub(super) fn for_transfer(&self) -> Self {
-        match &*self.0.lock().unwrap() {
+        match &*self.0.held() {
             Backing::Published(path) => Self(Arc::new(Mutex::new(Backing::Published(path.clone())))),
             Backing::Staging(_) => self.clone(),
         }
@@ -128,20 +129,20 @@ impl Archive {
 
     #[cfg(test)]
     pub(crate) fn fixture_path(&self) -> PathBuf {
-        self.0.lock().unwrap().path().to_owned()
+        self.0.held().path().to_owned()
     }
     #[cfg(test)]
     pub(crate) fn evict_fixture(&self) -> io::Result<()> {
-        let backing = self.0.lock().unwrap();
+        let backing = self.0.held();
         fs::remove_file(backing.path())
     }
 
     /// False only when eviction already removed the published source.
     pub(crate) fn save(&self, history: &Path, name: &str) -> io::Result<bool> {
         let id = uuid::Uuid::parse_str(name).map_err(io::Error::other)?;
-        let mut backing = self.0.lock().unwrap();
+        let mut backing = self.0.held();
         if let Ok(published) = Self::open(history, name) {
-            *backing = Backing::Published(published.0.lock().unwrap().path().to_owned());
+            *backing = Backing::Published(published.0.held().path().to_owned());
             return Ok(true);
         }
         let root = match &*backing {

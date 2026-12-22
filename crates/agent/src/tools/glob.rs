@@ -5,7 +5,7 @@ use std::time::SystemTime;
 use globset::GlobBuilder;
 use serde_json::{Value, json};
 
-use super::{Context, Handler, Output, shown, string};
+use super::{Context, Handler, Output, SEARCH_LIMIT, Until, shown, string};
 
 pub const MAX_PATHS: usize = 200;
 
@@ -35,7 +35,7 @@ impl Handler for Glob {
     }
 
     fn call(&self, cx: &Context, input: &serde_json::Map<String, Value>) -> Output {
-        self.find(cx, input, None)
+        self.find(cx, input, None, &Until::within(SEARCH_LIMIT))
     }
 
     fn content_approved(
@@ -44,16 +44,18 @@ impl Handler for Glob {
         input: &serde_json::Map<String, Value>,
         approved_target: Option<&std::path::Path>,
     ) -> Result<Vec<rmcp::model::ContentBlock>, String> {
-        self.find(cx, input, approved_target).map(|text| vec![rmcp::model::ContentBlock::text(text)])
+        self.find(cx, input, approved_target, &Until::within(SEARCH_LIMIT))
+            .map(|text| vec![rmcp::model::ContentBlock::text(text)])
     }
 }
 
 impl Glob {
-    fn find(
+    pub(super) fn find(
         &self,
         cx: &Context,
         input: &serde_json::Map<String, Value>,
         approved_target: Option<&std::path::Path>,
+        until: &Until,
     ) -> Output {
         let pattern = string(input, "pattern").ok_or("pattern is required.")?;
         let root = cx.resolve(string(input, "path").unwrap_or("."));
@@ -74,7 +76,13 @@ impl Glob {
         let resolved = crate::path_policy::resolve_path(&cx.cwd, &root);
         let approved = approved_target.is_some_and(|t| crate::path_policy::paths_equal(t, &resolved));
         let walker = if approved { walker_approved(cx, &root) } else { walker_for(cx, &root) };
-        for entry in walker.build().flatten() {
+        let mut cut = false;
+        for entry in walker.build() {
+            if until.over() {
+                cut = true;
+                break;
+            }
+            let Ok(entry) = entry else { continue };
             if !entry.file_type().is_some_and(|t| t.is_file()) {
                 continue;
             }
@@ -85,8 +93,9 @@ impl Glob {
                 found.push((modified, entry.into_path()));
             }
         }
+        let whole = |text: String| Ok(if cut { until.incomplete(text) } else { text });
         if found.is_empty() {
-            return Ok("No files found.".into());
+            return whole("No files found.".into());
         }
         found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         let total = found.len();
@@ -94,7 +103,7 @@ impl Glob {
         if total > MAX_PATHS {
             out.push(format!("[{} more files not shown: narrow the pattern or the path.]", total - MAX_PATHS));
         }
-        Ok(out.join("\n"))
+        whole(out.join("\n"))
     }
 }
 

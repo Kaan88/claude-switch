@@ -11,6 +11,7 @@ pub const NAME: &str = "WebFetch";
 /// The most read of a page, and the most of its text given to the model.
 const MAX_BYTES: usize = 5 * 1024 * 1024;
 const MAX_CHARS: usize = 100_000;
+const MAX_REDIRECTS: usize = 10;
 const LIMIT: Duration = Duration::from_secs(30);
 
 pub struct WebFetch;
@@ -48,16 +49,58 @@ impl Handler for WebFetch {
     }
 }
 
+fn same_fetch_host(a: &url::Url, b: &url::Url) -> bool {
+    match (a.host(), b.host()) {
+        (Some(url::Host::Domain(da)), Some(url::Host::Domain(db))) => {
+            da.trim_end_matches('.').eq_ignore_ascii_case(db.trim_end_matches('.'))
+        }
+        (Some(url::Host::Ipv4(ia)), Some(url::Host::Ipv4(ib))) => ia == ib,
+        (Some(url::Host::Ipv6(ia)), Some(url::Host::Ipv6(ib))) => ia == ib,
+        _ => false,
+    }
+}
+
 fn fetch(url: url::Url) -> Output {
     crate::runtime::install_crypto();
     let client = reqwest::Client::builder()
         .timeout(LIMIT)
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!("claude-switch/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| e.to_string())?;
     crate::runtime::get().block_on(async {
-        let mut response =
-            client.get(url.clone()).send().await.map_err(|e| format!("{url} could not be fetched: {e}"))?;
+        let mut current = url.clone();
+        let mut hops = 0usize;
+        let mut response = loop {
+            let resp =
+                client.get(current.clone()).send().await.map_err(|e| format!("{current} could not be fetched: {e}"))?;
+            if resp.status().is_redirection()
+                && let Some(location) = resp.headers().get(reqwest::header::LOCATION)
+            {
+                let loc =
+                    location.to_str().map_err(|_| format!("{current} redirected to an unreadable address."))?.trim();
+                let next =
+                    current.join(loc).map_err(|_| format!("{current} redirected to an invalid address: {loc}"))?;
+                if !matches!(next.scheme(), "http" | "https") {
+                    return Err(format!(
+                        "{current} redirected to a non-http(s) address ({next}); it was not followed."
+                    ));
+                }
+                if !same_fetch_host(&current, &next) {
+                    return Ok(format!(
+                        "{current} redirected to {next} on another host. Call WebFetch with {next} if you want to \
+                         fetch it; another host requires approval."
+                    ));
+                }
+                hops += 1;
+                if hops > MAX_REDIRECTS {
+                    return Err(format!("{url} redirected too many times."));
+                }
+                current = next;
+                continue;
+            }
+            break resp;
+        };
         let status = response.status();
         let kind = response
             .headers()
@@ -69,10 +112,10 @@ fn fetch(url: url::Url) -> Output {
             || kind.starts_with("text/")
             || ["json", "xml", "javascript", "yaml", "toml"].iter().any(|t| kind.contains(t));
         if !textual {
-            return Err(format!("{url} is not text ({kind}); it was not read."));
+            return Err(format!("{current} is not text ({kind}); it was not read."));
         }
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|e| format!("{url} broke off: {e}"))? {
+        while let Some(chunk) = response.chunk().await.map_err(|e| format!("{current} broke off: {e}"))? {
             body.extend_from_slice(&chunk);
             if body.len() > MAX_BYTES {
                 body.truncate(MAX_BYTES);
@@ -87,7 +130,7 @@ fn fetch(url: url::Url) -> Output {
             text = text.chars().take(MAX_CHARS).collect();
             text.push_str(&format!("\n\n[Cut: {MAX_CHARS} of {full} characters shown.]"));
         }
-        let final_url = response.url().clone();
+        let final_url = current;
         let mut head = format!("{final_url}");
         if final_url != url {
             head.push_str(&format!(" (from {url})"));

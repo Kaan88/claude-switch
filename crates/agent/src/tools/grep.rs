@@ -6,7 +6,7 @@ use grep_searcher::sinks::UTF8;
 use grep_searcher::{BinaryDetection, SearcherBuilder};
 use serde_json::{Value, json};
 
-use super::{Context, Handler, Output, cap, flag, number, shown, string};
+use super::{Context, Handler, Output, SEARCH_LIMIT, Until, cap, flag, number, shown, string};
 
 pub const MAX_OUTPUT: usize = 30_000;
 
@@ -43,7 +43,7 @@ impl Handler for Grep {
     }
 
     fn call(&self, cx: &Context, input: &serde_json::Map<String, Value>) -> Output {
-        self.search(cx, input, None)
+        self.search(cx, input, None, &Until::within(SEARCH_LIMIT))
     }
 
     fn content_approved(
@@ -52,16 +52,35 @@ impl Handler for Grep {
         input: &serde_json::Map<String, Value>,
         approved_target: Option<&std::path::Path>,
     ) -> Result<Vec<rmcp::model::ContentBlock>, String> {
-        self.search(cx, input, approved_target).map(|text| vec![rmcp::model::ContentBlock::text(text)])
+        self.search(cx, input, approved_target, &Until::within(SEARCH_LIMIT))
+            .map(|text| vec![rmcp::model::ContentBlock::text(text)])
+    }
+}
+
+/// A file that reads as over once the search is: one may be larger than the time left.
+struct Reading<'a> {
+    file: std::fs::File,
+    until: &'a Until,
+    cut: &'a mut bool,
+}
+
+impl std::io::Read for Reading<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.until.over() {
+            *self.cut = true;
+            return Ok(0);
+        }
+        self.file.read(buf)
     }
 }
 
 impl Grep {
-    fn search(
+    pub(super) fn search(
         &self,
         cx: &Context,
         input: &serde_json::Map<String, Value>,
         approved_target: Option<&std::path::Path>,
+        until: &Until,
     ) -> Output {
         let pattern = string(input, "pattern").ok_or("pattern is required.")?;
         let raw = string(input, "path").unwrap_or(".");
@@ -125,10 +144,16 @@ impl Grep {
         let walker =
             if approved { super::glob::walker_approved(cx, &root) } else { super::glob::walker_for(cx, &root) };
         let skip_dotenv = !approved && root.is_dir();
-        for entry in walker.build().flatten() {
+        let mut cut = false;
+        for entry in walker.build() {
             if full(&entries, size) {
                 break;
             }
+            if until.over() {
+                cut = true;
+                break;
+            }
+            let Ok(entry) = entry else { continue };
             if !entry.file_type().is_some_and(|t| t.is_file()) {
                 continue;
             }
@@ -148,9 +173,10 @@ impl Grep {
             }
             let mut lines: Vec<String> = Vec::new();
             let mut count = 0usize;
-            let result = searcher.search_path(
+            let Ok(file) = std::fs::File::open(path) else { continue };
+            let result = searcher.search_reader(
                 &matcher,
-                path,
+                Reading { file, until, cut: &mut cut },
                 UTF8(|line_no, line| {
                     count += 1;
                     if mode == "content" {
@@ -190,13 +216,14 @@ impl Grep {
                 }
             }
         }
+        let whole = |text: String| Ok(if cut { until.incomplete(text) } else { text });
         if entries.is_empty() {
-            return Ok("No matches found.".into());
+            return whole("No matches found.".into());
         }
         let mut out = entries.join("\n");
         if limit.is_some_and(|l| entries.len() >= l) {
             out.push_str(&format!("\n[First {} entries shown (head_limit).]", entries.len()));
         }
-        Ok(cap(out, MAX_OUTPUT))
+        whole(cap(out, MAX_OUTPUT))
     }
 }

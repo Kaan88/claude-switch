@@ -4,8 +4,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -14,6 +14,7 @@ use oi_kit_agent::tool::ToolProvider;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, ErrorData, JsonObject, Tool};
 use serde_json::Value;
 
+use crate::panics::{Held as _, Mutex};
 use crate::store::Loaded;
 
 pub mod bash;
@@ -69,8 +70,10 @@ pub struct Context {
     session_id: String,
     /// True when this tool context belongs to a subagent; restricts shell access to own entries.
     child: bool,
-    pub(crate) bash_approvals: Option<Arc<Mutex<crate::bash_approval::Approvals>>>,
+    pub(crate) bash_approvals: Option<Arc<std::sync::Mutex<crate::bash_approval::Approvals>>>,
     pub(crate) bash_rules: Option<crate::rules::SharedRules>,
+    /// The session's MCP servers and their fingerprints, as the approval step has them.
+    pub(crate) servers: Vec<(String, String)>,
     /// Write and Edit calls a rule let run unasked, by call id: checked again just before they
     /// write, since a link made after the decision could lead out of the folder.
     folder_calls: Arc<Mutex<std::collections::HashSet<String>>>,
@@ -156,6 +159,7 @@ impl Context {
             child: false,
             bash_approvals: None,
             bash_rules: None,
+            servers: Vec::new(),
             folder_calls: Arc::default(),
             approved_reads: Arc::default(),
             private: Vec::new(),
@@ -187,7 +191,7 @@ impl Context {
     /// Records a sandbox refusal for `(cwd, command)` in the current turn; returns `true` if
     /// an equivalent refusal was already recorded.
     pub(crate) fn record_sandbox_refusal(&self, cwd: &Path, command: &str) -> bool {
-        self.bash_approvals.as_ref().is_some_and(|a| a.lock().unwrap().record_refusal(cwd, command))
+        self.bash_approvals.as_ref().is_some_and(|a| a.held().record_refusal(cwd, command))
     }
 
     pub(crate) fn with_child_shells(
@@ -270,6 +274,20 @@ impl Context {
         [real.as_path(), canon.as_path(), path].iter().any(|p| barred(&self.private, &self.readable, p))
     }
 
+    /// Why a file tool may not touch Switch's settings folder, which holds its keys, whatever the
+    /// mode or the user's answer; `None` for every other call.
+    pub(crate) fn refuses_own_folder(&self, name: &str, input: Option<&JsonObject>) -> Option<String> {
+        let raw = match name {
+            "Read" | "Write" | "Edit" => string(input?, "file_path")?,
+            "Grep" | "Glob" => input.and_then(|i| string(i, "path")).unwrap_or("."),
+            _ => return None,
+        };
+        let path = self.resolve(raw);
+        self.is_settings_private(&path).then(|| {
+            format!("{} is in Claude Switch's settings folder, which holds its keys; no tool touches it.", shown(&path))
+        })
+    }
+
     /// Returns the short label when `path` (or a `~`-expanded form) falls in a default private
     /// location (`~/.ssh`, `~/.aws`, `~/.gnupg`, browser profiles), excluding `self.readable`.
     pub fn private_location_label(&self, path: &Path) -> Option<&'static str> {
@@ -286,8 +304,15 @@ impl Context {
         self.is_settings_private(path) || self.private_location_label(path).is_some()
     }
 
-    pub(crate) fn require_bash_approval(mut self) -> Self {
-        self.bash_approvals = Some(Arc::default());
+    #[cfg(test)]
+    pub(crate) fn require_bash_approval(self) -> Self {
+        self.with_session_approvals(Arc::default())
+    }
+
+    /// Commands need an approval, and `session` holds the ones for the whole session.
+    pub(crate) fn with_session_approvals(mut self, session: crate::bash_approval::SessionApprovals) -> Self {
+        let approvals = crate::bash_approval::Approvals { session, ..Default::default() };
+        self.bash_approvals = Some(Arc::new(std::sync::Mutex::new(approvals)));
         self
     }
 
@@ -301,7 +326,7 @@ impl Context {
         };
         // B7: clone snapshot and drop shared rules lock before running execution_checked.
         let rules_snapshot = self.bash_rules.as_ref().map(|rules| (rules.read().unwrap().clone(), rules.revision()));
-        let ready = approvals.lock().unwrap().ready.remove(request_id).ok_or("This command needs a fresh approval.")?;
+        let ready = approvals.held().ready.remove(request_id).ok_or("This command needs a fresh approval.")?;
         let (scope, by_rule) = match ready {
             crate::bash_approval::Ready::ByAnswer(scope) => (scope, false),
             crate::bash_approval::Ready::ByRule(scope) => (scope, true),
@@ -347,8 +372,41 @@ impl Context {
     }
 
     /// Removes and returns whether `request_id` was authorized by a rule (rather than explicit user approval).
-    pub(crate) fn take_rule_write(&self, request_id: &str) -> bool {
+    pub(crate) fn take_rule_call(&self, request_id: &str) -> bool {
         self.folder_calls.lock().unwrap().remove(request_id)
+    }
+
+    /// The checks of a call just before it is made. They look at the disk.
+    fn recheck(&self, name: &str, input: Option<&JsonObject>, by_rule: bool) -> std::result::Result<(), String> {
+        // Also a call approved on a card, as one from an older Switch.
+        if !self.unattended
+            && let Some(why) = self.refuses_own_folder(name, input)
+        {
+            return Err(why);
+        }
+        if !by_rule {
+            return Ok(());
+        }
+        if matches!(name, "Write" | "Edit") {
+            let raw = input.and_then(|input| string(input, "file_path")).unwrap_or_default();
+            // Where the path leads first: its message says more than a changed setting's.
+            self.check_write_boundary(true, raw, &self.resolve(raw))?;
+        }
+        self.recheck_rule_call(name, input)
+    }
+
+    /// Whether the rules, as they are now, still let a call run that they allowed before: the tab
+    /// may have left Open mode, or a rule may be gone, while the call waited for its turn.
+    fn recheck_rule_call(&self, name: &str, input: Option<&JsonObject>) -> std::result::Result<(), String> {
+        let Some(rules) = self.bash_rules.as_ref().map(|rules| rules.read().unwrap().clone()) else { return Ok(()) };
+        let input = Value::Object(input.cloned().unwrap_or_default());
+        let servers = self.servers.iter().map(|(s, fp)| (s.as_str(), fp.as_str()));
+        if rules.allows_call(&self.cwd, name, &input, servers) {
+            return Ok(());
+        }
+        Err("Settings changed before this call started and it now needs the user's approval; make the call again to \
+             ask for it."
+            .into())
     }
 
     /// Revalidates a rule-authorized Write or Edit target right at the actual filesystem boundary,
@@ -357,15 +415,22 @@ impl Context {
         if !rule_authorized {
             return Ok(String::new());
         }
-        let (allowed_folders, allow_temp) = self
-            .bash_rules
-            .as_ref()
-            .map(|r| {
-                let g = r.read().unwrap();
-                (g.allowed_folders.clone(), g.all_tools || g.auto)
-            })
-            .unwrap_or_default();
+        let rules = self.bash_rules.as_ref().map(|r| r.read().unwrap().clone()).unwrap_or_default();
         let env = crate::path_policy::EnvView::process();
+        if rules.open {
+            let input = serde_json::json!({"file_path": raw_path});
+            return match rules.ask_reason_with_env(
+                &self.cwd,
+                crate::command_safety::Shell::here(),
+                "Write",
+                &input,
+                &env,
+            ) {
+                Some(why) => Err(format!("{raw_path} was not written without the user's approval: {why}")),
+                None => Ok(String::new()),
+            };
+        }
+        let (allowed_folders, allow_temp) = (rules.allowed_folders, rules.all_tools || rules.auto);
         let expanded = crate::path_policy::resolve_tool_path(&self.cwd, raw_path, &env);
         let expanded_str = expanded.to_string_lossy();
         if crate::path_policy::match_private_str(&self.cwd, &expanded_str, &self.private, &[], &env).is_some() {
@@ -374,8 +439,9 @@ impl Context {
             ));
         }
         let temps = if allow_temp { crate::path_policy::temp_roots(&env) } else { Vec::new() };
+        let valid_allowed = crate::path_policy::filter_valid_allowed_folders(&allowed_folders, &self.private, &env);
         let Some((root, rel)) =
-            crate::path_policy::inside_allowed_with_temps(&self.cwd, &allowed_folders, &temps, &expanded_str)
+            crate::path_policy::inside_allowed_with_temps(&self.cwd, &valid_allowed, &temps, &expanded_str)
         else {
             return Err(format!(
                 "{raw_path} now leads outside the working folder (a link changed after it was allowed), so it was \
@@ -388,6 +454,9 @@ impl Context {
             return Err(format!(
                 "{raw_path} now leads to a protected file (a link changed after it was allowed), so it was not written."
             ));
+        }
+        if crate::path_policy::is_dotenv_in_approved(&self.cwd, &valid_allowed, &root, &expanded) {
+            return Err(format!("{raw_path} is a .env file and cannot be written without the user's approval."));
         }
         if let Ok(meta) = std::fs::symlink_metadata(resolved_path)
             && meta.file_type().is_symlink()
@@ -450,6 +519,43 @@ impl Context {
     }
 }
 
+/// How long Grep and Glob search before they give what they have.
+pub(crate) const SEARCH_LIMIT: Duration = Duration::from_secs(120);
+
+/// When a search ends although it is not through: its time is over, or the turn was stopped.
+pub(crate) struct Until {
+    at: Instant,
+    limit: Duration,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+impl Until {
+    pub(crate) fn stopped_by(cancel: tokio_util::sync::CancellationToken) -> Until {
+        Until { cancel, ..Until::within(SEARCH_LIMIT) }
+    }
+
+    pub(crate) fn within(limit: Duration) -> Until {
+        Until { at: Instant::now() + limit, limit, cancel: Default::default() }
+    }
+
+    pub(crate) fn over(&self) -> bool {
+        self.cancel.is_cancelled() || Instant::now() >= self.at
+    }
+
+    /// `text`, the result so far, with a note that it is not all.
+    pub(crate) fn incomplete(&self, text: String) -> String {
+        let why = if self.cancel.is_cancelled() {
+            "it was stopped".to_owned()
+        } else {
+            format!("its {} seconds were over", self.limit.as_secs())
+        };
+        format!(
+            "{text}\n\n[The search is incomplete: {why} before every file was looked at. Narrow the path or the \
+             pattern to search the rest.]"
+        )
+    }
+}
+
 /// One tool: its definition and what a call does. Calls that block run on the blocking pool.
 pub trait Handler: Send + Sync {
     fn name(&self) -> &'static str;
@@ -484,7 +590,7 @@ pub struct Tools {
     skills: Vec<crate::skills::SkillFile>,
     subagents: Option<Arc<crate::subagents::Subagents>>,
     /// Every key the session used, shared with it: what SessionHistory returns hides them.
-    history_redactor: Arc<Mutex<crate::redact::Redactor>>,
+    history_redactor: Arc<std::sync::Mutex<crate::redact::Redactor>>,
     handlers: Vec<Arc<dyn Handler>>,
     /// Whether Bash is offered, and the variables its commands run without.
     shell: Option<Vec<String>>,
@@ -505,8 +611,10 @@ impl Tools {
             .collect();
         if shell.is_some() {
             let Value::Object(schema) = bash::schema(cx.wake) else { unreachable!() };
-            definitions
-                .insert(3.min(definitions.len()), Tool::new(bash::NAME, bash::description(cx.wake), Arc::new(schema)));
+            definitions.insert(
+                3.min(definitions.len()),
+                Tool::new(bash::NAME, bash::description(cx.wake, !cx.unattended), Arc::new(schema)),
+            );
         }
         Tools {
             cx,
@@ -548,7 +656,7 @@ impl Tools {
         )
     }
 
-    pub(crate) fn with_history(mut self, used: Arc<Mutex<crate::redact::Redactor>>) -> Self {
+    pub(crate) fn with_history(mut self, used: Arc<std::sync::Mutex<crate::redact::Redactor>>) -> Self {
         self.history_redactor = used;
         let Value::Object(schema) = recall::schema() else { unreachable!() };
         self.definitions.push(Tool::new(recall::NAME, recall::DESCRIPTION, Arc::new(schema)));
@@ -652,6 +760,7 @@ impl ToolProvider<Loaded> for Tools {
         Ok(all)
     }
 
+    /// The call's result, an error one when the tool panics: the turn goes on with it.
     async fn call(
         &self,
         session: &Loaded,
@@ -659,6 +768,31 @@ impl ToolProvider<Loaded> for Tools {
         call: CallToolRequestParams,
         emit: &Emitter,
     ) -> std::result::Result<CallToolResult, ErrorData> {
+        crate::panics::caught(self.run_call(session, request_id, call, emit)).await.unwrap_or_else(|fault| {
+            Ok(CallToolResult::error(vec![ContentBlock::text(fault.told(crate::panics::CALL))]))
+        })
+    }
+}
+
+impl Tools {
+    async fn run_call(
+        &self,
+        session: &Loaded,
+        request_id: &str,
+        call: CallToolRequestParams,
+        emit: &Emitter,
+    ) -> std::result::Result<CallToolResult, ErrorData> {
+        crate::panics::point(self.cx.session_id(), "tool");
+        let by_rule = call.name != bash::NAME && self.cx.take_rule_call(request_id);
+        let writes = matches!(call.name.as_ref(), "Write" | "Edit");
+        let rule_write = by_rule && writes;
+        if by_rule || matches!(call.name.as_ref(), "Read" | "Grep" | "Glob" | "Write" | "Edit") {
+            let (cx, name, input) = (self.cx.clone(), call.name.to_string(), call.arguments.clone());
+            let checked = crate::runtime::on_disk(move || cx.recheck(&name, input.as_ref(), by_rule)).await;
+            if let Err(why) = checked.and_then(|checked| checked) {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(why)]));
+            }
+        }
         if call.name == recall::NAME && self.definitions.iter().any(|t| t.name == recall::NAME) {
             use oi_kit_agent::machine::MachineSession as _;
             let input = call.arguments.unwrap_or_default();
@@ -667,7 +801,7 @@ impl ToolProvider<Loaded> for Tools {
             return Ok(
                 match source
                     .ok_or_else(|| "No such Task in this session.".to_owned())
-                    .and_then(|c| recall::read(c, &input, &self.history_redactor.lock().unwrap()))
+                    .and_then(|c| recall::read(c, &input, &self.history_redactor.held()))
                 {
                     Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
                     Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
@@ -678,6 +812,11 @@ impl ToolProvider<Loaded> for Tools {
             && let Some(env_remove) = &self.shell
         {
             let input = call.arguments.unwrap_or_default();
+            // Whether the folder answers at all, asked where Stop is heard.
+            let cwd = self.cx.cwd.clone();
+            if let Err(why) = crate::runtime::on_disk(move || drop(cwd.canonicalize())).await {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(why)]));
+            }
             return Ok(
                 match bash::run_in_step(
                     &self.cx,
@@ -702,7 +841,7 @@ impl ToolProvider<Loaded> for Tools {
         }
         if call.name == crate::skills::NAME && !self.skills.is_empty() {
             let input = call.arguments.unwrap_or_default();
-            return Ok(match crate::skills::run(&self.cx, &self.skills, &input) {
+            return Ok(match shells::off_runtime(|| crate::skills::run(&self.cx, &self.skills, &input)) {
                 Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
                 Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
             });
@@ -719,7 +858,7 @@ impl ToolProvider<Loaded> for Tools {
                 },
             );
         }
-        if call.name == "Write" || call.name == "Edit" {
+        if writes {
             // The prompt whose turn this is: undo files the change under it.
             use oi_kit_agent::machine::MachineSession as _;
             self.cx.set_anchor(last_prompt(session.conversation()));
@@ -729,16 +868,10 @@ impl ToolProvider<Loaded> for Tools {
         };
         let cx = self.cx.clone();
         let input = call.arguments.unwrap_or_default();
-        let rule_write = (call.name == "Write" || call.name == "Edit") && cx.take_rule_write(request_id);
-        if rule_write {
-            let raw = string(&input, "file_path").unwrap_or_default();
-            let resolved = cx.resolve(raw);
-            if let Err(why) = cx.check_write_boundary(true, raw, &resolved) {
-                return Ok(CallToolResult::error(vec![ContentBlock::text(why)]));
-            }
-        }
         if call.name == "BashOutput" {
-            let result = shells::BashOutput::read(&cx, &input, request_id, &mut session.reads());
+            // It may wait for a busy capture or the output cache.
+            let result =
+                shells::off_runtime(|| shells::BashOutput::read(&cx, &input, request_id, &mut session.reads()));
             return Ok(match result {
                 Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
                 Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
@@ -746,15 +879,16 @@ impl ToolProvider<Loaded> for Tools {
         }
         let killed = if call.name == "KillShell" { string(&input, "shell_id").map(str::to_owned) } else { None };
         let tool_name = call.name.to_string();
-        let edit = matches!(tool_name.as_str(), "Write" | "Edit");
+        let search = matches!(tool_name.as_str(), "Grep" | "Glob");
         let approved_target = if matches!(tool_name.as_str(), "Read" | "Grep" | "Glob") {
             cx.take_approved_read(request_id)
         } else {
             None
         };
         let cancel = emit.cancel_token().clone();
-        let output = tokio::task::spawn_blocking(move || {
-            let _edit = if edit { cx.undo.as_ref().map(|undo| undo.edits.lock().unwrap()) } else { None };
+        let work = move || {
+            let _edit = if writes { cx.undo.as_ref().map(|undo| undo.edits.lock().unwrap()) } else { None };
+            crate::panics::point(cx.session_id(), "file tool");
             if cancel.is_cancelled() {
                 return Err("The tool was stopped before it ran.".into());
             }
@@ -763,11 +897,30 @@ impl ToolProvider<Loaded> for Tools {
                     write::Write::call_checked(&cx, &input, rule_write).map(|text| vec![ContentBlock::text(text)])
                 }
                 "Edit" => edit::Edit::call_checked(&cx, &input, rule_write).map(|text| vec![ContentBlock::text(text)]),
+                "Grep" => grep::Grep
+                    .search(&cx, &input, approved_target.as_deref(), &Until::stopped_by(cancel))
+                    .map(|text| vec![ContentBlock::text(text)]),
+                "Glob" => glob::Glob
+                    .find(&cx, &input, approved_target.as_deref(), &Until::stopped_by(cancel))
+                    .map(|text| vec![ContentBlock::text(text)]),
                 _ => handler.content_approved(&cx, &input, approved_target.as_deref()),
             }
-        })
-        .await
-        .unwrap_or_else(|e| Err(format!("The tool failed: {e}")));
+        };
+        let work = tokio::task::spawn_blocking(move || {
+            crate::panics::caught_now(work).unwrap_or_else(|fault| Err(fault.told(crate::panics::CALL)))
+        });
+        let output = if search {
+            // Its own limit gives what it found; this one is for a folder that does not answer it.
+            match tokio::time::timeout(SEARCH_LIMIT + Duration::from_secs(15), work).await {
+                Ok(output) => output,
+                Err(_) => Ok(Err("The search stopped: a disk or network folder in it does not answer. Search a \
+                                  narrower path."
+                    .into())),
+            }
+        } else {
+            work.await
+        };
+        let output = output.unwrap_or_else(|_| Err(crate::panics::CALL.into()));
         if let Some(id) = killed
             && output.is_ok()
         {
@@ -851,5 +1004,50 @@ mod sandbox_tests {
             .ready
             .insert("unavailable".into(), crate::bash_approval::Ready::ByAnswer(scope));
         assert!(cx.bash_execution("unavailable", input.as_object().unwrap()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod description_tests {
+    /// Said conditionally, for the text is the same in every permission mode; and not at all where
+    /// nobody can approve anything.
+    #[test]
+    fn plain_commands_are_asked_for_only_where_somebody_can_approve_them() {
+        for wake in [false, true] {
+            let attended = super::bash::description(wake, true);
+            assert!(attended.contains("Where commands need approval, plain commands joined by ;"), "{attended}");
+            assert!(!super::bash::description(wake, false).contains("approv"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    /// A search that ran out of time or was stopped gives what it has and says that it is not all.
+    #[test]
+    fn a_search_that_ends_early_says_that_it_is_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..50 {
+            std::fs::write(dir.path().join(format!("{i}.txt")), "needle\n").unwrap();
+        }
+        let cx = Context::new(dir.path().to_path_buf());
+        let grep = |until: &Until| {
+            grep::Grep.search(&cx, serde_json::json!({"pattern": "needle"}).as_object().unwrap(), None, until)
+        };
+        let glob = |until: &Until| {
+            glob::Glob.find(&cx, serde_json::json!({"pattern": "*.txt"}).as_object().unwrap(), None, until)
+        };
+        for search in [&grep as &dyn Fn(&Until) -> Output, &glob] {
+            let whole = search(&Until::within(SEARCH_LIMIT)).unwrap();
+            assert_eq!(whole.lines().count(), 50);
+            assert!(!whole.contains("incomplete"));
+            let late = search(&Until::within(Duration::ZERO)).unwrap();
+            assert!(late.contains("The search is incomplete: its 0 seconds were over"), "{late}");
+            let stopped = Until::within(SEARCH_LIMIT);
+            stopped.cancel.cancel();
+            assert!(search(&stopped).unwrap().contains("incomplete: it was stopped"));
+        }
     }
 }

@@ -4,6 +4,7 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use super::request::Capture;
+use crate::panics::Held as _;
 use claude_switch_core::compact::{Handover, excerpt, own_summary};
 use oi_kit_provider_types::conversation::message::{Message, MessageContent};
 use oi_kit_provider_types::conversation::{Conversation, merge_consecutive_messages_for_request};
@@ -90,7 +91,7 @@ impl Snapshot {
     fn redactor(&self) -> Redactor {
         let mut redact = self.redact.clone();
         if let Some(capture) = &self.capture {
-            redact.also(&capture.used.lock().unwrap());
+            redact.also(&capture.used.held());
         }
         redact
     }
@@ -216,6 +217,14 @@ Focus for this summary: {focus}"
                     return Err(ProviderError::RequestFailed("Stopped.".into()));
                 }
 
+                // Without the history it is no part of the conversation: named as one, the gateway would
+                // refuse it while the conversation's process waits for tool results.
+                let apart =
+                    (messages.is_empty() && writer.provider.is_none() && writer.format != crate::Format::Responses)
+                        .then(|| crate::provider::build(writer))
+                        .transpose()
+                        .map_err(|_| ProviderError::RequestFailed("Could not prepare the summary request.".into()))?;
+                let client = apart.as_ref().unwrap_or(&capture.client);
                 let mut messages = clean(&redact, messages)?;
                 let system = redact.text(system);
                 let tools = clean(&redact, tools)?;
@@ -239,7 +248,7 @@ Focus for this summary: {focus}"
                     }
                     self.public.check_request().map_err(ProviderError::RequestFailed)?;
                     let answer = crate::runtime::get().block_on(async {
-                        let complete = capture.client.provider.complete(&model, &system, &messages, &tools);
+                        let complete = client.provider.complete(&model, &system, &messages, &tools);
                         let (reply, usage) = if let Some(cancel) = &writer.summary_cancel {
                             tokio::select! {
                                 biased;
@@ -383,7 +392,8 @@ fn parts(history: &[Message], redact: &Redactor, budget: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut part = String::new();
     for m in history {
-        if m.error_kind().is_some() || crate::news::is_news(m) {
+        let go_on = !m.is_user_visible() && m.as_concat_text() == super::GO_ON;
+        if m.error_kind().is_some() || crate::news::is_news(m) || go_on {
             continue;
         }
         for block in m.agent_visible_content().content {

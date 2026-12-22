@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
+use claude_switch_core::Session;
 use claude_switch_core::compact::{Handover, HardPoint, PART_CHARS, Preferences};
+
+use crate::panics::Held as _;
 use oi_kit_agent::inference::InferenceRunner;
 use oi_kit_agent::operation::{
     ConversationEffect, Emitter, Inference, InferenceInput, Operation, OperationResult, applied,
@@ -159,10 +162,34 @@ pub(crate) struct Progress {
     writing: AtomicBool,
     scanned: AtomicU64,
     closed: AtomicBool,
-    pending: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    pending: crate::panics::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// The next reads of the transcript that fail as one beside an append does, for tests.
+    #[cfg(any(test, feature = "fake"))]
+    pub lost_reads: std::sync::atomic::AtomicUsize,
 }
 
 impl Progress {
+    /// The transcript, read beside a turn that appends to it. A read during an append is refused,
+    /// and one model call makes several within milliseconds, so the waits grow. They stay short:
+    /// the end of the turn waits for this.
+    fn transcript(&self, file: &std::path::Path, stopped: impl Fn() -> bool) -> Option<Session> {
+        for wait in [0, 10, 20, 40, 80, 160] {
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+            if stopped() {
+                return None;
+            }
+            #[cfg(any(test, feature = "fake"))]
+            if let Some(left) = self.lost_reads.load(Ordering::SeqCst).checked_sub(1) {
+                self.lost_reads.store(left, Ordering::SeqCst);
+                continue;
+            }
+            if let Some(session) = claude_switch_core::sessions::read_transcript(file) {
+                return Some(session);
+            }
+        }
+        None
+    }
+
     pub async fn finish(&self, cancel: &CancellationToken) {
         let task = self.pending.lock().unwrap().take();
         if let Some(task) = task {
@@ -172,6 +199,18 @@ impl Progress {
 
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
+    }
+}
+
+/// Held while a part is written. A writer that panics is not started again.
+struct Writing(Arc<Progress>);
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.scanned.store(u64::MAX, Ordering::Relaxed);
+        }
+        self.0.writing.store(false, Ordering::Release);
     }
 }
 
@@ -191,7 +230,7 @@ pub(crate) struct Running {
     pub policy: Policy,
     /// Every key the session used, shared with it (`session::keys`).
     pub used: Arc<std::sync::Mutex<Redactor>>,
-    pub usage: Arc<AtomicU64>,
+    pub usage: Arc<super::Meter>,
     pub cancel: CancellationToken,
     pub retried: AtomicBool,
     pub budget: Arc<crate::session::Budget>,
@@ -208,20 +247,18 @@ impl Running {
 
     /// Every key the session used so far.
     fn redactor(&self) -> Redactor {
-        self.used.lock().unwrap().clone()
+        self.used.held().clone()
     }
 
     fn evidence(data: Handover, config: &Config, used: Arc<std::sync::Mutex<Redactor>>, background: bool) -> Handover {
         let budget = config.summary_budget.clone().expect("running writer");
         let cancel = config.summary_cancel.clone().expect("running writer");
-        data.native(true).with_parts(background, move |s| used.lock().unwrap().text(s).into_owned()).before_request(
-            move || {
-                if cancel.is_cancelled() {
-                    return Err("Stopped.".into());
-                }
-                if background { budget.background_call() } else { Ok(()) }
-            },
-        )
+        data.native(true).with_parts(background, move |s| used.held().text(s).into_owned()).before_request(move || {
+            if cancel.is_cancelled() {
+                return Err("Stopped.".into());
+            }
+            if background { budget.background_call() } else { Ok(()) }
+        })
     }
 
     // Check only after substantial growth. Reading, filtering, consent,
@@ -242,7 +279,7 @@ impl Running {
         {
             return;
         }
-        self.progress.scanned.store(size, Ordering::Relaxed);
+        let before = self.progress.scanned.swap(size, Ordering::Relaxed);
         let Ok((config, capture)) = self.writer_config() else {
             self.progress.writing.store(false, Ordering::Release);
             return;
@@ -254,12 +291,14 @@ impl Running {
         let source =
             Snapshot::new(&config, conversation.clone(), Some(capture), self.redactor()).track(self.current.clone());
         let task = tokio::task::spawn_blocking(move || {
+            let _writing = Writing(progress.clone());
             let stopped = || cancel.is_cancelled() || progress.closed.load(Ordering::Acquire) || budget.suspended();
-            // Dispatch appends a native-budget record beside this background read.
-            // A snapshot that straddles the append is rejected. Read it once more.
-            let snapshot = || (!stopped()).then(|| claude_switch_core::sessions::read_transcript(&file)).flatten();
-            if let Some(session) = snapshot().or_else(snapshot)
-                && let Ok(data) = Handover::read_for_compaction(session, "native".into(), stopped)
+            let Some(session) = progress.transcript(&file, stopped) else {
+                // Nothing was read: the next inference tries again without further growth.
+                progress.scanned.store(before, Ordering::Relaxed);
+                return;
+            };
+            if let Ok(data) = Handover::read_for_compaction(session, "native".into(), stopped)
                 && !stopped()
             {
                 let data = Self::evidence(data, &config, used, true);
@@ -272,7 +311,6 @@ impl Running {
                     progress.scanned.store(if deferred { 0 } else { u64::MAX }, Ordering::Relaxed);
                 }
             }
-            progress.writing.store(false, Ordering::Release);
         });
         *self.progress.pending.lock().unwrap() = Some(task);
     }
@@ -305,7 +343,7 @@ impl Running {
                 Ok(Ok(summary)) if !summary.text.trim().is_empty() => {
                     let note = super::marker(conversation, &summary, &self.config);
                     self.check_point.store(point, Ordering::Release);
-                    self.usage.store(0, Ordering::Relaxed);
+                    self.usage.reset();
                     return applied([Effect::from(note)]);
                 }
                 Ok(Err(why)) if why.contains(PART_FAILED) || why.contains(TOO_LARGE) => bail!("{why}"),
@@ -320,6 +358,9 @@ pub(super) fn fixed_tokens(system: &str, definitions: &[rmcp::model::Tool]) -> u
     let tools = serde_json::to_vec(definitions).unwrap_or_default();
     (super::text_weight(system) + tools.len()).div_ceil(3) as u64 + 12 * definitions.len() as u64
 }
+
+/// What a large picture can take beyond the 1,600 tokens [`super::weight`] counts for it.
+const LARGE_PICTURE: u64 = 3_200;
 
 pub(super) fn message_tokens(m: &Message) -> u64 {
     8 + super::weight(m).div_ceil(3) as u64
@@ -362,9 +403,10 @@ impl Inference<Loaded, Effect> for Running {
         // Include their size without letting them hide the compaction boundary.
         let steered = |m: &Message| m.metadata.steer || crate::news::steered(m) || crate::prompt::is_note(m);
         // Usage includes the previous output but not the results just appended.
-        let used = self.usage.load(Ordering::Relaxed);
+        let used = self.usage.used();
+        let sent = estimate();
         let size = if used == 0 {
-            estimate()
+            sent
         } else {
             let extra = visible.iter().rev().take_while(|m| m.is_tool_response() || steered(m));
             used.saturating_add(extra.map(message_tokens).sum())
@@ -372,12 +414,26 @@ impl Inference<Loaded, Effect> for Running {
         if !self.retried.load(Ordering::Relaxed) {
             if visible.iter().rev().find(|m| !steered(m)).is_some_and(Message::is_tool_response)
                 && let Some(limit) = point
-                && size >= limit
             {
-                return self.summarize(c, limit).await;
+                if size >= limit {
+                    return self.summarize(c, limit).await;
+                }
+                if self.usage.shortened() {
+                    match self.summarize(c, limit).await {
+                        // There is still room: a writer that fails does not end the turn.
+                        Err(_) if !self.cancel.is_cancelled() => {
+                            self.usage.forget_shortened();
+                            self.budget.check()?;
+                        }
+                        done => return done,
+                    }
+                }
             }
             self.prepare_parts(size, c);
         }
+        let pictures = request.messages().iter().map(super::pictures).sum::<usize>() as u64;
+        let gateway = self.config.provider.is_none();
+        self.usage.expect(size, sent + pictures * LARGE_PICTURE, projected.is_some(), gateway);
         // Only the first response following an already ineffective summary
         // needs to be held until its usage arrives. It may contain tool calls.
         let mut held = None;
@@ -410,8 +466,9 @@ impl Inference<Loaded, Effect> for Running {
                     .as_ref()
                     .and_then(|u| u.usage.input_tokens)
                     .filter(|n| *n > 0)
-                    .map(|n| n as u64)
-                    .unwrap_or_else(estimate);
+                    // The old conversation, or several calls in one count, is not this request's size.
+                    .map(|n| n as u64 / self.usage.times(n as u64))
+                    .unwrap_or(sent);
                 if after > limit - limit.div_ceil(4) {
                     let continues = step.effects.iter().any(|effect| {
                         matches!(effect, Effect::Conversation(ConversationEffect::AppendMessage(m))
