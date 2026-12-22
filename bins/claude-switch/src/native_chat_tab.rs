@@ -363,11 +363,10 @@ pub(crate) fn agent_config_at(
     };
     c.endpoint_name = Some(e.name.clone());
     c.endpoint_id = Some(e.identity_fingerprint());
-    c.context_window = e.models.iter().find(|m| m.id == model).and_then(|m| m.context_window);
+    c.context_window = e.window_of(model);
     // A subagent may run on another model of the same endpoint (E10).
     c.subagent_models = e.models.iter().map(|m| m.id.clone()).filter(|m| m != model).collect();
-    c.subagent_windows =
-        e.models.iter().filter(|m| m.id != model).filter_map(|m| Some((m.id.clone(), m.context_window?))).collect();
+    c.subagent_windows = e.other_windows(model);
     c.effort = effort.and_then(claude_switch_agent::Effort::from_wire);
     c.default_efforts = e
         .models
@@ -5212,12 +5211,7 @@ impl AppState {
             let Some(tab) = self.tabs.get(*id) else { continue };
             let Some(native) = &tab.native else { continue };
             let window = effective_context_window(endpoint, live.endpoint.as_ref(), &native.model);
-            let subagent_windows: HashMap<String, u64> = endpoint
-                .into_iter()
-                .flat_map(|e| e.models.iter())
-                .filter(|m| m.id != native.model)
-                .filter_map(|m| Some((m.id.clone(), m.context_window?)))
-                .collect();
+            let subagent_windows = endpoint.map(|e| e.other_windows(&native.model)).unwrap_or_default();
             idle_windows.push((*id, window, subagent_windows));
             if live.meter.history_changed.load(Ordering::Relaxed) {
                 live.meter.compact.store(false, Ordering::Relaxed);
@@ -5505,11 +5499,11 @@ fn auto_menu(
 /// only when `model` itself disappeared from `endpoint`.
 fn effective_context_window(endpoint: Option<&Endpoint>, live_endpoint: Option<&Endpoint>, model: &str) -> Option<u64> {
     if let Some(ep) = endpoint
-        && let Some(listed) = ep.models.iter().find(|m| m.id == model)
+        && ep.models.iter().any(|m| m.id == model)
     {
-        return listed.context_window;
+        return ep.window_of(model);
     }
-    live_endpoint.and_then(|e| e.models.iter().find(|m| m.id == model).and_then(|m| m.context_window))
+    live_endpoint.and_then(|e| e.window_of(model))
 }
 
 /// The tokens at `point` in a window of `window` tokens; `None` when the point needs the window

@@ -113,7 +113,28 @@ pub struct Endpoint {
     pub provider: Option<super::Provider>,
 }
 
+/// The model a gateway's id with an effort at its end stands for (`claude-opus-5-5-high`).
+pub fn effort_base(id: &str) -> Option<&str> {
+    ["-low", "-medium", "-high", "-xhigh"].iter().find_map(|end| id.strip_suffix(end)).filter(|base| !base.is_empty())
+}
+
 impl Endpoint {
+    /// The context window saved for `model`; an id with an effort at its end that has none of its
+    /// own has that of the model it stands for. `None`: not known, and nothing is guessed.
+    pub fn window_of(&self, model: &str) -> Option<u64> {
+        let saved = |id: &str| self.models.iter().find(|m| m.id == id).and_then(|m| m.context_window);
+        saved(model).or_else(|| saved(effort_base(model)?))
+    }
+
+    /// The windows of its models other than `model` that are known ([`Self::window_of`]).
+    pub fn other_windows(&self, model: &str) -> std::collections::HashMap<String, u64> {
+        self.models
+            .iter()
+            .filter(|m| m.id != model)
+            .filter_map(|m| Some((m.id.clone(), self.window_of(&m.id)?)))
+            .collect()
+    }
+
     /// Whether `self` and `other` are the same endpoint for a tab that opened on one of them: the
     /// name, the address, the format, the sign-in, the key's variable and the provider with what
     /// the user typed for it are equal. Its models and its cold wait may have changed. A tab's
@@ -1001,6 +1022,29 @@ pub fn valid_env(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_with_an_effort_in_its_id_has_its_models_window() {
+        let model = |id: &str, context_window| Model { id: id.into(), context_window, ..Model::default() };
+        let e = Endpoint {
+            models: vec![
+                model("opus", Some(200_000)),
+                model("opus-high", None),
+                model("opus-xhigh", Some(90_000)),
+                model("sonnet", None),
+                model("sonnet-low", None),
+                model("large-max", None),
+            ],
+            ..Endpoint::default()
+        };
+        assert_eq!(e.window_of("opus-high"), Some(200_000));
+        assert_eq!(e.window_of("opus-xhigh"), Some(90_000), "its own comes first");
+        assert_eq!(e.window_of("opus-medium"), Some(200_000), "also when it is not listed");
+        for unknown in ["sonnet", "sonnet-low", "large-max", "opus-4", "-high", ""] {
+            assert_eq!(e.window_of(unknown), None, "{unknown}: nothing is guessed");
+        }
+        assert_eq!(e.other_windows("opus").len(), 2);
+    }
 
     #[test]
     fn a_history_path_is_per_folder_and_safe() {

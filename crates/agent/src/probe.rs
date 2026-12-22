@@ -120,6 +120,14 @@ pub async fn models_async(config: &Config) -> Result<Vec<Listed>, String> {
             m["default_effort"].as_str().and_then(Effort::from_wire).map(|effort| effort.wire().to_owned());
         out.push(Listed { id: id.to_owned(), window, live_window: given.is_some(), efforts, default_effort });
     }
+    // An id with an effort at its end has the window of the model it stands for. A listed one's is
+    // read where it is used, so that one the user types there holds too.
+    let listed: std::collections::HashSet<String> = out.iter().map(|m| m.id.clone()).collect();
+    for m in out.iter_mut().filter(|m| m.window.is_none()) {
+        if let Some(base) = claude_switch_core::config::effort_base(&m.id).filter(|base| !listed.contains(*base)) {
+            m.window = model_info_for_provider_model(catalogue, base).context_limit.map(|w| w as u64);
+        }
+    }
     Ok(out)
 }
 

@@ -407,7 +407,10 @@ pub(super) fn model_rows(st: &AppState, i: usize, e: &Endpoint) -> Vec<Row> {
                 m.id.clone(),
                 m.context_window.map(|w| w.to_string()).unwrap_or_default(),
             )
-            .placeholder("from the catalogue")
+            .placeholder(match e.window_of(&m.id) {
+                Some(window) => format!("{window}, as without the effort"),
+                None => format!("not known, {} assumed", claude_switch_agent::config::effective_window(None)),
+            })
             .help("Context window in tokens."),
         );
     }

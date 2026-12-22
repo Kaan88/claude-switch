@@ -45,7 +45,7 @@ pub use native_agent::{
     AllowedMcp, BROWSE_READING, COLD_CHOICES, CommandMatch as NativeCommandMatch, EFFORTS as NATIVE_EFFORTS, Endpoint,
     Format as NativeFormat, McpServer as NativeMcpServer, Model as NativeModel, NativeAgent,
     OutsideRule as NativeOutsideRule, Rule as NativeRule, RuleKind as NativeRuleKind, SearchKind, SearchProvider,
-    browse_plain, browse_server, chatgpt_secret, find_browse, is_browse, native_history, opencode_mcp,
+    browse_plain, browse_server, chatgpt_secret, effort_base, find_browse, is_browse, native_history, opencode_mcp,
     permission_folder_key, project_mcp, search_secret, valid_env,
 };
 pub use native_instructions::{

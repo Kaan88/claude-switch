@@ -88,7 +88,6 @@ pub fn endpoint(args: &Args, roots: Option<&Roots>) -> Result<Endpoint, Stop> {
         None => claude_switch_agent::keys::for_endpoint(roots, e)
             .map_err(|why| Stop::start(format!("The saved key of {name} cannot be used: {why}")))?,
     };
-    let listed = e.models.iter().find(|m| m.id == args.model);
     let format = match e.format {
         settings::NativeFormat::OpenAi => Format::OpenAi,
         settings::NativeFormat::Anthropic => Format::Anthropic,
@@ -106,14 +105,9 @@ pub fn endpoint(args: &Args, roots: Option<&Roots>) -> Result<Endpoint, Stop> {
         base_url: e.base_url.clone(),
         key: Some(key),
         compact: config.compact,
-        context_window: args.context_window.or_else(|| listed.and_then(|m| m.context_window)),
+        context_window: args.context_window.or_else(|| e.window_of(&args.model)),
         models: e.models.iter().map(|m| m.id.clone()).filter(|m| *m != args.model).collect(),
-        windows: e
-            .models
-            .iter()
-            .filter(|m| m.id != args.model)
-            .filter_map(|m| Some((m.id.clone(), m.context_window?)))
-            .collect(),
+        windows: e.other_windows(&args.model),
         variables: e.key_env.iter().cloned().collect(),
     })
 }

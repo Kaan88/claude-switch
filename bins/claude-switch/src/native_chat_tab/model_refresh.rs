@@ -1287,6 +1287,7 @@ mod tests {
             vec![
                 NativeModel { id: "main-model".into(), context_window: Some(100_000), ..NativeModel::default() },
                 NativeModel { id: "helper-model".into(), context_window: Some(50_000), ..NativeModel::default() },
+                NativeModel { id: "helper-model-high".into(), ..NativeModel::default() },
             ],
         );
         let (mut st, roots, _scratch) = real_app("ctx-window", vec![ep]);
@@ -1300,6 +1301,7 @@ mod tests {
         let session = st.native_session(tab).unwrap();
         assert_eq!(session.context_window(), Some(100_000));
         assert_eq!(session.subagent_window("helper-model"), Some(50_000));
+        assert_eq!(session.subagent_window("helper-model-high"), Some(50_000), "its model's, having none of its own");
         assert_eq!(
             st.tabs.get(tab).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().panels.context.limit,
             Some(100_000)
@@ -1338,6 +1340,7 @@ mod tests {
         st.check_native_points(Instant::now());
         assert_eq!(session.context_window(), Some(40_000));
         assert_eq!(session.subagent_window("helper-model"), Some(120_000));
+        assert_eq!(session.subagent_window("helper-model-high"), Some(120_000));
         let ctx = &st.tabs.get(tab).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().panels.context;
         assert_eq!(ctx.limit, Some(40_000));
         assert_eq!(ctx.percent, Some(50));
