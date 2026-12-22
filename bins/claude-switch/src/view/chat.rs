@@ -1,4 +1,5 @@
 //! Chat's conservative PTY input gate and per-tab state.
+mod cli_state;
 pub(super) mod clipboard;
 pub(in crate::view) mod commands;
 mod composer;
@@ -512,6 +513,8 @@ pub struct Chat {
     /// A message or command Chat submitted: the output it was written after, and when.
     sent: Option<(u64, Instant)>,
     last_gate: Option<Gate>,
+    /// What Claude Code itself says it does, asked before Chat says it may be waiting.
+    cli_state: cli_state::CliState,
     // A stale busy title can still block submission after the turn has stopped.
     resting_at_gate: bool,
     /// The tick's gate decision, made once by the tick (`progress_chat_tabs`) and reused by the
@@ -921,6 +924,7 @@ impl Chat {
             after(self.pending.map(|(_, since)| since), QUIET),
         ]
         .into_iter()
+        .chain(self.cli_state.deadline(self.output_epoch).map(|at| at.filter(|at| *at > now)))
         .flatten()
         .min()
     }
@@ -1089,6 +1093,11 @@ impl Chat {
         {
             decision = (Gate::Check, Some(Reason::Tool));
         }
+        // Only a guess: Claude Code says it is busy, or is being asked.
+        let said = self.reason == Some(Reason::Tool);
+        if decision.1 == Some(Reason::Tool) && self.cli_state.overrules(self.output_epoch, said, now) {
+            decision = (Gate::Running, None);
+        }
         // The card answers it: the same refusal, without sending the user to the terminal.
         if decision.1 == Some(Reason::Tool) && info.pending.is_some() && self.question.answerable == info.pending {
             decision.1 = Some(if self.question.approval { Reason::Approval } else { Reason::Question });
@@ -1114,6 +1123,7 @@ impl Chat {
         question::disarm_handover_read(self, "the tab followed another session");
         // Another session's agents: its model has not read the list yet.
         self.listed_read = None;
+        self.cli_state.forget();
         self.interrupt_submission();
         self.forget_queued();
         // Messages entered into the old session's turns: their offsets are another file's.
