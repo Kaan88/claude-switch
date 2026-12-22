@@ -679,8 +679,9 @@ mod tests {
         let mut tab = Tab { title: "fixture-secret-12345".into(), ..Tab::sample(1) };
         tab.parent =
             Some(Parent::new(&session, &[("m".into(), "hello fixture-sec".into(), false)], std::iter::empty()));
+        assert_eq!(tab.parent.as_ref().unwrap().items()[0].text, "hello ");
         let partial = String::from_utf8(tab.page(None, "test")).unwrap();
-        assert!(partial.contains("hello "));
+        assert!(partial.contains(r#""value":"hello""#), "{partial}");
         assert!(!partial.contains("fixture"));
         tab.parent = Some(Parent::new(
             &session,

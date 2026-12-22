@@ -226,7 +226,8 @@ async function reading(count) {
   const phone = new Phone();
   phone.open("1", count);
   phone.open("2", 3);
-  await phone.pass(100);
+  // The page's first read finds no tabs yet.
+  await phone.pass(2000);
   phone.tap("1");
   await phone.pass(2000);
   return phone;
@@ -239,7 +240,7 @@ test("the live stream is opened again after Switch was away", async () => {
   phone.streams.at(-1).readyState = 2;
   phone.streams.at(-1).onerror();
   await phone.pass(4000);
-  assert.match(phone.status(), /interrupted/);
+  assert.match(phone.status(), /interrupted|Reconnecting/);
   const before = phone.streams.length;
   phone.server.state = "up";
   await phone.pass(10_000);

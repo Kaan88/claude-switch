@@ -326,7 +326,11 @@ fn off_in_one_window_is_off_in_all_and_a_freed_port_is_taken() {
         app.configure_remote();
         app
     };
-    let later = || Instant::now() + CHECK;
+    let mut now = Instant::now();
+    let mut later = || {
+        now += 2 * CHECK;
+        now
+    };
     let (mut first, mut second) = (window(), window());
     assert!(first.remote.server.is_some() && first.remote.error.is_none());
     assert!(second.remote.error.as_ref().unwrap().contains("in use"));

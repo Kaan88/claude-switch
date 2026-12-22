@@ -71,10 +71,12 @@ impl View {
                     && tab.same_session(old)
                     && undo == old_version.as_ref().and_then(|version| version.undo.as_ref())
             });
-            let generation = previous.then(|| self.generations[&tab.id]).unwrap_or_else(|| {
+            let generation = if previous {
+                self.generations[&tab.id]
+            } else {
                 self.next_generation += 1;
                 self.next_generation
-            });
+            };
             generations.insert(tab.id, generation);
             let same = self.tabs.iter().zip(&self.versions).any(|old| old == (tab, version));
             let change = self.changes.get(&tab.id).copied().unwrap_or_default();
