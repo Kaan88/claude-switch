@@ -154,8 +154,8 @@ fn keys(server: &FakeModel) -> Vec<String> {
     server.model_requests().iter().map(|r| r.header("x-api-key").unwrap_or("").to_owned()).collect()
 }
 
-/// Every request A had, for a failure's message: a turn or a title, of the session `new` words
-/// belong to or of the one before it, and which of A's keys it carried, never the key itself.
+/// Every request A had, for a failure's message: a turn or a title, of the original session or of
+/// the new one, which `new`'s words tell, and which of A's keys it carried, never the key itself.
 fn told(server: &FakeModel, new: &[&str]) -> String {
     let one = |(n, r): (usize, &fake::Recorded)| {
         let body = r.json();
@@ -2917,7 +2917,7 @@ fn saved_replacement(stale: bool) {
     f.say(id, "Next");
     f.turn_ends(id);
     assert_eq!(f.asked(), 3);
-    assert!(f.a.model_requests()[2].header("x-api-key") == Some(KA2), "{}", told(&f.a, &["Next"]));
+    assert!(f.a.model_requests()[2].header("x-api-key") == Some(KA2), "{}", told(&f.a, &[]));
 }
 
 #[test]
