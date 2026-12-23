@@ -1712,3 +1712,75 @@ fn a_command_that_ends_while_stop_marks_it_waits_for_the_user_after_a_reopen() {
     assert!(!told, "told without the user");
     assert!(s.inner.take_news(false, Delivery::User).unwrap().as_concat_text().contains("REPORT_END"));
 }
+
+/// A session with a staged undo that removed `made.txt`, whose last save failed: what is in its
+/// way, and the plan saved first, which is put back once the disk works again.
+fn undone_and_not_saved(config: &Config, dir: &std::path::Path) -> (Session, impl Fn() + use<>) {
+    let s = opened("undo", config);
+    let prompt = Message::user().with_generated_id_if_missing().with_text("start");
+    let id = prompt.id.clone().unwrap();
+    s.inner.store.append(prompt).unwrap();
+    s.inner.store.append(Message::assistant().with_text("done")).unwrap();
+    let made = dir.join("made.txt");
+    s.inner.undo.before_change(&id, &made).unwrap();
+    std::fs::write(&made, "made").unwrap();
+    s.inner.undo.after_change(&id, &made, b"made");
+    let plan = crate::undo::Undo::dir(&s.inner.undo).join("staged.json");
+    let first = dir.join("first.json");
+    let (at, to) = (plan.clone(), first.clone());
+    *s.inner.undo.meanwhile.lock().unwrap() = Some(Box::new(move |_| {
+        std::fs::rename(&at, &to).unwrap();
+        std::fs::create_dir_all(at.join("in the way")).unwrap();
+    }));
+    s.stage_undo(&id, true).unwrap();
+    assert!(!made.exists());
+    let works_again = move || {
+        std::fs::remove_dir_all(&plan).unwrap();
+        std::fs::rename(&first, &plan).unwrap();
+    };
+    (s, works_again)
+}
+
+#[test]
+fn an_undo_whose_last_save_failed_is_saved_later() {
+    for later in ["action", "close", "model"] {
+        let dir = tempfile::tempdir().unwrap();
+        let model = FakeModel::start(vec![]);
+        let config = settings(&model, dir.path());
+        let (s, works_again) = undone_and_not_saved(&config, dir.path());
+        works_again();
+        let made = dir.path().join("made.txt");
+        let redone = match later {
+            "action" => {
+                s.prepare_action().unwrap();
+                // As after a crash that comes now.
+                crate::undo::Undo::open(crate::undo::Undo::dir(&s.inner.undo).to_path_buf()).redo(true)
+            }
+            "close" => {
+                drop(s);
+                opened("undo", &config).redo(true)
+            }
+            _ => s.reopen_file(config.clone(), Arc::new(|| ()), None).unwrap().redo(true),
+        };
+        assert_eq!(redone.unwrap(), Vec::<std::path::PathBuf>::new(), "{later}");
+        assert_eq!(std::fs::read_to_string(made).unwrap(), "made", "{later}");
+    }
+}
+
+#[test]
+fn a_session_is_not_replaced_while_its_undo_cannot_be_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = FakeModel::start(vec![]);
+    let config = settings(&model, dir.path());
+    let (s, works_again) = undone_and_not_saved(&config, dir.path());
+    let told = s.undo_unsaved().expect("told");
+    let why = s.reopen_file(config.clone(), Arc::new(|| ()), None).err().expect("replaced").to_string();
+    assert!(
+        why.starts_with("The end of the undo could not be saved") && told.starts_with("The end of the undo"),
+        "{why}"
+    );
+    works_again();
+    s.prepare_action().unwrap();
+    assert_eq!(s.undo_unsaved(), None);
+    assert!(s.reopen_file(config, Arc::new(|| ()), None).unwrap().redo(true).unwrap().is_empty());
+}

@@ -126,14 +126,25 @@ pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> 
     write_atomic_if(path, bytes, || Ok(true)).map(|_| ())
 }
 
-/// [`write_atomic`], when `still` says so just before the file is replaced. `false`: it did not.
+/// [`write_atomic`], when `still` says so before anything is written and again just before the file is
+/// replaced. `false`: it did not.
 pub fn write_atomic_if(
     path: &std::path::Path,
     bytes: &[u8],
     still: impl Fn() -> std::io::Result<bool>,
 ) -> Result<bool, String> {
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    match still() {
+        Ok(true) => {}
+        Ok(false) => return Ok(false),
+        // Asked again below.
+        Err(e) if held(&e) => {}
+        Err(e) => return Err(format!("Cannot write {}: {e}", shown(path))),
+    }
     std::fs::create_dir_all(dir).map_err(|e| format!("Cannot make the folder {}: {e}", shown(dir)))?;
+    // Where it leads now, so that the temporary file is found again when a link changes.
+    let real = std::fs::canonicalize(dir);
+    let dir = real.as_deref().unwrap_or(dir);
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
     let result = (|| -> std::io::Result<bool> {
@@ -152,14 +163,18 @@ pub fn write_atomic_if(
     result.map_err(|e| format!("Cannot write {}: {e}", shown(path)))
 }
 
+/// On Windows another program may hold a file for a moment.
+fn held(e: &std::io::Error) -> bool {
+    // ERROR_SHARING_VIOLATION: how a held file answers a read.
+    cfg!(windows) && (e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32))
+}
+
 /// A rename that tries again for a moment: on Windows a scanner may hold a file just written.
 fn rename(
     from: &std::path::Path,
     to: &std::path::Path,
     still: impl Fn() -> std::io::Result<bool>,
 ) -> std::io::Result<bool> {
-    // ERROR_SHARING_VIOLATION: how a held file answers `still`.
-    let held = |e: &std::io::Error| e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32);
     let mut tries = 0;
     loop {
         let renamed = match still() {
@@ -169,7 +184,7 @@ fn rename(
         };
         match renamed {
             Ok(()) => return Ok(true),
-            Err(e) if cfg!(windows) && tries < 10 && held(&e) => {
+            Err(e) if tries < 10 && held(&e) => {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(50 * tries));
             }
@@ -185,14 +200,28 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f.txt");
         std::fs::write(&path, "a").unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
         let replaced = super::write_atomic_if(&path, b"b", || {
-            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "asked once the new text is written");
+            asked.borrow_mut().push(std::fs::read_dir(dir.path()).unwrap().count());
+            if asked.borrow().len() == 1 {
+                return Ok(true);
+            }
             std::fs::write(&path, "mine").unwrap();
             Ok(false)
         });
+        assert_eq!(asked.into_inner(), [1, 2], "asked first, and once the new text is written");
         assert_eq!(replaced, Ok(false));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "nothing is left beside it");
+    }
+
+    #[test]
+    fn no_folder_is_made_for_a_file_that_may_not_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new").join("f.txt");
+        assert_eq!(super::write_atomic_if(&path, b"b", || Ok(false)), Ok(false));
+        super::write_atomic_if(&path, b"b", || Err(std::io::Error::other("not allowed"))).unwrap_err();
+        assert!(!dir.path().join("new").exists());
     }
 }
 
@@ -215,20 +244,25 @@ mod protected_boundary_tests {
             let shared = rules.shared();
             let undo = std::sync::Arc::new(crate::undo::Undo::open(dir.path().join("u")));
             let live = shared.clone();
-            *undo.meanwhile.lock().unwrap() = Some(Box::new(move |_| live.write().unwrap().allowed_folders.clear()));
-            let mut cx = Context::new(cwd).with_undo(undo);
+            let mut cx = Context::new(cwd).with_undo(undo.clone());
             cx.bash_rules = Some(shared);
             cx.set_anchor(Some("A".into()));
             cx.note_read(&f);
             let input =
                 serde_json::json!({"file_path": f, "content": "agent", "old_string": "text", "new_string": "agent"});
             let input = input.as_object().unwrap();
-            let out = if edit {
-                super::super::Edit::call_checked(&cx, input, true)
-            } else {
-                Write::call_checked(&cx, input, true)
+            let write = || {
+                if edit {
+                    super::super::Edit::call_checked(&cx, input, true)
+                } else {
+                    Write::call_checked(&cx, input, true)
+                }
             };
-            assert!(out.unwrap_err().contains("outside the working folder"));
+            write().expect("allowed until the folder goes");
+            std::fs::write(&f, "text").unwrap();
+            cx.note_read(&f);
+            *undo.meanwhile.lock().unwrap() = Some(Box::new(move |_| live.write().unwrap().allowed_folders.clear()));
+            assert!(write().unwrap_err().contains("outside the working folder"));
             assert_eq!(std::fs::read_to_string(&f).unwrap(), "text", "edit: {edit}");
         }
     }

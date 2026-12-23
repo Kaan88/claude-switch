@@ -1095,6 +1095,7 @@ impl Session {
                 }
             }
         }
+        let _ = self.inner.undo.save_again();
         Ok((state, taken))
     }
 
@@ -1494,6 +1495,16 @@ impl Session {
     /// The staged undo, if any: the prompt it undid to and what it did to the files.
     pub fn staged(&self) -> Option<crate::undo::Staged> {
         self.inner.undo.staged()
+    }
+
+    /// What to tell the user when the end of the staged undo could not be saved.
+    pub fn undo_unsaved(&self) -> Option<String> {
+        self.inner.undo.unsaved().map(|why| {
+            format!(
+                "The end of the undo could not be saved ({why}). Switch tries again; if it closes before that works, \
+                 Redo does not bring back the files that the undo removed."
+            )
+        })
     }
 
     pub fn undo_boundary(&self) -> Option<UndoBoundary> {
@@ -1917,6 +1928,10 @@ impl Session {
         }
         if self.has_active_children() {
             return Err("Wait for the subagents to finish.".into());
+        }
+        // The next session reads the staged undo from the disk.
+        if let Some(why) = self.undo_unsaved() {
+            return Err(why);
         }
         let (quiet, settling) = (*quiet, *settling);
         let shells = &self.inner.tools.context().shells;
@@ -3240,6 +3255,9 @@ impl Inner {
         drop(sealed);
         // Step 8: release the writer before a waiting reopen is woken.
         if let Some(file) = &self.file {
+            if file.writer_status().is_ok() {
+                let _ = self.undo.save_again();
+            }
             file.close_writer();
         }
     }
