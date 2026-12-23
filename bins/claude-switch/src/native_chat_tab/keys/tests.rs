@@ -3374,12 +3374,13 @@ fn repicking_current_model_after_switch_does_not_strand_switch_sends() {
     dispatch_send(&mut f.st, id);
     assert!(!f.st.native_meter(id).unwrap().switch_sends.lock().unwrap().is_empty());
 
-    // Finish the MCP call and complete the switch to B WITHOUT draining the new B pane yet.
+    // Finish the MCP call and complete the switch to B WITHOUT draining the new B pane yet: each
+    // round reads the old pane's events before it checks, as the app does.
     finish();
     let deadline = Instant::now() + Duration::from_secs(10);
     while f.st.tabs.get(id).unwrap().native.as_ref().unwrap().endpoint != b {
         assert!(Instant::now() < deadline, "switch to B did not complete");
-        f.st.check_native_points(Instant::now());
+        f.st.drain_opencode_chats(Instant::now());
         std::thread::sleep(Duration::from_millis(10));
     }
 

@@ -867,6 +867,9 @@ impl AppState {
                 || live.meter.has_running_calls()
                 || !(live.meter.idle.load(Ordering::Relaxed) || live.meter.opened_for_switch.load(Ordering::Relaxed))
                 || !live.meter.session_at_rest()
+                // The new session is given the numbers the window knows: first what the last turn said.
+                || !live.meter.opened_for_switch.load(Ordering::Relaxed)
+                    && live.meter.session().is_some_and(|s| s.has_events())
                 || self.model_switch_blocked(*id, live)
             {
                 // If the pane or session became busy after the port deferred, release its
