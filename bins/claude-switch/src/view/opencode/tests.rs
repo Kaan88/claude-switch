@@ -1,4 +1,5 @@
 mod mouse;
+mod native_composer;
 mod send_now;
 
 use std::collections::VecDeque;
@@ -11,7 +12,7 @@ use mdshared_text::Bitmap;
 use mdshared_ui::gfx::{Face, Gfx, Painter, Rect};
 use mdshared_ui::host::Button;
 use mdshared_ui::keys::{KeyName, Mods};
-use mdshared_ui::textfield::Preedit;
+use mdshared_ui::textfield::{FieldInput, Preedit};
 use mdshared_ui::theme::Palette;
 
 use super::composer::{MODEL_SEARCH_THRESHOLD, PickerKind, TEST_OPEN_TERMINAL_ID, TEST_START_SERVER_ID, ToolbarHit};
@@ -28,6 +29,7 @@ struct PortInner {
     updates: VecDeque<Update>,
     commands: Vec<Command>,
     reject_sends: bool,
+    endpoint: Option<claude_switch_core::config::Endpoint>,
 }
 
 #[derive(Clone, Default)]
@@ -52,6 +54,10 @@ impl FakePort {
         self.push(Update::Status(Box::new(status)));
     }
 
+    fn set_native_endpoint(&self, endpoint: claude_switch_core::config::Endpoint) {
+        self.inner.lock().unwrap().endpoint = Some(endpoint);
+    }
+
     fn take_commands(&self) -> Vec<Command> {
         std::mem::take(&mut self.inner.lock().unwrap().commands)
     }
@@ -69,6 +75,12 @@ impl Port for FakePort {
 
     fn drain(&self) -> Vec<Update> {
         self.inner.lock().unwrap().updates.drain(..).collect()
+    }
+
+    fn native_target(&self, _pending: bool) -> Option<crate::opencode_chat::types::SendTarget> {
+        let endpoint = self.inner.lock().unwrap().endpoint.clone()?;
+        let model = ModelRef { provider: endpoint.name.clone(), id: "m".into(), variant: None };
+        Some(crate::opencode_chat::types::SendTarget { endpoint, model })
     }
 }
 
@@ -558,6 +570,7 @@ fn tab_activity_keeps_the_ball_lit_while_a_shell_or_script_runs_on() {
         state,
         ended: None,
         script: false,
+        is_call: false,
         title: "npm run dev".into(),
         started: Some(1),
     };
@@ -577,6 +590,101 @@ fn tab_activity_keeps_the_ball_lit_while_a_shell_or_script_runs_on() {
     port.push_status(status);
     ChatPane::drain(&mut pane, Instant::now());
     assert!(!pane.background_running());
+}
+
+#[test]
+fn tab_activity_keeps_the_ball_lit_for_subagent_worker_and_mcp_call() {
+    use crate::opencode_chat::panels::{Child, ChildState, Shell, WorkerRun};
+    use crate::opencode_chat_tab::ChatPane;
+    use claude_switch_core::bridge::{Job as BridgeJob, State as BridgeState, WorkerCall};
+
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    pane.set_native();
+
+    // 1. Subagent only (turn idle, no shells, no workers).
+    let mut status = Status { run: RunState::Idle, ..ready_status() };
+    status.panels.children =
+        std::sync::Arc::new(vec![Child { id: "child-1".into(), state: ChildState::Running, ..Default::default() }]);
+    port.push_status(status);
+    let drained = ChatPane::drain(&mut pane, Instant::now());
+    assert!(!pane.running());
+    assert!(pane.background_running(), "active subagent must mark tab as working");
+    assert!(drained.strip, "strip must redraw when subagent starts");
+
+    // 2. Worker job only (turn idle, no shells, no children).
+    port.push_status(Status { run: RunState::Idle, ..ready_status() });
+    ChatPane::drain(&mut pane, Instant::now());
+    assert!(!pane.background_running());
+    pane.set_workers_for_test(vec![WorkerRun {
+        job: "job-1".into(),
+        call: "call-1".into(),
+        input: WorkerCall::default(),
+        started: Some(1_000),
+        state: Some(std::sync::Arc::new(BridgeJob {
+            id: "job-1".into(),
+            label: Some("worker task".into()),
+            worker: Some("codex".into()),
+            model: None,
+            effort: None,
+            effort_default: false,
+            directory: PathBuf::new(),
+            dir: PathBuf::from("/tmp"),
+            state: BridgeState::Running,
+            owner_gone: false,
+            started_ms: 1_000,
+            running_ms: Some(1_000),
+            finished_ms: None,
+            last_event_ms: None,
+            last_tool: None,
+            in_flight: None,
+            waiting: None,
+            owner: Some(1),
+            child_pid: None,
+            saved_ms: 1_000,
+            log: PathBuf::new(),
+        })),
+    }]);
+    assert!(pane.background_running(), "live worker job must mark tab as working");
+
+    // 3. Background MCP call only (turn idle, Shell with is_call = true).
+    pane.set_workers_for_test(Vec::new());
+    let mut mcp_status = Status { run: RunState::Idle, ..ready_status() };
+    mcp_status.panels.shells = vec![Shell {
+        id: "call_1".into(),
+        state: ChildState::Running,
+        ended: None,
+        script: false,
+        is_call: true,
+        title: "browse · open".into(),
+        started: Some(1),
+    }];
+    port.push_status(mcp_status);
+    ChatPane::drain(&mut pane, Instant::now());
+    assert!(pane.background_running(), "active MCP call must mark tab as working");
+}
+
+#[test]
+fn working_footer_shows_retrying_while_request_retries() {
+    use crate::opencode_chat::types::RetryStatus;
+    use crate::opencode_chat_tab::ChatPane;
+
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    let now = Instant::now();
+
+    let mut status = Status { run: RunState::Running, ..ready_status() };
+    status.retry = Some(RetryStatus { attempt: 2, max: 3 });
+    port.push_status(status);
+    ChatPane::drain(&mut pane, now);
+    let label = pane.working_label_for_test(now).expect("working footer present");
+    assert!(label.starts_with("Retrying (2/3)…"), "expected Retrying label, got {label:?}");
+
+    // Clearing retry returns to ordinary Working label.
+    port.push_status(Status { run: RunState::Running, retry: None, ..ready_status() });
+    ChatPane::drain(&mut pane, now);
+    let label = pane.working_label_for_test(now).expect("working footer present");
+    assert!(label.starts_with("Working…"), "expected Working label, got {label:?}");
 }
 
 #[test]
@@ -848,6 +956,113 @@ fn model_agent_and_terminal_toolbar_controls_work_including_search_and_variants(
             variant: Some("medium".into()),
         })]
     );
+}
+
+/// The wheel moves the open model list the way it does everywhere else: turning it away from
+/// you (positive `dy`, as winit and `Event::Wheel` give it) shows earlier rows, turning it
+/// towards you shows later ones. The list once ran backwards. With `CS_PICKER_SHOTS` set, the
+/// open list is saved there in the dark and the light window.
+#[test]
+fn the_wheel_scrolls_the_open_model_list_the_right_way_round() {
+    let models: Vec<ModelInfo> = (0..60)
+        .map(|i| ModelInfo {
+            images: Some(true),
+            provider: "acme".into(),
+            id: format!("model-{i}"),
+            name: format!("Model {i}"),
+            variants: Vec::new(),
+            default_variant: None,
+        })
+        .collect();
+    let shots = std::env::var_os("CS_PICKER_SHOTS").map(PathBuf::from);
+    for (theme, pal) in [("dark", dark_pal()), ("light", light_pal())] {
+        let port = FakePort::new();
+        let mut st = ready_status();
+        st.models = models.clone();
+        port.push_status(st);
+        let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+        let now = Instant::now();
+        draw_frame(&mut pane, &pal, 900.0, 420.0, 1.0, now);
+        let model_r = pane.composer.hit_rect(ToolbarHit::Model).expect("Model chip");
+        pane.pointer_press(model_r.cx(), model_r.cy(), Button::Left, 1, Mods::default(), now);
+        pane.pointer_release(model_r.cx(), model_r.cy(), Button::Left, Mods::default(), now);
+        assert_eq!(pane.composer.picker_kind(), Some(PickerKind::Model));
+        draw_frame(&mut pane, &pal, 900.0, 420.0, 1.0, now);
+        let (row, _) = pane.composer.picker_row(1);
+        let (x, y) = (row.x + 40.0, row.cy());
+        let top = |pane: &OpenCodePane| pane.composer.picker_row(1).0.y;
+        let at_rest = top(&pane);
+
+        // Towards the person (negative `dy`) goes down the list: the rows move up.
+        pane.wheel(x, y, 0.0, -96.0, now);
+        draw_frame(&mut pane, &pal, 900.0, 420.0, 1.0, now);
+        let down = top(&pane);
+        assert!(down < at_rest - 50.0, "{theme}: wheeling down moves the rows up ({at_rest} -> {down})");
+        if let Some(dir) = &shots {
+            let bmp = draw_frame(&mut pane, &pal, 900.0, 420.0, 1.0, now);
+            bmp.write_png(&dir.join(format!("model-list-{theme}.png"))).unwrap();
+        }
+        // Away from the person (positive `dy`) comes back up, and stops at the top.
+        pane.wheel(x, y, 0.0, 96.0, now);
+        draw_frame(&mut pane, &pal, 900.0, 420.0, 1.0, now);
+        assert_eq!(top(&pane), at_rest, "{theme}: wheeling up returns to the top");
+        pane.wheel(x, y, 0.0, 96.0, now);
+        draw_frame(&mut pane, &pal, 900.0, 420.0, 1.0, now);
+        assert_eq!(top(&pane), at_rest, "{theme}: the top is the end");
+    }
+}
+
+/// The right-click menus of the model filter and of the find field scroll like every other list
+/// when the window is too short for them.
+#[test]
+fn the_wheel_scrolls_the_field_menus_the_right_way_round() {
+    let now = Instant::now();
+    let pal = dark_pal();
+    let short = |pane: &mut OpenCodePane| draw_frame(pane, &pal, 900.0, 100.0, 1.0, now);
+    // A field with undo opens the menu with Undo and Redo rows, one without it the plain menu.
+    let open = |input: &FieldInput| {
+        let plain = input.menu().and_then(|m| m.menu(0)).map(|m| (m.rect(), m.scroll()));
+        plain.or_else(|| input.edit_menu().and_then(|m| m.menu(0)).map(|m| (m.rect(), m.scroll())))
+    };
+    let check = |pane: &mut OpenCodePane, input: fn(&OpenCodePane) -> &FieldInput| {
+        let menu = |pane: &OpenCodePane| open(input(pane)).expect("the field's menu is open");
+        short(pane);
+        let (r, at_rest) = menu(pane);
+        assert_eq!(at_rest, 0.0);
+        pane.wheel(r.cx(), r.cy(), 0.0, -40.0, now);
+        assert!(menu(pane).1 > 0.0, "towards you goes down the menu");
+        pane.wheel(r.cx(), r.cy(), 0.0, 40.0, now);
+        assert_eq!(menu(pane).1, 0.0, "away from you comes back up");
+    };
+
+    let port = FakePort::new();
+    let mut st = ready_status();
+    st.models = (0..60)
+        .map(|i| ModelInfo {
+            images: Some(true),
+            provider: "acme".into(),
+            id: format!("model-{i}"),
+            name: format!("Model {i}"),
+            variants: Vec::new(),
+            default_variant: None,
+        })
+        .collect();
+    port.push_status(st);
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    draw_frame(&mut pane, &pal, 900.0, 600.0, 1.0, now);
+    let chip = pane.composer.hit_rect(ToolbarHit::Model).expect("Model chip");
+    click(&mut pane, chip, now);
+    draw_frame(&mut pane, &pal, 900.0, 600.0, 1.0, now);
+    let (field, _) = pane.composer.picker_filter();
+    pane.pointer_press(field.cx(), field.cy(), Button::Right, 1, Mods::default(), now);
+    check(&mut pane, |pane| pane.composer.picker_filter().1);
+
+    let mut pane = navigation_pane(&FakePort::new(), now);
+    crate::opencode_chat_tab::ChatPane::open_find(&mut pane);
+    draw_frame(&mut pane, &pal, 900.0, 600.0, 1.0, now);
+    let field = pane.find_field_rect;
+    pane.pointer_press(field.cx(), field.cy(), Button::Right, 1, Mods::default(), now);
+    check(&mut pane, |pane| &pane.find_input);
 }
 
 #[test]
@@ -2399,7 +2614,10 @@ fn only_operations_covered_by_a_save_leave_the_pending_queue() {
         pane.pending_ops.push(StagedOp {
             destination: None,
             checkpoint_gen: None,
-            kind: StagedOpKind::Send(a.clone()),
+            kind: StagedOpKind::Send {
+                record: a.clone(),
+                cleanup: crate::view::opencode::composer::DraftCleanup::FullDraft,
+            },
         });
         pane.tag_staged_ops(1);
         pane.pending_ops.push(StagedOp {

@@ -616,6 +616,36 @@ fn agent_scroll_range_ends_at_the_last_card_edge() {
     assert!(pane.panel.cards.bar.is_none());
 }
 
+/// A menu that lies over the panel has the wheel there; the panel behind it stays.
+#[test]
+fn a_menu_over_the_panel_takes_the_wheel() {
+    let mut pane = busy_panel();
+    render_at(&mut pane, true, H, 1.);
+    pane.text("/", Instant::now());
+    render_at(&mut pane, true, H, 1.);
+    let over_menu = |pane: &mut OpenCodePane| {
+        let status = pane.status.clone();
+        (0..H as usize)
+            .step_by(4)
+            .map(|y| (300., y as f32))
+            .find(|&(x, y)| pane.composer.wheel(x, y, 0., 0., &status, &pane.model).taken())
+            .expect("the command menu is open")
+    };
+    let (x, y) = over_menu(&mut pane);
+    // As in a narrow window: the panel reaches under the menu.
+    let under = Rect::new(0., 0., W, H);
+    pane.panel.rail_rect = under;
+    pane.panel.details.viewport = Rect::default();
+    pane.panel.cards.viewport = under;
+    pane.panel.cards.max = 400.;
+    let before = pane.panel.cards.offset;
+    pane.wheel(x, y, 0., -40., Instant::now());
+    assert_eq!(pane.panel.cards.offset, before, "the menu has the wheel");
+    pane.key(Some(&KeyName::Escape), Mods::default(), None, false, Instant::now());
+    pane.wheel(x, y, 0., -40., Instant::now());
+    assert_eq!(pane.panel.cards.offset, before + 40., "without the menu the panel has it");
+}
+
 #[test]
 fn exact_region_boundaries_and_scroll_anchors() {
     let mut panel = super::SidePanel::default();
@@ -922,6 +952,7 @@ fn opencode_compact_shots() {
         .map(|(script, title, state)| Shell {
             id: title.into(),
             script,
+            is_call: false,
             title: title.into(),
             started: Some(now - 20000),
             ended: (!state.active()).then_some(now - 9000),
@@ -1009,6 +1040,7 @@ fn mixed_panel(side: Side) -> OpenCodePane {
             id: format!("shell_{i}"),
             state: if i == 5 { ChildState::Running } else { ChildState::Finished },
             script: false,
+            is_call: false,
             title: format!("cargo test -p package-{i}"),
             started: Some(at + i * 60_000),
             ended: (i != 5).then_some(at + i * 60_000 + 9_000),
@@ -1130,7 +1162,7 @@ fn native_at_completion_edit_menu_retires_the_file_row() {
     render_at(&mut pane, true, 800., 1.);
     let files = pane.composer.file_popup_bounds();
     assert!(files.h > 0.);
-    pane.composer.menu_key();
+    pane.composer.menu_key(&pane.status);
     render_at(&mut pane, true, 800., 1.);
     assert_eq!(pane.composer.file_popup_bounds().h, 0.);
     assert!(pane.composer.popup_open(), "the edit menu is open");

@@ -85,6 +85,10 @@ pub struct McpTask {
     /// `server/tool`.
     pub name: String,
     pub worker_call: Option<Arc<WorkerCall>>,
+    /// True only when this task originated from a verified workers-bridge launch in this session's
+    /// transcript (`mcp__workers__run` / `result` / `cancel`) or was carried from one across a
+    /// handover. Never set by display-only bridge lookups or arbitrary MCP tools.
+    pub worker_launch: bool,
     pub status: McpStatus,
     pub start_ms: Option<i64>,
     pub end_ms: Option<i64>,
@@ -95,6 +99,34 @@ pub struct McpTask {
     /// or a worker job known only from a `result` call on it) is closed as reported at this time
     /// when nothing has said more of it: a phantom must not hold the goal or the panel for ever.
     pub expires_ms: Option<i64>,
+}
+
+impl McpTask {
+    /// Whether `job` read directly from the workers bridge matches this verified worker launch.
+    pub fn matches_bridge_job(&self, job: &crate::bridge::Job) -> bool {
+        if !self.worker_launch || job.id != self.job {
+            return false;
+        }
+        if let Some(call) = &self.worker_call {
+            if let (Some(expected), Some(actual)) = (&call.worker, &job.worker)
+                && !expected.eq_ignore_ascii_case(actual)
+            {
+                return false;
+            }
+            if let (Some(expected), Some(actual)) = (&call.label, &job.label)
+                && expected != actual
+            {
+                return false;
+            }
+        }
+        if let Some(start_ms) = self.start_ms.filter(|&t| t > 0)
+            && job.started_ms > 0
+            && job.started_ms.saturating_add(60_000) < start_ms as u64
+        {
+            return false;
+        }
+        true
+    }
 }
 
 /// How long a task without its own start in the transcript stays running after its last sign of
@@ -322,13 +354,13 @@ pub(super) fn bounded_text(content: &Value) -> String {
 impl Background {
     pub(super) fn tool(&mut self, tool: &str, item: ItemId, name: &str, input: &Value, timestamp: Option<&str>) {
         if name.starts_with("mcp__") {
-            // Only `run` names the job's worker, effort and folder; `result`, `cancel` and `list`
-            // take a job id and would show an empty worker call.
-            let worker_call = (name == "mcp__workers__run").then(|| Arc::new(WorkerCall::from_input(input)));
+            // Only `run` on a recognized workers bridge names the job's worker, effort and folder;
+            // `result`, `cancel` and `list` take a job id and would show an empty worker call.
+            let worker_call = crate::bridge::is_worker_run_tool(name).then(|| Arc::new(WorkerCall::from_input(input)));
             self.mcp_calls
                 .insert(tool.into(), McpCall { tool: item, time: timestamp.and_then(chat::clock_ms), worker_call });
         }
-        if matches!(name, "mcp__workers__result" | "mcp__workers__cancel") {
+        if crate::bridge::is_worker_result_tool(name) || crate::bridge::is_worker_cancel_tool(name) {
             let mut jobs: Vec<String> = ["job", "job_id"]
                 .iter()
                 .filter_map(|key| input[*key].as_str())
@@ -340,7 +372,7 @@ impl Background {
             jobs.dedup();
             if !jobs.is_empty() {
                 let time = timestamp.and_then(chat::clock_ms);
-                self.wait_calls.insert(tool.into(), (item, time, jobs, name == "mcp__workers__cancel"));
+                self.wait_calls.insert(tool.into(), (item, time, jobs, crate::bridge::is_worker_cancel_tool(name)));
             }
         }
         if name == "Workflow" {
@@ -812,6 +844,7 @@ impl Background {
             let mut row =
                 unseen(tool, id.clone(), task.job.clone(), task.name.clone(), task.start_ms, alive, end, now_ms);
             row.worker_call.clone_from(&task.worker_call);
+            row.worker_launch = task.worker_launch && crate::bridge::job_id(&format!("{}.json", task.job)).is_some();
             extra.push(row);
         }
         for (job, seen) in &self.jobs_seen {
@@ -819,7 +852,7 @@ impl Background {
                 continue;
             }
             let end = self.job_ends.get(job).filter(|e| e.at > seen.tool).or(seen.end.as_ref());
-            extra.push(unseen(
+            let mut row = unseen(
                 seen.first,
                 job.clone(),
                 job.clone(),
@@ -828,7 +861,10 @@ impl Background {
                 seen.alive_ms,
                 end,
                 now_ms,
-            ));
+            );
+            // B5: a mere `result`/`cancel` lookup must never manufacture launch ownership.
+            row.worker_launch = false;
+            extra.push(row);
         }
         tasks.extend(extra);
         tasks.sort_by_key(|t| (t.status != McpStatus::Running, std::cmp::Reverse(t.tool)));
@@ -849,6 +885,8 @@ impl Background {
                 McpTask {
                     tool: start.call.tool,
                     worker_call: start.call.worker_call.clone(),
+                    worker_launch: start.call.worker_call.is_some()
+                        && crate::bridge::job_id(&format!("{}.json", start.job)).is_some(),
                     id: id.clone(),
                     job: start.job.clone(),
                     name: start.name.clone(),
@@ -1147,6 +1185,7 @@ fn unseen(
         job,
         name,
         worker_call: None,
+        worker_launch: false,
         status,
         start_ms,
         end_ms,
@@ -1980,5 +2019,120 @@ boom",
             .collect::<Vec<_>>();
         assert_eq!(running.len(), 3);
         assert!(running.contains(&"b1".to_owned()) && running.contains(&"b4".to_owned()));
+    }
+
+    #[test]
+    fn b5_cliworkers_carried_launch_time_and_lookup_non_ownership() {
+        let dir = TempDir::new("b5-cliworkers");
+        let orig = dir.0.join("orig.jsonl");
+        let launch_ts = "2026-12-21T10:00:00Z";
+        let result_ts = "2026-12-21T10:00:05Z";
+        let orig_lines = [
+            json!({
+                "type": "assistant", "timestamp": launch_ts,
+                "message": {"content": [
+                    {"id": "cw1", "type": "tool_use", "name": "mcp__cliworkers__run",
+                     "input": {"worker": "codex", "label": "lint", "prompt": "run lint"}}
+                ]}
+            }),
+            json!({
+                "type": "user", "timestamp": result_ts,
+                "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "cw1",
+                     "content": "MCP tool \"cliworkers/run\" started server-side task job_cw1_1-lint. It was moved to the background as task k_cw1."}
+                ]}
+            }),
+        ];
+        put(&orig, &format!("{}\n", orig_lines.map(|v| v.to_string()).join("\n")));
+
+        // 1. Direct transcript recognizes mcp__cliworkers__run as a verified worker_launch.
+        let r_orig = Reader::open(&orig, 1 << 20).unwrap();
+        let launched = r_orig.mcp_tasks().into_iter().find(|t| t.job == "job_cw1_1-lint").expect("cliworkers launch");
+        assert!(launched.worker_launch, "mcp__cliworkers__run must set worker_launch");
+        assert_eq!(launched.worker_call.as_ref().and_then(|c| c.worker.as_deref()), Some("codex"));
+        let expected_start_ms = chat::clock_ms(launch_ts).unwrap();
+        assert_eq!(launched.start_ms, Some(expected_start_ms));
+
+        // 2. BackgroundWatch carries the verified cliworkers launch with its original launch time.
+        let mut watch = BackgroundWatch::new(&orig, 0).unwrap();
+        while watch.poll(|| false).unwrap() == BackgroundProgress::Scanning {}
+        let carry = watch.carry_at(chat::clock_ms("2026-12-21T10:01:00Z").unwrap());
+        assert_eq!(carry.open(), Some(BackgroundWork::Mcp), "expected running carried cliworkers job");
+        let carried_entry = carry.monitors().mcp().get("k_cw1").expect("carried cliworkers task");
+        assert!(carried_entry.worker_launch, "carried mcp__cliworkers__run must retain worker_launch");
+        assert_eq!(carried_entry.start_ms, Some(expected_start_ms), "carried task must preserve launch timestamp");
+
+        // 3. In the successor transcript (20 minutes later), a `result` lookup on the carried job
+        //    keeps original launch provenance while a `result` lookup on a FOREIGN job NEVER
+        //    manufactures worker_launch ownership.
+        let succ = dir.0.join("succ.jsonl");
+        let later_ts = "2026-12-21T10:20:00Z";
+        let succ_lines = [
+            json!({
+                "type": "assistant", "timestamp": later_ts,
+                "message": {"content": [
+                    {"id": "r1", "type": "tool_use", "name": "mcp__cliworkers__result",
+                     "input": {"job": "job_cw1_1-lint", "wait_seconds": 0}},
+                    {"id": "r2", "type": "tool_use", "name": "mcp__workers__result",
+                     "input": {"job": "job_foreign_9-other", "wait_seconds": 0}}
+                ]}
+            }),
+            json!({
+                "type": "user", "timestamp": later_ts,
+                "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "r1", "content": "job_cw1_1-lint: running"},
+                    {"type": "tool_result", "tool_use_id": "r2", "content": "job_foreign_9-other: running"}
+                ]}
+            }),
+        ];
+        put(&succ, &format!("{}\n", succ_lines.map(|v| v.to_string()).join("\n")));
+        let r_succ = Reader::open(&succ, 1 << 20).unwrap();
+        let now_ms = chat::clock_ms(later_ts).unwrap();
+        let tasks = r_succ.mcp_tasks_with(carry.monitors(), now_ms);
+
+        let make_done_job = |id: &str, worker: Option<&str>, label: Option<&str>| crate::bridge::Job {
+            id: id.into(),
+            label: label.map(str::to_owned),
+            worker: worker.map(str::to_owned),
+            model: None,
+            effort: None,
+            effort_default: false,
+            directory: std::path::PathBuf::new(),
+            dir: dir.0.clone(),
+            state: crate::bridge::State::Done,
+            owner_gone: false,
+            started_ms: expected_start_ms as u64,
+            running_ms: Some(expected_start_ms as u64),
+            finished_ms: Some((expected_start_ms + 1_200_000) as u64),
+            last_event_ms: None,
+            last_tool: None,
+            in_flight: None,
+            waiting: None,
+            owner: Some(1),
+            child_pid: None,
+            saved_ms: now_ms as u64,
+            log: std::path::PathBuf::new(),
+        };
+
+        let carried_task = tasks.iter().find(|t| t.job == "job_cw1_1-lint").expect("carried task");
+        assert!(carried_task.worker_launch, "carried handover descendant keeps worker_launch");
+        assert_eq!(
+            carried_task.start_ms,
+            Some(expected_start_ms),
+            "carried task compares against original launch time"
+        );
+        let bridge_job = make_done_job("job_cw1_1-lint", Some("codex"), Some("lint"));
+        assert!(
+            carried_task.matches_bridge_job(&bridge_job),
+            "long-running carried job must match bridge job using original launch time even after a 20m lookup"
+        );
+
+        let foreign_task = tasks.iter().find(|t| t.job == "job_foreign_9-other").expect("observed foreign job");
+        assert!(!foreign_task.worker_launch, "mere result lookup must NEVER set worker_launch");
+        let foreign_bridge_job = make_done_job("job_foreign_9-other", None, None);
+        assert!(
+            !foreign_task.matches_bridge_job(&foreign_bridge_job),
+            "unproved foreign job observed via result must NOT match for goal attribution"
+        );
     }
 }

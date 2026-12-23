@@ -63,6 +63,22 @@ fn finish(ledger: &Arc<Shells>, b: &Background) {
     b.finish(Ending::Exit(0), &Arc::downgrade(ledger));
 }
 
+/// Waits until the end of the session's command is in its file. While another test holds the output
+/// cache the save is only queued; a handover and the next turn write what is queued first.
+fn end_saved(s: &Session, file: &std::path::Path) {
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        let flushed = s.flush_results();
+        let text = std::fs::read_to_string(file).unwrap();
+        let mut rows = text.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok());
+        if flushed.is_ok() && rows.any(|row| row["item"]["end"].is_array() && row["item"]["file"].is_string()) {
+            return;
+        }
+        assert!(Instant::now() < until, "the end was not saved: {flushed:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// The window's path for an undo the user confirmed: the message that follows the undo is sent
 /// with the confirmation, which makes the undo final and runs the turn. Gives whether that
 /// turn's request told of the fixture's end.
@@ -214,6 +230,7 @@ fn each_ending_in_the_provider_request_once() {
                                 id: "user_retry".into(),
                                 prompt: "retry".repeat(4096).into(),
                                 own: true,
+                                pastes: Vec::new(),
                             }))));
                             broken(None);
                             s.settle().unwrap();
@@ -235,6 +252,7 @@ fn each_ending_in_the_provider_request_once() {
                             id: "goal".into(),
                             prompt: "automatic".into(),
                             own: false,
+                            pastes: Vec::new(),
                         }))));
                         if moment == Running && job {
                             // Finish while the automatic round is underway. Even a
@@ -253,7 +271,9 @@ fn each_ending_in_the_provider_request_once() {
                         assert_eq!(body.matches("REPORT_END").count(), usize::from(moment != Running), "{case}");
                     }
                     Model | Reopen => {
-                        lost = moment == Running && (event == Reopen || job);
+                        // A closed session loses running work on reopen, whereas a same-folder
+                        // model switch (`reopen_file`) carries live background shells and calls.
+                        lost = event == Reopen && moment == Running;
                         if event == Model {
                             let mut config = s.inner.config.clone();
                             config.model = "other".into();
@@ -1289,7 +1309,7 @@ fn a_failed_model_change_still_gets_the_saved_news_to_the_model() {
         store.append(Message::assistant().with_text("started")).unwrap();
         finish(&ledger, &b);
         // The change saves what ended untold first, then fails: the old session goes on.
-        assert!(s.switch_model(&Secret::default(), false, |_| Err("open failed".into())).is_err());
+        assert!(s.switch_model(&Secret::default(), false, true, |_| Err("open failed".into())).is_err());
         assert!(s.inner.has_news(), "the saved notice is news until a request carries it");
         requested(&model, 2, "the saved notice starts a turn");
         rested(&s, "the turn after the failed change");
@@ -1434,6 +1454,7 @@ fn handover_reads_only_a_preview_and_links_the_original_archive() {
         b.collect(&[b'.'; 65536]);
     }
     finish(&source.inner.tools.context().shells, &b);
+    end_saved(&source, &dir.path().join("source.jsonl"));
     let archive = |id: &str| {
         let path = dir.path().join(format!("{id}.jsonl"));
         let name = std::fs::read_to_string(&path)
@@ -1605,6 +1626,7 @@ fn handover_after_eviction_keeps_the_preview_and_reports_the_gap() {
     source.stop();
     b.collect(&vec![b'x'; 40_000]);
     finish(&source.inner.tools.context().shells, &b);
+    end_saved(&source, &dir.path().join("source.jsonl"));
     let last = |id: &str| {
         std::fs::read_to_string(dir.path().join(format!("{id}.jsonl")))
             .unwrap()
@@ -1628,4 +1650,141 @@ fn handover_after_eviction_keeps_the_preview_and_reports_the_gap() {
     assert!(text.ends_with("REPORT_END"));
     assert!(lost > 0);
     assert_eq!(saved["at"], lost);
+}
+
+/// The publication gate is held for as long as a slow disk takes to save a record. Stop does not wait
+/// for it: the turn is cancelled before anything is saved.
+#[test]
+fn stop_cancels_the_turn_before_it_waits_for_the_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let (answer, held) = std::sync::mpsc::channel();
+    let model = FakeModel::start(vec![Reply::Gate(held, Box::new(ok(0)))]);
+    let s = opened("stop", &settings(&model, dir.path()));
+    s.send("start");
+    requested(&model, 1, "stop");
+    let ledger = s.inner.tools.context().shells.clone();
+    let b = ledger.fixture(false);
+    let cancel = s.inner.state.lock().unwrap().cancel.clone().unwrap();
+    let gate = ledger.sealed.lock().unwrap();
+    std::thread::scope(|scope| {
+        let stop = scope.spawn(|| s.stop());
+        let until = Instant::now() + Duration::from_secs(5);
+        while !cancel.is_cancelled() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (cancelled, saved) = (cancel.is_cancelled(), stop.is_finished());
+        drop(gate);
+        assert!(cancelled, "Stop waited for the disk");
+        assert!(!saved, "Stop returns once the record is saved");
+    });
+    drop(answer);
+    rested(&s, "stop");
+    let record = std::fs::read_to_string(s.history_path().unwrap()).unwrap();
+    let paused = |line: &str| {
+        serde_json::from_str::<Value>(line)
+            .is_ok_and(|row| row["item"]["id"] == b.id() && row["item"]["resume"].as_u64() > Some(0))
+    };
+    assert!(record.lines().any(paused), "what ran at Stop is held for the user: {record}");
+}
+
+/// A command that ends just as Stop marks it: its end is saved with the mark, so a chat opened again
+/// does not tell of it before the user's next message.
+#[test]
+fn a_command_that_ends_while_stop_marks_it_waits_for_the_user_after_a_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = FakeModel::start(vec![]);
+    let config = settings(&model, dir.path());
+    let s = opened("stop", &config);
+    let b = pending_command(&s);
+    let shells = Arc::downgrade(&s.inner.tools.context().shells);
+    *s.inner.tools.context().shells.pausing.lock().unwrap() = Some(Box::new(move |b| {
+        let (shells, ending) = (shells.upgrade().unwrap(), b.clone());
+        std::thread::spawn(move || finish(&shells, &ending));
+        b.wait_ended_within(Duration::from_millis(500));
+    }));
+    s.stop();
+    assert!(b.wait_ended());
+    drop(b);
+    drop(s);
+    let saved = std::fs::read_to_string(dir.path().join("stop.jsonl")).unwrap();
+    let rows = saved.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok());
+    let last = rows.rev().find(|row| row["op"] == "work").unwrap()["item"].clone();
+    assert!(last["end"].is_array() && last["resume"].as_u64() > Some(0), "{last}");
+    let s = opened("stop", &config);
+    assert!(!s.inner.has_news(), "told without the user");
+    let told = s.conversation().messages().iter().any(|m| m.as_concat_text().contains("REPORT_END"));
+    assert!(!told, "told without the user");
+    assert!(s.inner.take_news(false, Delivery::User).unwrap().as_concat_text().contains("REPORT_END"));
+}
+
+/// A session with a staged undo that removed `made.txt`, whose last save failed: what is in its
+/// way, and the plan saved first, which is put back once the disk works again.
+fn undone_and_not_saved(config: &Config, dir: &std::path::Path) -> (Session, impl Fn() + use<>) {
+    let s = opened("undo", config);
+    let prompt = Message::user().with_generated_id_if_missing().with_text("start");
+    let id = prompt.id.clone().unwrap();
+    s.inner.store.append(prompt).unwrap();
+    s.inner.store.append(Message::assistant().with_text("done")).unwrap();
+    let made = dir.join("made.txt");
+    s.inner.undo.before_change(&id, &made).unwrap();
+    std::fs::write(&made, "made").unwrap();
+    s.inner.undo.after_change(&id, &made, b"made");
+    let plan = crate::undo::Undo::dir(&s.inner.undo).join("staged.json");
+    let first = dir.join("first.json");
+    let (at, to) = (plan.clone(), first.clone());
+    *s.inner.undo.meanwhile.lock().unwrap() = Some(Box::new(move |_| {
+        std::fs::rename(&at, &to).unwrap();
+        std::fs::create_dir_all(at.join("in the way")).unwrap();
+    }));
+    s.stage_undo(&id, true).unwrap();
+    assert!(!made.exists());
+    let works_again = move || {
+        std::fs::remove_dir_all(&plan).unwrap();
+        std::fs::rename(&first, &plan).unwrap();
+    };
+    (s, works_again)
+}
+
+#[test]
+fn an_undo_whose_last_save_failed_is_saved_later() {
+    for later in ["action", "close", "model"] {
+        let dir = tempfile::tempdir().unwrap();
+        let model = FakeModel::start(vec![]);
+        let config = settings(&model, dir.path());
+        let (s, works_again) = undone_and_not_saved(&config, dir.path());
+        works_again();
+        let made = dir.path().join("made.txt");
+        let redone = match later {
+            "action" => {
+                s.prepare_action().unwrap();
+                // As after a crash that comes now.
+                crate::undo::Undo::open(crate::undo::Undo::dir(&s.inner.undo).to_path_buf()).redo(true)
+            }
+            "close" => {
+                drop(s);
+                opened("undo", &config).redo(true)
+            }
+            _ => s.reopen_file(config.clone(), Arc::new(|| ()), None).unwrap().redo(true),
+        };
+        assert_eq!(redone.unwrap(), Vec::<std::path::PathBuf>::new(), "{later}");
+        assert_eq!(std::fs::read_to_string(made).unwrap(), "made", "{later}");
+    }
+}
+
+#[test]
+fn a_session_is_not_replaced_while_its_undo_cannot_be_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = FakeModel::start(vec![]);
+    let config = settings(&model, dir.path());
+    let (s, works_again) = undone_and_not_saved(&config, dir.path());
+    let told = s.undo_unsaved().expect("told");
+    let why = s.reopen_file(config.clone(), Arc::new(|| ()), None).err().expect("replaced").to_string();
+    assert!(
+        why.starts_with("The end of the undo could not be saved") && told.starts_with("The end of the undo"),
+        "{why}"
+    );
+    works_again();
+    s.prepare_action().unwrap();
+    assert_eq!(s.undo_unsaved(), None);
+    assert!(s.reopen_file(config, Arc::new(|| ()), None).unwrap().redo(true).unwrap().is_empty());
 }

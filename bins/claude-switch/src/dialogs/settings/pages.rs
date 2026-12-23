@@ -26,7 +26,7 @@ use std::time::Instant;
 const NAV_W: f32 = 146.0;
 const NAV_ROW: f32 = 32.0;
 /// The shortest a rail row gets when the pages do not fit a short window at [`NAV_ROW`].
-const NAV_ROW_MIN: f32 = 26.0;
+const NAV_ROW_MIN: f32 = 25.0;
 const NAV_TOP: f32 = 54.0;
 const GAP: f32 = 8.0;
 // Allow the native form's own dialog margins (16 on each side and 24 above/below).
@@ -118,6 +118,8 @@ pub struct Settings {
     /// The Appearance page's palette swatch under the pointer, and the one pressed.
     swatch_hover: Option<(u32, usize)>,
     swatch_pressed: Option<(u32, usize)>,
+    /// The form was given a press that has not ended: it may hold a drag.
+    form_held: bool,
     layout: Layout,
     /// The page being left, until the next frame draws it once more for the switch.
     leaving: Option<(usize, Form)>,
@@ -142,6 +144,7 @@ impl Settings {
             pressed: None,
             swatch_hover: None,
             swatch_pressed: None,
+            form_held: false,
             layout: Layout::default(),
             leaving: None,
             switch: PageTransition::new("settings-page").with_timing(SWITCH, fluent::DECELERATE),
@@ -361,6 +364,10 @@ impl Settings {
             return SettingsEvent::Form(Outcome::None);
         }
         if *key == KeyName::Space && !(mods.ctrl || mods.alt || mods.shift) && self.space_peeks() {
+            // A peek would swallow the release that ends a drag.
+            if self.form_held {
+                return SettingsEvent::Form(Outcome::None);
+            }
             self.peek.by = Some(peek::By::Space);
             return SettingsEvent::Form(Outcome::Redraw);
         }
@@ -478,6 +485,7 @@ impl Settings {
             return SettingsEvent::Form(Outcome::None);
         }
         let outcome = press(&mut self.form);
+        self.form_held = true;
         if self.layout.rail.contains(x, y) && outcome == Outcome::Closed {
             // The native form dismisses its open dropdown or picker first, returning
             // Redraw (or a reverted colour), not Closed. Do not click through them.
@@ -493,6 +501,7 @@ impl Settings {
     }
 
     pub(crate) fn release(&mut self, x: f32, y: f32) -> SettingsEvent {
+        self.form_held = false;
         if self.end_peek(peek::By::Mouse) {
             return SettingsEvent::Form(Outcome::Redraw);
         }
@@ -517,6 +526,7 @@ impl Settings {
     pub(crate) fn cancel(&mut self) -> SettingsEvent {
         self.pressed = None;
         self.swatch_pressed = None;
+        self.form_held = false;
         self.cancel_peek();
         SettingsEvent::Form(self.form.cancel())
     }
@@ -531,6 +541,7 @@ impl Settings {
         let swatch = self.swatch_at(x, y);
         let swatch_changed = std::mem::replace(&mut self.swatch_hover, swatch) != swatch;
         let changed = (std::mem::replace(&mut self.hover, hover) != hover) | swatch_changed;
+        let (x, y) = if self.has_palettes() && !self.form_held { tiles::hover_point(&self.form, x, y) } else { (x, y) };
         self.form.pointer_move(x, y) || changed || peek_changed
     }
 
@@ -561,6 +572,7 @@ impl Settings {
 
     /// The button went up on a held text drag.
     pub(crate) fn text_release(&mut self, x: f32, y: f32, now: Instant, gfx: &mut Gfx) -> SettingsEvent {
+        self.form_held = false;
         SettingsEvent::Form(self.form.pointer_release((x, y), now, gfx))
     }
 
@@ -1190,6 +1202,17 @@ mod tests {
         // A number does nothing with Space: it peeks.
         s.form.focus_row(super::super::SET_CORNERS);
         assert!(matches!(space(&mut s, mods), SettingsEvent::Form(Outcome::Redraw)));
+        assert!(s.peeking());
+        assert!(s.cancel_peek());
+        // With the mouse held on the form it does not: the peek would swallow the release.
+        let body = s.form.body_rect();
+        s.press(body.right() - 5.0, body.y + 10.0, mods, 1);
+        s.form.focus_row(super::super::SET_CORNERS);
+        space(&mut s, mods);
+        assert!(!s.peeking());
+        s.release(body.right() - 5.0, body.y + 10.0);
+        s.form.focus_row(super::super::SET_CORNERS);
+        space(&mut s, mods);
         assert!(s.peeking());
         assert!(s.cancel_peek());
         // The Close button keeps it.

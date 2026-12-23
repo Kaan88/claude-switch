@@ -36,6 +36,7 @@ impl App for AppState {
         self.setup_notifications(cx);
         self.install_menu_bar();
         self.autosave_start(now);
+        self.configure_remote();
         self.timers(cx);
     }
 
@@ -249,7 +250,8 @@ impl AppState {
                     self.opencode_chat_wheel(cx, x, y, dx, dy, precise);
                 } else if !self.picture_overlay() && self.drawer_wheel_sideways(x, y, dx) {
                     // A shell in Chat's drawer, wider than the drawer, moved sideways.
-                } else if !(!self.picture_overlay() && self.chat_wheel(x, y, dy))
+                } else if dy != 0.0
+                    && !(!self.picture_overlay() && self.chat_wheel(x, y, dy))
                     && !self.session_wheel(cx.size().0, x, y, dy, precise)
                     && !self.wheel_other_pane(x, y, dy)
                     && self.term_area.contains(x, y)
@@ -260,14 +262,10 @@ impl AppState {
             }
             Event::Wheel { dy, .. } => {
                 let (x, y) = self.mouse;
-                if let Some(p) = &mut self.palette {
-                    if !p.edit_menu_open() {
-                        p.wheel(dy);
-                    }
-                } else if self.accounts_dd.is_open() {
-                    self.accounts_dd.wheel(x, y, dy);
-                } else if let Some((_, menu)) = &mut self.menu {
-                    menu.scroll_by(-dy);
+                if dy == 0.0 {
+                    // Turned sideways: these scroll up and down only.
+                } else if self.list_wheel(x, y, dy) {
+                    // An open list over everything else has it.
                 } else if self.dialog.is_some() {
                     dialogs::wheel(self, x, y, dy);
                 } else if self.usage.popup.open {
@@ -432,6 +430,9 @@ impl AppState {
                 if time("take_native_open_jobs", || self.take_native_open_jobs(now)) {
                     cx.request_redraw_all();
                 }
+                if time("remote_tick", || self.remote_tick(now)) {
+                    cx.request_redraw_all();
+                }
                 if self.marks_flush_at.is_some_and(|at| at <= now) {
                     time("save_marks", || self.save_marks_soon());
                     if self.info.is_some() {
@@ -460,6 +461,7 @@ impl AppState {
                         if time("check_workers_folder", || self.check_workers_folder()) {
                             cx.request_redraw_all();
                         }
+                        time("poll_workers", || self.poll_workers());
                         if time("check_copy_deletes", || self.check_copy_deletes(now)) {
                             cx.request_redraw_all();
                         }
@@ -567,6 +569,7 @@ impl AppState {
                 use crate::keytrace::time;
                 let changed = time("take_switch_update", || self.take_switch_update(cx.now()))
                     | time("collect_config", || self.collect_config())
+                    | time("remote_tick", || self.remote_tick(cx.now()))
                     | time("take_jobs", || self.take_jobs())
                     | time("take_launch_profiles", || self.take_launch_profiles(cx.now()))
                     | time("take_workers", || self.take_workers())
@@ -877,6 +880,7 @@ impl AppState {
             cx.request_redraw_all();
             return;
         }
+        self.remote.stop();
         let restarting = std::mem::take(&mut self.switch_update.restarting);
         if restarting {
             let forced_dark = self.forced_dark;
@@ -893,6 +897,7 @@ impl AppState {
                 }
                 self.quit = false;
                 self.park_cancelled_codex_reviews(cx.now());
+                self.configure_remote();
                 self.error("Could not restart Claude Switch", error.to_string());
                 cx.request_redraw_all();
                 return;

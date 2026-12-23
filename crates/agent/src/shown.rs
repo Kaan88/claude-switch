@@ -20,6 +20,8 @@ pub struct Shown {
     pub kind: ShownKind,
     /// A prompt's pictures: media type and base64 data, in the order sent.
     pub pictures: Vec<(String, String)>,
+    /// Byte ranges in a prompt's text that came from pasted-text cards.
+    pub pastes: Vec<std::ops::Range<usize>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -43,6 +45,10 @@ pub enum ShownKind {
 
 /// The shown pieces of `conversation`, in order. Tool results are put on their calls.
 pub fn shown(conversation: &Conversation) -> Vec<Shown> {
+    shown_with_pictures(conversation, true)
+}
+
+pub(crate) fn shown_with_pictures(conversation: &Conversation, include_pictures: bool) -> Vec<Shown> {
     let mut results = std::collections::HashMap::new();
     let mut calls = std::collections::HashMap::new();
     for (i, message) in conversation.messages().iter().enumerate() {
@@ -80,6 +86,7 @@ pub fn shown(conversation: &Conversation) -> Vec<Shown> {
                 created: message.created,
                 kind: ShownKind::Compacted(message.as_concat_text()),
                 pictures: Vec::new(),
+                pastes: Vec::new(),
             });
             continue;
         }
@@ -95,6 +102,7 @@ pub fn shown(conversation: &Conversation) -> Vec<Shown> {
                 created: message.created,
                 kind: ShownKind::Background(text),
                 pictures: Vec::new(),
+                pastes: Vec::new(),
                 inherited: crate::history::inherited(message),
             }));
             continue;
@@ -109,13 +117,18 @@ pub fn shown(conversation: &Conversation) -> Vec<Shown> {
                     MessageContent::Text(t) if !t.text.is_empty() => {
                         text.push(crate::steer::unwrap(&t.text).to_owned())
                     }
-                    MessageContent::Image(p) => pictures.push((p.mime_type.clone(), p.data.clone())),
+                    MessageContent::Image(p) => {
+                        let data = if include_pictures { p.data.clone() } else { String::new() };
+                        pictures.push((p.mime_type.clone(), data));
+                    }
                     _ => continue,
                 }
                 first.get_or_insert(j);
             }
             if let Some(j) = first {
-                let kind = ShownKind::Prompt(text.join("\n"));
+                let prompt_text = text.join("\n");
+                let pastes = crate::history::pastes(message, &prompt_text);
+                let kind = ShownKind::Prompt(prompt_text);
                 out.push(Shown {
                     message: i,
                     block: j,
@@ -124,6 +137,7 @@ pub fn shown(conversation: &Conversation) -> Vec<Shown> {
                     created: message.created,
                     kind,
                     pictures,
+                    pastes,
                 });
             }
         }
@@ -154,6 +168,7 @@ pub fn shown(conversation: &Conversation) -> Vec<Shown> {
                 created: message.created,
                 kind,
                 pictures: Vec::new(),
+                pastes: Vec::new(),
             });
         }
     }

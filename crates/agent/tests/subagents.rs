@@ -1057,15 +1057,22 @@ fn subagent_cannot_read_or_kill_parent_or_sibling_shells() {
                     Tokens::default(),
                 ),
                 3 => fake::anthropic_turn(&["All children done."], &[], Tokens::default()),
-                4 => fake::anthropic_turn(
-                    &[],
-                    &[
-                        Call("p_read_a", "BashOutput", json!({"bash_id": "bash_2"})),
-                        Call("p_kill_a", "KillShell", json!({"shell_id": "bash_2"})),
-                        Call("p_kill_p", "KillShell", json!({"shell_id": "bash_1"})),
-                    ],
-                    Tokens::default(),
-                ),
+                4 => {
+                    // Wait until child A's shell wrote its output before the parent reads it.
+                    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                    while !dir_for_handler.join("a_ready").exists() && std::time::Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    fake::anthropic_turn(
+                        &[],
+                        &[
+                            Call("p_read_a", "BashOutput", json!({"bash_id": "bash_2"})),
+                            Call("p_kill_a", "KillShell", json!({"shell_id": "bash_2"})),
+                            Call("p_kill_p", "KillShell", json!({"shell_id": "bash_1"})),
+                        ],
+                        Tokens::default(),
+                    )
+                }
                 _ => fake::anthropic_turn(&["Parent cleaned up."], &[], Tokens::default()),
             }
         }

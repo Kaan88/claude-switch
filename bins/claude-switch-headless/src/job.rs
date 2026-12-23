@@ -424,7 +424,13 @@ impl<'a> Job<'a> {
             }
             // Nothing asks or wakes here (`setup::config`), and nobody names the session.
             // A wait for a busy gateway is an `api_retry` too.
-            Event::Ask { .. } | Event::Children | Event::Title(_) | Event::Woke | Event::Busy(_) => {}
+            Event::Ask { .. }
+            | Event::Children
+            | Event::Title(_)
+            | Event::NextPrompt(_)
+            | Event::Woke
+            | Event::Busy(_)
+            | Event::ContextWindowLowered { .. } => {}
             Event::Idle(end) => {
                 self.flush();
                 // A background command's start or end that came with the turn's last step.

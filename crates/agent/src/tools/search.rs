@@ -44,7 +44,7 @@ impl SearchKind {
 }
 
 /// The search provider a session searches with.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchProvider {
     pub name: String,
     pub kind: SearchKind,

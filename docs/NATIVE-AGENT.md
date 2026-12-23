@@ -128,7 +128,8 @@ Read, Write, Edit, Bash, Grep, Glob, WebFetch, TodoWrite, AskUserQuestion, BashO
 SessionHistory, then WebSearch when a search provider is set, Task for subagents, Skill when there are
 skills, and the tools of the tab's MCP servers.
 
-- **Permission mode**, one per tab, in the tab's `⋯` menu. A change holds at once, for the running
+- **Permission mode**, one per tab, in the tab's `⋯` menu, on the message box's **Mode** button and
+  with `/permissions ask|edits|open|sandbox`. A change holds at once, for the running
   turn and its subagents too: waiting cards that the new mode allows settle themselves, and calls
   that have not started ask again if it no longer does. Worktree tabs and forks start in their
   tab's mode.
@@ -146,7 +147,8 @@ skills, and the tools of the tab's MCP servers.
     the like) still ask.
   - **Sandbox**: auto mode, below, with network access as its option. Commands run in a sandbox
     without asking. Write and Edit run as in Edits, also in the temporary folders. The extra
-    folders of Settings are for commands only. WebFetch, WebSearch and MCP tools ask as in Ask.
+    folders of Settings are for commands only. WebFetch, WebSearch and MCP tools ask as in Ask,
+    unless a saved rule allows all tools.
 
   Native tabs saved before there were modes move to Open, which the window says until you close
   the message. A mode you pick is kept with the conversation: opened again from the list, copied or
@@ -182,8 +184,10 @@ skills, and the tools of the tab's MCP servers.
   is not approved is saved as that exact script. Pushes, deletions, shells, interpreters, runners
   and commands that run a program named in an argument (`git rebase --exec`, `git bisect run`) are
   never covered by a prefix, and scripts that cannot be split into plain commands ask each time.
-- **Allow all tools in this folder** is a saved rule from before the modes. It still holds in Ask
-  and Edits mode where it was saved; the tab's menu shows it there, to switch it off. It runs commands
+- **Allow all tools in this folder** is a saved rule from before the modes. It still holds in every
+  mode where it was saved, and the Mode button then says "all allowed"; the tab's menu shows it, to
+  switch it off. In Sandbox mode it lets WebFetch, WebSearch and MCP tools run without asking, and
+  commands stay in the sandbox. In Ask and Edits mode it runs commands
   with your rights and without a sandbox — including redirections, variables, substitutions, loops,
   heredocs, here-strings and multi-line scripts. The check of the command text is a help, not a
   wall. Changing a switch or saving a rule immediately releases matching calls already waiting for
@@ -381,7 +385,7 @@ When a handover is ready, a separate notice brings the new session the results t
 
 ## Goals
 
-Choose **Set goal…** in a native tab's menu. The tab starts work when idle. Each finished round gets a separate review. A missing result starts another round with what is missing. A blocker, a failed review, two rounds without progress or the round limit pauses the goal. The limit uses the goal setting in Settings › Chat (five by default, counting the first round).
+Choose **Set goal…** in a native tab's menu. The tab starts work when idle. Each finished round gets a separate review. An answer that ends with `GOAL STATUS: WAITING` holds the review while work of the goal runs, and so does an answer without a status line while a subagent of the goal works, each for 20 minutes at most. `BLOCKED` pauses the goal and `MET` is reviewed at once, also while subagents work. Work from before the goal holds it only when the answer says that it waits and nothing of the goal's own runs, for the same 20 minutes. A missing result starts another round with what is missing. A blocker, a failed review, two rounds without progress or the round limit pauses the goal. The limit uses the goal setting in Settings › Chat (five by default, counting the first round).
 
 Use **Pause**, **Edit goal…** or **Clear goal** above the toolbar or in the tab menu. Pause leaves the current turn to finish. Stop pauses the goal, ends the turn and all subagents, and cancels any planned continuation. A command can finish in the background. Its result waits for your next message. Undo removes the subagents started in the undone turns. Questions and permissions wait for your answer as usual. Switch keeps the goal text in the session's marks and reopens it paused. Setting or resuming a goal after Stop starts a fresh round count and uses the remaining model calls. Work that ran when you stopped still waits for a message of your own, also inside the goal's rounds; work the goal starts itself is told as usual. A handover takes an active goal along and pauses the original's, unless the new session has one already. While a goal is active, the title request waits for it. At the call limit, **Resume with fresh budget** starts a new allowance. The estimated cost includes reviews at the reviewer's price.
 
@@ -416,6 +420,9 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
   A model picked while the tab opens is applied when the session is ready, including after
   **Try again**. The choice takes effect before a new tab sends its handover. A message already
   staged for sending finishes saving and sending before the model changes.
+  A message goes to the endpoint, model and effort chosen when you sent it. If another one is
+  chosen before it leaves, or the change is refused, it stays unsent in the tab and the tab says
+  so. **Send now** sends it to the model chosen by then.
   Approvals and questions from a reopened session appear first so you can answer them.
 - `/sessions` lists the folder's native sessions. They also show in the Sessions list and Ctrl+K.
 - `/undo` and `/redo` put back the files Write and Edit changed, from copies kept per turn.
@@ -607,7 +614,8 @@ can), and the model goes on from it. The earlier conversation stays on screen an
 message box keeps what you typed, and the point can trigger again later in the same session. A
 message sent while the summary is written is kept: that summary is dropped without a word and
 written again once the tab is idle. A failed automatic summary is reported and retried with growing
-pauses. Reaching the handover point or getting a full-context error brings the next attempt forward.
+pauses. After four failed tries in a row it stops until your next message or **Compact**.
+Reaching the handover point or getting a full-context error brings the next attempt forward.
 Compaction and handover wait for a staged undo to be resolved. If another window has continued the conversation,
 the tab asks you to close and reopen it before writing a summary.
 Late titles are safe. **Hand over to a new session** in the tab's
@@ -766,8 +774,14 @@ conversation search, search by meaning, Quick Switcher, and command palette rega
 
 - Each turn goes to the tab's endpoint. The header for claude-workers' gateway goes only to your own
   endpoints, never to a provider of the list.
-- Picture attachments use image parts. A path in message text stays text. Models known to take
-  only text get an image omission marker in replayed history.
+- Picture attachments use image parts. Non-image files and folders attached via drag-and-drop or
+  **Attach…** are inserted as path references in message text. Models known to take only text get
+  an image omission marker in replayed history.
+- Pasted-text cards keep their byte ranges in the message's metadata on disk so they stay cards
+  after sending and after reopening a conversation.
+- When **Suggest the next prompt** is enabled in Settings › Chat, a completed idle turn makes one
+  tool-free request to suggest a follow-up prompt (accepted with **Tab** or click, never sent on
+  its own).
 - Goal reviews use the selected reviewer model on the tab’s endpoint.
 - WebFetch fetches the address the model asks for, and WebSearch sends the query to your search
   provider: at once in Open mode, else after you allow it.

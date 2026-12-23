@@ -71,7 +71,9 @@ fn run(roots: &Roots, action: Action) -> Update {
                         Some(origin) => secret::read_at(roots, &name, &origin),
                         None => secret::read(roots, &name),
                     };
-                    let saved = matches!(value, Ok(Some(_)));
+                    // A removal that failed can be tried again with Remove; until then a new key
+                    // under the name is refused.
+                    let saved = matches!(value, Ok(Some(_))) || secret::removal_pending(roots, &name);
                     (name, saved)
                 })
                 .collect(),
@@ -228,8 +230,14 @@ fn take_with(st: &mut AppState, refresh_page: bool) -> bool {
                 if let Some(origin) = origin {
                     confirm_saved(st, &name, &origin);
                     st.native_key_saved(&name, &origin, typed.trim());
+                } else {
+                    st.invalidate_search_key_cache();
+                    st.sync_native_search();
                 }
                 st.toast("The key is saved.".into(), Instant::now());
+            } else if origin.is_none() {
+                st.invalidate_search_key_cache();
+                st.sync_native_search();
             }
             if let Some(endpoint) = then {
                 let i = st.config.native_agent.endpoints.iter().position(|e| e == endpoint.as_ref());
@@ -268,7 +276,9 @@ fn confirm_saved(st: &mut AppState, name: &str, origin: &str) {
 
 pub(crate) fn finish(st: &mut AppState) {
     next(st);
-    let deadline = Instant::now() + std::time::Duration::from_secs(2);
+    // A save may first wait for another window and for another process that change the store, and
+    // is lost when this one ends before it.
+    let deadline = Instant::now() + 2 * secret::LONGEST_WAIT + std::time::Duration::from_secs(1);
     while st.native_page.credentials.job.is_some() && Instant::now() < deadline {
         if !take_with(st, false) {
             std::thread::sleep(std::time::Duration::from_millis(10));

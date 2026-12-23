@@ -90,6 +90,19 @@ impl Ui {
         self.find = None;
     }
 
+    pub(crate) fn take_find(&mut self) -> Option<ConvFind> {
+        self.find.take()
+    }
+
+    pub(crate) fn restore_find(&mut self, mut conv: ConvFind) {
+        conv.built = None;
+        conv.searched = None;
+        conv.texts.clear();
+        conv.by_row.clear();
+        conv.edited = Some(Instant::now());
+        self.find = Some(conv);
+    }
+
     /// The query or a toggle changed: search again, at the time the size of the conversation
     /// allows.
     pub(crate) fn find_edited(&mut self, now: Instant) {

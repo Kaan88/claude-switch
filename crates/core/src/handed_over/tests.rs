@@ -689,3 +689,41 @@ fn cause_b_cleanup_never_deletes_native_and_blocker3_claude_guard_rechecks_succe
     assert!(rep3.removed.is_empty(), "mismatched successor prompt must block Claude cleanup");
     assert!(orig3.file.exists());
 }
+
+#[test]
+fn b3_after_api_error_only_matching_continuation_retry_proves_delivery() {
+    let f = Fixture::new("ho-b3-api-error");
+    let handover_prompt = "## Goal\n\nContinue from summary.";
+    let expected = prompt_digest(handover_prompt);
+
+    // 1. Handover prompt -> API error -> DIFFERENT prompt -> successful answer: MUST NOT count as delivered.
+    let wrong_after_error = f.write_session(
+        B,
+        &[
+            json!({"type":"user","uuid":"u1","timestamp":"2026-12-14T10:00:00Z","message":{"role":"user","content":handover_prompt}}).to_string(),
+            json!({"type":"assistant","uuid":"e1","isApiErrorMessage":true,"timestamp":"2026-12-14T10:00:01Z","message":{"role":"assistant","content":[{"type":"text","text":"API Error: 529 overloaded"}]}}).to_string(),
+            json!({"type":"user","uuid":"u2","timestamp":"2026-12-14T10:00:05Z","message":{"role":"user","content":"Never mind, do something completely different."}}).to_string(),
+            json!({"type":"assistant","uuid":"a2","timestamp":"2026-12-14T10:00:08Z","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Sure, doing that instead."}]}}).to_string(),
+        ],
+    );
+    assert!(
+        !prompt_delivered(&wrong_after_error.file, &expected),
+        "a different prompt answered after an API error must NOT prove handover delivery"
+    );
+
+    // 2. Handover prompt -> API error -> EXACT retry of handover prompt -> successful answer: DOES prove delivery.
+    let f2 = Fixture::new("ho-b3-exact-retry");
+    let exact_retry = f2.write_session(
+        B,
+        &[
+            json!({"type":"user","uuid":"u1","timestamp":"2026-12-14T10:00:00Z","message":{"role":"user","content":handover_prompt}}).to_string(),
+            json!({"type":"assistant","uuid":"e1","isApiErrorMessage":true,"timestamp":"2026-12-14T10:00:01Z","message":{"role":"assistant","content":[{"type":"text","text":"API Error: 529 overloaded"}]}}).to_string(),
+            json!({"type":"user","uuid":"u2","timestamp":"2026-12-14T10:00:05Z","message":{"role":"user","content":"## Goal\r\n\r\nContinue from summary."}}).to_string(),
+            json!({"type":"assistant","uuid":"a2","timestamp":"2026-12-14T10:00:08Z","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Continuing now."}]}}).to_string(),
+        ],
+    );
+    assert!(
+        prompt_delivered(&exact_retry.file, &expected),
+        "exact continuation retry (with normalized CRLF) after an API error must prove handover delivery"
+    );
+}

@@ -100,7 +100,7 @@ pub(in crate::view) fn rank_files_cancel<'a>(
 }
 
 /// Earlier prompts containing every word of `query`, newest first, each once.
-pub(super) fn rank_prompts<'a>(newest_first: impl Iterator<Item = &'a str>, query: &str) -> Vec<&'a str> {
+pub(in crate::view) fn rank_prompts<'a>(newest_first: impl Iterator<Item = &'a str>, query: &str) -> Vec<&'a str> {
     let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     let mut seen = std::collections::HashSet::new();
     newest_first

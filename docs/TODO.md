@@ -103,6 +103,30 @@ Updated 2026-12-22. Read `DESIGN.md` first. Line numbers under "Open" are those 
   title wider than the card, or a narrow window, asks for permission. `view/opencode/asks/draw.rs`, `draw_subagent_badge`: the
   badge counts as read only when the whole title fits on one line. Wrap the title, or count the shortened badge as seen.
 
+- **Every handover and search leaves a chat behind in OpenCode** (owner, 2026-12-22: "why does it leave clutter?"). To see it:
+  let OpenCode write a handover, then count the sessions named "Claude Switch handover" in its database; `opencode session list`
+  does not show them. On the owner's PC there were 1,543, 235 of them from one day, since each part of a long summary is a run
+  of its own. Cause: `bins/claude-switch/src/compact_runner.rs` (`make_metered`, `search_request`) runs OpenCode with
+  `--archived`, which only hides the session, and nothing deletes it. OpenCode 2.6.7 has no option to save nothing. To do:
+  - Delete the session once its answer is read, and also after a failure, a timeout or a cancel.
+  - Clear out what a crash left behind: only sessions Switch made itself (its title and its `cs-` agent), older than a day.
+
+- **A native tab's compaction summary loses IDs, branches and commits** (found 2026-12-22 in the owner's coordinator chat). To
+  see it: let a long native chat with background jobs, worktrees and subagents compact, then read the summary. After six
+  compactions that chat's summary said "IDs, worktrees, branches, and commit hashes are unknown", though the chat had them.
+  Probable cause, not proven: `crates/core/src/compact.rs` gives an outside writer only answers and fixed tool categories
+  (`Work::consented`), and asks for about 700 characters a section. To do: have Switch add these facts itself, from its own
+  records and after the writer's text: running background commands and subagents with their IDs, and the worktrees, branches
+  and commits last used. Redact them as the rest is, and keep what an outside writer is sent unchanged.
+
+- **A subagent on a model with no known context window is compacted at 32,000 tokens** (seen 2026-12-22). Two subagents on
+  `claude-opus-5-5-high`, which the gateway's saved model list does not have, compacted twice each within 30 seconds of their
+  start, got nearly empty summaries ("Goal: unknown") and wrote nothing after the second. Cause: `effective_window`
+  (`crates/agent/src/config.rs`) assumes 64,000, and `running_point` (`compaction/running.rs`) keeps half of that free, while
+  the instructions and tools alone took 30,692. To see it: start a subagent on a model name missing from the endpoint's list. To
+  do: find the window by the model's base name without its effort, else from the catalogue; say so when it stays unknown; and
+  never compact when the fixed part leaves almost nothing to win.
+
 ### Asked for by the owner
 
 - **Opening a session in another account should just work, without the question about copying the chat** (owner,
@@ -177,6 +201,16 @@ Updated 2026-12-22. Read `DESIGN.md` first. Line numbers under "Open" are those 
   tabs, OpenCode tabs or native tabs is hard to tell, and Settings › Native agent grows long (endpoints and all providers,
   search, rules, MCP servers, instructions, skills, waits).
 
+- **A native tab's notification says nothing useful** (owner, 2026-12-22: "notification description seems irrelevant with native
+  tabs"). It shows the chat's name and always "Waiting for you" (`bins/claude-switch/src/attention.rs`, `attention_tick`),
+  whether the agent asks for permission, asks a question, failed or simply finished. The name can be stale too: the owner's
+  chat still had the name of its first task hours later. To do:
+  - Say what happened, from the tab's own status (`opencode_chat/types.rs`, `Status`): the question, the command or tool that
+    needs approval, the error, or the first words of the final answer. Without markdown, cut to one or two lines.
+  - While background commands or subagents of the chat still run, say so ("Answered, 3 agents still running").
+  - Keep keys masked as the tab does. Offer a setting that hides the text, since Windows can show it on the lock screen.
+  - Name a chat again when its subject has clearly changed, but never one the user named.
+
 ### Claude Code 2.1.332 to 2.1.353
 
 What Switch does not handle yet (read 2026-12-20, checked again in the code 2026-12-22; not seen in the running app):
@@ -215,10 +249,6 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
   - A list of sites the sandbox may reach: branch `feat/net-allowlist`.
 - **The interface audit against Claude tabs** (owner, 2026-12-21: "also do audit items properly"): 78 findings. 17 are merged
   (#184: session lists, search, hiding, details, archive). The numbers below are the audit's.
-  - 25 are built on `native/composer`, not merged: prompt recall and Ctrl+R (6, 7), `/compact`, slash commands, their arguments,
-    pins and shortcuts (8, 20-23), Send turning into Stop under the pointer (18), attaching any file (19), starters, lists and
-    width (24-26), goals (43), paste cards (47, 48), copying (49), suggestions (51); and what happens to running work: closing
-    and restarting (1-3), background messages (4), model changes (27), cost (28), retry status (33), activity (37).
   - Transcript, 16 not started: what a permission card shows, with diffs (5); actions and times on answers in between (9);
     detailed timeline (10); subagent rows (11); running and finished times (30, 31); patches and tool details (32); waiting,
     denied and interrupted calls (34-36); Undo under a prompt (44); "copied" said too early (50); branch after an answer (53);
@@ -238,7 +268,7 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
   listens on 127.0.0.1 only and is reached through the owner's Cloudflare Access, whose token Switch checks on every route. Each
   stage is a branch of its own and usable alone:
   - R1 read only: the native tabs, live (written on `feat/remote-r1`, not reviewed).
-  - R2 steer: send, queue, Take back, Stop. After `native/composer`.
+  - R2 steer: send, queue, Take back, Stop.
   - R3 approve: questions, permission cards, modes, sandbox and network.
   - R4 controls: model, effort, slash commands, goals, rename, close, details.
   - R5 conversation: undo, redo, clear, handover, compaction.
@@ -270,6 +300,13 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
 
 ## Completed follow-ups
 
+- **Native composer, 25 findings of the interface audit** (`native/composer-main`, 2026-12-23): prompt recall and Ctrl+R (6, 7),
+  `/compact`, slash commands, their arguments, pins and shortcuts (8, 20-23), Send turning into Stop under the pointer (18),
+  attaching any file (19), starters, lists and width (24-26), goals (43), paste cards (47, 48), copying (49), suggestions (51);
+  and what happens to running work: closing and restarting (1-3), background messages (4), model changes (27), cost (28), retry
+  status (33), activity (37). Two reviews of 2026-12-22 found ten faults (a 413 lowered the model's window for good, a goal
+  waited for ever for its own server, three ways to lose a draft or pasted text, five smaller ones); all are fixed, each with a
+  test. Not checked: a real gateway that answers 413, and the new Undo in the running app.
 - **This list checked against the code** (2026-12-22, at 562bfffc). Finished entries were moved here, shortened. The section
   "Logged review findings" is closed: seven were already fixed, ten are faults a user can still meet and are now under
   "Open", and the other 69 were dropped (OpenCode tabs only, unlikely, cosmetic or missing tests). The full text is in
