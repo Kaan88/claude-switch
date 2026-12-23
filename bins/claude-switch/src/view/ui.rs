@@ -3,6 +3,7 @@ pub(in crate::view) mod grid;
 mod handover;
 pub(super) use handover::{Cut, Divider};
 mod find;
+pub(crate) use find::ConvFind;
 mod input;
 mod jump_lines;
 mod markdown;
@@ -139,6 +140,9 @@ pub struct Ui {
     chat: bool,
     /// Opt-in for in-memory chats (OpenCode native chat) to offer the Rewind/Undo action on prompts.
     memory_rewind: bool,
+    /// Opt-in for native tabs so Ctrl+Shift+C copies transcript selection without changing
+    /// OpenCode or Claude Code tab shortcuts.
+    pub(crate) allow_shift_copy: bool,
     cache: Option<(u64, u64, f32, f32, Palette)>,
     generation: Option<u64>,
     offset: f32,
@@ -323,9 +327,14 @@ impl Ui {
         self.motion = Default::default();
     }
 
-    #[cfg(test)]
     pub(in crate::view) fn reading_offset(&self) -> Option<f32> {
         (!self.follow.active()).then_some(self.offset)
+    }
+
+    pub(in crate::view) fn restore_reading_offset(&mut self, offset: f32) {
+        self.offset = offset;
+        self.follow.pause();
+        self.suspend_motion();
     }
 
     pub(in crate::view) fn anchor(&self, session: &str) -> Option<ChatAnchor> {
@@ -655,6 +664,11 @@ impl Ui {
             self.working = footer;
             true
         }
+    }
+
+    #[cfg(test)]
+    pub(in crate::view) fn working_label(&self) -> Option<&str> {
+        self.working.as_ref().map(|w| w.label.as_str())
     }
 
     /// What runs now, said after the working line's time ("Running cargo test · 12s").

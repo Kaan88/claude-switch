@@ -103,6 +103,7 @@ The [guide](https://github.com/Kaan88/claude-switch/wiki) covers everything in d
 Node or Bun process behind it. It talks to a model endpoint you add in Settings › Native agent,
 such as a gateway, or your ChatGPT plan through OpenAI's sign-in. OpenCode tabs stay as they are.
 [docs/NATIVE-AGENT.md](docs/NATIVE-AGENT.md) covers its tools, settings and what it sends where.
+[docs/REMOTE.md](docs/REMOTE.md) shows how to read these tabs on your phone (off by default).
 
 ### `/switch-compact` inside Claude Code
 

@@ -1919,7 +1919,14 @@ mod tests {
     /// session's box.
     fn offered_with_delete(r: &mut Real, now: Instant) {
         cleared(r, Stage::Follow, now);
-        r.tab().in_place.as_mut().unwrap().delete_original = true;
+        let old_len =
+            r.st.by_id
+                .get(OLD)
+                .and_then(|&i| std::fs::metadata(&r.st.sessions[i].file).ok())
+                .map_or(u64::MAX, |m| m.len());
+        let job = r.tab().in_place.as_mut().unwrap();
+        job.basis = old_len;
+        job.delete_original = true;
         r.st.in_place_tick(now + FOLLOW_WAIT);
         assert!(r.st.in_place_tick(now + FOLLOW_WAIT * 2));
         assert!(r.tab().apply_live_identity(Some(NEW)));

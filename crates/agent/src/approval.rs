@@ -16,6 +16,19 @@ use crate::panics::{Held as _, Mutex};
 use crate::store::Loaded;
 use crate::tools::{ASKING, bash};
 
+/// Operation-note key storing exact `{server, tool, fingerprint}` records for pending MCP
+/// permission questions on their `ToolConfirmation` message.
+pub(crate) const MCP_ASKS_NOTE: &str = "mcp_asks";
+
+/// Exact MCP server and tool identity recorded with a pending MCP permission question so reopen
+/// binds only to that exact `(server, fingerprint)` and never guesses from the wire tool name.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RecordedMcp {
+    pub server: String,
+    pub tool: String,
+    pub fingerprint: String,
+}
+
 /// What a call's result says where no tool runs.
 pub const REFUSED: &str = "This session does not run tools, so the call was not made.";
 
@@ -25,10 +38,9 @@ pub struct Policy {
     /// No call runs ([`crate::Config::refuse_tools`]): each is refused here, before the tool step
     /// and without asking, so nothing pauses and nothing is read, written or started.
     pub refuse: bool,
-    /// MCP tools that only read and run without asking, by session name.
-    pub quiet: Vec<String>,
-    /// `(server_name, server_fingerprint)` pairs of MCP servers configured for this session (B20).
-    pub servers: Vec<(String, String)>,
+    /// Live tool provider, consulted per call to bind execution to the offered server/search
+    /// snapshot and verify that quiet MCP approval still belongs to the unchanged server.
+    pub tools: std::sync::Arc<crate::tools::Tools>,
     pub(crate) bash: Arc<std::sync::Mutex<crate::bash_approval::Approvals>>,
     /// Where a call a rule allowed is noted (not commands, which have `bash`), so it is checked
     /// again before it runs: the rules may have changed meanwhile, or a path's links.
@@ -57,7 +69,7 @@ impl Policy {
             return ApprovalDecision::Ask { prompt: None };
         };
         let reason = (unattended.0)(name, &input);
-        (self.declined)(Pending { id: id.to_owned(), name: name.to_owned(), input });
+        (self.declined)(Pending { id: id.to_owned(), name: name.to_owned(), input, mcp: None });
         ApprovalDecision::Deny { reason }
     }
 
@@ -91,10 +103,14 @@ impl ToolApproval<Loaded> for Policy {
         }
         let mut decisions = Vec::with_capacity(requests.len());
         for r in requests {
-            decisions.push(match &r.tool_call {
+            let decision = match &r.tool_call {
                 Ok(call) => self.decide(&r.id, call).await,
                 Err(_) => ApprovalDecision::Allow,
-            });
+            };
+            if matches!(decision, ApprovalDecision::Deny { .. }) {
+                self.tools.release_bound_call(&r.id);
+            }
+            decisions.push(decision);
         }
         Ok(decisions)
     }
@@ -116,12 +132,20 @@ impl Policy {
     async fn decide(&self, id: &str, call: &rmcp::model::CallToolRequestParams) -> ApprovalDecision {
         let name = call.name.to_string();
         let reads = matches!(name.as_str(), "Read" | "Grep" | "Glob");
-        let quiet = self.quiet.contains(&name);
+        // Binds the call to the server or search service the model was offered, before anything else.
+        let quiet = self.tools.bind_and_check_quiet(id, &name);
         let asks = ASKING.contains(&name.as_str()) || name.starts_with(crate::mcp::PREFIX);
         if !reads && !asks {
             return ApprovalDecision::Allow;
         }
         let input = serde_json::Value::Object(call.arguments.clone().unwrap_or_default());
+        if name.starts_with(crate::mcp::PREFIX) && matches!(self.tools.bound_mcp_current_fingerprint(id), Some(None)) {
+            self.set_reason(id, None);
+            return ApprovalDecision::Deny {
+                reason: "The MCP server for this tool changed or could not be confirmed.".into(),
+            };
+        }
+        let servers = self.tools.servers_for(id);
         let found = {
             // B7: the rules and approvals are copied, so no lock is held while the disk is looked at,
             // and that is done off the workers: the window writes to the rules, and a network folder
@@ -131,7 +155,7 @@ impl Policy {
                 (guard.clone(), self.rules.revision())
             };
             let session = self.bash.held().session.held().clone();
-            let (cwd, servers, attended) = (self.cwd.clone(), self.servers.clone(), self.unattended.is_none());
+            let (cwd, attended) = (self.cwd.clone(), self.unattended.is_none());
             let own = self.own.clone().filter(|_| attended);
             let (name, call, input) = (name.clone(), call.clone(), input.clone());
             crate::runtime::on_disk(move || {
@@ -231,6 +255,9 @@ pub struct Pending {
     pub id: String,
     pub name: String,
     pub input: serde_json::Value,
+    /// Exact MCP server/tool/fingerprint recorded when the question was asked (`None` for
+    /// non-MCP tools or older session files written before this record existed).
+    pub mcp: Option<RecordedMcp>,
 }
 
 /// The calls waiting for an answer, in the order they were made. Only the current turn's, as the
@@ -257,6 +284,7 @@ pub fn pending(conversation: &Conversation) -> Vec<Pending> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for m in messages.iter().filter(|m| !crate::history::inherited(m)) {
+        let recorded_map = m.metadata.operation_note("native", MCP_ASKS_NOTE);
         for c in &m.content {
             if let MessageContent::ActionRequired(a) = c
                 && let ActionRequiredData::ToolConfirmation { id, tool_name, arguments, .. } = &a.data
@@ -264,10 +292,15 @@ pub fn pending(conversation: &Conversation) -> Vec<Pending> {
                 && !responded.contains(id)
                 && seen.insert(id.clone())
             {
+                let mcp = recorded_map
+                    .and_then(|v| v.get(id))
+                    .and_then(|v| serde_json::from_value::<RecordedMcp>(v.clone()).ok())
+                    .filter(|r| !r.server.is_empty() && !r.tool.is_empty() && !r.fingerprint.is_empty());
                 out.push(Pending {
                     id: id.clone(),
                     name: tool_name.clone(),
                     input: serde_json::Value::Object(arguments.clone()),
+                    mcp,
                 });
             }
         }
@@ -298,8 +331,9 @@ mod tests {
                 folder_calls: Arc::default(),
                 own: None,
                 reasons: Arc::default(),
-                servers: Vec::new(),
-                quiet: Vec::new(),
+                tools: Arc::new(crate::tools::Tools::reading(Arc::new(crate::tools::Context::new(
+                    dir.path().to_path_buf(),
+                )))),
                 refuse: false,
                 unattended: None,
                 declined: Box::new(|_| {}),
@@ -351,6 +385,52 @@ mod tests {
 
             let decisions = check_handle.await.unwrap();
             assert!(matches!(decisions.as_slice(), [ApprovalDecision::Allow]));
+        });
+    }
+
+    #[test]
+    fn unattended_denial_releases_bound_call_reference() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let rules = crate::rules::SharedRules::default();
+            let search = crate::tools::SearchProvider {
+                name: "S".into(),
+                kind: crate::tools::SearchKind::SearXng,
+                base_url: "http://127.0.0.1:9".into(),
+                key: None,
+            };
+            let tools = Arc::new(
+                crate::tools::Tools::reading(Arc::new(crate::tools::Context::new(dir.path().to_path_buf())))
+                    .with_search(Some(search)),
+            );
+            let policy = Policy {
+                cwd: dir.path().to_path_buf(),
+                rules,
+                bash: Arc::default(),
+                folder_calls: Arc::default(),
+                reasons: Arc::default(),
+                tools: tools.clone(),
+                refuse: false,
+                unattended: Some(crate::config::Unattended(Arc::new(|_, _| "headless".into()))),
+                declined: Box::new(|_| {}),
+                own: None,
+                answered: Box::new(|| {}),
+            };
+            let msg = oi_kit_provider_types::conversation::message::Message::assistant().with_tool_request(
+                "ws-deny",
+                Ok(rmcp::model::CallToolRequestParams::new(crate::tools::search::NAME)
+                    .with_arguments(serde_json::Map::new())),
+            );
+            let req = match msg.content.into_iter().next().unwrap() {
+                MessageContent::ToolRequest(r) => r,
+                _ => unreachable!(),
+            };
+            let loaded = Loaded::for_test();
+            let conv = Conversation::empty();
+            let decisions = policy.check(&loaded, &conv, &[&req]).await.unwrap();
+            assert!(matches!(decisions.as_slice(), [ApprovalDecision::Deny { .. }]));
+            assert_eq!(tools.bound_call_count(), 0, "denied call must not retain bound search/MCP references");
         });
     }
 

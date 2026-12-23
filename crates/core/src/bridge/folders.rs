@@ -368,6 +368,23 @@ impl Folders {
         first.extend(rest);
         first
     }
+
+    /// The folders for Claude Code tabs: the default folder plus those set by Claude accounts'
+    /// `.claude.json` and approved project `.mcp.json` files (never OpenCode or Native folders).
+    pub fn claude_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = vec![self.default.clone()];
+        for (path, kind) in &self.files {
+            if !matches!(kind, Kind::Claude | Kind::Project { .. }) {
+                continue;
+            }
+            for dir in self.read.get(path).map(|(_, d)| d.as_slice()).unwrap_or_default() {
+                if !dirs.iter().any(|d| same_dir(d, dir)) {
+                    dirs.push(dir.clone());
+                }
+            }
+        }
+        dirs
+    }
 }
 
 /// The same folder written two ways (case and separators on Windows, a trailing separator).

@@ -502,7 +502,15 @@ fn answered_prompt(file: &Path) -> Option<String> {
                         crate::transcript::PasteEnvelope::User,
                     )));
                 } else if saw_error_since_prompt {
-                    continue;
+                    if leading.starts_with("[Request interrupted by user") {
+                        return None;
+                    }
+                    let retry_digest =
+                        prompt_digest(&crate::transcript::unwrap_pastes(&text, crate::transcript::PasteEnvelope::User));
+                    if prompt.as_deref() != Some(retry_digest.as_str()) {
+                        return None;
+                    }
+                    saw_error_since_prompt = false;
                 } else {
                     return None;
                 }
@@ -512,7 +520,9 @@ fn answered_prompt(file: &Path) -> Option<String> {
                     saw_error_since_prompt = true;
                     continue;
                 }
-                if matches!(v["message"]["stop_reason"].as_str(), Some("end_turn" | "stop_sequence")) {
+                if !saw_error_since_prompt
+                    && matches!(v["message"]["stop_reason"].as_str(), Some("end_turn" | "stop_sequence"))
+                {
                     answered |= content.as_str().is_some_and(|text| !text.trim().is_empty())
                         || content.as_array().is_some_and(|blocks| {
                             !blocks.iter().any(|block| block["type"] == "tool_use")

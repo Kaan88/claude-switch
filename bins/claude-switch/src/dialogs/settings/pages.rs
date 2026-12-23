@@ -26,7 +26,7 @@ use std::time::Instant;
 const NAV_W: f32 = 146.0;
 const NAV_ROW: f32 = 32.0;
 /// The shortest a rail row gets when the pages do not fit a short window at [`NAV_ROW`].
-const NAV_ROW_MIN: f32 = 26.0;
+const NAV_ROW_MIN: f32 = 25.0;
 const NAV_TOP: f32 = 54.0;
 const GAP: f32 = 8.0;
 // Allow the native form's own dialog margins (16 on each side and 24 above/below).

@@ -233,7 +233,8 @@ impl AppState {
     pub fn attach_picker(&self, cwd: Option<&std::path::Path>, chat: bool) {
         let Some(id) = self.tabs.active else { return };
         let proxy = self.proxy.clone();
-        let (label, extensions): (&str, &[&str]) = if chat && !self.opencode_chat_active() {
+        let native_active = self.tabs.shown().is_some_and(|t| t.native.is_some());
+        let (label, extensions): (&str, &[&str]) = if chat && (!self.opencode_chat_active() || native_active) {
             ("All files", &["*"])
         } else {
             ("Pictures", &["png", "jpg", "jpeg", "webp", "gif"])

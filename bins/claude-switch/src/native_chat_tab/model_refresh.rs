@@ -1325,7 +1325,7 @@ mod tests {
         .unwrap();
         let tab = open_tab(&mut st, &roots.home);
         let session = st.native_session(tab).unwrap();
-        assert_eq!(session.context_window(), Some(100_000));
+        assert_eq!(session.effective_window(), Some(100_000));
         assert_eq!(session.subagent_window("helper-model"), Some(50_000));
         assert_eq!(session.subagent_window("helper-model-high"), Some(50_000), "its model's, having none of its own");
         assert_eq!(
@@ -1347,7 +1347,7 @@ mod tests {
         st.config.native_agent.endpoints[0].models[0].context_window = Some(40_000);
         st.config.native_agent.endpoints[0].models[1].context_window = Some(120_000);
         st.check_native_points(Instant::now());
-        assert_eq!(session.context_window(), Some(100_000), "never change session window mid-turn");
+        assert_eq!(session.effective_window(), Some(100_000), "never change session window mid-turn");
         assert_eq!(session.subagent_window("helper-model"), Some(120_000));
         assert_eq!(session.subagent_window("main-model"), Some(40_000), "a subagent on the tab's own model");
         assert_eq!(
@@ -1366,7 +1366,7 @@ mod tests {
         }
         st.drain_opencode_chats(Instant::now());
         st.check_native_points(Instant::now());
-        assert_eq!(session.context_window(), Some(40_000));
+        assert_eq!(session.effective_window(), Some(40_000));
         assert_eq!(session.subagent_window("helper-model"), Some(120_000));
         assert_eq!(session.subagent_window("helper-model-high"), Some(120_000));
         let ctx = &st.tabs.get(tab).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().panels.context;
@@ -1385,7 +1385,7 @@ mod tests {
         // Clearing the listed model's window on purpose (`None`) must NOT fall back to 100_000.
         st.config.native_agent.endpoints[0].models[0].context_window = None;
         st.check_native_points(Instant::now());
-        assert_eq!(session.context_window(), None);
+        assert_eq!(session.effective_window(), None);
         let ctx = &st.tabs.get(tab).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().panels.context;
         assert_eq!(ctx.limit, None);
         assert_eq!(ctx.percent, None);
@@ -1393,12 +1393,46 @@ mod tests {
         // Only when the model itself vanishes from the endpoint does it fall back to the opened window.
         st.config.native_agent.endpoints[0].models.retain(|m| m.id == "helper-model-high");
         st.check_native_points(Instant::now());
-        assert_eq!(session.context_window(), Some(100_000));
+        assert_eq!(session.effective_window(), Some(100_000));
         assert_eq!(session.subagent_window("helper-model"), Some(50_000), "a subagent's model too");
         assert_eq!(
             st.tabs.get(tab).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().panels.context.limit,
             Some(100_000)
         );
+    }
+
+    /// A subagent on another model has the limit a refusal taught, from the start and later.
+    #[test]
+    fn a_learned_window_holds_for_subagents_on_that_model() {
+        let fake = FakeModel::start(Vec::new());
+        let model = |id: &str, window| NativeModel { id: id.into(), context_window: window, ..NativeModel::default() };
+        let ep = gateway(
+            &unique_name("learned-helper"),
+            &fake.url,
+            vec![
+                model("main-model", Some(100_000)),
+                model("helper-model", Some(200_000)),
+                model("unknown-model", None),
+                model("late-model", Some(200_000)),
+            ],
+        );
+        let (mut st, roots, _scratch) = real_app("learned-helper", vec![ep.clone()]);
+        st.config.native_agent.set_learned_window(&ep, "helper-model", 60_000);
+        st.config.native_agent.set_learned_window(&ep, "unknown-model", 50_000);
+        let tab = open_tab(&mut st, &roots.home);
+        let session = st.native_session(tab).unwrap();
+        let opened = session.reviewer().subagent_windows;
+        assert_eq!(opened.get("helper-model"), Some(&60_000), "at the start");
+        assert_eq!(opened.get("unknown-model"), Some(&50_000), "at the start");
+        st.config.native_agent.set_learned_window(&ep, "late-model", 70_000);
+        st.check_native_points(Instant::now());
+        for (model, window) in [("helper-model", 60_000), ("unknown-model", 50_000), ("late-model", 70_000)] {
+            assert_eq!(session.subagent_window(model), Some(window), "{model}");
+        }
+        // Also when the list leaves the model out for a while.
+        st.config.native_agent.endpoints[0].models.retain(|m| m.id == "main-model");
+        st.check_native_points(Instant::now());
+        assert_eq!(session.subagent_window("helper-model"), Some(60_000));
     }
 
     #[test]
