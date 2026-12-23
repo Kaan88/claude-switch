@@ -2880,6 +2880,14 @@ impl Session {
         self.inner.state.lock().unwrap().running
     }
 
+    /// Whether events wait for [`Self::drain`]. A turn's end is queued before the session looks at
+    /// rest, so what the window knows of a session at rest is current only once none wait.
+    pub fn has_events(&self) -> bool {
+        let mut q = self.inner.events.queue.lock().unwrap();
+        q.catch_up();
+        !q.events.is_empty()
+    }
+
     /// The events since the last call.
     pub fn drain(&self) -> Vec<Event> {
         self.drain_turns().into_iter().map(|p| p.0).collect()

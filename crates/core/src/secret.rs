@@ -161,16 +161,24 @@ pub fn save_long(roots: &crate::Roots, name: &str, value: &str) -> io::Result<()
     }
     imp::save(roots, &count(name), &format!("{}@{new_gen}", pieces.len()))?;
     // The old generation is no longer read; removing it is tidying, so a failure is not an error.
-    for i in 0..old_n {
-        let _ = imp::remove(roots, &piece(name, old_gen, i));
-    }
-    for i in pieces.len()..MAX_PIECES {
-        if imp::read(roots, &piece(name, Some(new_gen), i))?.is_none() {
+    let mut old: Vec<String> = (0..old_n).rev().map(|i| piece(name, old_gen, i)).collect();
+    old.extend(left_over(roots, name, Some(new_gen), pieces.len()).unwrap_or_default());
+    let _ = native::remove_entries(roots, &old);
+    Ok(())
+}
+
+/// The pieces of `generation` that are still kept, from number `from` on, the last one first:
+/// removed in that order, a removal that stops part way leaves pieces this finds again.
+fn left_over(roots: &crate::Roots, name: &str, generation: Option<u8>, from: usize) -> io::Result<Vec<String>> {
+    let mut found = Vec::new();
+    for target in (from..MAX_PIECES).map(|i| piece(name, generation, i)) {
+        if imp::read(roots, &target)?.is_none() {
             break;
         }
-        let _ = imp::remove(roots, &piece(name, Some(new_gen), i));
+        found.push(target);
     }
-    Ok(())
+    found.reverse();
+    Ok(found)
 }
 
 /// How many pieces the current value has, and their generation.
@@ -204,22 +212,15 @@ pub fn read_long(roots: &crate::Roots, name: &str) -> io::Result<Option<String>>
 pub fn remove_long(roots: &crate::Roots, name: &str) -> io::Result<()> {
     let _writing = writing(roots);
     let (n, generation) = read_count(roots, name)?;
-    imp::remove(roots, &count(name))?;
-    for i in 0..n.max(1) {
-        imp::remove(roots, &piece(name, generation, i))?;
+    // The count goes first: without it nothing is read. Every generation is looked through, since
+    // a save or a removal that stopped part way leaves pieces no count tells of.
+    let mut all = vec![count(name)];
+    for g in [None, Some(0), Some(1)] {
+        let counted = if g == generation { n } else { 0 };
+        all.extend(left_over(roots, name, g, counted)?);
+        all.extend((0..counted).rev().map(|i| piece(name, g, i)));
     }
-    // A generation left by a save that stopped part way.
-    let other = match generation {
-        Some(1) => Some(0),
-        _ => Some(1),
-    };
-    for i in 0..MAX_PIECES {
-        if imp::read(roots, &piece(name, other, i))?.is_none() {
-            break;
-        }
-        imp::remove(roots, &piece(name, other, i))?;
-    }
-    Ok(())
+    native::remove_entries(roots, &all)
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -695,6 +696,22 @@ mod tests {
         assert_eq!(super::read_long(&roots, &name).unwrap(), None);
         assert_eq!(super::imp::read(&roots, &super::piece(&name, Some(0), 0)).unwrap(), None);
         assert!(super::save_long(&roots, &name, "é").is_err());
+        // A removal that stopped after the count and the last piece is finished by the next one.
+        for _ in 0..2 {
+            super::save_long(&roots, &name, &long).unwrap();
+            let (n, g) = super::read_count(&roots, &name).unwrap();
+            assert!(n >= 3);
+            {
+                let _writing = super::writing(&roots);
+                super::native::remove_entries(&roots, &[super::count(&name), super::piece(&name, g, n - 1)]).unwrap();
+            }
+            super::remove_long(&roots, &name).unwrap();
+            for i in 0..n {
+                assert_eq!(super::imp::read(&roots, &super::piece(&name, g, i)).unwrap(), None, "piece {i}");
+            }
+            // The next save is of the other generation.
+            plant(&super::count(&name), "0@1");
+        }
     }
 
     #[test]
