@@ -1919,6 +1919,29 @@ fn a_goal_and_a_message_go_in_the_order_they_were_sent() {
     assert!(last.find("Verify changes").is_some_and(|goal| Some(goal) < last.find("After the goal")), "{last}");
 }
 
+/// A turn that fails gives its queued message back. One sent later, which waited for a goal, is held
+/// behind it: it does not go in alone, into the same failure.
+#[test]
+fn a_message_behind_a_goal_is_held_when_the_turn_fails() {
+    let (finish, gate) = mpsc::channel();
+    let refused = json!({"error": {"type": "invalid_request_error", "message": "Not today"}});
+    let model =
+        FakeModel::start(vec![Reply::Gate(gate, Box::new(Reply::status(400, refused))), answer("Must not be asked.")]);
+    let mut pane = open(&model, &tempfile_dir("failed-line"));
+    pane.send(1, "first", "First");
+    pane.until("the turn runs", |_| model.model_requests().len() == 1);
+    pane.send(2, "earlier", "Earlier");
+    start_goal(&pane, "reviewer", 1);
+    pane.send(3, "later", "Later");
+    pane.drain();
+    assert_eq!(pane.status.native_line, [("later".to_owned(), AFTER_GOAL)]);
+    finish.send(()).unwrap();
+    pane.until("the turn failed", |p| p.status.run == RunState::Idle);
+    settle(&mut pane);
+    assert_eq!((model.model_requests().len(), held(&pane)), (1, vec!["earlier", "later"]));
+    assert!(pane.status.native_line.is_empty());
+}
+
 /// The end of the stopped turn is not the end of a goal that was set after Stop.
 #[test]
 fn a_goal_set_while_the_turn_stops_starts_after_it() {
@@ -3367,6 +3390,7 @@ fn the_call_limit_is_not_shown_as_an_api_error() {
             kind,
             pictures: vec![],
             pastes: vec![],
+            subagent: None,
         };
         item(&shown, false).kind
     };

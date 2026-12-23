@@ -2784,6 +2784,18 @@ impl Inner {
                 if self.status.retry.take().is_some() {
                     self.status_changed = true;
                 }
+                // The session gave back what waited in it. What the line has was sent later: it is held
+                // too, and does not go in before them, into the same failure. After Stop the line has
+                // only what the user sends again.
+                if end.gives_back() && !self.stopping && !self.line.is_empty() {
+                    let outgoing = &self.status.outgoing;
+                    let summary = self.line.iter().any(|w| outgoing.iter().any(|o| o.id == w.id && o.text.handover));
+                    self.line.clear();
+                    if summary {
+                        self.summary_stays();
+                    }
+                    self.status_changed = true;
+                }
                 // Stop paused the goal of the turn it ended: one that has not started was set since.
                 let set_since = |goal: &goal::Goal| self.stopping && goal.unstarted().is_some();
                 if let Some(goal) = self.meter.goal.lock().unwrap().as_mut().filter(|g| !set_since(g)) {
