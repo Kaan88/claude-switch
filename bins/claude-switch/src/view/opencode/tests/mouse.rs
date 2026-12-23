@@ -6,7 +6,8 @@ use crate::state::{AppState, Target};
 use crate::view::chat::readme_shots::{self, Size};
 use mdshared_ui::host::Event;
 
-const SIZE: Size = Size { w: 1280., h: 800., scale: 1. };
+/// High enough that the native tab's menu, longer where a sandbox exists, ends over the transcript.
+const SIZE: Size = Size { w: 1280., h: 1000., scale: 1. };
 
 fn click(app: &mut AppState, r: Rect, button: Button) {
     let (x, y) = (r.cx(), r.cy());
