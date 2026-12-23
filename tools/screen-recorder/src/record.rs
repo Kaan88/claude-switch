@@ -380,73 +380,9 @@ impl Recorder {
         s
     }
 
-    /// The screen as the fixtures' `.ansi` form: cursor, size, wrapped rows, modes, then each
-    /// row with its SGR styles.
-    fn ansi(&self) -> String {
-        let c = self.screen.cursor();
-        let m = self.screen.modes();
-        let mut s = format!("cursor {} {}\n@size {} {}\n", c.row, c.col, self.screen.cols(), self.screen.rows());
-        let wrapped: Vec<String> = (0..self.screen.rows())
-            .filter(|&r| self.screen.line(r).is_some_and(|l| l.wrapped()))
-            .map(|r| r.to_string())
-            .collect();
-        if !wrapped.is_empty() {
-            let _ = writeln!(s, "@wrapped {}", wrapped.join(" "));
-        }
-        let paste = if m.bracketed_paste { " paste" } else { "" };
-        let alt = if m.alt_screen { " alt" } else { "" };
-        let _ = writeln!(s, "@modes{paste}{alt}{}", if c.visible { " cursor" } else { "" });
-        let color = |c: Color, base: u8| match c {
-            Color::Default => String::new(),
-            Color::Indexed(n) => format!(";{base};5;{n}"),
-            Color::Rgb(r, g, b) => format!(";{base};2;{r};{g};{b}"),
-        };
-        let bits = [
-            (Attrs::BOLD, 1),
-            (Attrs::DIM, 2),
-            (Attrs::ITALIC, 3),
-            (Attrs::UNDERLINE, 4),
-            (Attrs::BLINK, 5),
-            (Attrs::INVERSE, 7),
-            (Attrs::HIDDEN, 8),
-            (Attrs::STRIKE, 9),
-        ];
-        let plain = format!("{ESC}[0m");
-        for r in 0..self.screen.rows() {
-            let Some(line) = self.screen.line(r) else { continue };
-            let cells = line.cells();
-            let end = cells
-                .iter()
-                .rposition(|c| c.ch != ' ' || c.attrs != Attrs::NONE || c.bg != Color::Default)
-                .map_or(0, |e| e + 1);
-            let mut last = plain.clone();
-            for cell in cells[..end].iter().filter(|c| !c.is_spacer()) {
-                let mut sgr = format!("{ESC}[0");
-                for (bit, code) in bits {
-                    if cell.attrs.contains(bit) {
-                        let _ = write!(sgr, ";{code}");
-                    }
-                }
-                sgr.push_str(&color(cell.fg, 38));
-                sgr.push_str(&color(cell.bg, 48));
-                sgr.push('m');
-                if sgr != last {
-                    s.push_str(&sgr);
-                    last = sgr;
-                }
-                s.push(cell.ch);
-            }
-            if last != plain {
-                s.push_str(&plain);
-            }
-            s.push('\n');
-        }
-        s
-    }
-
     fn snap(&mut self, name: &str) -> Result<(), Abort> {
         for (path, text) in [
-            (self.out.join(format!("{name}.ansi")), redact(&self.ansi())),
+            (self.out.join(format!("{name}.ansi")), redact(&ansi(&self.screen))),
             (self.out.join(format!("{name}.txt")), redact(&self.text())),
         ] {
             std::fs::write(&path, text).map_err(|e| Abort::Io(format!("{}: {e}", path.display())))?;
@@ -1474,6 +1410,72 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<usize> {
     }
 }
 
+/// The screen as the fixtures' `.ansi` form: cursor, size, wrapped rows, modes, then each
+/// row with its SGR styles.
+fn ansi(screen: &Screen) -> String {
+    let c = screen.cursor();
+    let m = screen.modes();
+    let mut s = format!("cursor {} {}\n@size {} {}\n", c.row, c.col, screen.cols(), screen.rows());
+    let wrapped: Vec<String> =
+        (0..screen.rows()).filter(|&r| screen.line(r).is_some_and(|l| l.wrapped())).map(|r| r.to_string()).collect();
+    if !wrapped.is_empty() {
+        let _ = writeln!(s, "@wrapped {}", wrapped.join(" "));
+    }
+    let paste = if m.bracketed_paste { " paste" } else { "" };
+    let alt = if m.alt_screen { " alt" } else { "" };
+    let _ = writeln!(s, "@modes{paste}{alt}{}", if c.visible { " cursor" } else { "" });
+    let color = |c: Color, base: u8| match c {
+        Color::Default => String::new(),
+        Color::Indexed(n) => format!(";{base};5;{n}"),
+        Color::Rgb(r, g, b) => format!(";{base};2;{r};{g};{b}"),
+    };
+    let bits = [
+        (Attrs::BOLD, 1),
+        (Attrs::DIM, 2),
+        (Attrs::ITALIC, 3),
+        (Attrs::UNDERLINE, 4),
+        (Attrs::BLINK, 5),
+        (Attrs::INVERSE, 7),
+        (Attrs::HIDDEN, 8),
+        (Attrs::STRIKE, 9),
+    ];
+    let plain = format!("{ESC}[0m");
+    for r in 0..screen.rows() {
+        let Some(line) = screen.line(r) else { continue };
+        let cells = line.cells();
+        // A blank with a mark on it (an accent, U+FE0F) is something drawn.
+        let end = (0..cells.len())
+            .rfind(|&col| {
+                let c = &cells[col];
+                c.ch != ' ' || c.attrs != Attrs::NONE || c.bg != Color::Default || !line.marks(col).is_empty()
+            })
+            .map_or(0, |e| e + 1);
+        let mut last = plain.clone();
+        for (col, cell) in cells[..end].iter().enumerate().filter(|(_, c)| !c.is_spacer()) {
+            let mut sgr = format!("{ESC}[0");
+            for (bit, code) in bits {
+                if cell.attrs.contains(bit) {
+                    let _ = write!(sgr, ";{code}");
+                }
+            }
+            sgr.push_str(&color(cell.fg, 38));
+            sgr.push_str(&color(cell.bg, 48));
+            sgr.push('m');
+            if sgr != last {
+                s.push_str(&sgr);
+                last = sgr;
+            }
+            s.push(cell.ch);
+            s.push_str(line.marks(col));
+        }
+        if last != plain {
+            s.push_str(&plain);
+        }
+        s.push('\n');
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1502,6 +1504,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn a_recorded_screen_keeps_accents_and_joined_emoji() {
+        let text = "e\u{301} \u{1f44d}\u{1f3fd} \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} \u{2764}\u{fe0f}| end";
+        let mut screen = Screen::new(40, 2, 0);
+        screen.feed(format!("\x1b[1m{text}\x1b[0m\r\nx \u{301}").as_bytes());
+        let recorded = ansi(&screen);
+        let rows: Vec<&str> = recorded.lines().skip_while(|l| !l.starts_with("@modes")).skip(1).collect();
+        let mut copy = Screen::new(40, 2, 0);
+        copy.feed(rows.join("\r\n").as_bytes());
+        assert_eq!(copy.row_text(0), text);
+        assert!((0..2).all(|r| copy.line(r) == screen.line(r)), "{recorded}");
+    }
     #[test]
     fn a_script_waits_for_words_in_any_case() {
         let mut screen = Screen::new(60, 3, 0);

@@ -247,3 +247,82 @@ fn cells_are_painted_in_the_terminal_themes_colours() {
     g.draw(&mut p, (0.0, 0.0), Rect::new(0.0, 15.0, 56.0, 30.0), None, &pal, &mut look);
     assert!(bmp.pixels.chunks(4).all(|px| px[..3] == [9, 9, 9]));
 }
+
+#[test]
+fn accents_and_joined_emoji_are_kept_copied_and_selected_whole() {
+    let joined = crate::term::JOINED;
+    let g = grid(&format!("{joined}| end"), 40);
+    assert_eq!(g.text(), format!("{joined}| end"));
+    // A press on the thumb's cells and on the bar after the heart: whole characters only.
+    let thumb = joined.find('\u{1f44d}').unwrap();
+    let after = joined[thumb..].find(' ').unwrap() + thumb;
+    assert_eq!((g.at(5.0 * 7.0, 1.0), g.at(7.0 * 7.0, 1.0)), (thumb, after));
+    assert_eq!(g.at(13.0 * 7.0, 1.0), joined.len());
+    let drawn = g.rects(thumb..after);
+    assert_eq!(drawn.len(), 1);
+    assert_eq!((drawn[0].x, drawn[0].w), (5.0 * 7.0, 2.0 * 7.0));
+}
+
+/// A heart takes one cell and in its emoji form two: counted by its single characters, the rows
+/// were too few and the first ones scrolled away.
+#[test]
+fn a_line_of_characters_that_grow_keeps_its_first_rows() {
+    for heart in ["\u{2764}\u{fe0f}", "\u{2764}\u{1b}[1m\u{fe0f}\u{1b}[0m", "1\u{fe0f}\u{20e3}"] {
+        let source = format!("first {}", heart.repeat(60));
+        for cols in [5, 10, 11] {
+            let text = grid(&source, cols).text().replace(' ', "");
+            assert_eq!(text, strip(&source).replace(' ', ""), "{cols} columns");
+        }
+    }
+}
+
+#[test]
+fn any_mixture_of_joined_characters_is_kept_whole_at_any_width() {
+    let pieces = [
+        "a",
+        " ",
+        "漢",
+        "e\u{301}",
+        "\u{1f44d}\u{1f3fd}",
+        "\u{1f3fd}",
+        "\u{2764}",
+        "\u{fe0f}",
+        "\u{200d}",
+        "\u{1f468}\u{200d}\u{1f469}",
+        "\u{1f1f9}\u{1f1f7}",
+        "\u{e01}\u{e33}",
+        "\u{995}\u{9bf}",
+        "7\u{fe0f}\u{20e3}",
+        "\u{1b}[1m",
+        "\u{1b}[0m",
+    ];
+    let mut seed = 0x2545_f491_u32;
+    let mut next = |n: usize| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 16) as usize % n
+    };
+    for _ in 0..2000 {
+        let line: String = std::iter::once("x").chain((0..next(60)).map(|_| pieces[next(pieces.len())])).collect();
+        // A run of variation selectors keeps only its first: not what is tried here.
+        let source = line.replace("\u{fe0f}\u{fe0f}", "\u{fe0f}");
+        let g = grid(&source, 3 + next(30));
+        assert!(g.text().starts_with('x'), "the start scrolled away: {}", source.escape_unicode());
+        let marks = |text: &str| text.chars().filter(|c| !matches!(c, ' ' | '\u{fe0f}')).collect::<String>();
+        assert_eq!(marks(g.text()), marks(&strip(&source)), "{}", source.escape_unicode());
+    }
+}
+
+#[test]
+fn a_grid_is_as_wide_as_a_last_character_of_two_cells() {
+    for (source, cols) in [
+        ("abc", 3.0),
+        ("ab漢", 4.0),
+        (crate::term::JOINED, 13.0),
+        ("a\n\u{1f44d}\u{1f3fd}", 2.0),
+        // An accent on a blank is something to see.
+        ("ab \u{301}", 3.0),
+        ("ab   ", 2.0),
+    ] {
+        assert_eq!(grid(source, 40).width(), cols * 7.0, "{}", source.escape_unicode());
+    }
+}
