@@ -114,10 +114,15 @@ const ENTERED_KEPT: usize = 16;
 const ENTERED_MOST: usize = 32;
 
 /// Whether `prompt` may be `text` as Chat sent it: their last words agree (the prompt's may have a
-/// picture's marker in front, with no space). Compares without allocating; [`same`] decides.
+/// picture's marker in front, with no space). Compares plain words without allocating, others with
+/// their accents composed; [`same`] decides.
 fn may_be(prompt: &str, text: &str) -> bool {
+    use unicode_normalization::UnicodeNormalization;
     match (prompt.split_whitespace().next_back(), text.split_whitespace().next_back()) {
-        (Some(prompt), Some(text)) => prompt.ends_with(text),
+        (Some(prompt), Some(text)) => {
+            prompt.ends_with(text)
+                || !text.is_ascii() && prompt.nfc().collect::<String>().ends_with(&text.nfc().collect::<String>())
+        }
         (prompt, text) => prompt == text,
     }
 }
@@ -183,9 +188,12 @@ fn close_dropped(entries: &mut Entries, model: &Model) {
 }
 
 /// Text compared without its spacing: the transcript keeps a message's lines, the screen and a
-/// paste may not.
+/// paste may not. Its accents are composed, as Claude Code saves them (2.1.355: `e` and `U+0301`
+/// typed are `é` in the transcript).
 fn squash(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    use unicode_normalization::UnicodeNormalization;
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_ascii() { text } else { text.nfc().collect() }
 }
 
 /// The transcript's prompt is this message: its text (after any attached paths), or a picture
@@ -514,3 +522,12 @@ impl AppState {
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn a_message_is_its_transcripts_prompt_with_the_accents_composed() {
+    assert!(same_as("caf\u{e9} \u{1f44d}\u{1f3fd}", 0, "cafe\u{301} \u{1f44d}\u{1f3fd}", false));
+    assert!(!same_as("cafe", 0, "cafe\u{301}", false));
+    // The first look, at the last words alone, lets it through.
+    assert!(may_be("look at caf\u{e9}", "look at cafe\u{301}") && may_be("[Image #1]caf\u{e9}", "cafe\u{301}"));
+    assert!(!may_be("look at cafe", "look at cafe\u{301}") && !may_be("caf\u{e9}s", "cafe\u{301}"));
+}

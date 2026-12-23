@@ -800,7 +800,11 @@ its bar (still open), so coming back to the pane types into the program.
 Beside Aa are two more toggles: whole word ("ab" over a bar, Alt+W), where a match needs no letter,
 digit or underscore just before or after it, and regular expression (".*", Alt+R), compiled with
 `regex-automata`'s meta engine (already in the build through syntect; its syntax, Unicode classes,
-case-insensitive unless Aa); with both on the pattern is wrapped in `\b(?:…)\b`. A pattern is
+case-insensitive unless Aa). A match marks whole characters, as the reader sees them: a letter with
+its accents, a whole joined emoji. An accented letter is the same written in one piece or in two
+(text and query are composed; a query that starts with an accent finds the accent alone), and an
+emoji made of a digit or letter (`1️⃣`, `ℹ️`) is no word character. This holds alike in terminals and
+conversations, with and without a pattern; a `\b` in the user's own pattern stays the engine's. A pattern is
 compiled once per query and options; matches of nothing are skipped. One that does not compile
 finds nothing, says "Invalid pattern" in the danger colour and edges the bar in it, until the text
 or the toggle changes. It is compiled on the window thread, so the builder has explicit limits well
@@ -4347,12 +4351,20 @@ empty indented row; that is still the line. A name is never typed when it cannot
 cell by cell: a mark that combines with the character before it (decomposed accents), a
 zero-width space or joiner, a variation selector (emoji forms), a skin tone, a flag's halves,
 tags, or a script whose letters take such marks as a rule (Hebrew and Arabic points, the Indic
-and Southeast Asian scripts). Nor is a line that cannot be read back across rows, unless it
+and Southeast Asian scripts); nor a character Claude Code composes to another one (the Ångström
+sign, compatibility ideographs) or one of the nine symbols behind which it draws a blank of its
+own (`☝`, `✌`; `screen::gets_a_blank`). Nor is a line that cannot be read back across rows, unless it
 surely fits one row: one with repeated spaces or a space other than a plain one (no-break,
 ideographic), or with a part without spaces wider than a row, which Claude Code splits mid-run
 with nothing dropped. The tab then says to type `/rename` in the terminal instead. Any other
 input of several rows does not read back as the line, except its first rows exactly as last read
 there.
+A message is compared less strictly than a name (`as_drawn`): Claude Code composes accents and draws
+only the first part of a joined emoji or a flag with anything after it, though it sends the whole
+(2.1.355), so what only joins a character is left out on both sides. Whether a long paste became a
+marker is judged by the text as pasted. After a Stop, a message that another, different one sent in
+the same turn looks like is not taken back: the input cannot say which it is. It also draws Arabic from right
+to left and drops a letter behind a joiner in Hindi: such a message still waits for Press Enter.
 It checks for an eligible echo before expiring the wait, so a late tick can still enter it.
 A working line, blocking interaction, or pending tool still vetoes Enter. Switch follows the
 line until the input is empty at rest. Changing layouts, scrolling or cancelling a draft

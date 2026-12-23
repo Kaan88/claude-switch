@@ -1,0 +1,39 @@
+# Accents and joined emoji pasted into the input, as Chat sends a message: what Claude Code draws of
+# them is what Chat compares before Enter. Written as UTF-8 bytes, as most of them do not show. No
+# model request.
+#: args --permission-mode default
+#: seconds 12
+start
+# e + U+0301
+send \e[200~cafe\xcc\x81 is open\e[201~
+sleep 900
+snap accent
+send \x15
+sleep 600
+# a thumb with a skin tone
+send \e[200~good \xf0\x9f\x91\x8d\xf0\x9f\x8f\xbd work\e[201~
+sleep 900
+snap tone
+send \x15
+sleep 600
+# a family of three, joined by U+200D
+send \e[200~a \xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x91\xa7 b\e[201~
+sleep 900
+snap family
+send \x15
+sleep 600
+# a heart in its emoji form (U+FE0F)
+send \e[200~one \xe2\x9d\xa4\xef\xb8\x8f two\e[201~
+sleep 900
+snap heart
+send \x15
+sleep 600
+# a symbol that can take a skin tone, and one that cannot
+send \e[200~\xe2\x98\x9d first\e[201~
+sleep 900
+snap finger
+send \x15
+sleep 600
+send \e[200~\xe2\x9c\x93 done\e[201~
+sleep 900
+snap check
