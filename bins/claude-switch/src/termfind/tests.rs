@@ -396,3 +396,129 @@ fn a_pattern_past_the_size_limits_is_refused_quickly_as_too_large() {
     f.update(&s, 1, 3);
     assert_eq!(f.count(), "1 of 1");
 }
+
+#[test]
+fn what_joins_a_character_is_found_and_marks_the_whole_character() {
+    let s = screen(30, 2, format!("{} end", crate::term::JOINED).as_bytes());
+    for (query, from, to) in [
+        ("e\u{301}", 3, 3),
+        ("\u{301}", 3, 3),
+        ("CAFE\u{301} \u{1f44d}", 0, 6),
+        ("\u{1f44d}\u{1f3fd}", 5, 6),
+        ("\u{1f3fd}", 5, 6),
+        ("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", 8, 9),
+        ("\u{1f469}", 8, 9),
+        ("\u{2764}\u{fe0f}", 11, 12),
+        ("\u{2764}", 11, 12),
+        ("\u{fe0f} end", 11, 16),
+        // What stands after them is marked where it is.
+        ("end", 14, 16),
+    ] {
+        assert_eq!(spans(&search(&s, query, false)), [((0, from), (0, to))], "{}", query.escape_unicode());
+    }
+    let re = Options { regex: true, ..Options::default() };
+    assert_eq!(found(&s, r"caf\w+", re), [((0, 0), (0, 3))]);
+    // Across a wrap, and two matches inside one character are one.
+    assert_eq!(spans(&search(&screen(4, 3, "abce\u{301}f".as_bytes()), "e\u{301}f", false)), [((0, 3), (1, 0))]);
+    let women = screen(20, 1, "\u{1f469}\u{200d}\u{1f469}\u{200d}\u{1f467} \u{1f469}".as_bytes());
+    assert_eq!(spans(&search(&women, "\u{1f469}", false)), [((0, 0), (0, 1)), ((0, 3), (0, 4))]);
+}
+
+#[test]
+fn an_accent_does_not_end_a_word() {
+    let word = Options { whole_word: true, ..Options::default() };
+    let s = screen(30, 1, "cafe\u{301} cafe caf\u{e9}".as_bytes());
+    assert_eq!(found(&s, "cafe", word), [((0, 5), (0, 8))]);
+    assert_eq!(found(&s, "cafe\u{301}", word), [((0, 0), (0, 3)), ((0, 10), (0, 13))], "in either form");
+    assert_eq!(found(&s, "cafe", Options { regex: true, ..word }), [((0, 5), (0, 8))], "as a pattern does");
+    // What stands before the word counts by the character its marks joined: an emoji is no letter.
+    let s = screen(30, 1, "\u{26a0}\u{fe0f}Warning \u{1f44d}\u{1f3fd}ok e\u{301}ok".as_bytes());
+    assert_eq!(found(&s, "warning", word), [((0, 2), (0, 8))]);
+    assert_eq!(found(&s, "ok", word), [((0, 12), (0, 13))]);
+}
+
+/// Every match is marked, on whole characters, and one that shares a character with the match before
+/// it is marked from the next one on.
+#[test]
+fn a_match_that_starts_inside_a_marked_character_keeps_its_own_part() {
+    let re = Options { regex: true, ..Options::default() };
+    // `x` and the accent have no composed form: two characters to a pattern, one on the screen.
+    let s = screen(20, 1, "ax\u{301}b".as_bytes());
+    assert_eq!(found(&s, "..", re), [((0, 0), (0, 1)), ((0, 2), (0, 2))]);
+    let s = screen(20, 1, "x\u{301}x\u{301}x".as_bytes());
+    assert_eq!(found(&s, "\u{301}x", Options::default()), [((0, 0), (0, 1)), ((0, 2), (0, 2))]);
+    let s = screen(20, 1, "a\u{301}a\u{301}a".as_bytes());
+    assert_eq!(found(&s, "\u{301}a", Options::default()), [((0, 0), (0, 1)), ((0, 2), (0, 2))]);
+    assert_eq!(found(&s, "\u{301}a", re), [((0, 0), (0, 1)), ((0, 2), (0, 2))]);
+}
+
+/// An accented letter is the same character written in one piece or in two, on either side.
+#[test]
+fn an_accent_is_found_in_either_form() {
+    let (one, two) = ("caf\u{e9}", "cafe\u{301}");
+    let re = Options { regex: true, ..Options::default() };
+    for text in [one, two] {
+        let s = screen(20, 1, format!("{text}x").as_bytes());
+        for query in [one, two] {
+            for o in [Options::default(), re, Options { match_case: true, ..re }] {
+                assert_eq!(found(&s, query, o), [((0, 0), (0, 3))], "{} {o:?}", query.escape_unicode());
+            }
+        }
+        // A pattern's `.` is the letter with its accent; the letter without it is another one.
+        assert_eq!(found(&s, "^caf.x$", re), [((0, 0), (0, 4))]);
+        assert!(found(&s, "cafe", Options::default()).is_empty() && found(&s, "cafe", re).is_empty());
+        // The accent alone is found in both.
+        assert_eq!(found(&s, "\u{301}", Options::default()), [((0, 3), (0, 3))]);
+        assert_eq!(found(&s, "\u{301}x", re), [((0, 3), (0, 4))]);
+    }
+    // Folding case goes by whole letters, as before.
+    let s = screen(20, 1, "\u{130}stanbul I\u{307}stanbul".as_bytes());
+    assert_eq!(found(&s, "istanbul", Options::default()), [((0, 0), (0, 7)), ((0, 9), (0, 16))]);
+    assert_eq!(found(&screen(20, 1, "\u{15f}ark\u{131} o\u{308}n".as_bytes()), "s", Options::default()), []);
+}
+
+/// Whole words are the same with a pattern as without: an emoji is no letter, whatever stands behind
+/// it, a piece of one is no word, and a `\b` in the pattern stays the pattern's own.
+#[test]
+fn whole_words_beside_and_inside_emoji() {
+    let word = Options { whole_word: true, ..Options::default() };
+    let both = [word, Options { regex: true, ..word }];
+    let s = screen(
+        60,
+        1,
+        "\u{26a0}\u{fe0f}Warning 1\u{fe0f}\u{20e3}ok ok1\u{fe0f}\u{20e3} \u{2139}\u{fe0f}Info 1ok".as_bytes(),
+    );
+    for o in both {
+        assert_eq!(found(&s, "warning", o), [((0, 2), (0, 8))], "{o:?}");
+        assert_eq!(found(&s, "ok", o), [((0, 12), (0, 13)), ((0, 15), (0, 16))], "not in 1ok: {o:?}");
+        assert_eq!(found(&s, "info", o), [((0, 22), (0, 25))], "{o:?}");
+    }
+    let family =
+        screen(60, 1, "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} \u{1f467} \u{1f44d}\u{1f3fd} \u{1f44d}".as_bytes());
+    for o in both {
+        assert_eq!(found(&family, "\u{1f467}", o), [((0, 3), (0, 4))], "{o:?}");
+        assert_eq!(found(&family, "\u{1f44d}", o), [((0, 9), (0, 10))], "{o:?}");
+    }
+    let re = both[1];
+    // The pattern still chooses the word that fits, not the first piece of one.
+    let s = screen(40, 1, b"errors error xerror error_1");
+    assert_eq!(found(&s, "error|errors", re), [((0, 0), (0, 5)), ((0, 7), (0, 11))]);
+    assert_eq!(found(&s, r"\w+?", re).len(), 4);
+    assert_eq!(found(&s, "x*", re), []);
+    assert_eq!(found(&s, "(error)s|(x)error", re), [((0, 0), (0, 5)), ((0, 13), (0, 18))]);
+    // `\b` as written: U+FE0F is a word character to the engine.
+    let s = screen(40, 1, "\u{26a0}\u{fe0f}Warning Warning".as_bytes());
+    assert_eq!(found(&s, r"\bwarning", Options { whole_word: false, ..re }), [((0, 10), (0, 16))]);
+}
+
+/// The search for a word in one long word is not one search per letter.
+#[test]
+fn a_whole_word_pattern_over_a_long_word_is_quick() {
+    let text: Vec<char> = "x".repeat(200_000).chars().chain(" yy".chars()).collect();
+    let o = Options { whole_word: true, regex: true, match_case: false };
+    let started = std::time::Instant::now();
+    let mut out = Vec::new();
+    Matcher::new(r"y+|x\w*z", o).unwrap().unwrap().find(&text, &mut out);
+    assert_eq!(out, [(200_001, 200_002)]);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+}

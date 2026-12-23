@@ -139,12 +139,9 @@ pub(super) fn ansi(screen: &Screen) -> String {
     for r in 0..screen.rows() {
         let Some(line) = screen.line(r) else { continue };
         let cells = line.cells();
-        let end = cells
-            .iter()
-            .rposition(|c| c.ch != ' ' || c.attrs != Attrs::NONE || c.bg != Color::Default)
-            .map_or(0, |e| e + 1);
+        let end = crate::term::used_cols(line, |c| c.ch == ' ' && c.attrs == Attrs::NONE && c.bg == Color::Default);
         let mut last = plain.clone();
-        for cell in cells[..end].iter().filter(|c| !c.is_spacer()) {
+        for (col, cell) in cells[..end].iter().enumerate().filter(|(_, c)| !c.is_spacer()) {
             let mut sgr = format!("{ESC}[0");
             for (bit, code) in bits {
                 if cell.attrs.contains(bit) {
@@ -159,6 +156,7 @@ pub(super) fn ansi(screen: &Screen) -> String {
                 last = sgr;
             }
             s.push(cell.ch);
+            s.push_str(line.marks(col));
         }
         if last != plain {
             s.push_str(&plain);
@@ -197,5 +195,18 @@ mod tests {
         assert!(!left.contains(&"screen-1002.ansi".to_owned()) && left.contains(&"screen-1003.ansi".to_owned()));
         assert!(left.contains(&"other.txt".to_owned()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_report_keeps_accents_and_joined_emoji() {
+        let joined = crate::term::JOINED;
+        let mut screen = Screen::new(40, 3, 0);
+        screen.feed(format!("\x1b[1m{joined}\x1b[0m| end\r\n{joined}\r\nx \u{301}").as_bytes());
+        let text = ansi(&screen);
+        let rows: Vec<&str> = text.lines().skip_while(|l| !l.starts_with("@modes")).skip(1).collect();
+        let mut copy = Screen::new(40, 3, 0);
+        copy.feed(rows.join("\r\n").as_bytes());
+        assert_eq!(copy.row_text(0), format!("{joined}| end"));
+        assert!((0..3).all(|r| copy.line(r) == screen.line(r)), "{text}");
     }
 }
