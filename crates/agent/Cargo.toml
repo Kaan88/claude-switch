@@ -44,6 +44,7 @@ uuid = { version = "1", features = ["v4"] }
 ignore = "0.4"
 same-file = "1"
 globset = "0.4"
+grep-matcher = "0.1"
 grep-regex = "0.1"
 grep-searcher = "0.1"
 # Knowing a dangerous command and the plain commands of a script, for saved rules (M2 P2): Codex's

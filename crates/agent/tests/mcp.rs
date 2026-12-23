@@ -801,3 +801,35 @@ fn restored_mcp_question_old_session_without_record_cannot_be_approved_and_fresh
     s2.close();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Browse's `tabs` lists the tabs, and opens and closes them too: its name alone does not say that
+/// a call only reads.
+#[test]
+fn a_reading_tool_asks_when_its_arguments_act() {
+    let server = |tool: &str| ServerSpec {
+        env: vec![("FAKE_MCP_TOOL".into(), tool.into())],
+        quiet: claude_switch_core::config::BROWSE_READING.iter().map(|t| (*t).to_owned()).collect(),
+        ..fake_server("fake")
+    };
+    let asks = |tool: &str, arguments: serde_json::Value| {
+        let name = format!("mcp__fake__{tool}");
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(&[], &[Call("m1", &name, arguments)], Tokens::default()),
+            fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+        ]);
+        let (s, wake) = open(&model, vec![server(tool)]);
+        s.send("go");
+        let events = settle(&s, &wake);
+        let ran = events.iter().any(|e| matches!(e, Event::ToolResult { is_error: false, .. }));
+        let asked = events.iter().any(|e| matches!(e, Event::Ask { .. }));
+        assert!(ran != asked, "{events:?}");
+        asked
+    };
+    assert!(!asks("tabs", json!({})));
+    assert!(!asks("tabs", json!({"action": "list"})));
+    assert!(asks("tabs", json!({"action": "new", "url": "https://example.com/"})));
+    assert!(asks("tabs", json!({"action": "close", "tab": 3})));
+    assert!(asks("tabs", json!({"action": "something else"})));
+    assert!(!asks("screenshot", json!({"tab": 3, "fullPage": true})));
+    assert!(asks("screenshot", json!({"tab": 3, "path": "shot.png"})));
+}

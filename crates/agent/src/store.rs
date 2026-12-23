@@ -124,6 +124,7 @@ pub trait Observer: Send + Sync {
 }
 
 type McpAskLookup = Box<dyn Fn(&str) -> Option<crate::approval::RecordedMcp> + Send + Sync>;
+type WriteAskLookup = Box<dyn Fn(&str) -> Option<std::path::PathBuf> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct Store {
@@ -142,6 +143,8 @@ pub struct Store {
     /// Lookup for the exact `{server, tool, fingerprint}` bound to an MCP permission question
     /// when `ToolConfirmation` is persisted to history.
     mcp_ask_lookup: Arc<OnceLock<McpAskLookup>>,
+    /// The same for the file a Write or Edit is asked about.
+    write_ask_lookup: Arc<OnceLock<WriteAskLookup>>,
 }
 
 impl Store {
@@ -157,6 +160,7 @@ impl Store {
             id: id.into(),
             point: Arc::new(point),
             mcp_ask_lookup: Arc::default(),
+            write_ask_lookup: Arc::default(),
             conversation: Arc::new(Mutex::new(conversation)),
             observer,
             users: Arc::new(std::sync::atomic::AtomicU64::new(
@@ -173,6 +177,13 @@ impl Store {
         lookup: impl Fn(&str) -> Option<crate::approval::RecordedMcp> + Send + Sync + 'static,
     ) {
         let _ = self.mcp_ask_lookup.set(Box::new(lookup));
+    }
+
+    pub(crate) fn set_write_ask_lookup(
+        &self,
+        lookup: impl Fn(&str) -> Option<std::path::PathBuf> + Send + Sync + 'static,
+    ) {
+        let _ = self.write_ask_lookup.set(Box::new(lookup));
     }
 
     pub fn id(&self) -> &str {
@@ -421,6 +432,24 @@ impl SessionLoader<Loaded> for Store {
     }
 }
 
+/// Writes on a question's message which file each Write or Edit it asks about is for.
+fn note_write_targets(m: &mut Message, lookup: &WriteAskLookup) {
+    use oi_kit_provider_types::conversation::message::{ActionRequiredData, MessageContent};
+    let mut targets = serde_json::Map::new();
+    for c in &m.content {
+        if let MessageContent::ActionRequired(a) = c
+            && let ActionRequiredData::ToolConfirmation { id, tool_name, .. } = &a.data
+            && matches!(tool_name.as_str(), "Write" | "Edit")
+        {
+            let target = lookup(id).and_then(|path| path.to_str().map(str::to_owned));
+            targets.insert(id.clone(), target.into());
+        }
+    }
+    if !targets.is_empty() {
+        m.metadata.set_operation_note("native", crate::approval::WRITE_TARGETS_NOTE, targets.into());
+    }
+}
+
 #[async_trait]
 impl EffectHandler<Loaded, Effect> for Store {
     async fn apply_effects(&self, session: &Loaded, effects: &mut [Effect], _emit: &Emitter) -> Result<()> {
@@ -465,6 +494,9 @@ impl EffectHandler<Loaded, Effect> for Store {
                                 serde_json::Value::Object(recorded),
                             );
                         }
+                    }
+                    if let Some(lookup) = self.write_ask_lookup.get() {
+                        note_write_targets(m, lookup);
                     }
                     match batch.last_mut() {
                         Some((last, _)) if last.id.is_some() && last.id == m.id => {

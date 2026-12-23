@@ -19,6 +19,9 @@ use crate::tools::{ASKING, bash};
 /// Operation-note key storing exact `{server, tool, fingerprint}` records for pending MCP
 /// permission questions on their `ToolConfirmation` message.
 pub(crate) const MCP_ASKS_NOTE: &str = "mcp_asks";
+/// The note on a question's message that says which file each Write or Edit it asks about is for;
+/// `null` where the path cannot be written down.
+pub(crate) const WRITE_TARGETS_NOTE: &str = "write_targets";
 
 /// Exact MCP server and tool identity recorded with a pending MCP permission question so reopen
 /// binds only to that exact `(server, fingerprint)` and never guesses from the wire tool name.
@@ -69,7 +72,13 @@ impl Policy {
             return ApprovalDecision::Ask { prompt: None };
         };
         let reason = (unattended.0)(name, &input);
-        (self.declined)(Pending { id: id.to_owned(), name: name.to_owned(), input, mcp: None });
+        (self.declined)(Pending {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            input,
+            mcp: None,
+            target: AskedTarget::NotSaved,
+        });
         ApprovalDecision::Deny { reason }
     }
 
@@ -118,8 +127,8 @@ impl ToolApproval<Loaded> for Policy {
 
 /// What a look at the disk finds out about one call.
 struct Found {
-    /// It names Switch's own folder: refused whatever the rules say.
-    own: Option<String>,
+    /// It names Switch's own folder, or a link that no write goes through: refused whatever the rules say.
+    refused: Option<String>,
     allowed: bool,
     reason: Option<String>,
     /// For a command: what it would run with.
@@ -133,7 +142,7 @@ impl Policy {
         let name = call.name.to_string();
         let reads = matches!(name.as_str(), "Read" | "Grep" | "Glob");
         // Binds the call to the server or search service the model was offered, before anything else.
-        let quiet = self.tools.bind_and_check_quiet(id, &name);
+        let quiet = self.tools.bind_and_check_quiet(id, &name, call.arguments.as_ref());
         let asks = ASKING.contains(&name.as_str()) || name.starts_with(crate::mcp::PREFIX);
         if !reads && !asks {
             return ApprovalDecision::Allow;
@@ -158,16 +167,20 @@ impl Policy {
             let (cwd, attended) = (self.cwd.clone(), self.unattended.is_none());
             let own = self.own.clone().filter(|_| attended);
             let (name, call, input) = (name.clone(), call.clone(), input.clone());
+            let (tools, call_id) = (self.tools.clone(), id.to_owned());
             crate::runtime::on_disk(move || {
-                let mut found = Found { own: None, allowed: true, reason: None, scope: None, remembered: false };
-                found.own = own.and_then(|cx| cx.refuses_own_folder(&name, call.arguments.as_ref()));
-                if found.own.is_some() || quiet {
+                let mut found = Found { refused: None, allowed: true, reason: None, scope: None, remembered: false };
+                found.refused = own.and_then(|cx| cx.refuses_own_folder(&name, call.arguments.as_ref()));
+                if found.refused.is_some() || quiet {
                     return found;
                 }
                 if reads {
                     found.reason = rules.ask_reason(&cwd, Shell::here(), &name, &input);
                     found.allowed = found.reason.is_none();
                     return found;
+                }
+                if matches!(name.as_str(), "Write" | "Edit") {
+                    tools.context().note_asked_target(&call_id, &input);
                 }
                 let command = name == bash::NAME;
                 let project_ready =
@@ -188,6 +201,12 @@ impl Policy {
                         && scope.as_ref().is_ok_and(|scope| session.covers(scope, &rules));
                     found.scope = Some(scope);
                 }
+                if !found.allowed {
+                    if matches!(name.as_str(), "Write" | "Edit") {
+                        found.refused = tools.context().refuses_link(&input);
+                    }
+                    found.reason = crate::rules::naming_the_link(&cwd, &name, &input, found.reason);
+                }
                 found
             })
             .await
@@ -196,7 +215,7 @@ impl Policy {
             Ok(found) => found,
             Err(reason) => return ApprovalDecision::Deny { reason },
         };
-        if let Some(reason) = found.own {
+        if let Some(reason) = found.refused {
             return ApprovalDecision::Deny { reason };
         }
         if quiet {
@@ -258,6 +277,16 @@ pub struct Pending {
     /// Exact MCP server/tool/fingerprint recorded when the question was asked (`None` for
     /// non-MCP tools or older session files written before this record existed).
     pub mcp: Option<RecordedMcp>,
+    /// The file a Write or Edit was asked about.
+    pub(crate) target: AskedTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AskedTarget {
+    File(std::path::PathBuf),
+    /// Saved by a version that did not keep it, or no Write or Edit.
+    NotSaved,
+    Unknown,
 }
 
 /// The calls waiting for an answer, in the order they were made. Only the current turn's, as the
@@ -285,6 +314,7 @@ pub fn pending(conversation: &Conversation) -> Vec<Pending> {
     let mut seen = HashSet::new();
     for m in messages.iter().filter(|m| !crate::history::inherited(m)) {
         let recorded_map = m.metadata.operation_note("native", MCP_ASKS_NOTE);
+        let targets = m.metadata.operation_note("native", WRITE_TARGETS_NOTE);
         for c in &m.content {
             if let MessageContent::ActionRequired(a) = c
                 && let ActionRequiredData::ToolConfirmation { id, tool_name, arguments, .. } = &a.data
@@ -301,6 +331,11 @@ pub fn pending(conversation: &Conversation) -> Vec<Pending> {
                     name: tool_name.clone(),
                     input: serde_json::Value::Object(arguments.clone()),
                     mcp,
+                    target: match targets.and_then(|v| v.get(id)) {
+                        None => AskedTarget::NotSaved,
+                        Some(serde_json::Value::String(path)) => AskedTarget::File(path.into()),
+                        Some(_) => AskedTarget::Unknown,
+                    },
                 });
             }
         }

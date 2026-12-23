@@ -23,14 +23,21 @@ pub struct Sum {
 }
 
 impl Sum {
-    fn of_bytes(bytes: &[u8]) -> Sum {
-        // FNV-1a: stable across builds, which the saved log needs.
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    // FNV-1a: stable across builds, which the saved log needs.
+    pub(crate) const EMPTY: Sum = Sum { len: 0, hash: 0xcbf2_9ce4_8422_2325 };
+
+    pub(crate) fn of_bytes(bytes: &[u8]) -> Sum {
+        Sum::EMPTY.and(bytes)
+    }
+
+    /// With `bytes` after what it is of.
+    pub(crate) fn and(self, bytes: &[u8]) -> Sum {
+        let mut hash = self.hash;
         for b in bytes {
             hash ^= u64::from(*b);
             hash = hash.wrapping_mul(0x0100_0000_01b3);
         }
-        Sum { len: bytes.len() as u64, hash }
+        Sum { len: self.len + bytes.len() as u64, hash }
     }
 
     fn to_json(s: Option<Sum>) -> Value {
@@ -786,15 +793,84 @@ fn prune_blobs(dir: &Path, state: &State) {
 }
 
 /// Where `path` leads now, to compare: its folder as the system resolves it, also one that is not
-/// made yet, and without regard to case on Windows and macOS, whose file systems mostly ignore it.
+/// made yet, and without regard to case on Windows and macOS, except for a name in a folder that keeps
+/// two apart which differ only in that.
 fn leads(path: &Path) -> String {
     let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return folded(path) };
-    folded(&crate::path_policy::resolve_path(Path::new(""), folder).join(name))
+    let file = crate::path_policy::resolve_path(Path::new(""), folder).join(name);
+    if ignores_case() { folded_but(&file, heeds_case) } else { folded(&file) }
+}
+
+/// `path` in lower case, but for each name in a folder that `heeds` case.
+fn folded_but(path: &Path, heeds: impl Fn(&Path) -> bool) -> String {
+    let (mut folder, mut out) = (PathBuf::new(), PathBuf::new());
+    for part in path.components() {
+        let name = part.as_os_str().to_string_lossy();
+        let lower = name.to_lowercase();
+        let own = matches!(part, std::path::Component::Normal(_)) && *name != lower && heeds(&folder);
+        out.push(if own { &*name } else { &lower });
+        folder.push(part);
+    }
+    out.to_string_lossy().into_owned()
 }
 
 fn folded(path: &Path) -> String {
     let path = path.to_string_lossy();
-    if cfg!(any(windows, target_os = "macos")) { path.to_lowercase() } else { path.into_owned() }
+    if ignores_case() { path.to_lowercase() } else { path.into_owned() }
+}
+
+#[cfg(test)]
+thread_local!(static IGNORES_CASE: std::cell::Cell<bool> = const { std::cell::Cell::new(cfg!(any(windows, target_os = "macos"))) });
+
+/// Whether this system's file systems mostly ignore case.
+fn ignores_case() -> bool {
+    #[cfg(test)]
+    return IGNORES_CASE.get();
+    #[cfg(not(test))]
+    return cfg!(any(windows, target_os = "macos"));
+}
+
+/// Whether names that differ only in case are two files in `folder`. One that is not made yet takes it
+/// from the folder it will be in.
+fn heeds_case(folder: &Path) -> bool {
+    let Some(folder) = folder.ancestors().find(|folder| folder.is_dir()) else { return false };
+    #[cfg(windows)]
+    {
+        use std::os::windows::{fs::OpenOptionsExt as _, io::AsRawHandle as _};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_CASE_SENSITIVE_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FileCaseSensitiveInfo,
+            GetFileInformationByHandleEx,
+        };
+        let opened = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(folder);
+        let Ok(opened) = opened else { return false };
+        let mut info = FILE_CASE_SENSITIVE_INFO { Flags: 0 };
+        // SAFETY: the handle is open for the call, which fills no more than the structure's size.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                opened.as_raw_handle(),
+                FileCaseSensitiveInfo,
+                (&raw mut info).cast(),
+                size_of::<FILE_CASE_SENSITIVE_INFO>() as u32,
+            )
+        };
+        // FILE_CS_FLAG_CASE_SENSITIVE_DIR.
+        ok != 0 && info.Flags & 1 != 0
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let Ok(folder) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else { return false };
+        // SAFETY: a string that ends in a zero byte.
+        unsafe { libc::pathconf(folder.as_ptr(), libc::_PC_CASE_SENSITIVE) == 1 }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = folder;
+        true
+    }
 }
 
 /// Which file a path names: where it leads, and, for a link, what the link says.
@@ -890,7 +966,7 @@ fn lines_changed(from: &[u8], to: &[u8]) -> (u32, u32) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn read(p: &Path) -> Option<String> {
@@ -1339,6 +1415,111 @@ mod tests {
         }
     }
 
+    /// `false`: the system does not make such a folder here.
+    fn made_to_heed_case(dir: &Path) -> bool {
+        #[cfg(windows)]
+        let _ = std::process::Command::new("fsutil.exe")
+            .args(["file", "setCaseSensitiveInfo"])
+            .arg(dir)
+            .arg("enable")
+            .output();
+        std::fs::write(dir.join("Case"), "").unwrap();
+        let heeds = !dir.join("case").exists();
+        if !heeds {
+            println!("skipped: this folder ignores case");
+        }
+        heeds
+    }
+
+    #[test]
+    fn two_files_whose_names_differ_only_in_case_are_put_back_each() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("cs");
+        std::fs::create_dir(&at).unwrap();
+        if !made_to_heed_case(&at) {
+            return;
+        }
+        // As on Windows and macOS, also where the test runs on another system.
+        IGNORES_CASE.set(true);
+        let (big, small) = (at.join("Notes.txt"), at.join("notes.txt"));
+        std::fs::write(&big, "big").unwrap();
+        std::fs::write(&small, "small").unwrap();
+        let undo = Undo::open(dir.path().join("u"));
+        agent(&undo, "A", &big, "new big");
+        agent(&undo, "A", &small, "new small");
+        let staged = undo.stage("A", &["A".into()], true).unwrap();
+        assert_eq!(staged.files.len(), 2);
+        assert_eq!((read(&big).as_deref(), read(&small).as_deref()), (Some("big"), Some("small")));
+        undo.redo(true).unwrap();
+        assert_eq!((read(&big).as_deref(), read(&small).as_deref()), (Some("new big"), Some("new small")));
+        // Elsewhere two spellings are one file.
+        IGNORES_CASE.set(cfg!(any(windows, target_os = "macos")));
+    }
+
+    /// `Film` and `film` in a folder that heeds case are two, also where they themselves do not.
+    #[test]
+    fn a_name_keeps_its_case_only_in_a_folder_that_heeds_it() {
+        let heeds = |folder: &Path| folder.ends_with("Cs");
+        let key = |path: &str| folded_but(&path.split('/').collect::<PathBuf>(), heeds);
+        assert_ne!(key("Top/Cs/Film/Notes.txt"), key("Top/Cs/film/Notes.txt"));
+        assert_eq!(key("Top/Cs/Film/Notes.txt"), key("top/Cs/Film/notes.txt"));
+        // Elsewhere it is what an earlier version saved: the whole path in lower case.
+        for path in ["Top/Film/Notes.TXT", "Çay/İki.txt"] {
+            assert_eq!(key(path), path.split('/').collect::<PathBuf>().to_string_lossy().to_lowercase());
+        }
+        let real = tempfile::tempdir().unwrap().path().join("Notes.txt");
+        assert_eq!(folded_but(&real, |_| false), real.to_string_lossy().to_lowercase());
+    }
+
+    /// The link of a write may change, and its file may be another's, before the tool looks where it led.
+    #[test]
+    fn a_file_written_through_a_link_that_broke_is_kept_and_named() {
+        for (existed, others, gone) in
+            [(false, false, false), (false, true, false), (true, false, false), (false, false, true)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let (f, l) = (dir.path().join("f.txt"), dir.path().join("l.txt"));
+            if !file_link(&l, Path::new("f.txt")) {
+                return;
+            }
+            let cx = tools(dir.path(), 0);
+            if existed {
+                std::fs::write(&f, "text").unwrap();
+                cx.note_read(&f);
+            }
+            let (mut n, file, link) = (0, f.clone(), l.clone());
+            *cx.undo.as_ref().unwrap().meanwhile.lock().unwrap() = Some(Box::new(move |_| {
+                n += 1;
+                if n == 2 {
+                    std::fs::remove_file(&link).unwrap();
+                    file_link(&link, Path::new("nowhere"));
+                    if others {
+                        std::fs::write(&file, "mine").unwrap();
+                    }
+                    if gone {
+                        std::fs::remove_file(&file).unwrap();
+                    }
+                }
+            }));
+            let wrote = call(&cx, existed, &l, "text", "agent");
+            if gone {
+                assert!(wrote.as_ref().is_err_and(|why| why.contains("could not be found afterwards")), "{wrote:?}");
+                continue;
+            }
+            let said = wrote.unwrap();
+            assert!(said.contains("does not lead to this file") && said.contains("f.txt"), "{said}");
+            assert_eq!(read(&f).as_deref(), Some(if others { "mine" } else { "agent" }));
+            // Undo knows of the write, and leaves what is someone else's.
+            cx.undo.as_ref().unwrap().stage("A", &["A".into()], true).unwrap();
+            let left = match (existed, others) {
+                (true, _) => Some("text"),
+                (_, true) => Some("mine"),
+                _ => None,
+            };
+            assert_eq!(read(&f).as_deref(), left);
+        }
+    }
+
     /// The chat's other window may have kept a file and not logged it yet.
     #[test]
     fn only_the_window_that_writes_the_chat_clears_unused_copies() {
@@ -1367,7 +1548,7 @@ mod tests {
     }
 
     /// A symbolic link to a file. `false`: this user has not the right that Windows asks for.
-    fn file_link(at: &Path, target: &Path) -> bool {
+    pub(crate) fn file_link(at: &Path, target: &Path) -> bool {
         #[cfg(windows)]
         let made = std::os::windows::fs::symlink_file(target, at);
         #[cfg(unix)]
@@ -1530,12 +1711,14 @@ mod tests {
         }
     }
 
-    /// Write and Edit replace a link itself, never what it leads to.
+    /// Write and Edit change the file a link leads to, and Undo and Redo that same file. The link stays.
     #[test]
-    fn a_write_through_a_file_link_never_changes_its_target() {
-        for dangling in [false, true] {
+    fn a_write_through_a_file_link_changes_its_target() {
+        for (edit, dangling) in [(false, false), (true, false), (false, true)] {
             let dir = tempfile::tempdir().unwrap();
-            let (f, target) = (dir.path().join("f.txt"), dir.path().join("target.txt"));
+            let folder = dir.path().join("folder");
+            std::fs::create_dir(&folder).unwrap();
+            let (f, target) = (dir.path().join("f.txt"), folder.join("target.txt"));
             if !file_link(&f, &target) {
                 return;
             }
@@ -1544,14 +1727,43 @@ mod tests {
                 std::fs::write(&target, "text").unwrap();
                 cx.note_read(&f);
             }
-            let before = read(&target);
-            call(&cx, false, &f, "", "agent").unwrap();
-            assert_eq!((read(&f).as_deref(), read(&target)), (Some("agent"), before.clone()));
-            let staged = cx.undo.as_ref().unwrap().stage("A", &["A".into()], true).unwrap();
-            // A link that led nowhere was there, not "no file".
-            let (change, text) = if dangling { (FileChange::Kept, "agent") } else { (FileChange::Restored, "text") };
-            assert_eq!((staged.files[0].change, read(&f).as_deref()), (change, Some(text)));
-            assert_eq!(read(&target), before);
+            call(&cx, edit, &f, "text", "agent").unwrap();
+            assert!(is_link(&f), "edit: {edit}, dangling: {dangling}");
+            assert_eq!(read(&target).as_deref(), Some("agent"));
+            assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1, "nothing is left beside it");
+            // Known from the write, by either name.
+            call(&cx, true, &target, "agent", "agent 2").unwrap();
+            call(&cx, true, &f, "agent 2", "agent 3").unwrap();
+            let undo = cx.undo.as_ref().unwrap();
+            let staged = undo.stage("A", &["A".into()], true).unwrap();
+            let (change, text) =
+                if dangling { (FileChange::Removed, None) } else { (FileChange::Restored, Some("text")) };
+            assert_eq!(staged.files.iter().map(|f| f.change).collect::<Vec<_>>(), [change]);
+            assert_eq!((read(&target).as_deref(), is_link(&f)), (text, true));
+            assert!(undo.redo(true).unwrap().is_empty());
+            assert_eq!((read(&target).as_deref(), is_link(&f)), (Some("agent 3"), true));
+        }
+    }
+
+    #[test]
+    fn a_file_link_that_changes_while_a_tool_writes_is_not_followed() {
+        for edit in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (f, a, b) = (dir.path().join("f.txt"), dir.path().join("a.txt"), dir.path().join("b.txt"));
+            std::fs::write(&a, "text").unwrap();
+            std::fs::write(&b, "text").unwrap();
+            if !file_link(&f, &a) {
+                return;
+            }
+            let (at, to) = (f.clone(), b.clone());
+            let cx = tools_and(dir.path(), move || {
+                std::fs::remove_file(&at).unwrap();
+                assert!(file_link(&at, &to));
+            });
+            cx.note_read(&f);
+            let why = call(&cx, edit, &f, "text", "agent").unwrap_err();
+            assert!(why.contains("changed since it was read"), "{why}");
+            assert_eq!((read(&a).as_deref(), read(&b).as_deref()), (Some("text"), Some("text")), "edit: {edit}");
         }
     }
 
