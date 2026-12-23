@@ -2763,6 +2763,8 @@ mod admission_tests {
         let record: Value = serde_json::from_str(line).unwrap();
         let kind = record["type"].as_str().unwrap();
         assert!(![OWN_TYPE, "user", "assistant"].contains(&kind), "{line}");
+        let same = crate::Secret::new(kind);
+        assert!(!crate::redact::Redactor::can_hide(&same), "a key equal to the type would blank it");
 
         // The form that was written for a while still counts, and changes no message.
         let old = json!({"type": OWN_TYPE, "op": "cost", "nanos": 70, "sessionId": "ses_cost"});
