@@ -366,6 +366,7 @@ fn off_in_one_window_is_off_in_all_and_a_freed_port_is_taken() {
 
     // The first window closes: the second serves the phone.
     first.remote.stop();
+    assert!(freed(port));
     assert!(second.remote_tick(after(2 * CHECK)));
     assert!(second.remote.server.is_some() && second.remote.error.is_none());
 
@@ -395,6 +396,11 @@ fn off_in_one_window_is_off_in_all_and_a_freed_port_is_taken() {
     }
     second.remote_tick(after(CHECK));
     assert_eq!(host(&second), "new.example.test");
+    // The server starts again on its own port, which may be held for a moment (see [`freed`]).
+    if second.remote.server.is_none() {
+        assert!(freed(port));
+        second.remote_tick(after(CHECK));
+    }
     assert!(second.remote.server.is_some());
 
     // Nor when a save of something else here brings it in.
@@ -419,10 +425,12 @@ fn off_in_one_window_is_off_in_all_and_a_freed_port_is_taken() {
     third.save_config();
     second.remote_tick(after(CHECK));
     assert!(second.remote.server.is_none(), "it changed since the last read");
+    assert!(freed(port));
     second.remote_tick(after(CHECK));
     assert_eq!(host(&second), "whole.example.test");
     assert!(second.remote.server.is_some());
     second.remote.stop();
+    assert!(freed(port));
 
     // A change made here while the file was read is not undone by it.
     third.config.remote.enabled = true;

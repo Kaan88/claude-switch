@@ -2,7 +2,12 @@
 
 ## Unreleased
 
+- Undo and Redo in a native tab now also keep a file that you save while they run or right after the agent wrote it, one that Redo cannot read, and one that you changed between two edits of a turn when a later undo became final and the chat was opened again. Before, these changes of yours could be lost. On Windows and macOS a file the agent named in two spellings can be undone after a restart, also in existing chats. A link that leads to another folder than before, also one changed while they run, no longer makes them change the wrong file, a file you replaced with a link is kept, and a Redo that could not read or replace a file, or whose drive is offline, can be tried again. When the end of an undo cannot be saved, the tab says so and Switch tries again.
+- Write and Edit in native tabs no longer replace a file you save, or replace with a link, while they write it or right after. The agent is told that the file changed and must read it again. Write refuses a named pipe or device instead of waiting for it.
+- Stop in a native tab with commands in the background ends the turn at once, also while the disk is slow.
 - Settings › Remote can show your native tabs on your phone, read-only, through your own Cloudflare Access sign-in: the open tabs, and each chat live with its earlier messages. It is off by default, listens only on this PC, and answers only the email addresses you name there. Setup: [docs/REMOTE.md](docs/REMOTE.md).
+- A native tab no longer starts an automatic summary on the size its chat had before the turn that just ended.
+- On Windows, a removed ChatGPT sign-in that Credential Manager shows again right afterwards is removed again, as API keys already were.
 - Saving or refreshing a ChatGPT sign-in in one Switch process and changing a key in another now take turns. Windows could show the older state of its key store for up to about a tenth of a second meanwhile, and a request made just then went out without its key or with the one before; on Linux one process could undo the other's change, and on macOS two could mix up the pieces of a sign-in.
 - On Windows, a removed API key that Credential Manager shows again right afterwards is removed again, and is not used until that succeeds. A key whose removal failed keeps its Remove button, and saving or removing a key waits for another window that is doing the same instead of failing.
 - On macOS, a background command of a native tab that ends just as you stop it or close its tab is no longer recorded as failed with "Operation not permitted".

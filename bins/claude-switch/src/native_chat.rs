@@ -2708,6 +2708,7 @@ impl Inner {
                 if files {
                     notice.push("Changes made by shell commands are not undone.".into());
                 }
+                notice.extend(self.session.undo_unsaved());
                 if !notice.is_empty() {
                     self.notice(&notice.join(" "));
                 }

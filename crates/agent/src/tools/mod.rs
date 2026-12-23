@@ -47,7 +47,7 @@ pub use read::Read;
 pub use search::{SearchKind, SearchProvider, WebSearch};
 pub use todo::TodoWrite;
 pub use write::Write;
-pub(crate) use write::write_atomic;
+pub(crate) use write::{write_atomic, write_atomic_if};
 
 /// Output of one call. `Err` is shown to the model as the call's error.
 pub type Output = std::result::Result<String, String>;
@@ -59,7 +59,7 @@ pub struct Context {
     /// Background shells: they end with the session.
     pub shells: Arc<shells::Shells>,
     /// Where Write and Edit keep files as they were, for undo; none in a bare context.
-    undo: Option<Arc<crate::undo::Undo>>,
+    pub(crate) undo: Option<Arc<crate::undo::Undo>>,
     /// The prompt whose turn the tools run in (its message id).
     anchor: Mutex<Option<String>>,
     parent_anchor: Mutex<Option<String>>,
@@ -494,11 +494,11 @@ impl Context {
         }
     }
 
-    /// After Write or Edit changed `path`.
-    pub fn after_change(&self, path: &Path) {
+    /// After Write or Edit wrote `written` to `path`.
+    pub fn after_change(&self, path: &Path, written: &[u8]) {
         let anchor = self.anchor.lock().unwrap().clone();
         if let (Some(undo), Some(anchor)) = (&self.undo, anchor) {
-            undo.after_change(&anchor, path);
+            undo.after_change(&anchor, path, written);
         }
     }
 
@@ -508,8 +508,22 @@ impl Context {
     }
 
     pub fn note_read(&self, path: &Path) {
-        if let Some(stamp) = Stamp::of(path) {
+        self.note_stamp(path, Stamp::of(path));
+    }
+
+    pub(crate) fn note_stamp(&self, path: &Path, stamp: Option<Stamp>) {
+        if let Some(stamp) = stamp {
             self.read.lock().unwrap().insert(path.to_path_buf(), stamp);
+        }
+    }
+
+    /// After a tool wrote `written`: the agent knows the file when it still holds that. A save of the
+    /// user's since then must be read first.
+    pub fn note_written(&self, path: &Path, written: &[u8]) {
+        // The stamp first: a save after it changes the stamp, one before it the bytes.
+        let stamp = Stamp::of(path);
+        if std::fs::read(path).is_ok_and(|now| now == written) {
+            self.note_stamp(path, stamp);
         }
     }
 

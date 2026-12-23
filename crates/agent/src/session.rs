@@ -1095,6 +1095,7 @@ impl Session {
                 }
             }
         }
+        let _ = self.inner.undo.save_again();
         Ok((state, taken))
     }
 
@@ -1498,6 +1499,16 @@ impl Session {
     /// The staged undo, if any: the prompt it undid to and what it did to the files.
     pub fn staged(&self) -> Option<crate::undo::Staged> {
         self.inner.undo.staged()
+    }
+
+    /// What to tell the user when the end of the staged undo could not be saved.
+    pub fn undo_unsaved(&self) -> Option<String> {
+        self.inner.undo.unsaved().map(|why| {
+            format!(
+                "The end of the undo could not be saved ({why}). Switch tries again; if it closes before that works, \
+                 Redo does not bring back the files that the undo removed."
+            )
+        })
     }
 
     pub fn undo_boundary(&self) -> Option<UndoBoundary> {
@@ -1934,6 +1945,10 @@ impl Session {
         }
         if self.has_active_children() {
             return Err("Wait for the subagents to finish.".into());
+        }
+        // The next session reads the staged undo from the disk.
+        if let Some(why) = self.undo_unsaved() {
+            return Err(why);
         }
         let (quiet, settling) = (*quiet, *settling);
         let shells = &self.inner.tools.context().shells;
@@ -2656,11 +2671,11 @@ impl Session {
     /// behind the turn come back as [`Event::Unsent`]. Work that runs then waits for the user's
     /// next saved message (`Shells::pause_running`); so does all automatic work (`Calls::stopped`).
     pub fn stop(&self) {
-        if self.inner.config.wake {
-            self.inner.tools.context().shells.pause_running();
-        }
-        let asking = {
+        let shells = &self.inner.tools.context().shells;
+        let (asking, paused) = {
             let mut state = self.inner.state.lock().unwrap();
+            // Before the turn hears of Stop, and under the lock a new turn or a handover needs.
+            let paused = self.inner.config.wake.then(|| shells.pause_running());
             if state.running || state.writes_summary() {
                 state.settle();
             }
@@ -2680,7 +2695,7 @@ impl Session {
             if !unsent.is_empty() {
                 self.inner.events.queue(Event::Unsent(unsent));
             }
-            asking
+            (asking, paused)
         };
         // Stop children AFTER cancelling `state.cancel` and setting `calls.stopped` so a
         // racing `Subagents::start` cannot slip in between `stop_all()` and `cancel.cancel()`.
@@ -2694,6 +2709,10 @@ impl Session {
                 inner.close_asks().await;
                 inner.finish(End::Stopped, None);
             });
+        }
+        // Last: a slow disk may hold this up.
+        if let Some(paused) = paused {
+            shells.save_paused(&paused);
         }
     }
 
@@ -2859,6 +2878,14 @@ impl Session {
 
     pub fn is_running(&self) -> bool {
         self.inner.state.lock().unwrap().running
+    }
+
+    /// Whether events wait for [`Self::drain`]. A turn's end is queued before the session looks at
+    /// rest, so what the window knows of a session at rest is current only once none wait.
+    pub fn has_events(&self) -> bool {
+        let mut q = self.inner.events.queue.lock().unwrap();
+        q.catch_up();
+        !q.events.is_empty()
     }
 
     /// The events since the last call.
@@ -3273,6 +3300,9 @@ impl Inner {
         drop(sealed);
         // Step 8: release the writer before a waiting reopen is woken.
         if let Some(file) = &self.file {
+            if file.writer_status().is_ok() {
+                self.undo.save_at_close();
+            }
             file.close_writer();
         }
     }
