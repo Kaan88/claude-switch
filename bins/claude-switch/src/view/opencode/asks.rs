@@ -1135,6 +1135,10 @@ impl Asks {
         if !self.painted.area.contains(x, y) {
             return None;
         }
+        // A sideways turn moves nothing.
+        if dy == 0.0 {
+            return None;
+        }
         // Wheel sign follows winit / Event::Wheel: negative dy scrolls down (increases offset).
         let delta = if dy.abs() < 1.0 && !matches!(self.asks.first(), Some(Ask::Permission(_))) {
             if dy < 0.0 { layout::WHEEL_STEP } else { -layout::WHEEL_STEP }

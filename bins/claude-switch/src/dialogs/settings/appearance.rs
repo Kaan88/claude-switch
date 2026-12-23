@@ -216,6 +216,112 @@ mod tests {
         assert!(!choose(&mut st, SET_DARK_THEME, 99));
     }
 
+    /// The page's scrollbar is drawn over the palette cards' lines, not under them: down the
+    /// thumb's column there is no gap where a line crosses it, and a press on the track beside
+    /// a line is the bar's, not the line's. With `CS_THEME_SHOTS` set, the frames are saved.
+    #[test]
+    fn the_scrollbar_stays_on_top_of_the_palette_lines() {
+        let shots = std::env::var_os("CS_THEME_SHOTS").map(std::path::PathBuf::from);
+        let mut gfx = Gfx::new();
+        let views = [("dark", true, 0), ("light", false, 0), ("dark", true, 1), ("light", false, 1)];
+        for (theme, dark, index) in views {
+            let st = AppState::new(Source::Demo, Some(dark), Default::default());
+            let win = Rect::new(0.0, 0.0, 760.0, 480.0);
+            let mut page = super::super::Settings::new(&st, index);
+            let theme = format!("{}-{theme}", ["appearance", "terminal"][index]);
+            let (mut crossed, mut pressed) = (0, 0);
+            for step in 0..6 {
+                let mut bmp = Bitmap::new(760, 480);
+                let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                let mut anim = Animator::new();
+                anim.begin_frame(Instant::now());
+                page.draw(&mut p, &st, win, 1.0, &mut anim);
+                let body = page.form.body_rect();
+                let at = |x: f32, y: usize| {
+                    let i = (y * 760 + x as usize) * 4;
+                    [p.bmp.pixels[i], p.bmp.pixels[i + 1], p.bmp.pixels[i + 2]]
+                };
+                // The thumb is 3 px wide at rest, 6 px in from the right edge: where it is, the
+                // column differs from the one beside it, which is the row's own colour.
+                let (bar_x, beside_x) = (body.right() - 5.0, body.right() - 9.0);
+                let rows: Vec<usize> = (body.y.ceil() as usize + 4..body.bottom().floor() as usize - 4)
+                    .filter(|&y| at(bar_x, y) != at(beside_x, y))
+                    .collect();
+                assert!(!rows.is_empty(), "{theme} step {step}: the page scrolls and shows its bar");
+                let (first, last) = (rows[0], *rows.last().unwrap());
+                assert_eq!(rows.len(), last - first + 1, "{theme} step {step}: the bar has no gap");
+                if tiles::cards(&page.form).iter().any(|c| {
+                    let line = c.3;
+                    line.y < last as f32 && line.bottom() > first as f32
+                }) {
+                    crossed += 1;
+                }
+                if let Some(dir) = &shots {
+                    p.bmp.write_png(&dir.join(format!("bar-{theme}-{step}.png"))).unwrap();
+                }
+                // Where the track lies over a line (which ends 4 px before the body), a press is the
+                // bar's; just left of the track it is the line's.
+                let track_x = body.right() - 8.0;
+                for line in tiles::cards(&page.form).into_iter().map(|c| c.3) {
+                    if line.contains(track_x, line.cy()) && body.contains(track_x, line.cy()) {
+                        assert!(!tiles::covers(&page.form, track_x, line.cy()), "{theme} step {step}: the bar's");
+                        assert!(tiles::covers(&page.form, body.right() - 14.0, line.cy()), "{theme} step {step}");
+                        pressed += 1;
+                    }
+                }
+                page.form.wheel(body.cx(), body.cy(), 120.0);
+            }
+            assert!(crossed > 0, "{theme}: the bar crossed a palette line at some scroll");
+            assert!(pressed > 0, "{theme}: the track lay over a palette line at some scroll");
+        }
+    }
+
+    /// With the pointer on a palette line, the form's own row under the cards is not lit: its
+    /// fill would show in the strip left to the scrollbar. The bar still lights, and its drag
+    /// passes a palette line without a jump.
+    #[test]
+    fn a_palette_line_under_the_pointer_shows_no_row_fill_beside_the_scrollbar() {
+        let mut gfx = Gfx::new();
+        let st = AppState::new(Source::Demo, Some(false), Default::default());
+        let win = Rect::new(0.0, 0.0, 760.0, 480.0);
+        let mut page = super::super::Settings::new(&st, 0);
+        let mut draw = |page: &mut super::super::Settings| {
+            let mut bmp = Bitmap::new(760, 480);
+            let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+            let mut anim = Animator::new();
+            anim.begin_frame(Instant::now());
+            page.draw(&mut p, &st, win, 1.0, &mut anim);
+            bmp.pixels
+        };
+        draw(&mut page);
+        let body = page.form.body_rect();
+        let line = tiles::cards(&page.form)[0].3;
+        let (strip, y) = (body.right() - 10.0, line.y + 14.0);
+        let at = |pixels: &[u8], x: f32, y: f32| {
+            let i = (y as usize * 760 + x as usize) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2]]
+        };
+        let rest = draw(&mut page);
+        page.pointer_move(line.x + 300.0, y);
+        assert_eq!(at(&draw(&mut page), strip, y), at(&rest, strip, y), "no fill beside the bar");
+        page.pointer_move(strip, y);
+        assert_ne!(at(&draw(&mut page), strip, y), at(&rest, strip, y), "the bar is lit");
+
+        // The thumb, dragged one pixel at a time past the line, moves evenly.
+        page.press(body.right() - 5.0, body.y + 10.0, Default::default(), 1);
+        let mut before = page.form.scroll();
+        for step in 1..80 {
+            page.pointer_move(body.right() - 5.0, body.y + 10.0 + step as f32);
+            let now = page.form.scroll();
+            assert!((0.0..12.0).contains(&(now - before)), "step {step}: {before} -> {now}");
+            before = now;
+        }
+        assert!(before > 0.0);
+        page.cancel();
+        page.pointer_move(body.right() - 5.0, body.y + 200.0);
+        assert_eq!(page.form.scroll(), before, "a lost press ends the drag");
+    }
+
     /// A custom theme as the theme editor would save it, on `base`'s colours.
     fn custom(name: &str, dark: bool) -> claude_switch_core::config::theme::NamedTheme {
         use claude_switch_core::config::theme::Colour;
