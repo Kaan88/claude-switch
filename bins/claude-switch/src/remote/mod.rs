@@ -107,22 +107,6 @@ fn dns_name(name: &str) -> bool {
         })
 }
 
-/// Takes over from `theirs` what `ours` still has as it is in `base`.
-pub(crate) fn follow(ours: &mut Remote, base: &Remote, theirs: &Remote) {
-    fn one<T: PartialEq + Clone>(ours: &mut T, base: &T, theirs: &T) {
-        if ours == base {
-            ours.clone_from(theirs);
-        }
-    }
-    let Remote { enabled, port, hostname, team_domain, audience, emails } = ours;
-    one(enabled, &base.enabled, &theirs.enabled);
-    one(port, &base.port, &theirs.port);
-    one(hostname, &base.hostname, &theirs.hostname);
-    one(team_domain, &base.team_domain, &theirs.team_domain);
-    one(audience, &base.audience, &theirs.audience);
-    one(emails, &base.emails, &theirs.emails);
-}
-
 /// How often the saved settings are read while Remote is on, so switching it off in one window
 /// ends it in all, and how often a port that was in use is tried again.
 const CHECK: Duration = Duration::from_secs(3);
@@ -210,8 +194,12 @@ pub(crate) struct Service {
     pub(crate) refused_at_exit: Option<String>,
     /// The next [`CHECK`] or [`CHECK_OFF`].
     check: Option<Instant>,
-    /// The saved settings, being read.
+    /// The saved settings, being read. The server follows this alone, and one runs at a time, so it
+    /// never goes back to older ones.
     read: Option<Ticket<Option<Remote>>>,
+    /// What it found while a change made here was still to be saved. That change is compared with
+    /// what was saved before it, so this one is only shown ([`AppState::remote_shown`]).
+    pub(crate) meanwhile: Option<Remote>,
     /// When a chat's change was last sent to the server, and when the next one waits to be.
     published: Option<Instant>,
     publish: Option<Instant>,
@@ -224,6 +212,7 @@ impl Service {
         self.error = None;
         self.check = None;
         self.read = None;
+        self.meanwhile = None;
         self.published = None;
         self.publish = None;
     }
@@ -263,21 +252,21 @@ impl Service {
         self.check.into_iter().chain(self.publish).min()
     }
 
-    /// The running server's port goes over to the next one, and whoever may not read any more is out.
-    /// A read that began under other settings is dropped: it may be older than these.
-    fn configure(&mut self, settings: &Remote, allowed: bool) {
-        if !allowed || !settings.enabled {
-            self.stop();
-            self.check = allowed.then(|| Instant::now() + CHECK_OFF);
-            return;
-        }
-        if self.requested.as_ref() == Some(settings) {
-            return;
+    /// Serves `settings`, or tries again to. The running server's port goes over to the next one, and
+    /// whoever may not read any more is out. False when nothing changes.
+    fn configure(&mut self, settings: &Remote) -> bool {
+        let on = settings.enabled;
+        if self.requested.as_ref() == on.then_some(settings) && self.server.is_some() == on {
+            return false;
         }
         let before = self.server.take();
-        self.stop();
-        self.requested = Some(settings.clone());
-        self.check = Some(Instant::now() + CHECK);
+        self.requested = on.then(|| settings.clone());
+        self.error = None;
+        self.published = None;
+        self.publish = None;
+        if !on {
+            return true;
+        }
         match Endpoint::read(settings).map_err(str::to_owned).and_then(|endpoint| {
             let port = endpoint.port;
             Server::start(endpoint, before).map_err(|e| match e.kind() {
@@ -290,32 +279,37 @@ impl Service {
             Ok(server) => self.server = Some(server),
             Err(error) => self.error = Some(error),
         }
+        true
     }
 }
 
 impl AppState {
-    /// Serves the phone as Settings › Remote is saved: what is entered here and not saved yet does
-    /// not count.
+    /// Serves the phone as Settings › Remote was saved when it was read just now: at the start, and
+    /// after a reset.
     pub(crate) fn configure_remote(&mut self) {
-        let settings = self.saved_config().remote.clone();
-        self.remote.configure(&settings, !self.source.is_demo() && !self.config_damaged);
-        self.publish_remote();
+        self.remote.stop();
+        if self.may_serve() {
+            let settings = self.saved_config().remote.clone();
+            self.remote.check = Some(Instant::now() + if settings.enabled { CHECK } else { CHECK_OFF });
+            self.remote.configure(&settings);
+            self.publish_remote();
+        }
+    }
+
+    fn may_serve(&self) -> bool {
+        !self.source.is_demo() && !self.config_damaged
     }
 
     /// What is due at [`Service::deadline`]. True when the window should be drawn again.
     pub(crate) fn remote_tick(&mut self, now: Instant) -> bool {
         let error = self.remote.error.clone();
         if self.remote.check.is_some_and(|at| at <= now) {
-            self.remote.check = Some(now + if self.saved_config().remote.enabled { CHECK } else { CHECK_OFF });
+            self.remote.check = Some(now + if self.remote.requested.is_some() { CHECK } else { CHECK_OFF });
             if let Some(why) = self.remote.ended() {
                 // Said until the next check, which starts it again.
                 self.remote.error = Some(why);
-            } else if self.remote.read.is_none()
-                && let Source::Real(roots) = &self.source
-            {
-                let roots = roots.clone();
-                let read = move || claude_switch_core::config::saved_remote(&roots);
-                self.remote.read = Some(save_queue::aside(self.wake_fn(), read));
+            } else if self.remote.read.is_none() {
+                self.read_saved_remote();
             }
             // Whatever closed or changed a tab without saying so here.
             self.publish_remote_soon(now);
@@ -331,37 +325,49 @@ impl AppState {
         changed
     }
 
+    fn read_saved_remote(&mut self) {
+        let Source::Real(roots) = &self.source else { return };
+        let roots = roots.clone();
+        let read = move || claude_switch_core::config::saved_remote(&roots);
+        self.remote.read = Some(save_queue::aside(self.wake_fn(), read));
+    }
+
     /// Follows what is saved, perhaps by another window, also while a change made here waits to be
-    /// saved. A server that does not run is started here, never on settings that may be old.
+    /// saved. True when Settings shows something else.
     fn take_saved_remote(&mut self) -> bool {
-        let Some(read) = self.remote.read.take() else { return false };
+        let Some(read) = &self.remote.read else { return false };
         let saved = match read.poll() {
-            Poll::Pending => {
-                self.remote.read = Some(read);
-                return false;
-            }
-            Poll::Done(Some(saved)) => saved,
-            Poll::Done(None) | Poll::Lost => return false,
+            Poll::Pending => return false,
+            Poll::Done(saved) => saved,
+            Poll::Lost => None,
         };
-        // A save that has ended says what the file held after it, and this read may be older.
+        self.remote.read = None;
+        // A save that has ended has this read again.
         if self.collect_config() {
             return true;
         }
-        let changed = saved != self.saved_config().remote;
-        if changed {
-            self.adopt_saved_remote(saved);
-        } else if self.remote.server.is_none() && saved.enabled {
-            self.remote.requested = None;
-        } else {
-            return false;
+        let on = saved.as_ref().is_none_or(|saved| saved.enabled);
+        let next = Instant::now() + if on { CHECK } else { CHECK_OFF };
+        let switched = saved.is_some() && on != self.remote.requested.is_some();
+        // Not later than it was to be, however often a save here has it read in between.
+        self.remote.check = Some(self.remote.check.filter(|at| !switched && *at < next).unwrap_or(next));
+        let Some(saved) = saved else { return false };
+        if self.remote.configure(&saved) {
+            self.publish_remote();
         }
-        self.configure_remote();
-        changed
+        self.saw_saved_remote(saved)
     }
 
-    /// A save of the settings has ended, and what they are now is known.
+    /// A save of the settings, or a read of all of them, has ended. What it found is not used here: a
+    /// read that began before may be older and one that ended before newer, so they are read again.
     pub(crate) fn remote_saved(&mut self) {
-        self.configure_remote();
+        if self.may_serve() {
+            self.remote.meanwhile = None;
+            self.read_saved_remote();
+            self.take_saved_remote();
+        } else {
+            self.remote.stop();
+        }
         crate::dialogs::refresh_remote_rows(self);
     }
 

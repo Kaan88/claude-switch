@@ -1,5 +1,4 @@
 use super::*;
-use crate::remote::follow;
 use claude_switch_core::config::Remote;
 
 type ConfigResult = Result<Config, Box<(claude_switch_core::Refusal, (Config, bool))>>;
@@ -8,8 +7,6 @@ type ConfigResult = Result<Config, Box<(claude_switch_core::Refusal, (Config, bo
 /// [`AppState::follow_native_settings`]): the settings as handed over, and its result.
 pub(crate) struct ConfigJob {
     sent: Config,
-    /// Settings › Remote as it was saved when this began.
-    remote: Remote,
     ticket: crate::save_queue::Ticket<ConfigResult>,
 }
 
@@ -60,13 +57,12 @@ impl AppState {
         }
         let source = self.source.clone();
         let baseline = self.config_baseline.clone();
-        let remote = baseline.remote.clone();
         let sent = self.config.clone();
         let saving = sent.clone();
         let ticket = crate::save_queue::submit(self.wake_fn(), move || {
             source.save_config(&baseline, &saving).map_err(|error| Box::new((error, source.load_config())))
         });
-        self.config_job = Some(ConfigJob { sent, remote, ticket });
+        self.config_job = Some(ConfigJob { sent, ticket });
         if crate::save_queue::inline() {
             self.collect_config();
         }
@@ -99,10 +95,11 @@ impl AppState {
             let (file, damaged) = source.load_config();
             if !damaged {
                 taken.native_agent = file.native_agent;
+                taken.remote = file.remote;
             }
             Ok(taken)
         });
-        self.config_job = Some(ConfigJob { remote: sent.remote.clone(), sent, ticket });
+        self.config_job = Some(ConfigJob { sent, ticket });
         if crate::save_queue::inline() {
             self.collect_config();
         }
@@ -117,7 +114,7 @@ impl AppState {
             crate::save_queue::Poll::Lost => None,
         };
         let job = self.config_job.take().expect("checked above");
-        self.config_applied(&job.sent, job.remote, done);
+        self.config_applied(&job.sent, done);
         true
     }
 
@@ -135,19 +132,53 @@ impl AppState {
         &self.config_baseline
     }
 
-    /// Settings › Remote as another window saved it. What was changed here and is not saved yet
-    /// stays, and only that counts as a change when the save under way ends.
-    pub(crate) fn adopt_saved_remote(&mut self, saved: Remote) {
-        let base = std::mem::replace(&mut self.config_baseline.remote, saved);
-        let saved = &self.config_baseline.remote;
-        match &mut self.config_job {
-            Some(job) => {
-                let sent = job.sent.remote.clone();
-                follow(&mut job.sent.remote, &base, saved);
-                follow(&mut self.config.remote, &sent, &job.sent.remote);
-            }
-            None => self.config.remote = saved.clone(),
+    /// Settings › Remote as a read of its own found it. It becomes the settings here only when no
+    /// change waits to be saved: what that one is compared with stays, so that a save meets another
+    /// window's change in the file. True when Settings shows something else.
+    pub(crate) fn saw_saved_remote(&mut self, saved: Remote) -> bool {
+        let before = self.remote_shown();
+        if self.config_job.is_none() && self.config.remote == self.config_baseline.remote {
+            self.remote.meanwhile = None;
+            self.config.remote = saved.clone();
+            self.config_baseline.remote = saved;
+        } else {
+            self.remote.meanwhile = Some(saved);
         }
+        self.remote_shown() != before
+    }
+
+    /// Settings › Remote with what was changed here and is not saved yet, and as it is saved.
+    pub(crate) fn remote_shown(&self) -> (Remote, Remote) {
+        let base = &self.config_baseline.remote;
+        let saved = self.remote.meanwhile.as_ref().unwrap_or(base);
+        let sent = self.config_job.as_ref().map_or(base, |job| &job.sent.remote);
+        let here = &self.config.remote;
+        fn one<T: PartialEq + Clone>(here: &T, sent: &T, base: &T, saved: &T) -> T {
+            if here == base && sent == base { saved } else { here }.clone()
+        }
+        let shown = Remote {
+            enabled: one(&here.enabled, &sent.enabled, &base.enabled, &saved.enabled),
+            port: one(&here.port, &sent.port, &base.port, &saved.port),
+            hostname: one(&here.hostname, &sent.hostname, &base.hostname, &saved.hostname),
+            team_domain: one(&here.team_domain, &sent.team_domain, &base.team_domain, &saved.team_domain),
+            audience: one(&here.audience, &sent.audience, &base.audience, &saved.audience),
+            emails: one(&here.emails, &sent.emails, &base.emails, &saved.emails),
+        };
+        (shown, saved.clone())
+    }
+
+    /// Changes one `field` of Settings › Remote and saves it. The change is made to what was shown
+    /// there, which can be another window's value that a save under way does not know.
+    pub(crate) fn change_remote<T: PartialEq + Clone>(&mut self, field: impl Fn(&mut Remote) -> &mut T, value: T) {
+        let seen = field(&mut self.remote_shown().0).clone();
+        if *field(&mut self.config.remote) != seen {
+            if let Some(job) = &mut self.config_job {
+                field(&mut job.sent.remote).clone_from(&seen);
+            }
+            *field(&mut self.config_baseline.remote) = seen;
+        }
+        *field(&mut self.config.remote) = value;
+        self.save_config();
     }
 
     /// Waits for a save of the settings still under way and applies it (the exit).
@@ -155,19 +186,13 @@ impl AppState {
         // A change made while one ran is saved after it: wait for that one too.
         while let Some(job) = self.config_job.take() {
             let done = job.ticket.wait();
-            self.config_applied(&job.sent, job.remote, done);
+            self.config_applied(&job.sent, done);
         }
     }
 
-    fn config_applied(&mut self, sent: &Config, remote: Remote, done: Option<ConfigResult>) {
+    fn config_applied(&mut self, sent: &Config, done: Option<ConfigResult>) {
         let showed_history = self.config.show_opencode_sessions;
-        let entered = self.config.remote.clone();
-        // What was read of the file since `remote` is newer than what this job found there.
-        let known = self.config_baseline.remote.clone();
-        let newest = |found: &mut Remote| {
-            let found_then = std::mem::replace(found, known.clone());
-            follow(found, &remote, &found_then);
-        };
+        let (entered, before) = (self.config.remote.clone(), self.config_baseline.remote.clone());
         let endpoints = self.config.native_agent.endpoints.clone();
         let done = match done {
             Some(done) => done,
@@ -178,8 +203,7 @@ impl AppState {
         };
         let (mut not_saved, mut save_again) = (None, false);
         match done {
-            Ok(mut saved) => {
-                newest(&mut saved.remote);
+            Ok(saved) => {
                 // Changed here meanwhile: what was saved is the new baseline, and the edits made
                 // since this save was sent go on top of it and are saved in turn. Saved again from
                 // the old baseline, the merge would read this save as another window's change: a
@@ -210,8 +234,7 @@ impl AppState {
                 save_again = edited;
             }
             Err(failed) => {
-                let (error, (mut file, damaged)) = *failed;
-                newest(&mut file.remote);
+                let (error, (file, damaged)) = *failed;
                 not_saved = Some(error.to_string());
                 self.config_damaged = damaged;
                 // A change made while the save ran is kept, on top of the file's settings, and
@@ -219,8 +242,7 @@ impl AppState {
                 // Not saved again at once, so a disk that keeps refusing does not loop.
                 let edited = !damaged && self.config != *sent;
                 let (config, refused) = if edited {
-                    let last = Config { remote: remote.clone(), ..self.config_baseline.clone() };
-                    self.source.carry_config_edits(&file, &last, sent, &self.config)
+                    self.source.carry_config_edits(&file, &self.config_baseline, sent, &self.config)
                 } else {
                     (file.clone(), None)
                 };
@@ -247,7 +269,7 @@ impl AppState {
                 }
             }
         }
-        crate::dialogs::say_remote_not_saved(self, &remote, &known, &entered, not_saved);
+        crate::dialogs::say_remote_not_saved(self, &before, &entered, not_saved);
         if save_again {
             self.save_config();
         }
@@ -409,7 +431,7 @@ fn what_a_job_found_in_the_file_does_not_replace_a_later_read_of_remote() {
             },
         );
         crate::save_queue::set_threaded(false);
-        app.config_job = Some(ConfigJob { remote: sent.remote.clone(), sent, ticket });
+        app.config_job = Some(ConfigJob { sent, ticket });
         let mut other = AppState::new(app.source.clone(), None, Default::default());
         other.config.remote.enabled = false;
         other.config.remote.hostname = "new.example.test".into();
@@ -417,8 +439,19 @@ fn what_a_job_found_in_the_file_does_not_replace_a_later_read_of_remote() {
         app.remote_tick(Instant::now() + std::time::Duration::from_secs(60));
         assert!(app.remote.used().is_none(), "off");
         end.send(()).unwrap();
+        // The read that follows it has a thread of its own: until it ends nothing counts anew.
+        crate::save_queue::set_threaded(true);
         app.drain_config();
         assert!(app.remote.used().is_none(), "still off");
+        crate::save_queue::set_threaded(false);
+        let mut now = Instant::now() + std::time::Duration::from_secs(60);
+        while app.config.remote != other.config.remote {
+            now += std::time::Duration::from_secs(1);
+            assert!(now < Instant::now() + std::time::Duration::from_secs(3600), "not read");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.remote_tick(now);
+            assert!(app.remote.used().is_none(), "still off");
+        }
         assert_eq!((&app.config.remote, &app.config_baseline.remote), (&other.config.remote, &other.config.remote));
         other.config.remote = saved.remote.clone();
         other.save_config();

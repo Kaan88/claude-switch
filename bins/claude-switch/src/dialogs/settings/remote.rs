@@ -66,7 +66,7 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
 
 fn rows_with(st: &AppState, draft: Option<&Draft>) -> Vec<Row> {
     const SAVING: &str = "Saving. It counts once it is saved.";
-    let (mut here, mut saved) = (st.config.remote.clone(), st.saved_config().remote.clone());
+    let (mut here, mut saved) = st.remote_shown();
     let help = if here.enabled == saved.enabled {
         st.remote.error.as_deref().unwrap_or("Read-only access to native tabs through Cloudflare Access.")
     } else {
@@ -92,14 +92,14 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Value) {
     }
     match value {
         Value::Bool(enabled) => {
-            st.config.remote.enabled = enabled;
-            st.save_config();
+            st.change_remote(|remote| &mut remote.enabled, enabled);
         }
         Value::Text(text) => {
+            let shown = field(&mut st.remote_shown().0, id).clone();
             // Typed back to what it was, it is no edit.
             if let Some(Dialog::Settings(page)) = &mut st.dialog {
                 let from = page.draft.take().filter(|draft| draft.id == id).map(|draft| draft.from);
-                let from = from.unwrap_or_else(|| field(&mut st.config.remote, id).clone());
+                let from = from.unwrap_or(shown);
                 page.draft = (text != from).then_some(Draft { id, text, from });
             }
         }
@@ -118,19 +118,16 @@ pub(crate) fn typing(page: &Settings) -> bool {
 pub(crate) fn enter(st: &mut AppState) {
     let Some(Dialog::Settings(page)) = &mut st.dialog else { return };
     let Some(Draft { id, text, from }) = page.draft.take() else { return };
-    let here = field(&mut st.config.remote, id);
-    if !st.config_damaged && *here != text {
-        let why = if *here != from {
+    let here = field(&mut st.remote_shown().0, id).clone();
+    if !st.config_damaged && here != text {
+        let why = if here != from {
             Some(format!("Another window changed it to \"{here}\" while you were typing. That one is used."))
         } else {
             wrong(id, &text).map(str::to_owned)
         };
         match why {
             Some(why) => st.error(&format!("{} was not changed", label(id)), format!("{why} You typed \"{text}\".")),
-            None => {
-                *here = text;
-                st.save_config();
-            }
+            None => st.change_remote(|remote| field(remote, id), text),
         }
     }
     refresh(st);
@@ -147,26 +144,24 @@ pub(crate) fn left(st: &mut AppState) {
     }
 }
 
-/// Says what was `entered` over the values `known` to be saved and is not in the settings now that
-/// a save has ended, `why` it was refused, and what is used instead. `before` was saved when that
-/// save began.
-pub(crate) fn say_not_saved(st: &mut AppState, before: &Remote, known: &Remote, entered: &Remote, why: Option<String>) {
-    let (mut before, mut known) = (before.clone(), known.clone());
-    let (mut entered, mut used) = (entered.clone(), st.config.remote.clone());
+/// Says what was `entered` over the values `before` it and is not in the settings now that a save
+/// has ended, `why` it was refused, and what is used instead.
+pub(crate) fn say_not_saved(st: &mut AppState, before: &Remote, entered: &Remote, why: Option<String>) {
+    let (mut before, mut entered, mut used) = (before.clone(), entered.clone(), st.config.remote.clone());
     let mut said: Vec<String> = why.into_iter().collect();
     let reasons = said.len();
-    if entered.enabled != known.enabled && used.enabled != entered.enabled {
+    if entered.enabled != before.enabled && used.enabled != entered.enabled {
         said.push(format!("{SWITCH} is still {}.", if used.enabled { "on" } else { "off" }));
     }
     for (id, label) in FIELDS {
-        let (entered, used) = (field(&mut entered, id), field(&mut used, id));
-        if entered == field(&mut known, id) || entered == used {
+        let (before, entered, used) = (field(&mut before, id), field(&mut entered, id), field(&mut used, id));
+        if entered == before || entered == used {
             continue;
         }
         said.push(format!("{label} is still \"{used}\", you typed \"{entered}\"."));
         // What is typed there by now goes on from the value that stayed, but not over another
         // window's: entering it says so.
-        if used == field(&mut before, id)
+        if used == before
             && let Some(Dialog::Settings(page)) = &mut st.dialog
             && let Some(draft) = page.draft.as_mut().filter(|draft| draft.id == id && draft.from == *entered)
         {
@@ -710,10 +705,16 @@ mod tests {
         }
 
         /// The saves that wait land, as they do when the window wakes.
-        fn go(&mut self, st: &mut AppState) {
-            self.0 = None;
+        fn go(self, st: &mut AppState) {
+            self.land();
             st.drain_config();
-            crate::save_queue::set_threaded(false);
+        }
+
+        /// The same, and no window has looked yet.
+        fn land(mut self) {
+            self.0 = None;
+            crate::save_queue::set_threaded(true);
+            crate::save_queue::flush();
         }
     }
 
@@ -730,7 +731,7 @@ mod tests {
         let before = st.config.remote.clone();
         at_emails(&mut st);
         typed(&mut st, "m");
-        let mut disk = SlowDisk::new();
+        let disk = SlowDisk::new();
         press(&mut st, KeyName::Enter, None);
         for _ in 0..2 {
             assert_eq!((windows.on_disk().as_str(), st.remote.used()), ("me@example.co", Some(&before)));
@@ -742,7 +743,7 @@ mod tests {
         assert!(st.info.is_none());
 
         // The switch too.
-        let mut disk = SlowDisk::new();
+        let disk = SlowDisk::new();
         click(&mut st, Some(ENABLED));
         assert!(!st.config.remote.enabled && st.remote.listening().is_some());
         assert_eq!(state(&st), "Saving. It counts once it is saved.");
@@ -755,7 +756,7 @@ mod tests {
         windows.pause(&mut other);
         at_emails(&mut st);
         typed(&mut st, ".tr");
-        let mut disk = SlowDisk::new();
+        let disk = SlowDisk::new();
         press(&mut st, KeyName::Enter, None);
         crate::save_queue::set_threaded(false);
         saves(&mut other, |remote| remote.emails = "other@example.test".into());
@@ -777,7 +778,7 @@ mod tests {
         assert_eq!(st.remote.error.as_ref(), Some(&missing));
 
         typed(&mut st, "me@example.com");
-        let mut disk = SlowDisk::new();
+        let disk = SlowDisk::new();
         press(&mut st, KeyName::Enter, None);
         assert_eq!(state(&st), missing);
         // It ends while a button is held: the control under it stays until the release.
@@ -815,7 +816,7 @@ mod tests {
         let port = free_port();
         at_emails(&mut st);
         typed(&mut st, "m");
-        let mut disk = SlowDisk::new();
+        let disk = SlowDisk::new();
         press(&mut st, KeyName::Enter, None);
         entered(&mut st, PORT, &port);
         crate::save_queue::set_threaded(false);
@@ -838,7 +839,7 @@ mod tests {
         windows.agree(&mut st, &mut other);
         at_emails(&mut st);
         typed(&mut st, ".tr");
-        let mut disk = SlowDisk::new();
+        let disk = SlowDisk::new();
         press(&mut st, KeyName::Enter, None);
         entered(&mut st, PORT, &port);
         disk.go(&mut st);
@@ -858,7 +859,7 @@ mod tests {
             let mut windows = Windows::new();
             let (mut st, mut other) = (windows.open(), windows.open());
             at(&mut st, id);
-            let mut disk = SlowDisk::new();
+            let disk = SlowDisk::new();
             type_over(&mut st, id, &first);
             press(&mut st, KeyName::Enter, None);
             type_over(&mut st, id, &second);
@@ -882,7 +883,7 @@ mod tests {
         let mut windows = Windows::new();
         let (mut st, mut other) = (windows.open(), windows.open());
         at(&mut st, HOSTNAME);
-        let mut disk = SlowDisk::new();
+        let disk = SlowDisk::new();
         st.config.show_archived = !st.config.show_archived;
         let archived = st.config.show_archived;
         st.save_config();
@@ -892,13 +893,7 @@ mod tests {
             remote.enabled = false;
             remote.emails = "other@example.test".into();
         });
-        crate::save_queue::set_threaded(true);
-        let until = Instant::now() + Duration::from_secs(10);
-        while st.remote.used().is_some() {
-            assert!(Instant::now() < until, "still on");
-            windows.pause(&mut st);
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        read_until(&mut windows, &mut st, |st| st.remote.used().is_none());
         assert_eq!(shown(&st), "other@example.test");
         assert!(help(&st).starts_with("Nobody else") && state(&st).starts_with("Read-only"), "{}", state(&st));
         assert_eq!(
@@ -917,6 +912,121 @@ mod tests {
             (remote.enabled, remote.hostname.as_str(), remote.emails.as_str()),
             (true, "mine.example.test", "other@example.test")
         );
+
+        // The same while the native agent's settings are read again.
+        press(&mut st, KeyName::Escape, None);
+        saves(&mut other, |remote| remote.audience = "other-app".into());
+        let disk = SlowDisk::new();
+        st.follow_native_settings();
+        assert!(st.config_job.is_some());
+        crate::save_queue::set_threaded(false);
+        saves(&mut other, |remote| remote.enabled = false);
+        read_until(&mut windows, &mut st, |st| st.remote.used().is_none());
+        at(&mut st, HOSTNAME);
+        click(&mut st, Some(ENABLED));
+        disk.go(&mut st);
+        windows.agree(&mut st, &mut other);
+        assert!(st.config.remote.enabled && st.info.is_none(), "{:?}", st.info);
+    }
+
+    /// Until `done`: a read on a thread of its own ends when it does.
+    #[track_caller]
+    fn read_until(windows: &mut Windows, st: &mut AppState, done: impl Fn(&AppState) -> bool) {
+        crate::save_queue::set_threaded(true);
+        let until = Instant::now() + Duration::from_secs(10);
+        while !done(st) {
+            assert!(Instant::now() < until, "not read");
+            windows.pause(st);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Something else is being saved, a change made here waits behind it, and another window's of the
+    /// same field is read meanwhile: the change used to be compared with that one, and went over it.
+    #[test]
+    fn a_change_that_waits_does_not_go_over_another_windows() {
+        for (id, mine, theirs) in
+            [(PORT, free_port(), free_port()), (EMAILS, "mine@example.test".into(), "theirs@example.test".into())]
+        {
+            let mut windows = Windows::new();
+            let (mut st, mut other) = (windows.open(), windows.open());
+            let disk = SlowDisk::new();
+            st.config.show_archived = !st.config.show_archived;
+            let archived = st.config.show_archived;
+            st.save_config();
+            entered(&mut st, id, &mine);
+            crate::save_queue::set_threaded(false);
+            saves(&mut other, |remote| field(remote, id).clone_from(&theirs));
+            let saved = other.config.remote.clone();
+            read_until(&mut windows, &mut st, |st| st.remote.used() == Some(&saved));
+            assert_eq!(shown_in(&st, id), mine, "still to be saved");
+            disk.go(&mut st);
+            let text = said(&mut st);
+            assert!(text.contains(&format!("is still '{theirs}', you typed '{mine}'.")), "{text}");
+            assert_eq!(shown_in(&st, id), theirs);
+            windows.agree(&mut st, &mut other);
+            assert_eq!((*field(&mut st.config.remote, id)).clone(), theirs);
+            assert_eq!(st.config.show_archived, archived);
+        }
+    }
+
+    /// On and off elsewhere counts here while a save waits, and the end of that save does not bring
+    /// back what was read before the last of it.
+    #[test]
+    fn a_save_that_ends_does_not_turn_on_what_is_off_again() {
+        let mut windows = Windows::new();
+        let (mut st, mut other) = (windows.open(), windows.open());
+        off_ends_both(&mut windows, &mut st, &mut other);
+        let port = free_port();
+        let disk = SlowDisk::new();
+        entered(&mut st, PORT, &port);
+        for on in [true, false, true] {
+            crate::save_queue::set_threaded(false);
+            saves(&mut other, |remote| remote.enabled = on);
+            read_until(&mut windows, &mut st, |st| st.remote.used().is_some() == on);
+            let Some(Dialog::Settings(page)) = &st.dialog else { panic!("Settings is closed") };
+            assert!(matches!(page.form.value(ENABLED), Some(Value::Bool(shown)) if shown == on));
+            assert_eq!(shown_in(&st, PORT), port);
+        }
+        crate::save_queue::set_threaded(false);
+        saves(&mut other, |remote| remote.enabled = false);
+        crate::save_queue::set_threaded(true);
+        disk.go(&mut st);
+        assert_eq!(st.remote.used(), None);
+        assert!(st.info.is_none());
+        windows.agree(&mut st, &mut other);
+        assert_eq!((st.config.remote.enabled, &st.config.remote.port), (false, &port));
+    }
+
+    /// Each save elsewhere has the native agent's settings read again here, which used to begin the
+    /// 30 seconds anew.
+    #[test]
+    fn saves_of_something_else_do_not_put_off_the_look_at_the_phone_view() {
+        let mut windows = Windows::new();
+        let (mut st, mut other) = (windows.open(), windows.open());
+        off_ends_both(&mut windows, &mut st, &mut other);
+        st.configure_remote();
+        let first = st.remote.deadline().unwrap();
+        for n in 0..5 {
+            std::thread::sleep(Duration::from_millis(5));
+            other.config.show_archived = !other.config.show_archived;
+            other.save_config();
+            st.follow_native_settings();
+            assert!(st.remote.deadline().unwrap() <= first, "{n}");
+        }
+        // One that cannot be read changes nothing and is tried again soon.
+        let file = windows.roots.config_file();
+        saves(&mut other, |remote| remote.enabled = true);
+        let good = std::fs::read(&file).unwrap();
+        std::fs::write(&file, b"{").unwrap();
+        st.remote_tick(first);
+        assert!(st.remote.used().is_none() && !st.config.remote.enabled && !st.config_damaged);
+        let again = st.remote.deadline().unwrap();
+        assert!(again < Instant::now() + Duration::from_secs(4));
+        std::fs::write(&file, good).unwrap();
+        st.remote_tick(again);
+        assert!(st.remote.used().is_some());
+        windows.agree(&mut st, &mut other);
     }
 
     /// Half of a hostname in one window, and a save in the other: the half used to be saved, came in
@@ -970,17 +1080,11 @@ mod tests {
         windows.agree(&mut st, &mut other);
 
         // Entered here, and its save waits behind a busy disk: the read does not.
-        let mut disk = SlowDisk::new();
+        let disk = SlowDisk::new();
         entered(&mut st, HOSTNAME, "mine.example.test");
         crate::save_queue::set_threaded(false);
         saves(&mut other, |remote| remote.enabled = false);
-        crate::save_queue::set_threaded(true);
-        let until = Instant::now() + Duration::from_secs(10);
-        while st.remote.used().is_some() {
-            assert!(Instant::now() < until, "still on");
-            windows.pause(&mut st);
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        read_until(&mut windows, &mut st, |st| st.remote.used().is_none());
         assert_eq!(st.config.remote.hostname, "mine.example.test", "its save goes on");
         disk.go(&mut st);
         assert!(st.info.is_none());
@@ -991,7 +1095,7 @@ mod tests {
         saves(&mut other, |remote| remote.enabled = true);
         windows.agree(&mut st, &mut other);
         press(&mut st, KeyName::Escape, None);
-        let mut disk = SlowDisk::new();
+        let disk = SlowDisk::new();
         st.follow_native_settings();
         assert!(st.config_job.is_some());
         crate::save_queue::set_threaded(false);
@@ -1014,11 +1118,55 @@ mod tests {
     /// Changes, half typed ones, refusals, waiting saves and reads in two windows, in any order.
     #[test]
     fn two_windows_end_with_the_settings_of_the_file() {
-        let seeds = std::env::var("SEEDS").ok().and_then(|n| n.parse().ok()).unwrap_or(25);
-        let from = std::env::var("FROM").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
-        for seed in from..=seeds {
-            two_windows(seed);
+        let given = |name: &str| std::env::var(name).ok().and_then(|n| n.parse().ok());
+        (given("FROM").unwrap_or(1)..=given("SEEDS").unwrap_or(75)).for_each(two_windows);
+    }
+
+    /// A click on Phone view, whatever it shows.
+    fn switch(st: &mut AppState) {
+        let page = crate::dialogs::settings_page(st, Some(NAME));
+        let Dialog::Settings(settings) = &page else { panic!("not Settings") };
+        let Some(Value::Bool(on)) = settings.form.value(ENABLED) else { panic!("no switch") };
+        st.dialog = Some(page);
+        apply(st, ENABLED, Value::Bool(!on));
+    }
+
+    /// What the file held, one after the other. Looked at after each step where the settings are
+    /// written, so none is left out.
+    #[derive(Clone)]
+    struct History(Roots, std::sync::Arc<std::sync::Mutex<Vec<Remote>>>);
+
+    impl History {
+        fn look(&self) {
+            let Self(roots, seen) = self.clone();
+            drop(crate::save_queue::submit(
+                || {},
+                move || {
+                    let (now, mut seen) = (config::saved_remote(&roots).unwrap(), seen.lock().unwrap());
+                    if seen.last() != Some(&now) {
+                        seen.push(now);
+                    }
+                },
+            ));
         }
+
+        /// The server of `st` uses one of them, none older than the one `at` that it used before.
+        #[track_caller]
+        fn serves(&self, st: &AppState, at: &mut usize) {
+            let (used, seen) = (st.remote.used(), self.1.lock().unwrap());
+            let found = seen.iter().skip(*at).position(|saved| saved.enabled.then_some(saved) == used);
+            *at += found.unwrap_or_else(|| panic!("{used:?} is older than {at} of {seen:?}"));
+        }
+    }
+
+    /// One value that was entered. No two are the same.
+    struct Entry {
+        window: usize,
+        id: u32,
+        text: String,
+        /// The values it may take the place of in the file: the one shown when it was typed, and those
+        /// before it that were entered here too.
+        over: Vec<String>,
     }
 
     fn two_windows(seed: u64) {
@@ -1031,49 +1179,59 @@ mod tests {
         };
         let mut windows = Windows::new();
         let mut both = [windows.open(), windows.open()];
-        let ports = [free_port(), free_port()];
-        let (mut disk, mut lock) = (None::<SlowDisk>, None);
+        let history = History(windows.roots.clone(), Default::default());
+        history.look();
+        let (mut ports, mut entries): (Vec<_>, Vec<Entry>) = ((0..12).map(|_| free_port()).collect(), Vec::new());
+        ports.sort();
+        ports.dedup();
+        let mut at = [0; 2];
+        // The disk is slow for one window, and the other one saves meanwhile.
+        let (mut disk, mut slow, mut lock) = (None::<SlowDisk>, 0, None);
         for step in 0..40 {
-            let st = &mut both[dice(2) as usize];
-            let id = FIELDS[dice(5) as usize].0;
-            let value = |n: u64, kind: &str| match id {
-                PORT => ports[n as usize % 2].clone(),
-                HOSTNAME => format!("{kind}{n}.example.test"),
-                TEAM => format!("{kind}{n}.cloudflareaccess.com"),
-                AUD => format!("{kind}{n}"),
-                _ => format!("{kind}{n}@example.test"),
+            let window = dice(2) as usize;
+            crate::save_queue::set_threaded(disk.is_some() && window == slow);
+            let st = &mut both[window];
+            // Often the same field in both windows.
+            let id = match FIELDS[(seed + dice(2)) as usize % 5].0 {
+                PORT if ports.is_empty() => AUD,
+                id => id,
             };
-            match dice(14) {
-                0..3 => entered(st, id, &value(dice(3), "whole")),
-                3 => {
-                    retype(st, id, &value(dice(3), "whole"));
-                    press(st, KeyName::Tab, None);
+            let value = |kind: &str| match id {
+                HOSTNAME => format!("{kind}{step}.example.test"),
+                TEAM => format!("{kind}{step}.cloudflareaccess.com"),
+                AUD => format!("{kind}{step}"),
+                _ => format!("{kind}{step}@example.test"),
+            };
+            match dice(17) {
+                way @ 0..=3 => {
+                    let text = if id == PORT { ports.pop().unwrap() } else { value("whole") };
+                    self::at(st, id);
+                    let from = shown_in(st, id);
+                    type_over(st, id, &text);
+                    let mut over = vec![from.clone()];
+                    if let Some(own) = entries.iter().find(|entry| entry.window == window && entry.text == from) {
+                        over.extend_from_slice(&own.over);
+                    }
+                    entries.push(Entry { window, id, text, over });
+                    press(st, if way == 3 { KeyName::Tab } else { KeyName::Enter }, None);
                 }
                 // Typed, and dropped with this window at the latest when it opens Settings again.
-                4 if id != PORT => retype(st, id, &value(dice(3), "half")),
-                4 | 5 => {
-                    st.dialog = Some(crate::dialogs::settings_page(st, Some(NAME)));
-                    let on = !st.config.remote.enabled;
-                    apply(st, ENABLED, Value::Bool(on));
-                }
+                4 if id != PORT => retype(st, id, &value("half")),
+                4 | 5 => switch(st),
                 6 => match lock.take() {
                     Some(lock) => std::fs::remove_dir(lock).unwrap(),
-                    None if disk.is_none() => {
-                        // Not under a save that still runs on the writer thread.
-                        crate::save_queue::set_threaded(true);
-                        crate::save_queue::flush();
-                        crate::save_queue::set_threaded(false);
-                        lock = Some(no_saves(&windows));
-                    }
+                    None if disk.is_none() => lock = Some(no_saves(&windows)),
                     None => {}
                 },
-                7 if disk.is_none() => disk = Some(SlowDisk::new()),
+                7 if disk.is_none() => (disk, slow) = (Some(SlowDisk::new()), window),
                 7 => {
                     // The saves that wait land, and the windows see it one after the other.
-                    disk = None;
-                    for st in &mut both {
+                    disk.take().unwrap().land();
+                    for (st, at) in both.iter_mut().zip(&mut at) {
                         if dice(2) == 0 {
                             st.drain_config();
+                            history.look();
+                            history.serves(st, at);
                         }
                     }
                 }
@@ -1082,31 +1240,62 @@ mod tests {
                     st.save_config();
                 }
                 9 => st.follow_native_settings(),
+                // Switched in the other window while this one's save waits, and perhaps read here.
+                10..=12 if disk.is_some() => {
+                    crate::save_queue::set_threaded(false);
+                    switch(&mut both[1 - slow]);
+                    history.look();
+                    crate::save_queue::set_threaded(true);
+                    windows.now += Duration::from_secs(10);
+                    for _ in 0..3 * dice(2) {
+                        both[slow].remote_tick(windows.now);
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
                 _ => {
                     windows.now += Duration::from_secs(10);
                     st.remote_tick(windows.now);
+                    if dice(2) == 0 {
+                        // A read on a thread of its own has mostly ended by then.
+                        std::thread::sleep(Duration::from_millis(1));
+                        st.remote_tick(windows.now);
+                    }
                 }
             }
-            for st in &both {
+            history.look();
+            println!("seed {seed}, step {step}");
+            for (n, st) in both.iter().enumerate() {
                 let half = format!("{:?} {:?}", st.remote.used(), st.saved_config().remote);
-                assert!(!half.contains("half"), "seed {seed}, step {step}: {half}");
+                assert!(!half.contains("half"), "{half}");
+                history.serves(st, &mut at[n]);
             }
         }
-        drop(disk);
-        crate::save_queue::set_threaded(false);
+        if let Some(disk) = disk {
+            disk.land();
+        }
         if let Some(lock) = lock {
             std::fs::remove_dir(lock).unwrap();
         }
-        let [st, other] = &mut both;
-        for st in [&mut *st, &mut *other] {
+        for (n, st) in both.iter_mut().enumerate() {
             st.drain_config();
+            history.look();
+            history.serves(st, &mut at[n]);
             press(st, KeyName::Escape, None);
         }
-        println!("seed {seed}");
+        let saved = history.1.lock().unwrap().clone();
+        for Entry { id, text, over, .. } in &entries {
+            let mut values = saved.iter().map(|saved| field(&mut saved.clone(), *id).clone()).collect::<Vec<_>>();
+            values.dedup();
+            if let Some(found) = values.iter().position(|value| value == text) {
+                assert!(over.contains(&values[found - 1]), "{text} went over {values:?}");
+            }
+        }
+        let [st, other] = &mut both;
         windows.agree(st, other);
         saves(st, |remote| remote.enabled = true);
         windows.agree(st, other);
         off_ends_both(&mut windows, st, other);
+        println!("seed {seed}");
     }
 
     /// The disk takes nothing: who could read still can, and nobody else.
@@ -1116,7 +1305,7 @@ mod tests {
         let mut st = windows.open();
         at_emails(&mut st);
         typed(&mut st, "m");
-        let mut disk = SlowDisk::new();
+        let disk = SlowDisk::new();
         press(&mut st, KeyName::Enter, None);
         // Typed on while that save waits.
         typed(&mut st, "x");
@@ -1173,7 +1362,7 @@ mod tests {
         let (mut st, mut other) = (windows.open(), windows.open());
         at_emails(&mut st);
         typed(&mut st, "m");
-        let mut disk = SlowDisk::new();
+        let disk = SlowDisk::new();
         press(&mut st, KeyName::Enter, None);
         crate::save_queue::set_threaded(false);
         saves(&mut other, |remote| remote.emails = "last@example.test".into());

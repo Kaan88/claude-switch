@@ -46,26 +46,26 @@ fn default_is_off_and_never_binds_and_errors_leave_the_port_available() {
     let mut settings = settings(port);
     assert!(!settings.enabled);
     assert_eq!(Remote::default().port, "47615");
-    service.configure(&settings, true);
+    service.configure(&settings);
     assert!(service.server.is_none());
     let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
     settings.enabled = true;
-    service.configure(&settings, true);
+    service.configure(&settings);
     assert!(service.error.is_some());
     assert!(service.server.is_none());
     drop(probe);
     service.stop();
-    service.configure(&settings, true);
+    service.configure(&settings);
     assert!(service.server.is_some());
     assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err());
     settings.enabled = false;
-    service.configure(&settings, true);
+    service.configure(&settings);
     assert!(freed(port));
 
     settings.enabled = true;
     for port in ["0", "65536", "nope"] {
         settings.port = port.into();
-        service.configure(&settings, true);
+        service.configure(&settings);
         assert!(service.error.is_some());
         assert!(service.server.is_none());
     }
@@ -79,7 +79,7 @@ fn without_a_clear_list_of_readers_nothing_listens() {
         assert!(Endpoint::read(&settings).unwrap_err().contains("email"), "{emails:?}");
         settings.enabled = true;
         let mut service = Service::default();
-        service.configure(&settings, true);
+        service.configure(&settings);
         assert!(service.server.is_none() && service.error.is_some(), "{emails:?}");
     }
     let mut settings = settings(47615);
@@ -407,7 +407,7 @@ async fn the_window_never_waits_for_a_server_that_is_held_up() {
     let (answered, silent) = (Duration::from_secs(5), Duration::from_millis(500));
     let mut service = Service::default();
     let mut settings = Remote { enabled: true, ..settings(port) };
-    service.configure(&settings, true);
+    service.configure(&settings);
     let _ = service.server.as_ref().unwrap().input.force_push(vec![snapshot::Tab::of(1, &session)]);
     assert_eq!(asked(answered).await, Some(403));
     assert_eq!(asked(answered).await, Some(403), "nor does it wait for a connection");
@@ -432,7 +432,7 @@ async fn the_window_never_waits_for_a_server_that_is_held_up() {
 
     let began = Instant::now();
     settings.emails = "second@example.test".into();
-    service.configure(&settings, true);
+    service.configure(&settings);
     assert!(began.elapsed() < Duration::from_secs(5), "the window waited for {:?}", began.elapsed());
     assert_eq!(service.error, None);
     assert_eq!(asked(answered).await, Some(403), "the next server answers on the same port");
