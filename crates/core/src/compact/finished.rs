@@ -3,7 +3,6 @@
 //! of Switch then costs no new summary. Only what the writer wrote is kept; the rest of the
 //! handover is read from the transcript anew each time.
 use crate::Roots;
-use crate::handed_over::prefix_digest;
 use serde_json::{Value, json};
 use std::fs;
 use std::io;
@@ -28,31 +27,38 @@ pub struct Finished {
     mark: String,
 }
 
+/// What became of the conversation a summary was made from ([`Finished::fits`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fit {
+    Fits,
+    /// The transcript no longer begins as the summary read it, or Claude Code compacted it since.
+    Replaced,
+    /// Work the summary covers was undone by a rewind.
+    Undone,
+}
+
 impl Finished {
     /// A summary of what `data` read, still without its `body`: made before the writer starts, so
     /// that a transcript rewritten meanwhile does not pass for the one it read.
-    pub fn of(data: &super::Handover, note: Option<String>) -> io::Result<Self> {
-        let (session, basis) = (data.session.id.clone(), data.basis());
-        let mark = match data.source_digest() {
-            Some(read) => read.digest.clone(),
-            // A transcript behind a link has none from its reading.
-            None => prefix_digest(&data.session.file, basis)?,
-        };
-        Ok(Self { session, body: String::new(), basis, note, mark })
+    pub fn of(data: &super::Handover, note: Option<String>) -> Self {
+        let (session, mark) = (data.session.id.clone(), data.read.digest.clone());
+        Self { session, body: String::new(), basis: data.basis(), note, mark }
     }
-
-    /// `body` as the summary of the first `basis` bytes of `file` as they are now.
-    pub fn new(session: &str, file: &Path, basis: u64, body: String, note: Option<String>) -> io::Result<Self> {
-        Ok(Self { session: session.to_owned(), body, basis, note, mark: prefix_digest(file, basis)? })
-    }
-
     pub fn with_body(self, body: String) -> Self {
         Self { body, ..self }
     }
 
-    /// Whether `file` still starts with what the summary read.
-    pub fn fits(&self, file: &Path) -> bool {
-        prefix_digest(file, self.basis).is_ok_and(|now| now == self.mark)
+    /// Whether the summary still goes with the conversation, by a later reading of its transcript
+    /// ([`super::Handover::read_since`] with this summary's `basis`).
+    pub fn fits(&self, data: &super::Handover) -> Fit {
+        let read = &data.read;
+        if read.since.digest.as_ref() != Some(&self.mark) || read.compacted_since(self.basis) {
+            Fit::Replaced
+        } else if read.since.undone {
+            Fit::Undone
+        } else {
+            Fit::Fits
+        }
     }
 
     pub fn save(&self, roots: &Roots) -> io::Result<()> {
@@ -67,13 +73,22 @@ impl Finished {
         crate::util::write_private(&path, value.to_string().as_bytes()).map_err(|e| io::Error::other(e.to_string()))
     }
 
-    pub fn load(roots: &Roots, session: &str) -> Option<Self> {
-        let path = path(roots, session, false).ok()?;
-        if left(&path) {
-            return None;
+    /// The one kept for `session`. An error is one of reading it: it may still be there.
+    pub fn load(roots: &Roots, session: &str) -> io::Result<Option<Self>> {
+        let path = match path(roots, session, false) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            path => path?,
+        };
+        if !path.try_exists()? || left(&path) {
+            return Ok(None);
         }
-        let (bytes, _) = crate::util::read_regular_bounded(&path, LIMIT).ok()?;
-        let value: Value = serde_json::from_slice(&bytes).ok()?;
+        let (bytes, _) =
+            crate::util::read_regular_bounded(&path, LIMIT).map_err(|e| io::Error::other(e.to_string()))?;
+        Ok(Self::parse(&bytes, session))
+    }
+
+    fn parse(bytes: &[u8], session: &str) -> Option<Self> {
+        let value: Value = serde_json::from_slice(bytes).ok()?;
         let text = |key: &str| value[key].as_str().map(str::to_owned);
         (value["version"] == 2 && value["session"] == session).then_some(())?;
         Some(Self {
@@ -119,10 +134,10 @@ mod tests {
         let roots = Roots { home: dir.0.join("home"), appdata: dir.0.join("appdata") };
         let kept = Finished { session: S.into(), body: "## Goal".into(), basis: 3, note: None, mark: "m".into() };
         kept.save(&roots).unwrap();
-        assert_eq!(Finished::load(&roots, S), Some(kept));
+        assert_eq!(Finished::load(&roots, S).unwrap(), Some(kept));
         let file = fs::File::options().write(true).open(path(&roots, S, false).unwrap()).unwrap();
         file.set_modified(SystemTime::now() - LEFT - Duration::from_secs(60)).unwrap();
         drop(file);
-        assert_eq!(Finished::load(&roots, S), None);
+        assert_eq!(Finished::load(&roots, S).unwrap(), None);
     }
 }

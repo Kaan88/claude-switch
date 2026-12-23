@@ -97,14 +97,19 @@ const FOLLOW_POLL: Duration = Duration::from_secs(1);
 const READ_WAIT: Duration = Duration::from_secs(120);
 
 /// Only a successfully submitted, file-based first message of Switch's own in-place handover
-/// creates one of these. Neither the same message typed by hand nor a later Read qualifies.
+/// creates one of these. Neither the same message typed by hand nor a Read after its turn ended
+/// qualifies. The file can take several Reads: Claude Code gives out about 130,000 characters in
+/// one, and asks for each (seen in 2.1.355 with a file of 150 KB).
 #[cfg_attr(test, derive(Clone))]
 pub(super) struct FirstRead {
     session: String,
     saved: PathBuf,
     prompt: String,
     epoch: u64,
+    /// The end of the wait for its first Read; the later ones end with the turn.
     due: Instant,
+    /// The Read whose Yes went last: that one is not answered again.
+    pub(super) answered: Option<claude_switch_core::transcript::ItemId>,
     /// Since when the window has taken no writes: that time is added to `due`.
     held: Option<Instant>,
     /// Of an automatic handover, which nobody has to be there for.
@@ -262,6 +267,7 @@ impl FirstRead {
             prompt: h.prompt.clone(),
             epoch: pane.chat.output_epoch,
             due: Instant::now() + READ_WAIT,
+            answered: None,
             held: None,
             automatic: automatic(h),
             unattended: h.seen.unattended,
@@ -277,6 +283,7 @@ impl FirstRead {
             prompt: prompt.to_owned(),
             epoch: 0,
             due: Instant::now() + READ_WAIT,
+            answered: None,
             held: None,
             automatic: false,
             unattended: false,
@@ -284,8 +291,7 @@ impl FirstRead {
         }
     }
 
-    /// A JSON tab's request to read `path` in `session` is this handover's one Read of its saved
-    /// file.
+    /// A JSON tab's request to read `path` in `session` is this handover's Read of its saved file.
     pub(super) fn stream_matches(&self, session: Option<&str>, path: &str) -> bool {
         // Elsewhere names keep their case and `\` is no separator: only the same path counts.
         #[cfg(not(windows))]
@@ -398,8 +404,11 @@ impl AppState {
             if let Some(read) = pane.chat.handover_read.as_mut() {
                 let left = read.held.is_some_and(|since| now.saturating_duration_since(since) >= UNATTENDED);
                 read.unattended =
-                    !window_allows_writes && (only_minimized || read.automatic && (read.unattended || left));
+                    read.automatic && !window_allows_writes && (only_minimized || read.unattended || left);
                 may_write |= read.unattended;
+                // Also of a Yes on its way: the window can go between its highlight and its Enter.
+                let unattended = read.unattended;
+                super::question::handover_read_unattended(&mut pane.chat, unattended);
             }
             match pane.chat.handover_read.as_mut() {
                 Some(read) if !may_write => read.held = read.held.or(Some(now)),
@@ -439,16 +448,17 @@ impl AppState {
             } else if pane.chat.question_notice().is_some() {
                 "another answer was in progress"
             } else {
-                match super::question::handover_read_blocker(&pane.model, &tab.term.screen, &read.saved) {
+                match super::question::handover_read_blocker(&pane.model, &tab.term.screen, &read.saved, read.answered)
+                {
                     Some(why) => why,
-                    None if now < read.due => {
+                    None if now < read.due || read.answered.is_some() => {
                         candidates.push((tab.id, read.session.clone()));
                         "the live session or permission could not be rechecked"
                     }
                     None => read.blocker,
                 }
             };
-            if may_write && now >= read.due {
+            if may_write && now >= read.due && read.answered.is_none() {
                 pane.chat.drop_handover_read(blocker);
             } else {
                 pane.chat.handover_read.as_mut().unwrap().blocker = blocker;
@@ -467,7 +477,9 @@ impl AppState {
             let (saved, unattended) = (read.saved.clone(), read.unattended);
             if super::question::approve_handover_read(tab, now, &saved) {
                 let chat = &mut tab.pane.as_mut().unwrap().chat;
-                chat.handover_read = None;
+                if let Some(read) = &mut chat.handover_read {
+                    read.epoch = chat.output_epoch;
+                }
                 super::question::handover_read_unattended(chat, unattended);
                 changed = true;
             }
@@ -2659,7 +2671,7 @@ Continue.",
     }
 
     #[test]
-    fn only_the_file_handover_first_turn_can_answer_its_read_and_only_once() {
+    fn only_the_file_handover_first_turn_can_answer_its_read() {
         use crate::view::chat::question::screens::recorded::recorded;
 
         let (mut r, settled) = prepared_read("first-read", &handover_path());
@@ -2858,7 +2870,7 @@ Continue.",
     }
 
     #[test]
-    fn a_handover_read_scope_is_consumed_by_the_automatic_yes_or_terminal_input() {
+    fn a_handover_read_scope_is_ended_by_terminal_input_and_one_read_gets_one_yes() {
         let (mut r, settled) = prepared_read("read-once", &handover_path());
         // A raw terminal key disarms the scope even if its bytes have not changed the screen.
         let scope = r.chat().handover_read.take().unwrap();
@@ -2885,7 +2897,89 @@ Continue.",
         assert!(r.st.handover_reads_tick(later, true));
         assert_eq!(r.chat().writes, [b"\r".to_vec()], "one-time Yes is already highlighted");
         assert!(!r.st.handover_reads_tick(later, true));
-        assert!(r.chat().handover_read.is_none(), "no future prompt is authorized");
+    }
+
+    /// Claude Code reads a long file in parts and asks for each: seen on 2026-12-23 with one of
+    /// 150 KB. Every Read of that file is answered once, until the first turn ends.
+    #[test]
+    fn a_long_handovers_further_reads_are_answered_until_its_turn_ends() {
+        use crate::view::chat::question::screens::recorded::recorded;
+        let (mut r, settled) = prepared_read("read-parts", &handover_path());
+        set_pending_read(&mut r, &handover_path());
+        assert!(r.st.handover_reads_tick(settled, true));
+        assert_eq!(r.chat().writes, [b"\r".to_vec()]);
+        let mut now = settled;
+        let show = |r: &mut Real, now: Instant, call: &str| {
+            r.tab().term.screen = recorded(&read_outside().replace("h.md)", call));
+            r.chat().output(now, true, false);
+            // The answer before it is over once its prompt is gone.
+            r.st.progress_chat_tabs(now, true);
+        };
+        // The answered call, still on screen, gets no second Enter.
+        for _ in 0..3 {
+            now += Duration::from_secs(10);
+            show(&mut r, now, "h.md)");
+            assert!(!r.st.handover_reads_tick(now + super::super::QUIET, true));
+        }
+        assert_eq!(r.chat().writes.len(), 1);
+        // Its next part, long after the wait for the first: a new call.
+        let next = |r: &mut Real, at: u64, path: &str| {
+            set_pending_read(r, path);
+            let model = &mut r.tab().pane.as_mut().unwrap().model;
+            let first = claude_switch_core::transcript::ItemId { offset: 2, block: 0 };
+            let call = model.items.remove(&first).unwrap();
+            model.items.retain(|id, _| id.offset < 2);
+            model.items.insert(claude_switch_core::transcript::ItemId { offset: at, block: 0 }, call);
+            model.chat.pending = Some(at);
+        };
+        now += READ_WAIT * 3;
+        next(&mut r, 5, &handover_path());
+        show(&mut r, now, "h.md · lines 1541-1830)");
+        assert!(r.st.handover_reads_tick(now + super::super::QUIET, true));
+        assert_eq!(r.chat().writes.len(), 2);
+        // Another file never, nor this one once the turn has ended.
+        next(&mut r, 7, &handover_path().replace("h.md", "g.md"));
+        now += Duration::from_secs(10);
+        show(&mut r, now, "g.md)");
+        assert!(!r.st.handover_reads_tick(now + super::super::QUIET, true));
+        next(&mut r, 9, &handover_path());
+        r.tab().pane.as_mut().unwrap().model.chat.latest = Some((9, super::super::ChatPhase::EndTurn));
+        show(&mut r, now, "h.md)");
+        assert!(!r.st.handover_reads_tick(now + super::super::QUIET, true));
+        assert!(r.chat().handover_read.is_none() && r.chat().writes.len() == 2);
+    }
+
+    /// Review F6: the window goes after the highlight moved and before the Enter.
+    #[test]
+    fn a_yes_on_its_way_when_the_window_is_minimized_gets_its_enter() {
+        for automatic in [true, false] {
+            let (mut r, settled) = prepared_read("read-minimized", &handover_path());
+            set_pending_read(&mut r, &handover_path());
+            r.chat().handover_read.as_mut().unwrap().automatic = automatic;
+            r.tab().term.screen = yes_no_prompt(' ', '❯');
+            assert!(r.st.handover_reads_tick(settled, true));
+            let moved = r.chat().writes.len();
+            r.tab().term.screen = yes_no_prompt('❯', ' ');
+            r.chat().output(settled, true, false);
+            r.st.handover_reads_tick_in(settled, false, true);
+            r.st.progress_chat_tabs(settled + super::super::QUIET, false);
+            let entered = r.chat().writes[moved..].contains(&b"\r".to_vec());
+            assert_eq!(entered, automatic, "only an automatic handover goes on with nobody there");
+        }
+        // Nor is a new prompt of one the user asked for answered in a minimized window.
+        let (mut r, settled) = prepared_read("read-asked", &handover_path());
+        set_pending_read(&mut r, &handover_path());
+        assert!(!r.st.handover_reads_tick_in(settled, false, true) && r.chat().writes.is_empty());
+    }
+
+    fn yes_no_prompt(yes: char, no: char) -> mdshared_term::Screen {
+        let mut screen = mdshared_term::Screen::new(150, 12, 0);
+        let (dash, path) = ("╌".repeat(149), handover_path());
+        let text = format!(
+            " Read file\r\n{dash}\r\n Read({path})\r\n{dash}\r\n Do you want to proceed?\r\n {yes} 1. Yes\r\n {no} 2. No\r\n\r\n Esc to cancel · Tab to amend"
+        );
+        screen.feed(text.as_bytes());
+        screen
     }
 
     #[test]
@@ -3779,24 +3873,15 @@ Continue.",
     /// The highlight is moved to Yes first: the Enter that follows is let through as well.
     #[test]
     fn an_unattended_read_whose_highlight_has_to_move_gets_its_enter_too() {
-        let prompt = |yes: char, no: char| {
-            let mut screen = mdshared_term::Screen::new(150, 12, 0);
-            let (dash, path) = ("╌".repeat(149), handover_path());
-            let text = format!(
-                " Read file\r\n{dash}\r\n Read({path})\r\n{dash}\r\n Do you want to proceed?\r\n {yes} 1. Yes\r\n {no} 2. No\r\n\r\n Esc to cancel · Tab to amend"
-            );
-            screen.feed(text.as_bytes());
-            screen
-        };
         let (mut r, settled) = prepared_read("read-dialog-moves", &handover_path());
         set_pending_read(&mut r, &handover_path());
         r.chat().handover_read.as_mut().unwrap().automatic = true;
         r.chat().handover_read.as_mut().unwrap().unattended = true;
-        r.tab().term.screen = prompt(' ', '❯');
+        r.tab().term.screen = yes_no_prompt(' ', '❯');
         assert!(r.st.handover_reads_tick(settled, false));
         let moved = r.chat().writes.len();
         assert!(moved > 0 && !r.chat().writes.contains(&b"\r".to_vec()), "{:?}", r.chat().writes);
-        r.tab().term.screen = prompt('❯', ' ');
+        r.tab().term.screen = yes_no_prompt('❯', ' ');
         r.chat().output(settled, true, false);
         r.st.progress_chat_tabs(settled + super::super::QUIET, false);
         assert_eq!(r.chat().writes[moved..], [b"\r".to_vec()]);

@@ -340,7 +340,8 @@ pub fn decide(f: &Facts<'_>, chain: &Chain, now: Instant) -> Decision {
             }
         }
         Mode::Agent if !f.ended => {
-            if f.context >= f.band.force {
+            // A turn is not stopped for a handover that would only be asked about.
+            if f.context >= f.band.force && chain.recent(f.session, now) < CHAIN_MAX {
                 Decision::Force { percent }
             } else {
                 Decision::Wait
@@ -718,6 +719,12 @@ mod tests {
         let chain = Chain::default();
         assert_eq!(decide(&facts(Mode::Agent, 439_999, false, None), &chain, now), Decision::Wait);
         assert_eq!(decide(&facts(Mode::Agent, 440_000, false, None), &chain, now), Decision::Force { percent: 44 });
+        // Review F12: not for a handover that would only be asked about; the turn ends by itself.
+        let mut chain = Chain::default();
+        chain.rolled("a", now);
+        chain.rolled("b", now);
+        assert_eq!(decide(&facts(Mode::Agent, 440_000, false, None), &chain, now), Decision::Wait);
+        assert_eq!(decide(&facts(Mode::Agent, 440_000, true, None), &chain, now), Decision::AskUser { percent: 44 });
     }
 
     #[test]

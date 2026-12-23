@@ -2156,7 +2156,7 @@ fn a_json_handover_keeps_ultracode_on_and_sends_its_first_message_directly_after
 }
 
 #[test]
-fn the_handovers_one_read_of_its_file_is_allowed_once_and_any_other_is_shown() {
+fn the_handovers_reads_of_its_file_are_allowed_until_its_turn_ends_and_any_other_is_shown() {
     let (mut app, fake) = stream_app();
     answer_initialize(&mut app, &fake);
     let saved = std::env::temp_dir().join("jm-handover-read.md");
@@ -2183,11 +2183,18 @@ fn the_handovers_one_read_of_its_file_is_allowed_once_and_any_other_is_shown() {
         })
         .collect();
     assert_eq!(answered, ["r1"]);
-    // Once: a second Read of the same file is the user's to answer.
+    // A long file takes several.
     fake.push(&read_ask("r2", &saved.to_string_lossy()));
     drain(&mut app);
-    assert!(fake.take_sent().is_empty());
-    assert!(tab(&mut app).stream.as_ref().unwrap().session.ask("r2").is_some());
+    assert!(fake.take_sent().iter().any(|o| matches!(o, Outgoing::Answer { request_id, .. } if request_id == "r2")));
+    // After the first turn a Read of it is the user's to answer.
+    fake.push(r#"{"type":"result","subtype":"success","is_error":false,"result":"ok"}"#);
+    drain(&mut app);
+    fake.take_sent();
+    fake.push(&read_ask("r3", &saved.to_string_lossy()));
+    drain(&mut app);
+    assert!(fake.take_sent().iter().all(|o| !matches!(o, Outgoing::Answer { .. })));
+    assert!(tab(&mut app).stream.as_ref().unwrap().session.ask("r3").is_some());
 }
 
 #[test]

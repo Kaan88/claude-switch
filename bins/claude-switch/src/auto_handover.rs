@@ -232,13 +232,12 @@ struct Making {
     from: String,
     account: String,
     stamp: Stamp,
-    job: Job<Result<landing::End, String>>,
+    job: Job<Result<landing::End, landing::Failure>>,
     /// Finished while the tab's identity was being rechecked: held since then.
     held: Option<Instant>,
     /// The idle offer the user took, not a handover that started by itself.
     asked: bool,
-    /// A summary was asked for: what the try costs.
-    paid: Arc<std::sync::atomic::AtomicBool>,
+    found: Arc<landing::Found>,
     /// The OpenCode model and why it failed, when Claude wrote this one instead: said and
     /// recorded once the job ends, never hidden.
     fell_back: Fallback,
@@ -823,10 +822,11 @@ enum BackgroundGate {
 
 /// The context a cancelled automatic handover waits for: [`rollover::REGROW`] above `base`, but
 /// never past halfway from the threshold `at` to the window, so it is always reached before the
-/// window is full (review of M1).
+/// window is full (review of M1), unless it was cancelled past that.
 fn regrow_level(base: u64, window: u64, at: u64) -> u64 {
     let cap = at.max(at + window.saturating_sub(at) / 2);
-    base.saturating_add(rollover::REGROW).min(cap)
+    // Already past that level when it was cancelled: still only once it grew.
+    base.saturating_add(rollover::REGROW).min(cap.max(base.saturating_add(rollover::REGROW / 5)))
 }
 
 impl TabAuto {
@@ -1156,8 +1156,8 @@ struct Sample {
     /// Agent mode only: read as running only because a Stop hook's feedback is the latest record
     /// (looked at again at each poll, as it may never be followed: see [`SENT_BACK_WAIT`]).
     sent_back: bool,
-    /// The summary kept on disk ([`landing::kept`]); `None` outside when it was not looked for.
-    summary: Option<Option<compact::Finished>>,
+    /// The summary kept on disk ([`landing::kept`]); `None` when it was not looked for.
+    summary: Option<std::io::Result<Option<(compact::Finished, bool)>>>,
 }
 
 /// Whether the model runs with a 1M window without a `[1m]` suffix (Claude Code's model docs:
@@ -2117,7 +2117,8 @@ impl AppState {
                                 && !rollover_compact_in_place(prefs.continue_in(), t, &session)
                                 && self.marks.handed_over_to(&session).is_none() =>
                         {
-                            Some(roots.clone())
+                            let source = self.by_id.get(&session).and_then(|&i| self.sessions.get(i)).cloned();
+                            source.map(|source| (roots.clone(), Session { file: file.clone(), ..source }))
                         }
                         _ => None,
                     };
@@ -2182,10 +2183,10 @@ impl AppState {
                             .as_deref()
                             .map(|dir| account_limits(dir, sample.model.as_deref()))
                             .unwrap_or_default();
-                        if let Some(roots) = recall
+                        if let Some((roots, source)) = recall
                             && sample.context >= sample_band_for(&sample, set, &limits).open
                         {
-                            sample.summary = Some(landing::kept(&roots, &sample.session, &file));
+                            sample.summary = Some(landing::kept(&roots, &source, &|| cancel.cancelled()));
                         }
                         let now = Instant::now();
                         let due = !matches!(
@@ -2305,14 +2306,14 @@ impl AppState {
         self.cancel_ahead(None, Some(session));
         let moved_past =
             |m: &mut Making| m.session.id.eq_ignore_ascii_case(session) && !covers(&m.session.file, m.stamp);
-        let Some(Making { tab, job, card, session: of, paid, .. }) = self.compact.auto.making.take_if(moved_past)
+        let Some(Making { tab, job, card, session: of, found, .. }) = self.compact.auto.making.take_if(moved_past)
         else {
             return;
         };
         job.cancel();
         if let Some(t) = self.tabs.get_mut(tab) {
             t.handover_card = Some(card);
-            t.auto.landing.of(&of.id).cancelled(&paid);
+            t.auto.landing.of(&of.id).cancelled(&found.paid);
         }
         self.stop_handover_card(
             tab,
@@ -2341,14 +2342,14 @@ impl AppState {
         }
         let mut cancelled_any = false;
         self.cancel_ahead(Some(id), None);
-        if let Some(Making { tab, job, mut card, session: of, paid, .. }) =
+        if let Some(Making { tab, job, mut card, session: of, found, .. }) =
             self.compact.auto.making.take_if(|m| m.tab == id)
         {
             job.cancel();
             card.stop(CANCEL_MSG);
             if let Some(t) = self.tabs.get_mut(tab) {
                 t.handover_card = Some(card);
-                t.auto.landing.of(&of.id).cancelled(&paid);
+                t.auto.landing.of(&of.id).cancelled(&found.paid);
             }
             self.auto_retry(tab, &of.id);
             self.toast(CANCEL_MSG.into(), now);
@@ -2502,8 +2503,11 @@ impl AppState {
             let lands = automatic && !compact_in_place && sample.context >= band.open;
             if !lands {
                 tab.auto.landing.of(&sample.session).why = None;
-            } else if let Some(kept) = sample.summary.take() {
-                tab.auto.recall_finished(&sample.session, kept, sample.prompt, sample.context >= band.at);
+            } else if let Some(kept) = sample.summary.take()
+                && !tab.auto.recall_finished(&sample.session, kept, sample.context >= band.at)
+            {
+                tab.auto.stamp = None;
+                continue;
             }
             // Before anything reads the note: an overtaken one is gone for this sample's decision.
             if overtaken(tab, &sample) {
@@ -2843,15 +2847,16 @@ impl AppState {
         let Some(t) = self.tabs.get_mut(tab) else { return };
         let brief = t.auto.landing.of(&session.id).brief(session.clone(), from.clone(), goal, note.clone(), hard);
         // An idle offer the user took is written now, whatever failed before.
-        let brief = landing::Brief { may_pay: brief.may_pay || percent.is_none(), ..brief };
+        let note_at = t.auto.note_turn;
+        let brief = landing::Brief { may_pay: brief.may_pay || percent.is_none(), note_at, ..brief };
         let ready = brief.finished.is_some();
-        let paid = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let paying = paid.clone();
+        let found = Arc::new(landing::Found::default());
+        let finding = found.clone();
         let job = Job::start(self.wake_fn(), move |cancel, _| {
             let cancelled = || cancel.cancelled();
             // Read here, off the window's thread: the new tab's agent is then known (review M4).
             let _ = claude_switch_core::sessions::agent_setting(&brief.session.file);
-            landing::make(&brief, Some(&roots), |data| writer(data, &cancelled), &paying, &cancelled)
+            landing::make(&brief, Some(&roots), |data| writer(data, &cancelled), &finding, &cancelled)
         });
         match job {
             Ok(job) => {
@@ -2872,7 +2877,7 @@ impl AppState {
                     stamp: sampled,
                     job,
                     held: None,
-                    paid,
+                    found,
                     asked: percent.is_none(),
                     fell_back,
                 });
@@ -3082,29 +3087,28 @@ impl AppState {
                 return Some((now + POLL).min(since + IDENTITY_HOLD));
             }
         }
-        let Making { tab, in_place, session, from, account, job, card, paid, asked, fell_back, .. } =
+        let Making { tab, in_place, session, from, account, job, card, found, asked, fell_back, .. } =
             self.compact.auto.making.take()?;
         self.say_fell_back(&fell_back);
-        let end = job.take().unwrap_or_else(|| Err("The handover worker stopped.".into()));
+        let end = job.take().unwrap_or_else(|| Err("The handover worker stopped.".to_owned().into()));
         let Some(t) = self.tabs.get_mut(tab) else {
             // Closed meanwhile: a handover that is ready stays in the list. One that is not has its
             // summary on disk, for when the session is opened again.
             match end {
                 Ok(landing::End::Ready(done)) => self.auto_kept(tab, &session.id, "the tab was closed", &done.text),
                 Ok(_) => self.log_not_landed(tab, &session.id, "the tab was closed", now),
-                Err(why) => self.log_not_landed(tab, &session.id, &format!("the tab was closed; {why}"), now),
+                Err(e) => self.log_not_landed(tab, &session.id, &format!("the tab was closed; {}", e.why), now),
             }
             return None;
         };
         t.handover_card = Some(card);
         // An idle offer the user took: a failure is said at once, not tried again by itself.
-        if let (true, Err(why)) = (asked, &end) {
-            self.auto_failed(tab, &session.id, why);
+        if let (true, Err(failure)) = (asked, &end) {
+            self.auto_failed(tab, &session.id, &failure.why);
             return None;
         }
-        let paid = paid.load(std::sync::atomic::Ordering::Relaxed);
         // Written since: the summary stays, and the next try adds what came in.
-        let done = self.landing_ended(tab, &session.id, paid, end).filter(|done| {
+        let done = self.landing_ended(tab, &session.id, &found, end).filter(|done| {
             let covered = covers(&session.file, done.stamp);
             if !covered {
                 self.auto_land_again(tab, &session.id, WENT_ON, LAND_AGAIN);
@@ -3113,7 +3117,8 @@ impl AppState {
         });
         let Some(landing::Done { text, stamp: sampled, .. }) = done else {
             // It is tried again: a "stopped" card could stay for good if the handover is no longer due.
-            if let Some(t) = self.tabs.get_mut(tab) {
+            // One that is asked about from now on keeps the card that says so.
+            if let Some(t) = self.tabs.get_mut(tab).filter(|t| !t.auto.ask) {
                 t.handover_card = None;
             }
             if asked {
@@ -3186,7 +3191,7 @@ impl AppState {
             stamp: sampled,
             job,
             held: None,
-            paid: Default::default(),
+            found: Default::default(),
             asked: false,
             fell_back: Default::default(),
         });
@@ -3218,7 +3223,7 @@ impl AppState {
             stamp: sampled,
             job,
             held: None,
-            paid: Default::default(),
+            found: Default::default(),
             asked: false,
             fell_back: Default::default(),
         });
@@ -3237,7 +3242,7 @@ impl AppState {
     /// `body` as the finished summary of `file` as it is now, for the next try. For tests.
     #[cfg(test)]
     pub(crate) fn keep_summary(&mut self, tab: u64, session: &str, file: &std::path::Path, body: &str) {
-        let finished = compact::Finished::new(session, file, stamp(file).unwrap().1, body.into(), None).unwrap();
+        let finished = landing::finished_for_test(session, file, body);
         self.tabs.get_mut(tab).unwrap().auto.landing.of(session).finished = Some(finished);
     }
 
@@ -3671,6 +3676,11 @@ mod tests {
         let mut auto = TabAuto { regrow: Some(("s".into(), None)), ..Default::default() };
         assert!(!auto.regrown("s", 190_000, small));
         assert!(auto.regrown("s", 195_000, small), "reached before the window is full");
+        // Cancelled past that level (review F11): not again at the same context.
+        let mut auto = TabAuto { regrow: Some(("s".into(), None)), ..Default::default() };
+        assert!(!auto.regrown("s", 410_000, (410_000, 367_000)));
+        assert!(!auto.regrown("s", 410_000, (410_000, 367_000)) && auto.regrow.is_some());
+        assert!(auto.regrown("s", 414_000, (414_000, 367_000)));
         // Compacted after the cancel: the normal threshold applies again.
         let mut auto = TabAuto { regrow: Some(("s".into(), Some(400_000))), ..Default::default() };
         assert!(!auto.held_by_regrow("s", 50_000, big));
@@ -4214,7 +4224,7 @@ mod tests {
         assert!(!waiting(&dir, S, Hint::Force));
         // Nor once its summary was written ahead. With both in, a turn that runs on is stopped.
         std::fs::write(dir.join("s.jsonl"), "{}\n").unwrap();
-        let finished = compact::Finished::new(S, &dir.join("s.jsonl"), 3, "## Goal".into(), None).unwrap();
+        let finished = landing::finished_for_test(S, &dir.join("s.jsonl"), "## Goal");
         tab.auto.landing.of(S).finished = Some(finished);
         assert_eq!(hint(tab, &at(S, 441_000, false), Decision::Force { percent: 44 }, true), None);
         tab.auto.note = Some(Note::Ready { session: S.into(), note: Some("Next: merge.".into()), elapsed: None });
@@ -4773,14 +4783,68 @@ ROLLOVER: READY",
         let offered = |st: &AppState| st.tab_idle_offer(st.tabs.get(id).unwrap(), Instant::now(), 10_800_000).is_some();
         assert!(offered(&st));
         let job = Job::start(st.wake_fn(), |_, _| Ok(None)).unwrap();
-        let ahead =
-            landing::Ahead { tab: id, session: S.into(), job, paid: Default::default(), fell_back: Default::default() };
+        let ahead = landing::Ahead {
+            tab: id,
+            session: S.into(),
+            job,
+            found: Default::default(),
+            fell_back: Default::default(),
+        };
         st.compact.auto.ahead = Some(ahead);
         assert!(!offered(&st));
         st.compact.auto.ahead = None;
         assert!(offered(&st), "it comes once the summary is there");
     }
 
+    #[test]
+    fn the_end_of_a_try_keeps_only_what_can_still_be_used_and_asks_when_it_cannot_go_on() {
+        use crate::{tabs::NewTab, term::Term};
+        const S: &str = "9c43a701-c0d3-4305-bee8-237fb748723e";
+        let scratch = crate::testing::Scratch::created("landing-ended");
+        let file = scratch.join("s.jsonl");
+        std::fs::write(&file, "{}\n").unwrap();
+        let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        let mut st = AppState::new(Source::Real(roots), Some(false), Default::default());
+        let new = NewTab { label: "t".into(), color: [0; 3], session: Some(S.into()), account: Some("main".into()) };
+        let id = st.tabs.open(new, Term::empty((8, 4)));
+        let finished = landing::finished_for_test(S, &file, "## Goal");
+        // A summary written ahead while the tab's session is being checked again (review M3).
+        let tab = st.tabs.get_mut(id).unwrap();
+        tab.auto.landing.of(S);
+        tab.resume_id = None;
+        let ready = finished.clone();
+        let job = Job::start(|| {}, move |_, _| Ok(Some(ready))).unwrap();
+        while job.running() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let (found, fell_back) = Default::default();
+        st.compact.auto.ahead = Some(landing::Ahead { tab: id, session: S.into(), job, found, fell_back });
+        st.take_ahead(Instant::now());
+        fn auto(st: &mut AppState, id: u64) -> &mut TabAuto {
+            &mut st.tabs.get_mut(id).unwrap().auto
+        }
+        assert!(auto(&mut st, id).keeps_summary(S));
+        // One with undone work goes, and with it the note that tells of it; one outgrown stays.
+        let note = || Some(Note::Ready { session: S.into(), note: Some("Next: merge.".into()), elapsed: None });
+        for (why, stays) in
+            [("too much came in since the summary; a new one is written after a pause", true), ("undone", false)]
+        {
+            auto(&mut st, id).landing.of(S).finished = Some(finished.clone());
+            auto(&mut st, id).note = note();
+            let found = landing::Found::default();
+            found.note_gone.store(!stays, std::sync::atomic::Ordering::Relaxed);
+            assert!(st.landing_ended(id, S, &found, Ok(landing::End::Later(why))).is_none());
+            assert_eq!((auto(&mut st, id).keeps_summary(S), auto(&mut st, id).has_note(S)), (stays, stays), "{why}");
+        }
+        // A failure that may pass is tried again; one that cannot is asked about.
+        for ask in [false, true] {
+            auto(&mut st, id).done = Some(S.into());
+            let failure = landing::Failure { why: "Could not read the transcript.".into(), ask };
+            assert!(st.landing_ended(id, S, &Default::default(), Err(failure)).is_none());
+            assert_eq!(auto(&mut st, id).ask, ask);
+            assert_eq!(auto(&mut st, id).landing.why.is_some(), !ask);
+        }
+    }
     #[test]
     fn aliases_name_the_models_claude_code_gives_them_now() {
         let none = |_: &str| None;

@@ -128,7 +128,7 @@ pub struct Coverage {
 /// More appended than this since a summary is not read through; it counts as a change.
 const COVER_READ: u64 = 8 * 1024 * 1024;
 
-fn hex_lower(bytes: &[u8]) -> String {
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -152,11 +152,6 @@ fn sha256_prefix(file: &mut File, len: u64) -> Option<String> {
         remaining -= n as u64;
     }
     Some(hex_lower(ctx.finish().as_ref()))
-}
-
-/// SHA-256 of the first `len` bytes of `file`, as [`SourceDigest::digest`] has it.
-pub(crate) fn prefix_digest(file: &Path, len: u64) -> std::io::Result<String> {
-    sha256_prefix(&mut File::open(file)?, len).ok_or_else(|| std::io::Error::other("the transcript got shorter"))
 }
 
 impl Coverage {

@@ -37,6 +37,23 @@ fn the_recorded_read_matches_only_its_full_path_and_the_one_time_yes() {
     }
 }
 
+/// As Claude Code 2.1.355 asked for the second part of a 150 KB handover.
+#[test]
+fn a_read_of_some_lines_matches_its_file_and_nothing_else_after_the_path_does() {
+    let (saved, call) = (Path::new(r"C:\Users\user1\AppData\Local\Temp\cs-hand\data\handover\one\h.md"), RECORDED_READ);
+    let shown = |to: &str| recorded_read_with_stale_flags(&call.replace("h.md)", to));
+    for good in
+        ["h.md · lines 1541-1830)", "h.md · from line 1541)", "h.md · lines 1541-\n 1830)", "h.md ·\n lines 1-9)"]
+    {
+        assert!(handover_read(&shown(good), saved).is_some(), "{good}");
+    }
+    for bad in
+        ["g.md · lines 1541-1830)", "h.md · lines 1541-x)", "h.md · pages 1-2)", "h.md lines 1-2)", "h.md · g.md)"]
+    {
+        assert!(handover_read(&shown(bad), saved).is_none(), "{bad}");
+    }
+}
+
 #[cfg(not(windows))]
 #[test]
 fn a_unix_read_matches_only_the_same_absolute_spelling() {
@@ -295,7 +312,7 @@ fn a_screen_form_is_not_a_handover_read_and_its_in_flight_answer_blocks_one() {
     f.show(PERM_READ_OUTSIDE);
     advance(f.tab(), now + TICK, true);
     let tab = f.tab();
-    assert_eq!(handover_read_blocker(&tab.pane.as_ref().unwrap().model, &tab.term.screen, saved), None);
+    assert_eq!(handover_read_blocker(&tab.pane.as_ref().unwrap().model, &tab.term.screen, saved, None), None);
     assert!(!approve_handover_read(tab, now + TICK, saved));
     assert!(f.writes().is_empty());
 

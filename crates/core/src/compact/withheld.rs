@@ -1,45 +1,102 @@
-//! What looks like a credential in the tool calls and results a handover copies word for word.
+//! What looks like a credential in the tool calls and results a handover copies.
 //!
-//! It goes by the name in front of a value (`API_KEY=...`, `"accessToken": "..."`, `--password ...`,
-//! `Authorization: Bearer ...`), by the few prefixes keys are published with, and by the frame of a
-//! private key. A secret with no such sign is not found, nor is one a person or the agent wrote in
-//! a message: those are kept as they were, as the prompts of every handover are.
+//! A precaution, not a guarantee: the transcript beside the handover has all of it anyway, and this
+//! only keeps the usual forms out of one more copy. It goes by the name in front of a value
+//! (`API_KEY=...`, `"accessToken": "..."`, `--password ...`, `Authorization: Bearer ...`, a cookie, a
+//! `.netrc` line), by the place in a URL or behind `curl -u`, by the few prefixes keys are published
+//! with, and by the frame of a private key. A secret with no such sign is not found, nor is one a
+//! person, a report or the agent wrote in a message: those are kept as they were, as the prompts of
+//! every handover are.
 use serde_json::Value;
+use std::ops::Range;
 
 const GONE: &str = "[withheld: looks like a secret]";
 /// The ends of names that hold one, in lower case and without `-` and `_`.
 const NAMES: &[&str] = &[
-    "token",
-    "secret",
     "password",
     "passwd",
+    "secret",
     "apikey",
     "accesskey",
     "accesskeyid",
     "secretkey",
     "privatekey",
     "authkey",
-    "credential",
-    "credentials",
     "authorization",
 ];
-const PREFIXES: &[&str] =
-    &["sk-", "ghp_", "gho_", "ghs_", "ghu_", "github_pat_", "glpat-", "npm_", "xoxb-", "xoxp-", "AKIA", "AIza"];
+/// The same, of names that are as often a parser's or a type's.
+const LOOSE: &[&str] = &["token", "credential", "credentials"];
+const PREFIXES: &[&str] = &[
+    "sk-",
+    "sk_",
+    "rk_",
+    "whsec_",
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "ghu_",
+    "github_pat_",
+    "glpat-",
+    "npm_",
+    "xoxb-",
+    "xoxp-",
+    "AKIA",
+    "ASIA",
+    "AIza",
+];
+/// Types and words that stand after a name in code.
+const TYPES: &[&str] = &["String", "string", "Option", "undefined", "required", "optional", "SecretString"];
 /// A shorter value is a flag or a number of something.
 const SHORTEST: usize = 6;
+/// How far a private key's end is looked for (one of 4096 bits has 3,300 characters).
+const KEY_ROOM: usize = 16 * 1024;
+
+fn part(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
+}
+
+/// Whether `word` ends with one of `names`, letter case, `-` and `_` aside.
+fn ends_with(word: &str, names: &[&str]) -> bool {
+    names.iter().any(|name| {
+        let mut plain = word.bytes().rev().filter(|b| !matches!(b, b'-' | b'_')).map(|b| b.to_ascii_lowercase());
+        name.bytes().rev().all(|b| plain.next() == Some(b))
+    })
+}
 
 fn named(word: &str) -> bool {
-    let plain: String = word.chars().filter(|c| !matches!(c, '-' | '_')).map(|c| c.to_ascii_lowercase()).collect();
-    NAMES.iter().any(|name| plain.ends_with(name)) || crate::settings_sync::CREDENTIAL_KEYS.contains(&word)
+    ends_with(word, NAMES) || ends_with(word, LOOSE) || crate::settings_sync::CREDENTIAL_KEYS.contains(&word)
 }
 
 /// A name for a value (`$TOKEN`, `${{ secrets.X }}`, `<your key>`), not the value.
 fn stands_for(value: &str) -> bool {
-    value.starts_with(['$', '{', '<', '%', '[', '('])
+    let digit = |c: char| c.is_ascii_digit();
+    match value.strip_prefix('$') {
+        Some(name) => {
+            name.starts_with(['{', '('])
+                || name.chars().all(|c| part(c) || c == ':')
+                    && !(name.contains(digit) && name.contains(|c: char| c.is_ascii_lowercase()))
+        }
+        None => value.starts_with(['{', '<', '%', '[', '(']),
+    }
 }
 
-/// Where the value after a name lies in `rest`, if one is there.
-fn value(rest: &str, flag: bool) -> Option<std::ops::Range<usize>> {
+/// Whether `value`, found behind the name `word`, can be a secret and not a count, a kind of token
+/// or a type.
+fn secret(word: &str, value: &str) -> bool {
+    if value.len() < SHORTEST || stands_for(value) || TYPES.contains(&value) {
+        return false;
+    }
+    if !ends_with(word, LOOSE) {
+        return true;
+    }
+    let bare = LOOSE.iter().any(|name| word.trim_start_matches('-').eq_ignore_ascii_case(name));
+    let digits = value.contains(|c: char| c.is_ascii_digit());
+    !value.bytes().all(|b| b.is_ascii_digit()) && (!bare || digits || value.len() >= 20)
+}
+
+/// Where the value after the name `word` lies in `rest`, if one is there.
+fn value(word: &str, rest: &str) -> Option<Range<usize>> {
+    let flag = word.starts_with('-');
     let quotes = ['"', '\'', '\\', '`'];
     let mark = rest.trim_start_matches(quotes).trim_start_matches([' ', '\t']);
     let after = match mark.strip_prefix(['=', ':']) {
@@ -62,17 +119,64 @@ fn value(rest: &str, flag: bool) -> Option<std::ops::Range<usize>> {
         None => text.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ',' | ';' | '&' | '|')),
     };
     let found = text[..end.unwrap_or(text.len())].trim_end_matches('\\');
-    // Without quotes a bare word after a colon or a spaced `=` is code (`token: CancelToken`).
+    // The frame of a private key is looked at by itself, all its lines.
+    if found.starts_with("-----BEGIN") {
+        return None;
+    }
+    // Without quotes a word after a colon or a spaced `=` can be code (`token: CancelToken`).
     let bare = close.is_none() && !assigned && !schemed && !flag;
-    let code = bare && (!found.contains(|c: char| c.is_ascii_digit()) || found.contains(['(', '<', '[']));
+    let loose = ends_with(word, LOOSE) && !found.contains(|c: char| c.is_ascii_digit());
+    let code = bare && (loose || found.contains(['(', '<', '[']) || found.contains("::"));
     let from = rest.len() - text.len();
-    (found.len() >= SHORTEST && !stands_for(found) && !code).then(|| from..from + found.len())
+    (secret(word, found) && !code).then(|| from..from + found.len())
+}
+
+/// The password of `user:password` at the start of `text`, which ends before `end`.
+fn user_password(text: &str, end: impl Fn(char) -> bool) -> Option<Range<usize>> {
+    let user = text.find(':').filter(|n| *n > 0)?;
+    let from = user + 1;
+    let to = text.find(end).unwrap_or(text.len());
+    let value = text.get(from..to)?;
+    (value.len() >= SHORTEST && !stands_for(value) && !value.starts_with("//")).then_some(from..to)
+}
+
+/// What is secret of the address behind `://`: its password, or a key in the user's place.
+fn address(text: &str) -> Option<Range<usize>> {
+    let end =
+        text.find(|c: char| c.is_whitespace() || matches!(c, '/' | '"' | '\'' | '`' | '<' | '>')).unwrap_or(text.len());
+    let user = text[..end].rfind('@')?;
+    match text[..user].find(':') {
+        Some(n) => (n + 1 < user && !stands_for(&text[n + 1..user])).then_some(n + 1..user),
+        None => (user >= 16 && !stands_for(&text[..user])).then_some(0..user),
+    }
+}
+
+/// The body of a private key whose first frame ends at the start of `text`. Without its end, only
+/// what can be nothing else: the rest is more likely a message that quotes the frame.
+fn key_body(text: &str) -> Range<usize> {
+    let near = &text[..text.floor_char_boundary(KEY_ROOM)];
+    let line = |s: &str| {
+        let s = s.trim();
+        s.contains(": ")
+            || s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'\\' | b' '))
+    };
+    if let Some(end) = near.find("-----END").filter(|end| near[..*end].lines().all(line)) {
+        return 0..end;
+    }
+    let mut end = 0;
+    for word in near.split_inclusive(|c: char| c.is_whitespace()) {
+        let bare = word.trim().trim_start_matches("\\n");
+        if !bare.is_empty() && (bare.len() < 40 || !line(bare)) {
+            break;
+        }
+        end += word.len();
+    }
+    0..near[..end].trim_end().len()
 }
 
 /// `text` with what looks like a credential marked as withheld.
 pub(super) fn text(text: &str) -> String {
     const FRAME: &str = "PRIVATE KEY-----";
-    let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
     let mut out = String::with_capacity(text.len());
     // Everything before `done` is in `out`; `at` is where the next word is looked for.
     let (mut done, mut at) = (0, 0);
@@ -80,16 +184,43 @@ pub(super) fn text(text: &str) -> String {
         let end = text[start..].find(|c| !part(c)).map_or(text.len(), |n| start + n);
         let word = &text[start..end];
         let rest = &text[end..];
-        let gone = if word.starts_with("-----BEGIN") && rest.lines().next().is_some_and(|line| line.contains(FRAME)) {
-            let body = end + rest.find(FRAME).expect("just seen") + FRAME.len();
-            let close = text[body..].find("-----END").map_or(text.len(), |n| body + n);
-            Some(body..close)
+        let moved = |from: usize, span: Range<usize>| from + span.start..from + span.end;
+        let head = &rest[..rest.floor_char_boundary(48)];
+        let gone = if word.starts_with("-----BEGIN")
+            && let Some(body) = head.find(FRAME).map(|n| end + n + FRAME.len())
+        {
+            Some(moved(body, key_body(&text[body..]))).filter(|span| !span.is_empty())
+        } else if let Some(address_at) = rest.strip_prefix("://") {
+            address(address_at).map(|span| moved(end + 3, span))
+        } else if matches!(word, "-u" | "--user" | "--proxy-user") && rest.starts_with([' ', '=']) {
+            let quoted = rest[1..].trim_start_matches(['"', '\'', '\\']);
+            let from = text.len() - quoted.len();
+            user_password(quoted, |c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\')).map(|span| moved(from, span))
+        } else if ends_with(word, &["cookie"])
+            && let Some(cookies) = rest.strip_prefix(':')
+        {
+            let to = cookies.find(['\n', '"', '\'', '\\']).unwrap_or(cookies.len());
+            cookies[..to].contains('=').then(|| {
+                let from = end + 1 + cookies.len() - cookies.trim_start_matches(' ').len();
+                from..end + 1 + to
+            })
+        } else if word.eq_ignore_ascii_case("password") && rest.starts_with([' ', '\t']) {
+            // `.netrc`: `machine example.org login me password ...`, in one line or three.
+            let before = &text[text.ceil_char_boundary(start.saturating_sub(300))..start];
+            let value = rest.trim_start_matches([' ', '\t']);
+            let from = text.len() - value.len();
+            let to = from + value.find(char::is_whitespace).unwrap_or(value.len());
+            (before.contains("machine ") && before.contains("login ")).then_some(from..to)
         } else if named(word) {
-            value(rest, word.starts_with("--")).map(|span| end + span.start..end + span.end)
+            value(word, rest).map(|span| moved(end, span))
         } else if word.eq_ignore_ascii_case("bearer") && rest.starts_with(' ') {
             let token = rest[1..].find(char::is_whitespace).map_or(&rest[1..], |n| &rest[1..1 + n]);
             let token = token.split(['"', '\'', '\\', '`']).next().unwrap_or("");
             (token.len() >= 16 && !stands_for(token)).then(|| end + 1..end + 1 + token.len())
+        } else if word.starts_with("eyJ") && rest.starts_with(".eyJ") {
+            // A JSON Web Token: three parts, the first two of them JSON.
+            let to = text[start..].find(|c| !part(c) && c != '.').map_or(text.len(), |n| start + n);
+            Some(start..to)
         } else {
             let key = word.len() >= 20 && word.contains(|c: char| c.is_ascii_digit());
             (key && PREFIXES.iter().any(|prefix| word.starts_with(prefix))).then_some(start..end)
@@ -113,7 +244,7 @@ pub(super) fn json(value: &mut Value) {
         Value::Object(fields) => {
             for (name, value) in fields.iter_mut() {
                 match value {
-                    Value::String(s) if named(name) && s.len() >= SHORTEST && !stands_for(s) => *s = GONE.into(),
+                    Value::String(s) if named(name) && secret(name, s) => *s = GONE.into(),
                     _ => json(value),
                 }
             }
@@ -121,7 +252,6 @@ pub(super) fn json(value: &mut Value) {
         _ => {}
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,12 +268,42 @@ mod tests {
             ("login --password hunter22 --user me", "login --password @ --user me"),
             ("password: hunter22x", "password: @"),
             ("key sk-ant-api03-abcdefghijk012345 é", "key @ é"),
+            // Review F1 and the second review's list.
+            ("password: correcthorse", "password: @"),
+            ("API_KEY = correcthorse", "API_KEY = @"),
+            ("X-Api-Key: abcdefghijklmnop", "X-Api-Key: @"),
+            ("DATABASE_URL=postgres://alice:example123@db/app", "DATABASE_URL=postgres://alice:@@db/app"),
+            ("git clone https://abcdefghijklmnop1234@host/x", "git clone https://@@host/x"),
+            ("curl -u alice:example123 https://h", "curl -u alice:@ https://h"),
+            ("curl --user 'alice:example123' h", "curl --user 'alice:@' h"),
+            ("Connect -Password example123 -Force", "Connect -Password @ -Force"),
+            (r#"{"password":"$example123"}"#, r#"{"password":"@"}"#),
+            ("sk_live_abcdefghijkl123456", "@"),
+            ("Cookie: session=example123456789; a=b\nok", "Cookie: @\nok"),
+            ("curl -H 'Set-Cookie: id=12345678' h", "curl -H 'Set-Cookie: @' h"),
+            (
+                "machine example.org\n  login me\n  password example123\n",
+                "machine example.org\n  login me\n  password @\n",
+            ),
+            ("got eyJhbGciOiJI.eyJzdWIiOiIx.c2lnbmF0dXJl.", "got @"),
         ] {
-            assert_eq!(text(from), kept.replace('@', GONE), "{from}");
+            assert_eq!(
+                text(from),
+                kept.replace("@@", "\0").replace('@', GONE).replace('\0', &format!("{GONE}@")),
+                "{from}"
+            );
         }
         let pem = "a\n-----BEGIN RSA PRIVATE KEY-----\nMIIE\nabc\n-----END RSA PRIVATE KEY-----\nb";
         let gone = text(pem);
         assert!(!gone.contains("MIIE") && gone.starts_with("a\n") && gone.ends_with("KEY-----\nb"), "{gone}");
+        // Behind a variable's name, over several lines, and as JSON writes it in one.
+        for pem in [
+            "TLS_PRIVATE_KEY=\"-----BEGIN PRIVATE KEY-----\nMIIEsecret\nabc=\n-----END PRIVATE KEY-----\"\nPORT=1",
+            r#"{"private_key": "-----BEGIN PRIVATE KEY-----\nMIIEsecret\nabc=\n-----END PRIVATE KEY-----\n", "n": 1}"#,
+        ] {
+            let gone = text(pem);
+            assert!(!gone.contains("MIIEsecret") && gone.contains("-----END PRIVATE KEY-----"), "{gone}");
+        }
     }
 
     #[test]
@@ -157,6 +317,13 @@ mod tests {
             "the token expired; ask for a new password.",
             "error[E0425]: cannot find value `api_key` in this scope",
             "commit 663cf0df7a1b sk-1 ünïcode",
+            "expected token=Identifier, got {\"token\":\"Identifier\"}",
+            "max_token: 128000",
+            "password: String, api_key: Option<String>, secret: SecretString",
+            "git push -u origin fix/x && docker run -u 1000:1000 x",
+            "https://example.org/a?b=c mailto:me@example.org",
+            // A frame that is only quoted does not take the diagnostics after it along.
+            "panicked at \"-----BEGIN PRIVATE KEY-----\"\nerror: the parser stopped at line 3\nleft: 1",
         ] {
             assert_eq!(text(same), same);
         }
