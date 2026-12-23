@@ -135,11 +135,18 @@ pub(super) fn without_report_hint(row: &str) -> &str {
     }
 }
 
+/// What marks the highlighted row.
+const HIGHLIGHT: [char; 2] = ['❯', '>'];
+
+/// A row without its box edges.
+fn unboxed(row: &str) -> &str {
+    without_report_hint(row.trim().trim_matches(border).trim())
+}
+
 /// A row without its box edges and highlight mark; whether it was highlighted.
 pub(super) fn clean(row: &str) -> (bool, String) {
-    let row = without_report_hint(row.trim().trim_matches(border).trim());
-    let highlighted = row.starts_with(['❯', '>']);
-    (highlighted, collapse(row.trim_start_matches(['❯', '>'])))
+    let row = unboxed(row);
+    (row.starts_with(HIGHLIGHT), collapse(row.trim_start_matches(HIGHLIGHT)))
 }
 
 /// A box's top or bottom edge, or a rule (dashed ones frame a command or diff inside a prompt):
@@ -417,7 +424,21 @@ pub(super) fn menu(screen: &Screen) -> Option<Menu> {
     if entries.is_empty() {
         entries = trust_choices(&rows, footer);
     }
-    (!entries.is_empty()).then(|| Menu { entries, lines: rows.into_iter().map(|(_, t)| t).collect(), footer })
+    let first = entries.first()?.row;
+    let mut lines = texts;
+    // The highlight mark stands left of the choices' numbers. In the text under a choice the same
+    // character is the text's own.
+    let column = |row: usize, of: fn(char) -> bool| screen.row_text(row).chars().position(of);
+    if numbered(&lines[first]).is_some()
+        && let Some(number) = column(first, |c| c.is_ascii_digit())
+    {
+        for row in (first + 1..footer).filter(|&row| rows[row].0 && entries.iter().all(|e| e.row != row)) {
+            if column(row, |c| HIGHLIGHT.contains(&c)).is_some_and(|mark| mark >= number) {
+                lines[row] = collapse(unboxed(&screen.row_text(row)));
+            }
+        }
+    }
+    Some(Menu { entries, lines, footer })
 }
 
 /// The folder trust dialog a new folder opens with: its two choices carry no numbers (`❯ No,

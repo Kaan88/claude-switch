@@ -3660,6 +3660,65 @@ fn a_held_summary_sent_during_a_model_change_holds_up_nothing_sent_before() {
     assert_eq!(waiting(), 1);
 }
 
+/// A pick takes back what was to go by itself, also when the next one undoes it before the window has
+/// looked.
+#[test]
+fn two_quick_picks_leave_a_message_that_waits_for_the_picture_check_held() {
+    let model = FakeModel::start(vec![answer("Seen.")]);
+    let mut pane = open(&model, &tempfile_dir("two-picks"));
+    let here = pane.port.inner.lock().unwrap().status.model.clone().unwrap();
+    let lookup = blocked_lookup(&pane.port);
+    assert!(pane.port.send(Command::Send { operation: 1, id: "seen".into(), text: with_picture("Look") }));
+    pane.drain();
+    assert_eq!(pane.status.native_line.len(), 1);
+    assert!(pane.port.send(Command::Model(ModelRef { id: "two".into(), ..here.clone() })));
+    assert!(pane.port.send(Command::Model(here)));
+    {
+        let inner = pane.port.inner.lock().unwrap();
+        assert!(inner.line.is_empty() && inner.picture_wait.is_none());
+        assert!(!inner.meter.sends_wait.load(std::sync::atomic::Ordering::Acquire));
+    }
+    lookup.send(true).unwrap();
+    let until = std::time::Instant::now() + Duration::from_millis(500);
+    while std::time::Instant::now() < until {
+        pane.drain();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(model.requests().is_empty(), "it went without a press");
+    assert!(pane.status.native_line.is_empty());
+    assert!(matches!(&pane.status.outgoing[..], [o] if o.id == "seen" && o.state == SendState::Held));
+    assert!(pane.port.send(Command::SendNow { id: "seen".into() }));
+    pane.until("sent by hand", |p| p.status.run == RunState::Idle && p.status.outgoing.is_empty());
+}
+
+/// What waited behind a turn that failed comes back. A message sent after it does not pass it.
+#[test]
+fn a_message_that_waits_for_the_picture_check_does_not_pass_those_a_failed_turn_gave_back() {
+    let (release, gate) = mpsc::channel();
+    let refused = claude_switch_agent::fake::error(true, 401, "authentication_error", "invalid key");
+    let model = FakeModel::start(vec![Reply::Gate(gate, Box::new(refused)), answer("Too early.")]);
+    let mut pane = open(&model, &tempfile_dir("failed-gives-back"));
+    pane.send(1, "first", "Go on");
+    pane.until("the first message went in", |p| p.status.outgoing.is_empty());
+    pane.send(2, "second", "And then this");
+    let lookup = blocked_lookup(&pane.port);
+    assert!(pane.port.send(Command::Send { operation: 3, id: "third".into(), text: with_picture("Look") }));
+    pane.drain();
+    assert_eq!(pane.status.native_line.len(), 1);
+    release.send(()).unwrap();
+    pane.until("failed", |p| p.status.run == RunState::Idle);
+    lookup.send(true).unwrap();
+    let until = std::time::Instant::now() + Duration::from_millis(500);
+    while std::time::Instant::now() < until {
+        pane.drain();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let rows: Vec<_> = pane.status.outgoing.iter().map(|o| (o.id.as_str(), o.state.clone())).collect();
+    assert_eq!(rows, [("second", SendState::Held), ("third", SendState::Held)]);
+    assert!(pane.status.native_line.is_empty());
+    assert_eq!(model.requests().len(), 1);
+}
+
 #[test]
 fn retry_event_sets_status_retry_and_clears_on_progress_or_idle() {
     let dir = tempfile_dir("retry-status");
