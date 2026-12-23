@@ -558,6 +558,53 @@ fn command_previews_survive_eviction_memory_only_capture_and_close() {
     }
 }
 
+/// A window that takes over writing has the question as the other one asked it: with its reason, and for
+/// the file its link led to then.
+#[test]
+fn a_question_taken_over_keeps_its_reason_and_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = dir.path().join("link.txt");
+    let point_to = |target: &str| {
+        let _ = std::fs::remove_file(&link);
+        crate::undo::tests::file_link(&link, std::path::Path::new(target))
+    };
+    if !point_to("one.txt") {
+        return;
+    }
+    let write = json!({"file_path": "link.txt", "content": "agent"});
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[fake::Call("w1", "Write", write)], Tokens::default()),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let path = dir.path().join("s.jsonl");
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "test");
+    config.cwd = dir.path().to_owned();
+    config.claude_home = None;
+    let wake: Wake = Arc::new(|| ());
+    let open = || Session::open_file("s", config.clone(), &path, wake.clone()).unwrap();
+    let settled = |s: &Session| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while s.is_running() {
+            assert!(Instant::now() < deadline, "the fake model did not settle");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let owner = open();
+    owner.send("write it");
+    settled(&owner);
+    assert!(owner.is_asking());
+    let reader = open();
+    assert!(reader.writer_status().is_err() && reader.ask_reason("w1").is_none());
+    drop(owner);
+    point_to("two.txt");
+    assert!(reader.take_writer(&mut reader.inner.state.lock().unwrap()).unwrap());
+    assert!(reader.ask_reason("w1").is_some_and(|why| why.contains("two.txt")), "{:?}", reader.ask_reason("w1"));
+    reader.answer("w1", crate::Answer::Once);
+    settled(&reader);
+    assert!(!dir.path().join("one.txt").exists() && !dir.path().join("two.txt").exists());
+    assert!(serde_json::to_string(&reader.conversation()).unwrap().contains("make the call again"));
+}
+
 #[test]
 fn a_finished_preview_survives_two_closes_and_handover_with_a_missing_or_empty_log() {
     for evict in [false, true] {
