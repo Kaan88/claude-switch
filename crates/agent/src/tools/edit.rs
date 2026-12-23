@@ -115,6 +115,12 @@ impl Lines {
         lines
     }
 
+    /// The text within `place`: all that looks at a part of it does so here.
+    fn part(&self, place: Range<usize>) -> &str {
+        looked(place.len());
+        &self.text[place]
+    }
+
     /// Whether each line end within `place` is `\r\n`.
     fn ends(&self, place: &Range<usize>) -> Vec<bool> {
         let from = self.ends.partition_point(|(at, _)| *at < place.start);
@@ -123,7 +129,7 @@ impl Lines {
 
     /// The file's own text within `place`.
     fn push(&self, place: Range<usize>, out: &mut String) {
-        push_lines(&self.text[place.clone()], self.ends(&place), out);
+        push_lines(self.part(place.clone()), self.ends(&place), out);
     }
 
     /// `new` for the text within `place`: a line that stays keeps its own end, one that takes the place
@@ -137,29 +143,22 @@ impl Lines {
         // The end of the line that the place stands in, or else of the one before it.
         let after = self.ends.partition_point(|(at, _)| *at < place.end);
         let around = self.ends.get(after).or_else(|| self.ends[..after].last()).is_some_and(|(_, crlf)| *crlf);
-        let old: Vec<&str> = self.text[place].split('\n').collect();
+        let old: Vec<&str> = self.part(place).split('\n').collect();
         let lines: Vec<&str> = new.split('\n').collect();
         let stays = unchanged(&old, &lines);
-        // Lines that are gone from their place: one of the same text elsewhere is one that moved.
-        let mut gone: HashMap<&str, bool> = HashMap::new();
-        let mut from = 0;
-        for at in stays.iter().flatten().copied().chain([old.len()]) {
-            gone.extend((from..at).filter_map(|n| Some((old[n], *ends.get(n)?))));
-            from = at + 1;
-        }
         let mut before = ends.first().copied().unwrap_or(around);
         let mut kept = Vec::with_capacity(lines.len());
         // The line of the old text whose place the next one has, and the next that stays.
         let (mut at, mut next) = (0, stays.iter().flatten().copied().chain([old.len()]).peekable());
-        for (n, line) in lines[..lines.len() - 1].iter().enumerate() {
-            let own = if let Some(own) = stays[n] {
+        for stays in &stays[..lines.len() - 1] {
+            let own = if let Some(own) = *stays {
                 next.next();
                 at = own + 1;
                 ends.get(own).copied()
             } else {
                 let place = next.peek().is_some_and(|next| at < *next).then_some(at);
                 at += usize::from(place.is_some());
-                gone.remove(line).or_else(|| ends.get(place?).copied())
+                place.and_then(|place| ends.get(place).copied())
             };
             before = own.unwrap_or(before);
             kept.push(before);
@@ -168,62 +167,74 @@ impl Lines {
     }
 }
 
-/// For each line of `new`, the one of `old` that it is. Lines that are alike at both ends are the same
-/// ones, and so are those that each text has once, in the same order; between them the same again.
+/// For each line of `new`, the one of `old` that it is: those alike at both ends, those between them that
+/// each text has once, in the same order, and those alike at both ends of each gap that these leave.
 fn unchanged(old: &[&str], new: &[&str]) -> Vec<Option<usize>> {
     let mut same = vec![None; new.len()];
-    let mut todo = vec![(0..old.len(), 0..new.len())];
-    while let Some((mut o, mut n)) = todo.pop() {
-        while !o.is_empty() && !n.is_empty() && old[o.start] == new[n.start] {
-            same[n.start] = Some(o.start);
-            (o.start, n.start) = (o.start + 1, n.start + 1);
-        }
-        while !o.is_empty() && !n.is_empty() && old[o.end - 1] == new[n.end - 1] {
-            (o.end, n.end) = (o.end - 1, n.end - 1);
-            same[n.end] = Some(o.end);
-        }
-        if o.is_empty() || n.is_empty() {
-            continue;
-        }
-        // How often each line is there, and where.
-        let mut seen: HashMap<&str, [(usize, usize); 2]> = HashMap::new();
-        for (side, (text, range)) in [(old, o.clone()), (new, n.clone())].into_iter().enumerate() {
-            for at in range {
-                let seen = &mut seen.entry(text[at]).or_default()[side];
-                *seen = (seen.0 + 1, at);
-            }
-        }
-        let pairs: Vec<(usize, usize)> = n
-            .clone()
-            .filter_map(|at| match seen[new[at]] {
-                [(1, own), (1, _)] => Some((own, at)),
-                _ => None,
-            })
-            .collect();
-        // The most of them that keep their order: `last[k]` ends a row of `k + 1`.
-        let (mut last, mut before): (Vec<usize>, Vec<Option<usize>>) = (Vec::new(), Vec::new());
-        for (at, pair) in pairs.iter().enumerate() {
-            let row = last.partition_point(|&l| pairs[l].0 < pair.0);
-            before.push(row.checked_sub(1).map(|row| last[row]));
-            match last.get_mut(row) {
-                Some(l) => *l = at,
-                None => last.push(at),
-            }
-        }
-        let mut at = last.last().copied();
-        let any = at.is_some();
-        while let Some(pair) = at {
-            let (own, line) = pairs[pair];
-            same[line] = Some(own);
-            todo.push((own + 1..o.end, line + 1..n.end));
-            (o.end, n.end) = (own, line);
-            at = before[pair];
-        }
-        if any {
-            todo.push((o, n));
+    let (o, n) = trimmed(old, new, 0..old.len(), 0..new.len(), &mut same);
+    // How often each line is there, and where.
+    let mut seen: HashMap<&str, [(usize, usize); 2]> = HashMap::new();
+    looked(o.len() + n.len());
+    for (side, (text, range)) in [(old, o.clone()), (new, n.clone())].into_iter().enumerate() {
+        for at in range {
+            let seen = &mut seen.entry(text[at]).or_default()[side];
+            *seen = (seen.0 + 1, at);
         }
     }
+    let once = |at| match seen[new[at]] {
+        [(1, own), (1, _)] => Some((own, at)),
+        _ => None,
+    };
+    let pairs: Vec<(usize, usize)> = n.clone().filter_map(once).collect();
+    // The most of them that keep their order: `last[k]` ends a row of `k + 1`.
+    let (mut last, mut before): (Vec<usize>, Vec<Option<usize>>) = (Vec::new(), Vec::new());
+    for (at, pair) in pairs.iter().enumerate() {
+        let row = last.partition_point(|&l| pairs[l].0 < pair.0);
+        before.push(row.checked_sub(1).map(|row| last[row]));
+        match last.get_mut(row) {
+            Some(l) => *l = at,
+            None => last.push(at),
+        }
+    }
+    let (mut at, mut ends) = (last.last().copied(), (o.end, n.end));
+    while let Some(pair) = at {
+        let (own, line) = pairs[pair];
+        same[line] = Some(own);
+        trimmed(old, new, own + 1..ends.0, line + 1..ends.1, &mut same);
+        (at, ends) = (before[pair], (own, line));
+    }
+    trimmed(old, new, o.start..ends.0, n.start..ends.1, &mut same);
     same
+}
+
+/// Notes in `same` the lines alike at both ends of the two ranges, and gives what is left between them.
+fn trimmed(
+    old: &[&str],
+    new: &[&str],
+    mut o: Range<usize>,
+    mut n: Range<usize>,
+    same: &mut [Option<usize>],
+) -> (Range<usize>, Range<usize>) {
+    while !o.is_empty() && !n.is_empty() && old[o.start] == new[n.start] {
+        looked(1);
+        same[n.start] = Some(o.start);
+        (o.start, n.start) = (o.start + 1, n.start + 1);
+    }
+    while !o.is_empty() && !n.is_empty() && old[o.end - 1] == new[n.end - 1] {
+        looked(1);
+        (o.end, n.end) = (o.end - 1, n.end - 1);
+        same[n.end] = Some(o.end);
+    }
+    (o, n)
+}
+
+// For tests: how much of a text was looked at, in lines or bytes.
+#[cfg(test)]
+thread_local!(static LOOKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+fn looked(_at: usize) {
+    #[cfg(test)]
+    LOOKED.set(LOOKED.get() + _at);
 }
 
 fn push_lines(text: &str, crlf: Vec<bool>, out: &mut String) {
@@ -338,35 +349,51 @@ mod tests {
         for (new, out) in [
             ("A\nX\nB\nD\n", "A\r\nX\r\nB\nD\n"),
             ("B\nC\nD\nE\n", "B\nC\r\nD\nE\n"),
-            // One that takes the place of another, and one that moved.
+            // One that takes the place of another.
             ("A\nb\nC\nD\n", "A\r\nb\nC\r\nD\n"),
-            ("A\nC\nB\nD\n", "A\r\nC\r\nB\nD\n"),
         ] {
             assert_eq!(super::with_line_ends_of(text, new), out, "{new:?}");
             assert_eq!(replace(text, "A\nB\nC\nD\n", new, false).unwrap().0, out, "{new:?}");
         }
+        // Blank lines keep theirs, each its own, where all others change.
+        let (text, new, out) = ("a\r\n\nb\r\n\r\nc\r\n", "A\n\nB\n\nC\n", "A\r\n\nB\r\n\r\nC\r\n");
+        assert_eq!(super::with_line_ends_of(text, new), out);
+        assert_eq!(replace(text, "a\n\nb\n\nc\n", new, false).unwrap().0, out);
         // Lines that are there more than once.
         let (text, new) = ("{\r\n}\n{\r\n\n}\r\nend\n", "{\n}\nnew\n{\n\nx\n}\n");
         assert_eq!(super::with_line_ends_of(text, new), "{\r\n}\nnew\n{\r\n\nx\n}\r\n");
     }
 
-    /// A file of one long line, with a match in each few bytes: twice the size is about twice the work.
+    fn steps(run: impl Fn()) -> usize {
+        super::LOOKED.set(0);
+        run();
+        super::LOOKED.get()
+    }
+
+    /// A file of one long line, with a match in each few bytes: twice the size is twice the work.
     #[test]
-    fn the_time_for_many_places_grows_with_the_file() {
+    fn the_work_for_many_places_grows_with_the_file() {
         for new in ["\"b\"", "\"b\n\""] {
-            let time = |places: usize| {
-                let text = "\"a\",".repeat(places);
-                let started = std::time::Instant::now();
-                assert_eq!(replace(&text, "\"a\"", new, true).unwrap().1, places);
-                started.elapsed()
+            let work = |places: usize| {
+                steps(|| assert_eq!(replace(&"\"a\",".repeat(places), "\"a\"", new, true).unwrap().1, places))
             };
-            let least = |places| (0..5).map(|_| time(places)).min().unwrap();
-            let (small, large) = (least(20_000), least(160_000));
-            // In step with the size it is 8, and with its square 64.
-            assert!(large < small * 24, "{new:?}: {small:?}, then {large:?} for 8 times as much");
+            let (small, large) = (work(1_000), work(2_000));
+            assert!(small > 0 && large <= small * 21 / 10, "{new:?}: {small}, then {large}");
         }
         // What is not to be replaced is counted all the same.
         assert!(replace(&"ab".repeat(9), "a", "b", false).unwrap_err().contains("9 times"));
+    }
+
+    /// Lines of which each new match would make one more the only one of its kind.
+    #[test]
+    fn the_work_for_many_lines_grows_with_the_file() {
+        let work = |groups: usize| {
+            let text = |mark: &str| (0..groups).map(|n| format!("{mark}\n{}\n{n}\n", n + 1)).collect::<String>();
+            let (old, new) = (text("X").replace('\n', "\r\n"), text("Y"));
+            steps(|| assert_eq!(super::with_line_ends_of(&old, &new), new.replace('\n', "\r\n")))
+        };
+        let (small, large) = (work(300), work(600));
+        assert!(small > 0 && large <= small * 21 / 10, "{small}, then {large}");
     }
 
     #[test]
