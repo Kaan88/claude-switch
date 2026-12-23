@@ -38,7 +38,7 @@ const WHEEL: usize = 3;
 const MONO: f32 = 11.5;
 /// A monospace character's width before the first paint measured it.
 const MONO_W: f32 = 7.0;
-/// The fewest characters a wrapped row holds, whatever the width.
+/// The fewest cells a wrapped row holds, whatever the width.
 const MIN_CHARS: usize = 24;
 
 /// A permission prompt as last read from the screen.
@@ -338,9 +338,11 @@ impl View {
                 lines.push(Line::Rule);
                 continue;
             }
-            let chars: Vec<char> = row.chars().collect();
-            for part in chars.chunks(per) {
-                let text: String = part.iter().collect();
+            let mut rest = row.as_str();
+            while !rest.is_empty() {
+                let (part, tail) = rest.split_at(cards::fitting(rest, per as f32 * char_w, char_w));
+                rest = tail;
+                let text = part.to_owned();
                 lines.push(match () {
                     _ if i == 0 => Line::Head(text),
                     _ if warning.contains(&i) => Line::Warn(text),

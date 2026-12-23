@@ -872,27 +872,51 @@ fn chat_shots() {
 /// The `/context` output of the "command" pictures as the terminal draws it, with the same
 /// window's terminal theme and font: to set beside Chat's.
 fn terminal_shot(state: &str, dark: bool) -> Bitmap {
-    use mdshared_ui::gfx::{Gfx, Painter, Rect};
-    use mdshared_ui::termview::{self, CellFont, View};
     let mut st = shots::window(dark);
     if state == "command-custom" {
         st.config.terminal_scheme = if dark { "tango-light" } else { "campbell" }.into();
         st.retheme();
     }
+    let mut screen = mdshared_term::Screen::new(90, 16, 0);
+    screen.feed(crate::view::ui::grid::tests::context_fixture().replace('\n', "\r\n").as_bytes());
+    screen_shot(&st, &screen)
+}
+
+/// `screen` as the terminal of `st` draws it, without a cursor.
+fn screen_shot(st: &AppState, screen: &mdshared_term::Screen) -> Bitmap {
+    use mdshared_ui::gfx::{Gfx, Painter, Rect};
+    use mdshared_ui::termview::{self, CellFont, View};
     let scheme = st.terminal_scheme();
     let scale = WIDE.scale;
     let mut font = CellFont::new();
     let metrics = font.metrics(f32::from(st.config.terminal_font_size), scale);
-    let (cols, rows) = (90, 16);
-    let mut screen = mdshared_term::Screen::new(cols, rows, 0);
-    screen.feed(crate::view::ui::grid::tests::context_fixture().replace('\n', "\r\n").as_bytes());
+    let (cols, rows) = (screen.cols(), screen.rows());
     let (w, h) = (cols as f32 * metrics.cell_w() + 24.0, rows as f32 * metrics.cell_h() + 24.0);
     let (mut gfx, mut bmp) = (Gfx::new(), Bitmap::new((w * scale) as u32, (h * scale) as u32));
     let mut p = Painter::new(&mut bmp, &mut gfx, scale);
     p.fill(Rect::new(0.0, 0.0, w, h), scheme.background);
     let area = Rect::new(12.0, 12.0, w - 24.0, h - 24.0);
-    termview::draw_screen(&mut p, &mut font, &scheme, &metrics, area, &screen, None, View::new().cursor_shown(false));
+    termview::draw_screen(&mut p, &mut font, &scheme, &metrics, area, screen, None, View::new().cursor_shown(false));
     bmp
+}
+
+/// Every `.ansi` file of the folder `CS_TERM_ANSI` (the screen recorder's snapshots) as the
+/// terminal draws it, dark and light, beside the file. Any program's screen can be looked at this way:
+/// tools/screen-recorder/README.md, `REC_PROGRAM`.
+#[test]
+#[ignore = "draws the screen recorder's snapshots; run by hand"]
+fn recorded_terminal_shots() {
+    let dir = PathBuf::from(std::env::var_os("CS_TERM_ANSI").expect("CS_TERM_ANSI names a folder"));
+    let files = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path());
+    let files: Vec<PathBuf> = files.filter(|p| p.extension().is_some_and(|e| e == "ansi")).collect();
+    assert!(!files.is_empty(), "no .ansi file in {}", dir.display());
+    for file in files {
+        let screen = super::question::screens::recorded::recorded(&std::fs::read_to_string(&file).unwrap());
+        let name = file.file_stem().unwrap().to_string_lossy().into_owned();
+        for (dark, theme) in [(true, "dark"), (false, "light")] {
+            screen_shot(&shots::window(dark), &screen).write_png(&dir.join(format!("{name}-{theme}.png"))).unwrap();
+        }
+    }
 }
 
 /// The Session view (the panel beside a terminal) draws the conversation with the same code at

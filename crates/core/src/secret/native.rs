@@ -33,7 +33,7 @@ pub fn bind_endpoints(roots: &Roots, endpoints: impl IntoIterator<Item = (String
     let _held = util::lock_beside(&work).map_err(io::Error::other)?;
     let removals = pending(&journal(roots))?;
     for (name, origin) in endpoints {
-        if !removals.contains(&name)
+        if !waits(&removals, &name)
             && let Some(value) = super::read(roots, &name)?
             && let Some(bound) = bind_legacy(&value, &origin)
         {
@@ -44,14 +44,14 @@ pub fn bind_endpoints(roots: &Roots, endpoints: impl IntoIterator<Item = (String
 }
 
 pub fn read_at(roots: &Roots, name: &str, origin: &str) -> io::Result<Option<String>> {
-    if pending(&journal(roots))?.contains(name) {
+    if waits(&pending(&journal(roots))?, name) {
         return Ok(None);
     }
     super::read(roots, name)?.map(|v| at_origin(&v, origin)).transpose()
 }
 
 pub fn read_unbound(roots: &Roots, name: &str) -> io::Result<Option<String>> {
-    if pending(&journal(roots))?.contains(name) {
+    if waits(&pending(&journal(roots))?, name) {
         return Ok(None);
     }
     Ok(super::read(roots, name)?.filter(|value| !value.starts_with(PREFIX)))
@@ -67,13 +67,13 @@ fn in_turn(path: &Path) -> io::Result<util::Held> {
 
 /// Whether a removal of the key is not done yet. Settings offers Remove for it again.
 pub fn removal_pending(roots: &Roots, name: &str) -> bool {
-    pending(&journal(roots)).is_ok_and(|names| names.contains(name))
+    pending(&journal(roots)).is_ok_and(|names| waits(&names, name))
 }
 
 pub fn save_at(roots: &Roots, name: &str, origin: Option<&str>, key: &str) -> io::Result<()> {
     let path = journal(roots);
     let _held = in_turn(&path.with_extension("work"))?;
-    if pending(&path)?.contains(name) {
+    if waits(&pending(&path)?, name) {
         return Err(io::Error::other("The key is waiting to be removed."));
     }
     // Settings refreshes open tabs on success. A later read cannot undo a
@@ -94,6 +94,11 @@ fn pending(path: &Path) -> io::Result<BTreeSet<String>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeSet::new()),
         Err(e) => Err(e),
     }
+}
+
+/// Whether the entry of `name` waits to be removed, under this name or one Windows takes for it.
+fn waits(names: &BTreeSet<String>, name: &str) -> bool {
+    names.iter().any(|n| super::same_entry(n, name))
 }
 
 fn keep(path: &Path, names: &BTreeSet<String>) -> io::Result<()> {
@@ -147,10 +152,10 @@ pub(super) fn remove_entries(roots: &Roots, targets: &[String]) -> io::Result<()
         return Ok(());
     }
     remove_for_good(
-        || targets.iter().try_for_each(|target| super::imp::remove(roots, target)),
+        || targets.iter().try_for_each(|target| super::entry::remove(roots, target)),
         || {
             for target in targets {
-                if super::imp::read(roots, target)?.is_some() {
+                if super::entry::shown(roots, target)?.is_some() {
                     return Ok(true);
                 }
             }
@@ -161,12 +166,17 @@ pub(super) fn remove_entries(roots: &Roots, targets: &[String]) -> io::Result<()
 }
 
 fn remove_pending(roots: &Roots, path: &Path, name: &str) -> io::Result<()> {
-    if pending(path)?.contains(name) {
+    if waits(&pending(path)?, name) {
         // While its removal is pending the key is not used, so one that comes back does no harm.
-        remove_for_good(|| super::remove(roots, name), || Ok(super::read(roots, name)?.is_some()), STAYS_AWAY)?;
+        let target = super::target(name);
+        remove_for_good(
+            || super::remove(roots, name),
+            || Ok(super::entry::shown(roots, &target)?.is_some()),
+            STAYS_AWAY,
+        )?;
         let _held = in_turn(path)?;
         let mut names = pending(path)?;
-        names.remove(name);
+        names.retain(|n| !super::same_entry(n, name));
         keep(path, &names)?;
     }
     Ok(())
@@ -244,6 +254,23 @@ mod tests {
             save.join().unwrap().unwrap();
         });
         assert_eq!(keys.read_at("A", "https://a.invalid").unwrap().as_deref(), Some("fixture"));
+    }
+
+    /// The removal of "Gateway" is not done yet. Finished later, it would take the key saved
+    /// meanwhile for "gateway" with it.
+    #[cfg(windows)]
+    #[test]
+    fn a_waiting_removal_is_one_for_every_name_of_its_entry() {
+        let temp = util::testing::TempDir::new("key-removal-case");
+        let roots = temp.roots();
+        let keys = super::super::testing::Keys::new(&roots);
+        keys.queue_remove("Gateway").unwrap();
+        assert!(keys.save_at("gateway", None, "fixture").is_err(), "it would be removed");
+        assert!(removal_pending(&roots, &keys.endpoint("gateway")));
+        keys.remove_queued("gateway").unwrap();
+        keys.save_at("gateway", None, "fixture").unwrap();
+        finish_removals(&roots);
+        assert!(keys.read("gateway").unwrap().as_deref() == Some("fixture"));
     }
 
     #[test]

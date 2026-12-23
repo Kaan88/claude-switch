@@ -38,9 +38,10 @@ impl Handler for Write {
 impl Write {
     pub(super) fn call_checked(cx: &Context, input: &serde_json::Map<String, Value>, rule_authorized: bool) -> Output {
         let raw_path = string(input, "file_path").ok_or("file_path is required.")?;
-        let path = cx.resolve(raw_path);
+        let named = cx.resolve(raw_path);
         let content = string(input, "content").ok_or("content is required.")?;
-        cx.check_write_boundary(rule_authorized, raw_path, &path)?;
+        cx.check_write_boundary(rule_authorized, raw_path, &named)?;
+        let path = real_file(&named)?;
         if let Ok(meta) = std::fs::metadata(&path) {
             if meta.is_dir() {
                 return Err(format!("{} is a folder.", shown(&path)));
@@ -53,28 +54,135 @@ impl Write {
         let place = Place::of(&path);
         let old = read_now(cx, &path, &place)?;
         let bytes = if let There::File(old) = &old {
-            let mut new = if old.contains(&b'\r') && old.windows(2).any(|pair| pair == b"\r\n") {
-                content.replace("\r\n", "\n").replace('\n', "\r\n")
-            } else {
-                content.to_owned()
-            };
-            if old.starts_with(b"\xEF\xBB\xBF") && !new.starts_with('\u{feff}') {
+            let old = std::str::from_utf8(old).map_err(|_| not_utf8(&path))?;
+            let mut new = super::edit::with_line_ends_of(old.trim_start_matches('\u{feff}'), content);
+            if old.starts_with('\u{feff}') && !new.starts_with('\u{feff}') {
                 new.insert(0, '\u{feff}');
             }
             new.into_bytes()
         } else {
             content.as_bytes().to_vec()
         };
-        cx.check_write_boundary(rule_authorized, raw_path, &path)?;
+        cx.check_write_boundary(rule_authorized, raw_path, &named)?;
+        let names = other_names(&path);
         cx.before_change(&path)?;
-        replace_read(&path, &place, &old, &bytes, || cx.check_write_boundary(rule_authorized, raw_path, &path))?;
+        replace_read(&named, &path, &place, &old, &bytes, || {
+            cx.check_write_boundary(rule_authorized, raw_path, &named)
+        })?;
         cx.after_change(&path, &bytes);
         cx.note_written(&path, &bytes);
+        let link = where_it_is(&named, &path)?;
         Ok(if old != There::Nothing {
-            format!("Wrote {} ({} lines).", shown(&path), content.lines().count())
+            format!("Wrote {} ({} lines).{link}{names}", shown(&path), content.lines().count())
         } else {
-            format!("Created {} ({} lines).", shown(&path), content.lines().count())
+            format!("Created {} ({} lines).{link}", shown(&path), content.lines().count())
         })
+    }
+}
+
+/// What to tell the model when the file has other names (hard links): it is replaced, so they keep the
+/// text it had. Not refused, since package stores such as pnpm's fill a project's folders this way, and a
+/// write in place would change the store and every other project.
+pub(super) fn other_names(path: &std::path::Path) -> String {
+    let others = match names(path) {
+        Some(2) => "another name (a hard link), which keeps".to_owned(),
+        Some(n) if n > 2 => format!("{} other names (hard links), which keep", n - 1),
+        _ => return String::new(),
+    };
+    format!(" The file had {others} the text it had before: only this one was changed.")
+}
+
+/// How many names the file has.
+fn names(path: &std::path::Path) -> Option<u64> {
+    #[cfg(unix)]
+    return std::fs::metadata(path).ok().map(|meta| std::os::unix::fs::MetadataExt::nlink(&meta));
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+        let file = std::fs::File::open(path).ok()?;
+        // SAFETY: the handle is open for the call, and the structure is plain data that it fills.
+        let (ok, info) = unsafe {
+            let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+            (GetFileInformationByHandle(file.as_raw_handle(), &mut info), info)
+        };
+        (ok != 0).then_some(u64::from(info.nNumberOfLinks))
+    }
+}
+
+/// The file that Write and Edit change for `named`: for a link the one it leads to, so that the link
+/// stays a link.
+pub(super) fn real_file(named: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    use crate::path_policy::{link_target, link_target_for_write};
+    let Some(real) = link_target(named) else { return Ok(named.to_path_buf()) };
+    let there = |path| std::fs::metadata(path).is_ok();
+    if link_target_for_write(named).as_deref() != Some(&real)
+        || link_target(&real).is_some()
+        || (!there(named) && there(&real))
+    {
+        return Err(format!("{} is a link that leads to no file.", shown(named)));
+    }
+    Ok(real)
+}
+
+/// After a write through the link `named`: what to add to the result when the link does not lead to the
+/// file written, `path`. The file stays, since by now it may be someone else's.
+pub(super) fn where_it_is(named: &std::path::Path, path: &std::path::Path) -> Output {
+    let there = |path| std::fs::metadata(path).is_ok();
+    if named == path {
+        return Ok(String::new());
+    }
+    let leads = match (std::fs::canonicalize(named), std::fs::canonicalize(path)) {
+        (Ok(a), Ok(b)) => a == b,
+        // Some drives do not say where a file really is.
+        _ => there(named) && there(path),
+    };
+    if leads {
+        Ok(String::new())
+    } else if there(path) {
+        Ok(format!(" The link {} does not lead to this file: use the file's own path.", shown(named)))
+    } else {
+        Err(format!(
+            "{} was written through the link {}, but could not be found afterwards. Look whether it is there before \
+             going on.",
+            shown(path),
+            shown(named)
+        ))
+    }
+}
+
+/// Why a file that is no UTF-8 text is not changed, and how to go on.
+pub(super) fn not_utf8(path: &std::path::Path) -> String {
+    format!(
+        "{} is not UTF-8 text, and Read shows some of its letters wrong, so it was not changed. {}",
+        shown(path),
+        own_encoding()
+    )
+}
+
+pub(super) const INTO_A_COPY: &str = "Convert it to UTF-8 with a command, into a copy, because Undo does not cover \
+                                      commands, and read that copy";
+
+/// How to go on with a file that is no UTF-8 text.
+pub(super) fn own_encoding() -> String {
+    format!(
+        "{INTO_A_COPY}; or write the file in its own encoding with a command. For Windows-1254, for example: {}",
+        convert_example(super::bash::shell_name())
+    )
+}
+
+/// PowerShell 7 reads a file as UTF-8 when it is told nothing else, and its letters are then lost.
+fn convert_example(shell: &str) -> &'static str {
+    match shell {
+        s if s.starts_with("PowerShell") => {
+            "Get-Content -Encoding 1254 film.srt | Set-Content -Encoding utf8 film.utf8.srt"
+        }
+        // Its commands take no number, and `Default` is the encoding of the system, often another.
+        s if s.starts_with("Windows PowerShell") => {
+            "[IO.File]::WriteAllText(\"$PWD\\film.utf8.srt\", [IO.File]::ReadAllText(\"$PWD\\film.srt\", \
+             [Text.Encoding]::GetEncoding(1254)))"
+        }
+        _ => "iconv -f WINDOWS-1254 -t UTF-8 film.srt > film.utf8.srt",
     }
 }
 
@@ -82,7 +190,7 @@ impl Write {
 pub fn check_read(cx: &Context, path: &std::path::Path) -> Result<(), String> {
     match cx.read_stamp(path) {
         None => Err(format!("Read {} first: a file must be read before it is changed.", shown(path))),
-        Some(stamp) if Some(stamp) != Stamp::of(path) => Err(changed(path)),
+        Some(stamp) if !stamp.like(Stamp::of(path)) => Err(changed(path)),
         Some(_) => Ok(()),
     }
 }
@@ -99,15 +207,23 @@ pub(super) fn read_now(cx: &Context, path: &std::path::Path, place: &Place) -> R
     let now = there(path, place).map_err(|e| format!("Cannot read {}: {e}", shown(path)))?;
     match now {
         // After the read: these bytes are then the ones the agent knows.
-        There::File(_) => check_read(cx, path)?,
+        There::File(ref bytes) => {
+            check_read(cx, path)?;
+            // A save may leave the size and the time as they were.
+            if !cx.read_stamp(path).is_some_and(|stamp| stamp.held(bytes)) {
+                return Err(changed(path));
+            }
+        }
         There::Other => return Err(changed(path)),
         There::Nothing => {}
     }
     Ok(now)
 }
 
-/// Writes `new` when the file is still as the tool read it, in the same place, and `allowed` agrees.
+/// Writes `new` when the file is still as the tool read it, in the same place, `named` still leads to
+/// it, and `allowed` agrees.
 pub(super) fn replace_read(
+    named: &std::path::Path,
     path: &std::path::Path,
     place: &Place,
     old: &There,
@@ -116,7 +232,7 @@ pub(super) fn replace_read(
 ) -> Result<(), String> {
     let still = || {
         allowed().map_err(std::io::Error::other)?;
-        Ok(there(path, place)? == *old)
+        Ok(real_file(named).is_ok_and(|now| now == path) && there(path, place)? == *old)
     };
     if write_atomic_if(path, new, still)? { Ok(()) } else { Err(changed(path)) }
 }
@@ -216,6 +332,17 @@ mod tests {
     }
 
     #[test]
+    fn the_example_for_another_encoding_names_it() {
+        for (shell, encoding) in [
+            ("PowerShell 7 (pwsh)", "Get-Content -Encoding 1254 film.srt | Set-Content -Encoding utf8 film.utf8.srt"),
+            ("Windows PowerShell 5.1", "\"$PWD\\film.srt\", [Text.Encoding]::GetEncoding(1254)"),
+            ("bash", "-f WINDOWS-1254"),
+        ] {
+            assert!(super::convert_example(shell).contains(encoding), "{shell}");
+        }
+    }
+
+    #[test]
     fn no_folder_is_made_for_a_file_that_may_not_be_written() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("new").join("f.txt");
@@ -265,6 +392,59 @@ mod protected_boundary_tests {
             assert!(write().unwrap_err().contains("outside the working folder"));
             assert_eq!(std::fs::read_to_string(&f).unwrap(), "text", "edit: {edit}");
         }
+    }
+
+    /// In Edits, Sandbox and "Allow all tools" a link is as good as what it leads to: written without a
+    /// question inside the folder, and asked about where it leads out or to a protected file.
+    #[test]
+    fn a_link_is_written_or_asked_about_and_never_only_refused() {
+        use crate::undo::tests::file_link;
+        // Elsewhere than the temporary folder, where these modes may write.
+        let program = std::env::current_exe().unwrap();
+        let dir = tempfile::tempdir_in(program.parent().unwrap()).unwrap();
+        let (cwd, out) = (dir.path().join("cwd"), dir.path().join("out"));
+        for folder in [cwd.join(".vscode"), cwd.join("src"), out.clone()] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        for file in [cwd.join("src/a.txt"), cwd.join(".vscode/tasks.json"), out.join("o.txt")] {
+            std::fs::write(file, "text").unwrap();
+        }
+        let own = |file: &str| file.split('/').collect::<std::path::PathBuf>();
+        if !file_link(&cwd.join("in"), &own("src/a.txt")) {
+            return;
+        }
+        file_link(&cwd.join("away"), &out.join("o.txt"));
+        file_link(&cwd.join("tasks"), &own(".vscode/tasks.json"));
+        // Its own name counts too: what it holds is what the project's settings say.
+        file_link(&cwd.join(".mcp.json"), &own("src/a.txt"));
+        file_link(&cwd.join("nowhere"), &own("src/none.txt"));
+        for mode in 0..3 {
+            let mut rules = Rules::default();
+            (rules.folder_edits, rules.auto, rules.all_tools) = (mode == 0, mode == 1, mode == 2);
+            let mut cx = Context::new(cwd.clone());
+            cx.bash_rules = Some(rules.clone().shared());
+            for (name, runs) in
+                [("in", true), ("away", false), ("tasks", false), (".mcp.json", false), ("nowhere", false)]
+            {
+                let shell = crate::command_safety::Shell::here();
+                let input = serde_json::json!({"file_path": name, "content": "agent"});
+                assert_eq!(rules.allows(&cwd, shell, "Write", &input), runs, "{mode} {name}");
+                assert_eq!(rules.ask_reason(&cwd, shell, "Write", &input).is_none(), runs, "{mode} {name}");
+                // Its card names the file that changes.
+                let why = rules.card_reason(&cwd, shell, "Write", &input).unwrap();
+                let real = crate::path_policy::resolve_path(&cwd, &cwd.join(name));
+                assert!(why.contains(&real.display().to_string()), "{mode} {name}: {why}");
+                cx.note_read(&cwd.join(name));
+                let done = Write::call_checked(&cx, input.as_object().unwrap(), true);
+                assert_eq!(done.is_ok(), runs, "{mode} {name}: {done:?}");
+            }
+            assert_eq!(std::fs::read_to_string(cwd.join("src/a.txt")).unwrap(), "agent");
+            assert!(std::fs::symlink_metadata(cwd.join("in")).unwrap().is_symlink());
+            std::fs::write(cwd.join("src/a.txt"), "text").unwrap();
+            let plain = serde_json::json!({"file_path": "src/a.txt", "content": "agent"});
+            assert_eq!(rules.card_reason(&cwd, crate::command_safety::Shell::here(), "Write", &plain), None);
+        }
+        assert_eq!(std::fs::read_to_string(out.join("o.txt")).unwrap(), "text");
     }
 
     /// Nothing of a file the agent has not read is loaded.

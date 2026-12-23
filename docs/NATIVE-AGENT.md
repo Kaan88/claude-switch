@@ -177,6 +177,31 @@ skills, and the tools of the tab's MCP servers.
   private folder and what holds one are never offered. In an approved folder `.git`, `.claude` and
   the other protected names, `.env` files and private places still ask, and links are followed again
   just before the write. A saved folder that leads elsewhere by now, through a link, is left out.
+- **Links to files.** Write and Edit change the file a link leads to, and the link stays; Undo puts
+  that file back. What counts is where the file really is: a link to an ordinary file inside the
+  folder is written without a question where such a file is. One that leads out of the folder, to a
+  protected file or to nothing, or that has a protected name itself, asks. A card for a link names the
+  file that will change. The answer holds for the file the link led to when the card came, also after
+  a restart or when another window takes over the chat; a card saved by an earlier version holds for
+  the file it shows when it comes back. A link that leads to no file and would not lead to a new one either, such
+  as one through a folder that is not there, is refused without a question. If a link turns out not to
+  lead to the file that was written, the file stays, Undo knows of it, and the agent is told where it is.
+- **Files with other names (hard links).** Write and Edit replace the file they are given, so the other
+  names keep the text it had, and the agent is told so. This is not refused: package stores such as
+  pnpm's fill a project's folders with hard links, and writing in place would change the store and
+  every other project. Undo puts the text back, but the file stays separate.
+- **Files that changed.** Before a write the file must hold exactly what Read saw, also when its size
+  and time are the same. A Read that failed, such as one past the end of the file, does not count.
+- **Line ends.** Edit finds a place whatever its line ends are, counts all of them, and each keeps its
+  own. Write keeps CRLF in a file that has only that. In a file that mixes both, a line that stays
+  keeps its own, one that takes the place of another takes that one's, and a new line takes that of the
+  line before it. An Edit that would leave the file as it is changes nothing and says so.
+- **Text that is not UTF-8.** Read shows it with a note that some letters are not shown right, and
+  Grep marks such letters with a replacement sign and says so. Grep also names such files when it
+  finds nothing in them, since a pattern with a letter outside ASCII cannot match there. Write and
+  Edit refuse the file, and tell the model to convert it into a copy, because Undo does not cover
+  commands, or to write it in its own encoding, with an example for its shell. A UTF-8 byte order
+  mark is kept. UTF-16 text is not read; the message names it.
 - **Scripts of several commands** joined by `;`, `&&` or `||` are covered when every command is. The
   card lists the prefix of each. A plain `cd` or `Set-Location` into the working folder or an
   approved folder needs no rule, and `git -C <that folder> commit` counts as `git commit`. A command
@@ -184,6 +209,12 @@ skills, and the tools of the tab's MCP servers.
   is not approved is saved as that exact script. Pushes, deletions, shells, interpreters, runners
   and commands that run a program named in an argument (`git rebase --exec`, `git bisect run`) are
   never covered by a prefix, and scripts that cannot be split into plain commands ask each time.
+  The same holds for PowerShell's commands that write, move or send (`Set-Content`, `Copy-Item`,
+  `Invoke-WebRequest` and the like, with their aliases) and for the forms of git that throw work
+  away: `git restore`, `git reset --hard`, `git clean`, `git stash drop` and `clear`, and
+  `git checkout` or `git switch` with files or with an option that forces. `git checkout main` and
+  `git reset --soft` still fall under their prefix. A one-word rule for such a PowerShell command
+  from an earlier version is switched off, which the window says once.
 - **Allow all tools in this folder** is a saved rule from before the modes. It still holds in every
   mode where it was saved, and the Mode button then says "all allowed"; the tab's menu shows it, to
   switch it off. In Sandbox mode it lets WebFetch, WebSearch and MCP tools run without asking, and
@@ -202,7 +233,8 @@ skills, and the tools of the tab's MCP servers.
 - **Auto mode approval.** When a Bash command needs approval in Sandbox mode, you can allow it once,
   allow it for this session, save a rule if the existing safety checks allow it, or reject it. In
   every mode that asks, a web host, web search and a folder outside the working one can be allowed
-  for this session too. Approval keeps the command, folder, sandbox and network access shown when it asked. The
+  for this session too, and so can a command whose rule would be longer than the 1,024 bytes the
+  settings keep, which has no **Always**. Approval keeps the command, folder, sandbox and network access shown when it asked. The
   headless agent declines calls that need approval. On Linux, a sandboxed command can change
   the permissions of files you own outside the project. Landlock still blocks writes to their
   contents.
@@ -256,10 +288,13 @@ skills, and the tools of the tab's MCP servers.
   Read, Grep and Glob can access a
   session's own command logs and its subagents' logs.
   Seven-day retention starts once each command finishes.
-- **Undo** keeps a file if it was changed outside the tools between edits in the same turn.
+- **Undo** keeps a file if it was changed outside the tools between edits in the same turn. In a folder
+  that tells `Notes.txt` from `notes.txt`, also on Windows and macOS, they are two files,
+  and so are two files of one name in folders that it tells apart in that way.
 - **WebFetch** reads one page of text, up to 5 MiB, within 30 seconds, and gives the model at most
-  100,000 characters. It cannot sign in or run scripts. A redirect to another host is not followed:
-  the model is told the address and has to ask for it.
+  100,000 characters, and says when it cut the page. It cannot sign in or run scripts. A redirect to
+  another host, to another port or from `https` to `http` is not followed: the model is told the
+  address and has to ask for it.
 - **Pictures and PDFs.** Read and the conversation history follow the same picture rules.
   Custom endpoints may send pictures to model aliases the catalogue does not know.
   Catalogue providers require confirmed picture support. Text-only models see an omission
@@ -304,13 +339,19 @@ Nothing starts by itself after **Stop**, after a failed turn (an error, a used-u
 model calls), while a question or permission waits for you, while an undo is staged, or in a tab just
 opened. The news then comes with your next message, or once the question is answered or the undo
 redone. Work the agent ended, or whose end it has read, is not told of.
+
+Messages that wait behind a turn come back as **Not sent**, in their order, when the turn is stopped
+or fails: they would only meet the same failure. Send them again when the cause is gone. An error
+that a retry gets past holds nothing. After the limit of model calls they are sent, as your message
+starts the count over, and also after an internal fault that ended only the turn before them.
+
 Permission prompts and turn endings are published after the session changes state. An answer or
 new prompt can act on that state as soon as the pane receives the event.
 
 Such a turn may do no more than any other: the same rules and questions apply. Output is passed on as
 data, marked as not coming from you.
 
-Each end reaches the model once. A telling counts only when it is in what the model reads: what a
+Each end reaches the model once, apart from what a summary written in parts repeats of it. A telling counts only when it is in what the model reads: what a
 compaction hides before the model answered, what an undo takes out, what could not be saved, is told
 again. Stop holds back results from work running at that moment until your next message is saved.
 Starting other work, resuming a goal or switching models does not release them. When you close the tab, pick another
@@ -328,7 +369,11 @@ When a handover is ready, a separate notice brings the new session the results t
 - `tools/shells.rs` is the session's ledger. Each start, change to a worker wait, cancellation and
   end is a native record in the session file, a subagent's background run included. The same writer
   and pending queue as for tool results save them in order. Reopening restores completed work even
-  when its notice is still visible. A start with no end is reported as lost. The launching message
+  when its notice is still visible. A start with no end is reported as lost. When the
+  record of an end cannot be read (damaged, or from a later version), the agent is told that the result cannot
+  be read and that it should not simply run the work again (`Ending::Unread`). A record without an ID counts for
+  all work that had not ended by then. An end that was read stays, and a record of nothing known is skipped. The
+  numbers of all IDs that the conversation or a record names are never given to other work; only a fork counts anew. The launching message
   distinguishes a pending tool response from an undone start, even when a provider reuses a call ID.
   Each stopped run records how many saved user submissions will release it. Automatic rounds do not
   advance that count, so a goal that is set or resumed after Stop goes on with new work while what
@@ -521,7 +566,9 @@ A call interrupted by the disconnect is never replayed. The original tool list s
 the session.
 
 **Chrome and Firefox in native tabs** turns on OpenCode Browse, when it is installed. Reading a
-page runs without asking; acting on one asks, except in Open mode.
+page and listing the tabs runs without asking. Acting on a page, opening or closing a tab and saving
+a screenshot to a file ask, except in Open mode. The arguments of the call decide, and one that
+Switch does not know asks.
 
 ## Web search
 
@@ -599,7 +646,17 @@ When usage is zero, Switch estimates the projected messages, instructions and to
 Two consecutive summaries that leave more than three quarters of the point in use stop further
 automatic work with an explanation. A completed final answer is shown and saved.
 Background preparation leaves the last call for
-the turn. Stop cancels it and clears any compaction waiting for the end of this turn.
+the turn. The turn does not wait for it: a part that is still written when the turn ends is saved for the
+next summary. One owner in the session (`compaction/preparation.rs`) says when a writer may start and what ends
+it: never two at once, and none while a summary of the conversation is written, also one from the **Hand over…**
+dialog. A summary that starts meanwhile lets the part under way finish, uses it and writes the rest itself. Stop,
+an undo, closing the tab, a model change and a handover end the preparation, and nothing waits for it on the
+window's thread. A part is used only for the exact text it was written from; an undo also drops what is being
+written, and removes the saved parts once it is final if one was saved since the undone message. A writer that
+fails, cannot be started, or twice gives a part without a usable field, is not tried again until the handover settings change or the tab is opened
+again. One that was ended or found the saved parts in use tries again in the next turn. A summary waits for the
+saved parts for up to three minutes, and Stop, closing and a cancel end that wait.
+Stop also clears any compaction waiting for the end of this turn.
 The context panel includes reported outside writer tokens and costs in the totals. It shows
 **not counted** when a writer gives no counts. Summary requests do not fill the tab's window.
 

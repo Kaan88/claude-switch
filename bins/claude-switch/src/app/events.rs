@@ -721,6 +721,7 @@ impl AppState {
 /// What stopped the exit's saves: the close does not go on.
 pub(crate) enum ExitStop {
     NativeHistory(String),
+    Key(String),
     Handover(String),
     Window(claude_switch_core::Refusal),
     Tabs(claude_switch_core::Refusal),
@@ -834,37 +835,40 @@ impl AppState {
         Ok(())
     }
 
+    /// Says why the window did not close, also over Settings.
+    fn say_why_open(&mut self, stop: ExitStop, restarting: bool) {
+        let (title, text) = match stop {
+            ExitStop::NativeHistory(error) | ExitStop::Key(error) => ("The window was not closed", error),
+            ExitStop::Handover(error) => ("Could not keep the automatic handover", error),
+            ExitStop::Window(error) | ExitStop::Tabs(error) if restarting => {
+                ("Could not save before restarting", error.to_string())
+            }
+            ExitStop::Window(error) => {
+                ("Could not save window settings", format!("{error} Close again to exit without saving them."))
+            }
+            ExitStop::Tabs(error) => {
+                ("Could not save terminal tabs", format!("{error} Close again to leave the saved snapshot unchanged."))
+            }
+        };
+        self.error(title, text);
+        self.info_over_dialog.title = Some(title);
+    }
+
     fn finish_exit(&mut self, cx: &mut Cx<'_, Msg>) {
         // Saves still under way on the writer thread land first, in their order.
         self.drain_config();
-        crate::dialogs::finish_key_jobs(self);
+        let keys = crate::dialogs::finish_key_jobs(self).map_err(ExitStop::Key);
         self.drain_marks();
         self.drain_config();
         if self.marks_flush_at.is_some() {
             self.save_marks();
         }
         self.capture_window(cx);
-        if let Err(stop) = self.exit_saves() {
+        if let Err(stop) = keys.and_then(|()| self.exit_saves()) {
             self.quit = false;
             self.park_cancelled_codex_reviews(cx.now());
             let restarting = std::mem::take(&mut self.switch_update.restarting);
-            match stop {
-                ExitStop::NativeHistory(error) => self.error("The window was not closed", error),
-                ExitStop::Handover(error) => self.error("Could not keep the automatic handover", error),
-                ExitStop::Window(error) | ExitStop::Tabs(error) if restarting => {
-                    self.error("Could not save before restarting", error.to_string());
-                }
-                ExitStop::Window(error) => {
-                    self.error(
-                        "Could not save window settings",
-                        format!("{error} Close again to exit without saving them."),
-                    );
-                }
-                ExitStop::Tabs(error) => self.error(
-                    "Could not save terminal tabs",
-                    format!("{error} Close again to leave the saved snapshot unchanged."),
-                ),
-            }
+            self.say_why_open(stop, restarting);
             cx.request_redraw_all();
             return;
         }
@@ -978,6 +982,59 @@ impl AppState {
         let holding = self.cc_update.changes_program();
         for (request, reply) in self.compact.held.release(holding) {
             self.answer_handover(cx, request, reply);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mdshared_text::bitmap::Bitmap;
+    use mdshared_ui::gfx::Gfx;
+
+    /// Settings covers the bars below the title, also in the smallest window: the reason why the
+    /// window did not close is drawn over it, and can be closed there. Other messages stay below.
+    #[test]
+    fn why_the_window_did_not_close_is_seen_and_closed_over_settings() {
+        let shots = std::env::var_os("CS_CLOSE_SHOTS").map(std::path::PathBuf::from);
+        for (dark, w, h) in [(true, 760.0, 480.0), (false, 1280.0, 800.0)] {
+            let mut st = AppState::new(crate::source::Source::Demo, Some(dark), Default::default());
+            st.dialog = Some(dialogs::settings_page(&mut st, Some(dialogs::NATIVE_AGENT)));
+            let (mut gfx, mut anim) = (Gfx::new(), mdshared_ui::anim::Animator::new());
+            let mut frame = |st: &mut AppState| {
+                let mut bmp = Bitmap::new(w as u32, h as u32);
+                let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                p.fill(Rect::new(0.0, 0.0, w, h), st.pal().page);
+                anim.begin_frame(Instant::now());
+                topbar::draw_below_title_with(st, &mut anim, &mut p, w);
+                dialogs::draw_with(st, &mut anim, Instant::now(), &mut p, Rect::new(0.0, 0.0, w, h), 1.0);
+
+                let below = p.bmp.pixels.clone();
+                topbar::draw_info_over_dialog(st, &mut p, w);
+                let over = p.bmp.pixels != below;
+                (bmp, over)
+            };
+            st.error("The settings were not saved", "Another message.".into());
+            assert!(!frame(&mut st).1, "only that one is drawn over Settings");
+            st.say_why_open(ExitStop::Key("The key store is busy. Close again to exit without it.".into()), false);
+            let (bmp, over) = frame(&mut st);
+            assert!(over);
+            if let Some(dir) = &shots {
+                bmp.write_png(&dir.join(format!("close-over-settings-{w}.png"))).unwrap();
+            }
+            let bar = st.info_over_dialog_rects().0;
+            assert!(bar.y >= TITLE_H && bar.bottom() < h / 2.0 && bar.w > w * 0.9);
+            let click = |st: &mut AppState, x: f32, y: f32| {
+                let button = Button::Left;
+                st.offscreen_mouse((w, h), Event::Press { x, y, button, clicks: 1 });
+                st.offscreen_mouse((w, h), Event::Release { x, y, button });
+            };
+            click(&mut st, bar.x + 40.0, bar.cy());
+            assert!(st.info.is_some(), "a press on its text does nothing, here or below");
+            let close = st.info_over_dialog_rects().1;
+            click(&mut st, close.cx(), close.cy());
+            assert!(st.info.is_none() && matches!(st.dialog, Some(Dialog::Settings(_))), "Settings stays");
+            assert!(!frame(&mut st).1);
         }
     }
 }

@@ -99,6 +99,8 @@ pub struct Job {
     /// Stdout as it came.
     pub raw: String,
     errors: Arc<Mutex<String>>,
+    /// Ends when all of stderr was read.
+    errors_end: mpsc::Receiver<()>,
 }
 
 pub struct Ended {
@@ -129,9 +131,12 @@ impl Job {
             }
         });
         let errors = Arc::new(Mutex::new(String::new()));
+        let (all, errors_end) = mpsc::channel::<()>();
         {
             let errors = errors.clone();
             std::thread::spawn(move || {
+                // Dropped at the end of stderr.
+                let _all = all;
                 let mut buf = [0u8; 4096];
                 while let Ok(n) = stderr.read(&mut buf) {
                     if n == 0 {
@@ -142,7 +147,7 @@ impl Job {
             });
         }
         let stdin = child.stdin.take();
-        Job { child, stdin, lines, seen: Vec::new(), raw: String::new(), errors }
+        Job { child, stdin, lines, seen: Vec::new(), raw: String::new(), errors, errors_end }
     }
 
     pub fn write(&mut self, line: &str) {
@@ -208,6 +213,7 @@ impl Job {
         while let Ok(line) = self.lines.recv_timeout(Duration::from_secs(10)) {
             self.take(&line);
         }
+        let _ = self.errors_end.recv_timeout(Duration::from_secs(10));
         let stderr = self.stderr();
         Ended { code, events: std::mem::take(&mut self.seen), raw: std::mem::take(&mut self.raw), stderr }
     }

@@ -351,7 +351,12 @@ pub fn is_dotenv_path(cwd: &Path, path: &Path) -> bool {
 /// Recognizes only `.env`, `.env.<name>`, and `<name>.env` filenames, excluding `.example`,
 /// `.sample`, and `.template` variants and code identifiers like `process.env.NODE_ENV`.
 pub fn is_dotenv_name(path: &Path) -> bool {
+    is_dotenv_name_on(cfg!(windows), path)
+}
+
+fn is_dotenv_name_on(windows: bool, path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    let name = if windows { windows_name(name) } else { name };
     let lower = name.to_ascii_lowercase();
     if lower.contains(' ') {
         return false;
@@ -413,6 +418,27 @@ pub fn match_protected_relative(rel: &Path) -> Option<&'static str> {
         i += 1;
     }
     None
+}
+
+/// [`match_protected_relative`] for `path` as it is spelled, with no link followed, inside one of
+/// `roots`: what a link named `.mcp.json` leads to is what the project's settings say.
+pub fn match_protected_spelling(roots: &[&Path], path: &Path) -> Option<&'static str> {
+    let path = normalize_lexical(path);
+    roots.iter().find_map(|root| match_protected_relative(&strip_prefix_platform(&path, &normalize_lexical(root))?))
+}
+
+/// The file a symbolic link leads to in the end, or would if it were there. `None`: `path` is none.
+pub fn link_target(path: &Path) -> Option<PathBuf> {
+    let link = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
+    link.then(|| resolve_path(Path::new(""), path))
+}
+
+/// [`link_target`], when a file made there is one the link then leads to: a `..` behind a folder that is
+/// not there leads nowhere, nor does a target that Windows cannot follow. Windows drops such a `..` before
+/// it looks, so there the caller has to see whether the link does lead to the file it made.
+pub fn link_target_for_write(path: &Path) -> Option<PathBuf> {
+    link_target(path)?;
+    resolve_with_hops(path, 0, true)
 }
 
 /// Checks if `resolved` falls inside any `.git` pointer target (`gitdir` or `commondir`) of `cwd`.
@@ -897,6 +923,17 @@ fn is_valid_worktree_name(name: &OsStr) -> bool {
 }
 
 pub fn protected_name(name: &OsStr) -> Option<&'static str> {
+    protected_name_on(cfg!(windows), name)
+}
+
+/// The file that Windows opens for `name`: it drops dots and spaces at the end, and what follows a
+/// colon names a stream of the file.
+fn windows_name(name: &str) -> &str {
+    name.split(':').next().unwrap_or(name).trim_end_matches(['.', ' '])
+}
+
+fn protected_name_on(windows: bool, name: &OsStr) -> Option<&'static str> {
+    let name = name.to_str().filter(|_| windows).map_or(name, |name| OsStr::new(windows_name(name)));
     PROTECTED_NAMES.iter().copied().find(|entry| name.eq_ignore_ascii_case(entry))
 }
 
@@ -904,18 +941,19 @@ pub fn protected_name(name: &OsStr) -> Option<&'static str> {
 /// limit) and collapsing `..` and `.`, stripping Windows `\\?\` verbatim prefixes.
 pub fn resolve_path(cwd: &Path, path: &Path) -> PathBuf {
     let full = if path.is_absolute() || cwd.as_os_str().is_empty() { path.to_path_buf() } else { cwd.join(path) };
-    resolve_with_hops(&full, 0)
+    resolve_with_hops(&full, 0, false).unwrap_or_else(|| normalize_lexical(&full))
 }
 
-fn resolve_with_hops(full: &Path, hops: usize) -> PathBuf {
+/// `None`, only when `strict`: too many links, or a `..` behind something that is not there.
+fn resolve_with_hops(full: &Path, hops: usize, strict: bool) -> Option<PathBuf> {
     if hops >= MAX_SYMLINK_HOPS {
-        return normalize_lexical(full);
+        return (!strict).then(|| normalize_lexical(full));
     }
     let parts: Vec<Component> = full.components().collect();
     let mut split = parts.len();
     let mut resolved = loop {
         if split == 0 {
-            return normalize_lexical(full);
+            return Some(normalize_lexical(full));
         }
         let prefix: PathBuf = parts[..split].iter().collect();
         match std::fs::canonicalize(&prefix) {
@@ -925,12 +963,15 @@ fn resolve_with_hops(full: &Path, hops: usize) -> PathBuf {
                     && meta.file_type().is_symlink()
                     && let Ok(target) = std::fs::read_link(&prefix)
                 {
+                    if strict && !can_follow_on(cfg!(windows), &target) {
+                        return None;
+                    }
                     let base = prefix.parent().unwrap_or_else(|| Path::new(""));
                     let mut next = if target.is_absolute() { target } else { base.join(target) };
                     for part in &parts[split..] {
                         next.push(part.as_os_str());
                     }
-                    return resolve_with_hops(&next, hops + 1);
+                    return resolve_with_hops(&next, hops + 1, strict);
                 }
                 split -= 1;
             }
@@ -939,6 +980,7 @@ fn resolve_with_hops(full: &Path, hops: usize) -> PathBuf {
     for part in &parts[split..] {
         match part {
             Component::CurDir => {}
+            Component::ParentDir if strict => return None,
             Component::ParentDir => {
                 resolved.pop();
             }
@@ -946,7 +988,13 @@ fn resolve_with_hops(full: &Path, hops: usize) -> PathBuf {
             Component::RootDir | Component::Prefix(_) => {}
         }
     }
-    resolved
+    Some(resolved)
+}
+
+/// Whether the system follows a link with this `target`. Windows takes no `/` in one: it keeps the target
+/// as the program that made the link wrote it, and then finds nothing, also where the file is there.
+fn can_follow_on(windows: bool, target: &Path) -> bool {
+    !(windows && target.to_string_lossy().contains('/'))
 }
 
 /// Lexically normalizes `.` and `..` without touching the filesystem, and strips Windows `\\?\`.
@@ -1033,7 +1081,32 @@ pub fn strip_prefix_platform(path: &Path, base: &Path) -> Option<PathBuf> {
 }
 
 fn component_eq(a: Component<'_>, b: Component<'_>) -> bool {
-    if cfg!(windows) { a.as_os_str().eq_ignore_ascii_case(b.as_os_str()) } else { a == b }
+    match (a, b) {
+        (Component::Normal(a), Component::Normal(b)) => name_eq_on(cfg!(windows), a, b),
+        _ if cfg!(windows) => a.as_os_str().eq_ignore_ascii_case(b.as_os_str()),
+        _ => a == b,
+    }
+}
+
+/// Whether two names are one file's in the same folder. On Windows without regard to case, as its file
+/// systems compare it: letter by letter, and with none of its own for `ı`, whose capital is an ASCII `I`.
+fn name_eq_on(windows: bool, a: &OsStr, b: &OsStr) -> bool {
+    // The same letters: nearly every call, and a script may make many thousands.
+    if a == b || !windows {
+        return a == b;
+    }
+    let (Some(a), Some(b)) = (a.to_str(), b.to_str()) else { return a.eq_ignore_ascii_case(b) };
+    let capital = |c: char| {
+        let mut upper = c.to_uppercase();
+        match (upper.next(), upper.next()) {
+            (Some(upper), None) if upper.is_ascii() == c.is_ascii() => upper,
+            _ => c,
+        }
+    };
+    // A name of dots and spaces alone stays as it is.
+    let named = |name| Some(windows_name(name)).filter(|name| !name.is_empty()).unwrap_or(name);
+    let (a, b) = (named(a), named(b));
+    a.chars().map(capital).eq(b.chars().map(capital))
 }
 
 /// Result of expanding a shell path token with known home and environment variables.
@@ -1301,4 +1374,82 @@ fn read_bounded_text(path: &Path) -> Option<String> {
     let mut buf = String::new();
     file.take(MAX_GIT_POINTER_BYTES).read_to_string(&mut buf).ok()?;
     Some(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Windows opens `.git` for `.git.`, `.git ` and `.git::$INDEX_ALLOCATION`. Before there is such a
+    /// file the system does not say so, and the name alone has to do.
+    #[test]
+    fn windows_follows_no_link_whose_target_has_a_slash() {
+        for (target, windows) in [("src/a.txt", false), ("/src", false), (r"src\a.txt", true), ("a.txt", true)] {
+            assert_eq!(can_follow_on(true, Path::new(target)), windows, "{target}");
+            assert!(can_follow_on(false, Path::new(target)), "{target}");
+        }
+    }
+
+    #[test]
+    fn names_that_windows_reads_as_one_are_one() {
+        let eq = |windows, a: &str, b: &str| name_eq_on(windows, OsStr::new(a), OsStr::new(b));
+        for (a, b) in [
+            ("proj.", "proj"),
+            (".ssh. .", ".SSH"),
+            (".ssh::$INDEX_ALLOCATION", ".ssh"),
+            ("ÇİĞ", "çİğ"),
+            ("...", "..."),
+        ] {
+            assert!(eq(true, a, b) && eq(true, b, a), "{a:?} {b:?}");
+        }
+        for (a, b) in
+            [("proj", "proj2"), (" proj", "proj"), ("...", "."), ("ı", "i"), ("ı", "I"), ("İ", "i"), ("ß", "ss")]
+        {
+            assert!(!eq(true, a, b) && !eq(true, b, a), "{a:?} {b:?}");
+        }
+        // Elsewhere each is a name of its own.
+        for (a, b) in [("proj.", "proj"), ("Proj", "proj"), ("ç", "Ç")] {
+            assert!(!eq(false, a, b), "{a:?} {b:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_windows_reads_as_a_protected_one_is_protected() {
+        for (name, protected) in [
+            (".git.", ".git"),
+            (".git ", ".git"),
+            (".GIT. .", ".git"),
+            (".git::$INDEX_ALLOCATION", ".git"),
+            (".mcp.json.", ".mcp.json"),
+            (".mcp.json::$DATA", ".mcp.json"),
+            (".mcp.json:other", ".mcp.json"),
+            (".envrc ", ".envrc"),
+            (".vscode", ".vscode"),
+        ] {
+            assert_eq!(protected_name_on(true, OsStr::new(name)), Some(protected), "{name:?}");
+        }
+        for name in [".gitignore", ".git.x", " .git", "git.", "x:.git", ".", "..", " "] {
+            assert_eq!(protected_name_on(true, OsStr::new(name)), None, "{name:?}");
+        }
+        // Elsewhere these are names of their own.
+        for name in [".git.", ".git ", ".git:x"] {
+            assert_eq!(protected_name_on(false, OsStr::new(name)), None, "{name:?}");
+        }
+        for name in [".env.", ".env ", ".env::$DATA", ".env.local.", "prod.env ", ".env:x"] {
+            assert!(is_dotenv_name_on(true, Path::new(name)), "{name:?}");
+        }
+        for name in [".env.example.", ".env.example::$DATA", "a b.env", "env."] {
+            assert!(!is_dotenv_name_on(true, Path::new(name)), "{name:?}");
+        }
+        assert!(!is_dotenv_name_on(false, Path::new(".env ")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_protected_name_that_is_not_there_yet_is_seen_on_windows() {
+        for name in [".git./config", ".vscode /tasks.json", ".mcp.json::$DATA", "sub/.claude./settings.json"] {
+            assert!(match_protected_relative(Path::new(name)).is_some(), "{name}");
+        }
+        assert_eq!(match_protected_relative(Path::new(".claude/worktrees/a/src.rs")), None);
+    }
 }

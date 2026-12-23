@@ -32,7 +32,13 @@ The job's folder is the folder it is started in. Then, on stdin:
 picture is refused when the selected model does not support pictures. Other fields are ignored.
 
 - A line that comes while a turn runs **steers** it: the model reads it between two steps. One that
-  comes too late for that starts the next turn.
+  comes too late for that starts the next turn. When the turn fails, the lines that wait behind it are
+  not sent, nor are those the job had already read from stdin, also when no other waits. Only after the limit of
+  model calls, or an internal fault that ended just that turn, are they sent. The failed turn's result counts
+  what was not sent in `unsent_user_messages` and names it in `unsent_user_message_uuids`, and each can be sent again with the same UUID.
+  A line whose UUID was used before is refused with `duplicate_uuid` ahead of that result, and is not among them.
+  The job reads a limited number of lines ahead, and what it had not read begins the next turn: the unsent
+  UUIDs in the result tell which prompts to send again.
 - After a turn the job waits for the next line. Once **stdin has closed** and the turn is over, it
   ends.
 - A line that is not a user message ends the job with an error (exit code 2), also in the middle of a
@@ -62,7 +68,7 @@ A flag, or a value, that is not listed here is an error.
 | `--allowedTools RULE…` | See below. `--allowed-tools` too |
 | `--disallowedTools NAME…` | Tools not offered to the model, whole ones only. `--disallowed-tools` too |
 | `--mcp-config FILE` | `{"mcpServers": {"name": {"command", "args", "env"}}}`, stdio servers |
-| `--max-turns N` | Model calls per prompt, 1,000 by default including rejected calls; summaries are not counted |
+| `--max-turns N` | Model calls per prompt, 1,000 by default, including rejected calls and the turns that the end of a background command starts; summaries are not counted |
 | `--timeout SECONDS` | The whole job; no limit without it |
 | `--background-wait SECONDS` | How long a finished turn waits for background commands, 1800 by default |
 | `-p`, `--print`, `--verbose`, `--strict-mcp-config`, `--input-format stream-json`, `--output-format stream-json` | Taken, and always so |
@@ -150,7 +156,7 @@ there when the job starts; the events are as they would be without it.
 | `user` | One `tool_result`: `tool_use_id`, `content` (text), `is_error` |
 | `system` / `api_retry` | A model call failed and is tried again: `attempt`, `max_retries`, `error` |
 | `system` / `warning` | Something to put right while the job goes on, in `message`: a context window that is not known and too small as assumed |
-| `system` / `background_tasks_changed` | The background commands that run now: `tasks` of `task_id`, `task_type` (`local_bash`), `description` |
+| `system` / `background_tasks_changed` | The background commands that run now, and that the job waits for: `tasks` of `task_id`, `task_type` (`local_bash`), `description` |
 | `result` | A turn is over |
 
 `result` has:
@@ -167,16 +173,28 @@ there when the job starts; the events are as they would be without it.
   has none there.
 - `permission_denials`: the declined calls, a subagent's with `parent_tool_use_id`.
 - `user_message_uuids`: the messages that went into this turn.
+- `unsent_user_messages`, only when there are any: how many messages were not sent because this turn failed or was
+  stopped, its own when that was refused and those that waited behind it. `unsent_user_message_uuids` has the UUIDs
+  of those that came with one, in their order.
 - Reusing a UUID returns a separate error result with `is_error: true`, `error_kind: "duplicate_uuid"`,
   and the UUID in `rejected_user_message_uuid`. The error says whether that UUID was already recorded
   or is still waiting. A job whose only input is rejected exits with status 2. To retry, send a new UUID.
 
 **There is one result per turn**, so a job with one prompt and no background command has one. The
-last line is always a result, also for a wrong command line, whenever the program can still write.
+last line is always a result, also for a wrong command line, whenever the program can still write. After a turn
+that failed or met a limit nothing follows its result until the next prompt's turn begins. What there is to say of
+MCP servers or in a warning after any result waits for the next turn too.
 
 **Background commands:** a turn may end while a command it started still runs. The job then stays
 open, also when stdin has closed. When the command ends the model is told and goes on, which gives
-another result. A command that still runs after `--background-wait` is ended. The
+another result. That turn uses the calls left of the last prompt's `--max-turns`, so the job can end with
+`error_max_turns` there. A command that still runs after `--background-wait` is ended.
+After a turn that failed or met a limit the job does not go on by itself. With stdin closed it ends at once, with
+that turn's exit code, and its commands end with it. With stdin open it waits for the next prompt, and the
+model is told of the ended commands after that prompt's turn. As the job waits for none of them,
+`background_tasks_changed` says before such a result that there are none; the next turn names those that still run.
+A resumed job gives no command the ID of an earlier one, one that a subagent started and the model was told of
+included. A summary of the conversation keeps what the model was told of a command, as background work. The
 window's waking (`docs/NATIVE-AGENT.md`, "Background work") is off here: a command that reaches its
 time limit is ended, and an MCP call is given up after 10 minutes.
 
@@ -240,7 +258,7 @@ checks. A tool call cut off by a kill is not run again. Nothing is deleted by it
   takes no patterns.
 - A failed model call gives `is_error` with `subtype` `error_during_execution`, the text in `result`
   and `error_kind`; Claude Code says `success` there for some.
-- Own additions: `error_kind`, `mcp_status`, `error_timeout`, the exit codes.
+- Own additions: `error_kind`, `unsent_user_messages`, `unsent_user_message_uuids`, `mcp_status`, `error_timeout`, the exit codes.
 - A subagent's messages are not shown, only its Task call and answer, so files it edited are not in
   any event.
 - `--mcp-config` takes a file, not JSON text, stdio servers only, and does not fill in `${VARIABLES}`.

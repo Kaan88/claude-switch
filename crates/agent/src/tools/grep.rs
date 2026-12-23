@@ -1,11 +1,13 @@
 //! Grep: a regular expression searched for in files, in process (no `rg` to install), honouring
 //! `.gitignore`.
 
-use grep_regex::RegexMatcherBuilder;
-use grep_searcher::sinks::UTF8;
+use grep_matcher::{Match, Matcher, NoCaptures, NoError};
+use grep_regex::{RegexMatcher, RegexMatcherBuilder};
+use grep_searcher::sinks::Bytes;
 use grep_searcher::{BinaryDetection, SearcherBuilder};
 use serde_json::{Value, json};
 
+use super::read::Utf8;
 use super::{Context, Handler, Output, SEARCH_LIMIT, Until, cap, flag, number, shown, string};
 
 pub const MAX_OUTPUT: usize = 30_000;
@@ -57,12 +59,59 @@ impl Handler for Grep {
     }
 }
 
+/// A pattern looked for in each line without its `\r\n`, so that `$` stands before it.
+struct Lines {
+    regex: RegexMatcher,
+    /// The pattern looks for a `\r` itself.
+    names_cr: bool,
+}
+
+/// Whether a regular expression has a carriage return in it, and not only an `r` behind an escaped `\`.
+fn names_cr(pattern: &str) -> bool {
+    let mut rest = pattern;
+    while let Some(at) = rest.find(['\r', '\\']) {
+        let escaped = &rest[at + 1..];
+        if rest[at..].starts_with('\r') || ["r", "x0d", "x0D"].iter().any(|cr| escaped.starts_with(cr)) {
+            return true;
+        }
+        rest = escaped.char_indices().nth(1).map_or("", |(next, _)| &escaped[next..]);
+    }
+    false
+}
+
+impl Matcher for Lines {
+    type Captures = NoCaptures;
+    type Error = NoError;
+
+    fn find_at(&self, line: &[u8], at: usize) -> Result<Option<Match>, NoError> {
+        let text = line.strip_suffix(b"\n").unwrap_or(line);
+        let text = if self.names_cr { text } else { text.strip_suffix(b"\r").unwrap_or(text) };
+        if at > text.len() { Ok(None) } else { self.regex.find_at(text, at) }
+    }
+
+    fn new_captures(&self) -> Result<NoCaptures, NoError> {
+        Ok(NoCaptures::new())
+    }
+}
+
 /// A file that reads as over once the search is: one may be larger than the time left.
 struct Reading<'a> {
     file: std::fs::File,
     until: &'a Until,
     cut: &'a mut bool,
+    seen: &'a mut Seen,
 }
+
+/// What a file was so far.
+#[derive(Default)]
+struct Seen {
+    utf8: Utf8,
+    binary: bool,
+    whole: bool,
+}
+
+#[cfg(test)]
+thread_local!(static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
 impl std::io::Read for Reading<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -70,7 +119,13 @@ impl std::io::Read for Reading<'_> {
             *self.cut = true;
             return Ok(0);
         }
-        self.file.read(buf)
+        let n = self.file.read(buf)?;
+        #[cfg(test)]
+        READ.set(READ.get() + n);
+        self.seen.utf8.see(&buf[..n]);
+        self.seen.binary |= buf[..n].contains(&0);
+        self.seen.whole |= n == 0;
+        Ok(n)
     }
 }
 
@@ -127,6 +182,7 @@ impl Grep {
             .case_insensitive(flag(input, "-i").unwrap_or(false))
             .build(pattern)
             .map_err(|e| format!("Not a valid regular expression: {e}"))?;
+        let matcher = Lines { regex: matcher, names_cr: names_cr(pattern) };
         let only = match string(input, "glob") {
             Some(g) => Some(
                 globset::GlobBuilder::new(&g.replace('\\', "/"))
@@ -140,13 +196,16 @@ impl Grep {
         let mut searcher = SearcherBuilder::new().binary_detection(BinaryDetection::quit(0)).line_number(true).build();
         let mut entries: Vec<String> = Vec::new();
         let mut size = 0;
-        let full = |entries: &Vec<String>, size: usize| limit.is_some_and(|l| entries.len() >= l) || size > MAX_OUTPUT;
+        let full = |entries: usize, size: usize| limit.is_some_and(|l| entries >= l) || size > MAX_OUTPUT;
         let walker =
             if approved { super::glob::walker_approved(cx, &root) } else { super::glob::walker_for(cx, &root) };
         let skip_dotenv = !approved && root.is_dir();
         let mut cut = false;
+        // Where the first letter that is not shown right stands in the answer.
+        let mut damaged: Option<usize> = None;
+        let mut not_utf8: Vec<String> = Vec::new();
         for entry in walker.build() {
-            if full(&entries, size) {
+            if full(entries.len(), size) {
                 break;
             }
             if until.over() {
@@ -172,37 +231,40 @@ impl Grep {
                 }
             }
             let mut lines: Vec<String> = Vec::new();
-            let mut count = 0usize;
+            let (mut count, mut to, mut bad_at) = (0usize, size, None);
+            let mut seen = Seen::default();
             let Ok(file) = std::fs::File::open(path) else { continue };
             let result = searcher.search_reader(
                 &matcher,
-                Reading { file, until, cut: &mut cut },
-                UTF8(|line_no, line| {
+                Reading { file, until, cut: &mut cut, seen: &mut seen },
+                Bytes(|line_no, line| {
                     count += 1;
                     if mode == "content" {
-                        let line = line.trim_end_matches(['\n', '\r']);
-                        lines.push(if numbers {
-                            format!("{}:{line_no}:{line}", shown(path))
-                        } else {
-                            format!("{}:{line}", shown(path))
-                        });
+                        let text = String::from_utf8_lossy(line);
+                        let bad = if matches!(text, std::borrow::Cow::Owned(_)) { text.find('\u{FFFD}') } else { None };
+                        let line = text.trim_end_matches(['\n', '\r']);
+                        let before =
+                            if numbers { format!("{}:{line_no}:", shown(path)) } else { format!("{}:", shown(path)) };
+                        bad_at = bad_at.or(bad.map(|at| to + before.len() + at));
+                        to += before.len() + line.len() + 1;
+                        lines.push(before + line);
+                        return Ok(!full(entries.len() + lines.len(), to));
                     }
                     // For the list of files one match is enough.
                     Ok(mode != "files_with_matches")
                 }),
             );
+            if !seen.binary && !seen.utf8.is_text(seen.whole) {
+                not_utf8.push(shown(path));
+            }
             if result.is_err() || count == 0 {
                 continue;
             }
             match mode {
                 "content" => {
-                    for l in lines {
-                        if full(&entries, size) {
-                            break;
-                        }
-                        size += l.len() + 1;
-                        entries.push(l);
-                    }
+                    size = to;
+                    damaged = damaged.or(bad_at);
+                    entries.append(&mut lines);
                 }
                 "count" => {
                     let l = format!("{}:{count}", shown(path));
@@ -217,13 +279,63 @@ impl Grep {
             }
         }
         let whole = |text: String| Ok(if cut { until.incomplete(text) } else { text });
+        let other = match not_utf8.as_slice() {
+            [] => String::new(),
+            [first, rest @ ..] => format!(
+                "\n[Searched files that are not UTF-8 text: {first}{}. A pattern with a letter outside ASCII, or with . \
+                 in the place of one, finds nothing in them: search for a part of the word in ASCII letters.]",
+                if rest.is_empty() { String::new() } else { format!(" and {} more", rest.len()) }
+            ),
+        };
         if entries.is_empty() {
-            return whole("No matches found.".into());
+            return whole(format!("No matches found.{other}"));
         }
         let mut out = entries.join("\n");
         if limit.is_some_and(|l| entries.len() >= l) {
             out.push_str(&format!("\n[First {} entries shown (head_limit).]", entries.len()));
         }
-        whole(cap(out, MAX_OUTPUT))
+        let mut out = cap(out, MAX_OUTPUT);
+        if damaged.is_some_and(|at| at < MAX_OUTPUT) {
+            out.push_str(
+                "\n[Some of these lines are not UTF-8 text: \u{FFFD} stands for a letter that is not shown right.]",
+            );
+        }
+        out.push_str(&other);
+        whole(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_r_behind_an_escaped_backslash_is_no_carriage_return() {
+        for (pattern, names) in [
+            (r"end\r", true),
+            ("end\r", true),
+            (r"a\x0d", true),
+            (r"\\\r$", true),
+            (r"\\report$", false),
+            (r"\\x0d", false),
+            (r"\ş\\r\", false),
+            ("r", false),
+        ] {
+            assert_eq!(names_cr(pattern), names, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn a_file_is_not_read_on_once_the_limit_is_reached() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "needle\n".repeat(1 << 20)).unwrap();
+        let cx = Context::new(dir.path().to_path_buf());
+        for limit in [json!(3), json!(null)] {
+            READ.set(0);
+            let input = json!({"pattern": "needle", "output_mode": "content", "head_limit": limit});
+            let out = Grep.call(&cx, input.as_object().unwrap()).unwrap();
+            assert!(out.contains(":3:needle"), "{out}");
+            assert!(READ.get() < 1 << 20, "{limit}: read {} bytes", READ.get());
+        }
     }
 }

@@ -801,6 +801,13 @@ pub(super) struct FormTabs {
     pub answers: Vec<(String, String)>,
 }
 
+/// The cells of `line`, one for each `char` of its text: the cell of a character comes again for
+/// each mark that joined it (an accent, a skin tone), so a place in the text is a place here.
+fn cells_by_char(line: &mdshared_term::Line) -> Vec<mdshared_term::Cell> {
+    let cells = line.cells().iter().enumerate().filter(|(_, c)| !c.is_spacer());
+    cells.flat_map(|(col, c)| std::iter::repeat_n(*c, 1 + line.marks(col).chars().count())).collect()
+}
+
 /// Read the tab labels from raw cells: `clean` would lose the tab separators and the selected
 /// tab's background. The outer arrows and the final Submit marker are part of the shape.
 fn form_tabs(screen: &Screen, row: usize) -> Option<FormTabs> {
@@ -826,7 +833,7 @@ fn form_tabs(screen: &Screen, row: usize) -> Option<FormTabs> {
         .collect::<Option<_>>()?;
     let line = screen.line(row)?;
     let normal = screen.cell(row, 0);
-    let mut cells = line.cells().iter().filter(|c| !c.is_spacer()).skip(3);
+    let mut cells = cells_by_char(line).into_iter().skip(3);
     let selected: Vec<_> = tabs
         .iter()
         .enumerate()
@@ -845,10 +852,7 @@ fn form_tabs(screen: &Screen, row: usize) -> Option<FormTabs> {
 fn ask_form_tabs(screen: &Screen, row: usize, raw: &str, questions: Vec<(String, bool)>) -> FormTabs {
     let chars: Vec<char> = raw.chars().collect();
     let normal = screen.cell(row, 0);
-    let cells: Vec<_> = screen
-        .line(row)
-        .map(|line| line.cells().iter().filter(|c| !c.is_spacer()).cloned().collect())
-        .unwrap_or_default();
+    let cells = screen.line(row).map(cells_by_char).unwrap_or_default();
     let marked =
         |at: usize| cells.get(at).is_some_and(|c| c.bg != normal.bg || c.attrs.contains(mdshared_term::Attrs::INVERSE));
     let labels = questions.iter().map(|q| q.0.as_str()).chain(["Submit"]);
@@ -1236,10 +1240,13 @@ fn selected(screen: &Screen, row: usize) -> String {
 
 fn selected_tab(screen: &Screen, row: usize, include_focused: bool) -> String {
     let Some(line) = screen.line(row) else { return String::new() };
-    let lit = |c: &&mdshared_term::Cell| {
+    let lit = |c: &mdshared_term::Cell| {
         c.attrs.contains(mdshared_term::Attrs::INVERSE) || include_focused && c.bg != mdshared_term::Color::Default
     };
-    let text: String = line.cells().iter().filter(lit).map(|c| c.ch).collect();
+    let mut text = String::new();
+    for (col, _) in line.cells().iter().enumerate().filter(|(_, c)| lit(c)) {
+        crate::term::push_char(&mut text, line, col);
+    }
     collapse(&text)
 }
 
@@ -2519,17 +2526,18 @@ pub(in crate::view::chat) fn question_view(screen: &Screen) -> std::borrow::Cow<
     for r in 0..screen.rows() {
         let Some(line) = screen.line(r) else { continue };
         let end = if rows.contains(&r) { col } else { screen.cols() };
-        let cells = &line.cells()[..end.min(line.cells().len())];
-        let end = cells.iter().rposition(|c| c.ch != ' ' || c.bg != mdshared_term::Color::Default).map_or(0, |i| i + 1);
+        let used = crate::term::used_cols(line, |c| c.ch == ' ' && c.bg == mdshared_term::Color::Default);
+        let cells = &line.cells()[..end.min(used)];
         feed.push_str(&format!("\x1b[{};1H", r + 1));
         let mut pen = None;
-        for cell in cells[..end].iter().filter(|c| !c.is_spacer()) {
+        for (col, cell) in cells.iter().enumerate().filter(|(_, c)| !c.is_spacer()) {
             let look = (cell.fg, cell.bg, cell.attrs);
             if pen != Some(look) {
                 feed.push_str(&sgr(look));
                 pen = Some(look);
             }
             feed.push(if cell.ch.is_control() { ' ' } else { cell.ch });
+            feed.push_str(line.marks(col));
         }
         feed.push_str("\x1b[0m");
     }
@@ -2551,6 +2559,27 @@ pub(in crate::view::chat) mod recorded;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_selected_tab_and_a_question_beside_a_box_keep_their_accents() {
+        let mut screen = mdshared_term::Screen::new(60, 10, 0);
+        screen.feed("  One  \x1b[7m Re\u{301}sume\u{301} 漢字 \x1b[0m  Two".as_bytes());
+        assert_eq!(super::selected(&screen, 0), "Re\u{301}sume\u{301} 漢字");
+        let mut screen = mdshared_term::Screen::new(60, 10, 0);
+        let rows = [
+            "Which one? \u{301}",
+            "❯ 1. Cafe\u{301}       ┌──────────┐",
+            "  2. Other      │ preview  │",
+            "                └──────────┘",
+            "",
+            "Enter to select · ↑/↓ to navigate · Esc to cancel",
+        ];
+        screen.feed(rows.join("\r\n").as_bytes());
+        let view = super::question_view(&screen);
+        assert!(matches!(view, std::borrow::Cow::Owned(_)), "the box is found");
+        assert_eq!(view.row_text(1), "❯ 1. Cafe\u{301}");
+        assert_eq!(view.line(0), screen.line(0), "an accent on the row's last blank");
+    }
+
     #[test]
     fn the_row_under_marked_calls_is_read_with_the_key_in_either_case() {
         let will = Some("Esc will approve 1 blocked call".to_owned());
@@ -2639,5 +2668,22 @@ mod tests {
         assert_eq!(p.body, ["Bash command", "rm -rf build", "Remove the build folder"]);
         assert_eq!(p.menu.texts()[1], "Yes, and don't ask again for rm commands");
         assert_eq!((p.tell, p.menu.highlight()), (Some(2), Some(0)));
+    }
+
+    /// The selected tab is looked up in the cells by its place in the row's text, where each
+    /// accent is a character of its own.
+    #[test]
+    fn accents_in_a_tab_do_not_move_the_selected_one() {
+        let accents = "e\u{301}".repeat(12);
+        for row in [
+            format!("←  ☒ {accents}  \x1b[7m☐ Server\x1b[0m  ✔ Submit  →"),
+            format!("Ask  {accents} ✔   \x1b[7mServer\x1b[0m   Submit"),
+        ] {
+            let mut screen = super::Screen::new(80, 2, 0);
+            screen.feed(row.as_bytes());
+            let tabs = super::form_tabs(&screen, 0).expect("a form's tabs");
+            assert_eq!(tabs.questions, [(accents.clone(), true), ("Server".to_owned(), false)]);
+            assert_eq!(tabs.current, Some(1), "{row:?}");
+        }
     }
 }
