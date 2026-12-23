@@ -1691,7 +1691,7 @@ fn format_record(
             record["nativeEndpointId"] = json!(id);
         }
     }
-    if crate::news::is_news(message) {
+    if crate::news::tells_of_work(message) {
         // As Claude Code marks one: Switch's readers do not take it for the user's words.
         record["origin"] = json!({"kind": "task-notification"});
     }
@@ -2004,9 +2004,12 @@ fn read<R: Read + Seek>(
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let mut record = match serde_json::from_slice::<Value>(&line) {
+        let record = match serde_json::from_slice::<Value>(&line) {
             Ok(record) if record.is_object() => record,
-            Err(_) if torn(&line) => continue,
+            Err(_) if torn(&line) => {
+                work.extend(Record::torn(&line));
+                continue;
+            }
             _ => {
                 understood = false;
                 continue;
@@ -2038,7 +2041,10 @@ fn read<R: Read + Seek>(
                 serde_json::from_value(record["counts"].clone()).unwrap_or([n.min(u32::MAX as u64) as u32, 0, 0, 0]);
         }
         if record["type"] == OWN_TYPE && record["op"] == "work" {
-            let mut item: Record = serde_json::from_value(record["item"].take()).map_err(io::Error::other)?;
+            // One that cannot be read changes no message, but what became of its work is not known.
+            let item = &record["item"];
+            let mut item =
+                <Record as serde::Deserialize>::deserialize(item).unwrap_or_else(|_| Record::unreadable(item));
             if let Some(name) = &item.file {
                 item.archive = crate::tools::shells::archive::Archive::open(path, name).ok();
             }

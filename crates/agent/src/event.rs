@@ -150,6 +150,19 @@ pub enum End {
     Failed { kind: Failure, message: String },
 }
 
+impl End {
+    /// Whether the messages behind such a turn go back: they would meet the same failure. Not after
+    /// the limit of calls, as the user's next message starts the count over, nor after a fault
+    /// inside Switch, which ended that one turn.
+    pub fn gives_back(&self) -> bool {
+        match self {
+            End::Done | End::TurnLimit => false,
+            End::Stopped => true,
+            End::Failed { message, .. } => !message.starts_with(crate::panics::TURN),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
     /// The key was refused.

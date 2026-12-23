@@ -5,6 +5,7 @@
 
 use std::io;
 
+mod entry;
 mod native;
 pub use native::{
     bind_endpoints, finish_removals, queue_remove, read_at, read_unbound, removal_pending, remove_queued, save_at,
@@ -15,28 +16,29 @@ pub fn target(endpoint: &str) -> String {
     format!("Claude Switch native agent/{endpoint}")
 }
 
+/// Whether two of those names are one entry of the store: Windows does not look at their case.
+pub fn same_entry(a: &str, b: &str) -> bool {
+    entry::id(a) == entry::id(b)
+}
+
 /// Saves `key` for `endpoint`, replacing any key saved before.
 pub fn save(roots: &crate::Roots, endpoint: &str, key: &str) -> io::Result<()> {
     if key.is_empty() || key.contains(['\n', '\r', '\0']) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "The key is empty or has a line break."));
     }
     let _writing = writing(roots);
-    imp::save(roots, &target(endpoint), key)
+    entry::save(roots, &target(endpoint), key)
 }
 
 /// The saved key, or `None` when there is none.
 pub fn read(roots: &crate::Roots, endpoint: &str) -> io::Result<Option<String>> {
-    #[cfg(any(test, feature = "test-support"))]
-    if let Some(value) = testing::READS.lock().unwrap().get(endpoint) {
-        return value.clone().map(Some).ok_or_else(|| io::Error::other("Fixture read failed"));
-    }
-    imp::read(roots, &target(endpoint))
+    entry::read(roots, &target(endpoint))
 }
 
 /// Removes the saved key; nothing to remove is not an error.
 pub fn remove(roots: &crate::Roots, endpoint: &str) -> io::Result<()> {
     let _writing = writing(roots);
-    imp::remove(roots, &target(endpoint))
+    entry::remove(roots, &target(endpoint))
 }
 
 /// The most bytes kept in one entry: Windows takes at most 2560 in a credential.
@@ -47,9 +49,9 @@ const MAX_PIECES: usize = 16;
 static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// One change to the store at a time, in this process and among all of the user's: on Linux each
-/// change rewrites the whole file, a long value is several entries, and while two processes
-/// change Credential Manager at once, it shows everyone an older state for up to about a tenth of a
-/// second (measured on Windows 11), in which a saved key is missing or is the one before.
+/// change rewrites the whole file, a long value is several entries, and a write to Credential
+/// Manager beside another can be lost. Taking turns does not keep it from showing an older state
+/// for a moment: `entry` sees to that.
 struct Writing {
     _across: Option<across::Held>,
     _here: std::sync::MutexGuard<'static, ()>,
@@ -157,9 +159,9 @@ pub fn save_long(roots: &crate::Roots, name: &str, value: &str) -> io::Result<()
         _ => 1,
     };
     for (i, p) in pieces.iter().enumerate() {
-        imp::save(roots, &piece(name, Some(new_gen), i), std::str::from_utf8(p).unwrap_or_default())?;
+        entry::save(roots, &piece(name, Some(new_gen), i), std::str::from_utf8(p).unwrap_or_default())?;
     }
-    imp::save(roots, &count(name), &format!("{}@{new_gen}", pieces.len()))?;
+    entry::save(roots, &count(name), &format!("{}@{new_gen}", pieces.len()))?;
     // The old generation is no longer read; removing it is tidying, so a failure is not an error.
     let mut old: Vec<String> = (0..old_n).rev().map(|i| piece(name, old_gen, i)).collect();
     old.extend(left_over(roots, name, Some(new_gen), pieces.len()).unwrap_or_default());
@@ -172,7 +174,7 @@ pub fn save_long(roots: &crate::Roots, name: &str, value: &str) -> io::Result<()
 fn left_over(roots: &crate::Roots, name: &str, generation: Option<u8>, from: usize) -> io::Result<Vec<String>> {
     let mut found = Vec::new();
     for target in (from..MAX_PIECES).map(|i| piece(name, generation, i)) {
-        if imp::read(roots, &target)?.is_none() {
+        if entry::read(roots, &target)?.is_none() {
             break;
         }
         found.push(target);
@@ -183,29 +185,47 @@ fn left_over(roots: &crate::Roots, name: &str, generation: Option<u8>, from: usi
 
 /// How many pieces the current value has, and their generation.
 fn read_count(roots: &crate::Roots, name: &str) -> io::Result<(usize, Option<u8>)> {
-    let Some(text) = imp::read(roots, &count(name))? else { return Ok((0, None)) };
+    Ok(entry::read(roots, &count(name))?.map_or((0, None), |text| counted(&text)))
+}
+
+fn counted(text: &str) -> (usize, Option<u8>) {
     let text = text.trim();
     let (n, generation) = match text.split_once('@') {
         Some((n, g)) => (n, g.parse::<u8>().ok().filter(|g| *g <= 1)),
         None => (text, None),
     };
-    Ok((n.parse::<usize>().unwrap_or(0).min(MAX_PIECES), generation))
+    (n.parse::<usize>().unwrap_or(0).min(MAX_PIECES), generation)
 }
+
+/// How long a long value whose pieces do not fit its count is looked at again: another process is
+/// saving a new one just then, or Credential Manager still shows a part as it was (see `entry`).
+const COMES_WHOLE: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// A long value saved with [`save_long`]; `None` when there is none or a piece is missing.
 pub fn read_long(roots: &crate::Roots, name: &str) -> io::Result<Option<String>> {
-    let (n, generation) = read_count(roots, name)?;
-    if n == 0 {
-        return Ok(None);
-    }
-    let mut out = String::new();
-    for i in 0..n {
-        match imp::read(roots, &piece(name, generation, i))? {
-            Some(p) => out.push_str(&p),
-            None => return Ok(None),
+    let until = std::time::Instant::now() + COMES_WHOLE;
+    loop {
+        let Some(count) = entry::read_dated(roots, &count(name))? else { return Ok(None) };
+        let (n, generation) = counted(&count.value);
+        if n == 0 {
+            return Ok(None);
         }
+        let mut whole = Some(String::new());
+        for i in 0..n {
+            // The count is written last: a piece dated after it is a later value's.
+            let piece = entry::read_dated(roots, &piece(name, generation, i))?
+                .filter(|piece| piece.written.zip(count.written).is_none_or(|(piece, count)| piece <= count));
+            whole = whole.zip(piece).map(|(whole, piece)| whole + &piece.value);
+        }
+        if whole.is_some() || std::time::Instant::now() >= until {
+            return Ok(whole);
+        }
+        #[cfg(test)]
+        if let Some(meanwhile) = tests::BEFORE_ANOTHER_LOOK.take() {
+            meanwhile();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
     }
-    Ok(Some(out))
 }
 
 /// Removes a long value and its pieces; nothing to remove is not an error.
@@ -238,8 +258,22 @@ mod file {
         roots.config_file().with_file_name("native-agent-keys.json")
     }
 
-    fn load(roots: &crate::Roots) -> BTreeMap<String, String> {
-        crate::util::read_json(&file(roots)).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+    /// Only a missing file is an empty store: a change writes the whole file, over every key in
+    /// one that could not be read. (What does not parse may be a key, so it is not quoted.)
+    fn load(roots: &crate::Roots) -> io::Result<BTreeMap<String, String>> {
+        let path = file(roots);
+        let why = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(keys) => return Ok(keys),
+                Err(e) => format!("it is damaged at line {}", e.line()),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Err(e) => e.to_string(),
+        };
+        let path = path.display();
+        Err(io::Error::other(format!(
+            "The file with the saved keys could not be read: {why}. Repair {path} or move it away, then try again."
+        )))
     }
 
     fn store(roots: &crate::Roots, keys: &BTreeMap<String, String>) -> io::Result<()> {
@@ -248,17 +282,17 @@ mod file {
     }
 
     pub fn save(roots: &crate::Roots, target: &str, key: &str) -> io::Result<()> {
-        let mut keys = load(roots);
+        let mut keys = load(roots)?;
         keys.insert(target.to_owned(), key.to_owned());
         store(roots, &keys)
     }
 
     pub fn read(roots: &crate::Roots, target: &str) -> io::Result<Option<String>> {
-        Ok(load(roots).remove(target))
+        Ok(load(roots)?.remove(target))
     }
 
     pub fn remove(roots: &crate::Roots, target: &str) -> io::Result<()> {
-        let mut keys = load(roots);
+        let mut keys = load(roots)?;
         if keys.remove(target).is_some() {
             store(roots, &keys)?;
         }
@@ -391,15 +425,23 @@ mod imp {
         }
     }
 
-    pub fn read(_roots: &crate::Roots, target: &str) -> io::Result<Option<String>> {
+    pub fn read(_roots: &crate::Roots, target: &str) -> io::Result<Option<super::entry::Shown>> {
         credential(&wide(target), |cred| {
+            let date = cred.LastWritten;
+            let written = Some((u64::from(date.dwHighDateTime) << 32) | u64::from(date.dwLowDateTime));
             if cred.CredentialBlobSize == 0 {
-                return String::new();
+                return super::entry::Shown { value: String::new(), written };
             }
             // SAFETY: CredReadW returned this blob and its size; it lives for the callback.
             let bytes = unsafe { std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize) };
-            String::from_utf8_lossy(bytes).into_owned()
+            super::entry::Shown { value: String::from_utf8_lossy(bytes).into_owned(), written }
         })
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// The next removals delete the entry and then say it is still there.
+        pub(super) static FAIL_REMOVAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     pub fn remove(_roots: &crate::Roots, target: &str) -> io::Result<()> {
@@ -409,6 +451,10 @@ mod imp {
             if CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) == 0 && GetLastError() != ERROR_NOT_FOUND {
                 return Err(io::Error::last_os_error());
             }
+        }
+        #[cfg(test)]
+        if FAIL_REMOVAL.with(std::cell::Cell::get) {
+            return confirm_removal(|| Ok(true), std::time::Duration::ZERO);
         }
         // The same target and generic type identify one credential. Confirm absence before
         // clearing the caller's pending removal, without reading the credential blob.
@@ -445,6 +491,8 @@ pub mod testing {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use super::entry::fixture;
+
     /// The keys a test saves, under names of this guard's own.
     pub struct Keys {
         roots: crate::Roots,
@@ -452,9 +500,22 @@ pub mod testing {
         made: Mutex<BTreeSet<String>>,
     }
 
-    // Scoped to the guard's unique target, including reads by Settings workers.
-    pub(super) static READS: Mutex<std::collections::BTreeMap<String, Option<String>>> =
-        Mutex::new(std::collections::BTreeMap::new());
+    /// The store reads an entry wrongly for as long as this is kept ([`Keys::unreliable_reads`]).
+    #[must_use]
+    pub struct Unreliable(String);
+
+    impl Unreliable {
+        /// How often the entry was read wrongly: whether a test met what it is about.
+        pub fn reads(&self) -> usize {
+            fixture::reads(&self.0)
+        }
+    }
+
+    impl Drop for Unreliable {
+        fn drop(&mut self) {
+            fixture::end(&self.0);
+        }
+    }
 
     static MADE: AtomicU64 = AtomicU64::new(0);
 
@@ -475,13 +536,22 @@ pub mod testing {
             name
         }
 
-        /// Keep returning the current record or a read error while a replacement is written.
-        pub fn during_unreliable_reads(&self, short: &str, stale: bool, save: impl FnOnce()) {
-            let name = self.endpoint(short);
-            let value = stale.then(|| self.read(short).unwrap().unwrap());
-            READS.lock().unwrap().insert(name.clone(), value);
-            save();
-            READS.lock().unwrap().remove(&name);
+        /// `stale`: the store goes on showing the present record after another was saved, as
+        /// Credential Manager does for a moment. Else every read of it fails. Holds for this
+        /// guard's name alone, also for reads by other threads.
+        pub fn unreliable_reads(&self, short: &str, stale: bool) -> Unreliable {
+            self.shown_wrongly(short, stale.then(|| self.read(short).unwrap().unwrap()))
+        }
+
+        /// The store shows `value`, as one written before anything the test saved.
+        pub fn shows(&self, short: &str, value: &str) -> Unreliable {
+            self.shown_wrongly(short, Some(value.to_owned()))
+        }
+
+        fn shown_wrongly(&self, short: &str, value: Option<String>) -> Unreliable {
+            let target = super::target(&self.endpoint(short));
+            fixture::begin(&target, value);
+            Unreliable(target)
         }
 
         pub fn save_at(&self, short: &str, origin: Option<&str>, key: &str) -> io::Result<()> {
@@ -521,7 +591,6 @@ pub mod testing {
         fn drop(&mut self) {
             let made = std::mem::take(&mut *self.made.lock().unwrap_or_else(|e| e.into_inner()));
             for name in made {
-                READS.lock().unwrap().remove(&name);
                 // Whether or not a removal of it waited: the entry is gone.
                 let _ = super::queue_remove(&self.roots, &name);
                 let _ = super::remove_queued(&self.roots, &name);
@@ -533,6 +602,12 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
+    thread_local! {
+        /// What another process does before a long value is looked at again.
+        pub(super) static BEFORE_ANOTHER_LOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn a_key_is_saved_read_and_removed_in_a_file_only_its_owner_reads() {
@@ -550,6 +625,35 @@ mod tests {
         assert_eq!(super::read(&roots, "Claude").unwrap(), None);
         assert_eq!(super::read(&roots, "GPT").unwrap().as_deref(), Some("sk-two"));
         assert!(!std::fs::read_to_string(roots.config_file()).unwrap_or_default().contains("sk-"));
+    }
+
+    /// Damaged or unreadable, it still holds the other keys: a save or a removal leaves it alone
+    /// and says why, without quoting it.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_key_file_that_cannot_be_read_is_not_written_over() {
+        let t = crate::util::testing::TempDir::new("native-keys-damaged");
+        let roots = t.roots();
+        super::save(&roots, "Claude", "sk-one").unwrap();
+        let file = roots.config_file().with_file_name("native-agent-keys.json");
+        let whole = std::fs::read_to_string(&file).unwrap();
+        for damaged in [&whole[..whole.len() - 1], r#"["sk-one"]"#, r#""sk-one""#, ""] {
+            std::fs::write(&file, damaged).unwrap();
+            for result in [super::save(&roots, "GPT", "sk-two"), super::remove(&roots, "Claude")] {
+                let why = result.unwrap_err().to_string();
+                assert!(why.contains("native-agent-keys.json") && !why.contains("sk-"), "{why}");
+            }
+            assert!(super::read(&roots, "Claude").is_err(), "nor is there no key");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), damaged);
+        }
+        // Not even readable: a folder in its place.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(super::save(&roots, "GPT", "sk-two").unwrap_err().to_string().contains("could not be read"));
+        std::fs::remove_dir(&file).unwrap();
+        // Moved away: a new store.
+        super::save(&roots, "GPT", "sk-two").unwrap();
+        assert_eq!(super::read(&roots, "GPT").unwrap().as_deref(), Some("sk-two"));
     }
 
     /// The runner has Credential Manager: a real save, read and remove under a test's name.
@@ -669,7 +773,21 @@ mod tests {
         // another can be lost in Credential Manager.
         let plant = |target: &str, value: &str| {
             let _writing = super::writing(&roots);
-            super::imp::save(&roots, target, value).unwrap();
+            super::entry::save(&roots, target, value).unwrap();
+        };
+        // The store itself no longer has it, whatever this process remembers. Credential Manager
+        // may show it once more for a moment.
+        let gone = |target: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                if super::entry::shown(&roots, target).unwrap().is_none() {
+                    return true;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
         };
         let long: String = (0..5000).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
         super::save_long(&roots, &name, &long).unwrap();
@@ -678,7 +796,7 @@ mod tests {
         assert_eq!(super::read_long(&roots, &name).unwrap().as_deref(), Some("short"));
         for g in [None, Some(0), Some(1)] {
             for i in 1..4 {
-                assert_eq!(super::imp::read(&roots, &super::piece(&name, g, i)).unwrap(), None, "the old pieces go");
+                assert!(gone(&super::piece(&name, g, i)), "the old pieces go");
             }
         }
         // A value kept before generations is still read, and replaced by a generation.
@@ -688,13 +806,13 @@ mod tests {
         assert_eq!(super::read_long(&roots, &name).unwrap().as_deref(), Some("legacy"));
         super::save_long(&roots, &name, "new").unwrap();
         assert_eq!(super::read_long(&roots, &name).unwrap().as_deref(), Some("new"));
-        assert_eq!(super::imp::read(&roots, &super::piece(&name, None, 0)).unwrap(), None);
+        assert!(gone(&super::piece(&name, None, 0)));
         // A save that stopped after its pieces but before the count leaves the old value whole.
         plant(&super::piece(&name, Some(0), 0), "half");
         assert_eq!(super::read_long(&roots, &name).unwrap().as_deref(), Some("new"));
         super::remove_long(&roots, &name).unwrap();
         assert_eq!(super::read_long(&roots, &name).unwrap(), None);
-        assert_eq!(super::imp::read(&roots, &super::piece(&name, Some(0), 0)).unwrap(), None);
+        assert!(gone(&super::piece(&name, Some(0), 0)));
         assert!(super::save_long(&roots, &name, "é").is_err());
         // A removal that stopped after the count and the last piece is finished by the next one.
         for _ in 0..2 {
@@ -707,11 +825,152 @@ mod tests {
             }
             super::remove_long(&roots, &name).unwrap();
             for i in 0..n {
-                assert_eq!(super::imp::read(&roots, &super::piece(&name, g, i)).unwrap(), None, "piece {i}");
+                assert!(gone(&super::piece(&name, g, i)), "piece {i}");
             }
             // The next save is of the other generation.
             plant(&super::count(&name), "0@1");
         }
+    }
+
+    /// Another process is half way through a save: its value is read whole once it is done, and
+    /// never a part of each.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_long_value_that_is_being_replaced_is_looked_at_again() {
+        let t = crate::util::testing::TempDir::new("native-long-half");
+        let roots = t.roots();
+        let keys = super::testing::Keys::new(&roots);
+        let name = keys.endpoint("long");
+        let (one, two) = ("1".repeat(4500), "2".repeat(4500));
+        keys.save_long("long", &one).unwrap();
+        let (n, g) = super::read_count(&roots, &name).unwrap();
+        assert_eq!(n, 3);
+        let plant = {
+            let (roots, name, two) = (roots.clone(), name.clone(), two.clone());
+            move |pieces: std::ops::Range<usize>| {
+                let _writing = super::writing(&roots);
+                for i in pieces {
+                    let part = &two[i * super::PIECE..two.len().min((i + 1) * super::PIECE)];
+                    super::entry::save(&roots, &super::piece(&name, g, i), part).unwrap();
+                }
+                super::entry::save(&roots, &super::count(&name), &format!("3@{}", g.unwrap())).unwrap();
+            }
+        };
+        let remove = |i: usize| {
+            let _writing = super::writing(&roots);
+            super::native::remove_entries(&roots, &[super::piece(&name, g, i)]).unwrap();
+        };
+        // A piece is missing for the moment.
+        remove(1);
+        BEFORE_ANOTHER_LOOK.set(Some(Box::new({
+            let plant = plant.clone();
+            move || plant(0..3)
+        })));
+        assert!(super::read_long(&roots, &name).unwrap().as_deref() == Some(two.as_str()));
+        // Or the first piece is the next value's already, which only Windows' dates tell.
+        #[cfg(windows)]
+        {
+            let _writing = super::writing(&roots);
+            super::entry::save(&roots, &super::piece(&name, g, 0), &one[..super::PIECE]).unwrap();
+            drop(_writing);
+            BEFORE_ANOTHER_LOOK.set(Some(Box::new(move || plant(0..3))));
+            assert!(super::read_long(&roots, &name).unwrap().as_deref() == Some(two.as_str()));
+        }
+        // It stays like that: there is no value, rather than half of one.
+        remove(2);
+        assert!(super::read_long(&roots, &name).unwrap().is_none());
+    }
+
+    /// Two windows renew one ChatGPT sign-in, one after the other and both at once: each always
+    /// reads one of the saved values whole, and soon the last one, also from the other process.
+    /// (Its count alternates between two values, so the other's is one this process had itself.)
+    /// The test starts itself again as the second process.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn two_processes_renewing_one_sign_in_keep_one_whole() {
+        use std::io::{BufRead as _, Write as _};
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+        const SHARED: [&str; 3] = ["CS_TEST_SIGN_IN_HOME", "CS_TEST_SIGN_IN_APPDATA", "CS_TEST_SIGN_IN_NAME"];
+
+        let sign_in = |tag: &str| format!("{tag:>8}").repeat(600);
+        // The sign-in's tag; anything else than one value whole fails.
+        let whole = |roots: &crate::Roots, name: &str| {
+            let value = super::read_long(roots, name).unwrap().expect("the sign-in is lost");
+            let tag = value[..8].trim().to_owned();
+            assert!(value == sign_in(&tag), "the sign-in is mixed, beginning with {tag}");
+            tag
+        };
+        let whole_for_a_while = |roots: &crate::Roots, name: &str| {
+            let until = Instant::now() + Duration::from_millis(400);
+            while Instant::now() < until {
+                whole(roots, name);
+            }
+        };
+
+        if let [Some(home), Some(appdata), Some(name)] = SHARED.map(std::env::var_os) {
+            let roots = crate::Roots { home: home.into(), appdata: appdata.into() };
+            let name = name.into_string().unwrap();
+            println!("\nREADY");
+            for ask in std::io::stdin().lines().map(Result::unwrap) {
+                if let Some(tag) = ask.strip_prefix("save and read ") {
+                    super::save_long(&roots, &name, &sign_in(tag)).unwrap();
+                    whole_for_a_while(&roots, &name);
+                } else if let Some(tag) = ask.strip_prefix("save ") {
+                    super::save_long(&roots, &name, &sign_in(tag)).unwrap();
+                }
+                println!("\nHAS {}", whole(&roots, &name));
+            }
+            return;
+        }
+        let t = crate::util::testing::TempDir::new("native-sign-in-processes");
+        let roots = t.roots();
+        let keys = super::testing::Keys::new(&roots);
+        let name = keys.endpoint("sign-in");
+        let mut other = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "secret::tests::two_processes_renewing_one_sign_in_keep_one_whole", "--nocapture"])
+            .envs(SHARED.iter().zip([roots.home.as_os_str(), roots.appdata.as_os_str(), name.as_ref()]))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut asks = other.stdin.take().unwrap();
+        let mut said = std::io::BufReader::new(other.stdout.take().unwrap()).lines().map(Result::unwrap);
+        assert!(said.any(|line| line == "READY"), "the other process started");
+
+        let mut ask = |what: &str| {
+            writeln!(asks, "{what}").unwrap();
+        };
+        let mut has = || said.find_map(|line| line.strip_prefix("HAS ").map(str::to_owned)).expect("it answers");
+
+        for round in 0..3 {
+            let (ours, theirs) = (format!("a{round}"), format!("b{round}"));
+            keys.save_long("sign-in", &sign_in(&ours)).unwrap();
+            assert_eq!(whole(&roots, &name), ours);
+            ask(&format!("save {theirs}"));
+            assert_eq!(has(), theirs);
+            // Seen at once, not only when this process's own save is long past.
+            let until = Instant::now() + Duration::from_millis(500);
+            while whole(&roots, &name) != theirs {
+                assert!(Instant::now() < until, "the other process's sign-in is the newer one");
+            }
+        }
+        for round in 0..6 {
+            ask(&format!("save and read d{round}"));
+            keys.save_long("sign-in", &sign_in(&format!("c{round}"))).unwrap();
+            whole_for_a_while(&roots, &name);
+            has();
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                ask("which");
+                if has() == whole(&roots, &name) {
+                    break;
+                }
+                assert!(Instant::now() < until, "both have the same sign-in in the end");
+            }
+        }
+        drop(asks);
+        assert!(other.wait().unwrap().success());
     }
 
     #[test]

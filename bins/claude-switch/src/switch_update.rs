@@ -617,6 +617,8 @@ impl AppState {
             "A Codex tab is still starting."
         } else if self.opencode.job_pending() {
             "OpenCode is still being checked."
+        } else if self.native_page.saves_key() {
+            "An API key is still being saved."
         } else if self.mcp_servers.changing() {
             "An MCP server is still being changed."
         } else if self.duplicates.changing() {
