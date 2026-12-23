@@ -162,7 +162,9 @@ fn paths_in_a_native_tab_are_links_under_the_same_rules_as_a_claude_chat() {
         tab.click(group);
         let row = tab.pane.ui.test_edit_card_rect().unwrap();
         tab.click(row);
-        let link = tab.pane.ui.test_link_point(&made).expect("the output's folder");
+        // A worker finds each row's links: the answer's can be there before this one's.
+        tab.until("the output's folder", |p| p.ui.test_link_point(&made).is_some());
+        let link = tab.pane.ui.test_link_point(&made).unwrap();
         assert_eq!(tab.pane.cursor(link.0, link.1), mdshared_ui::cursor::Cursor::Hand);
 
         // A click on a Markdown file shows it here, as in a Claude chat; Escape closes it.
