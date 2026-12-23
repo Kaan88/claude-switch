@@ -33,15 +33,6 @@ impl Sum {
         Sum { len: bytes.len() as u64, hash }
     }
 
-    /// The file's sum; `None` when there is no file. One that cannot be read is an error, not "no file".
-    fn of(path: &Path) -> std::io::Result<Option<Sum>> {
-        match std::fs::read(path) {
-            Ok(bytes) => Ok(Some(Sum::of_bytes(&bytes))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-
     fn to_json(s: Option<Sum>) -> Value {
         s.map_or(Value::Null, |s| json!([s.len, format!("{:016x}", s.hash)]))
     }
@@ -163,6 +154,9 @@ pub struct Staged {
     /// The prompt undone to: it and everything after it are hidden.
     pub message_id: String,
     pub files: Vec<StagedFile>,
+    /// Read from a plan that was not saved again after its files were put back: what happened to
+    /// each is not known.
+    unfinished: bool,
 }
 
 pub struct Undo {
@@ -171,7 +165,7 @@ pub struct Undo {
     pub(crate) edits: Mutex<()>,
     /// Tests: runs before each file is put back, and before and after a tool writes one.
     #[cfg(test)]
-    meanwhile: Mutex<Option<Meanwhile>>,
+    pub(crate) meanwhile: Mutex<Option<Meanwhile>>,
 }
 
 #[cfg(test)]
@@ -305,7 +299,8 @@ impl Undo {
                     })
                 })
                 .collect();
-            state.staged = Some(Staged { message_id: message_id.to_owned(), files });
+            let unfinished = v["unfinished"].as_bool().unwrap_or(false);
+            state.staged = Some(Staged { message_id: message_id.to_owned(), files, unfinished });
         }
         state.next_blob = std::fs::read_dir(dir.join("blobs"))
             .into_iter()
@@ -362,11 +357,17 @@ impl Undo {
     }
 
     fn keep(&self, state: &mut State, bytes: &[u8]) -> Result<String, String> {
-        let name = state.next_blob.to_string();
-        state.next_blob += 1;
         std::fs::create_dir_all(self.dir.join("blobs")).map_err(io)?;
-        std::fs::write(self.blob_path(&name), bytes).map_err(io)?;
-        Ok(name)
+        loop {
+            let name = state.next_blob.to_string();
+            state.next_blob += 1;
+            // Never over a copy that is there: the folder may not have been listed whole.
+            match std::fs::File::create_new(self.blob_path(&name)) {
+                Ok(mut f) => return f.write_all(bytes).map(|()| name).map_err(io),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(io(e)),
+            }
+        }
     }
 
     fn log(&self, record: &Value) -> Result<(), String> {
@@ -384,13 +385,15 @@ impl Undo {
         #[cfg(test)]
         self.run_meanwhile(path);
         let mut state = self.state.lock().unwrap();
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => Some(bytes),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        let place = Place::of(path);
+        let bytes = match there(path, &place) {
+            Ok(There::File(bytes)) => Some(bytes),
+            Ok(There::Nothing) => None,
+            Ok(There::Other) => return Err(format!("Undo could not keep {}: not a regular file.", path.display())),
             Err(e) => return Err(format!("Undo could not read {} to keep it: {e}", path.display())),
         };
         let after = bytes.as_deref().map(Sum::of_bytes);
-        let file = leads(path);
+        let file = place.leads;
         if let Some(entry) = state.entries.iter_mut().find(|e| e.anchor == anchor && e.file() == file) {
             if !entry.intervening_edit && entry.after != after {
                 self.log(&json!({
@@ -403,6 +406,8 @@ impl Undo {
         }
         let before = match &bytes {
             Some(bytes) => Before::Blob(self.keep(&mut state, bytes)?),
+            // A link that leads nowhere, which the write replaces.
+            None if place.link.is_some() => Before::Unknown,
             None => Before::Absent,
         };
         let entry = Entry {
@@ -472,17 +477,13 @@ impl Undo {
                     plan.push((kept(path, true), None));
                     continue;
                 }
-                // Through a link that was changed since: another file, which no turn wrote.
-                if leads(&path) != touched[0].file {
-                    plan.push((kept(path, false), None));
-                    continue;
-                }
                 let (first, last) = (&touched[0], &touched[touched.len() - 1]);
-                let now = match std::fs::read(&path) {
-                    Ok(b) => Some(b),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                    // Locked or unreadable: not "no file", so left alone.
-                    Err(_) => {
+                let now = match there(&path, &Place::plain(first.file.clone())) {
+                    Ok(There::File(bytes)) => Some(bytes),
+                    Ok(There::Nothing) => None,
+                    // Another file, which no turn wrote, or one that cannot be read: not "no file",
+                    // so left alone.
+                    Ok(There::Other) | Err(_) => {
                         plan.push((kept(path, false), None));
                         continue;
                     }
@@ -538,29 +539,32 @@ impl Undo {
                 ));
             }
         }
-        let mut staged =
-            Staged { message_id: message_id.to_owned(), files: plan.iter().map(|(f, _)| f.clone()).collect() };
+        let mut staged = Staged {
+            message_id: message_id.to_owned(),
+            files: plan.iter().map(|(f, _)| f.clone()).collect(),
+            unfinished: plan.iter().any(|(_, change)| change.is_some()),
+        };
         self.save_staged(Some(&staged))?;
+        let changes = std::mem::take(&mut staged.unfinished);
         let mut unused = Vec::new();
-        let mut failed = false;
         for (i, (f, target)) in plan.iter().enumerate() {
             let Some((now, target)) = target else { continue };
             #[cfg(test)]
             self.run_meanwhile(&f.path);
             let bytes = (f.change != FileChange::Removed).then_some(target.as_slice());
-            if !matches!(put(&f.path, *now, bytes), Ok(true)) {
+            let place = Place::plain(f.leads.clone().unwrap_or_default());
+            if !matches!(put(&f.path, &place, *now, bytes), Ok(true)) {
                 // Not put back, or changed since the plan was made: Redo has nothing to do.
                 let file = &mut staged.files[i];
                 unused.extend(file.redo.take());
                 file.change = FileChange::Kept;
                 file.left = None;
                 file.leads = None;
-                failed = true;
             }
         }
         // Files were changed, so the undo stands also when this save fails. The plan saved first is
         // then still right for Redo, with the copies it names: it keeps a file that is not as it says.
-        if failed && self.save_staged(Some(&staged)).is_ok() {
+        if changes && self.save_staged(Some(&staged)).is_ok() {
             for name in unused {
                 let _ = std::fs::remove_file(self.blob_path(&name));
             }
@@ -604,7 +608,8 @@ impl Undo {
                 })
             })
             .collect();
-        crate::tools::write_atomic(&path, json!({"message_id": s.message_id, "files": files}).to_string().as_bytes())
+        let plan = json!({"message_id": s.message_id, "files": files, "unfinished": s.unfinished});
+        crate::tools::write_atomic(&path, plan.to_string().as_bytes())
     }
 
     /// Redo: the conversation shows again and, with `restore_files`, each file the undo changed
@@ -630,18 +635,27 @@ impl Undo {
                         continue;
                     }
                 };
-                let here = f.leads.as_ref().is_none_or(|l| *l == leads(&f.path));
-                if here && is_still(&f.path, bytes.as_deref().map(Sum::of_bytes)) {
+                let place = Place::plain(f.leads.clone().unwrap_or_else(|| leads(&f.path)));
+                let now = match there(&f.path, &place) {
+                    Ok(now) => now,
+                    Err(e) => {
+                        failed.get_or_insert(format!("Redo could not read {}: {e}", f.path.display()));
+                        continue;
+                    }
+                };
+                if now.is(bytes.as_deref().map(Sum::of_bytes)) {
                     // Done by a Redo that stopped part way.
                     continue;
                 }
-                if !here || !is_still(&f.path, f.left) {
+                // Gone in an undo whose end was not saved: perhaps the user removed it.
+                let unclear = staged.unfinished && now == There::Nothing;
+                if unclear || !now.is(f.left) {
                     kept.push(f.path.clone());
                     continue;
                 }
                 #[cfg(test)]
                 self.run_meanwhile(&f.path);
-                match put(&f.path, f.left, bytes.as_deref()) {
+                match put(&f.path, &place, f.left, bytes.as_deref()) {
                     Ok(true) => {}
                     Ok(false) => kept.push(f.path.clone()),
                     Err(e) => {
@@ -719,14 +733,11 @@ fn prune_blobs(dir: &Path, state: &State) {
     }
 }
 
-/// Where `path` leads now, to compare: its folder as the system resolves it, as far as it exists,
-/// and without regard to case on Windows and macOS, whose file systems mostly ignore it.
+/// Where `path` leads now, to compare: its folder as the system resolves it, also one that is not
+/// made yet, and without regard to case on Windows and macOS, whose file systems mostly ignore it.
 fn leads(path: &Path) -> String {
-    let real = path.ancestors().skip(1).find_map(|folder| {
-        let rest = path.strip_prefix(folder).ok()?;
-        Some(std::fs::canonicalize(folder).ok()?.join(rest))
-    });
-    folded(real.as_deref().unwrap_or(path))
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return folded(path) };
+    folded(&crate::path_policy::resolve_path(Path::new(""), folder).join(name))
 }
 
 fn folded(path: &Path) -> String {
@@ -734,17 +745,63 @@ fn folded(path: &Path) -> String {
     if cfg!(any(windows, target_os = "macos")) { path.to_lowercase() } else { path.into_owned() }
 }
 
-/// Whether the file is as `expected`. One that cannot be read may hold a change, so it is not.
-fn is_still(path: &Path, expected: Option<Sum>) -> bool {
-    Sum::of(path).is_ok_and(|now| now == expected)
+/// Which file a path names: where it leads, and, for a link, what the link says.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Place {
+    leads: String,
+    link: Option<PathBuf>,
+}
+
+impl Place {
+    pub(crate) fn of(path: &Path) -> Place {
+        Place { leads: leads(path), link: std::fs::read_link(path).ok() }
+    }
+
+    /// A file, or nothing, that is no link itself.
+    fn plain(leads: String) -> Place {
+        Place { leads, link: None }
+    }
+}
+
+/// What is at a path.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum There {
+    Nothing,
+    File(Vec<u8>),
+    /// No longer the same place, or no regular file.
+    Other,
+}
+
+impl There {
+    fn is(&self, expected: Option<Sum>) -> bool {
+        match self {
+            There::Nothing => expected.is_none(),
+            There::File(bytes) => expected == Some(Sum::of_bytes(bytes)),
+            There::Other => false,
+        }
+    }
+}
+
+/// What is at `path` now, when it still names `place`. The check to make just before a file is
+/// replaced or removed. One that cannot be read is an error, not "no file".
+pub(crate) fn there(path: &Path, place: &Place) -> std::io::Result<There> {
+    if Place::of(path) != *place {
+        return Ok(There::Other);
+    }
+    let meta = if place.link.is_some() { std::fs::metadata(path) } else { std::fs::symlink_metadata(path) };
+    match meta.and_then(|m| if m.is_file() { std::fs::read(path).map(There::File) } else { Ok(There::Other) }) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(There::Nothing),
+        there => there,
+    }
 }
 
 /// Writes `bytes` to `path`, or removes it for `None`. `false`: the file is no longer as `expected`,
 /// and is left as it is.
-fn put(path: &Path, expected: Option<Sum>, bytes: Option<&[u8]>) -> Result<bool, String> {
+fn put(path: &Path, place: &Place, expected: Option<Sum>, bytes: Option<&[u8]>) -> Result<bool, String> {
+    let still = || there(path, place).map(|now| now.is(expected));
     match bytes {
-        Some(b) => crate::tools::write_atomic_if(path, b, || Ok(Sum::of(path)? == expected)),
-        None if !is_still(path, expected) => Ok(false),
+        Some(b) => crate::tools::write_atomic_if(path, b, still),
+        None if !still().map_err(|e| format!("Undo could not read {}: {e}", path.display()))? => Ok(false),
         None => match std::fs::remove_file(path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 Err(format!("Undo could not remove {}: {e}", path.display()))
@@ -916,9 +973,12 @@ mod tests {
         std::fs::write(&f, "mine").unwrap();
         // Others may replace or remove the file (FILE_SHARE_DELETE), not read it.
         let held = std::fs::OpenOptions::new().read(true).share_mode(4).open(&f).unwrap();
-        let kept = undo.redo(true);
+        let redone = undo.redo(true);
         drop(held);
-        assert_eq!(kept.unwrap(), std::slice::from_ref(&f));
+        redone.unwrap_err();
+        assert_eq!(read(&f).as_deref(), Some("mine"));
+        assert_eq!(std::fs::read_dir(dir.path().join("u").join("blobs")).unwrap().count(), 1, "its copy stays");
+        assert_eq!(undo.redo(true).unwrap(), std::slice::from_ref(&f), "tried again");
         assert_eq!(read(&f).as_deref(), Some("mine"));
     }
 
@@ -1242,5 +1302,223 @@ mod tests {
         undo.commit(&["Z".into()]).unwrap();
         assert_eq!(std::fs::read(u.join("log.jsonl")).unwrap(), log);
         assert!(u.join("blobs").join("0").exists());
+    }
+
+    /// A symbolic link to a file. `false`: Windows does not let the test make one.
+    fn file_link(at: &Path, target: &Path) -> bool {
+        #[cfg(windows)]
+        return std::os::windows::fs::symlink_file(target, at).is_ok();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, at).is_ok()
+    }
+
+    fn is_link(path: &Path) -> bool {
+        std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+    }
+
+    /// A tool context in which `user` acts once, just before a tool writes.
+    fn tools_and(dir: &Path, user: impl FnOnce() + Send + 'static) -> crate::tools::Context {
+        let cx = tools(dir, 0);
+        let mut user = Some(user);
+        let hook = move |_: &Path| user.take().into_iter().for_each(|user| user());
+        *cx.undo.as_ref().unwrap().meanwhile.lock().unwrap() = Some(Box::new(hook));
+        cx
+    }
+
+    #[test]
+    fn a_folder_link_that_changes_while_files_are_put_back_is_kept() {
+        for redo in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (a, b, l) = (dir.path().join("A"), dir.path().join("B"), dir.path().join("L"));
+            std::fs::create_dir(&a).unwrap();
+            std::fs::create_dir(&b).unwrap();
+            link(&l, &a);
+            let f = l.join("f.txt");
+            std::fs::write(&f, "old").unwrap();
+            let undo = Undo::open(dir.path().join("u"));
+            agent(&undo, "A", &f, "new");
+            if redo {
+                undo.stage("A", &["A".into()], true).unwrap();
+            }
+            let same = if redo { "old" } else { "new" };
+            std::fs::write(b.join("f.txt"), same).unwrap();
+            let to = b.clone();
+            *undo.meanwhile.lock().unwrap() = Some(Box::new(move |_| {
+                unlink(&l);
+                link(&l, &to);
+            }));
+            if redo {
+                assert_eq!(undo.redo(true).unwrap(), std::slice::from_ref(&f));
+            } else {
+                assert_eq!(undo.stage("A", &["A".into()], true).unwrap().files[0].change, FileChange::Kept);
+            }
+            assert_eq!(read(&b.join("f.txt")).as_deref(), Some(same), "redo: {redo}");
+        }
+    }
+
+    #[test]
+    fn a_folder_link_that_changes_while_a_tool_writes_is_not_followed() {
+        for edit in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (a, b, l) = (dir.path().join("A"), dir.path().join("B"), dir.path().join("L"));
+            for folder in [&a, &b] {
+                std::fs::create_dir(folder).unwrap();
+                std::fs::write(folder.join("f.txt"), "text").unwrap();
+            }
+            link(&l, &a);
+            let (at, to) = (l.clone(), b.clone());
+            let cx = tools_and(dir.path(), move || {
+                unlink(&at);
+                link(&at, &to);
+            });
+            cx.note_read(&l.join("f.txt"));
+            let why = call(&cx, edit, &l.join("f.txt"), "text", "agent").unwrap_err();
+            assert!(why.contains("changed since it was read"), "{why}");
+            assert_eq!(read(&b.join("f.txt")).as_deref(), Some("text"), "edit: {edit}");
+        }
+    }
+
+    #[test]
+    fn a_file_the_user_replaced_with_a_link_is_kept() {
+        for meanwhile in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (f, other) = (dir.path().join("f.txt"), dir.path().join("other.txt"));
+            std::fs::write(&other, "made").unwrap();
+            if !file_link(&f, &other) {
+                return;
+            }
+            std::fs::remove_file(&f).unwrap();
+            let undo = Undo::open(dir.path().join("u"));
+            agent(&undo, "A", &f, "made");
+            let at = f.clone();
+            let user = move || {
+                std::fs::remove_file(&at).unwrap();
+                assert!(file_link(&at, &other));
+            };
+            if meanwhile {
+                *undo.meanwhile.lock().unwrap() = Some(Box::new(move |_| user()));
+            } else {
+                user();
+            }
+            assert_eq!(undo.stage("A", &["A".into()], true).unwrap().files[0].change, FileChange::Kept);
+            assert!(is_link(&f), "meanwhile: {meanwhile}");
+        }
+    }
+
+    #[test]
+    fn redo_keeps_a_link_that_leads_nowhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("f.txt");
+        let undo = Undo::open(dir.path().join("u"));
+        agent(&undo, "A", &f, "made");
+        undo.stage("A", &["A".into()], true).unwrap();
+        if !file_link(&f, &dir.path().join("nowhere")) {
+            return;
+        }
+        assert_eq!(undo.redo(true).unwrap(), std::slice::from_ref(&f));
+        assert!(is_link(&f));
+    }
+
+    #[test]
+    fn a_file_replaced_with_a_link_while_a_tool_writes_is_kept() {
+        for edit in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (f, other) = (dir.path().join("f.txt"), dir.path().join("other.txt"));
+            std::fs::write(&other, "text").unwrap();
+            if !file_link(&f, &other) {
+                return;
+            }
+            std::fs::remove_file(&f).unwrap();
+            std::fs::write(&f, "text").unwrap();
+            let at = f.clone();
+            let cx = tools_and(dir.path(), move || {
+                std::fs::remove_file(&at).unwrap();
+                assert!(file_link(&at, &other));
+            });
+            cx.note_read(&f);
+            let why = call(&cx, edit, &f, "text", "agent").unwrap_err();
+            assert!(why.contains("changed since it was read"), "{why}");
+            assert!(is_link(&f), "edit: {edit}");
+        }
+    }
+
+    /// Write and Edit replace a link itself, never what it leads to.
+    #[test]
+    fn a_write_through_a_file_link_never_changes_its_target() {
+        for dangling in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (f, target) = (dir.path().join("f.txt"), dir.path().join("target.txt"));
+            if !file_link(&f, &target) {
+                return;
+            }
+            let cx = tools(dir.path(), 0);
+            if !dangling {
+                std::fs::write(&target, "text").unwrap();
+                cx.note_read(&f);
+            }
+            let before = read(&target);
+            call(&cx, false, &f, "", "agent").unwrap();
+            assert_eq!((read(&f).as_deref(), read(&target)), (Some("agent"), before.clone()));
+            let staged = cx.undo.as_ref().unwrap().stage("A", &["A".into()], true).unwrap();
+            // A link that led nowhere was there, not "no file".
+            let (change, text) = if dangling { (FileChange::Kept, "agent") } else { (FileChange::Restored, "text") };
+            assert_eq!((staged.files[0].change, read(&f).as_deref()), (change, Some(text)));
+            assert_eq!(read(&target), before);
+        }
+    }
+
+    #[test]
+    fn a_copy_never_replaces_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let (f, u) = (dir.path().join("f.txt"), dir.path().join("u"));
+        std::fs::write(&f, "text").unwrap();
+        let undo = Undo::open(u.clone());
+        // One that was not seen when the folder was listed.
+        logged(&u, &[]);
+        agent(&undo, "A", &f, "agent");
+        assert_eq!(read(&u.join("blobs").join("0")).as_deref(), Some("a"));
+        undo.stage("A", &["A".into()], true).unwrap();
+        assert_eq!(read(&f).as_deref(), Some("text"));
+    }
+
+    #[test]
+    fn a_file_made_in_a_new_folder_can_be_undone_however_its_path_is_written() {
+        for raw in ["new/f.txt", "new//f.txt", "new/./f.txt", "new/../other/f.txt"] {
+            let dir = tempfile::tempdir().unwrap();
+            let f = PathBuf::from(format!("{}/{raw}", dir.path().display()));
+            let cx = tools(dir.path(), 0);
+            call(&cx, false, &f, "", "agent").unwrap();
+            let undo = cx.undo.as_ref().unwrap();
+            assert_eq!(undo.stage("A", &["A".into()], true).unwrap().files[0].change, FileChange::Removed, "{raw}");
+            assert_eq!(read(&f), None);
+            assert!(undo.redo(true).unwrap().is_empty());
+            assert_eq!(read(&f).as_deref(), Some("agent"));
+        }
+    }
+
+    /// As after a crash, or when the plan could not be saved again.
+    #[test]
+    fn a_file_deleted_while_an_undo_ran_that_was_not_saved_to_its_end_stays_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (f, g, u) = (dir.path().join("f.txt"), dir.path().join("g.txt"), dir.path().join("u"));
+        std::fs::write(&f, "a").unwrap();
+        let undo = Undo::open(u.clone());
+        agent(&undo, "A", &f, "b");
+        agent(&undo, "A", &g, "made");
+        let (mine, plan, first) = (g.clone(), u.join("staged.json"), dir.path().join("first.json"));
+        let (at, to) = (plan.clone(), first.clone());
+        *undo.meanwhile.lock().unwrap() = Some(Box::new(move |path| {
+            if path == mine {
+                std::fs::remove_file(path).unwrap();
+                std::fs::rename(&at, &to).unwrap();
+                std::fs::create_dir_all(at.join("in the way")).unwrap();
+            }
+        }));
+        undo.stage("A", &["A".into()], true).unwrap();
+        drop(undo);
+        std::fs::remove_dir_all(&plan).unwrap();
+        std::fs::rename(&first, &plan).unwrap();
+        assert_eq!(Undo::open(u).redo(true).unwrap(), std::slice::from_ref(&g));
+        assert_eq!((read(&f).as_deref(), read(&g)), (Some("b"), None));
     }
 }

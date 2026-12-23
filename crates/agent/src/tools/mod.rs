@@ -59,7 +59,7 @@ pub struct Context {
     /// Background shells: they end with the session.
     pub shells: Arc<shells::Shells>,
     /// Where Write and Edit keep files as they were, for undo; none in a bare context.
-    undo: Option<Arc<crate::undo::Undo>>,
+    pub(crate) undo: Option<Arc<crate::undo::Undo>>,
     /// The prompt whose turn the tools run in (its message id).
     anchor: Mutex<Option<String>>,
     parent_anchor: Mutex<Option<String>>,

@@ -3,6 +3,7 @@
 use serde_json::{Value, json};
 
 use super::{Context, Handler, Output, Stamp, shown, string};
+use crate::undo::{Place, There, there};
 
 pub struct Write;
 
@@ -40,19 +41,18 @@ impl Write {
         let path = cx.resolve(raw_path);
         let content = string(input, "content").ok_or("content is required.")?;
         cx.check_write_boundary(rule_authorized, raw_path, &path)?;
-        if path.is_dir() {
-            return Err(format!("{} is a folder.", shown(&path)));
-        }
-        let old = match std::fs::read(&path) {
-            Ok(old) => Some(old),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(format!("Cannot read {}: {e}", shown(&path))),
-        };
-        // After the read: these bytes are then the ones the agent knows.
-        if old.is_some() {
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if meta.is_dir() {
+                return Err(format!("{} is a folder.", shown(&path)));
+            }
+            if !meta.is_file() {
+                return Err(format!("{} is not a regular file.", shown(&path)));
+            }
             check_read(cx, &path)?;
         }
-        let bytes = if let Some(old) = &old {
+        let place = Place::of(&path);
+        let old = read_now(cx, &path, &place)?;
+        let bytes = if let There::File(old) = &old {
             let mut new = if old.contains(&b'\r') && old.windows(2).any(|pair| pair == b"\r\n") {
                 content.replace("\r\n", "\n").replace('\n', "\r\n")
             } else {
@@ -67,10 +67,10 @@ impl Write {
         };
         cx.check_write_boundary(rule_authorized, raw_path, &path)?;
         cx.before_change(&path)?;
-        replace_read(&path, old.as_deref(), &bytes)?;
+        replace_read(&path, &place, &old, &bytes, || cx.check_write_boundary(rule_authorized, raw_path, &path))?;
         cx.after_change(&path, &bytes);
         cx.note_written(&path, &bytes);
-        Ok(if old.is_some() {
+        Ok(if old != There::Nothing {
             format!("Wrote {} ({} lines).", shown(&path), content.lines().count())
         } else {
             format!("Created {} ({} lines).", shown(&path), content.lines().count())
@@ -94,12 +94,29 @@ fn changed(path: &std::path::Path) -> String {
     )
 }
 
-/// Writes `new` when the file is still as the tool read it (`None`: there was none).
-pub fn replace_read(path: &std::path::Path, old: Option<&[u8]>, new: &[u8]) -> Result<(), String> {
-    let still = || match std::fs::read(path) {
-        Ok(now) => Ok(Some(now.as_slice()) == old),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(old.is_none()),
-        Err(e) => Err(e),
+/// The file a tool is about to change, when it is one the agent has read.
+pub(super) fn read_now(cx: &Context, path: &std::path::Path, place: &Place) -> Result<There, String> {
+    let now = there(path, place).map_err(|e| format!("Cannot read {}: {e}", shown(path)))?;
+    match now {
+        // After the read: these bytes are then the ones the agent knows.
+        There::File(_) => check_read(cx, path)?,
+        There::Other => return Err(changed(path)),
+        There::Nothing => {}
+    }
+    Ok(now)
+}
+
+/// Writes `new` when the file is still as the tool read it, in the same place, and `allowed` agrees.
+pub(super) fn replace_read(
+    path: &std::path::Path,
+    place: &Place,
+    old: &There,
+    new: &[u8],
+    allowed: impl Fn() -> Output,
+) -> Result<(), String> {
+    let still = || {
+        allowed().map_err(std::io::Error::other)?;
+        Ok(there(path, place)? == *old)
     };
     if write_atomic_if(path, new, still)? { Ok(()) } else { Err(changed(path)) }
 }
@@ -183,6 +200,76 @@ mod tests {
 mod protected_boundary_tests {
     use super::*;
     use crate::rules::Rules;
+
+    #[test]
+    fn a_folder_that_is_no_longer_allowed_while_a_tool_writes_is_not_written_to() {
+        for edit in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (cwd, extra) = (dir.path().join("cwd"), dir.path().join("extra"));
+            std::fs::create_dir(&cwd).unwrap();
+            std::fs::create_dir(&extra).unwrap();
+            let f = extra.join("f.txt");
+            std::fs::write(&f, "text").unwrap();
+            let mut rules = Rules::default();
+            rules.allowed_folders.push(extra);
+            let shared = rules.shared();
+            let undo = std::sync::Arc::new(crate::undo::Undo::open(dir.path().join("u")));
+            let live = shared.clone();
+            *undo.meanwhile.lock().unwrap() = Some(Box::new(move |_| live.write().unwrap().allowed_folders.clear()));
+            let mut cx = Context::new(cwd).with_undo(undo);
+            cx.bash_rules = Some(shared);
+            cx.set_anchor(Some("A".into()));
+            cx.note_read(&f);
+            let input =
+                serde_json::json!({"file_path": f, "content": "agent", "old_string": "text", "new_string": "agent"});
+            let input = input.as_object().unwrap();
+            let out = if edit {
+                super::super::Edit::call_checked(&cx, input, true)
+            } else {
+                Write::call_checked(&cx, input, true)
+            };
+            assert!(out.unwrap_err().contains("outside the working folder"));
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), "text", "edit: {edit}");
+        }
+    }
+
+    /// Nothing of a file the agent has not read is loaded.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_was_not_read_is_refused_before_it_is_opened() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("f.txt");
+        std::fs::write(&f, "text").unwrap();
+        let _held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&f).unwrap();
+        let cx = Context::new(dir.path().to_path_buf());
+        let input =
+            serde_json::json!({"file_path": f, "content": "agent", "old_string": "text", "new_string": "agent"});
+        let input = input.as_object().unwrap();
+        for out in [Write.call(&cx, input), super::super::Edit.call(&cx, input)] {
+            let why = out.unwrap_err();
+            assert!(why.contains("must be read before it is changed"), "{why}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_named_pipe_is_refused_and_not_waited_for() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("pipe");
+        let name = std::ffi::CString::new(f.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` is a C string that lives through the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (done, answered) = std::sync::mpsc::channel();
+        let cx = Context::new(dir.path().to_path_buf());
+        std::thread::spawn(move || {
+            let input = serde_json::json!({"file_path": f, "content": "agent"});
+            let _ = done.send(Write.call(&cx, input.as_object().unwrap()));
+        });
+        let out = answered.recv_timeout(std::time::Duration::from_secs(10)).expect("waited for the pipe");
+        assert!(out.unwrap_err().contains("not a regular file"));
+    }
 
     #[test]
     fn write_and_edit_share_protected_path_decision_and_recheck_at_write_boundary() {
