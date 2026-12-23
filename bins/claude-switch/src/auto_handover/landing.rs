@@ -1020,7 +1020,7 @@ mod tests {
         make(&brief, Some(&roots), |_| Ok("## Goal\n\n> Ship it.".into()), &Found::default(), &|| false).unwrap();
         // The new instructions lie further back than the watcher's look at the file's end reads.
         add(&brief, json!({"type":"user","message":{"role":"user","content":"Do the other thing."}}));
-        let output = "x".repeat(TAIL as usize + 1);
+        let output = "x".repeat(TAIL + 1);
         add(
             &brief,
             json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t","content":output}]}}),

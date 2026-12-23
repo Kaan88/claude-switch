@@ -5211,7 +5211,7 @@ the box or a card's field holds text, or the conversation has a selection (Ctrl+
 and never reaches the CLI that way). An automatically opened drawer closes on observable turn
 progress; a manually opened one stays open, except the one **Answer in terminal** opened (below).
 Chat sends dialog keys only after a click (see Questions and Permission prompts), except for the
-exact one-time Read that Switch authorizes for the first turn of its own in-place handover.
+Reads of the saved file that Switch authorizes, once each, for the first turn of its own in-place handover.
 
 **A call that was cut off.** A call with no result in the transcript reads as pending, and a
 pending call may be a permission question. It is not one while Claude Code sits at its idle
