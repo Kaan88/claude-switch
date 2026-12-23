@@ -3150,6 +3150,33 @@ fn a_message_ends_a_summary_by_the_tabs_own_model() {
     }
 }
 
+/// A turn that ended after the window last read its events: the size the window knows is the one
+/// from before it, and no automatic summary starts on that.
+#[test]
+fn an_automatic_summary_waits_for_the_events_of_the_turn_that_just_ended() {
+    let reply = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let model = FakeModel::start(vec![reply("Answer."), reply("Second answer."), reply("Third answer.")]);
+    let (mut st, id, _, _, _) = tab_with_a_turn("summary-unread-events", &model, "work");
+    seed_turn(&mut st, id, "more");
+    st.config.compact.auto = AutoHandover::Automatic;
+    let session = live_session(&st, id);
+    session.send("Next");
+    let until = Instant::now() + std::time::Duration::from_secs(30);
+    while model.model_requests().len() < 3 || session.is_running() {
+        assert!(Instant::now() < until, "the turn did not end");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(session.has_events());
+    st.native_lives[&id].meter.full.store(true, Ordering::Relaxed);
+    st.check_native_points(Instant::now());
+    assert!(!st.native_writing(id));
+    // Once they are read, the size after the turn counts.
+    wait(&mut st, "the events read", |_| !session.has_events());
+    st.native_lives[&id].meter.full.store(true, Ordering::Relaxed);
+    st.check_native_points(Instant::now());
+    assert!(st.native_writing(id));
+}
+
 /// An automatic summary the service refuses for good is not sent every few minutes: it waits for the
 /// conversation to change.
 #[test]

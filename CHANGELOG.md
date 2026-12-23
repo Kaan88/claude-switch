@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A native tab no longer starts an automatic summary on the size its chat had before the turn that just ended.
+- On Windows, a removed ChatGPT sign-in that Credential Manager shows again right afterwards is removed again, as API keys already were.
 - Saving or refreshing a ChatGPT sign-in in one Switch process and changing a key in another now take turns. Windows could show the older state of its key store for up to about a tenth of a second meanwhile, and a request made just then went out without its key or with the one before; on Linux one process could undo the other's change, and on macOS two could mix up the pieces of a sign-in.
 - On Windows, a removed API key that Credential Manager shows again right afterwards is removed again, and is not used until that succeeds. A key whose removal failed keeps its Remove button, and saving or removing a key waits for another window that is doing the same instead of failing.
 - On macOS, a background command of a native tab that ends just as you stop it or close its tab is no longer recorded as failed with "Operation not permitted".

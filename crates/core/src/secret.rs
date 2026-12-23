@@ -161,16 +161,22 @@ pub fn save_long(roots: &crate::Roots, name: &str, value: &str) -> io::Result<()
     }
     imp::save(roots, &count(name), &format!("{}@{new_gen}", pieces.len()))?;
     // The old generation is no longer read; removing it is tidying, so a failure is not an error.
-    for i in 0..old_n {
-        let _ = imp::remove(roots, &piece(name, old_gen, i));
-    }
-    for i in pieces.len()..MAX_PIECES {
-        if imp::read(roots, &piece(name, Some(new_gen), i))?.is_none() {
+    let mut old: Vec<String> = (0..old_n).map(|i| piece(name, old_gen, i)).collect();
+    old.extend(left_over(roots, name, Some(new_gen), pieces.len())?);
+    let _ = native::remove_entries(roots, &old);
+    Ok(())
+}
+
+/// The pieces of `generation` that are still kept, from number `from` on.
+fn left_over(roots: &crate::Roots, name: &str, generation: Option<u8>, from: usize) -> io::Result<Vec<String>> {
+    let mut found = Vec::new();
+    for target in (from..MAX_PIECES).map(|i| piece(name, generation, i)) {
+        if imp::read(roots, &target)?.is_none() {
             break;
         }
-        let _ = imp::remove(roots, &piece(name, Some(new_gen), i));
+        found.push(target);
     }
-    Ok(())
+    Ok(found)
 }
 
 /// How many pieces the current value has, and their generation.
@@ -205,21 +211,15 @@ pub fn remove_long(roots: &crate::Roots, name: &str) -> io::Result<()> {
     let _writing = writing(roots);
     let (n, generation) = read_count(roots, name)?;
     imp::remove(roots, &count(name))?;
-    for i in 0..n.max(1) {
-        imp::remove(roots, &piece(name, generation, i))?;
-    }
+    let mut all = vec![count(name)];
+    all.extend((0..n.max(1)).map(|i| piece(name, generation, i)));
     // A generation left by a save that stopped part way.
     let other = match generation {
         Some(1) => Some(0),
         _ => Some(1),
     };
-    for i in 0..MAX_PIECES {
-        if imp::read(roots, &piece(name, other, i))?.is_none() {
-            break;
-        }
-        imp::remove(roots, &piece(name, other, i))?;
-    }
-    Ok(())
+    all.extend(left_over(roots, name, other, 0)?);
+    native::remove_entries(roots, &all)
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]

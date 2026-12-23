@@ -5255,6 +5255,11 @@ impl AppState {
                 compact.push((*id, None));
                 continue;
             }
+            // A turn ended since the window last read the events: `tokens` and `full` are from
+            // before it. The wake that came with them checks again.
+            if live.meter.session().is_some_and(|s| s.has_events()) {
+                continue;
+            }
             // An automatic summary would replace the failed turn before its retry.
             if (live.offered && prefs.auto != AutoHandover::Automatic) || live.meter.limit.lock().unwrap().waiting() {
                 continue;
