@@ -139,10 +139,7 @@ pub(super) fn ansi(screen: &Screen) -> String {
     for r in 0..screen.rows() {
         let Some(line) = screen.line(r) else { continue };
         let cells = line.cells();
-        let end = cells
-            .iter()
-            .rposition(|c| c.ch != ' ' || c.attrs != Attrs::NONE || c.bg != Color::Default)
-            .map_or(0, |e| e + 1);
+        let end = crate::term::used_cols(line, |c| c.ch == ' ' && c.attrs == Attrs::NONE && c.bg == Color::Default);
         let mut last = plain.clone();
         for (col, cell) in cells[..end].iter().enumerate().filter(|(_, c)| !c.is_spacer()) {
             let mut sgr = format!("{ESC}[0");
@@ -204,7 +201,7 @@ mod tests {
     fn a_report_keeps_accents_and_joined_emoji() {
         let joined = crate::term::JOINED;
         let mut screen = Screen::new(40, 3, 0);
-        screen.feed(format!("\x1b[1m{joined}\x1b[0m| end\r\n{joined}").as_bytes());
+        screen.feed(format!("\x1b[1m{joined}\x1b[0m| end\r\n{joined}\r\nx \u{301}").as_bytes());
         let text = ansi(&screen);
         let rows: Vec<&str> = text.lines().skip_while(|l| !l.starts_with("@modes")).skip(1).collect();
         let mut copy = Screen::new(40, 3, 0);

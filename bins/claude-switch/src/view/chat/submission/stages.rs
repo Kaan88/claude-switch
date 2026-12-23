@@ -445,6 +445,10 @@ pub(super) fn shows_sent(tab: &Tab, expected: &str, images: &[u32], allow_single
     }
 }
 
+/// The input shows `expected` and nothing else, as Claude Code draws it: of accents and joined emoji
+/// only what it draws is compared (`screen::as_drawn`), in a message and in a slash command's words
+/// alike, else the Enter would wait for an echo that cannot come. What must be exactly that text asks
+/// `screen::rename_echo` or `screen::exact_command`.
 pub(super) fn shown_exactly(tab: &Tab, expected: &str) -> bool {
     if expected.contains(['\r', '\n']) || expected.contains(screen::PASTES_APART) {
         return screen::shows_lines(&tab.term.screen, expected);

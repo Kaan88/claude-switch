@@ -15,6 +15,7 @@ use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::termview::{Metrics, View};
 use mdshared_ui::textfield::{FieldColors, FieldHit, TextField};
 use mdshared_ui::theme::Palette;
+use regex_automata::Input;
 use regex_automata::meta::Regex;
 use regex_automata::util::syntax;
 
@@ -76,30 +77,96 @@ pub struct Options {
 }
 
 /// A query ready to search with.
+///
+/// One rule for whole characters holds for plain text, patterns and whole words, in a terminal and in
+/// a conversation: a character is what the reader sees as one (`UnicodeSegmentation::graphemes`: a
+/// letter with its accents, an emoji with its skin tone, a family).
+/// - A match marks whole characters, also when it is only a part of one (the accent alone, one member
+///   of the family). A character goes to the first match that reaches it; the next one is marked from
+///   the character after it.
+/// - An accented letter is the same in either form, one piece or two, and not the letter without its
+///   accent. Both sides are composed for that; when the query starts with a mark, taken apart, so that
+///   it finds the accent alone.
+/// - A whole word starts and ends with whole characters and has no word character beside it: a letter,
+///   a digit or `_`, by what the character is without its marks, but no emoji made of one (`1️⃣`,
+///   `ℹ️`).
 #[derive(Clone, Debug)]
-pub enum Matcher {
+pub struct Matcher {
+    kind: Kind,
+    whole_word: bool,
+    /// The query starts with a mark: both sides are taken apart instead of composed.
+    apart: bool,
+}
+
+#[derive(Clone, Debug)]
+enum Kind {
     /// Characters, folded to lower case unless the case must match.
-    Text {
-        needle: Vec<char>,
-        match_case: bool,
-        whole_word: bool,
-    },
+    Text { needle: Vec<char>, match_case: bool },
+    /// For whole words the query is group 1: what stands behind it is part of the pattern.
     Regex(Regex),
 }
 
 /// The reason kept for a pattern refused by a size limit; shown as "Pattern too large".
 const TOO_LARGE: &str = "too large";
 
-/// A letter, a digit, `_`, or what joins the character before it (a combining accent), which never
-/// ends a word: whole word "cafe" is not in "cafe\u{301}", as it is not in "caf\u{e9}".
-fn is_word(c: char) -> bool {
-    c.is_alphanumeric() || c == '_' || joins(c)
+/// Behind a whole word in a pattern: no word character, or an emoji made of a digit or a letter, which
+/// the engine takes for one. The words before it, and those in [`Kind::Text`], go by
+/// [`Unit::word`]; the engine must know the end itself, to choose the alternative that fits.
+const WORD_END: &str = r"(?:\b{end-half}|[0-9\x{2139}\x{24C2}\x{1F170}\x{1F171}\x{1F17E}\x{1F17F}][\x{FE0F}\x{20E3}])";
+
+/// One `char` of a text as it is searched, and the character it belongs to.
+#[derive(Clone, Copy)]
+struct Unit {
+    c: char,
+    /// The indices of that character's first and last `char` in the text itself.
+    first: u32,
+    last: u32,
+    /// The character is part of a word.
+    word: bool,
 }
 
-/// `c` belongs to the character before it: a combining mark, a joiner, a skin tone.
-fn joins(c: char) -> bool {
+/// The text as it is searched: its characters composed, or taken apart.
+fn units(text: &[char], apart: bool) -> Vec<Unit> {
+    use unicode_normalization::UnicodeNormalization;
     use unicode_segmentation::UnicodeSegmentation;
-    !c.is_ascii() && String::from_iter(['a', c]).graphemes(true).count() == 1
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = Vec::with_capacity(text.len());
+    let mut at = 0;
+    while at < text.len() {
+        // Only what is beyond ASCII joins what stands before it.
+        let run = 1 + text[at + 1..].iter().take_while(|c| !c.is_ascii()).count();
+        if run == 1 && text[at].is_ascii() {
+            out.push(Unit { c: text[at], first: at as u32, last: at as u32, word: word(text[at]) });
+            at += 1;
+            continue;
+        }
+        let run: String = text[at..at + run].iter().collect();
+        for character in run.graphemes(true) {
+            let len = character.chars().count();
+            let (first, last) = (at as u32, (at + len - 1) as u32);
+            let word = character.chars().next().is_some_and(word) && !character.contains(['\u{fe0f}', '\u{20e3}']);
+            let unit = |c| Unit { c, first, last, word };
+            if apart {
+                out.extend(character.nfd().map(unit));
+            } else {
+                out.extend(character.nfc().map(unit));
+            }
+            at += len;
+        }
+    }
+    out
+}
+
+/// A character starts at `at` of the text searched, with no word character before it.
+fn word_starts(units: &[Unit], at: usize) -> bool {
+    let Some(before) = at.checked_sub(1).map(|before| units[before]) else { return true };
+    !before.word && units.get(at).is_none_or(|unit| unit.first != before.first)
+}
+
+/// A character ends before `at` of the text searched, with no word character behind it.
+fn word_ends(units: &[Unit], at: usize) -> bool {
+    let Some(behind) = units.get(at) else { return true };
+    !behind.word && at.checked_sub(1).is_none_or(|last| units[last].first != behind.first)
 }
 
 fn fold(c: char, match_case: bool) -> char {
@@ -110,14 +177,16 @@ impl Matcher {
     /// `None` for an empty query; `Err` with the reason for a regular expression that does not
     /// compile.
     pub fn new(query: &str, o: Options) -> Result<Option<Matcher>, String> {
-        if query.is_empty() {
-            return Ok(None);
-        }
+        use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+        let Some(first) = query.chars().next() else { return Ok(None) };
+        let apart = is_combining_mark(first);
+        let query: String = if apart { query.nfd().collect() } else { query.nfc().collect() };
+        let matcher = |kind| Some(Matcher { kind, whole_word: o.whole_word, apart });
         if !o.regex {
             let needle = query.chars().map(|c| fold(c, o.match_case)).collect();
-            return Ok(Some(Matcher::Text { needle, match_case: o.match_case, whole_word: o.whole_word }));
+            return Ok(matcher(Kind::Text { needle, match_case: o.match_case }));
         }
-        let pattern = if o.whole_word { format!(r"\b(?:{query})\b") } else { query.to_string() };
+        let pattern = if o.whole_word { format!("({query}){WORD_END}") } else { query };
         // Built on the window thread at each keystroke: explicit limits, well under the crate's
         // defaults, so a pattern such as `\w{1000}` (megabytes of Unicode automaton) is refused
         // quickly instead of being built.
@@ -132,52 +201,74 @@ impl Matcher {
             )
             .syntax(syntax::Config::new().case_insensitive(!o.match_case).nest_limit(64))
             .build(&pattern)
-            .map(|re| Some(Matcher::Regex(re)))
+            .map(|re| matcher(Kind::Regex(re)))
             .map_err(|e| if e.size_limit().is_some() { TOO_LARGE.to_string() } else { e.to_string() })
     }
 
-    /// The matches in one logical line, as (first, last) character indices.
+    /// The matches in one logical line, as (first, last) character indices: whole characters, none in
+    /// two matches.
     pub(crate) fn find(&self, text: &[char], out: &mut Vec<(usize, usize)>) {
-        match self {
-            Matcher::Text { needle, match_case, whole_word } => {
-                let n = needle.len();
-                let mut i = 0;
-                while i + n <= text.len() {
-                    let here = text[i..i + n].iter().zip(needle).all(|(c, m)| fold(*c, *match_case) == *m);
-                    let bounded = || {
-                        // Before it, what joins a character counts as that character does.
-                        let before = || text[..i].iter().rev().find(|c| !joins(**c));
-                        !whole_word
-                            || before().is_none_or(|c| !is_word(*c)) && text.get(i + n).is_none_or(|c| !is_word(*c))
-                    };
-                    if here && bounded() {
-                        out.push((i, i + n - 1));
+        let units = units(text, self.apart);
+        let from = out.len();
+        self.search(&units, |start, end| {
+            let last = units[end - 1].last as usize;
+            let mut first = units[start].first as usize;
+            if let Some(&(_, before)) = out[from..].last() {
+                first = first.max(before + 1);
+            }
+            if first <= last {
+                out.push((first, last));
+            }
+        });
+    }
+
+    /// Calls `found` with the start and the end of each match in `units`, none empty.
+    fn search(&self, units: &[Unit], mut found: impl FnMut(usize, usize)) {
+        let re = match &self.kind {
+            Kind::Text { needle, match_case } => {
+                let (mut i, n) = (0, needle.len());
+                while i + n <= units.len() {
+                    let here = units[i..i + n].iter().zip(needle).all(|(unit, m)| fold(unit.c, *match_case) == *m);
+                    if here && (!self.whole_word || word_starts(units, i) && word_ends(units, i + n)) {
+                        found(i, i + n);
                         i += n;
                     } else {
                         i += 1;
                     }
                 }
+                return;
             }
-            Matcher::Regex(re) => {
-                let mut line = String::with_capacity(text.len());
-                let mut starts = Vec::with_capacity(text.len());
-                for c in text {
-                    starts.push(line.len());
-                    line.push(*c);
-                }
-                for m in re.find_iter(line.as_str()) {
-                    if m.is_empty() {
-                        continue;
-                    }
-                    let first = starts.partition_point(|b| *b < m.start());
-                    let last = starts.partition_point(|b| *b < m.end()) - 1;
-                    out.push((first, last));
-                }
+            Kind::Regex(re) => re,
+        };
+        let mut line = String::with_capacity(units.len());
+        let mut starts = Vec::with_capacity(units.len());
+        for unit in units {
+            starts.push(line.len());
+            line.push(unit.c);
+        }
+        let place = |byte: usize| starts.partition_point(|start| *start < byte);
+        if !self.whole_word {
+            for m in re.find_iter(line.as_str()).filter(|m| !m.is_empty()) {
+                found(place(m.start()), place(m.end()));
+            }
+            return;
+        }
+        let mut groups = re.create_captures();
+        let mut at = 0;
+        while at < units.len() {
+            re.search_captures(&Input::new(&line).range(starts[at]..), &mut groups);
+            let Some(m) = groups.get_group(1) else { return };
+            let (start, end) = (place(m.start), place(m.end));
+            if start < end && word_starts(units, start) && word_ends(units, end) {
+                found(start, end);
+                at = end;
+            } else {
+                // No word starts here: on to the next place where one can.
+                at = (start + 1..units.len()).find(|&next| word_starts(units, next)).unwrap_or(units.len());
             }
         }
     }
 }
-
 impl Find {
     pub fn new() -> Find {
         Find { focused: true, field: crate::fieldmouse::undoable(), ..Find::default() }
@@ -352,10 +443,6 @@ fn search_from(screen: &Screen, from: u64, matcher: Option<&Matcher>) -> Vec<Hit
         matcher.find(&text, &mut found);
         for &(first, last) in &found {
             let start = cells[first].0;
-            // Two matches can share a character (the two women of one family emoji): one mark.
-            if out.last().is_some_and(|hit: &Hit| hit.end >= start) {
-                continue;
-            }
             let (end, end_col) = cells[last];
             out.push(Hit { start, end: Point::new(end.line, end_col) });
         }

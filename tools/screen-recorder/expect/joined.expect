@@ -1,0 +1,28 @@
+# What Claude Code 2.1.355 draws of accents and joined emoji, and that Chat takes it for the message
+# (`sent`, as typed). It composes accents and draws only the first part of an emoji with anything
+# after it. A change here is one `submission::screen::as_drawn` must follow.
+[accent]
+input = café is open
+sent = café is open
+
+[tone]
+input = good 👍 work
+sent = good 👍🏽 work
+
+[family]
+input = a 👨 b
+sent = a 👨‍👩‍👧 b
+
+[heart]
+input = one ❤️ two
+sent = one ❤️ two
+
+# A blank of its own behind a symbol that can take a skin tone, none behind another.
+[finger]
+shows = ☝  first
+sent = ☝ first
+
+[check]
+shows = ✓ done
+input = ✓ done
+sent = ✓ done

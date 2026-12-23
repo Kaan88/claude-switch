@@ -242,7 +242,7 @@ impl Grid {
     pub fn width(&self) -> f32 {
         let widest = (0..self.used)
             .filter_map(|r| self.screen.line(r))
-            .map(|line| line.cells().iter().rposition(|c| !is_blank(c)).map_or(0, |i| i + 1))
+            .map(|line| crate::term::used_cols(line, is_blank))
             .max()
             .unwrap_or(0);
         widest as f32 * self.metrics.cell_w()
@@ -314,12 +314,19 @@ impl Grid {
     }
 }
 
-/// The runs of columns of `row` whose characters `sel` covers.
+/// The runs of columns of `row` whose characters `sel` covers, also in part: an accent alone is
+/// shown on the character it joined.
 fn selected_runs(row: &Row, sel: Range<usize>) -> Vec<Range<usize>> {
     let end = *row.bounds.last().unwrap_or(&0);
     let mut runs: Vec<Range<usize>> = Vec::new();
+    let mut next = 0;
     for (col, &at) in row.bounds.iter().enumerate().take(row.bounds.len() - 1) {
-        if at < end && sel.contains(&at) {
+        // Where the character's text ends: at the next column that starts another one.
+        while row.bounds.get(next).is_some_and(|&b| b <= at) {
+            next += 1;
+        }
+        let after = row.bounds.get(next).copied().unwrap_or(end);
+        if at < end && sel.start < after && sel.end > at && !sel.is_empty() {
             match runs.last_mut() {
                 Some(run) if run.end == col => run.end = col + 1,
                 _ => runs.push(col..col + 1),
@@ -335,7 +342,7 @@ fn is_blank(c: &mdshared_term::Cell) -> bool {
 
 /// Nothing on the row: no text (a mark on a space is some) and no background.
 fn blank(screen: &Screen, row: usize) -> bool {
-    screen.line(row).is_none_or(|line| line.cells().iter().all(is_blank) && line.text().is_empty())
+    screen.line(row).is_none_or(|line| crate::term::used_cols(line, is_blank) == 0)
 }
 
 /// The plain text of the first `used` rows, and where each column starts in it.

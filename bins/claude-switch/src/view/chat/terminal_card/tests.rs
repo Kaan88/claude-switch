@@ -307,3 +307,18 @@ fn accents_and_joined_emoji_reach_the_card() {
     assert_eq!(copy.row_text(0), format!("{joined}| end"));
     assert_eq!(copy.line(0), t.screen.line(0), "the same characters in the same cells and colours");
 }
+
+/// A row that ends in a character of two cells, or in an accent on a blank, is copied to its end.
+#[test]
+fn a_cards_rows_end_after_their_last_character_whole() {
+    let joined = crate::term::JOINED;
+    for (row, cells) in [(joined, 13), ("ab漢", 4), ("ab \u{301}", 3), (" \u{301}", 1)] {
+        let t = term(40, 2, row);
+        assert_eq!(rows(&t.screen), 0..1, "{}", row.escape_unicode());
+        let (text, _, widest) = encode(&t.screen, 0..1);
+        assert_eq!(widest, cells, "{}", row.escape_unicode());
+        let mut copy = mdshared_term::Screen::new(40, 2, 0);
+        copy.feed(text.as_bytes());
+        assert_eq!(copy.line(0), t.screen.line(0), "{}", row.escape_unicode());
+    }
+}

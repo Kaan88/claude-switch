@@ -53,6 +53,8 @@ const TAKEBACK_HELD: &str = "Claude Code put your last message back on its input
      box holds a draft: send or clear it in the terminal, then send the draft.";
 const TAKEBACK_OTHER: &str = "After the stop, Claude Code's input holds text that is not a message Chat sent. Send or \
      clear it in the terminal; a held draft goes once the input is empty.";
+const TAKEBACK_ALIKE: &str = "Claude Code put a message back on its input, and Chat sent more than one that looks like it \
+     there, so it left it alone. Send or clear it in the terminal; a held draft goes once the input is empty.";
 const TAKEBACK_UNSURE: &str = "Stopped before Claude answered. Your message is back in the box, but Claude Code kept \
      drawing: check that its input is empty before you send.";
 const IMAGE_KEY: &[u8] = b"\x1bv";
@@ -1872,13 +1874,54 @@ impl Chat {
     }
 }
 
+/// Which of the messages Chat sent the input shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PutBack {
+    /// This one of `Staging::sent`.
+    Sent(usize),
+    /// Several that are not the same message.
+    Alike,
+    /// None.
+    Other,
+}
+
+/// Reads which sent message the input shows. That a message is there is enough for its Enter, not to
+/// clear it and give a text back in its place: Claude Code draws only the first part of a joined
+/// emoji and one marker for any long paste, so two different messages can look the same. One that
+/// reads exactly as typed is no better proof (`👩` is drawn for `👩` and for `👩‍💻`).
+fn put_back(tab: &Tab) -> PutBack {
+    let screen = &tab.term.screen;
+    let sent = &tab.pane.as_ref().unwrap().chat.staging.sent;
+    let shown = |sent: &Sent| {
+        if sent.images.is_empty() {
+            shown_exactly(tab, &sent.expected)
+                || sent.paste_marker.as_ref().is_some_and(|marker| prompt(screen).as_ref() == Some(marker))
+        } else {
+            screen::shows_picture_input(
+                screen,
+                &sent.images,
+                &sent.expected,
+                sent.expected.contains(['\r', '\n']) || sent.expected.contains(screen::PASTES_APART),
+            )
+        }
+    };
+    let mut found = sent.iter().enumerate().rev().filter(|(_, sent)| shown(sent));
+    let Some((index, last)) = found.next() else { return PutBack::Other };
+    if found.all(|(_, other)| (&other.expected, &other.text, other.goal) == (&last.expected, &last.text, last.goal)) {
+        PutBack::Sent(index)
+    } else {
+        PutBack::Alike
+    }
+}
+
 /// Interrupted before any answer, Claude Code takes the turn out of the conversation and puts the
 /// prompt back on its input (2.1.332), where it would block every later send. While that input
 /// shows exactly the message Chat last submitted, with no turn running and nothing else typed
 /// into the terminal since, Chat empties it with Ctrl+U (one line per key, each after the screen
 /// showed the one before) and gives the text back to the message box. Only an empty box with no
 /// attachments and no held draft takes it back: otherwise the message stays on the CLI input,
-/// with a notice, so that no text is ever cleared without a place to go.
+/// with a notice, so that no text is ever cleared without a place to go. So does one that another
+/// message sent in the same turn looks like ([`put_back`]).
 fn take_back(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
     let pane = tab.pane.as_ref().unwrap();
     let chat = &pane.chat;
@@ -1892,29 +1935,18 @@ fn take_back(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
         if !settled {
             return false;
         }
-        let Some(index) = chat.staging.sent.iter().rposition(|sent| {
-            if sent.images.is_empty() {
-                shown_exactly(tab, &sent.expected)
-                    || sent.paste_marker.as_ref().is_some_and(|marker| prompt(screen).as_ref() == Some(marker))
-            } else {
-                screen::shows_picture_input(
-                    screen,
-                    &sent.images,
-                    &sent.expected,
-                    sent.expected.contains(['\r', '\n']) || sent.expected.contains(screen::PASTES_APART),
-                )
-            }
-        }) else {
+        let index = match put_back(tab) {
+            PutBack::Sent(index) => index,
             // Something else rests on the input after a stop: the next send would wait for it
             // without a word.
-            if !chat.staging.stopped {
-                return false;
+            PutBack::Other if !chat.staging.stopped => return false,
+            left => {
+                let chat = &mut tab.pane.as_mut().unwrap().chat;
+                chat.staging.sent.clear();
+                chat.staging.stopped = false;
+                chat.refused(if left == PutBack::Alike { TAKEBACK_ALIKE } else { TAKEBACK_OTHER }, None);
+                return true;
             }
-            let chat = &mut tab.pane.as_mut().unwrap().chat;
-            chat.staging.sent.clear();
-            chat.staging.stopped = false;
-            chat.refused(TAKEBACK_OTHER, None);
-            return true;
         };
         let box_free = !chat.has_draft() && chat.queue.is_none();
         let chat = &mut tab.pane.as_mut().unwrap().chat;

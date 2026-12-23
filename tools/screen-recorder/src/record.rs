@@ -1443,9 +1443,12 @@ fn ansi(screen: &Screen) -> String {
     for r in 0..screen.rows() {
         let Some(line) = screen.line(r) else { continue };
         let cells = line.cells();
-        let end = cells
-            .iter()
-            .rposition(|c| c.ch != ' ' || c.attrs != Attrs::NONE || c.bg != Color::Default)
+        // A blank with a mark on it (an accent, U+FE0F) is something drawn.
+        let end = (0..cells.len())
+            .rfind(|&col| {
+                let c = &cells[col];
+                c.ch != ' ' || c.attrs != Attrs::NONE || c.bg != Color::Default || !line.marks(col).is_empty()
+            })
             .map_or(0, |e| e + 1);
         let mut last = plain.clone();
         for (col, cell) in cells[..end].iter().enumerate().filter(|(_, c)| !c.is_spacer()) {
@@ -1505,7 +1508,7 @@ mod tests {
     fn a_recorded_screen_keeps_accents_and_joined_emoji() {
         let text = "e\u{301} \u{1f44d}\u{1f3fd} \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} \u{2764}\u{fe0f}| end";
         let mut screen = Screen::new(40, 2, 0);
-        screen.feed(format!("\x1b[1m{text}").as_bytes());
+        screen.feed(format!("\x1b[1m{text}\x1b[0m\r\nx \u{301}").as_bytes());
         let recorded = ansi(&screen);
         let rows: Vec<&str> = recorded.lines().skip_while(|l| !l.starts_with("@modes")).skip(1).collect();
         let mut copy = Screen::new(40, 2, 0);

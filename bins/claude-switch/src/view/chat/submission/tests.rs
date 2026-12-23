@@ -547,7 +547,9 @@ fn the_input_reads_back_with_accents_and_joined_emoji() {
     assert!(screen::exact_command(&shown("/clear"), "/clear"));
     assert!(!screen::exact_command(&shown("/clear\u{301}"), "/clear"));
     // A dim hint is no input, its marks neither.
-    assert_eq!(prompt(&shown(&format!("\x1b[2m{joined}\x1b[0m"))).as_deref(), Some(""));
+    let dim = shown(&format!("\x1b[2m{joined}\x1b[0m"));
+    assert_eq!(prompt(&dim).as_deref(), Some(""));
+    assert!(!screen::shows_lines(&dim, joined) && !screen::shows_line(&dim, joined));
     // Over two rows, as Claude Code breaks a long line.
     let line = format!("{joined} and some more words that go on up to the end {joined} so it is long");
     let (first, second) = line.split_at(line.find(" the end").unwrap());
@@ -601,4 +603,57 @@ fn a_message_reads_back_as_claude_code_draws_it() {
     // A message of which nothing is drawn is not an empty input.
     let empty = shown("");
     assert!(!screen::shows_line(&empty, "\u{200b}") && !screen::shows_lines(&empty, "\u{200b}"));
+}
+
+/// Claude Code 2.1.355 counts the pasted text itself, not what it draws of it: 798 letters and a
+/// thumb with a skin tone (802 UTF-16 units) became a marker, with the plain thumb (800) they did
+/// not. The accent and the tone are gone only from what the input shows.
+#[test]
+fn a_typed_part_is_judged_by_its_own_length_not_by_what_is_drawn_of_it() {
+    let apart = screen::PASTES_APART;
+    let card = "one\ntwo\nthree\nfour\nfive";
+    let shows = |shown: &str, typed: &str| {
+        let mut screen = mdshared_term::Screen::new(100, 20, 0);
+        screen.feed(format!("❯ {shown}").as_bytes());
+        screen::shows_lines(&screen, &format!("{typed}{apart}{card}{apart}"))
+    };
+    let markers = "[Pasted text #1][Pasted text #2 +4 lines]";
+    let letters = "a".repeat(798);
+    for whole in ["\u{1f44d}\u{1f3fd}", "\u{1f469}\u{200d}\u{1f4bb}", "e\u{301}e\u{301}"] {
+        assert!(shows(markers, &format!("{letters}{whole}")), "{}", whole.escape_unicode());
+    }
+    assert!(!shows(markers, &format!("{letters}\u{1f44d}")), "800 units are shown as typed");
+    // Typed text and a card beside it, drawn as Claude Code draws them.
+    assert!(shows("cafe \u{1f44d} [Pasted text #1 +4 lines]", "cafe \u{1f44d}\u{1f3fd} "));
+    assert!(!shows("cafe \u{1f44e} [Pasted text #1 +4 lines]", "cafe \u{1f44d}\u{1f3fd} "));
+}
+
+/// Which symbols get a blank of their own behind them, of all 207 emoji that are text by default,
+/// typed into Claude Code 2.1.355: only the nine that can take a skin tone. Behind any other symbol
+/// a blank is the user's.
+#[test]
+fn only_a_symbol_that_takes_a_skin_tone_gets_a_blank_of_its_own() {
+    let shows = |shown: &str, typed: &str| {
+        let mut screen = mdshared_term::Screen::new(60, 3, 0);
+        screen.feed(format!("❯ {shown}").as_bytes());
+        screen::shows_line(&screen, typed)
+    };
+    let nine = [
+        '\u{261d}',
+        '\u{26f9}',
+        '\u{270c}',
+        '\u{270d}',
+        '\u{1f3cb}',
+        '\u{1f3cc}',
+        '\u{1f574}',
+        '\u{1f575}',
+        '\u{1f590}',
+    ];
+    for c in nine {
+        assert!(shows(&format!("{c}  ok"), &format!("{c} ok")) && shows(&format!("{c} ok"), &format!("{c}ok")), "{c}");
+    }
+    for c in ['\u{2713}', '\u{2717}', '\u{2605}', '\u{2764}', '\u{26a0}', '\u{1f5f7}'] {
+        assert!(shows(&format!("{c} ok"), &format!("{c} ok")) && shows(&format!("{c}ok"), &format!("{c}ok")), "{c}");
+        assert!(!shows(&format!("{c}ok"), &format!("{c} ok")) && !shows(&format!("{c} ok"), &format!("{c}ok")), "{c}");
+    }
 }

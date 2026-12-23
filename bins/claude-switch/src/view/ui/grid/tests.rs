@@ -311,3 +311,18 @@ fn any_mixture_of_joined_characters_is_kept_whole_at_any_width() {
         assert_eq!(marks(g.text()), marks(&strip(&source)), "{}", source.escape_unicode());
     }
 }
+
+#[test]
+fn a_grid_is_as_wide_as_a_last_character_of_two_cells() {
+    for (source, cols) in [
+        ("abc", 3.0),
+        ("ab漢", 4.0),
+        (crate::term::JOINED, 13.0),
+        ("a\n\u{1f44d}\u{1f3fd}", 2.0),
+        // An accent on a blank is something to see.
+        ("ab \u{301}", 3.0),
+        ("ab   ", 2.0),
+    ] {
+        assert_eq!(grid(source, 40).width(), cols * 7.0, "{}", source.escape_unicode());
+    }
+}
