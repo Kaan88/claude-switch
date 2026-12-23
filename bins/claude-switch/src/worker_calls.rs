@@ -308,6 +308,7 @@ mod tests {
             job: job.into(),
             name: "workers/run".into(),
             worker_call: call.map(Arc::new),
+            worker_launch: true,
             status: McpStatus::Running,
             start_ms: None,
             end_ms: None,

@@ -248,6 +248,28 @@ fn a_conversation_too_long_is_told_apart() {
     assert_eq!(model.model_requests().len(), 1, "a too-long conversation is not retried");
 }
 
+/// The gateway finds out only after the answer's stream has begun.
+#[test]
+fn a_conversation_too_long_is_told_apart_in_a_stream_too() {
+    let message = "prompt is too long: the conversation is longer than the model's context window";
+    let error =
+        |code: Option<&str>| serde_json::json!({"type": "invalid_request_error", "message": message, "code": code});
+    for (format, event) in [
+        (
+            Format::Anthropic,
+            format!("event: error\ndata: {}\n\n", serde_json::json!({"type": "error", "error": error(None)})),
+        ),
+        (Format::OpenAi, format!("data: {}\n\n", serde_json::json!({"error": error(Some("context_length_exceeded"))}))),
+    ] {
+        let model = FakeModel::start(vec![Reply::Sse(vec![(std::time::Duration::ZERO, event)])]);
+        let (session, wake) = open(format, &model);
+        session.send("hi");
+        let events = until_idle(&session, &wake);
+        assert!(matches!(end(&events), End::Failed { kind: Failure::ContextFull, .. }), "{format:?}: {events:?}");
+        assert_eq!(model.model_requests().len(), 1);
+    }
+}
+
 #[test]
 fn a_cut_stream_fails_the_turn_and_keeps_the_history_well_formed() {
     let Reply::Sse(mut chunks) = fake::anthropic_turn(&["partial answer ", "more"], &[], Tokens::default()) else {
@@ -338,6 +360,107 @@ fn a_busy_gateway_is_asked_again_after_its_retry_after() {
     assert_eq!(text(&events), "fine");
     assert_eq!(model.model_requests().len(), 2);
     assert!(started.elapsed() >= Duration::from_millis(900));
+}
+
+/// What the owner's gateway answers when a key has as many runs as it may have
+/// (`Refusal::KeyBusy`), on both routes; it always says `retry-after: 1`.
+fn too_many_runs(format: Format, after: &str) -> Reply {
+    let message = "this key has as many runs as it may have; try again shortly";
+    let body = match format {
+        Format::Anthropic => {
+            serde_json::json!({"type": "error", "error": {"type": "rate_limit_error", "message": message}})
+        }
+        _ => serde_json::json!({"error": {"message": message, "type": "requests", "param": null,
+            "code": "rate_limit_exceeded"}}),
+    };
+    Reply::status_with(429, &[("x-should-retry", "true"), ("retry-after", after)], body)
+}
+
+#[test]
+fn a_key_with_too_many_runs_is_waited_for_and_no_tool_runs_twice() {
+    claude_switch_agent::retry::first_wait_ms(5);
+    for format in [Format::Anthropic, Format::OpenAi] {
+        let call = [fake::Call("r1", "Read", serde_json::json!({"file_path": "Cargo.toml"}))];
+        let mut script = vec![match format {
+            Format::Anthropic => fake::anthropic_turn(&[], &call, Tokens::default()),
+            _ => fake::openai_turn(&[], &call, None),
+        }];
+        script.extend((0..8).map(|_| too_many_runs(format, "0")));
+        script.push(match format {
+            Format::Anthropic => fake::anthropic_turn(&["fine"], &[], Tokens::default()),
+            _ => fake::openai_turn(&["fine"], &[], None),
+        });
+        let model = FakeModel::start(script);
+        let (session, wake) = open(format, &model);
+        session.send("hi");
+        let events = until_idle(&session, &wake);
+        assert_eq!(end(&events), End::Done, "{events:?}");
+        assert_eq!(text(&events), "fine");
+        assert_eq!(events.iter().filter(|e| matches!(e, Event::ToolResult { .. })).count(), 1, "{events:?}");
+        let asked = model.model_requests();
+        assert_eq!(asked.len(), 10);
+        assert!(asked[2..].iter().all(|r| r.body == asked[1].body), "the same model call, nothing else");
+        let waits: Vec<_> =
+            events.iter().filter_map(|e| if let Event::Busy(w) = e { Some(*w) } else { None }).collect();
+        assert_eq!(waits.iter().filter(|w| w.is_some()).count(), 8, "{waits:?}");
+        assert_eq!(waits.last(), Some(&None), "told that the wait is over: {waits:?}");
+    }
+}
+
+#[test]
+fn a_gateway_that_stays_busy_is_not_an_account_out_of_usage() {
+    claude_switch_agent::retry::first_wait_ms(5);
+    let model = FakeModel::start_dynamic(|_| too_many_runs(Format::Anthropic, "0"));
+    let (session, wake) = open(Format::Anthropic, &model);
+    session.send("hi");
+    let events = until_idle(&session, &wake);
+    let End::Failed { kind, message } = end(&events) else { panic!("{events:?}") };
+    assert_eq!(kind, Failure::Other, "{message}");
+    assert!(message.starts_with("The gateway stayed busy.") && message.contains("not out of usage"), "{message}");
+    assert!(message.contains("as many runs as it may have"), "what the gateway said is kept: {message}");
+    assert_eq!(session.last_usage_stop(), None);
+}
+
+#[test]
+fn stop_ends_the_wait_for_a_busy_gateway_at_once() {
+    let model = FakeModel::start_dynamic(|_| too_many_runs(Format::Anthropic, "30"));
+    let (session, wake) = open(Format::Anthropic, &model);
+    session.send("hi");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let wait = loop {
+        if let Some(wait) = session.drain().into_iter().find_map(|e| if let Event::Busy(w) = e { w } else { None }) {
+            break wait;
+        }
+        assert!(Instant::now() < deadline, "no wait was told");
+        let _ = wake.recv_timeout(Duration::from_millis(50));
+    };
+    assert_eq!(wait, Duration::from_secs(30), "the gateway's own Retry-After");
+    let stopped = Instant::now();
+    session.stop();
+    assert_eq!(end(&until_idle(&session, &wake)), End::Stopped);
+    assert!(stopped.elapsed() < Duration::from_secs(5), "{:?}", stopped.elapsed());
+    assert_eq!(model.model_requests().len(), 1);
+}
+
+/// The same status, type and code as a busy key; only `Retry-After` is missing
+/// (the gateway's `whole_error` takes it off).
+#[test]
+fn a_gateway_login_at_its_limit_is_still_out_of_usage() {
+    let limit = || {
+        Reply::status_with(
+            429,
+            &[("x-should-retry", "false")],
+            serde_json::json!({"error": {"message": "the gateway's Codex login has reached its usage limit",
+                "type": "requests", "param": null, "code": "rate_limit_exceeded"}}),
+        )
+    };
+    let model = FakeModel::start((0..4).map(|_| limit()).collect());
+    let (session, wake) = open(Format::OpenAi, &model);
+    session.send("hi");
+    let events = until_idle(&session, &wake);
+    assert!(matches!(end(&events), End::Failed { kind: Failure::Exhausted, .. }), "{events:?}");
+    assert!(session.last_usage_stop().is_some());
+    assert!(!events.iter().any(|e| matches!(e, Event::Busy(_))), "{events:?}");
 }
 
 #[test]

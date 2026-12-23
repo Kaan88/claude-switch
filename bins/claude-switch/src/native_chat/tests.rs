@@ -289,6 +289,7 @@ fn a_held_message_whose_picture_is_gone_is_not_sent_and_comes_back_whole() {
     pane.send(4, "again", "Compare these two");
     pane.until("sent", |p| p.status.run == RunState::Idle && p.status.outgoing.is_empty());
     assert_eq!(model.model_requests().len(), 1);
+    assert_eq!(pane.status.notice, None, "both were taken back: nothing more to say of them");
 }
 
 #[test]
@@ -2068,6 +2069,7 @@ fn a_workers_run_call_shows_its_job_and_a_failed_or_other_call_does_not() {
             result: result.map(|(t, e)| (t.to_owned(), e)),
         },
         pictures: Vec::new(),
+        pastes: Vec::new(),
     };
     let shown = vec![
         tool(1, "c1", "mcp__cliworkers__run", Some(("started job_gew_1-lint-all on worker codex (gpt).", false))),
@@ -2507,6 +2509,61 @@ fn native_limit_without_reset_can_only_retry() {
     assert_eq!(model.model_requests().len(), 2);
 }
 
+fn too_many_runs() -> Reply {
+    Reply::status_with(
+        429,
+        &[("x-should-retry", "true"), ("retry-after", "1")],
+        json!({"type": "error", "error": {"type": "rate_limit_error",
+            "message": "this key has as many runs as it may have; try again shortly"}}),
+    )
+}
+
+#[test]
+fn an_answer_takes_the_out_of_usage_notice_away_and_no_other() {
+    let script = vec![usage_stop(None), answer("done"), usage_stop(None), answer("done again")];
+    let model = FakeModel::start(script);
+    let mut p = open(&model, &tempfile_dir("usage-notice"));
+    let used_up = Some("This account is out of usage for now.");
+    p.send(1, "msg-1", "check");
+    p.until("the notice", |p| p.status.notice.as_deref() == used_up);
+    p.send(2, "msg-2", "again");
+    p.until("answered", |p| p.status.run == RunState::Idle && model.model_requests().len() == 2);
+    assert_eq!(p.status.notice, None);
+    assert!(p.status.native_limit.is_none());
+
+    p.send(3, "msg-3", "check");
+    p.until("the notice again", |p| p.status.notice.as_deref() == used_up);
+    p.port.inner.lock().unwrap().notice("Something else.");
+    p.send(4, "msg-4", "again");
+    p.until("answered again", |p| p.status.run == RunState::Idle && model.model_requests().len() == 4);
+    assert_eq!(p.status.notice.as_deref(), Some("Something else."));
+}
+
+#[test]
+fn a_wait_for_a_busy_gateway_is_said_and_then_gone() {
+    let model = FakeModel::start(vec![too_many_runs(), answer("done")]);
+    let mut p = open(&model, &tempfile_dir("busy-gateway"));
+    p.send(1, "msg-1", "check");
+    p.until("the wait", |p| p.status.native_busy.is_some());
+    assert_eq!(p.status.native_busy.as_deref(), Some("The gateway is busy. Trying again in 1 s."));
+    p.until("answered", |p| p.status.run == RunState::Idle);
+    assert_eq!((p.status.native_busy.as_deref(), p.status.notice.as_deref()), (None, None));
+}
+
+#[test]
+fn a_subagents_wait_for_a_busy_gateway_is_said_and_then_gone() {
+    let task = Call("t1", "Task", json!({"description": "Look", "prompt": "Find it"}));
+    let start = fake::anthropic_turn(&[], &[task], Tokens::default());
+    let model = FakeModel::start(vec![start, too_many_runs(), answer("found"), answer("done")]);
+    let mut p = open(&model, &tempfile_dir("busy-subagent"));
+    p.send(1, "msg-1", "check");
+    p.until("the wait", |p| p.status.native_busy.is_some());
+    assert_eq!(p.status.native_busy.as_deref(), Some("The gateway is busy. A subagent tries again in 1 s."));
+    p.until("answered", |p| p.status.run == RunState::Idle);
+    assert_eq!(p.status.native_busy, None);
+    assert_eq!(p.status.panels.children[0].state, crate::opencode_chat::panels::ChildState::Finished);
+}
+
 /// The meter settles news that was not told yet, as the window asks before it starts the session
 /// again on another model or writes a handover: a session opened on the file then reads it, and
 /// does not call the work lost.
@@ -2784,6 +2841,69 @@ fn native_goal_review_uses_the_reviewers_price_once() {
     assert_eq!(cost, p.status.panels.context.total_cost_nanos);
 }
 
+fn pane_on_file(model: &FakeModel, dir: &std::path::Path) -> Pane {
+    let (tx, woke) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("k"), "sonnet");
+    config.cwd = dir.to_path_buf();
+    config.claude_home = None;
+    config.system_prompt = "Test.".into();
+    let session = Session::open_file("native-1", config, &dir.join("native-1.jsonl"), wake.clone()).unwrap();
+    let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    let port = NativePort::new(session, model_ref, Some(200_000), Default::default(), wake);
+    let mut pane =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    pane.drain();
+    pane
+}
+
+/// The tab closes when the reviewer has answered and before the pane looked: the cost is in the
+/// history, and a pane that starts then shows it once.
+#[test]
+fn a_reviews_cost_survives_a_close_before_the_pane_looks() {
+    let dir = tempfile_dir("review-cost-close");
+    let tokens = Tokens { input: 10_000, output: 1000, ..Default::default() };
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["met"], &[], tokens)]);
+    let pane = pane_on_file(&model, &dir);
+    let session = pane.port.inner.lock().unwrap().session.clone();
+    let mut reviewer = session.reviewer();
+    reviewer.model = "claude-sonnet-4-5".into();
+    session.begin_review().unwrap().unwrap().complete(&reviewer, "Review.", "{}").unwrap();
+    session.close();
+    drop((session, pane));
+    let mut pane = pane_on_file(&model, &dir);
+    let cost = pane.status.panels.context.total_cost_nanos;
+    assert!(cost > 0);
+    pane.drain();
+    assert_eq!(pane.status.panels.context.total_cost_nanos, cost);
+}
+
+/// A slow disk keeps the history in use while it takes a record. The window goes on meanwhile.
+#[test]
+fn a_quiet_pane_is_drained_while_the_history_is_in_use() {
+    let dir = tempfile_dir("drain-busy-history");
+    let model = FakeModel::start(vec![]);
+    let mut pane = pane_on_file(&model, &dir);
+    let session = pane.port.inner.lock().unwrap().session.clone();
+    let (held, is_held) = mpsc::channel();
+    let (release, gate) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let history = session.history_file().unwrap();
+        let _in_use = history.in_use_for_test();
+        held.send(()).unwrap();
+        let _ = gate.recv_timeout(Duration::from_secs(10));
+    });
+    is_held.recv().unwrap();
+    let from = Instant::now();
+    pane.drain();
+    let took = from.elapsed();
+    drop(release);
+    assert!(took < Duration::from_secs(5), "the drain waited for the history: {took:?}");
+}
+
 #[test]
 fn a_summary_cannot_land_after_the_last_call() {
     let model = FakeModel::start(vec![]);
@@ -2950,6 +3070,33 @@ fn stop_in_the_pane_cancels_a_background_summary_and_does_not_restart() {
 }
 
 #[test]
+fn a_tab_shows_that_its_models_window_is_not_known() {
+    use claude_switch_agent::compaction::Policy;
+    let dir = tempfile_dir("window-not-known");
+    let model = FakeModel::start(vec![answer("done")]);
+    let (tx, woke) = mpsc::channel();
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    let mut c = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    c.endpoint_name = Some("Claude".into());
+    c.system_prompt = "fixed ".repeat(12_750);
+    c.cwd = dir.clone();
+    c.compaction = Some(Policy::local(Default::default()));
+    let s = Session::open_file("s", c, &dir.join("s.jsonl"), wake.clone()).unwrap();
+    let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    let port = NativePort::new(s, model_ref, None, Default::default(), wake);
+    let mut pane = Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: vec![], resets: 0 };
+    pane.send(1, "p", "work");
+    pane.until("the note and the answer", |p| {
+        let note = |i: &Item| matches!(&i.kind, ItemKind::Notice { kind: NoticeKind::Info, text } if text.contains("The context window of sonnet is not known"));
+        p.status.run == RunState::Idle
+            && p.items.values().filter(|i| note(i)).count() == 1
+            && p.items.values().any(|i| matches!(&i.kind, ItemKind::Assistant { markdown, .. } if markdown.contains("done")))
+    });
+}
+
+#[test]
 fn failed_handover_client_build_holds_the_original_submission_without_taking_it() {
     let dir = tempfile_dir("handover-build");
     let (tx, woke) = mpsc::channel();
@@ -2992,6 +3139,36 @@ fn failed_handover_client_build_holds_the_original_submission_without_taking_it(
     let inner = pane.port.inner.lock().unwrap();
     assert!(!inner.session.has_submission(&record.id));
     assert!(inner.session.conversation().messages().is_empty());
+}
+
+#[test]
+fn retry_event_sets_status_retry_and_clears_on_progress_or_idle() {
+    let dir = tempfile_dir("retry-status");
+    let model = FakeModel::start(Vec::new());
+    let mut pane = open(&model, &dir);
+    {
+        let mut inner = pane.port.inner.lock().unwrap();
+        inner.event(Event::Retry(claude_switch_agent::retry::Retry {
+            attempt: 1,
+            max: 3,
+            error: "503 overloaded".into(),
+        }));
+    }
+    pane.drain();
+    assert_eq!(pane.status.retry, Some(crate::opencode_chat::types::RetryStatus { attempt: 1, max: 3 }));
+    {
+        let mut inner = pane.port.inner.lock().unwrap();
+        inner.event(Event::Text { message: "m1".into(), text: "recovered".into() });
+    }
+    pane.drain();
+    assert_eq!(pane.status.retry, None);
+    {
+        let mut inner = pane.port.inner.lock().unwrap();
+        inner.event(Event::Retry(claude_switch_agent::retry::Retry { attempt: 2, max: 3, error: "timeout".into() }));
+        inner.event(Event::Idle(claude_switch_agent::End::Done));
+    }
+    pane.drain();
+    assert_eq!(pane.status.retry, None);
 }
 
 #[test]

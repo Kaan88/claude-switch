@@ -26,7 +26,7 @@ use std::time::Instant;
 const NAV_W: f32 = 146.0;
 const NAV_ROW: f32 = 32.0;
 /// The shortest a rail row gets when the pages do not fit a short window at [`NAV_ROW`].
-const NAV_ROW_MIN: f32 = 26.0;
+const NAV_ROW_MIN: f32 = 25.0;
 const NAV_TOP: f32 = 54.0;
 const GAP: f32 = 8.0;
 // Allow the native form's own dialog margins (16 on each side and 24 above/below).
@@ -149,7 +149,7 @@ impl Settings {
         }
     }
 
-    pub(in super::super) fn category(&self) -> &'static str {
+    pub(crate) fn category(&self) -> &'static str {
         pages()[self.index].0
     }
 
@@ -941,11 +941,13 @@ mod tests {
 
     const PEEK_WINDOW: Rect = Rect::new(0.0, 0.0, 1000.0, 700.0);
 
-    /// The demo's sessions, for a window that looks like one.
-    fn peek_state(dark: bool) -> AppState {
+    /// The demo's sessions, for a window that looks like one, and one time for all its pictures:
+    /// the list and the details say how long ago a session was active.
+    fn peek_state(dark: bool) -> (AppState, crate::list::FixedNow) {
+        let now = crate::list::FixedNow::start();
         let mut st = AppState::new(Source::Demo, Some(dark), Default::default());
         st.apply_scan(crate::demo::scan(&st.config));
-        st
+        (st, now)
     }
 
     /// The window under Settings: its page, title bar, session list and details.
@@ -1034,7 +1036,7 @@ mod tests {
     fn holding_peek_shows_the_window_exactly_and_letting_go_brings_settings_back_as_it_was() {
         use std::time::Duration;
         for (dark, name) in [(true, "dark"), (false, "light")] {
-            let mut st = peek_state(dark);
+            let (mut st, _now) = peek_state(dark);
             for scale in [1.0, 1.5] {
                 let mut s = Settings::new(&st, 0);
                 let mut anim = Animator::new();
@@ -1076,17 +1078,10 @@ mod tests {
                     at += Duration::from_millis(16);
                     peeking = Some(peek_frame(&mut st, &mut s, &mut anim, at, scale));
                 }
-                let (mut peeking, moving) = peeking.unwrap();
+                let (peeking, moving) = peeking.unwrap();
                 assert!(!moving);
                 let pill = pill_at(scale);
-                // The window as it is now: the list's times ("2 min ago") follow the clock, and a
-                // slow run can cross a minute since the first frame, or between these two draws:
-                // then both are drawn once more.
-                let mut base = base_frame(&mut st, scale);
-                if differing(&peeking, &base, peek::pill_bounds(pill), scale) != 0 {
-                    peeking = peek_frame(&mut st, &mut s, &mut anim, at, scale).0;
-                    base = base_frame(&mut st, scale);
-                }
+                let base = base_frame(&mut st, scale);
                 assert_eq!(
                     differing(&peeking, &base, peek::pill_bounds(pill), scale),
                     0,
@@ -1131,7 +1126,7 @@ mod tests {
     #[test]
     fn reduce_motion_and_the_systems_reduced_motion_snap_the_peek() {
         use mdshared_ui::anim::Policy;
-        let mut st = peek_state(true);
+        let (mut st, _now) = peek_state(true);
         for (policy, reduced) in [(Some(Policy::Never), false), (None, true)] {
             let mut anim = Animator::new();
             if let Some(policy) = policy {
@@ -1215,7 +1210,7 @@ mod tests {
     fn with_mica_or_acrylic_a_peek_leaves_the_material_showing_as_without_settings() {
         use std::time::Duration;
         for (dark, backdrop) in [(true, "mica"), (false, "acrylic")] {
-            let mut st = peek_state(dark);
+            let (mut st, _now) = peek_state(dark);
             st.config.appearance.backdrop = backdrop.into();
             let key = mdshared_ui::frost::key_colour(st.pal());
             let mut s = Settings::new(&st, 0);
@@ -1235,8 +1230,6 @@ mod tests {
             }
             let (peeking, moving) = last.unwrap();
             assert!(!moving);
-            // The window under it shows the real clock (how long ago a session was active, a
-            // scrollbar's fade): compare with the window drawn at the same moment.
             let base = base_frame(&mut st, 1.0);
             let changed = differing(&peeking, &base, peek::pill_bounds(pill_at(1.0)), 1.0);
             assert_eq!(changed, 0, "{backdrop}: {:?}", changed_bounds(&peeking, &base));
@@ -1248,7 +1241,7 @@ mod tests {
 
     #[test]
     fn every_page_has_peek_at_the_same_place_and_it_peeks_there() {
-        let mut st = peek_state(true);
+        let (mut st, _now) = peek_state(true);
         let mut place = None;
         for (index, (name, _)) in pages().iter().enumerate() {
             let mut s = Settings::new(&st, index);
@@ -1388,6 +1381,7 @@ mod tests {
                     format: NativeFormat::Anthropic,
                     base_url: "http://gateway.lan:8080".into(),
                     key_env: None,
+                    env_origin_unverified: false,
                     chatgpt: false,
                     models: vec![model("sonnet[1m]", Some(1_000_000)), model("opus", None)],
                     cold_minutes: None,
@@ -1398,6 +1392,7 @@ mod tests {
                     format: NativeFormat::OpenAi,
                     base_url: "http://gateway.lan:8080/v1".into(),
                     key_env: Some("GATEWAY_KEY".into()),
+                    env_origin_unverified: false,
                     chatgpt: false,
                     models: vec![model("gpt-6.2-sol", None)],
                     cold_minutes: Some(55),

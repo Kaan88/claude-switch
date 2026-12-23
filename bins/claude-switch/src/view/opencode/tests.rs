@@ -1,4 +1,5 @@
 mod mouse;
+mod native_composer;
 mod send_now;
 
 use std::collections::VecDeque;
@@ -28,6 +29,7 @@ struct PortInner {
     updates: VecDeque<Update>,
     commands: Vec<Command>,
     reject_sends: bool,
+    endpoint: Option<claude_switch_core::config::Endpoint>,
 }
 
 #[derive(Clone, Default)]
@@ -52,6 +54,10 @@ impl FakePort {
         self.push(Update::Status(Box::new(status)));
     }
 
+    fn set_native_endpoint(&self, endpoint: claude_switch_core::config::Endpoint) {
+        self.inner.lock().unwrap().endpoint = Some(endpoint);
+    }
+
     fn take_commands(&self) -> Vec<Command> {
         std::mem::take(&mut self.inner.lock().unwrap().commands)
     }
@@ -69,6 +75,12 @@ impl Port for FakePort {
 
     fn drain(&self) -> Vec<Update> {
         self.inner.lock().unwrap().updates.drain(..).collect()
+    }
+
+    fn native_target(&self, _pending: bool) -> Option<crate::opencode_chat::types::SendTarget> {
+        let endpoint = self.inner.lock().unwrap().endpoint.clone()?;
+        let model = ModelRef { provider: endpoint.name.clone(), id: "m".into(), variant: None };
+        Some(crate::opencode_chat::types::SendTarget { endpoint, model })
     }
 }
 
@@ -558,6 +570,7 @@ fn tab_activity_keeps_the_ball_lit_while_a_shell_or_script_runs_on() {
         state,
         ended: None,
         script: false,
+        is_call: false,
         title: "npm run dev".into(),
         started: Some(1),
     };
@@ -577,6 +590,101 @@ fn tab_activity_keeps_the_ball_lit_while_a_shell_or_script_runs_on() {
     port.push_status(status);
     ChatPane::drain(&mut pane, Instant::now());
     assert!(!pane.background_running());
+}
+
+#[test]
+fn tab_activity_keeps_the_ball_lit_for_subagent_worker_and_mcp_call() {
+    use crate::opencode_chat::panels::{Child, ChildState, Shell, WorkerRun};
+    use crate::opencode_chat_tab::ChatPane;
+    use claude_switch_core::bridge::{Job as BridgeJob, State as BridgeState, WorkerCall};
+
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    pane.set_native();
+
+    // 1. Subagent only (turn idle, no shells, no workers).
+    let mut status = Status { run: RunState::Idle, ..ready_status() };
+    status.panels.children =
+        std::sync::Arc::new(vec![Child { id: "child-1".into(), state: ChildState::Running, ..Default::default() }]);
+    port.push_status(status);
+    let drained = ChatPane::drain(&mut pane, Instant::now());
+    assert!(!pane.running());
+    assert!(pane.background_running(), "active subagent must mark tab as working");
+    assert!(drained.strip, "strip must redraw when subagent starts");
+
+    // 2. Worker job only (turn idle, no shells, no children).
+    port.push_status(Status { run: RunState::Idle, ..ready_status() });
+    ChatPane::drain(&mut pane, Instant::now());
+    assert!(!pane.background_running());
+    pane.set_workers_for_test(vec![WorkerRun {
+        job: "job-1".into(),
+        call: "call-1".into(),
+        input: WorkerCall::default(),
+        started: Some(1_000),
+        state: Some(std::sync::Arc::new(BridgeJob {
+            id: "job-1".into(),
+            label: Some("worker task".into()),
+            worker: Some("codex".into()),
+            model: None,
+            effort: None,
+            effort_default: false,
+            directory: PathBuf::new(),
+            dir: PathBuf::from("/tmp"),
+            state: BridgeState::Running,
+            owner_gone: false,
+            started_ms: 1_000,
+            running_ms: Some(1_000),
+            finished_ms: None,
+            last_event_ms: None,
+            last_tool: None,
+            in_flight: None,
+            waiting: None,
+            owner: Some(1),
+            child_pid: None,
+            saved_ms: 1_000,
+            log: PathBuf::new(),
+        })),
+    }]);
+    assert!(pane.background_running(), "live worker job must mark tab as working");
+
+    // 3. Background MCP call only (turn idle, Shell with is_call = true).
+    pane.set_workers_for_test(Vec::new());
+    let mut mcp_status = Status { run: RunState::Idle, ..ready_status() };
+    mcp_status.panels.shells = vec![Shell {
+        id: "call_1".into(),
+        state: ChildState::Running,
+        ended: None,
+        script: false,
+        is_call: true,
+        title: "browse · open".into(),
+        started: Some(1),
+    }];
+    port.push_status(mcp_status);
+    ChatPane::drain(&mut pane, Instant::now());
+    assert!(pane.background_running(), "active MCP call must mark tab as working");
+}
+
+#[test]
+fn working_footer_shows_retrying_while_request_retries() {
+    use crate::opencode_chat::types::RetryStatus;
+    use crate::opencode_chat_tab::ChatPane;
+
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    let now = Instant::now();
+
+    let mut status = Status { run: RunState::Running, ..ready_status() };
+    status.retry = Some(RetryStatus { attempt: 2, max: 3 });
+    port.push_status(status);
+    ChatPane::drain(&mut pane, now);
+    let label = pane.working_label_for_test(now).expect("working footer present");
+    assert!(label.starts_with("Retrying (2/3)…"), "expected Retrying label, got {label:?}");
+
+    // Clearing retry returns to ordinary Working label.
+    port.push_status(Status { run: RunState::Running, retry: None, ..ready_status() });
+    ChatPane::drain(&mut pane, now);
+    let label = pane.working_label_for_test(now).expect("working footer present");
+    assert!(label.starts_with("Working…"), "expected Working label, got {label:?}");
 }
 
 #[test]
@@ -1604,6 +1712,172 @@ fn asks_keyboard_isolation_and_real_card_routing() {
     assert_eq!(pane.key(Some(&KeyName::Enter), Mods::default(), None, false, armed2), Some(PaneEvent::OpenTerminal));
 }
 
+#[test]
+fn touched_model_picker_stays_frozen_across_hover_highlight_submenu_search_and_scroll() {
+    let make_models = |ids: &[&str], with_variants: bool| -> Vec<ModelInfo> {
+        ids.iter()
+            .map(|id| ModelInfo {
+                provider: "Gateway".into(),
+                id: (*id).into(),
+                name: (*id).into(),
+                variants: if with_variants { vec!["low".into(), "high".into()] } else { Vec::new() },
+                default_variant: None,
+                images: None,
+            })
+            .collect()
+    };
+    let open_with = |models: Vec<ModelInfo>| -> (FakePort, OpenCodePane) {
+        let port = FakePort::new();
+        let mut st = ready_status();
+        st.model = Some(ModelRef { provider: "Gateway".into(), id: models[0].id.clone(), variant: None });
+        st.models = models;
+        port.push_status(st);
+        let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+        pane.set_native();
+        let now = Instant::now();
+        draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+        let chip = pane.composer.hit_rect(ToolbarHit::Model).expect("model chip");
+        pane.pointer_press(chip.cx(), chip.cy(), Button::Left, 1, Mods::default(), now);
+        draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+        assert_eq!(pane.composer.picker_kind(), Some(PickerKind::Model));
+        (port, pane)
+    };
+    let push_updated = |port: &FakePort, pane: &mut OpenCodePane, models: Vec<ModelInfo>| {
+        let mut st = pane.status.clone();
+        st.models = models;
+        port.push_status(st);
+        pane.drain();
+    };
+    let now = Instant::now();
+
+    // 0. Untouched picker rebuilds in place when fresh models arrive.
+    {
+        let (port, mut pane) = open_with(make_models(&["alpha", "beta"], false));
+        push_updated(&port, &mut pane, make_models(&["fresh-first", "alpha"], false));
+        assert_eq!(pane.composer.model_picker_rebuilds, 1);
+        assert_eq!(pane.composer.model_picker_rows().unwrap()[0].0, "fresh-first");
+    }
+
+    // 1. Hovered row freezes the open picker; clicking picks the exact shown model.
+    {
+        let (port, mut pane) = open_with(make_models(&["alpha", "beta"], false));
+        let (row_rect, label) = pane.composer.picker_row(1);
+        assert_eq!(label, "beta");
+        pane.pointer_move(row_rect.cx(), row_rect.cy(), now);
+        push_updated(&port, &mut pane, make_models(&["inserted-top", "alpha", "beta"], false));
+        assert_eq!(pane.composer.model_picker_rebuilds, 0, "hovered picker must not rebuild");
+        assert_eq!(pane.composer.picker_row(1).1, "beta");
+        pane.pointer_press(row_rect.cx(), row_rect.cy(), Button::Left, 1, Mods::default(), now);
+        assert_eq!(
+            port.take_commands(),
+            vec![Command::Model(ModelRef { provider: "Gateway".into(), id: "beta".into(), variant: None })]
+        );
+        // Next time the picker opens, it reads the fresh list.
+        let chip = pane.composer.hit_rect(ToolbarHit::Model).unwrap();
+        pane.pointer_press(chip.cx(), chip.cy(), Button::Left, 1, Mods::default(), now);
+        assert_eq!(pane.composer.model_picker_rows().unwrap()[0].0, "inserted-top");
+    }
+
+    // 2. Keyboard-highlighted row freezes the open picker; Enter picks the highlighted model.
+    {
+        let (port, mut pane) = open_with(make_models(&["alpha", "beta"], false));
+        pane.key(Some(&KeyName::Down), Mods::default(), None, false, now);
+        pane.key(Some(&KeyName::Down), Mods::default(), None, false, now);
+        push_updated(&port, &mut pane, make_models(&["inserted-top", "alpha", "beta"], false));
+        assert_eq!(pane.composer.model_picker_rebuilds, 0, "highlighted picker must not rebuild");
+        pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+        assert_eq!(
+            port.take_commands(),
+            vec![Command::Model(ModelRef { provider: "Gateway".into(), id: "beta".into(), variant: None })]
+        );
+    }
+
+    // 3. Open effort submenu freezes the open picker; Enter picks the highlighted effort.
+    {
+        let (port, mut pane) = open_with(make_models(&["alpha", "beta"], true));
+        pane.key(Some(&KeyName::Down), Mods::default(), None, false, now);
+        pane.key(Some(&KeyName::Right), Mods::default(), None, false, now);
+        push_updated(&port, &mut pane, make_models(&["inserted-top", "alpha"], true));
+        assert_eq!(pane.composer.model_picker_rebuilds, 0, "open effort submenu must not rebuild");
+        pane.key(Some(&KeyName::Down), Mods::default(), None, false, now);
+        pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+        assert_eq!(
+            port.take_commands(),
+            vec![Command::Model(ModelRef {
+                provider: "Gateway".into(),
+                id: "alpha".into(),
+                variant: Some("low".into()),
+            })]
+        );
+    }
+
+    // 4. Search text typed freezes the open picker.
+    {
+        let many = ["m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9", "target-model"];
+        let (port, mut pane) = open_with(make_models(&many, false));
+        assert!(pane.composer.has_model_filter());
+        pane.text("target", now);
+        assert_eq!(pane.composer.picker_query(), "target");
+        push_updated(&port, &mut pane, make_models(&["brand-new", "m1"], false));
+        assert_eq!(pane.composer.model_picker_rebuilds, 0, "filtered picker must not rebuild");
+        assert_eq!(pane.composer.picker_query(), "target");
+    }
+
+    // 5. Scrolling the open picker freezes it.
+    {
+        let many = ["m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9", "m10"];
+        let (port, mut pane) = open_with(make_models(&many, false));
+        let (row_rect, _) = pane.composer.picker_row(0);
+        pane.wheel(row_rect.cx(), row_rect.cy(), 0.0, -40.0, now);
+        push_updated(&port, &mut pane, make_models(&["brand-new", "m1"], false));
+        assert_eq!(pane.composer.model_picker_rebuilds, 0, "scrolled picker must not rebuild");
+    }
+}
+
+#[test]
+fn picture_metadata_update_never_rebuilds_open_model_picker() {
+    let port = FakePort::new();
+    let mut st = ready_status();
+    st.model = Some(ModelRef { provider: "Gateway".into(), id: "alpha".into(), variant: None });
+    st.models = vec![
+        ModelInfo {
+            provider: "Gateway".into(),
+            id: "alpha".into(),
+            name: "alpha".into(),
+            variants: Vec::new(),
+            default_variant: None,
+            images: None,
+        },
+        ModelInfo {
+            provider: "Gateway".into(),
+            id: "beta".into(),
+            name: "beta".into(),
+            variants: Vec::new(),
+            default_variant: None,
+            images: None,
+        },
+    ];
+    port.push_status(st.clone());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    pane.set_native();
+    let now = Instant::now();
+    draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+    let chip = pane.composer.hit_rect(ToolbarHit::Model).unwrap();
+    pane.pointer_press(chip.cx(), chip.cy(), Button::Left, 1, Mods::default(), now);
+    assert_eq!(pane.composer.picker_kind(), Some(PickerKind::Model));
+    assert_eq!(pane.composer.model_picker_rebuilds, 0);
+
+    // Picture-support lookup resolves `images` without changing model ids/names/variants.
+    let mut updated = st;
+    updated.models[0].images = Some(true);
+    updated.models[1].images = Some(false);
+    port.push_status(updated);
+    pane.drain();
+    assert_eq!(pane.composer.model_picker_rebuilds, 0, "picture metadata alone must never rebuild open picker");
+    assert_eq!(pane.status.models[0].images, Some(true));
+    assert_eq!(pane.status.models[1].images, Some(false));
+}
+
 // ---- Offscreen Pictures (ignored, inspected manually) -------------------------------------
 
 fn blit_side_by_side(left: &Bitmap, right: &Bitmap, pal: &Palette, label_l: &str, label_r: &str, scale: f32) -> Bitmap {
@@ -2233,7 +2507,10 @@ fn only_operations_covered_by_a_save_leave_the_pending_queue() {
         pane.pending_ops.push(StagedOp {
             destination: None,
             checkpoint_gen: None,
-            kind: StagedOpKind::Send(a.clone()),
+            kind: StagedOpKind::Send {
+                record: a.clone(),
+                cleanup: crate::view::opencode::composer::DraftCleanup::FullDraft,
+            },
         });
         pane.tag_staged_ops(1);
         pane.pending_ops.push(StagedOp {

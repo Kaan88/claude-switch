@@ -720,21 +720,41 @@ pub struct RequestList {
     pub outcomes: std::collections::HashMap<String, RequestOutcome>,
 }
 
+/// A failed model request currently being retried.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetryStatus {
+    pub attempt: u32,
+    pub max: u32,
+}
+
 /// Everything the pane shows beside the conversation. Sent whole when any of it changes.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Status {
     pub(crate) native_limit: Option<crate::native_chat::limit::Line>,
     pub(crate) native_goal: Option<crate::native_chat::goal::Line>,
+    /// One suggested follow-up prompt after a completed native turn (accepted with Tab).
+    pub next_prompt: Option<String>,
     /// A pending model switch is waiting for an in-flight summary to finish.
     pub(crate) native_switch_waiting: bool,
+    /// The held messages that go by themselves once the pending model change is done.
+    pub(crate) native_sends_waiting: Vec<String>,
     /// A requested handover is waiting for running subagents to finish.
     pub(crate) native_handover_waiting: bool,
+    /// The tab's current model is no longer listed on its endpoint.
+    pub(crate) native_model_unlisted: bool,
+    /// Small note shown in the model picker when a background refresh failed.
+    pub(crate) native_models_note: Option<String>,
+    /// A model call of a native tab, or of its subagents, waits for a busy gateway: the line that
+    /// says so. Not `notice`, which it would push out.
+    pub(crate) native_busy: Option<String>,
     /// The cards that give up when nobody answers (native agent).
     pub(crate) ask_deadlines: Vec<AskDeadline>,
     /// Unfinished answer and reasoning parts in the visible transcript.
     pub streaming: Vec<ItemId>,
     pub link: LinkState,
     pub run: RunState,
+    /// Present while a failed model request is being retried.
+    pub retry: Option<RetryStatus>,
     /// Survives adjacent status updates being coalesced, even a whole fast turn.
     pub turn_number: u64,
     pub deleted: bool,
@@ -936,6 +956,14 @@ pub enum Command {
         text: String,
         raw: String,
     },
+    /// Runs a native custom command or skill while keeping attachments (pictures / paste cards).
+    NativeSlash {
+        operation: u64,
+        id: String,
+        name: String,
+        text: String,
+        prompt: PromptText,
+    },
     /// Triggers session compaction (`POST /api/session/{id}/compact`).
     Compact {
         operation: u64,
@@ -979,12 +1007,40 @@ impl Drop for SideJob {
     }
 }
 
+/// Where a message of a native tab goes. Fixed when the user sends it and compared once more right
+/// before it is delivered: a message whose target is no longer the tab's stays held.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SendTarget {
+    pub endpoint: claude_switch_core::config::Endpoint,
+    /// With its effort, as the variant.
+    pub model: ModelRef,
+}
+
+impl SendTarget {
+    /// The same service, model and effort. The endpoint's list of models may have changed.
+    pub fn same(&self, other: &SendTarget) -> bool {
+        self.endpoint.fits(&other.endpoint) && self.model == other.model
+    }
+}
+
 /// The window's end of a chat. Nothing here blocks; dropping it detaches the tab and leaves the
 /// session running in OpenCode.
 pub trait Port: Send {
-    fn native_endpoint(&self, _pending: bool) -> Option<claude_switch_core::config::Endpoint> {
+    fn remote_parent(&self) -> Option<crate::remote::Parent> {
         None
     }
+
+    /// Where a message sent now goes in a native tab: to the model picked and not changed to yet
+    /// (`pending`), else to the one the tab is on.
+    fn native_target(&self, _pending: bool) -> Option<SendTarget> {
+        None
+    }
+
+    /// Updates a native port's live model list and picker note from the current config.
+    fn update_native_models(&self, _models: Vec<crate::native_chat::ModelLookupEntry>, _note: Option<String>) {}
+
+    /// Updates a native port's context window limit and percentage when idle.
+    fn update_native_context_window(&self, _window: Option<u64>) {}
 
     /// Queues `command` for the chat. Returns `false` if it could not be accepted (queue full or
     /// hub gone).

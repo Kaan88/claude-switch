@@ -40,7 +40,7 @@ pub(super) const ADD: u32 = 12003;
 pub(super) const ADD_CHATGPT: u32 = 12004;
 /// Each endpoint's rows: `FIRST + STRIDE * slot + part`, with a slot kept for its name.
 const FIRST: u32 = 0x4000_0000;
-const STRIDE: u32 = 100;
+const STRIDE: u32 = 200;
 const SHOWN_ENDPOINTS: usize = 16;
 const FORMAT: u32 = 1;
 const URL: u32 = 2;
@@ -59,6 +59,8 @@ const USAGE: u32 = 12;
 const COLD: u32 = 13;
 /// A model's context window: `MODEL + its place`, up to 64 models.
 const MODEL: u32 = 20;
+/// Reset a model's learned lower context limit: `RESET_LEARNED + its place`, up to 64 models.
+const RESET_LEARNED: u32 = 100;
 /// A saved rule's Remove: `RULE + its place`, for the first `SHOWN_RULES`.
 const RULE: u32 = 17000;
 const SHOWN_RULES: usize = 1024;
@@ -106,9 +108,24 @@ const SEARCH_KINDS: [&str; 4] = ["SearXNG", "Brave Search", "Tavily", "Exa"];
 
 /// What a worker thread brings back for one endpoint.
 pub(super) enum Done {
-    Models(Result<Vec<claude_switch_agent::probe::Listed>, String>),
+    Models(Result<claude_switch_agent::probe::ModelRead, String>),
     Test(Result<String, String>),
     SignIn(Result<crate::chatgpt_login::Stored, String>),
+}
+
+/// Either a Settings-owned worker job or a reused background model-refresh job.
+pub(super) enum PageJob {
+    Page(Job<Done>),
+    Models(Job<Result<claude_switch_agent::probe::ModelRead, String>>),
+}
+
+impl PageJob {
+    fn finished(&self) -> Option<Option<Done>> {
+        match self {
+            PageJob::Page(job) => job.finished(),
+            PageJob::Models(job) => job.finished().map(|r| r.map(Done::Models)),
+        }
+    }
 }
 
 /// How long the browser has to finish a ChatGPT sign-in.
@@ -126,6 +143,8 @@ pub(crate) struct AutoCheckRequest {
 }
 
 type WindowEdits = HashMap<(usize, String), (Instant, Option<u64>)>;
+/// The model whose window a row holds, by the row's id. The row's label is only for reading.
+type ShownModels = HashMap<u32, String>;
 type AutoCheckJob = (AutoCheckRequest, Job<Result<(), AutoCheckError>>);
 
 /// The page's state that is not a setting.
@@ -135,6 +154,7 @@ pub(crate) struct Read {
     pub(super) origin_binding_failed: bool,
     next_endpoint_slot: usize,
     window_edits: WindowEdits,
+    shown_models: std::cell::RefCell<ShownModels>,
     /// Typed keys not saved yet, by their name in the credential store ([`Endpoint::secret`]).
     /// Never shown back, never written anywhere else.
     pub(super) typed_keys: HashMap<String, String>,
@@ -169,12 +189,12 @@ pub(crate) struct Read {
     /// The global instructions part's files: what a job last found and the job running.
     pub(super) files: native_instructions::Files,
     /// The running read or test: the endpoint's name and its job.
-    pub(super) job: Option<(String, Job<Done>)>,
+    pub(super) job: Option<(String, PageJob)>,
     /// Background auto-mode availability and folder preflight check (tied to tab + folder; B7).
     pub(crate) auto_check: Option<AutoCheckJob>,
     pub(crate) auto_check_generation: u64,
     revoking: Vec<Job<Result<(), String>>>,
-    model_job_endpoint: Option<(Endpoint, usize)>,
+    model_job_endpoint: Option<(Endpoint, usize, u64)>,
     credentials: key_jobs::Queue,
 }
 
@@ -195,6 +215,15 @@ impl Read {
 
     pub(crate) fn key_is_changing(&self, name: &str) -> bool {
         self.credentials.changing(name)
+    }
+
+    pub(crate) fn job_running_for(&self, name: &str) -> bool {
+        self.job.as_ref().is_some_and(|(active, _)| active == name)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_job(&self) -> bool {
+        self.job.is_some()
     }
 }
 
@@ -377,15 +406,39 @@ pub(super) fn model_rows(st: &AppState, i: usize, e: &Endpoint) -> Vec<Row> {
     };
     rows.push(Row::action(id(i, READ_MODELS), models, "Read models"));
     for (k, m) in e.models.iter().enumerate().take(64) {
+        page.shown_models.borrow_mut().insert(id(i, MODEL + k as u32), m.id.clone());
+        let learned = (!m.manual_window).then(|| st.config.native_agent.learned_window(e, &m.id)).flatten();
+        let help = if m.manual_window {
+            "Context window (manual override).".to_owned()
+        } else if let Some(w) = learned {
+            format!("Context window (learned limit: {w}).")
+        } else if m.context_window.is_some() {
+            "Context window (from provider).".to_owned()
+        } else {
+            "Context window in tokens.".to_owned()
+        };
         rows.push(
             Row::text(
                 id(i, MODEL + k as u32),
                 m.id.clone(),
                 m.context_window.map(|w| w.to_string()).unwrap_or_default(),
             )
-            .placeholder("from the catalogue")
-            .help("Context window in tokens."),
+            .placeholder(match (e.window_of(&m.id), learned) {
+                (Some(window), _) => format!("{window}, as without the effort"),
+                (None, Some(window)) => format!("{window}, learned"),
+                (None, None) => {
+                    format!("not known, {} assumed", claude_switch_agent::config::effective_window(None))
+                }
+            })
+            .help(help),
         );
+        if let Some(w) = learned {
+            rows.push(Row::action(
+                id(i, RESET_LEARNED + k as u32),
+                format!("Learned limit for {}: {w} tokens", m.id),
+                "Reset",
+            ));
+        }
     }
     let test = page.notes.get(&e.name).cloned().unwrap_or_else(|| match e.models.first() {
         Some(m) => format!("Test with {}", m.id),
@@ -486,7 +539,8 @@ fn search_rows(st: &AppState) -> Vec<Row> {
             .placeholder("http://searxng:8888")
             .help("Needed for SearXNG; optional for others."),
         Row::action(ADD_SEARCH, "The search provider above", "Add"),
-        Row::header("WebSearch asks before each search; native tabs use it from their next session"),
+        Row::header("WebSearch asks unless the tab's mode or a rule allows it"),
+        Row::header("Native tabs use it from their next request"),
     ]);
     rows
 }
@@ -516,6 +570,7 @@ fn search_change(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
                     if p.kind != SearchKind::SearXng || !t.is_empty() {
                         st.config.native_agent.search[i].base_url = t.to_owned();
                         save(st);
+                        st.sync_native_search();
                     }
                     return false;
                 }
@@ -532,7 +587,9 @@ fn search_change(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
                     let var = (!t.is_empty()).then(|| t.to_owned());
                     if var.as_deref().is_none_or(claude_switch_core::config::valid_env) {
                         st.config.native_agent.search[i].key_env = var;
+                        st.invalidate_search_key_cache();
                         save(st);
+                        st.sync_native_search();
                     }
                     return false;
                 }
@@ -545,6 +602,7 @@ fn search_change(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
                         agent.search.iter().find(|x| x.name != p.name).map(|x| x.name.clone())
                     };
                     save(st);
+                    st.sync_native_search();
                 }
                 (S_REMOVE, None) => {
                     if !remove_key(st, &secret) {
@@ -555,7 +613,9 @@ fn search_change(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
                     if agent.search_default.as_deref() == Some(p.name.as_str()) {
                         agent.search_default = None;
                     }
+                    st.invalidate_search_key_cache();
                     save(st);
+                    st.sync_native_search();
                 }
                 _ => return false,
             }
@@ -590,6 +650,7 @@ fn add_search(st: &mut AppState) {
     st.native_page.new_search_name.clear();
     st.native_page.new_search_url.clear();
     save(st);
+    st.sync_native_search();
 }
 
 /// Switch's MCP servers, the form for a new one, and the projects' servers allowed to run.
@@ -622,7 +683,7 @@ fn mcp_rows(st: &AppState) -> Vec<Row> {
     for (i, a) in agent.mcp_allowed.iter().enumerate().take(SHOWN_ALLOWED) {
         rows.push(Row::action(ALLOWED + i as u32, a.name.clone(), "Remove").help(format!("In {}", a.folder)));
     }
-    rows.push(Row::header("Native tabs start these with their next session"));
+    rows.push(Row::header("Native tabs use these from their next request"));
     rows
 }
 
@@ -667,6 +728,7 @@ fn set_browser(st: &mut AppState, on: bool) {
         servers.push(entry);
     }
     save(st);
+    st.sync_native_mcp();
 }
 
 fn mcp_id(index: usize, part: u32) -> u32 {
@@ -722,6 +784,7 @@ fn add_mcp(st: &mut AppState) {
         st.native_page.new_mcp_command.clear();
         st.native_page.mcp_note = None;
         save(st);
+        st.sync_native_mcp();
         return;
     };
     st.native_page.mcp_note = Some(note.to_owned());
@@ -750,6 +813,7 @@ fn import_mcp(st: &mut AppState) {
         n => format!("Copied {n} servers from OpenCode's"),
     });
     save(st);
+    st.sync_native_mcp();
 }
 
 /// A change or a press in the MCP part. False when the page needs no rebuild (typing).
@@ -780,6 +844,7 @@ fn mcp_change(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
             if i < st.config.native_agent.mcp_allowed.len() {
                 st.config.native_agent.mcp_allowed.remove(i);
                 save(st);
+                st.sync_native_mcp();
             }
             true
         }
@@ -797,6 +862,7 @@ fn mcp_change(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
                 _ => return false,
             }
             save(st);
+            st.sync_native_mcp();
             true
         }
         _ => false,
@@ -839,15 +905,17 @@ fn add_chatgpt(st: &mut AppState) {
         .find(|n| !endpoints.iter().any(|e| e.name == *n))
         .unwrap_or_default();
     let i = st.config.native_agent.add_endpoint(Endpoint {
-        name,
+        name: name.clone(),
         format: NativeFormat::Responses,
         base_url: claude_switch_agent::chatgpt::API.to_owned(),
         key_env: None,
+        env_origin_unverified: false,
         chatgpt: true,
         models: Vec::new(),
         cold_minutes: None,
         provider: None,
     });
+    st.bump_native_endpoint_generation(&name);
     save(st);
     sign_in(st, i);
 }
@@ -892,7 +960,7 @@ fn sign_in(st: &mut AppState, i: usize) {
         })())
     });
     match job {
-        Ok(job) => st.native_page.job = Some((name, job)),
+        Ok(job) => st.native_page.job = Some((name, PageJob::Page(job))),
         Err(e) => st.error("The sign-in did not start", e.to_string()),
     }
 }
@@ -917,6 +985,7 @@ fn sign_out(st: &mut AppState, name: &str) {
         st.warn("ChatGPT did not end the sign-in", "The sign-out request could not start.".into());
     }
     st.native_page.signed_in.remove(name);
+    st.bump_native_endpoint_generation(name);
 }
 
 fn active_native_tab(st: &AppState) -> Option<(u64, bool, bool)> {
@@ -1236,6 +1305,8 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
     match (part, value) {
         (FORMAT, Some(Value::Choice(c))) => {
             st.config.native_agent.endpoints[i].format = format_of(c);
+            st.config.native_agent.prune_learned_windows();
+            st.bump_native_endpoint_generation(&name);
             save(st);
         }
         (URL, Some(Value::Text(t))) => {
@@ -1245,9 +1316,14 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
                 let origin = claude_switch_agent::providers::origin;
                 let changed = origin(t) != origin(&st.config.native_agent.endpoints[i].base_url);
                 st.config.native_agent.endpoints[i].base_url = t.to_owned();
+                st.config.native_agent.prune_learned_windows();
                 if changed {
+                    if st.config.native_agent.endpoints[i].key_env.is_some() {
+                        st.config.native_agent.endpoints[i].env_origin_unverified = true;
+                    }
                     forget_key_draft(st, i);
                 }
+                st.bump_native_endpoint_generation(&name);
                 save(st);
             }
             return false;
@@ -1260,7 +1336,13 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
             let t = t.trim();
             let var = (!t.is_empty()).then(|| t.to_owned());
             if var.as_deref().is_none_or(valid_env) {
-                st.config.native_agent.endpoints[i].key_env = var;
+                let e = &mut st.config.native_agent.endpoints[i];
+                // Another variable is another key: this address has not been given it by hand yet.
+                if var != e.key_env {
+                    e.env_origin_unverified = var.is_some();
+                }
+                e.key_env = var;
+                st.bump_native_endpoint_generation(&name);
                 save(st);
             }
             return false;
@@ -1291,11 +1373,25 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
                 return false;
             }
             st.config.native_agent.endpoints.remove(i);
+            st.config.native_agent.prune_learned_windows();
+            st.bump_native_endpoint_generation(&name);
             st.native_page.notes.remove(&name);
             st.native_page.model_notes.remove(&name);
             st.native_page.typed_keys.remove(&secret);
             st.native_page.typed_models.remove(&name);
             save(st);
+        }
+        (p, None) if (RESET_LEARNED..RESET_LEARNED + 64).contains(&p) => {
+            let k = (p - RESET_LEARNED) as usize;
+            let endpoint = st.config.native_agent.endpoints[i].clone();
+            if let Some(m) = endpoint.models.get(k) {
+                let model_id = m.id.clone();
+                if st.config.native_agent.clear_learned_window(&endpoint, &model_id) {
+                    save(st);
+                }
+                let restored = st.effective_window_for(&endpoint, &model_id);
+                st.sync_native_model_window(&endpoint, &model_id, restored);
+            }
         }
         (p, Some(Value::Text(t))) if (MODEL..MODEL + 64).contains(&p) => {
             let k = (p - MODEL) as usize;
@@ -1353,22 +1449,39 @@ impl AppState {
 
     pub(crate) fn apply_native_window_edits(&mut self, now: Instant) {
         let mut changed = false;
+        let mut updated = Vec::new();
         for ((slot, model), (_, window)) in self.native_page.window_edits.extract_if(|_, (at, _)| *at <= now) {
-            let target = self
+            let Some(endpoint) = self
                 .config
                 .native_agent
                 .endpoints
                 .iter_mut()
                 .find(|e| self.native_page.endpoint_slots.get(&e.name) == Some(&slot))
-                .and_then(|e| e.models.iter_mut().find(|m| m.id == model));
-            if let Some(m) = target {
+            else {
+                continue;
+            };
+            if let Some(m) = endpoint.models.iter_mut().find(|m| m.id == model) {
                 changed |= m.context_window != window || m.manual_window != window.is_some();
                 m.context_window = window;
                 m.manual_window = window.is_some();
+                let ep = endpoint.clone();
+                updated.push((ep, model));
             }
+        }
+        for (endpoint, model) in updated {
+            changed |= self.config.native_agent.clear_learned_window(&endpoint, &model);
+            // Cleared, a model with an effort in its id has the window of the one without it.
+            let window = self.effective_window_for(&endpoint, &model);
+            self.sync_native_model_window(&endpoint, &model, window);
         }
         if changed {
             save(self);
+        }
+    }
+
+    pub(crate) fn flush_native_window_edits(&mut self) {
+        if let Some(latest) = self.native_page.window_edits.values().map(|(at, _)| *at).max() {
+            self.apply_native_window_edits(latest);
         }
     }
 }
@@ -1396,11 +1509,13 @@ fn add(st: &mut AppState) {
         format: format_of(st.native_page.new_format),
         base_url: url,
         key_env: None,
+        env_origin_unverified: false,
         chatgpt: false,
         models: Vec::new(),
         cold_minutes: None,
         provider: None,
     });
+    st.bump_native_endpoint_generation(&name);
     st.native_page.new_name.clear();
     st.native_page.new_url.clear();
     st.native_page.saved.insert(name, false);
@@ -1435,23 +1550,30 @@ pub(super) fn start(st: &mut AppState, i: usize, models: bool) {
         }
     };
     sync_endpoint_rows(st);
-    let snapshot = (e.clone(), st.native_page.endpoint_slots[&e.name]);
+    let generation = st.native_model_refresh.generation_of(&e);
+    let snapshot = (e.clone(), st.native_page.endpoint_slots[&e.name], generation);
     let source = st.source.clone();
     let name = e.name.clone();
-    let job = Job::start(st.wake_fn(), move |_, _| {
-        let mut config = match crate::native_chat_tab::config_for(&source, &e, &model, None) {
-            Ok(config) => config,
-            Err(why) => return if models { Done::Models(Err(why)) } else { Done::Test(Err(why)) },
-        };
-        if models {
-            config.effort = Some(claude_switch_agent::Effort::Low);
-            let named = e.provider.as_ref().map_or(&[][..], |p| p.typed.as_slice());
-            Done::Models(claude_switch_agent::probe::models_named(&config, named))
-        } else {
-            // At "Default", as a new tab sends it: an endpoint that refuses that request shows here.
-            Done::Test(claude_switch_agent::probe::test(&config))
+    // Reuse an identical in-flight background model read instead of firing a second one.
+    // Settings "Test" leaves any in-flight background model refresh untouched.
+    let job = if models {
+        match st.take_matching_native_model_refresh(&e) {
+            Some(reused) => Ok(PageJob::Models(reused)),
+            None => Job::start(st.wake_fn(), move |_, _| {
+                Done::Models(crate::native_chat_tab::model_refresh::read_endpoint_models_checked(&source, &e))
+            })
+            .map(PageJob::Page),
         }
-    });
+    } else {
+        Job::start(st.wake_fn(), move |_, _| {
+            // At "Default", as a new tab sends it: an endpoint that refuses that request shows here.
+            Done::Test(
+                crate::native_chat_tab::config_for(&source, &e, &model, None)
+                    .and_then(|config| claude_switch_agent::probe::test(&config)),
+            )
+        })
+        .map(PageJob::Page)
+    };
     match job {
         Ok(job) => {
             if models {
@@ -1481,6 +1603,28 @@ pub(crate) fn take_job(st: &mut AppState) -> bool {
 
 pub(crate) fn refresh_open(st: &mut AppState) {
     refresh(st);
+}
+
+#[cfg(test)]
+pub(super) fn test_set_url(st: &mut AppState, i: usize, url: &str) {
+    sync_endpoint_rows(st);
+    let slot = st.native_page.endpoint_slots[&st.config.native_agent.endpoints[i].name];
+    apply(st, id(slot, URL), Some(Value::Text(url.to_owned())));
+}
+
+#[cfg(test)]
+pub(super) fn test_set_key_env(st: &mut AppState, i: usize, name: &str) {
+    sync_endpoint_rows(st);
+    let slot = st.native_page.endpoint_slots[&st.config.native_agent.endpoints[i].name];
+    apply(st, id(slot, KEY_ENV), Some(Value::Text(name.to_owned())));
+}
+
+#[cfg(test)]
+pub(super) fn test_set_typed_models(st: &mut AppState, i: usize, text: &str) {
+    sync_endpoint_rows(st);
+    let slot = st.native_page.endpoint_slots[&st.config.native_agent.endpoints[i].name];
+    apply(st, id(slot, native_providers::TYPED), Some(Value::Text(text.to_owned())));
+    apply(st, id(slot, native_providers::USE_TYPED), None);
 }
 
 fn take_auto_check_job(st: &mut AppState) -> bool {
@@ -1525,9 +1669,10 @@ fn take_endpoint_job(st: &mut AppState) -> bool {
         return false;
     };
     let (name, _) = st.native_page.job.take().unwrap();
-    if let Some((endpoint, slot)) = st.native_page.model_job_endpoint.take()
+    if let Some((endpoint, slot, started_gen)) = st.native_page.model_job_endpoint.take()
         && (!st.config.native_agent.endpoints.contains(&endpoint)
-            || st.native_page.endpoint_slots.get(&name) != Some(&slot))
+            || st.native_page.endpoint_slots.get(&name) != Some(&slot)
+            || st.native_model_refresh.generation_of(&endpoint) != started_gen)
     {
         refresh(st);
         return true;
@@ -1535,11 +1680,17 @@ fn take_endpoint_job(st: &mut AppState) -> bool {
     let endpoints = st.config.native_agent.endpoints.clone();
     let mut models = true;
     let note = match result {
-        Some(Done::Models(Ok(listed))) => {
+        Some(Done::Models(Ok(read))) => {
             if let Some(e) = st.config.native_agent.endpoints.iter_mut().find(|e| e.name == name) {
-                let found = listed.len();
-                e.models = native_providers::merged(e, listed);
+                let found = read.models.len();
+                e.models = native_providers::read_again(e, read.models);
+                // The list came from the built-in catalogue when the address did not answer.
+                e.env_origin_unverified &= read.fallback;
                 let n = e.models.len();
+                let updated = e.clone();
+                if !read.fallback {
+                    st.note_native_models_read(&updated, Instant::now());
+                }
                 save(st);
                 if found > n {
                     format!("Read {n} of {found} models")
@@ -1556,6 +1707,12 @@ fn take_endpoint_job(st: &mut AppState) -> bool {
         }
         Some(Done::Test(Ok(_))) => {
             models = false;
+            if let Some(e) = st.config.native_agent.endpoints.iter_mut().find(|e| e.name == name)
+                && e.env_origin_unverified
+            {
+                e.env_origin_unverified = false;
+                save(st);
+            }
             "Test: answered".to_owned()
         }
         Some(Done::Test(Err(why))) => {
@@ -1575,6 +1732,7 @@ fn take_endpoint_job(st: &mut AppState) -> bool {
                 return true;
             }
             st.native_page.signed_in.insert(name.clone(), stored.grant.email.clone());
+            st.bump_native_endpoint_generation(&name);
             // Its models next, read with the new sign-in.
             if let Some(i) = st.config.native_agent.endpoints.iter().position(|e| e.name == name) {
                 start(st, i, true);
@@ -1609,15 +1767,34 @@ pub(super) fn type_key_for_pictures(st: &mut AppState, endpoint: &str, key: &str
 fn refresh(st: &mut AppState) {
     sync_endpoint_rows(st);
     if matches!(&st.dialog, Some(Dialog::Settings(settings)) if settings.category() == NATIVE_AGENT) {
+        let old_models = st.native_page.shown_models.take();
         let mut rows = rows(st);
+        let models = st.native_page.shown_models.borrow().clone();
         if let Some(Dialog::Settings(settings)) = &mut st.dialog {
+            let focused_model = settings
+                .form
+                .focused_text_id()
+                .and_then(|fid| Some((part(fid)?.0, fid, old_models.get(&fid)?.as_str())));
             keep_window_text(
-                &mut rows,
-                settings.form.rows(),
+                (&mut rows, &models),
+                (settings.form.rows(), &old_models),
                 settings.form.focused_text_id(),
                 &st.native_page.window_edits,
             );
             settings.form.set_rows(rows);
+            if let Some((slot, old_fid, model)) = focused_model {
+                match model_row(&models, slot, model) {
+                    Some(new_fid) if new_fid != old_fid => {
+                        settings.form.focus_row(new_fid);
+                    }
+                    None => {
+                        // The edited model disappeared; move focus off the stale row index so
+                        // keystrokes never overwrite a different model that shifted into it.
+                        settings.form.focus_row(id(slot, READ_MODELS));
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 }
@@ -1625,27 +1802,43 @@ fn refresh(st: &mut AppState) {
 fn parse_window(text: &str) -> Option<Option<u64>> {
     let text = text.trim().replace(['_', ',', '.', ' '], "");
     if text.is_empty() {
-        Some(None)
-    } else {
-        let window = text.parse::<u64>().ok()?;
-        (1_000..=10_000_000).contains(&window).then_some(Some(window))
+        return Some(None);
     }
+    let (digits, scale) = if let Some(n) = text.strip_suffix(['k', 'K']) {
+        (n, 1_000u64)
+    } else if let Some(n) = text.strip_suffix(['m', 'M']) {
+        (n, 1_000_000u64)
+    } else {
+        (text.as_str(), 1u64)
+    };
+    let window = digits.parse::<u64>().ok()?.checked_mul(scale)?;
+    (1_000..=10_000_000).contains(&window).then_some(Some(window))
 }
 
-fn keep_window_text(rows: &mut [Row], old: &[Row], focused: Option<u32>, edits: &WindowEdits) {
+/// The row that holds the window of `model` of the endpoint at `slot`.
+fn model_row(models: &ShownModels, slot: usize, model: &str) -> Option<u32> {
+    models.iter().find(|(id, m)| *m == model && part(**id).is_some_and(|(s, _)| s == slot)).map(|(id, _)| *id)
+}
+
+/// Unfinished context-window text stays on its model, wherever that is in the new list and
+/// whatever its row is called there.
+fn keep_window_text(
+    (rows, models): (&mut [Row], &ShownModels),
+    (old, old_models): (&[Row], &ShownModels),
+    focused: Option<u32>,
+    edits: &WindowEdits,
+) {
     for row in old {
-        let Row::Text { id, label: old_label, value: typed, .. } = row else { continue };
-        let Some((slot, role)) = part(*id) else { continue };
-        if !(MODEL..MODEL + 64).contains(&role)
-            || (focused != Some(*id)
-                && parse_window(typed).is_some()
-                && !edits.keys().any(|(edit_slot, model)| *edit_slot == slot && model == old_label))
+        let Row::Text { id, value: typed, .. } = row else { continue };
+        let (Some((slot, _)), Some(model)) = (part(*id), old_models.get(id)) else { continue };
+        if focused != Some(*id)
+            && parse_window(typed).is_some()
+            && !edits.keys().any(|(edit_slot, edited)| *edit_slot == slot && edited == model)
         {
             continue;
         }
-        if let Some(Row::Text { label, value, .. }) = rows.iter_mut().find(|r| r.id() == Some(*id))
-            && label == old_label
-        {
+        let Some(new_id) = model_row(models, slot, model) else { continue };
+        if let Some(Row::Text { value, .. }) = rows.iter_mut().find(|r| r.id() == Some(new_id)) {
             value.clone_from(typed);
         }
     }
@@ -1698,18 +1891,22 @@ mod tests {
         add_one(&mut st, "Gateway", "http://old.invalid", 0);
         let snapshot = st.config.native_agent.endpoints[0].clone();
         let slot = st.native_page.endpoint_slots[&snapshot.name];
-        st.native_page.model_job_endpoint = Some((snapshot.clone(), slot));
+        let generation = st.native_model_refresh.generation_of(&snapshot);
+        st.native_page.model_job_endpoint = Some((snapshot.clone(), slot, generation));
         let job = Job::start(st.wake_fn(), |_, _| {
-            Done::Models(Ok(vec![claude_switch_agent::probe::Listed {
-                id: "old-model".into(),
-                window: Some(8192),
-                live_window: true,
-                efforts: Vec::new(),
-                default_effort: None,
-            }]))
+            Done::Models(Ok(claude_switch_agent::probe::ModelRead {
+                models: vec![claude_switch_agent::probe::Listed {
+                    id: "old-model".into(),
+                    window: Some(8192),
+                    live_window: true,
+                    efforts: Vec::new(),
+                    default_effort: None,
+                }],
+                fallback: false,
+            }))
         })
         .unwrap();
-        st.native_page.job = Some((snapshot.name, job));
+        st.native_page.job = Some((snapshot.name, PageJob::Page(job)));
         st.config.native_agent.endpoints[0].base_url = "http://new.invalid".into();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !take_job(&mut st) {
@@ -1721,19 +1918,73 @@ mod tests {
 
     #[test]
     fn a_refresh_keeps_the_unfinished_window_text_for_the_same_model() {
+        let shown = |models: &[&str]| -> ShownModels {
+            models.iter().enumerate().map(|(k, m)| (super::id(0, MODEL + k as u32), (*m).to_owned())).collect()
+        };
+        let text = |row: &Row| match row {
+            Row::Text { value, .. } => value.clone(),
+            _ => panic!("a text row"),
+        };
         let id = id(0, MODEL);
+        let model = shown(&["model"]);
         let old = vec![Row::text(id, "model", "8")];
         let mut fresh = vec![Row::text(id, "model", "128000")];
         // The key button can have focus by the time its job finishes.
-        keep_window_text(&mut fresh, &old, None, &WindowEdits::new());
-        assert!(matches!(&fresh[0], Row::Text { value, .. } if value == "8"));
+        keep_window_text((&mut fresh, &model), (&old, &model), None, &WindowEdits::new());
+        assert_eq!(text(&fresh[0]), "8");
         let mut replaced = vec![Row::text(id, "other", "4000")];
-        keep_window_text(&mut replaced, &old, Some(id), &WindowEdits::new());
-        assert!(matches!(&replaced[0], Row::Text { value, .. } if value == "4000"));
+        keep_window_text((&mut replaced, &shown(&["other"])), (&old, &model), Some(id), &WindowEdits::new());
+        assert_eq!(text(&replaced[0]), "4000");
         let old = vec![Row::text(id, "model", "8,192")];
         let edits = WindowEdits::from([((0, "model".into()), (Instant::now(), Some(8192)))]);
-        keep_window_text(&mut fresh, &old, None, &edits);
-        assert!(matches!(&fresh[0], Row::Text { value, .. } if value == "8,192"));
+        keep_window_text((&mut fresh, &model), (&old, &model), None, &edits);
+        assert_eq!(text(&fresh[0]), "8,192");
+        // The row's label says more than the model, and something else after the read.
+        let mut renamed = vec![Row::text(id, "Claude · model · images", "128000")];
+        keep_window_text((&mut renamed, &model), (&old, &model), None, &edits);
+        assert_eq!(text(&renamed[0]), "8,192");
+
+        // Reordered models keep unfinished text on the same model, never on the old index.
+        let id1 = super::id(0, MODEL + 1);
+        let old = vec![Row::text(id, "alpha", "64000"), Row::text(id1, "beta", "32")];
+        let mut reordered = vec![Row::text(id, "beta", "128000"), Row::text(id1, "alpha", "64000")];
+        keep_window_text(
+            (&mut reordered, &shown(&["beta", "alpha"])),
+            (&old, &shown(&["alpha", "beta"])),
+            Some(id1),
+            &WindowEdits::new(),
+        );
+        assert_eq!((text(&reordered[0]), text(&reordered[1])), ("32".into(), "64000".into()));
+    }
+
+    #[test]
+    fn manual_refresh_moves_focus_with_reordered_model_and_off_vanished_model() {
+        let mut st = demo();
+        add_one(&mut st, "Gateway", "http://gw.invalid", 0);
+        st.config.native_agent.endpoints[0].models = vec![
+            NativeModel { id: "alpha".into(), context_window: Some(64_000), ..NativeModel::default() },
+            NativeModel { id: "beta".into(), context_window: Some(128_000), ..NativeModel::default() },
+        ];
+        crate::dialogs::open_native_settings(&mut st);
+        let slot = st.native_page.endpoint_slots["Gateway"];
+        let id0 = id(slot, MODEL);
+        let id1 = id(slot, MODEL + 1);
+        let Some(Dialog::Settings(settings)) = &mut st.dialog else { panic!("settings open") };
+        assert!(settings.form.focus_row(id1));
+        assert_eq!(settings.form.focused_text_id(), Some(id1));
+
+        // Reorder so beta moves from index 1 to index 0: focus follows beta.
+        st.config.native_agent.endpoints[0].models.reverse();
+        refresh(&mut st);
+        let Some(Dialog::Settings(settings)) = &st.dialog else { panic!("settings open") };
+        assert_eq!(settings.form.focused_text_id(), Some(id0), "focus followed beta to index 0");
+
+        // Remove beta while gamma takes index 0: focus leaves the model row so typing cannot edit gamma.
+        st.config.native_agent.endpoints[0].models =
+            vec![NativeModel { id: "gamma".into(), context_window: Some(32_000), ..NativeModel::default() }];
+        refresh(&mut st);
+        let Some(Dialog::Settings(settings)) = &st.dialog else { panic!("settings open") };
+        assert_ne!(settings.form.focused_text_id(), Some(id0), "focus moved off stale index when beta vanished");
     }
 
     fn add_one(st: &mut AppState, name: &str, url: &str, format: usize) {
@@ -1841,6 +2092,7 @@ mod tests {
             format: NativeFormat::Anthropic,
             base_url: model.url.clone(),
             key_env: None,
+            env_origin_unverified: false,
             chatgpt: false,
             models: vec![NativeModel {
                 id: "sonnet".into(),
@@ -2204,6 +2456,65 @@ mod tests {
         apply(&mut st, id(0, TEST), None);
         wait(&mut st);
         assert_eq!(st.native_page.notes["Claude"], "Test: answered");
+    }
+
+    #[test]
+    fn provider_read_context_window_is_editable_resettable_and_scoped_to_endpoint_identity() {
+        let model = claude_switch_agent::fake::FakeModel::start(Vec::new());
+        let (mut st, dir) = real_state("provider-window-edit", &model);
+        // Provider reported 1,000,000 (manual_window: false), and a refusal stored a separate learned limit.
+        st.config.native_agent.endpoints[0].models[0].context_window = Some(1_000_000);
+        st.config.native_agent.endpoints[0].models[0].manual_window = false;
+        let ep = st.config.native_agent.endpoints[0].clone();
+        let model_id = ep.models[0].id.clone();
+        assert!(st.config.native_agent.set_learned_window(&ep, &model_id, 160_000));
+        // Provider-discovered Model.context_window stays untouched.
+        assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, Some(1_000_000));
+        let tab = st.open_native_agent_tab(&dir, None, None).unwrap();
+        opened(&mut st, &[tab]);
+        assert_eq!(st.native_meter(tab).unwrap().session().unwrap().effective_window(), Some(160_000));
+
+        // Settings shows both the provider-reported window and the Reset learned limit action.
+        let built = rows(&st);
+        let model_row = built.iter().find(|r| r.id() == Some(id(0, MODEL))).unwrap();
+        assert!(matches!(model_row, Row::Text { value, help, .. } if value == "1000000" && help.contains("160000")));
+        assert!(built.iter().any(|r| r.id() == Some(id(0, RESET_LEARNED))), "Reset learned limit button shown");
+
+        // Clicking Reset clears the learned limit and immediately restores 1,000,000 in the open tab.
+        apply(&mut st, id(0, RESET_LEARNED), None);
+        assert_eq!(st.config.native_agent.learned_window(&ep, &model_id), None);
+        assert_eq!(st.native_meter(tab).unwrap().session().unwrap().effective_window(), Some(1_000_000));
+
+        // Typing a manual override flushes immediately and bumps window_version so a late stale
+        // overflow event cannot override it.
+        apply(&mut st, id(0, MODEL), Some(Value::Text("200k".into())));
+        st.flush_native_window_edits();
+        let m = &st.config.native_agent.endpoints[0].models[0];
+        assert_eq!(m.context_window, Some(200_000));
+        assert!(m.manual_window);
+        assert_eq!(st.native_meter(tab).unwrap().session().unwrap().effective_window(), Some(200_000));
+        // Simulate a late ContextWindowLowered from version 0 (before the user edit).
+        *st.native_meter(tab).unwrap().lowered_window.lock().unwrap() = Some((120_000, 0));
+        st.check_native_points(Instant::now());
+        assert_eq!(st.native_meter(tab).unwrap().session().unwrap().effective_window(), Some(200_000));
+        assert_eq!(st.config.native_agent.learned_window(&ep, &model_id), None);
+
+        // Clearing the window in Settings genuinely sets effective_window to None in the open tab
+        // (never resurrecting the initial config window).
+        apply(&mut st, id(0, MODEL), Some(Value::Text(String::new())));
+        st.flush_native_window_edits();
+        assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, None);
+        assert_eq!(st.native_meter(tab).unwrap().session().unwrap().effective_window(), None);
+
+        // A learned limit is dropped when the endpoint's address changes under the same display name.
+        assert!(st.config.native_agent.set_learned_window(&ep, &model_id, 150_000));
+        assert_eq!(
+            st.config.native_agent.learned_window(&st.config.native_agent.endpoints[0], &model_id),
+            Some(150_000)
+        );
+        apply(&mut st, id(0, URL), Some(Value::Text("http://127.0.0.1:9999".into())));
+        assert_eq!(st.config.native_agent.learned_window(&st.config.native_agent.endpoints[0], &model_id), None);
+        assert!(st.config.native_agent.learned_windows.is_empty());
     }
 
     #[test]

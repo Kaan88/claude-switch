@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::{Roots, util};
 
@@ -56,9 +57,22 @@ pub fn read_unbound(roots: &Roots, name: &str) -> io::Result<Option<String>> {
     Ok(super::read(roots, name)?.filter(|value| !value.starts_with(PREFIX)))
 }
 
+/// Takes a lock another window may hold for the moment its own change takes.
+fn in_turn(path: &Path) -> io::Result<util::Held> {
+    util::lock_beside_until(path, Instant::now() + super::LONGEST_WAIT, || true).map_err(|e| match e {
+        util::LockError::Busy => io::Error::other("Another window is changing the saved keys."),
+        util::LockError::Refused(e) => io::Error::other(e),
+    })
+}
+
+/// Whether a removal of the key is not done yet. Settings offers Remove for it again.
+pub fn removal_pending(roots: &Roots, name: &str) -> bool {
+    pending(&journal(roots)).is_ok_and(|names| names.contains(name))
+}
+
 pub fn save_at(roots: &Roots, name: &str, origin: Option<&str>, key: &str) -> io::Result<()> {
     let path = journal(roots);
-    let _held = util::lock_beside(&path.with_extension("work")).map_err(io::Error::other)?;
+    let _held = in_turn(&path.with_extension("work"))?;
     if pending(&path)?.contains(name) {
         return Err(io::Error::other("The key is waiting to be removed."));
     }
@@ -94,10 +108,63 @@ pub fn queue_remove(roots: &Roots, name: &str) -> io::Result<()> {
     keep(&path, &names)
 }
 
+/// How long a removed key must stay away. Credential Manager was seen to show one again right
+/// after it had reported it gone (on GitHub's Windows Server), for a reason not found.
+const STAYS_AWAY: Duration = Duration::from_millis(if cfg!(windows) { 150 } else { 0 });
+
+/// Removes an entry and watches that it stays away for `watch`; one that comes back is removed
+/// again, three times in all.
+fn remove_for_good(
+    mut remove: impl FnMut() -> io::Result<()>,
+    mut present: impl FnMut() -> io::Result<bool>,
+    watch: Duration,
+) -> io::Result<()> {
+    let mut failed = None;
+    'again: for _ in 0..3 {
+        if let Err(e) = remove() {
+            failed = Some(e);
+            continue;
+        }
+        let until = Instant::now() + watch;
+        loop {
+            if present()? {
+                failed = None;
+                continue 'again;
+            }
+            if Instant::now() >= until {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    Err(failed.unwrap_or_else(|| io::Error::other("The credential store still shows the removed key.")))
+}
+
+/// Removes the entries `targets` in their order, up to the first that fails, watched together: a
+/// long value is kept in several.
+pub(super) fn remove_entries(roots: &Roots, targets: &[String]) -> io::Result<()> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    remove_for_good(
+        || targets.iter().try_for_each(|target| super::imp::remove(roots, target)),
+        || {
+            for target in targets {
+                if super::imp::read(roots, target)?.is_some() {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        },
+        STAYS_AWAY,
+    )
+}
+
 fn remove_pending(roots: &Roots, path: &Path, name: &str) -> io::Result<()> {
     if pending(path)?.contains(name) {
-        super::remove(roots, name)?;
-        let _held = util::lock_beside(path).map_err(io::Error::other)?;
+        // While its removal is pending the key is not used, so one that comes back does no harm.
+        remove_for_good(|| super::remove(roots, name), || Ok(super::read(roots, name)?.is_some()), STAYS_AWAY)?;
+        let _held = in_turn(path)?;
         let mut names = pending(path)?;
         names.remove(name);
         keep(path, &names)?;
@@ -107,7 +174,7 @@ fn remove_pending(roots: &Roots, path: &Path, name: &str) -> io::Result<()> {
 
 pub fn remove_queued(roots: &Roots, name: &str) -> io::Result<()> {
     let path = journal(roots);
-    let _held = util::lock_beside(&path.with_extension("work")).map_err(io::Error::other)?;
+    let _held = in_turn(&path.with_extension("work"))?;
     remove_pending(roots, &path, name)
 }
 
@@ -134,12 +201,57 @@ mod tests {
         assert!(bind_legacy(&migrated, "https://new.invalid").is_none());
     }
 
+    /// The store shows the entry again at the looks numbered in `back`, until it is removed again.
+    fn removal(back: &[usize]) -> (io::Result<()>, usize) {
+        let (removed, looks) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let result = remove_for_good(
+            || {
+                removed.set(removed.get() + 1);
+                Ok(())
+            },
+            || {
+                looks.set(looks.get() + 1);
+                Ok(back.contains(&looks.get()))
+            },
+            Duration::from_millis(500),
+        );
+        (result, removed.get())
+    }
+
+    #[test]
+    fn a_removed_key_that_comes_back_is_removed_again() {
+        let (result, removed) = removal(&[]);
+        assert!(result.is_ok() && removed == 1);
+        // Gone at the first look, back at the second.
+        let (result, removed) = removal(&[2]);
+        assert!(result.is_ok() && removed == 2, "{result:?}, removed {removed} times");
+        // Back every time: an error, so that the removal stays pending.
+        let (result, removed) = removal(&[1, 2, 3]);
+        assert!(result.is_err() && removed == 3, "{result:?}, removed {removed} times");
+    }
+
+    /// Another window that is changing a key at the same moment is waited for.
+    #[test]
+    fn a_save_waits_for_another_windows_change() {
+        let temp = util::testing::TempDir::new("key-work-turn");
+        let roots = temp.roots();
+        let keys = super::super::testing::Keys::new(&roots);
+        let other = util::lock_beside(&journal(&roots).with_extension("work")).unwrap();
+        std::thread::scope(|scope| {
+            let save = scope.spawn(|| keys.save_at("A", Some("https://a.invalid"), "fixture"));
+            std::thread::sleep(Duration::from_millis(200));
+            drop(other);
+            save.join().unwrap().unwrap();
+        });
+        assert_eq!(keys.read_at("A", "https://a.invalid").unwrap().as_deref(), Some("fixture"));
+    }
+
     #[test]
     fn pending_removals_are_available_to_the_next_process() {
         let temp = util::testing::TempDir::new("key-removal-intent");
         let roots = temp.roots();
         queue_remove(&roots, "provider/test").unwrap();
-        assert!(pending(&journal(&roots)).unwrap().contains("provider/test"));
+        assert!(removal_pending(&roots, "provider/test") && !removal_pending(&roots, "provider/other"));
         assert!(read_at(&roots, "provider/test", "https://old.invalid").unwrap().is_none());
         assert!(save_at(&roots, "provider/test", Some("https://old.invalid"), "fixture").is_err());
         assert!(pending(&journal(&roots)).unwrap().contains("provider/test"));

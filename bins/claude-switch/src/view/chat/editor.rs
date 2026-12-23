@@ -284,42 +284,16 @@ impl ComposerEditor {
 
     /// Continues a list at the end of a hard line, not at a visual wrap or across a selection.
     fn continue_list(&mut self) -> Option<()> {
-        let (before, after) = self.text.split_at(self.caret);
-        if !self.selection().is_empty() || (before.ends_with('\r') && after.starts_with('\n')) {
-            return None;
-        }
-        let line_break = match after.as_bytes() {
-            [b'\r', b'\n', ..] => "\r\n",
-            [b'\r', ..] => "\r",
-            [] | [b'\n', ..] => "\n",
-            _ => return None,
-        };
-        let start = before.rfind(['\r', '\n']).map_or(0, |at| at + 1);
-        if in_fence(&self.text[..start]) {
-            return None;
-        }
-        let line = &self.text[start..self.caret];
-        let item = line.trim_start_matches([' ', '\t']);
-        let indent = line.len() - item.len();
-        let (marker, content) = item.split_once([' ', '\t'])?;
-        let next = match marker {
-            "-" | "*" => Some(marker.to_owned()),
-            _ => {
-                let digits = marker.strip_suffix('.')?;
-                if digits.is_empty() || digits.len() > 3 || !digits.bytes().all(|b| b.is_ascii_digit()) {
-                    return None;
-                }
-                let next = digits.parse::<u16>().ok()? + 1;
-                (next < 1000).then(|| format!("{next}."))
-            }
-        };
+        let action = list_continuation(&self.text, self.caret, self.selection().is_empty())?;
         let before = self.snapshot();
-        if content.trim().is_empty() {
-            self.inner.move_to(start + indent, true);
-            self.replace_selection("");
-        } else {
-            let text = format!("{line_break}{}{next} ", &line[..indent], next = next?);
-            self.replace_selection(&text);
+        match action {
+            ListContinuation::End(range) => {
+                self.inner.move_to(range.start, true);
+                self.replace_selection("");
+            }
+            ListContinuation::Continue(text) => {
+                self.replace_selection(&text);
+            }
         }
         self.record(before, Kind::Other, "");
         Some(())
@@ -634,6 +608,53 @@ fn wrap(
     }
     rows.push(start..text.len());
     rows
+}
+
+/// What a list-aware newline does at the caret: either end an empty list item by removing its
+/// marker range, or insert the next line with the same indent and marker.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::view) enum ListContinuation {
+    End(Range<usize>),
+    Continue(String),
+}
+
+/// Computes Markdown list continuation (`-`, `*`, and numbered lists) at the end of a hard line,
+/// keeping indentation, ending on an empty item, and skipping inside fenced code blocks.
+pub(in crate::view) fn list_continuation(text: &str, caret: usize, selection_empty: bool) -> Option<ListContinuation> {
+    let (before, after) = text.split_at(caret);
+    if !selection_empty || (before.ends_with('\r') && after.starts_with('\n')) {
+        return None;
+    }
+    let line_break = match after.as_bytes() {
+        [b'\r', b'\n', ..] => "\r\n",
+        [b'\r', ..] => "\r",
+        [] | [b'\n', ..] => "\n",
+        _ => return None,
+    };
+    let start = before.rfind(['\r', '\n']).map_or(0, |at| at + 1);
+    if in_fence(&text[..start]) {
+        return None;
+    }
+    let line = &text[start..caret];
+    let item = line.trim_start_matches([' ', '\t']);
+    let indent = line.len() - item.len();
+    let (marker, content) = item.split_once([' ', '\t'])?;
+    let next = match marker {
+        "-" | "*" => Some(marker.to_owned()),
+        _ => {
+            let digits = marker.strip_suffix('.')?;
+            if digits.is_empty() || digits.len() > 3 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let next = digits.parse::<u16>().ok()? + 1;
+            (next < 1000).then(|| format!("{next}."))
+        }
+    };
+    if content.trim().is_empty() {
+        Some(ListContinuation::End(start + indent..caret))
+    } else {
+        Some(ListContinuation::Continue(format!("{line_break}{}{next} ", &line[..indent], next = next?)))
+    }
 }
 
 /// Only a matching fence of at least the opening length and with no info string closes a block.

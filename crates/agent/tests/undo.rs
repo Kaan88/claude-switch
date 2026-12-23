@@ -200,11 +200,11 @@ fn a_hand_edit_between_two_undone_turns_is_kept() {
     std::fs::write(&f, "a\n").unwrap();
     undo.before_change("A", &f).unwrap();
     std::fs::write(&f, "b\n").unwrap();
-    undo.after_change("A", &f);
+    undo.after_change("A", &f, b"b\n");
     std::fs::write(&f, "by hand\n").unwrap();
     undo.before_change("B", &f).unwrap();
     std::fs::write(&f, "d\n").unwrap();
-    undo.after_change("B", &f);
+    undo.after_change("B", &f, b"d\n");
     let staged = undo.stage("A", &["A".into(), "B".into()], true).unwrap();
     assert_eq!(staged.files[0].change, FileChange::Kept);
     assert_eq!(read(&f).as_deref(), Some("d\n"), "the hand edit is not lost under the undo");
@@ -295,10 +295,12 @@ fn a_handover_after_an_undo_leaves_out_the_undone_turn() {
     let size = std::fs::metadata(&file).unwrap().len();
     // The next message confirms the staged undo (the window's rule): what it saves is small. The
     // answer is held meanwhile, or its record is measured with it.
+    // The message itself and its call counts (under 1 KB) may be saved before or after the check.
     let (answer, held) = std::sync::mpsc::channel();
     model.push(fake::Reply::Gate(held, Box::new(fake::anthropic_turn(&["Gone on."], &[], Tokens::default()))));
     s.try_send("Go on", s.undo_boundary().as_ref()).unwrap();
-    assert!(std::fs::metadata(&file).unwrap().len() - size < 512);
+    let added = std::fs::metadata(&file).unwrap().len() - size;
+    assert!(added < 2048 && size > 4096, "{added} bytes were added to {size}");
     answer.send(()).unwrap();
     idle(&s, &wake);
     assert!(s.staged().is_none());

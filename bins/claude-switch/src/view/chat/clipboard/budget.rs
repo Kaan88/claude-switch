@@ -3,8 +3,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-pub(in crate::view) const APP_SIZE: &str =
-    "Chat can hold at most 512 MiB of pasted pictures across all tabs. Remove a picture and try again.";
+pub(in crate::view) const APP_SIZE: &str = "Chat can hold at most 512 MiB of pasted pictures across all tabs. Remove a picture and try again.\nEarlier drafts that Ctrl+Z brings back count too.";
 
 pub(in crate::view) static DRAFT_PICTURES: Budget = Budget::new(512 * 1024 * 1024);
 

@@ -1,6 +1,6 @@
 //! What a session tells the window. Plain data: no tokio or oi-kit type crosses into the GUI.
 
-use oi_kit_provider_types::conversation::message::{Message, MessageContent, MessageErrorKind};
+use oi_kit_provider_types::conversation::message::{BUSY, Message, MessageContent, MessageErrorKind};
 use oi_kit_provider_types::conversation::token_usage::ProviderUsage;
 use rmcp::model::Role;
 
@@ -26,8 +26,13 @@ pub enum Event {
     Taken(String),
     /// A model call is about to be made.
     Calling,
+    /// Something the user should know and can put right; the turn goes on.
+    Warning(String),
     /// A model call failed and is made again ([`crate::retry::listen`]).
     Retry(crate::retry::Retry),
+    /// The gateway is busy: the model call waits this long and is made again.
+    /// `None` once it was taken.
+    Busy(Option<std::time::Duration>),
     /// A call that would have asked was declined, where nobody answers (`Config::unattended`).
     /// `parent` is the Task call of the subagent that made it.
     Declined { id: String, name: String, input: serde_json::Value, parent: Option<String> },
@@ -44,6 +49,13 @@ pub enum Event {
     Woke,
     /// The session's title, once the model has named it (`Session::name_itself`).
     Title(String),
+    /// One suggested next prompt after a completed turn (`Session::suggest_next_prompt`).
+    NextPrompt(String),
+    /// The endpoint rejected a request as longer than the model's context window, so Switch
+    /// lowered the effective window for this model and is compacting to try again.
+    /// `version` is the window-edit version observed when the refused request started, so the host
+    /// can ignore stale events after a newer user edit in Settings.
+    ContextWindowLowered { window: u64, previous: Option<u64>, version: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,8 +221,10 @@ pub(crate) fn end_of(last: Option<&Message>) -> End {
         MessageErrorKind::Authentication => Failure::Auth,
         MessageErrorKind::ContextLengthExceeded => Failure::ContextFull,
         MessageErrorKind::CreditsExhausted | MessageErrorKind::ResourceExhausted => Failure::Exhausted,
+        MessageErrorKind::Other if text.starts_with(BUSY) => Failure::Other,
         // oi-kit gives a 429 that outlasted its retries no kind of its own; its text names it.
         MessageErrorKind::Other if text.contains("Rate limit exceeded") => Failure::Exhausted,
+        MessageErrorKind::Other if crate::compaction::overflow::is_context_too_long_text(&text) => Failure::ContextFull,
         MessageErrorKind::Other => Failure::Other,
     };
     End::Failed { kind, message: text }

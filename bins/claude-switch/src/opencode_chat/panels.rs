@@ -1067,6 +1067,7 @@ pub struct Shell {
     pub state: ChildState,
     pub ended: Option<i64>,
     pub script: bool,
+    pub is_call: bool,
     pub title: String,
     pub started: Option<i64>,
 }

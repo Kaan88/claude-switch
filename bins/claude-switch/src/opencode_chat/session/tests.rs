@@ -2457,6 +2457,7 @@ fn a_saved_message_whose_picture_is_gone_is_not_sent_again_and_can_be_taken_back
     h.feed(Input::Command(Command::TakeBack { operation: 2, id: "msg_gone".into() }));
     assert!(h.status.outgoing.is_empty());
     assert_eq!(h.put_backs, ["Look at this"]);
+    assert_eq!(h.status.notice, None, "it is taken back: nothing more to say of it");
     assert_eq!(h.prompt_count(), 0);
 }
 

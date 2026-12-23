@@ -1,9 +1,9 @@
 //! Chat's conservative PTY input gate and per-tab state.
 pub(super) mod clipboard;
 pub(in crate::view) mod commands;
-mod composer;
+pub(crate) mod composer;
 mod drawer_panes;
-mod editor;
+pub(in crate::view) mod editor;
 pub(crate) mod effort;
 pub(crate) mod goal;
 mod in_place;
@@ -22,7 +22,7 @@ pub(super) mod question;
 mod queued;
 #[cfg(test)]
 pub(crate) mod readme_shots;
-mod recall;
+pub(in crate::view) mod recall;
 mod rename;
 mod rich_clean;
 mod rich_paste;
@@ -37,7 +37,7 @@ pub(crate) mod stream;
 pub(super) mod submission;
 mod terminal_card;
 mod undo;
-mod welcome;
+pub(in crate::view) mod welcome;
 
 pub(in crate::view) use super::pasted::{line_breaks, paste_summary};
 pub(crate) use clipboard::copy_text;

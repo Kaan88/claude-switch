@@ -205,9 +205,30 @@ impl Inner {
         }
     }
 
+    pub(super) fn effective_window(&self) -> Option<u64> {
+        self.effective_window.lock().unwrap().value
+    }
+
+    /// Drops a client made for another window than the session's, so that the next request's has the
+    /// limits of this one. Not while a request of the client is out.
+    pub(super) fn fit_client(&self) {
+        let stale = {
+            let mut window = self.effective_window.lock().unwrap();
+            let stale = window.client != window.value;
+            window.client = window.value;
+            stale
+        };
+        if stale {
+            let mut keys = self.keys.lock().unwrap();
+            keys.client = None;
+            keys.capture = None;
+        }
+    }
+
     fn config_with(&self, key: Secret) -> Config {
         let mut config = self.config.clone();
         config.api_key = key;
+        config.context_window = self.effective_window();
         config
     }
 

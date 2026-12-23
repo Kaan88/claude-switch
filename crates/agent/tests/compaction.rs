@@ -252,6 +252,9 @@ fn ten_dense_files_in_pieces_with_zero_usage_on_a_32k_window() {
     }
 }
 
+/// Long enough that an error keeps the words the provider used (`probe::redact`).
+const KEY: &str = "sk-test-key-0123";
+
 fn full() -> fake::Reply {
     fake::error(
         true,
@@ -261,9 +264,18 @@ fn full() -> fake::Reply {
     )
 }
 
+/// The same refusal once the answer's stream has begun, as the gateway gives it.
+fn full_in_stream() -> fake::Reply {
+    let error = serde_json::json!({"type": "error", "error": {"type": "invalid_request_error",
+        "message": "prompt is too long: the conversation is longer than the model's context window"}});
+    fake::Reply::Sse(vec![(Duration::ZERO, format!("event: error\ndata: {error}\n\n"))])
+}
+
 #[test]
 fn retry_only_the_rejected_call_once() {
-    for again in [true, false] {
+    for (again, full) in
+        [(true, full as fn() -> fake::Reply), (false, full), (true, full_in_stream), (false, full_in_stream)]
+    {
         let dir = Dir::new("rejected");
         let model = FakeModel::start(vec![
             step(1, 1000),
@@ -701,6 +713,100 @@ fn two_summaries_without_progress_end_the_turn() {
         assert_eq!(events.iter().filter(|e| matches!(e, Event::ToolResult { .. })).count(), 2);
         assert!(!events.iter().any(|e| matches!(e,Event::ToolCall{id,..} if id=="call-3")));
     }
+}
+
+/// About 25,500 tokens of instructions: more than the assumed window's summaries can leave free.
+fn unknown_window(dir: &Dir, model: &FakeModel) -> (Session, mpsc::Receiver<()>) {
+    let mut c = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    c.endpoint_name = Some("Gateway".into());
+    c.system_prompt = "fixed ".repeat(12_750);
+    c.cwd = dir.0.clone();
+    c.subagent_models = vec!["unknown".into(), "known".into()];
+    c.subagent_windows.insert("known".into(), 200_000);
+    c.compaction = Some(Policy::local(Default::default()));
+    let (tx, rx) = mpsc::channel();
+    let wake = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    (Session::open_file("window", c, &dir.0.join("window.jsonl"), wake).unwrap(), rx)
+}
+
+#[test]
+fn a_tab_is_warned_once_before_a_turn_in_an_assumed_window_too_small() {
+    let dir = Dir::new("unknown-window-tab");
+    let answer = || fake::anthropic_turn(&["done"], &[], Tokens::default());
+    let model = FakeModel::start(vec![answer(), answer()]);
+    let (s, rx) = unknown_window(&dir, &model);
+    s.send("one");
+    let events = idle(&s, &rx);
+    let at = |f: fn(&Event) -> bool| events.iter().position(f);
+    let warned = at(|e| matches!(e, Event::Warning(_))).expect("a warning");
+    assert!(warned < at(|e| matches!(e, Event::Text { .. })).unwrap());
+    let Event::Warning(why) = &events[warned] else { unreachable!() };
+    assert!(why.contains("sonnet") && why.contains("Settings › Native agent, under Gateway"), "{why}");
+    assert!(matches!(events.last(), Some(Event::Idle(End::Done))), "the tab still answers");
+    s.send("two");
+    assert!(!idle(&s, &rx).iter().any(|e| matches!(e, Event::Warning(_))), "once is enough");
+}
+
+#[test]
+fn a_subagent_in_an_assumed_window_too_small_is_refused_before_it_asks() {
+    let dir = Dir::new("unknown-window-child");
+    let task = |id, model: &str| {
+        let input = serde_json::json!({"description": "Look", "prompt": "Look", "model": model});
+        fake::anthropic_turn(&[], &[fake::Call(id, "Task", input)], Tokens::default())
+    };
+    let model = FakeModel::start(vec![
+        task("t1", "unknown"),
+        task("t2", "known"),
+        fake::anthropic_turn(&["found"], &[], Tokens::default()),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let (s, rx) = unknown_window(&dir, &model);
+    s.send("look twice");
+    let events = idle(&s, &rx);
+    let result = |call: &str| {
+        events.iter().find_map(|e| match e {
+            Event::ToolResult { id, output, is_error } if id == call => Some((output.clone(), *is_error)),
+            _ => None,
+        })
+    };
+    let (why, failed) = result("t1").unwrap();
+    assert!(failed && why.contains("The context window of unknown is not known"), "{why}");
+    let (text, failed) = result("t2").unwrap();
+    assert!(!failed && text.contains("found"), "{text}");
+    let asked: Vec<_> = model.model_requests().iter().map(|r| r.json()["model"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(asked, ["sonnet", "sonnet", "known", "sonnet"], "nothing was sent to the refused one");
+}
+
+/// The user types the window in Settings after the subagent failed, and the model resumes it.
+#[test]
+fn a_resumed_subagent_has_the_window_set_since_it_failed() {
+    let dir = Dir::new("resumed-window");
+    let task = |id, input| fake::anthropic_turn(&[], &[fake::Call(id, "Task", input)], Tokens::default());
+    let model = FakeModel::start(vec![
+        task("t1", serde_json::json!({"description": "Look", "prompt": "Look", "model": "unknown"})),
+        fake::anthropic_turn(&["it failed"], &[], Tokens::default()),
+    ]);
+    let (s, rx) = unknown_window(&dir, &model);
+    s.send("look");
+    idle(&s, &rx);
+    let id = s.children()[0].id.clone();
+    assert_eq!(model.model_requests().len(), 2, "refused before it asked");
+
+    s.set_subagent_windows(None, [("unknown".to_owned(), 200_000)].into());
+    model.push(task("t2", serde_json::json!({"description": "Look", "prompt": "Go on", "resume": id})));
+    model.push(fake::anthropic_turn(&["found"], &[], Tokens::default()));
+    model.push(fake::anthropic_turn(&["done"], &[], Tokens::default()));
+    s.send("go on");
+    let events = idle(&s, &rx);
+    let result = events.iter().find_map(|e| match e {
+        Event::ToolResult { id, output, is_error } if id == "t2" => Some((output.clone(), *is_error)),
+        _ => None,
+    });
+    let (text, failed) = result.unwrap();
+    assert!(!failed && text.contains("found"), "{text}");
+    assert_eq!(s.child(&id).unwrap().effective_window(), Some(200_000));
 }
 
 #[test]
@@ -1231,7 +1337,7 @@ fn write_finding(dir: &Dir, file: usize) -> String {
 
 fn own_job(model: &FakeModel, dir: &Dir, format: Format) -> (Session, mpsc::Receiver<()>) {
     let (tx, rx) = mpsc::channel();
-    let mut c = Config::new(format, &model.url, Secret::new("k"), "sonnet");
+    let mut c = Config::new(format, &model.url, Secret::new("sk-own-job-0123"), "sonnet");
     c.cwd = dir.0.clone();
     c.context_window = Some(32_000);
     c.compaction = Some(Policy::local(Default::default()));
@@ -1260,6 +1366,62 @@ fn own_summary_sees_the_middle_of_a_long_tool_result() {
     s.send("Read the file and keep the finding.");
     assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
     assert!(model.model_requests()[1].json()["messages"].to_string().contains(&marker));
+}
+
+fn refused(status: u16, again: &str, message: &str) -> fake::Reply {
+    let kind = if status == 429 { "rate_limit_error" } else { "invalid_request_error" };
+    fake::Reply::status_with(
+        status,
+        &[("x-should-retry", again), ("retry-after", "0")],
+        serde_json::json!({"type": "error", "error": {"type": kind, "message": message}}),
+    )
+}
+
+#[test]
+fn a_summary_in_a_turn_waits_for_a_busy_gateway() {
+    claude_switch_agent::retry::first_wait_ms(5);
+    let dir = Dir::new("busy-summary");
+    let marker = write_finding(&dir, 0);
+    let mut script = vec![read_step(0, 17_000)];
+    script.extend((0..8).map(|_| refused(429, "true", "this key has as many runs as it may have; try again shortly")));
+    script.extend([summary_reply(&marker), fake::anthropic_turn(&["done"], &[], Tokens::default())]);
+    let model = FakeModel::start(script);
+    let (s, rx) = own_job(&model, &dir, Format::Anthropic);
+    s.send("Read the file and keep the finding.");
+    let events = idle(&s, &rx);
+    assert!(matches!(events.last(), Some(Event::Idle(End::Done))), "{events:?}");
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 11);
+    assert!(requests[2..10].iter().all(|r| r.body == requests[1].body), "the same summary request");
+    let waits: Vec<_> =
+        events.iter().filter_map(|e| if let Event::Busy(w) = e { Some(w.is_some()) } else { None }).collect();
+    assert_eq!((waits.iter().filter(|w| **w).count(), waits.last()), (8, Some(&false)), "{waits:?}");
+}
+
+#[test]
+fn a_summary_refused_for_good_is_not_sent_again() {
+    for (status, why) in
+        [(409, "the tool results belong to a different account, route or session"), (429, "no more today")]
+    {
+        let dir = Dir::new("refused-summary");
+        write_finding(&dir, 0);
+        let model = FakeModel::start_dynamic({
+            let first = std::sync::atomic::AtomicBool::new(true);
+            move |_| {
+                if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    read_step(0, 17_000)
+                } else {
+                    refused(status, "false", why)
+                }
+            }
+        });
+        let (s, rx) = own_job(&model, &dir, Format::Anthropic);
+        s.send("Read the file and keep the finding.");
+        let events = idle(&s, &rx);
+        let Some(Event::Idle(End::Failed { message, .. })) = events.last() else { panic!("{events:?}") };
+        assert!(message.contains(why), "{status}: {message}");
+        assert_eq!(model.model_requests().len(), 2, "{status}");
+    }
 }
 
 #[test]
@@ -1696,6 +1858,257 @@ fn private_findings_survive_an_outside_checkpoint_without_leaving_the_tab() {
     assert!(notes[2].contains("later-private-fact") && notes[2].contains("first-private-fact"));
 }
 
+#[test]
+fn overflow_lowers_claimed_million_window_splits_only_refused_range_and_retries_once() {
+    let dir = Dir::new("million-overflow");
+    // Build a prompt (~96K chars) that spans exactly 2 initial summary excerpts at the 60K PART_CHARS
+    // budget: Part 1 succeeds, Part 2 overflows and splits into 2 halves, while Part 1 is NEVER re-sent!
+    let part1_marker = "FIRST_HALF_FACT_ALPHA";
+    let part2_marker = "SECOND_HALF_FACT_BETA";
+    let body_a = format!("{part1_marker}\n{}", "alpha-line-0123456789\n".repeat(2_200));
+    let body_b = format!("{part2_marker}\n{}", "beta-line-9876543210\n".repeat(2_200));
+    let model = FakeModel::start(vec![
+        // 1. Step 1 reports usage below the 400K point.
+        step(1, 180_000),
+        // 2. Step 2 is refused by the backend despite the 1,000,000-token claim.
+        full(),
+        // 3. Cached-prefix summary attempt overflows -> falls back to excerpt range queue.
+        fake::error(true, 400, "invalid_request_error", "prompt is too long: input exceeds limit"),
+        // 4. Excerpt Part 1 summary succeeds (paid!).
+        summary_reply("kept-part-1"),
+        // 5. Excerpt Part 2 summary overflows -> ONLY Part 2 must split (Part 1 must NOT be repeated!).
+        fake::error(true, 400, "invalid_request_error", "prompt is too long: input exceeds limit"),
+        // 6 & 7. Split halves of Part 2 succeed.
+        summary_reply("kept-part-2a"),
+        summary_reply("kept-part-2b"),
+        // 8. Single retry after compaction returns the final answer.
+        fake::anthropic_turn(&["recovered"], &[], Tokens { input: 12_000, output: 100, ..Default::default() }),
+    ]);
+    let (tx, rx) = mpsc::channel();
+    let mut c = Config::new(Format::Anthropic, &model.url, Secret::new(KEY), "sonnet[1m]");
+    c.cwd = dir.0.clone();
+    c.context_window = Some(1_000_000);
+    c.compaction = Some(Policy::local(claude_switch_core::compact::Preferences {
+        auto_point: HardPoint::Tokens(400_000),
+        ..Default::default()
+    }));
+    let s = Session::open_file(
+        "million",
+        c,
+        &dir.0.join("million.jsonl"),
+        Arc::new(move || {
+            let _ = tx.send(());
+        }),
+    )
+    .unwrap();
+    s.send(format!("{body_a}\n{body_b}"));
+    let events = idle(&s, &rx);
+    assert!(matches!(events.last(), Some(Event::Idle(End::Done))), "{events:?}");
+    let lowered = events.iter().find_map(|e| match e {
+        Event::ContextWindowLowered { window, previous, .. } => Some((*window, *previous)),
+        _ => None,
+    });
+    let (window, previous) = lowered.expect("must emit ContextWindowLowered");
+    assert_eq!(previous, Some(1_000_000));
+    assert!((1_024..180_000).contains(&window), "lowered window={window}");
+    assert_eq!(s.effective_window(), Some(window));
+    // Verify exact request count: 2 initial + 1 cached-prefix overflow + 1 paid Part 1
+    // + 1 refused Part 2 + 2 split halves + 1 final retry = 8.
+    let reqs = model.model_requests();
+    assert_eq!(reqs.len(), 8, "Part 1 must never be re-sent when Part 2 splits; got {} requests", reqs.len());
+    // Part 1 marker appears in summary request #4, NOT in split requests #6 or #7.
+    let summary_part1 = reqs[3].json().to_string();
+    let split_left = reqs[5].json().to_string();
+    let split_right = reqs[6].json().to_string();
+    assert!(summary_part1.contains(part1_marker), "request 4 summarizes part 1");
+    assert!(
+        !split_left.contains(part1_marker) && !split_right.contains(part1_marker),
+        "part 1 must not be re-summarized"
+    );
+    // Final answer is specifically "recovered" and compaction preserves both paid summaries in order.
+    let shown = s.shown();
+    let compacted = shown.iter().find_map(|x| match &x.kind {
+        ShownKind::Compacted(text) => Some(text.as_str()),
+        _ => None,
+    });
+    let compacted = compacted.expect("compaction summary must be recorded");
+    assert!(
+        compacted.contains("kept-part-1") && compacted.contains("kept-part-2a") && compacted.contains("kept-part-2b"),
+        "compacted summary must preserve paid part 1 and split part 2 halves: {compacted}"
+    );
+    assert!(
+        shown.iter().any(|x| matches!(&x.kind, ShownKind::Answer(t) if t == "recovered")),
+        "final retried answer must be `recovered`"
+    );
+}
+
+#[test]
+fn non_anthropic_context_refusal_wording_triggers_lower_compact_and_retry() {
+    let dir = Dir::new("openai-overflow-wording");
+    let model = FakeModel::start(vec![
+        fake::openai_turn(
+            &[],
+            &[fake::Call("c1", "Glob", serde_json::json!({"pattern":"*.none"}))],
+            Some(Tokens { input: 150_000, output: 50, ..Default::default() }),
+        ),
+        // Wording that oi-kit does not map to ContextLengthExceeded (comes back as Other/RequestFailed).
+        fake::error(false, 400, "invalid_request_error", "Request too large: maximum context length is 128000 tokens."),
+        fake::openai_turn(&["recovered-openai"], &[], Some(Tokens { input: 9_000, output: 20, ..Default::default() })),
+    ]);
+    let (tx, rx) = mpsc::channel();
+    let mut c = Config::new(Format::OpenAi, &model.url, Secret::new(KEY), "gpt-test");
+    c.cwd = dir.0.clone();
+    c.context_window = Some(1_000_000);
+    c.compaction = Some(counted(Default::default()));
+    let s = Session::open_file(
+        "openai-overflow",
+        c,
+        &dir.0.join("openai.jsonl"),
+        Arc::new(move || {
+            let _ = tx.send(());
+        }),
+    )
+    .unwrap();
+    s.send("go");
+    let events = idle(&s, &rx);
+    assert!(matches!(events.last(), Some(Event::Idle(End::Done))), "{events:?}");
+    let lowered = s.effective_window().expect("effective window lowered");
+    assert!((1_024..=128_000).contains(&lowered), "lowered={lowered}");
+    assert!(events.iter().any(|e| matches!(e, Event::ContextWindowLowered { window, .. } if *window == lowered)));
+}
+
+/// A gateway's limit on the bytes of a request comes back as HTTP 413. It gets one summary and one
+/// retry, but says nothing about the model's window.
+#[test]
+fn a_request_too_large_answer_compacts_and_retries_but_keeps_the_window() {
+    let dir = Dir::new("http-413");
+    let model = FakeModel::start(vec![
+        step(1, 25_000),
+        fake::error(true, 413, "request_too_large", "Request exceeds the maximum size"),
+        fake::anthropic_turn(&["recovered"], &[], Tokens { input: 9_000, output: 20, ..Default::default() }),
+    ]);
+    let (tx, rx) = mpsc::channel();
+    let mut c = Config::new(Format::Anthropic, &model.url, Secret::new(KEY), "sonnet");
+    c.cwd = dir.0.clone();
+    c.context_window = Some(200_000);
+    let summaries = Arc::new(AtomicUsize::new(0));
+    c.compaction = Some(counted(summaries.clone()));
+    let wake = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    let s = Session::open_file("http-413", c, &dir.0.join("http-413.jsonl"), wake).unwrap();
+    s.send("go");
+    let events = idle(&s, &rx);
+    assert!(matches!(events.last(), Some(Event::Idle(End::Done))), "{events:?}");
+    assert_eq!((summaries.load(Ordering::SeqCst), model.model_requests().len()), (1, 3));
+    assert_eq!(s.effective_window(), Some(200_000));
+    assert!(!events.iter().any(|e| matches!(e, Event::ContextWindowLowered { .. })), "{events:?}");
+}
+
+#[test]
+fn b7_automatic_partwise_compaction_retries_only_failed_part_and_never_restarts_paid_parts() {
+    // 1. Transient error on Part 2 during automatic threshold compaction retries ONLY Part 2
+    //    (Part 1 is paid once and NEVER re-sent!).
+    let dir = Dir::new("b7-partwise-transient");
+    let part1_marker = "B7_TURKISH_PART_ONE_ÖĞRENCİ_ÇALIŞMA";
+    let part2_marker = "B7_TURKISH_PART_TWO_ŞEHİR_ÇÖZÜM";
+    let body_a = format!("{part1_marker}\n{}", "öğrenci çalışmaları-0123456789\n".repeat(1_400));
+    let body_b = format!("{}\n{part2_marker}", "şehir çözümleri-9876543210\n".repeat(1_400));
+    let prompt = format!("{body_a}\n{body_b}");
+    let file = dir.0.join("b7.jsonl");
+
+    let model = FakeModel::start(vec![
+        // 1. Step 1 reports high token usage above threshold -> triggers automatic compaction (`allow_retry = true`).
+        step(1, 20_000),
+        // 2. Cached-prefix attempt overflows -> enters part-wise compaction.
+        fake::error(true, 400, "invalid_request_error", "prompt is too long: input exceeds limit"),
+        // 3. Part 1 succeeds (PAID!).
+        summary_reply("b7-paid-part-1"),
+        // 4. Part 2 hits a non-context error (403 so oi-kit's HTTP client does not multiply retries)
+        //    -> evidence.rs must retry ONLY Part 2 once, NOT Part 1!
+        fake::error(true, 403, "permission_error", "temporary writer failure"),
+        // 5. Part 2 retry succeeds.
+        summary_reply("b7-paid-part-2"),
+        // 6. Post-compaction turn finishes cleanly.
+        fake::anthropic_turn(&["b7-done"], &[], Tokens { input: 2_000, output: 50, ..Default::default() }),
+    ]);
+    let (tx, rx) = mpsc::channel();
+    let mut c = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    c.cwd = dir.0.clone();
+    c.context_window = Some(100_000);
+    c.compaction = Some(Policy::local(claude_switch_core::compact::Preferences {
+        auto_point: HardPoint::Tokens(12_000),
+        ..Default::default()
+    }));
+    let s = Session::open_file(
+        "b7-transient-ok",
+        c,
+        &file,
+        Arc::new(move || {
+            let _ = tx.send(());
+        }),
+    )
+    .unwrap();
+    s.send(prompt.clone());
+    let events = idle(&s, &rx);
+    assert!(matches!(events.last(), Some(Event::Idle(End::Done))), "{events:?}");
+    let reqs = model.model_requests();
+    assert_eq!(reqs.len(), 6, "expected 6 requests total (no full restart); got {}", reqs.len());
+    let part1_hits = reqs.iter().skip(2).take(3).filter(|r| r.json().to_string().contains(part1_marker)).count();
+    assert_eq!(part1_hits, 1, "Part 1 must be sent EXACTLY ONCE even when Part 2 retries");
+    let part2_hits = reqs.iter().skip(2).take(3).filter(|r| r.json().to_string().contains(part2_marker)).count();
+    assert_eq!(part2_hits, 2, "Part 2 should be tried once and retried once in place");
+
+    // 2. If Part 2 fails BOTH its initial try and its single in-place retry, the outer summarizer
+    //    MUST NOT restart from scratch and re-send Part 1.
+    let dir2 = Dir::new("b7-partwise-fail");
+    let file2 = dir2.0.join("b7-fail.jsonl");
+    let model2 = FakeModel::start(vec![
+        step(1, 20_000),
+        fake::error(true, 400, "invalid_request_error", "prompt is too long: input exceeds limit"),
+        summary_reply("b7-paid-part-1"),
+        fake::error(true, 403, "permission_error", "temporary writer failure"),
+        fake::error(true, 403, "permission_error", "temporary writer failure"),
+    ]);
+    let (tx2, rx2) = mpsc::channel();
+    let mut c2 = Config::new(Format::Anthropic, &model2.url, Secret::new("k"), "sonnet");
+    c2.cwd = dir2.0.clone();
+    c2.context_window = Some(100_000);
+    c2.compaction = Some(Policy::local(claude_switch_core::compact::Preferences {
+        auto_point: HardPoint::Tokens(12_000),
+        ..Default::default()
+    }));
+    let s2 = Session::open_file(
+        "b7-transient-fail",
+        c2,
+        &file2,
+        Arc::new(move || {
+            let _ = tx2.send(());
+        }),
+    )
+    .unwrap();
+    s2.send(prompt);
+    let events2 = idle(&s2, &rx2);
+    assert!(matches!(events2.last(), Some(Event::Idle(End::Failed { .. }))), "{events2:?}");
+    let reqs2 = model2.model_requests();
+    let req_summary: Vec<_> = reqs2
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let s = r.json().to_string();
+            format!("#{i}(len={},p1={},p2={})", s.len(), s.contains(part1_marker), s.contains(part2_marker))
+        })
+        .collect();
+    assert_eq!(
+        reqs2.len(),
+        5,
+        "failing Part 2 twice must stop without restarting compaction; got {}: {req_summary:?}",
+        reqs2.len()
+    );
+    let part1_hits2 = reqs2.iter().skip(2).filter(|r| r.json().to_string().contains(part1_marker)).count();
+    assert_eq!(part1_hits2, 1, "Part 1 must NEVER be re-sent on Part 2 failure");
+}
+
 /// A session on a 1M window whose history is really about 350,000 tokens after its first answer.
 fn wide(model: &FakeModel, dir: &Dir, point: u64, n: Arc<AtomicUsize>) -> (Session, mpsc::Receiver<()>) {
     let write = move || Ok(format!("checkpoint{}", n.fetch_add(1, Ordering::Relaxed)));
@@ -1862,4 +2275,74 @@ fn a_chat_completions_request_after_a_summary_ends_in_a_new_prompt() {
     assert_eq!(last["role"], "user");
     assert!(last["content"].to_string().contains(claude_switch_agent::compaction::GO_ON));
     assert_eq!(earlier.last().unwrap()["role"], "tool");
+}
+
+/// The window the settings give is followed while idle, but it does not undo a lower one learned
+/// from a refusal, and the next turn's client has the limits of the window in use.
+#[test]
+fn a_learned_window_outlasts_the_same_settings_and_the_client_follows_a_new_one() {
+    let dir = Dir::new("learned-window");
+    let done = |text: &str| fake::anthropic_turn(&[text], &[], Tokens { input: 900, output: 20, ..Default::default() });
+    let model = FakeModel::start(vec![step(1, 180_000), full(), done("recovered"), done("small")]);
+    let (tx, rx) = mpsc::channel();
+    let mut c = Config::new(Format::Anthropic, &model.url, Secret::new(KEY), "sonnet");
+    c.cwd = dir.0.clone();
+    c.context_window = Some(1_000_000);
+    c.compaction = Some(counted(Default::default()));
+    let s = Session::open_file(
+        "learned",
+        c,
+        &dir.0.join("learned.jsonl"),
+        Arc::new(move || {
+            let _ = tx.send(());
+        }),
+    )
+    .unwrap();
+    s.send("go");
+    let events = idle(&s, &rx);
+    assert!(matches!(events.last(), Some(Event::Idle(End::Done))), "{events:?}");
+    let learned = s.effective_window().unwrap();
+    assert!(learned < 1_000_000, "{learned}");
+    assert!(s.follow_context_window(Some(1_000_000)));
+    assert_eq!(s.effective_window(), Some(learned), "the settings say what they said before");
+    assert!(s.follow_context_window(Some(30_000)));
+    assert_eq!(s.effective_window(), Some(30_000));
+    s.send("again");
+    idle(&s, &rx);
+    let requests = model.model_requests();
+    assert_eq!(requests.last().unwrap().json()["max_tokens"], 10_000, "a third of the window in use");
+}
+
+/// A part of a summary that the service refuses for good is not sent a second time.
+#[test]
+fn a_summary_refused_for_good_is_sent_once() {
+    let dir = Dir::new("refused-part");
+    let refused = fake::Reply::status_with(
+        409,
+        &[("x-should-retry", "false")],
+        serde_json::json!({"type": "error", "error": {"type": "invalid_request_error", "message": "another session"}}),
+    );
+    let model = FakeModel::start(vec![step(1, 20_000), refused, summary_reply("never asked for")]);
+    let (tx, rx) = mpsc::channel();
+    // Not a short key: an error is hidden whole for one, and with it that this is not to be sent again.
+    let mut c = Config::new(Format::Anthropic, &model.url, Secret::new("sk-test-key-0123"), "sonnet");
+    c.cwd = dir.0.clone();
+    c.context_window = Some(100_000);
+    c.compaction = Some(Policy::local(claude_switch_core::compact::Preferences {
+        auto_point: HardPoint::Tokens(12_000),
+        ..Default::default()
+    }));
+    let s = Session::open_file(
+        "refused-part",
+        c,
+        &dir.0.join("refused.jsonl"),
+        Arc::new(move || {
+            let _ = tx.send(());
+        }),
+    )
+    .unwrap();
+    s.send("go");
+    let events = idle(&s, &rx);
+    assert!(matches!(events.last(), Some(Event::Idle(End::Failed { .. }))), "{events:?}");
+    assert_eq!(model.model_requests().len(), 2, "{events:?}");
 }

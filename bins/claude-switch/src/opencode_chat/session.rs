@@ -2819,7 +2819,9 @@ impl Chat {
                     return;
                 }
                 if self.outbox.entries.iter().any(|e| e.id == id && e.text.unavailable) {
-                    self.notice = Some(crate::opencode_chat::types::PICTURE_GONE.to_owned());
+                    let why = crate::opencode_chat::types::PICTURE_GONE;
+                    self.notice = Some(why.to_owned());
+                    self.send_now_warning = Some((why, vec![id]));
                     return;
                 }
                 if let Some(reason) = self.sending_blocked_reason() {
@@ -3054,6 +3056,9 @@ impl Chat {
                 } else {
                     self.maybe_create_session(now, effects);
                 }
+            }
+            Command::NativeSlash { operation, .. } => {
+                self.acknowledged_operation = operation;
             }
             Command::Compact { operation, id, raw } => {
                 self.acknowledged_operation = operation;
@@ -3692,6 +3697,7 @@ impl Chat {
             streaming: self.visible().streaming.clone(),
             link: self.link.clone(),
             run: self.run.clone(),
+            retry: None,
             turn_number: self.turn_number,
             deleted: self.deleted,
             session: self.session.clone(),
@@ -3705,8 +3711,13 @@ impl Chat {
             native_limit: None,
             ask_deadlines: Vec::new(),
             native_goal: None,
+            next_prompt: None,
             native_switch_waiting: false,
+            native_sends_waiting: Vec::new(),
             native_handover_waiting: false,
+            native_model_unlisted: false,
+            native_models_note: None,
+            native_busy: None,
             client_commands: None,
             sessions: self.sessions.clone(),
             session_check: self.session_check.clone(),

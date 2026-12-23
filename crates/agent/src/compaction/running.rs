@@ -159,6 +159,8 @@ pub fn running_point(point: HardPoint, window: Option<u64>) -> Option<u64> {
 
 #[derive(Default)]
 pub(crate) struct Progress {
+    /// The user was told that the window is not known and too small as assumed.
+    window_told: AtomicBool,
     writing: AtomicBool,
     scanned: AtomicU64,
     closed: AtomicBool,
@@ -233,11 +235,30 @@ pub(crate) struct Running {
     pub usage: Arc<super::Meter>,
     pub cancel: CancellationToken,
     pub retried: AtomicBool,
+    pub overflow_recoveries: std::sync::atomic::AtomicU32,
+    pub effective_window: Arc<crate::panics::Mutex<crate::session::WindowState>>,
     pub budget: Arc<crate::session::Budget>,
     pub check_point: AtomicU64,
 }
 
 impl Running {
+    fn window_snapshot(&self) -> (Option<u64>, u64) {
+        let state = self.effective_window.lock().unwrap();
+        (state.value, state.version)
+    }
+
+    /// Lowers the session's effective window only if no newer user edit bumped `version` since
+    /// the refused request started. Returns the applied window when lowered, or `None` if stale.
+    fn lower_window(&self, expected_version: u64, next: u64) -> Option<u64> {
+        let mut state = self.effective_window.lock().unwrap();
+        if state.version != expected_version {
+            return None;
+        }
+        let target = state.value.map_or(next, |cur| cur.min(next));
+        state.value = Some(target);
+        Some(target)
+    }
+
     fn writer_config(&self) -> Result<(Config, Arc<Capture>), String> {
         let (mut config, capture) = (self.current)()?;
         config.summary_budget = Some(self.budget.clone());
@@ -315,8 +336,15 @@ impl Running {
         *self.progress.pending.lock().unwrap() = Some(task);
     }
 
-    async fn summarize(&self, conversation: &Conversation, point: u64) -> Result<OperationResult<Effect>> {
-        for attempt in 0..2 {
+    async fn summarize(
+        &self,
+        conversation: &Conversation,
+        point: u64,
+        allow_retry: bool,
+    ) -> Result<OperationResult<Effect>> {
+        let attempts = if allow_retry { 2 } else { 1 };
+        let parts_started = Arc::new(AtomicBool::new(false));
+        for attempt in 0..attempts {
             self.budget.check()?;
             if attempt > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -325,7 +353,10 @@ impl Running {
             let (file, policy, cancel) = (self.file.clone(), self.policy.clone(), self.cancel.clone());
             let used = self.used.clone();
             let source = Snapshot::new(&config, conversation.clone(), Some(capture), self.redactor())
-                .track(self.current.clone());
+                .track(self.current.clone())
+                .retry_transient(allow_retry)
+                .parts_started(parts_started.clone());
+            let turn = crate::retry::Carried::from_turn();
             let result = tokio::task::spawn_blocking(move || {
                 let stopped = || cancel.is_cancelled();
                 let session = claude_switch_core::sessions::read_transcript(&file)
@@ -336,7 +367,7 @@ impl Running {
                     return Err("Stopped.".into());
                 }
                 let data = Self::evidence(data, &config, used, false);
-                policy.write(data, source, Ok(&config), &stopped)
+                turn.run(|| policy.write(data, source, Ok(&config), &stopped))
             })
             .await;
             match result {
@@ -346,12 +377,43 @@ impl Running {
                     self.usage.reset();
                     return applied([Effect::from(note)]);
                 }
-                Ok(Err(why)) if why.contains(PART_FAILED) || why.contains(TOO_LARGE) => bail!("{why}"),
+                Ok(Err(why)) if [PART_FAILED, TOO_LARGE, super::REFUSED].iter().any(|s| why.contains(s)) => {
+                    bail!("{why}")
+                }
+                // A replaced API key or writer must restart cleanly on the new writer so earlier
+                // parts written under the old key are discarded.
+                Ok(Err(why)) if why == WRITER_CHANGED => {
+                    parts_started.store(false, Ordering::Release);
+                }
+                // B7: once Evidence::own has started making requests, never restart the whole
+                // compaction operation from scratch for any failure (returned error, empty
+                // summary, or failed worker join); individual request retries already ran under
+                // the shared request budget.
+                _ if parts_started.load(Ordering::Acquire) => break,
                 _ => {}
             }
         }
         bail!("{SUMMARY_FAILED}")
     }
+}
+
+/// Why work on a model whose window is not known cannot go on for long: the window assumed for it
+/// is compacted at `limit` tokens, and the instructions and tools (`fixed`) alone take more than
+/// the three quarters a summary must leave free. Such a turn ends after two summaries.
+fn unknown_window(config: &Config, fixed: u64) -> Option<String> {
+    let limit = running_point(HardPoint::Tokens(u64::MAX), None)?;
+    if config.context_window.is_some() || fixed <= limit - limit.div_ceil(4) {
+        return None;
+    }
+    let set = match &config.endpoint_name {
+        Some(name) => format!("Type it in Settings › Native agent, under {name}, in the field {}", config.model),
+        None => "Give it with --context-window".to_owned(),
+    };
+    Some(format!(
+        "The context window of {} is not known, so {} tokens are assumed and work is summarised at {limit}. The instructions and tools alone take about {fixed}, which is too much for that. {set}, or choose a model whose window is known.",
+        config.model,
+        crate::config::effective_window(None),
+    ))
 }
 
 pub(super) fn fixed_tokens(system: &str, definitions: &[rmcp::model::Tool]) -> u64 {
@@ -398,6 +460,16 @@ impl Inference<Loaded, Effect> for Running {
         let projected = super::projected(c, point, &self.redactor());
         let request = projected.as_ref().unwrap_or(c);
         let fixed = fixed_tokens(&self.config.system_prompt, &input.tools);
+        // Said before the first request. A subagent is refused, since its caller can choose another
+        // model; a tab goes on, since a short conversation still fits.
+        if let Some(why) = unknown_window(&self.config, fixed) {
+            if self.config.child {
+                bail!("{why}");
+            }
+            if !self.progress.window_told.swap(true, Ordering::Relaxed) {
+                self.budget.warn(why);
+            }
+        }
         let estimate = || fixed + request.messages().iter().map(message_tokens).sum::<u64>();
         // Steered notices and fresh environment notes can follow tool results.
         // Include their size without letting them hide the compaction boundary.
@@ -416,10 +488,10 @@ impl Inference<Loaded, Effect> for Running {
                 && let Some(limit) = point
             {
                 if size >= limit {
-                    return self.summarize(c, limit).await;
+                    return self.summarize(c, limit, true).await;
                 }
                 if self.usage.shortened() {
-                    match self.summarize(c, limit).await {
+                    match self.summarize(c, limit, true).await {
                         // There is still room: a writer that fails does not end the turn.
                         Err(_) if !self.cancel.is_cancelled() => {
                             self.usage.forget_shortened();
@@ -446,6 +518,7 @@ impl Inference<Loaded, Effect> for Running {
         } else {
             emit
         };
+        let (start_window, start_version) = self.window_snapshot();
         if let Some(capture) = &self.verified {
             capture.begin(c);
         } else {
@@ -472,8 +545,11 @@ impl Inference<Loaded, Effect> for Running {
                 if after > limit - limit.div_ceil(4) {
                     let continues = step.effects.iter().any(|effect| {
                         matches!(effect, Effect::Conversation(ConversationEffect::AppendMessage(m))
-                            if !m.get_tool_request_ids().is_empty()
-                                || m.error_kind() == Some(MessageErrorKind::ContextLengthExceeded))
+                        if !m.get_tool_request_ids().is_empty()
+                            || super::overflow::is_context_too_long(
+                                m.error_kind(),
+                                &super::overflow::message_error_text(m),
+                            ))
                     });
                     if self.budget.weak.swap(1, Ordering::AcqRel) > 0 && continues {
                         if let Some(u) = usage {
@@ -501,15 +577,31 @@ impl Inference<Loaded, Effect> for Running {
             });
             if let Some(m) = appended.next()
                 && appended.next().is_none()
-                && m.error_kind() == Some(MessageErrorKind::ContextLengthExceeded)
             {
-                if !self.retried.swap(true, Ordering::Relaxed) {
-                    if let Some(u) = usage {
-                        self.budget.usage(&u);
+                let err_text = super::overflow::message_error_text(m);
+                if super::overflow::is_context_too_long(m.error_kind(), &err_text) {
+                    if !self.retried.swap(true, Ordering::Relaxed)
+                        && self.overflow_recoveries.fetch_add(1, Ordering::AcqRel) < 2
+                    {
+                        if let Some(u) = usage {
+                            self.budget.usage(&u);
+                        }
+                        let rejected = size.max(sent);
+                        let lowered = super::overflow::names_context_window(m.error_kind(), &err_text)
+                            .then(|| super::overflow::lowered_window(start_window, rejected, &err_text))
+                            .and_then(|next| self.lower_window(start_version, next));
+                        let effective = if let Some(applied) = lowered {
+                            self.budget.window_lowered(applied, start_window, start_version);
+                            applied
+                        } else {
+                            crate::config::effective_window(self.window_snapshot().0)
+                        };
+                        let next_point =
+                            super::running_point(self.policy.point(), Some(effective)).unwrap_or(effective / 2);
+                        return self.summarize(c, next_point, false).await;
                     }
-                    return self.summarize(c, point.unwrap_or_default()).await;
+                    *m = Message::assistant().with_error(MessageErrorKind::ContextLengthExceeded, TOO_LARGE);
                 }
-                *m = Message::assistant().with_error(MessageErrorKind::ContextLengthExceeded, TOO_LARGE);
             }
         }
         if let Some(mut rx) = held {
@@ -525,6 +617,20 @@ impl Inference<Loaded, Effect> for Running {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_unknown_window_too_small_for_the_fixed_part_is_refused() {
+        let mut config = Config::new(crate::Format::Anthropic, "http://fixture", Default::default(), "opus-high");
+        assert_eq!(unknown_window(&config, 24_000), None);
+        let why = unknown_window(&config, 30_300).unwrap();
+        for part in ["opus-high", "64000", "32000", "30300", "--context-window"] {
+            assert!(why.contains(part), "{part}: {why}");
+        }
+        config.endpoint_name = Some("Gateway".into());
+        assert!(unknown_window(&config, 30_300).unwrap().contains("Settings › Native agent, under Gateway"));
+        config.context_window = Some(64_000);
+        assert_eq!(unknown_window(&config, 30_300), None, "a window the user set is the user's");
+    }
 
     #[test]
     fn zero_usage_counts_instructions_schemas_and_dense_rows() {

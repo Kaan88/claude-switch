@@ -121,6 +121,7 @@ pub fn config() -> Config {
         idle_tabs: Default::default(),
         native_agent: Default::default(),
         native_instructions: Default::default(),
+        remote: Default::default(),
         show_archived: false,
         show_workers: false,
         show_usage: true,

@@ -2,7 +2,8 @@ use super::*;
 
 type ConfigResult = Result<Config, Box<(claude_switch_core::Refusal, (Config, bool))>>;
 
-/// A save of the settings on the writer thread: the settings as handed over, and its result.
+/// A save of the settings on the writer thread (or a read of another window's,
+/// [`AppState::follow_native_settings`]): the settings as handed over, and its result.
 pub(crate) struct ConfigJob {
     sent: Config,
     ticket: crate::save_queue::Ticket<ConfigResult>,
@@ -66,6 +67,42 @@ impl AppState {
         }
     }
 
+    /// Takes in the native agent's settings (endpoints with their context windows, rules) when
+    /// another Switch window has saved the file: without this a tab here kept the old windows until
+    /// this window saved a setting of its own. Read on the writer thread and applied as a save's
+    /// result is, so an edit made here meanwhile stays on top. It waits while an edit made here is
+    /// still to be saved (that save brings the file's settings in) or the settings page is open.
+    pub(crate) fn follow_native_settings(&mut self) {
+        if self.config_damaged || self.config_job.is_some() || self.native_settings_open() {
+            return;
+        }
+        let Source::Real(roots) = &self.source else { return };
+        let stamp = crate::auto_handover::stamp(&roots.config_file());
+        if stamp.is_none() || stamp == self.config_seen {
+            return;
+        }
+        // `compact` is written at once and does not go through the baseline.
+        let saved = Config { compact: self.config.compact.clone(), ..self.config_baseline.clone() };
+        if self.config != saved {
+            return;
+        }
+        self.config_seen = stamp;
+        let source = self.source.clone();
+        let sent = self.config.clone();
+        let mut taken = sent.clone();
+        let ticket = crate::save_queue::submit(self.wake_fn(), move || {
+            let (file, damaged) = source.load_config();
+            if !damaged {
+                taken.native_agent = file.native_agent;
+            }
+            Ok(taken)
+        });
+        self.config_job = Some(ConfigJob { sent, ticket });
+        if crate::save_queue::inline() {
+            self.collect_config();
+        }
+    }
+
     /// Applies a save of the settings that has ended. True when something changed.
     pub fn collect_config(&mut self) -> bool {
         let Some(job) = &self.config_job else { return false };
@@ -79,8 +116,24 @@ impl AppState {
         true
     }
 
+    /// Whether the settings hold no change that is still to be saved.
+    pub(crate) fn config_is_saved(&self) -> bool {
+        self.config == self.config_baseline
+    }
+
     pub(crate) fn has_saved_native_provider(&self, name: &str) -> bool {
         self.config_baseline.native_agent.endpoints.iter().any(|e| e.secret() == name)
+    }
+
+    /// The settings as last read from the file or saved to it.
+    pub(crate) fn saved_config(&self) -> &Config {
+        &self.config_baseline
+    }
+
+    /// Settings › Remote as another window saved it.
+    pub(crate) fn adopt_saved_remote(&mut self, saved: claude_switch_core::config::Remote) {
+        self.config.remote = saved.clone();
+        self.config_baseline.remote = saved;
     }
 
     /// Waits for a save of the settings still under way and applies it (the exit).
@@ -94,6 +147,7 @@ impl AppState {
 
     fn config_applied(&mut self, sent: &Config, done: Option<ConfigResult>) {
         let showed_history = self.config.show_opencode_sessions;
+        let remote = self.config.remote.clone();
         let endpoints = self.config.native_agent.endpoints.clone();
         let done = match done {
             Some(done) => done,
@@ -110,8 +164,12 @@ impl AppState {
                 // setting turned back would stay as this save left it, and a second new value
                 // would be refused.
                 let edited = self.config != *sent;
-                let config =
-                    if edited { self.source.carry_config_edits(&saved, sent, &self.config) } else { saved.clone() };
+                let (config, refused) = if edited {
+                    self.source.carry_config_edits(&saved, sent, sent, &self.config)
+                } else {
+                    (saved.clone(), None)
+                };
+                self.native_model_refresh.save_ended(false);
                 let workers_changed =
                     config.workers != self.config_baseline.workers || config.accounts != self.config_baseline.accounts;
                 if !config.show_usage {
@@ -123,6 +181,9 @@ impl AppState {
                 if workers_changed {
                     self.sync_worker_accounts();
                 }
+                if let Some(error) = refused {
+                    self.error("The settings were not saved", error.to_string());
+                }
                 if edited {
                     self.save_config();
                 }
@@ -133,23 +194,47 @@ impl AppState {
                 // A change made while the save ran is kept, on top of the file's settings, and
                 // saved with the next change; the failed save's own change shows as not saved.
                 // Not saved again at once, so a disk that keeps refusing does not loop.
-                let config = if !damaged && self.config != *sent {
-                    self.source.carry_config_edits(&file, sent, &self.config)
+                let edited = !damaged && self.config != *sent;
+                let (config, refused) = if edited {
+                    self.source.carry_config_edits(&file, &self.config_baseline, sent, &self.config)
                 } else {
-                    file.clone()
+                    (file.clone(), None)
                 };
+                // Refreshed model lists that met another window's change go on top of it below.
+                let other_window = !damaged
+                    && matches!(error, claude_switch_core::Refusal::Invalid(_))
+                    && file != self.config_baseline;
+                let again = self.native_model_refresh.save_ended(other_window);
                 self.config_baseline = file;
                 self.config = config;
                 self.cc_follow_base();
                 if !self.config.show_usage {
                     self.disable_usage();
                 }
-                self.error("The settings were not saved", error.to_string());
+                if again {
+                    if let Some(error) = refused {
+                        self.error("The settings were not saved", error.to_string());
+                    }
+                    if edited {
+                        self.save_config();
+                    }
+                } else {
+                    self.error("The settings were not saved", error.to_string());
+                }
             }
         }
         // A save can bring in another window's endpoints: the native tabs' waits are judged again.
         crate::dialogs::refresh_native_endpoint_rows(self, &endpoints);
         self.native_endpoints_changed(&endpoints);
+        if self.config_damaged {
+            self.configure_remote();
+        } else if self.config.remote != remote {
+            self.remote_adopted(&remote, Instant::now());
+            crate::dialogs::refresh_remote_rows(self);
+        }
+        if self.config_job.is_none() {
+            self.apply_pending_native_model_refreshes();
+        }
         if showed_history != self.config.show_opencode_sessions {
             self.set_opencode_sessions(self.config.show_opencode_sessions);
         }
@@ -167,6 +252,7 @@ impl AppState {
                 self.config = config;
                 self.cc_follow_base();
                 self.config_damaged = false;
+                self.configure_remote();
                 self.disable_usage();
                 self.info = None;
                 self.retheme();
@@ -229,8 +315,10 @@ fn ui_settings_publish_bridge_only_after_commit_and_after_reset() {
     std::fs::write(roots.config_file(), b"invalid").unwrap();
     app.save_config();
     assert!(app.config_damaged);
+    assert_eq!(app.remote.deadline(), None);
     app.reset_settings(Instant::now());
     assert!(!app.config_damaged);
+    assert!(app.remote.deadline().is_some(), "another window's Remote is looked for again");
     assert_eq!(bridge(), before);
 }
 

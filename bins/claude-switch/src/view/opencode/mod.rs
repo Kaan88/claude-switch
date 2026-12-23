@@ -11,6 +11,8 @@ mod asks;
 pub(crate) mod btw;
 mod composer;
 mod panel;
+#[cfg(test)]
+pub(crate) use panel::PanelState;
 mod revert;
 mod slash;
 #[cfg(test)]
@@ -50,6 +52,7 @@ use self::asks::AskEvent;
 pub(crate) use self::asks::Asks;
 pub(crate) use self::composer::ReviewDraft;
 use self::composer::{Composer, ComposerAction};
+pub use self::composer::{NativeComposerPrefs, NativeMode};
 use self::panel::{PanelEvent, SidePanel};
 use self::revert::{RevertAction, RevertCard};
 
@@ -82,6 +85,8 @@ const HELD_TIP: &str = "Starts a new turn with the waiting messages, in order. O
 const HELD_NOTE: &str = "Not sent: stopped before it went in. Your next message sends it first.";
 const NATIVE_HELD_NOTE: &str = "Waiting for you to choose Send now.";
 const NATIVE_HELD_TIP: &str = "Start a new turn with this message.";
+/// A held message that needs no Send now.
+const NATIVE_SWITCH_NOTE: &str = "Goes in once the model has changed.";
 const HELD_SENDING_NOTE: &str = "Sending it now…";
 /// Widest a wrapped tooltip gets.
 const TIP_W: f32 = 320.0;
@@ -92,6 +97,7 @@ pub enum PaneEvent {
     Checkpoint,
     ChoosePictures,
     NativeAction(u32),
+    NativeModelPickerOpened,
     ReviewWork,
     NewSession,
     OpenTerminal,
@@ -105,6 +111,17 @@ pub enum PaneEvent {
         prompt: String,
         draft: DraftText,
     },
+    OpenModeMenu([i32; 4]),
+    PickMode(NativeMode),
+    Handover,
+    Clear {
+        from_editor: bool,
+    },
+    OpenGoal {
+        text: Option<String>,
+        from_editor: bool,
+    },
+    TogglePinCommand(String),
     Redraw,
 }
 
@@ -160,6 +177,12 @@ struct SendNowGate {
     on_its_way: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WelcomeStart {
+    Command(String),
+    Paste,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct PaneLayout {
     conv: Rect,
@@ -179,29 +202,41 @@ enum ImeSurface {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum StagedOpKind {
-    Send(Unsent),
+    Send { record: Unsent, cleanup: composer::DraftCleanup },
     Handover { record: Unsent, separate: bool },
     SendCommitRevert { record: Unsent, expected: RevertInfo, from_composer: bool },
-    Slash { record: Unsent, name: String, text: String },
-    Compact { record: Unsent, restore_draft: bool },
+    Slash { record: Unsent, name: String, text: String, cleanup: composer::DraftCleanup },
+    Compact { record: Unsent, cleanup: composer::DraftCleanup },
     TakeBack(Unsent),
 }
 
 impl StagedOpKind {
-    fn restore_draft(&self) -> bool {
+    fn draft_cleanup(&self) -> composer::DraftCleanup {
         match self {
-            Self::TakeBack(_) => false,
-            Self::Handover { separate, .. } => !separate,
-            Self::SendCommitRevert { from_composer, .. } => *from_composer,
-            Self::Compact { restore_draft, .. } => *restore_draft,
-            _ => true,
+            Self::TakeBack(_) => composer::DraftCleanup::Keep,
+            Self::Handover { separate, .. } => {
+                if *separate {
+                    composer::DraftCleanup::Keep
+                } else {
+                    composer::DraftCleanup::FullDraft
+                }
+            }
+            Self::SendCommitRevert { from_composer, .. } => {
+                if *from_composer {
+                    composer::DraftCleanup::FullDraft
+                } else {
+                    composer::DraftCleanup::Keep
+                }
+            }
+            Self::Send { cleanup, .. } | Self::Slash { cleanup, .. } | Self::Compact { cleanup, .. } => *cleanup,
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StagedOp {
-    destination: Option<Box<claude_switch_core::config::Endpoint>>,
+    /// Where the message goes, fixed when it was sent.
+    destination: Option<Box<crate::opencode_chat::types::SendTarget>>,
     checkpoint_gen: Option<u64>,
     kind: StagedOpKind,
 }
@@ -209,8 +244,10 @@ struct StagedOp {
 impl StagedOp {
     fn unsent(&self) -> &Unsent {
         match &self.kind {
-            StagedOpKind::Send(u) | StagedOpKind::TakeBack(u) | StagedOpKind::Handover { record: u, .. } => u,
-            StagedOpKind::SendCommitRevert { record, .. }
+            StagedOpKind::TakeBack(u) => u,
+            StagedOpKind::Send { record, .. }
+            | StagedOpKind::Handover { record, .. }
+            | StagedOpKind::SendCommitRevert { record, .. }
             | StagedOpKind::Slash { record, .. }
             | StagedOpKind::Compact { record, .. } => record,
         }
@@ -273,6 +310,10 @@ pub struct OpenCodePane {
     tip: Tooltip<usize>,
     outgoing_hover: Option<OutgoingHit>,
     outgoing_pressed: Option<OutgoingHit>,
+    welcome_starts: Vec<(String, WelcomeStart)>,
+    welcome_hits: Vec<(Rect, usize)>,
+    welcome_hover: Option<usize>,
+    welcome_pressed: Option<usize>,
     conv_menu: Option<Menu<u32>>,
     conv_fork_prompt: Option<String>,
     find_input: FieldInput,
@@ -302,6 +343,15 @@ pub struct OpenCodePane {
     earlier_pending: bool,
     ime_surface: ImeSurface,
     ime_cancel_needed: bool,
+}
+
+pub(crate) struct PaneUiState {
+    composer: Composer,
+    pub(crate) anchor: Option<crate::view::ChatAnchor>,
+    reading_offset: Option<f32>,
+    find: Option<crate::view::ui::ConvFind>,
+    panel: panel::PanelState,
+    side_question: btw::SideQuestion,
 }
 
 impl OpenCodePane {
@@ -373,6 +423,10 @@ impl OpenCodePane {
             tip: Tooltip::new(),
             outgoing_hover: None,
             outgoing_pressed: None,
+            welcome_starts: Vec::new(),
+            welcome_hits: Vec::new(),
+            welcome_hover: None,
+            welcome_pressed: None,
             conv_menu: None,
             conv_fork_prompt: None,
             find_input: FieldInput::new().labels(EditLabels::ENGLISH).undo_rows(true),
@@ -416,6 +470,8 @@ impl OpenCodePane {
         self.revert.native = true;
         self.panel.enable_diff_comments();
         self.ui.set_memory_rewind(false);
+        self.ui.allow_shift_copy = true;
+        self.model.compact_task_notifications = true;
     }
 
     pub(crate) fn set_picture_wake(&mut self, wake: crate::opencode_chat_tab::Wake) {
@@ -480,6 +536,9 @@ impl OpenCodePane {
                             self.earlier_pending = false;
                             self.model.earlier_version = self.model.earlier_version.wrapping_add(1);
                         }
+                    }
+                    if self.composer.advance_recall(&self.model, self.window_focused) {
+                        self.flush_earlier();
                     }
                     changed = true;
                 }
@@ -548,7 +607,17 @@ impl OpenCodePane {
                     if let Some(list) = &st.sessions {
                         self.composer.session_results(&st, list);
                     }
+                    let picker_changed = !picker_models_equal(&self.status.models, &st.models)
+                        || self.status.native_model_unlisted != st.native_model_unlisted
+                        || self.status.native_models_note != st.native_models_note;
+                    let held = self.holds_messages();
                     self.status = *st;
+                    if held {
+                        self.settle_target_notice();
+                    }
+                    if picker_changed {
+                        self.composer.refresh_model_picker(&self.status);
+                    }
                     self.side_question.apply_usage(&mut self.status.panels.context);
                     self.workers.want(&self.status.panels.workers, Instant::now());
                     self.workers.fill(&mut self.status.panels.workers);
@@ -557,6 +626,7 @@ impl OpenCodePane {
                 }
                 Update::PutBack { id, text } => {
                     self.status.outgoing.retain(|o| o.id != id);
+                    self.settle_target_notice();
                     self.staged_sends.retain(|s| s.record.id != id);
                     self.staged_take_backs.retain(|s| s.record.id != id);
                     self.adopting_unsent.retain(|s| s.record.id != id);
@@ -688,6 +758,18 @@ impl OpenCodePane {
         }
     }
 
+    /// Whether what was staged for `bound` may still go there. A handover's first message was
+    /// written for the model the tab is on: it goes there before a pick on the same endpoint takes
+    /// effect, and never to a pick.
+    fn target_stands(&self, kind: &StagedOpKind, bound: Option<&crate::opencode_chat::types::SendTarget>) -> bool {
+        let (Some(bound), Some(picked)) = (bound, self.port.native_target(true)) else { return false };
+        if matches!(kind, StagedOpKind::Handover { .. }) {
+            return bound.endpoint.fits(&picked.endpoint)
+                && self.port.native_target(false).is_some_and(|on| bound.same(&on));
+        }
+        bound.same(&picked)
+    }
+
     /// Dispatches staged Send/TakeBack operations whose checkpoint generation `<= up_to_gen`.
     /// On `Port::send` refusal, restores a staged Send back into the composer and shows a notice.
     pub fn dispatch_staged_ops(&mut self, up_to_gen: u64) -> bool {
@@ -708,28 +790,30 @@ impl OpenCodePane {
             let id = record.id.clone();
             let take_back = matches!(op.kind, StagedOpKind::TakeBack(_));
             let separate_handover = matches!(op.kind, StagedOpKind::Handover { separate: true, .. });
-            let restore_draft = op.kind.restore_draft();
+            let cleanup = op.kind.draft_cleanup();
+            let restore_draft = cleanup != composer::DraftCleanup::Keep;
             let command = match op.kind {
                 StagedOpKind::TakeBack(_) => Command::TakeBack { operation, id },
                 StagedOpKind::Compact { .. } => {
                     Command::Compact { operation, id, raw: restore_draft.then(|| record.text.full.clone()) }
                 }
-                // Only dispatch on the endpoint chosen at submission. A later
-                // model pick cannot redirect an already checkpointed prompt.
-                _ if self.native
-                    && !op.destination.as_ref().is_some_and(|bound| {
-                        self.port.native_endpoint(true).is_some_and(|selected| bound.fits(&selected))
-                    }) =>
-                {
+                // Only dispatch to the endpoint, model and effort chosen at submission. A later
+                // pick cannot redirect an already checkpointed prompt.
+                ref kind if self.native && !self.target_stands(kind, op.destination.as_deref()) => {
+                    self.composer.set_notice(crate::native_chat::TARGET_CHANGED);
                     Command::Adopt { operation, unsent: vec![record.clone()] }
                 }
                 StagedOpKind::Handover { .. } => Command::Handover { operation, id, text: record.text.clone() },
-                StagedOpKind::Send(_) => Command::Send { operation, id, text: record.text.clone() },
+                StagedOpKind::Send { .. } => Command::Send { operation, id, text: record.text.clone() },
                 StagedOpKind::SendCommitRevert { expected, .. } => {
                     Command::SendCommitRevert { operation, id, text: record.text.clone(), expected }
                 }
                 StagedOpKind::Slash { name, text, .. } => {
-                    Command::Slash { operation, id, name, text, raw: record.text.full.clone() }
+                    if self.native {
+                        Command::NativeSlash { operation, id, name, text, prompt: record.text.clone() }
+                    } else {
+                        Command::Slash { operation, id, name, text, raw: record.text.full.clone() }
+                    }
                 }
             };
             if self.port.send(command) {
@@ -739,8 +823,16 @@ impl OpenCodePane {
             } else {
                 if separate_handover {
                     self.hold_native_messages(vec![record]);
-                } else if restore_draft {
-                    self.composer.put_back(&record.text);
+                } else {
+                    match cleanup {
+                        composer::DraftCleanup::FullDraft => {
+                            self.composer.put_back(&record.text);
+                        }
+                        composer::DraftCleanup::CommandTextOnly => {
+                            self.composer.put_back_command_text(&record.text.full);
+                        }
+                        composer::DraftCleanup::Keep => {}
+                    }
                 }
                 self.composer.set_notice(if take_back {
                     "Could not take back right now — try again."
@@ -775,8 +867,16 @@ impl OpenCodePane {
         for op in failed.into_iter().rev() {
             if matches!(op.kind, StagedOpKind::Handover { separate: true, .. }) {
                 self.hold_native_messages(vec![op.unsent().clone()]);
-            } else if op.kind.restore_draft() {
-                self.composer.put_back(&op.unsent().text);
+            } else {
+                match op.kind.draft_cleanup() {
+                    composer::DraftCleanup::FullDraft => {
+                        self.composer.put_back(&op.unsent().text);
+                    }
+                    composer::DraftCleanup::CommandTextOnly => {
+                        self.composer.put_back_command_text(&op.unsent().text.full);
+                    }
+                    composer::DraftCleanup::Keep => {}
+                }
             }
         }
         if had_send {
@@ -968,7 +1068,9 @@ impl OpenCodePane {
 
     /// Cancels every held drag or button press across the pane without firing actions.
     pub fn lost_press(&mut self) -> bool {
-        let mut changed = self.outgoing_pressed.take().is_some() || self.find_pressed.take().is_some();
+        let mut changed = self.outgoing_pressed.take().is_some()
+            || self.find_pressed.take().is_some()
+            || self.welcome_pressed.take().is_some();
         changed |= self.composer.cancel();
         changed |= self.side_question.cancel();
         changed |= self.find_input.cancel();
@@ -982,6 +1084,7 @@ impl OpenCodePane {
     pub fn pointer_left(&mut self) -> bool {
         self.mouse = (-1.0, -1.0);
         self.outgoing_hover = None;
+        self.welcome_hover = None;
         self.tip.hide();
         self.find_hover = None;
         self.composer.pointer_left();
@@ -998,6 +1101,10 @@ impl OpenCodePane {
             // One line each, such as several instruction files; a long list is cut, not the chat.
             lines.extend(message.lines().take(4).map(|l| (l.to_owned(), false)));
         }
+        if self.model.agent.is_none() && self.composer.recall_waiting() {
+            lines.push(("Loading earlier prompts…".into(), false));
+        }
+        lines.extend(self.status.native_busy.iter().map(|l| (l.clone(), false)));
         if self.model.agent.is_none()
             && let Some(message) = self.composer.limit_notice()
         {
@@ -1073,10 +1180,11 @@ impl OpenCodePane {
         } else {
             remaining
         };
+        let panel_room = SidePanel::has_room(area);
         let composer_layout = if self.model.agent.is_some() {
             composer::BoxLayout::default()
         } else {
-            self.composer.measure(p, main_area, column, &self.status, composer_room)
+            self.composer.measure(p, main_area, column, &self.status, composer_room, panel_room)
         };
         // The pane starts below the title, tabs and banners. Keep the whole card in the space
         // above the composer so its scroll viewport and input bounds are actually on screen.
@@ -1092,68 +1200,94 @@ impl OpenCodePane {
         let asks_gap = if asks_h > 0.0 { 6.0 } else { 0.0 };
 
         let empty_welcome = self.is_welcome();
+        let welcome_starts_h = if empty_welcome
+            && self.native
+            && self.model.agent.is_none()
+            && matches!(self.status.link, LinkState::Ready { .. })
+            && !self.composer.has_any_draft()
+        {
+            crate::view::chat::welcome::STARTS
+        } else {
+            0.0
+        };
         let bottom_fixed = composer_layout.total_h + notice_line_h + asks_h + asks_gap + revert_h + revert_gap;
         let max_outgoing_h = (main_area.h - bottom_fixed - MIN_CONV_FOR_OUTGOING).max(0.0);
         let outgoing_h = if raw_outgoing_h <= max_outgoing_h { raw_outgoing_h } else { reserve };
 
-        let (conv_rect, welcome_rect, outgoing_rect, asks_rect, revert_rect, composer_top, notice_line_rect) =
-            if empty_welcome {
-                let group_h = WELCOME_H + composer_layout.total_h + notice_line_h;
-                let top = if main_area.h >= group_h + 24.0 {
-                    main_area.y + ((main_area.h - group_h) * 0.44).round()
-                } else {
-                    main_area.y + (main_area.h - composer_layout.total_h - notice_line_h).max(0.0) - WELCOME_H
-                };
-                let welcome = Rect::new(
-                    column.0,
-                    top.max(main_area.y),
-                    column.1,
-                    WELCOME_H.min((top.max(main_area.y) - main_area.y) + WELCOME_H),
-                );
-                let comp_top = (welcome.bottom())
-                    .min(main_area.bottom() - composer_layout.total_h - notice_line_h)
-                    .max(main_area.y);
-                let notice_r = Rect::new(
-                    composer_layout.box_frame.x + 8.0,
-                    comp_top + composer_layout.total_h - 6.0,
-                    (composer_layout.box_frame.w - 16.0).max(0.0),
-                    notice_line_h,
-                );
-                (
-                    Rect::new(main_area.x, main_area.y, main_area.w, 0.0),
-                    welcome,
-                    Rect::default(),
-                    Rect::default(),
-                    Rect::default(),
-                    comp_top,
-                    notice_r,
-                )
+        let (
+            conv_rect,
+            welcome_rect,
+            welcome_starts_rect,
+            outgoing_rect,
+            asks_rect,
+            revert_rect,
+            composer_top,
+            notice_line_rect,
+        ) = if empty_welcome {
+            let group_h = WELCOME_H + composer_layout.total_h + notice_line_h + welcome_starts_h;
+            let top = if main_area.h >= group_h + 24.0 {
+                main_area.y + ((main_area.h - group_h) * 0.44).round()
             } else {
-                let notice_y = main_area.bottom() - notice_line_h;
-                let comp_top = (notice_y - composer_layout.total_h).max(main_area.y);
-                let (bx, bw) = Composer::column_box(main_area, column);
-                let asks_r = if asks_h > 0.0 {
-                    Rect::new(bx, (comp_top - asks_gap - asks_h).max(main_area.y), bw, asks_h)
-                } else {
-                    Rect::default()
-                };
-                let above_asks = if asks_h > 0.0 { asks_r.y } else { comp_top };
-                let rev_r = if revert_h > 0.0 {
-                    Rect::new(bx, (above_asks - revert_gap - revert_h).max(main_area.y), bw, revert_h)
-                } else {
-                    Rect::default()
-                };
-                let above_cards = if revert_h > 0.0 { rev_r.y } else { above_asks };
-                let out_r = if outgoing_h > 0.0 {
-                    Rect::new(column.0, (above_cards - outgoing_h).max(main_area.y), column.1, outgoing_h)
-                } else {
-                    Rect::default()
-                };
-                let conv_bottom = if outgoing_h > 0.0 { out_r.y } else { above_cards };
-                let conv_r = Rect::new(main_area.x, main_area.y, main_area.w, (conv_bottom - main_area.y).max(0.0));
-                let notice_r = Rect::new(bx + 8.0, notice_y - 2.0, (bw - 16.0).max(0.0), notice_line_h);
-                (conv_r, Rect::default(), out_r, asks_r, rev_r, comp_top, notice_r)
+                main_area.y + (main_area.h - composer_layout.total_h - notice_line_h - welcome_starts_h).max(0.0)
+                    - WELCOME_H
             };
+            let welcome = Rect::new(
+                column.0,
+                top.max(main_area.y),
+                column.1,
+                WELCOME_H.min((top.max(main_area.y) - main_area.y) + WELCOME_H),
+            );
+            let comp_top = (welcome.bottom())
+                .min(main_area.bottom() - composer_layout.total_h - notice_line_h - welcome_starts_h)
+                .max(main_area.y);
+            let notice_r = Rect::new(
+                composer_layout.box_frame.x + 8.0,
+                comp_top + composer_layout.total_h - 6.0,
+                (composer_layout.box_frame.w - 16.0).max(0.0),
+                notice_line_h,
+            );
+            let starts_y = comp_top + composer_layout.total_h + notice_line_h;
+            let starts_r = if welcome_starts_h > 0.0 && starts_y + welcome_starts_h <= main_area.bottom() + 2.0 {
+                Rect::new(column.0, starts_y, column.1, welcome_starts_h)
+            } else {
+                Rect::default()
+            };
+            (
+                Rect::new(main_area.x, main_area.y, main_area.w, 0.0),
+                welcome,
+                starts_r,
+                Rect::default(),
+                Rect::default(),
+                Rect::default(),
+                comp_top,
+                notice_r,
+            )
+        } else {
+            let notice_y = main_area.bottom() - notice_line_h;
+            let comp_top = (notice_y - composer_layout.total_h).max(main_area.y);
+            let (bx, bw) = Composer::column_box(main_area, column);
+            let asks_r = if asks_h > 0.0 {
+                Rect::new(bx, (comp_top - asks_gap - asks_h).max(main_area.y), bw, asks_h)
+            } else {
+                Rect::default()
+            };
+            let above_asks = if asks_h > 0.0 { asks_r.y } else { comp_top };
+            let rev_r = if revert_h > 0.0 {
+                Rect::new(bx, (above_asks - revert_gap - revert_h).max(main_area.y), bw, revert_h)
+            } else {
+                Rect::default()
+            };
+            let above_cards = if revert_h > 0.0 { rev_r.y } else { above_asks };
+            let out_r = if outgoing_h > 0.0 {
+                Rect::new(column.0, (above_cards - outgoing_h).max(main_area.y), column.1, outgoing_h)
+            } else {
+                Rect::default()
+            };
+            let conv_bottom = if outgoing_h > 0.0 { out_r.y } else { above_cards };
+            let conv_r = Rect::new(main_area.x, main_area.y, main_area.w, (conv_bottom - main_area.y).max(0.0));
+            let notice_r = Rect::new(bx + 8.0, notice_y - 2.0, (bw - 16.0).max(0.0), notice_line_h);
+            (conv_r, Rect::default(), Rect::default(), out_r, asks_r, rev_r, comp_top, notice_r)
+        };
 
         self.layout = PaneLayout { conv: conv_rect, outgoing: outgoing_rect, asks: asks_rect, revert: revert_rect };
 
@@ -1233,6 +1367,8 @@ impl OpenCodePane {
                 composer_focused,
                 &mut self.anim,
                 self.blink,
+                panel_room,
+                side_w > 0.0,
             );
         } // A terminal opens a new chat with the picker. Wait for both
         // a live link and the toolbar anchor, and never interrupt a draft begun meanwhile.
@@ -1254,6 +1390,15 @@ impl OpenCodePane {
                 let y = notice_line_rect.y + (i as f32 + 0.5) * NOTICE_LINE_H;
                 p.text(Face::Ui, 11.5, notice_line_rect.x, y, notice, ink, notice_line_rect.w);
             }
+        }
+        // 4b. Starter action pills under the composer on an empty native welcome page.
+        self.welcome_hits.clear();
+        self.welcome_starts.clear();
+        if welcome_starts_rect.h > 0.0 {
+            self.draw_welcome_starts(p, pal, welcome_starts_rect, popup);
+        } else {
+            self.welcome_hover = None;
+            self.welcome_pressed = None;
         }
 
         let composer_box = Rect::new(
@@ -1278,6 +1423,8 @@ impl OpenCodePane {
         }
 
         // 5b. Right-hand session side panel (or collapsed toggle chip when closed).
+        let hide_toggle_chip =
+            self.native && self.model.agent.is_none() && composer_layout.toolbar.h > 0.0 && panel_room;
         self.panel.draw_rail(
             p,
             pal,
@@ -1286,6 +1433,7 @@ impl OpenCodePane {
             side_area,
             composer_box,
             self.ui.motion.sending() || outgoing_rect.h > 0.0 || asks_rect.h > 0.0 || revert_rect.h > 0.0,
+            hide_toggle_chip,
             &self.status.panels,
             diff,
             bg_mouse,
@@ -1302,7 +1450,7 @@ impl OpenCodePane {
         }
         if self.model.agent.is_none() {
             self.side_question.draw(p, pal);
-            self.composer.draw_overlays(p, pal, area, &self.status);
+            self.composer.draw_overlays(p, pal, area, &self.status, &self.model);
         }
         self.panel.draw_overlays(p, pal, area, &self.status.panels, diff, now, motion);
         self.ui.draw_overlay(p, pal, area, &self.model, self.mouse, 10.);
@@ -1435,6 +1583,12 @@ impl OpenCodePane {
                 format!("Stopping… ({elapsed})")
             } else if compacting {
                 format!("Compacting… ({elapsed})")
+            } else if let Some(retry) = &self.status.retry {
+                if retry.max > 0 {
+                    format!("Retrying ({}/{})… ({elapsed})", retry.attempt, retry.max)
+                } else {
+                    format!("Retrying… ({elapsed})")
+                }
             } else {
                 format!("Working… ({elapsed})")
             };
@@ -1510,6 +1664,8 @@ impl OpenCodePane {
                 SendState::Held => (
                     if self.status.sending_now {
                         HELD_SENDING_NOTE
+                    } else if self.goes_after_switch(&item.id) {
+                        NATIVE_SWITCH_NOTE
                     } else if self.native {
                         NATIVE_HELD_NOTE
                     } else {
@@ -1575,7 +1731,11 @@ impl OpenCodePane {
                     let w = (p.measure(Face::Semibold, 11.5, label) + 18.0).ceil();
                     let mut button = OutButton::new(hit, label, w);
                     if matches!(button.hit, OutgoingHit::SendNow(_)) {
-                        let (enabled, tip) = send_now_button(&gate, &self.status.run, effective_state);
+                        let (enabled, tip) = if self.goes_after_switch(&item.id) {
+                            (false, NATIVE_SWITCH_NOTE)
+                        } else {
+                            send_now_button(&gate, &self.status.run, effective_state)
+                        };
                         button.enabled = enabled;
                         button.tip = Some(tip);
                     }
@@ -2005,7 +2165,7 @@ impl OpenCodePane {
             return None;
         }
         if self.native
-            && let ComposerAction::RunSlash { name, text, .. } = &action
+            && let ComposerAction::RunSlash { name, text, cleanup, .. } = &action
             && name.eq_ignore_ascii_case(crate::native_chat::BTW)
         {
             if text.is_empty() {
@@ -2014,7 +2174,9 @@ impl OpenCodePane {
                 self.side_question.open = true;
                 self.composer.set_notice("A side question is already running.");
             } else if let Some(job) = self.port.ask_side_question(text.clone()) {
-                self.composer.clear_draft();
+                if *cleanup != composer::DraftCleanup::Keep {
+                    self.composer.clear_command_text_keep_attachments();
+                }
                 self.side_question.start(job);
             } else {
                 self.composer.set_notice("Could not start the side question.");
@@ -2024,9 +2186,9 @@ impl OpenCodePane {
         if self.status.session_sync_pending
             && matches!(
                 action,
-                ComposerAction::Send(_)
+                ComposerAction::Send { .. }
                     | ComposerAction::RunSlash { .. }
-                    | ComposerAction::Compact(_)
+                    | ComposerAction::Compact { .. }
                     | ComposerAction::Undo
                     | ComposerAction::Redo
             )
@@ -2053,13 +2215,20 @@ impl OpenCodePane {
                 self.ui.blur();
                 Some(PaneEvent::Redraw)
             }
-            ComposerAction::Send(text) => {
-                if !self.confirm_send(text.clone(), None, now) {
+            ComposerAction::Send { prompt: text, cleanup } => {
+                if cleanup == composer::DraftCleanup::Keep {
+                    if self.status.revert.is_some() {
+                        self.composer
+                            .set_notice("An undo is staged — Redo first, or send a new prompt to commit the undo.");
+                    } else {
+                        self.stage_prompt_with_cleanup(text, false, cleanup);
+                    }
+                } else if !self.confirm_send(text.clone(), None, now) {
                     self.stage_prompt(text, false);
                 }
                 Some(PaneEvent::Redraw)
             }
-            ComposerAction::RunSlash { name, text, raw } => {
+            ComposerAction::RunSlash { name, text, raw, prompt, cleanup } => {
                 if self.status.revert.is_some() {
                     self.composer
                         .set_notice("An undo is staged — Redo first, or send a new prompt to commit the undo.");
@@ -2068,19 +2237,44 @@ impl OpenCodePane {
                 if self.status.session.is_none() && self.planned_session.is_none() {
                     self.planned_session = Some(crate::opencode_chat::new_session_id());
                 }
-                let record = action_record(raw);
-                self.stage_send(StagedOpKind::Slash { record, name, text });
+                let record = match prompt {
+                    Some(prompt) => Unsent::new(crate::opencode_chat::new_message_id(), prompt),
+                    None => action_record(raw),
+                };
+                self.stage_send(StagedOpKind::Slash { record, name, text, cleanup });
                 Some(PaneEvent::Redraw)
             }
-            ComposerAction::Compact(raw) => {
+            ComposerAction::RunOwn(line) => {
+                let outgoing_count = self.outgoing_count();
+                let next = self.composer.dispatch_external_line(&line, &self.status, outgoing_count);
+                self.handle_composer_action(next, now)
+            }
+            ComposerAction::TogglePin(name) => Some(PaneEvent::TogglePinCommand(name)),
+            ComposerAction::Handover => Some(PaneEvent::Handover),
+            ComposerAction::Clear { from_editor } => Some(PaneEvent::Clear { from_editor }),
+            ComposerAction::OpenContext => {
+                self.panel.open_context();
+                Some(PaneEvent::Redraw)
+            }
+            ComposerAction::OpenTasks => {
+                self.panel.open_tab(crate::view::chat::Side::Tasks);
+                Some(PaneEvent::Redraw)
+            }
+            ComposerAction::OpenGoal { text, from_editor } => Some(PaneEvent::OpenGoal { text, from_editor }),
+            ComposerAction::ToggleDetails => {
+                self.panel.toggle();
+                Some(PaneEvent::Redraw)
+            }
+            ComposerAction::OpenModeMenu(anchor) => Some(PaneEvent::OpenModeMenu(anchor)),
+            ComposerAction::PickMode(mode) => Some(PaneEvent::PickMode(mode)),
+            ComposerAction::Compact { raw, cleanup } => {
                 if self.status.revert.is_some() {
                     self.composer
                         .set_notice("An undo is staged — Redo first, or send a new prompt to commit the undo.");
                     return Some(PaneEvent::Redraw);
                 }
-                let restore_draft = raw.is_some();
                 let record = action_record(raw.unwrap_or_else(|| "/compact".to_owned()));
-                self.stage_send(StagedOpKind::Compact { record, restore_draft });
+                self.stage_send(StagedOpKind::Compact { record, cleanup });
                 Some(PaneEvent::Redraw)
             }
             ComposerAction::Undo => {
@@ -2149,6 +2343,7 @@ impl OpenCodePane {
                 Some(PaneEvent::Redraw)
             }
             ComposerAction::OpenTerminal => Some(PaneEvent::OpenTerminal),
+            ComposerAction::OpenedModelPicker => Some(PaneEvent::NativeModelPickerOpened),
             ComposerAction::PickModel(model) => {
                 if !self.port.send(Command::Model(model)) {
                     self.composer.set_notice("Could not change model right now — try again.");
@@ -2171,10 +2366,25 @@ impl OpenCodePane {
     }
 
     fn stage_prompt(&mut self, text: PromptText, handover: bool) {
-        self.stage_prompt_with_id(crate::opencode_chat::new_message_id(), text, handover);
+        self.stage_prompt_with_id(
+            crate::opencode_chat::new_message_id(),
+            text,
+            handover,
+            composer::DraftCleanup::FullDraft,
+        );
     }
 
-    fn stage_prompt_with_id(&mut self, id: String, mut text: PromptText, handover: bool) {
+    fn stage_prompt_with_cleanup(&mut self, text: PromptText, handover: bool, cleanup: composer::DraftCleanup) {
+        self.stage_prompt_with_id(crate::opencode_chat::new_message_id(), text, handover, cleanup);
+    }
+
+    fn stage_prompt_with_id(
+        &mut self,
+        id: String,
+        mut text: PromptText,
+        handover: bool,
+        cleanup: composer::DraftCleanup,
+    ) {
         if self.status.session.is_none() && self.planned_session.is_none() {
             self.planned_session = Some(crate::opencode_chat::new_session_id());
         }
@@ -2185,19 +2395,21 @@ impl OpenCodePane {
         self.stage_send(if handover {
             StagedOpKind::Handover { record, separate: false }
         } else {
-            StagedOpKind::Send(record)
+            StagedOpKind::Send { record, cleanup }
         });
     }
 
     fn stage_send(&mut self, kind: StagedOpKind) {
         // The checkpoint gives ownership to the staged record in the same snapshot.
-        if kind.restore_draft() {
-            self.composer.clear_draft();
+        match kind.draft_cleanup() {
+            composer::DraftCleanup::FullDraft => self.composer.clear_draft(),
+            composer::DraftCleanup::CommandTextOnly => self.composer.clear_command_text_keep_attachments(),
+            composer::DraftCleanup::Keep => {}
         }
         // An automatic summary was verified for the writing endpoint. A
         // pending picker choice cannot claim it as a new user submission.
         let pending = !matches!(kind, StagedOpKind::Handover { separate: true, .. });
-        let destination = self.port.native_endpoint(pending).map(Box::new);
+        let destination = self.port.native_target(pending).map(Box::new);
         self.pending_ops.push(StagedOp { destination, checkpoint_gen: None, kind });
         if !self.defer_checkpoint {
             self.tag_staged_ops(0);
@@ -2421,7 +2633,7 @@ impl OpenCodePane {
                 // The status may have moved on since the frame that drew it.
                 let gate = self.send_now_gate();
                 let Some(item) = self.status.outgoing.iter().find(|o| o.id == id) else { return PaneEvent::Redraw };
-                if !send_now_button(&gate, &self.status.run, &item.state).0 {
+                if self.goes_after_switch(&id) || !send_now_button(&gate, &self.status.run, &item.state).0 {
                     return PaneEvent::Redraw;
                 }
                 if self.native
@@ -2469,6 +2681,22 @@ impl OpenCodePane {
         PaneEvent::Redraw
     }
 
+    fn holds_messages(&self) -> bool {
+        self.status.outgoing.iter().any(|o| o.state == SendState::Held)
+    }
+
+    /// The composer's word that a message was not sent goes with the last held message.
+    fn settle_target_notice(&mut self) {
+        if !self.holds_messages() {
+            self.composer.drop_notice(crate::native_chat::TARGET_CHANGED);
+        }
+    }
+
+    /// Whether the held message goes by itself once the pending model change is done.
+    fn goes_after_switch(&self, id: &str) -> bool {
+        self.status.native_sends_waiting.iter().any(|waiting| waiting == id)
+    }
+
     /// What every Send now shares: the link, one already going, a question to answer first (a
     /// stopped step would cancel it), a Take back still open (OpenCode resumes its whole inbox),
     /// and a message on its way (it starts the turn itself). The core checks the same.
@@ -2509,6 +2737,33 @@ impl OpenCodePane {
         self.find_hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, c)| *c)
     }
 
+    fn hit_welcome(&self, x: f32, y: f32) -> Option<usize> {
+        self.welcome_hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, i)| *i)
+    }
+
+    fn draw_welcome_starts(&mut self, p: &mut Painter, pal: &Palette, row: Rect, popup: bool) {
+        let has_command = |name: &str| {
+            self.status.client_commands.is_some_and(|list| list.iter().any(|c| c.eq_ignore_ascii_case(name)))
+                || self.status.commands.iter().any(|c| c.name.eq_ignore_ascii_case(name))
+        };
+        let defaults: Vec<&str> = ["init", "review", "sessions", "compact", "context"]
+            .into_iter()
+            .filter(|name| has_command(name))
+            .take(3)
+            .collect();
+        let mut starts: Vec<(String, WelcomeStart)> =
+            crate::view::chat::welcome::select_command_starts(&self.composer.native_prefs.pins, &defaults, has_command)
+                .into_iter()
+                .map(|name| (format!("/{name}"), WelcomeStart::Command(name)))
+                .collect();
+        starts.push(("Paste a picture".into(), WelcomeStart::Paste));
+        let indexed: Vec<(String, usize)> =
+            starts.iter().enumerate().map(|(i, (label, _))| (label.clone(), i)).collect();
+        let hover = if popup { None } else { self.welcome_hover };
+        crate::view::chat::welcome::draw_start_pills(p, pal, row, &indexed, hover, &mut self.welcome_hits);
+        self.welcome_starts = starts;
+    }
+
     pub fn cursor(&self, x: f32, y: f32) -> Cursor {
         if self.side_question.rect.contains(x, y) && !self.popup_open() {
             return self.side_question.cursor(x, y);
@@ -2543,7 +2798,7 @@ impl OpenCodePane {
                 _ => Cursor::Hand,
             };
         }
-        if self.hit_outgoing(x, y).is_some() {
+        if self.hit_outgoing(x, y).is_some() || self.hit_welcome(x, y).is_some() {
             return Cursor::Hand;
         }
         if let Some(c) = self.ui.pointer_cursor(x, y) {
@@ -2610,6 +2865,11 @@ impl OpenCodePane {
         let prev_out = self.outgoing_hover.clone();
         self.outgoing_hover = self.hit_outgoing(x, y);
         if self.outgoing_hover != prev_out {
+            redraw = true;
+        }
+        let prev_welcome = self.welcome_hover;
+        self.welcome_hover = self.hit_welcome(x, y);
+        if self.welcome_hover != prev_welcome {
             redraw = true;
         }
 
@@ -2828,6 +3088,12 @@ impl OpenCodePane {
             self.outgoing_pressed = Some(hit);
             return Some(PaneEvent::Redraw);
         }
+        if button == Button::Left
+            && let Some(idx) = self.hit_welcome(x, y)
+        {
+            self.welcome_pressed = Some(idx);
+            return Some(PaneEvent::Redraw);
+        }
 
         // 7. Composer box.
         if self.model.agent.is_none() && self.composer.contains(x, y) {
@@ -2931,6 +3197,20 @@ impl OpenCodePane {
             }
             return Some(PaneEvent::Redraw);
         }
+        if button == Button::Left
+            && let Some(idx) = self.welcome_pressed.take()
+        {
+            if self.hit_welcome(x, y) == Some(idx)
+                && let Some((_, start)) = self.welcome_starts.get(idx).cloned()
+            {
+                let act = match start {
+                    WelcomeStart::Command(name) => self.composer.fill_starter_command(self.model.generation, &name),
+                    WelcomeStart::Paste => self.composer.paste_picture(true),
+                };
+                return self.handle_composer_action(act, now).or(Some(PaneEvent::Redraw));
+            }
+            return Some(PaneEvent::Redraw);
+        }
 
         if self.revert.is_open() {
             let act = self.revert.pointer_release(x, y, button, now);
@@ -2940,7 +3220,7 @@ impl OpenCodePane {
         }
 
         let outgoing_count = self.outgoing_count();
-        let comp = self.composer.pointer_release(x, y, button, now, &self.status, outgoing_count);
+        let comp = self.composer.pointer_release(x, y, button, now, &self.status, outgoing_count, &self.model);
         if comp.taken() {
             return self.handle_composer_action(comp, now);
         }
@@ -2999,7 +3279,7 @@ impl OpenCodePane {
             let ev = self.asks.wheel(x, y, dy);
             return self.handle_ask_event(ev);
         }
-        let comp = self.composer.wheel(x, y, dx, dy, &self.status);
+        let comp = self.composer.wheel(x, y, dx, dy, &self.status, &self.model);
         if comp.taken() {
             return self.handle_composer_action(comp, now);
         }
@@ -3117,10 +3397,11 @@ impl OpenCodePane {
             return Some(PaneEvent::Redraw);
         }
 
-        // 2. Composer popup (model/agent picker, slash menu, or editor context menu).
+        // 2. Composer popup (model/agent picker, slash menu, history search, or editor context menu).
         if self.composer.popup_open() {
             let outgoing_count = self.outgoing_count();
-            let act = self.composer.key(name, mods, text, repeat, &self.status, outgoing_count);
+            let act = self.composer.key(name, mods, text, repeat, &self.status, outgoing_count, &self.model);
+            self.flush_earlier();
             return self.handle_composer_action(act, now);
         }
 
@@ -3178,7 +3459,11 @@ impl OpenCodePane {
             return Some(PaneEvent::Redraw);
         }
 
-        if tab && (!mods.shift || self.asks.is_empty()) && !self.outgoing_hits.is_empty() {
+        let takes_next_prompt = tab
+            && !mods.shift
+            && self.model.agent.is_none()
+            && self.composer.visible_next_prompt(&self.status).is_some();
+        if tab && !takes_next_prompt && (!mods.shift || self.asks.is_empty()) && !self.outgoing_hits.is_empty() {
             self.outgoing_focus =
                 if mods.shift { self.outgoing_hits.last() } else { self.outgoing_hits.first() }.map(|(_, h)| h.clone());
             self.ui.pointer_lost();
@@ -3189,7 +3474,12 @@ impl OpenCodePane {
             && !self.asks.is_empty()
             && let Some(name) = name
         {
-            if *name == KeyName::Tab && !mods.ctrl && !mods.alt && self.asks.enter_focus(!mods.shift) {
+            if *name == KeyName::Tab
+                && !mods.ctrl
+                && !mods.alt
+                && !takes_next_prompt
+                && self.asks.enter_focus(!mods.shift)
+            {
                 self.ui.pointer_lost();
                 return Some(PaneEvent::Redraw);
             }
@@ -3214,7 +3504,7 @@ impl OpenCodePane {
             if matches!(name, KeyName::Char('c' | 'C'))
                 && mods.ctrl
                 && !mods.alt
-                && !mods.shift
+                && (!mods.shift || self.native)
                 && (self.model.agent.is_some() || !self.composer.has_selection())
                 && let Some(sel) = self.ui.selected_text()
             {
@@ -3246,7 +3536,8 @@ impl OpenCodePane {
         }
         // 7. Composer editor.
         let outgoing_count = self.outgoing_count();
-        let act = self.composer.key(name, mods, text, repeat, &self.status, outgoing_count);
+        let act = self.composer.key(name, mods, text, repeat, &self.status, outgoing_count, &self.model);
+        self.flush_earlier();
         if act.taken() {
             return self.handle_composer_action(act, now);
         }
@@ -3292,7 +3583,7 @@ impl OpenCodePane {
         if self.model.agent.is_some() {
             return None;
         }
-        let act = self.composer.menu_key();
+        let act = self.composer.menu_key(&self.status);
         self.handle_composer_action(act, now)
     }
 
@@ -3520,6 +3811,20 @@ fn format_elapsed(age: u64) -> String {
     }
 }
 
+fn picker_models_equal(
+    a: &[crate::opencode_chat::types::ModelInfo],
+    b: &[crate::opencode_chat::types::ModelInfo],
+) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.provider == y.provider
+                && x.id == y.id
+                && x.name == y.name
+                && x.variants == y.variants
+                && x.default_variant == y.default_variant
+        })
+}
+
 fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: bool) -> InputOutcome {
     let mut out =
         InputOutcome { handled: ev.is_some(), redraw: ev.is_some(), save, checkpoint_send, actions: Vec::new() };
@@ -3529,6 +3834,7 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
             PaneEvent::ChoosePictures => out.actions.push(HostAction::ChoosePictures),
             PaneEvent::NewSession => out.actions.push(HostAction::OpenSession(None)),
             PaneEvent::NativeAction(id) => out.actions.push(HostAction::NativeAction(id)),
+            PaneEvent::NativeModelPickerOpened => out.actions.push(HostAction::NativeModelPickerOpened),
             PaneEvent::ReviewWork => out.actions.push(HostAction::ReviewWork),
             PaneEvent::OpenTerminal => out.actions.push(HostAction::OpenTerminal),
             PaneEvent::Copy(text) => out.actions.push(HostAction::Copy(text)),
@@ -3537,6 +3843,12 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
             PaneEvent::WorkerJob(job, dir) => out.actions.push(HostAction::ShowWorkerJob(job, dir)),
             PaneEvent::DiffComment(location) => out.actions.push(HostAction::DiffComment(location)),
             PaneEvent::Fork { prompt, draft } => out.actions.push(HostAction::Fork { prompt, draft }),
+            PaneEvent::OpenModeMenu(anchor) => out.actions.push(HostAction::OpenModeMenu(anchor)),
+            PaneEvent::PickMode(mode) => out.actions.push(HostAction::PickMode(mode)),
+            PaneEvent::Handover => out.actions.push(HostAction::Handover),
+            PaneEvent::Clear { from_editor } => out.actions.push(HostAction::Clear { from_editor }),
+            PaneEvent::OpenGoal { text, from_editor } => out.actions.push(HostAction::OpenGoal { text, from_editor }),
+            PaneEvent::TogglePinCommand(name) => out.actions.push(HostAction::TogglePinCommand(name)),
             PaneEvent::Redraw => {}
         }
     }
@@ -3555,9 +3867,43 @@ impl OpenCodePane {
 }
 
 impl ChatPane for OpenCodePane {
+    fn remote_parent(&self) -> Option<crate::remote::Parent> {
+        self.port.remote_parent()
+    }
+
     #[cfg(test)]
     fn pick_native_model(&mut self, model: crate::opencode_chat::types::ModelRef) {
         self.handle_composer_action(ComposerAction::PickModel(model), Instant::now());
+    }
+    #[cfg(test)]
+    fn model_picker_rows(&self) -> Option<Vec<(String, bool)>> {
+        self.composer.model_picker_rows()
+    }
+    fn sync_native_models(&mut self, models: Vec<crate::native_chat::ModelLookupEntry>, note: Option<String>) -> bool {
+        self.port.update_native_models(models.clone(), note.clone());
+        let before_models = self.status.models.clone();
+        let before_unlisted = self.status.native_model_unlisted;
+        let before_note = self.status.native_models_note.clone();
+        let changed = crate::native_chat::apply_models_to_status(&mut self.status, &models, note);
+        let picker_changed = !picker_models_equal(&before_models, &self.status.models)
+            || before_unlisted != self.status.native_model_unlisted
+            || before_note != self.status.native_models_note;
+        let rebuilt = if picker_changed { self.composer.refresh_model_picker(&self.status) } else { false };
+        rebuilt || changed
+    }
+    fn sync_native_context_window(&mut self, window: Option<u64>) -> bool {
+        self.port.update_native_context_window(window);
+        let ctx = &mut self.status.panels.context;
+        let percent = ctx
+            .tokens
+            .zip(window.filter(|w| *w > 0))
+            .map(|(tokens, w)| ((100 * tokens) as f64 / w as f64).round() as u32);
+        if ctx.limit == window && ctx.percent == percent {
+            return false;
+        }
+        ctx.limit = window;
+        ctx.percent = percent;
+        true
     }
     fn native_compaction(
         &mut self,
@@ -3589,8 +3935,13 @@ impl ChatPane for OpenCodePane {
     fn send_port_command(&mut self, cmd: Command) -> bool {
         self.port.send(cmd)
     }
+    #[cfg(test)]
     fn take_side_question(&mut self) -> Option<btw::SideQuestion> {
         Some(std::mem::take(&mut self.side_question))
+    }
+
+    fn sync_composer_prefs(&mut self, prefs: NativeComposerPrefs) {
+        self.composer.native_prefs = prefs;
     }
 
     fn restore_side_question(&mut self, mut side: btw::SideQuestion) {
@@ -3598,8 +3949,64 @@ impl ChatPane for OpenCodePane {
         side.rect = Rect::default();
         self.side_question = side;
     }
+
     fn cancel_side_question(&mut self) {
         self.side_question.job = None;
+    }
+
+    fn take_ui_state(&mut self) -> Option<crate::view::opencode::PaneUiState> {
+        self.composer.cancel();
+        let composer = std::mem::replace(&mut self.composer, Composer::new(DraftText::default()));
+        let anchor = self.anchor();
+        let reading_offset = self.ui.reading_offset();
+        let find = self.ui.take_find();
+        let panel = self.panel.state();
+        let side_question = std::mem::take(&mut self.side_question);
+        Some(PaneUiState { composer, anchor, reading_offset, find, panel, side_question })
+    }
+
+    fn restore_ui_state(&mut self, mut state: crate::view::opencode::PaneUiState, keep_composer: bool) {
+        if keep_composer {
+            let wake = self.composer.wake.clone();
+            let native = self.native;
+            state.composer.cancel();
+            state.composer.native = native;
+            if wake.is_some() {
+                state.composer.wake = wake;
+            }
+            state.composer.follow_folder(&self.composer);
+            self.composer = state.composer;
+        }
+        self.panel.restore_state(state.panel);
+        if let Some(find) = state.find {
+            self.ui.restore_find(find);
+        }
+        self.restore_side_question(state.side_question);
+        if state.anchor.is_none()
+            && let Some(offset) = state.reading_offset
+        {
+            self.ui.restore_reading_offset(offset);
+        }
+    }
+
+    #[cfg(test)]
+    fn find_query(&self) -> Option<String> {
+        self.ui.find().map(|f| f.field.text().to_owned())
+    }
+
+    #[cfg(test)]
+    fn panel_state_for_test(&self) -> crate::view::opencode::panel::PanelState {
+        self.panel.state()
+    }
+
+    #[cfg(test)]
+    fn set_panel_state_for_test(&mut self, open: Option<bool>, side: Option<crate::view::chat::Side>) {
+        self.panel.set_state_for_test(open, side);
+    }
+
+    #[cfg(test)]
+    fn set_reading_offset_for_test(&mut self, offset: f32) {
+        self.ui.restore_reading_offset(offset);
     }
     fn fork_preview(&self, id: String, prompt: &str) -> Option<claude_switch_agent::Session> {
         self.port.fork_preview(id, prompt)
@@ -3768,8 +4175,10 @@ impl ChatPane for OpenCodePane {
         self.defer_checkpoint = true;
         if separate {
             self.stage_send(StagedOpKind::Handover { record, separate });
-        } else if let ComposerAction::Send(text) = self.composer.try_send(&self.status, self.outgoing_count()) {
-            self.stage_prompt_with_id(record.id, text, true);
+        } else if let ComposerAction::Send { prompt: text, .. } =
+            self.composer.try_send(&self.status, self.outgoing_count())
+        {
+            self.stage_prompt_with_id(record.id, text, true, composer::DraftCleanup::FullDraft);
         }
         self.defer_checkpoint = false;
         self.has_untagged_staged_ops()
@@ -3802,19 +4211,19 @@ impl ChatPane for OpenCodePane {
     }
 
     fn key(&mut self, now: Instant, key: &KeyPress) -> InputOutcome {
-        let before_draft = self.composer.saved_draft().clone();
+        let before_draft = self.composer.durable_draft();
         self.defer_checkpoint = true;
         let ev = OpenCodePane::key(self, key.name.as_ref(), key.mods, key.text.as_deref(), key.repeat, now);
         self.defer_checkpoint = false;
         let checkpoint_send = self.has_untagged_staged_ops();
-        let save = checkpoint_send || self.composer.saved_draft() != &before_draft;
+        let save = checkpoint_send || self.composer.durable_draft() != before_draft;
         pane_event_to_outcome(ev, save, checkpoint_send)
     }
 
     fn text(&mut self, now: Instant, text: &str) -> InputOutcome {
-        let before = self.composer.saved_draft().clone();
+        let before = self.composer.durable_draft();
         let event = OpenCodePane::text(self, text, now);
-        pane_event_to_outcome(event, self.composer.saved_draft() != &before, false)
+        pane_event_to_outcome(event, self.composer.durable_draft() != before, false)
     }
 
     fn complete_cut(&mut self, text: &str) -> bool {
@@ -3846,16 +4255,16 @@ impl ChatPane for OpenCodePane {
     }
 
     fn paste(&mut self, now: Instant, text: &str, html: Option<&str>) -> InputOutcome {
-        let before_draft = self.composer.saved_draft().clone();
+        let before_draft = self.composer.durable_draft();
         let ev = OpenCodePane::paste(self, text, html, now);
-        let save = self.composer.saved_draft() != &before_draft;
+        let save = self.composer.durable_draft() != before_draft;
         pane_event_to_outcome(ev, save, false)
     }
 
     fn pointer_press(&mut self, now: Instant, x: f32, y: f32, button: Button, clicks: u32, mods: Mods) -> InputOutcome {
-        let before_draft = self.composer.saved_draft().clone();
+        let before_draft = self.composer.durable_draft();
         let ev = OpenCodePane::pointer_press(self, x, y, button, clicks, mods, now);
-        let save = self.composer.saved_draft() != &before_draft;
+        let save = self.composer.durable_draft() != before_draft;
         pane_event_to_outcome(ev, save, false)
     }
 
@@ -3865,12 +4274,12 @@ impl ChatPane for OpenCodePane {
     }
 
     fn pointer_release(&mut self, now: Instant, x: f32, y: f32, button: Button, mods: Mods) -> InputOutcome {
-        let before_draft = self.composer.saved_draft().clone();
+        let before_draft = self.composer.durable_draft();
         self.defer_checkpoint = true;
         let ev = OpenCodePane::pointer_release(self, x, y, button, mods, now);
         self.defer_checkpoint = false;
         let checkpoint_send = self.has_untagged_staged_ops();
-        let save = checkpoint_send || self.composer.saved_draft() != &before_draft;
+        let save = checkpoint_send || self.composer.durable_draft() != before_draft;
         pane_event_to_outcome(ev, save, checkpoint_send)
     }
 
@@ -3926,10 +4335,10 @@ impl ChatPane for OpenCodePane {
     }
 
     fn tick(&mut self, now: Instant) -> InputOutcome {
-        let before_draft = self.composer.saved_draft().clone();
+        let before_draft = self.composer.durable_draft();
         let before_attach = self.attach();
         let redraw = OpenCodePane::tick(self, now);
-        let save = self.composer.saved_draft() != &before_draft || self.attach() != before_attach;
+        let save = self.composer.durable_draft() != before_draft || self.attach() != before_attach;
         InputOutcome { handled: redraw, redraw, save, checkpoint_send: false, actions: self.session_actions(now) }
     }
 
@@ -3941,14 +4350,14 @@ impl ChatPane for OpenCodePane {
         let before_title = self.title().map(str::to_owned);
         let before_running = (self.running(), self.background_running());
         let before_attach = self.attach();
-        let before_draft = self.composer.saved_draft().clone();
+        let before_draft = self.composer.durable_draft();
         let changed = OpenCodePane::drain(self);
         if !changed {
             return Drained::default();
         }
         let strip = self.title().map(str::to_owned) != before_title
             || (self.running(), self.background_running()) != before_running;
-        let save = self.attach() != before_attach || self.composer.saved_draft() != &before_draft;
+        let save = self.attach() != before_attach || self.composer.durable_draft() != before_draft;
         let actions = self.session_actions(now);
         Drained { changed, strip, save, actions }
     }
@@ -3961,9 +4370,21 @@ impl ChatPane for OpenCodePane {
         self.status.title.as_deref().map(str::trim).filter(|s| !s.is_empty())
     }
 
+    fn clear_editor_command_text(&mut self, name: &str) {
+        self.composer.clear_editor_command_text(name);
+    }
+
+    fn has_clear_residual_draft(&self, from_editor: bool) -> bool {
+        self.composer.has_clear_residual_draft(from_editor)
+    }
+
+    fn clear_draft_fingerprint(&self) -> (usize, usize, usize) {
+        self.composer.clear_draft_fingerprint()
+    }
+
     fn draft(&self) -> Option<DraftText> {
-        let text = self.composer.saved_draft();
-        (!text.is_empty()).then(|| text.as_ref().clone())
+        let text = self.composer.durable_draft();
+        text.has_content().then(|| text.as_ref().clone())
     }
 
     fn unsaved_pictures(&self) -> bool {
@@ -4034,7 +4455,11 @@ impl ChatPane for OpenCodePane {
     }
 
     fn background_running(&self) -> bool {
-        self.live_session() && self.status.panels.shells.iter().any(|shell| shell.state.active())
+        self.live_session()
+            && (self.status.panels.shells.iter().any(|shell| shell.state.active())
+                || (self.native
+                    && (self.status.panels.children.iter().any(|child| child.state.active())
+                        || self.status.panels.workers.iter().any(crate::opencode_chat::panels::WorkerRun::live))))
     }
 
     fn awaiting_checkpoint(&self) -> bool {
@@ -4056,6 +4481,15 @@ impl ChatPane for OpenCodePane {
 
 #[cfg(test)]
 impl OpenCodePane {
+    pub(crate) fn set_workers_for_test(&mut self, workers: Vec<crate::opencode_chat::panels::WorkerRun>) {
+        self.status.panels.workers = workers;
+    }
+
+    pub(crate) fn working_label_for_test(&mut self, now: Instant) -> Option<String> {
+        self.sync_working(now);
+        self.ui.working_label().map(str::to_owned)
+    }
+
     pub fn model_items(&self) -> Vec<&claude_switch_core::transcript::Item> {
         self.model.items.values().collect()
     }

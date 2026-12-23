@@ -16,8 +16,13 @@ pub fn at(secs: i64) -> Civil {
 
 /// The local time of day of a transcript's timestamp, "14:03:09".
 pub fn time_of_day(timestamp: &str) -> Option<String> {
+    time_of_day_by(timestamp, at)
+}
+
+/// [`time_of_day`] by `clock`, which gives the local time of an instant.
+pub(crate) fn time_of_day_by(timestamp: &str, clock: impl Fn(i64) -> Civil) -> Option<String> {
     let ms = claude_switch_core::transcript::timestamp_ms(timestamp)?;
-    let Civil { hour, minute, second, .. } = at(ms.div_euclid(1000));
+    let Civil { hour, minute, second, .. } = clock(ms.div_euclid(1000));
     Some(format!("{hour:02}:{minute:02}:{second:02}"))
 }
 

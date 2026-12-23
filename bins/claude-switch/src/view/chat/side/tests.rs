@@ -375,6 +375,7 @@ pub(in crate::view) fn mcp_task(offset: u64, id: &str, status: McpStatus, result
         job: format!("job_{offset}"),
         name: "fixture/long_job".into(),
         worker_call: None,
+        worker_launch: false,
         status,
         start_ms: Some(1_000),
         end_ms: (status != McpStatus::Running).then_some(126_000),

@@ -106,6 +106,74 @@ fn is_permanent_request_failure(message: &str) -> bool {
         || crate::formats::openai_responses::is_encrypted_reasoning_error(message)
 }
 
+/// Claude Switch: how long a call made under [`patient`] waits for a busy service.
+#[derive(Debug, Clone)]
+pub struct Patience {
+    /// The number of new tries and the growing waits between them. A longer `Retry-After` is kept.
+    pub tries: RetryConfig,
+    /// The most all the waits of one call may add up to.
+    pub total: Duration,
+    /// A refusal for good that may pass by itself.
+    pub settling: Option<Settling>,
+}
+
+/// Claude Switch: the caller has just given up a request, which the service may not have noticed.
+/// Until then a refusal that `says` this is tried again as other failures are.
+#[derive(Debug, Clone)]
+pub struct Settling {
+    pub until: std::time::Instant,
+    pub says: &'static str,
+}
+
+/// Claude Switch: ends the text of a failure that would have been tried again, had the service not
+/// refused the request for good. Whoever sends the same request later can tell by it.
+pub const REFUSED: &str = "The service asks not to send this again.";
+
+tokio::task_local! {
+    static PATIENCE: Patience;
+}
+
+/// Claude Switch: runs `calls` with a service that is busy ([`ProviderError::busy`]) waited for as
+/// `patience` says, instead of the few tries other failures get.
+pub async fn patient<F: Future>(patience: Patience, calls: F) -> F::Output {
+    PATIENCE.scope(patience, calls).await
+}
+
+/// Claude Switch: [`patient`] for `calls` that this thread makes and blocks on.
+pub fn patiently<T>(patience: Patience, calls: impl FnOnce() -> T) -> T {
+    PATIENCE.sync_scope(patience, calls)
+}
+
+tokio::task_local! {
+    static FOR_GOOD: std::cell::Cell<bool>;
+}
+
+/// Claude Switch: the service said that the request being made must not be sent again
+/// (`x-should-retry: false`). `with_retry` then gives the failure back at once.
+pub fn refused_for_good() {
+    let _ = FOR_GOOD.try_with(|refused| refused.set(true));
+}
+
+/// The waits of one call for a busy service.
+#[derive(Default)]
+pub struct Waits {
+    tries: usize,
+    waited: Duration,
+}
+
+impl Waits {
+    /// How long to wait before the next try; `None` when the patience is used up.
+    pub fn next(&mut self, asked: Duration, patience: &Patience) -> Option<Duration> {
+        let delay = patience.tries.delay_for_attempt(self.tries + 1).max(asked);
+        if self.tries >= patience.tries.max_retries || self.waited + delay > patience.total {
+            return None;
+        }
+        self.tries += 1;
+        self.waited += delay;
+        Some(delay)
+    }
+}
+
 pub fn should_retry(error: &ProviderError, config: &RetryConfig) -> bool {
     match error {
         ProviderError::RateLimitExceeded { .. }
@@ -207,11 +275,56 @@ impl<P: Provider> ProviderRetry for P {
     {
         let mut attempts = 0;
         let mut auth_retried = false;
+        let patience = PATIENCE.try_with(Patience::clone).ok();
+        let mut waits = Waits::default();
+        let mut waiting = false;
 
         loop {
-            return match operation().await {
+            let call = operation();
+            let (tried, refused) = FOR_GOOD
+                .scope(std::cell::Cell::new(false), async move {
+                    let tried = call.await;
+                    (tried, FOR_GOOD.with(std::cell::Cell::get))
+                })
+                .await;
+            let settling = |error: &ProviderError| {
+                patience
+                    .as_ref()
+                    .and_then(|p| p.settling.as_ref())
+                    .is_some_and(|s| {
+                        std::time::Instant::now() < s.until && error.to_string().contains(s.says)
+                    })
+            };
+            let refused = refused && !tried.as_ref().is_err_and(settling);
+            let wait = match (&patience, &tried) {
+                (Some(patience), Err(error)) if !refused => {
+                    error.busy().map(|asked| waits.next(asked, patience))
+                }
+                _ => None,
+            };
+            if waiting && !matches!(wait, Some(Some(_))) {
+                waiting = false;
+                tracing::warn!("The wait for a busy service is over");
+            }
+            return match tried {
                 Ok(result) => Ok(result),
-                Err(error) => {
+                Err(mut error) => {
+                    if let (Some(patience), Some(delay)) = (&patience, wait) {
+                        let Some(delay) = delay else {
+                            return Err(error);
+                        };
+                        waiting = true;
+                        tracing::warn!(
+                            "Request failed, retrying ({}/{}, in {} ms): {:?}",
+                            waits.tries,
+                            patience.tries.max_retries,
+                            delay.as_millis(),
+                            error
+                        );
+                        sleep(delay).await;
+                        continue;
+                    }
+
                     // Auth retry is separate from transient-error retries: we get
                     // at most 1 credential refresh, independent of max_retries.
                     if matches!(error, ProviderError::Authentication(_)) && !auth_retried {
@@ -233,7 +346,7 @@ impl<P: Provider> ProviderRetry for P {
                         }
                     }
 
-                    if should_retry(&error, &config) && attempts < config.max_retries {
+                    if !refused && should_retry(&error, &config) && attempts < config.max_retries {
                         attempts += 1;
                         tracing::warn!(
                             "Request failed, retrying ({}/{}): {:?}",
@@ -264,6 +377,15 @@ impl<P: Provider> ProviderRetry for P {
                         continue;
                     }
 
+                    if refused && should_retry(&error, &config) {
+                        // Not one of the short waits, whatever `Retry-After` says.
+                        if let ProviderError::RateLimitExceeded { retry_delay, .. } = &mut error {
+                            *retry_delay = None;
+                        }
+                        if let Some(details) = error.details_mut() {
+                            details.push_str(&format!(" ({REFUSED})"));
+                        }
+                    }
                     Err(error)
                 }
             };

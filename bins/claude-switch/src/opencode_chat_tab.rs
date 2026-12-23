@@ -58,6 +58,7 @@ pub enum HostAction {
     Checkpoint,
     ChoosePictures,
     NativeAction(u32),
+    NativeModelPickerOpened,
     ReviewWork,
     /// Open another native chat in the source folder. None requests a fresh tab.
     OpenSession(Option<crate::opencode_chat::types::SessionTarget>),
@@ -76,6 +77,17 @@ pub enum HostAction {
         prompt: String,
         draft: DraftText,
     },
+    OpenModeMenu([i32; 4]),
+    PickMode(crate::view::opencode::NativeMode),
+    Handover,
+    Clear {
+        from_editor: bool,
+    },
+    OpenGoal {
+        text: Option<String>,
+        from_editor: bool,
+    },
+    TogglePinCommand(String),
 }
 
 /// Result of routing a user input event or timer tick into a [`ChatPane`].
@@ -122,6 +134,20 @@ pub trait ChatPane {
     fn pick_native_model(&mut self, _model: crate::opencode_chat::types::ModelRef) {
         unreachable!()
     }
+    #[cfg(test)]
+    fn model_picker_rows(&self) -> Option<Vec<(String, bool)>> {
+        None
+    }
+    fn sync_native_models(
+        &mut self,
+        _models: Vec<crate::native_chat::ModelLookupEntry>,
+        _note: Option<String>,
+    ) -> bool {
+        false
+    }
+    fn sync_native_context_window(&mut self, _window: Option<u64>) -> bool {
+        false
+    }
     fn native_compaction(
         &mut self,
         _settings: &claude_switch_core::Config,
@@ -137,12 +163,30 @@ pub trait ChatPane {
     fn send_port_command(&mut self, _cmd: crate::opencode_chat::types::Command) -> bool {
         unreachable!()
     }
+    #[cfg(test)]
     fn take_side_question(&mut self) -> Option<crate::view::opencode::btw::SideQuestion> {
         None
     }
 
+    fn sync_composer_prefs(&mut self, _prefs: crate::view::opencode::NativeComposerPrefs) {}
     fn restore_side_question(&mut self, _side: crate::view::opencode::btw::SideQuestion) {}
     fn cancel_side_question(&mut self) {}
+    fn take_ui_state(&mut self) -> Option<crate::view::opencode::PaneUiState> {
+        None
+    }
+    fn restore_ui_state(&mut self, _state: crate::view::opencode::PaneUiState, _keep_composer: bool) {}
+    #[cfg(test)]
+    fn find_query(&self) -> Option<String> {
+        None
+    }
+    #[cfg(test)]
+    fn panel_state_for_test(&self) -> crate::view::opencode::PanelState {
+        Default::default()
+    }
+    #[cfg(test)]
+    fn set_panel_state_for_test(&mut self, _open: Option<bool>, _side: Option<crate::view::chat::Side>) {}
+    #[cfg(test)]
+    fn set_reading_offset_for_test(&mut self, _offset: f32) {}
     fn fork_preview(&self, _id: String, _prompt: &str) -> Option<claude_switch_agent::Session> {
         None
     }
@@ -263,6 +307,11 @@ pub trait ChatPane {
     }
     fn restore_anchor(&mut self, _anchor: &mut Option<crate::view::ChatAnchor>) {}
 
+    /// What the phone shows of this chat (`remote`).
+    fn remote_parent(&self) -> Option<crate::remote::Parent> {
+        None
+    }
+
     /// Latest server state after draining updates, including for background tabs.
     fn attention_status(&self) -> Option<&crate::opencode_chat::types::Status> {
         None
@@ -270,6 +319,19 @@ pub trait ChatPane {
 
     /// Session title from OpenCode, if known; the tab strip falls back to the launch label when None.
     fn title(&self) -> Option<&str>;
+
+    /// Clears only a host-accepted `/command` line from the editor, preserving attachments.
+    fn clear_editor_command_text(&mut self, _name: &str) {}
+
+    /// True when clearing would discard residual draft text or attachments beyond a bare `/clear`.
+    fn has_clear_residual_draft(&self, from_editor: bool) -> bool {
+        !from_editor && self.draft().is_some_and(|d| d.has_content())
+    }
+
+    /// Snapshot of draft length and attachment counts for detecting changes during Clear confirm.
+    fn clear_draft_fingerprint(&self) -> (usize, usize, usize) {
+        (self.draft().map_or(0, |d| d.len()), 0, 0)
+    }
 
     /// The recoverable part of the message box, including ready pictures.
     fn draft(&self) -> Option<DraftText>;
@@ -1081,8 +1143,12 @@ impl AppState {
                 reading: Reading::from_key(&self.win_file.chat_reading),
                 high_contrast: self.high_contrast,
             };
+            let prefs = self.tabs.shown().filter(|t| t.native.is_some()).map(|t| self.native_composer_prefs(t));
             let Some(tab) = self.tabs.shown_mut() else { return (None, None) };
             let Some(pane) = tab.opencode_chat.as_mut() else { return (None, None) };
+            if let Some(prefs) = prefs {
+                pane.sync_composer_prefs(prefs);
+            }
             if tab.native.is_some() {
                 let point = tab.auto.effective_point(self.config.compact.auto_point);
                 pane.native_compaction(&self.config, point);
@@ -1275,6 +1341,7 @@ impl AppState {
     /// Drains background updates for every OpenCode chat tab, including hidden ones.
     pub fn opencode_chat_woke(&mut self, cx: &mut Cx<'_, Msg>) {
         let now = cx.now();
+        self.follow_native_settings();
         let (shown_changed, strip_changed) = self.drain_opencode_chats(now);
         let open_changed = self.take_native_open_jobs(now);
         if self.tabs.list.iter().any(|tab| tab.is_opencode_chat() && tab.attention.pending_signal()) {
@@ -1303,6 +1370,7 @@ impl AppState {
         let mut shown_changed = false;
         let mut strip_changed = false;
         let mut save = false;
+        let mut publish = false;
         let mut advance = Vec::new();
         let mut pending_actions = Vec::new();
         for tab in &mut self.tabs.list {
@@ -1320,6 +1388,7 @@ impl AppState {
             }
             strip_changed |= d.strip;
             save |= d.save;
+            publish |= d.changed || d.strip || d.save || !d.actions.is_empty();
             if !d.actions.is_empty() {
                 pending_actions.push((tab.id, d.actions));
             }
@@ -1336,6 +1405,9 @@ impl AppState {
         }
         if save {
             self.autosave_soon(now);
+        }
+        if publish {
+            self.publish_remote_soon(now);
         }
         (shown_changed, strip_changed)
     }
@@ -1442,6 +1514,11 @@ impl AppState {
                 }
                 HostAction::NativeAction(item) if !matches!(item, 3..=5) => self.goal_chosen(tab_id, item),
                 HostAction::NativeAction(item) => self.choose_native_limit(tab_id, item, now),
+                HostAction::NativeModelPickerOpened => {
+                    self.apply_pending_native_model_refreshes();
+                    self.sync_native_tab_models(tab_id);
+                    self.refresh_stale_native_models(now);
+                }
                 HostAction::ReviewWork => {
                     if self.tabs.get(tab_id).is_some_and(|tab| tab.can_review_work()) {
                         self.review_opencode_work(tab_id);
@@ -1464,6 +1541,29 @@ impl AppState {
                     ));
                 }
                 HostAction::Fork { prompt, draft } => self.start_native_fork(tab_id, &prompt, draft),
+                HostAction::OpenModeMenu([x, y, w, h]) => {
+                    self.open_native_mode_menu(tab_id, Rect::new(x as f32, y as f32, w as f32, h as f32));
+                }
+                HostAction::PickMode(mode) => self.set_native_mode(tab_id, mode),
+                HostAction::Handover => self.ask_tab_compact(tab_id, None),
+                HostAction::Clear { from_editor } => self.ask_native_clear(tab_id, from_editor),
+                HostAction::OpenGoal { text: None, from_editor } => {
+                    if self.goal_dialog(tab_id)
+                        && from_editor
+                        && let Some(pane) = self.tabs.get_mut(tab_id).and_then(|t| t.opencode_chat.as_mut())
+                    {
+                        pane.clear_editor_command_text("goal");
+                    }
+                }
+                HostAction::OpenGoal { text: Some(text), from_editor } => {
+                    if self.set_native_goal(tab_id, &text)
+                        && from_editor
+                        && let Some(pane) = self.tabs.get_mut(tab_id).and_then(|t| t.opencode_chat.as_mut())
+                    {
+                        pane.clear_editor_command_text("goal");
+                    }
+                }
+                HostAction::TogglePinCommand(name) => self.toggle_native_pin(tab_id, name),
                 HostAction::Copy(text) => {
                     if !copy(&text) {
                         self.toast("Could not copy: the clipboard did not take the text".into(), now);

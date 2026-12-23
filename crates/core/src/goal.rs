@@ -13,7 +13,7 @@ use std::{
 mod background;
 mod waiting;
 use background::{Backoff, Work};
-pub use background::{FIRST as BACKGROUND_NUDGE_FIRST, MAX as BACKGROUND_NUDGE_MAX};
+pub use background::{FIRST as BACKGROUND_NUDGE_FIRST, JobOutcome, MAX as BACKGROUND_NUDGE_MAX};
 use waiting::Waiting;
 pub use waiting::{DEFAULT_MINUTES as DEFAULT_WAIT_MINUTES, MAX_MINUTES as MAX_WAIT_MINUTES};
 
@@ -41,6 +41,7 @@ pub const WITHDRAWN_MAX: u8 = 5;
 const NUDGE_HEAD: &str = "Continue toward the goal: ";
 /// The status protocol, as the reminder and the handover's goal section state it. One line: the
 /// reminder is typed on the CLI's input.
+pub const STATUS_INSTRUCTION: &str = STATUS_TAIL;
 const STATUS_TAIL: &str = "When the goal is met, you are blocked or need me, or you are only waiting for background \
      work or someone else, end this reply, and only this reply, with exactly one status line, alone and as the \
      very last line: GOAL STATUS: MET, or GOAL STATUS: BLOCKED - <why>, or GOAL STATUS: WAITING - <what for>. \
@@ -80,12 +81,21 @@ const LEGACY_WAITING: &str =
 /// The longest reason kept from a BLOCKED status line.
 const REASON_CHARS: usize = 200;
 
+fn one_line(text: &str) -> String {
+    let words: Vec<&str> =
+        text.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect();
+    words.join(" ")
+}
+
+/// Whether [`clean`] would cut `text`.
+pub fn too_long(text: &str) -> bool {
+    one_line(text).chars().count() > MAX_CHARS
+}
+
 /// The goal as it is kept: one line, without control characters, at most [`MAX_CHARS`]. `None`
 /// when nothing is left.
 pub fn clean(text: &str) -> Option<String> {
-    let words: Vec<&str> =
-        text.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect();
-    let line = words.join(" ");
+    let line = one_line(text);
     let line: String = line.chars().take(MAX_CHARS).collect();
     let line = line.trim_end().to_owned();
     (!line.is_empty()).then_some(line)
@@ -435,6 +445,9 @@ pub struct Facts<'a> {
     /// agents the terminal's list does not show): their IDs and the transcript offsets where they
     /// started.
     pub mcp: &'a [(&'a str, u64)],
+    /// Verified worker jobs whose bridge state file has a recognized terminal outcome while the
+    /// transcript's MCP task is still running (no `<task-notification>` arrived).
+    pub finished_jobs: &'a [(&'a str, JobOutcome)],
     /// The send gate would take a message now: the CLI's input rests idle and nothing holds it.
     pub idle: bool,
     /// Why the send gate would not take a reminder now (a card waits, a draft, a queued send, a
@@ -1161,9 +1174,10 @@ impl Goal {
     }
 
     /// What background work holds the reminder: the goal's open tasks `mcp` and the facts.
-    fn work<'a>(f: &Facts<'_>, mcp: &BTreeSet<(&'a str, u64)>) -> Work<'a> {
+    fn work<'a>(f: &Facts<'a>, mcp: &BTreeSet<(&'a str, u64)>) -> Work<'a> {
         Work {
             tasks: mcp.iter().copied().collect(),
+            finished_jobs: f.finished_jobs,
             agents: f.agents,
             shells: f.background,
             process: f.work_hold.is_some(),
@@ -1182,7 +1196,7 @@ impl Goal {
         f: &Facts<'_>,
         now: Instant,
     ) -> bool {
-        if mcp.is_empty() && f.scanning && !f.background && !f.agents {
+        if mcp.is_empty() && work.finished_jobs.is_empty() && f.scanning && !f.background && !f.agents {
             return false;
         }
         let mut backoff = Backoff::at(self.backoff.take(), work, end, now, f.wall);

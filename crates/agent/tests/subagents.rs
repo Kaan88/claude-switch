@@ -12,6 +12,10 @@ use oi_kit_provider_types::conversation::Conversation;
 use serde_json::json;
 
 fn open(model: &FakeModel, name: &str) -> (Session, mpsc::Receiver<()>) {
+    open_with(model, name, |_| {})
+}
+
+fn open_with(model: &FakeModel, name: &str, change: impl FnOnce(&mut Config)) -> (Session, mpsc::Receiver<()>) {
     let (tx, rx) = mpsc::channel();
     let tx = std::sync::Mutex::new(tx);
     let wake = Arc::new(move || {
@@ -32,6 +36,7 @@ fn open(model: &FakeModel, name: &str) -> (Session, mpsc::Receiver<()>) {
     config.subagent_windows.insert("haiku".into(), 48_000);
     config.subagent_models = vec!["haiku".into(), "opus".into()];
     config.claude_home = None;
+    change(&mut config);
     (Session::open("parent", config, Conversation::empty(), wake).unwrap(), rx)
 }
 
@@ -91,6 +96,48 @@ fn a_task_runs_a_child_on_the_model_it_names_and_answers_with_its_last_message()
     );
     assert!(children[0].ended_ms.is_some());
     assert!(s.child(&children[0].id).is_some_and(|c| !c.shown().is_empty()));
+}
+
+#[test]
+fn a_task_sets_an_effort_its_model_takes() {
+    let task = |id, extra: serde_json::Value| {
+        let mut input = json!({"description": "Look", "prompt": "Look"});
+        input.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        fake::anthropic_turn(&[], &[Call(id, "Task", input)], Tokens::default())
+    };
+    let answer = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let model = FakeModel::start(vec![
+        task("t1", json!({"model": "opus", "effort": "max"})),
+        answer("hard"),
+        // Over the agent file's low.
+        task("t2", json!({"subagent_type": "reviewer", "effort": "high"})),
+        answer("reviewed"),
+        task("t3", json!({"model": "haiku", "effort": "max"})),
+        task("t4", json!({"model": "other", "effort": "low"})),
+        answer("Done."),
+    ]);
+    let (s, wake) = open_with(&model, "effort", |config| {
+        config.subagent_models.push("other".into());
+        let levels = |l: &[&str]| l.iter().map(|l| (*l).to_owned()).collect::<Vec<_>>();
+        config.subagent_efforts.insert("opus".into(), levels(&["high", "max"]));
+        config.subagent_efforts.insert("haiku".into(), levels(&["low", "high"]));
+    });
+    s.send("look");
+    let events = until(&s, &wake, "idle", idle);
+    let r: Vec<_> = model.model_requests().iter().map(|r| r.json()).collect();
+    assert_eq!(r.len(), 7, "the refused ones sent nothing");
+    let tool = r[0]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "Task").unwrap();
+    assert_eq!(tool["input_schema"]["properties"]["effort"]["enum"], json!(["low", "high", "max"]));
+    assert_eq!((&r[1]["model"], &r[1]["output_config"]["effort"]), (&json!("opus"), &json!("max")));
+    assert_eq!((&r[3]["model"], &r[3]["output_config"]["effort"]), (&json!("haiku"), &json!("high")));
+    let result = |call: &str| {
+        events.iter().find_map(|e| match e {
+            Event::ToolResult { id, output, is_error: true } if id == call => Some(output.clone()),
+            _ => None,
+        })
+    };
+    assert_eq!(result("t3").as_deref(), Some("haiku has no effort max. It takes: low, high."));
+    assert_eq!(result("t4").as_deref(), Some("other has no effort levels to choose. Leave effort out."));
 }
 
 #[test]
@@ -349,6 +396,43 @@ fn stopping_the_parent_stops_its_children() {
     s.stop();
     until(&s, &wake, "idle", idle);
     until(&s, &wake, "child stopped", |_, s| s.children()[0].state == ChildState::Stopped);
+}
+
+#[test]
+fn a_subagent_waits_for_a_busy_gateway_and_finishes() {
+    claude_switch_agent::retry::first_wait_ms(5);
+    let refused = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = refused.clone();
+    let model = FakeModel::start_dynamic(move |r| {
+        let body = r.json();
+        if body["system"].to_string().contains("You are a subagent") {
+            if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 8 {
+                return Reply::status_with(
+                    429,
+                    &[("x-should-retry", "true"), ("retry-after", "0")],
+                    json!({"type": "error", "error": {"type": "rate_limit_error",
+                        "message": "this key has as many runs as it may have; try again shortly"}}),
+                );
+            }
+            return fake::anthropic_turn(&["child answer"], &[], Tokens::default());
+        }
+        if body["messages"].to_string().contains("tool_result") {
+            return fake::anthropic_turn(&["Done."], &[], Tokens::default());
+        }
+        let task = Call("t1", "Task", json!({"description": "Look", "prompt": "Find it"}));
+        fake::anthropic_turn(&[], &[task], Tokens::default())
+    });
+    let (s, wake) = open(&model, "busy");
+    s.send("go");
+    let events = until(&s, &wake, "idle", idle);
+    let children = s.children();
+    assert_eq!((children.len(), children[0].state, children[0].busy), (1, ChildState::Done, None));
+    assert!(
+        events.iter().any(|e| matches!(e, Event::ToolResult { output, is_error: false, .. }
+            if output.contains("child answer"))),
+        "{events:?}"
+    );
+    assert_eq!(refused.load(std::sync::atomic::Ordering::SeqCst), 9);
 }
 
 #[test]
@@ -973,15 +1057,22 @@ fn subagent_cannot_read_or_kill_parent_or_sibling_shells() {
                     Tokens::default(),
                 ),
                 3 => fake::anthropic_turn(&["All children done."], &[], Tokens::default()),
-                4 => fake::anthropic_turn(
-                    &[],
-                    &[
-                        Call("p_read_a", "BashOutput", json!({"bash_id": "bash_2"})),
-                        Call("p_kill_a", "KillShell", json!({"shell_id": "bash_2"})),
-                        Call("p_kill_p", "KillShell", json!({"shell_id": "bash_1"})),
-                    ],
-                    Tokens::default(),
-                ),
+                4 => {
+                    // Wait until child A's shell wrote its output before the parent reads it.
+                    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                    while !dir_for_handler.join("a_ready").exists() && std::time::Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    fake::anthropic_turn(
+                        &[],
+                        &[
+                            Call("p_read_a", "BashOutput", json!({"bash_id": "bash_2"})),
+                            Call("p_kill_a", "KillShell", json!({"shell_id": "bash_2"})),
+                            Call("p_kill_p", "KillShell", json!({"shell_id": "bash_1"})),
+                        ],
+                        Tokens::default(),
+                    )
+                }
                 _ => fake::anthropic_turn(&["Parent cleaned up."], &[], Tokens::default()),
             }
         }
