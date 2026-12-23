@@ -51,6 +51,7 @@ pub mod unsaved;
 
 pub use approval::REFUSED;
 pub use btw::{SideAnswer, SideCancel, SideRequest};
+pub use budget::is_limit;
 pub use config::{Config, Effort, Format, RequestGuard, Secret};
 pub use event::{End, Event, Failure, Usage};
 pub use session::{

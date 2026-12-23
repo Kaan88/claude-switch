@@ -4441,11 +4441,8 @@ impl Inner {
             Step::Operation(Arc::new(approval)),
             Step::Operation(Arc::new(tools)),
             Step::Operation(Arc::new(UnhandledToolCallsOperation::new())),
-            // All sessions share the dispatch limit. Wakes also have a local answer limit.
-            Step::Operation(Arc::new(crate::budget::Budget {
-                calls: self.calls.clone(),
-                wake_turns: if self.config.max_turns == 0 { u32::MAX } else { self.config.wake_turns },
-            })),
+            // The tab's sessions share the one limit.
+            Step::Operation(Arc::new(crate::budget::Budget { calls: self.calls.clone() })),
             Step::Operation(Arc::new(crate::steer::Steer {
                 take,
                 note,
