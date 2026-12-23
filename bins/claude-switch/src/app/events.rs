@@ -250,7 +250,8 @@ impl AppState {
                     self.opencode_chat_wheel(cx, x, y, dx, dy, precise);
                 } else if !self.picture_overlay() && self.drawer_wheel_sideways(x, y, dx) {
                     // A shell in Chat's drawer, wider than the drawer, moved sideways.
-                } else if !(!self.picture_overlay() && self.chat_wheel(x, y, dy))
+                } else if dy != 0.0
+                    && !(!self.picture_overlay() && self.chat_wheel(x, y, dy))
                     && !self.session_wheel(cx.size().0, x, y, dy, precise)
                     && !self.wheel_other_pane(x, y, dy)
                     && self.term_area.contains(x, y)
@@ -261,14 +262,10 @@ impl AppState {
             }
             Event::Wheel { dy, .. } => {
                 let (x, y) = self.mouse;
-                if let Some(p) = &mut self.palette {
-                    if !p.edit_menu_open() {
-                        p.wheel(dy);
-                    }
-                } else if self.accounts_dd.is_open() {
-                    self.accounts_dd.wheel(x, y, dy);
-                } else if let Some((_, menu)) = &mut self.menu {
-                    menu.scroll_by(-dy);
+                if dy == 0.0 {
+                    // Turned sideways: these scroll up and down only.
+                } else if self.list_wheel(x, y, dy) {
+                    // An open list over everything else has it.
                 } else if self.dialog.is_some() {
                     dialogs::wheel(self, x, y, dy);
                 } else if self.usage.popup.open {

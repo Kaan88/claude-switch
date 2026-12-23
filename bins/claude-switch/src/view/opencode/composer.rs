@@ -1827,7 +1827,7 @@ impl Composer {
             }
             return ComposerAction::Redraw;
         }
-        if self.slash.is_open() && self.slash.contains(x, y) {
+        if !self.editor.menu_open() && self.slash.is_open() && self.slash.contains(x, y) {
             let was_toolbar = self.slash.is_toolbar();
             let so = self.slash.wheel((x, y), dy, self.editor.text(), status, self.native, &self.native_prefs.pins);
             return self.apply_slash_outcome(so, status, 0, was_toolbar);
@@ -1835,10 +1835,11 @@ impl Composer {
         if let Some(picker) = &mut self.picker {
             if picker.filter_input.menu_open() {
                 picker.touched = true;
-                let o = picker.filter_input.wheel((x, y), -dy);
+                let o = picker.filter_input.wheel((x, y), dy);
                 return if o.redraw() { ComposerAction::Redraw } else { ComposerAction::Taken };
             }
-            let moved = picker.cascade.wheel(x, y, dy);
+            // The event's `dy` is positive upwards; the cascade's is positive towards the end.
+            let moved = picker.cascade.wheel(x, y, -dy);
             if moved || dy != 0.0 {
                 picker.touched = true;
             }
@@ -2727,6 +2728,13 @@ impl Composer {
     pub(super) fn picker_row(&self, index: usize) -> (Rect, &str) {
         let menu = self.picker.as_ref().unwrap().cascade.menu(0).unwrap();
         (menu.row_rect(index), &menu.items[index].label)
+    }
+
+    /// The picker's filter field: where it is, and its input with the right-click menu.
+    #[cfg(test)]
+    pub(super) fn picker_filter(&self) -> (Rect, &FieldInput) {
+        let picker = self.picker.as_ref().unwrap();
+        (picker.cascade.menu(0).unwrap().filter_rect(), &picker.filter_input)
     }
 
     #[cfg(test)]
