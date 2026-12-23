@@ -588,7 +588,8 @@ fn redesign_review_a_clipped_first_page_cannot_be_approved_from_the_last_page() 
     f.turn();
     let now = f.now;
     f.tab().term.screen = Screen::new(100, 40, 0);
-    f.tab().term.screen.feed(tall(24).replace("echo step 1\r", &format!("{}\r", "界".repeat(45))).as_bytes());
+    // The title is not monospace: a row of the widest letter is wider than its cells.
+    f.tab().term.screen.feed(tall(24).replace(" Bash command\r", &format!(" {}\r", "W".repeat(90))).as_bytes());
     f.chat().output(now, true, false);
     f.pass(QUIET);
     let (w, h) = (500.0, 430.0);
@@ -924,5 +925,42 @@ fn a_scrolling_prompt_wraps_for_the_scrollbar_width_and_enables_choices_at_the_e
             f.click(Hit::More);
         }
         assert!(reached_end, "never reached the end of the prompt at {w}x{h}");
+    }
+}
+
+/// A row wraps by the cells it takes, between whole characters: by its number of characters a row of
+/// ideographs ran out of the card, which then took no answer at all.
+#[test]
+fn a_prompt_of_wide_and_joined_characters_wraps_whole_and_can_be_answered() {
+    let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+    let rows = [
+        "漢".repeat(48),
+        "\u{1f63a}".repeat(48),
+        family.repeat(48),
+        "\u{2764}\u{fe0f}".repeat(48),
+        "e\u{301}".repeat(95),
+        format!("{}{}", "a".repeat(41), "\u{1f44d}\u{1f3fd}".repeat(27)),
+    ];
+    for row in &rows {
+        let screen = tall(3).replace("echo step 2", row);
+        for (w, h) in [(420.0, 900.0), (500.0, 900.0), (700.0, 900.0)] {
+            let mut f = Live::new();
+            f.turn();
+            let now = f.now;
+            f.tab().term.screen = Screen::new(100, 40, 0);
+            f.tab().term.screen.feed(screen.as_bytes());
+            f.chat().output(now, true, false);
+            f.pass(QUIET);
+            let hits = f.paint(w, h);
+            let view = &f.card().prompt_view;
+            assert!(!view.clipped, "{} at {w}", row.escape_unicode());
+            assert!(hits.contains(&Hit::Option(0)), "{} at {w}", row.escape_unicode());
+            let lines: Vec<&str> =
+                view.lines.iter().filter_map(|l| if let Line::Text(t) = l { Some(&**t) } else { None }).collect();
+            assert!(lines.concat().contains(row.as_str()), "nothing is lost");
+            use unicode_segmentation::UnicodeSegmentation;
+            let whole: Vec<&str> = row.graphemes(true).collect();
+            assert!(lines.iter().flat_map(|l| l.graphemes(true)).filter(|g| !g.is_ascii()).all(|g| whole.contains(&g)));
+        }
     }
 }

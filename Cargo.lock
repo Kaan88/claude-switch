@@ -2943,17 +2943,19 @@ dependencies = [
 [[package]]
 name = "mdshared-app"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=1641f1e35dbfbe541d337f03bdef5a869335a8a6#1641f1e35dbfbe541d337f03bdef5a869335a8a6"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=480d3c9bc48b0b4827777129ff6a1296d883854e#480d3c9bc48b0b4827777129ff6a1296d883854e"
 dependencies = [
+ "hmac",
  "libc",
  "notify",
+ "sha2 0.11.3",
  "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "mdshared-fetch"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=1641f1e35dbfbe541d337f03bdef5a869335a8a6#1641f1e35dbfbe541d337f03bdef5a869335a8a6"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=480d3c9bc48b0b4827777129ff6a1296d883854e#480d3c9bc48b0b4827777129ff6a1296d883854e"
 dependencies = [
  "libc",
  "libloading 0.9.1",
@@ -2963,7 +2965,7 @@ dependencies = [
 [[package]]
 name = "mdshared-highlight"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=1641f1e35dbfbe541d337f03bdef5a869335a8a6#1641f1e35dbfbe541d337f03bdef5a869335a8a6"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=480d3c9bc48b0b4827777129ff6a1296d883854e#480d3c9bc48b0b4827777129ff6a1296d883854e"
 dependencies = [
  "syntect",
 ]
@@ -2971,7 +2973,7 @@ dependencies = [
 [[package]]
 name = "mdshared-md-core"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=1641f1e35dbfbe541d337f03bdef5a869335a8a6#1641f1e35dbfbe541d337f03bdef5a869335a8a6"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=480d3c9bc48b0b4827777129ff6a1296d883854e#480d3c9bc48b0b4827777129ff6a1296d883854e"
 dependencies = [
  "mdshared-app",
  "memchr",
@@ -2983,17 +2985,17 @@ dependencies = [
 [[package]]
 name = "mdshared-md-engine-proto"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=1641f1e35dbfbe541d337f03bdef5a869335a8a6#1641f1e35dbfbe541d337f03bdef5a869335a8a6"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=480d3c9bc48b0b4827777129ff6a1296d883854e#480d3c9bc48b0b4827777129ff6a1296d883854e"
 
 [[package]]
 name = "mdshared-md-preview"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=1641f1e35dbfbe541d337f03bdef5a869335a8a6#1641f1e35dbfbe541d337f03bdef5a869335a8a6"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=480d3c9bc48b0b4827777129ff6a1296d883854e#480d3c9bc48b0b4827777129ff6a1296d883854e"
 
 [[package]]
 name = "mdshared-md-render"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=1641f1e35dbfbe541d337f03bdef5a869335a8a6#1641f1e35dbfbe541d337f03bdef5a869335a8a6"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=480d3c9bc48b0b4827777129ff6a1296d883854e#480d3c9bc48b0b4827777129ff6a1296d883854e"
 dependencies = [
  "gif",
  "image-webp",
@@ -3009,7 +3011,7 @@ dependencies = [
 [[package]]
 name = "mdshared-pty"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=1641f1e35dbfbe541d337f03bdef5a869335a8a6#1641f1e35dbfbe541d337f03bdef5a869335a8a6"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=480d3c9bc48b0b4827777129ff6a1296d883854e#480d3c9bc48b0b4827777129ff6a1296d883854e"
 dependencies = [
  "libc",
  "windows-sys 0.59.0",
@@ -3018,12 +3020,15 @@ dependencies = [
 [[package]]
 name = "mdshared-term"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=1641f1e35dbfbe541d337f03bdef5a869335a8a6#1641f1e35dbfbe541d337f03bdef5a869335a8a6"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=480d3c9bc48b0b4827777129ff6a1296d883854e#480d3c9bc48b0b4827777129ff6a1296d883854e"
+dependencies = [
+ "unicode-width",
+]
 
 [[package]]
 name = "mdshared-text"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=1641f1e35dbfbe541d337f03bdef5a869335a8a6#1641f1e35dbfbe541d337f03bdef5a869335a8a6"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=480d3c9bc48b0b4827777129ff6a1296d883854e#480d3c9bc48b0b4827777129ff6a1296d883854e"
 dependencies = [
  "parley",
  "png",
@@ -3037,7 +3042,7 @@ dependencies = [
 [[package]]
 name = "mdshared-ui"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=1641f1e35dbfbe541d337f03bdef5a869335a8a6#1641f1e35dbfbe541d337f03bdef5a869335a8a6"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=480d3c9bc48b0b4827777129ff6a1296d883854e#480d3c9bc48b0b4827777129ff6a1296d883854e"
 dependencies = [
  "arboard",
  "block2 0.6.2",
@@ -3068,9 +3073,9 @@ dependencies = [
 
 [[package]]
 name = "memchr"
-version = "2.8.3"
+version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "memmap2"
@@ -5555,9 +5560,9 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "swash"
-version = "0.2.10"
+version = "0.2.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c2499c2d826531388872b2268718aed907a39bd785ab0dcfe57fab26283f92e"
+checksum = "e6f621388fa1ef631c2d6e6349da3c850ef3a06df6b8c883b4ae7073046cde8e"
 dependencies = [
  "skrifa",
  "yazi",
@@ -6111,9 +6116,9 @@ dependencies = [
 
 [[package]]
 name = "unicode-segmentation"
-version = "1.13.3"
+version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6f5d3c3b1bf09027a88a6bc961fc00497d651009560b5463668dc81b0fa87a8"
+checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
 
 [[package]]
 name = "unicode-width"
@@ -7378,15 +7383,15 @@ dependencies = [
 
 [[package]]
 name = "zune-core"
-version = "0.5.3"
+version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d56377fd46368984a170bc5aac5567e52ca5da874caa60bea39fcbca78fb658b"
+checksum = "3514e5fd6f1c692bc739bae3db0800e91556c305919b06c4d757f69be1da4453"
 
 [[package]]
 name = "zune-jpeg"
-version = "0.5.15"
+version = "0.5.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
+checksum = "6eb1cee40a2340f6da285a47e41ff72a40a3a62b23ded56a1612683014489165"
 dependencies = [
  "zune-core",
 ]

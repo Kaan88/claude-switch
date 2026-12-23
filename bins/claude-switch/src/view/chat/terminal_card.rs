@@ -217,7 +217,7 @@ pub(super) fn press(chat: &mut Chat, hit: Hit, now: Instant) {
 
 /// The rows of the screen the card shows (see the module).
 pub(super) fn rows(screen: &Screen) -> Range<usize> {
-    let blank = |r: usize| screen.line(r).is_none_or(|l| l.cells().iter().all(is_blank));
+    let blank = |r: usize| screen.line(r).is_none_or(|l| crate::term::used_cols(l, is_blank) == 0);
     let Some(last) = (0..screen.rows()).rev().find(|&r| !blank(r)) else { return 0..0 };
     let top = (last + 1).saturating_sub(MAX_ROWS);
     let mut first = (top..=last).rev().find(|&r| starts(screen, r)).unwrap_or(top);
@@ -253,7 +253,9 @@ pub(super) fn starts(screen: &Screen, r: usize) -> bool {
 /// The row's text from column `col` on.
 fn from_column(screen: &Screen, r: usize, col: usize) -> String {
     screen.line(r).map_or_else(String::new, |line| {
-        line.cells().iter().skip(col).filter(|c| !c.is_spacer()).map(|c| c.ch).collect()
+        let mut text = String::new();
+        (col..line.len()).for_each(|col| crate::term::push_char(&mut text, line, col));
+        text
     })
 }
 
@@ -280,18 +282,17 @@ pub(super) fn encode(screen: &Screen, rows: Range<usize>) -> (String, usize, usi
             out.push('\n');
         }
         let Some(line) = screen.line(r) else { continue };
-        let end = line.cells().iter().rposition(|c| !is_blank(c)).map_or(0, |i| i + 1);
-        // A wide character's second cell belongs to it.
-        let end = if line.cell(end).is_spacer() { end + 1 } else { end };
+        let end = crate::term::used_cols(line, is_blank);
         widest = widest.max(end);
         let mut pen: Option<(Color, Color, Attrs)> = None;
-        for cell in line.cells().iter().take(end).filter(|c| !c.is_spacer()) {
+        for (col, cell) in line.cells().iter().enumerate().take(end).filter(|(_, c)| !c.is_spacer()) {
             let look = (cell.fg, cell.bg, cell.attrs);
             if pen != Some(look) {
                 out.push_str(&sgr(look));
                 pen = Some(look);
             }
             out.push(if cell.ch.is_control() { ' ' } else { cell.ch });
+            out.push_str(line.marks(col));
         }
         if pen.is_some() {
             out.push_str("\u{1b}[0m");

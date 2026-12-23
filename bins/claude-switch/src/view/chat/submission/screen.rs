@@ -33,15 +33,19 @@ pub(in crate::view::chat) fn queue_placeholder(text: &str) -> bool {
 /// words without that styling can be a perfectly ordinary draft. Claude Code 2.1.336 sometimes
 /// dims the hint word by word, the spaces between plain (`recorded::QUEUED_EMPTY`).
 fn dim_input(screen: &Screen, row: usize) -> Option<String> {
-    let cells = screen.line(row)?.cells();
-    let (mark, cells) = cells.split_first()?;
-    if !prompt_mark(mark.ch) {
+    let line = screen.line(row)?;
+    if !prompt_mark(line.cells().first()?.ch) {
         return None;
     }
-    let start = cells.iter().position(|c| !matches!(c.ch, ' ' | '\u{a0}'))?;
-    let end = cells.iter().rposition(|c| !matches!(c.ch, ' ' | '\u{a0}'))?;
-    let content = &cells[start..=end];
-    content.iter().all(|c| faint(c) || matches!(c.ch, ' ' | '\u{a0}')).then(|| content.iter().map(|c| c.ch).collect())
+    // An accent on a blank is something drawn.
+    let empty = |col: usize| matches!(line.cell(col).ch, ' ' | '\u{a0}') && line.marks(col).is_empty();
+    let start = (1..line.len()).find(|&col| !empty(col))?;
+    let end = (1..line.len()).rfind(|&col| !empty(col))?;
+    (start..=end).all(|col| faint(&line.cell(col)) || empty(col)).then(|| {
+        let mut text = String::new();
+        (start..=end).for_each(|col| crate::term::push_char(&mut text, line, col));
+        text
+    })
 }
 
 fn blank(cell: &Cell) -> bool {
@@ -226,7 +230,15 @@ pub(in crate::view::chat) fn prompt(screen: &Screen) -> Option<String> {
     // Faint placeholders, including the queue hint, are not part of a single-row echo.
     // A no-break space counts as blank above (the empty input is drawn with one) but is kept in the
     // text, so a draft containing one still reads back exactly; `trim` drops it at the ends.
-    let text: String = content.iter().filter(|c| !c.is_spacer()).map(|c| if faint(c) { ' ' } else { c.ch }).collect();
+    // What joined a character (an accent, a skin tone) is kept too, as the user typed it.
+    let mut text = String::new();
+    for (col, c) in content.iter().enumerate().filter(|(_, c)| !c.is_spacer()) {
+        if faint(c) {
+            text.push(' ');
+        } else {
+            crate::term::push_char(&mut text, line, glyph + 1 + col);
+        }
+    }
     Some(text.trim().to_owned())
 }
 
@@ -436,11 +448,70 @@ fn input_rows(screen: &Screen) -> Option<Vec<String>> {
     Some(rows)
 }
 
+/// Claude Code draws a blank of its own behind `c`: the symbols of one cell that can take a skin tone
+/// and are no emoji without `U+FE0F`. All 207 emoji that are text by default were typed into 2.1.355:
+/// only these nine got one, no `✓`, `❤` or `⚠`.
+pub(in crate::view::chat) fn gets_a_blank(c: char) -> bool {
+    matches!(
+        c,
+        '\u{261d}'
+            | '\u{26f9}'
+            | '\u{270c}'
+            | '\u{270d}'
+            | '\u{1f3cb}'
+            | '\u{1f3cc}'
+            | '\u{1f574}'
+            | '\u{1f575}'
+            | '\u{1f590}'
+    )
+}
+
+/// A message as compared with what Claude Code shows of it. Claude Code composes accents (`e` and
+/// `U+0301` become `é`), and of an emoji with anything after it draws only the first part: `👍🏽 x`
+/// shows as `👍 x`, a family as its first member, a keycap as its digit, a flag as its first half.
+/// Behind a symbol that [`gets_a_blank`] it draws one more blank. What it sends is whole (2.1.355).
+/// So accents are composed here, and what only joins the character before it is left out: marks
+/// without a cell, a skin tone, the emoji after a zero-width joiner, the halves of flags after the
+/// first (the halves of two cut flags look like one flag); and blanks after such a symbol. For what
+/// the user sends, a message or a slash command with its words: it says that the text is there, not
+/// which of two that look alike (`submission::put_back`). A rename and the handover's own commands
+/// must read back exactly ([`rename_echo`], [`exact_command`]).
+fn as_drawn(text: &str) -> std::borrow::Cow<'_, str> {
+    use unicode_normalization::UnicodeNormalization;
+    if text.is_ascii() {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len());
+    let flag = |c: char| matches!(c, '\u{1f1e6}'..='\u{1f1ff}');
+    let mut joiner = false;
+    for c in text.nfc() {
+        let joins = std::mem::replace(&mut joiner, c == '\u{200d}');
+        let last = out.chars().next_back();
+        let after_symbol = last.is_some_and(|last| !last.is_ascii());
+        let part = mdshared_term::char_width(c) == 0
+            || flag(c) && last.is_some_and(flag)
+            || c == ' ' && last.is_some_and(gets_a_blank)
+            || after_symbol && matches!(c, '\u{1f3fb}'..='\u{1f3ff}')
+            || after_symbol && joins && !c.is_ascii() && !c.is_alphanumeric();
+        if !part {
+            out.push(c);
+        }
+    }
+    out.into()
+}
+
+/// The input shows `expected`, a message of a single line, on one row or wrapped over several.
+pub(in crate::view::chat) fn shows_line(screen: &Screen, expected: &str) -> bool {
+    draws_something(expected)
+        && (prompt(screen).is_some_and(|shown| as_drawn(&shown) == as_drawn(expected))
+            || shows_wrapped(screen, expected))
+}
+
 /// The input shows `expected`, a single line too long for one row: its rows from the mark to the
 /// cursor read it, wrapping aside.
 pub(in crate::view::chat) fn shows_wrapped(screen: &Screen, expected: &str) -> bool {
     let Some(rows) = input_rows(screen) else { return false };
-    rows.len() > 1 && !expected.trim().is_empty() && rows_match(&rows.join("\n"), expected)
+    rows.len() > 1 && !expected.trim().is_empty() && rows_match(&as_drawn(&rows.join("\n")), &as_drawn(expected))
 }
 
 /// The input read as Claude Code lays out a single line of text: one row as `prompt` reads it,
@@ -467,8 +538,9 @@ pub(in crate::view::chat) fn line_rows(screen: &Screen) -> Option<Vec<String>> {
     let cols = screen.cols();
     let (mut parts, mut widths, mut firsts) = (Vec::new(), Vec::new(), Vec::new());
     for row in start..=end {
-        let cells = screen.line(row)?.cells();
-        let text: String = cells.iter().filter(|cell| !cell.is_spacer()).map(|cell| cell.ch).collect();
+        let line = screen.line(row)?;
+        let cells = line.cells();
+        let text = line.text();
         let text = text.trim_end();
         if row == end && text.trim().is_empty() {
             parts.push(String::new());
@@ -657,15 +729,24 @@ fn shows_text(shown: &str, expected: &str, allow_paste_marker: bool) -> bool {
     } else {
         expected
     };
-    shows_rendered_text(shown, expected, allow_paste_marker)
-        || expected.contains('\t') && shows_rendered_text(shown, &expected.replace('\t', " "), allow_paste_marker)
+    // The tab goes first: a blank behind a symbol of one cell is left out on both sides.
+    let shown = as_drawn(shown);
+    let shows = |text: &str| draws_something(text) && shows_rendered_text(&shown, text, allow_paste_marker);
+    shows(expected) || expected.contains('\t') && shows(&expected.replace('\t', " "))
 }
 
+/// Not a text of invisible characters alone: that one would read as an empty input.
+fn draws_something(text: &str) -> bool {
+    text.trim().is_empty() || !as_drawn(text).trim().is_empty()
+}
+
+/// `shown` is [`as_drawn`] already; `expected` is the text as it was typed.
 fn shows_rendered_text(shown: &str, expected: &str, allow_paste_marker: bool) -> bool {
     if expected.contains(PASTES_APART) {
         return shows_parts(shown, expected, allow_paste_marker);
     }
-    allow_paste_marker && !expected.trim().is_empty() && paste_marker(shown.trim()) || rows_match(shown, expected)
+    allow_paste_marker && !expected.trim().is_empty() && paste_marker(shown.trim())
+        || rows_match(shown, &as_drawn(expected))
 }
 
 /// Before and after each long paste of a draft with cards (`submission::message_bytes`): the
@@ -678,9 +759,11 @@ pub(in crate::view::chat) const PASTES_APART: &str = "\x1b[201~\x1b[200~";
 /// `typed[Pasted text #1][Pasted text #2 +4 lines]`). Each card's marker is matched separately,
 /// allowing a wrap at any point inside it. Only a paste card or a typed part long enough to
 /// collapse (`pasted::long`) may match a marker; a paste Claude Code shows verbatim is accepted
-/// as well.
+/// as well. Claude Code judges the length of what was pasted, not of what it draws of it (2.1.355:
+/// 798 letters and a thumb with a skin tone, 802 UTF-16 units, became a marker), so only the
+/// text compared with the screen is [`as_drawn`].
 fn shows_parts(shown: &str, expected: &str, allow_paste_marker: bool) -> bool {
-    let parts: Vec<(&str, bool)> = expected
+    let parts: Vec<(std::borrow::Cow<'_, str>, bool)> = expected
         .split(PASTES_APART)
         .enumerate()
         .filter_map(|(i, part)| {
@@ -689,7 +772,7 @@ fn shows_parts(shown: &str, expected: &str, allow_paste_marker: bool) -> bool {
                 return None;
             }
             let may_be_marker = allow_paste_marker && (is_paste || super::super::pasted::long(part));
-            Some((part, may_be_marker))
+            Some((as_drawn(part), may_be_marker))
         })
         .collect();
     // Both a marker and verbatim text may match the same segment. Try each reachable
@@ -697,7 +780,7 @@ fn shows_parts(shown: &str, expected: &str, allow_paste_marker: bool) -> bool {
     let mut pending = vec![(0, shown)];
     let mut visited = std::collections::HashSet::new();
     while let Some((index, tail)) = pending.pop() {
-        let Some(&(part, may_be_marker)) = parts.get(index) else {
+        let Some((part, may_be_marker)) = parts.get(index) else {
             if tail.trim().is_empty() {
                 return true;
             }
@@ -711,7 +794,7 @@ fn shows_parts(shown: &str, expected: &str, allow_paste_marker: bool) -> bool {
         {
             pending.push((index + 1, rest));
         }
-        if may_be_marker && let Some(rest) = consume_paste_marker(tail.trim_start()) {
+        if *may_be_marker && let Some(rest) = consume_paste_marker(tail.trim_start()) {
             pending.push((index + 1, rest));
         }
     }
@@ -786,12 +869,13 @@ fn rows_match(shown: &str, expected: &str) -> bool {
 /// ([`INPUT_ROW_SLACK`]). Bytes for a terminal `cols` wide.
 #[cfg(test)]
 pub(in crate::view::chat) fn claude_wrapped_input(cols: usize, text: &str) -> Vec<u8> {
+    use mdshared_term::str_width;
     let mut words: Vec<String> = vec![String::new()];
     for word in text.split(' ') {
         let row = words.last_mut().unwrap();
         if row.is_empty() {
             row.push_str(word);
-        } else if 2 + row.chars().count() + 1 + word.chars().count() > cols - INPUT_ROW_SLACK {
+        } else if 2 + str_width(row) + 1 + str_width(word) > cols - INPUT_ROW_SLACK {
             words.push(word.to_owned());
         } else {
             row.push(' ');
@@ -807,7 +891,7 @@ pub(in crate::view::chat) fn claude_wrapped_input(cols: usize, text: &str) -> Ve
         out.push_str("\r\n");
     }
     out.push_str(&rule);
-    let last = rows.last().unwrap().chars().count();
+    let last = str_width(rows.last().unwrap());
     out.push_str(&format!("\x1b[{};{}H", rows.len() + 1, last + 1));
     out.into_bytes()
 }
@@ -828,4 +912,31 @@ fn many_segments_match_without_recursive_stack_frames() {
     let shown = "x[Pasted text #1]".repeat(20_000);
     assert!(shows_text(&shown, &expected, true));
     assert!(!shows_text(&shown[..shown.len() - 1], &expected, true));
+}
+
+/// A dim hint is read with its accents and by its cells; an accent in plain style is typed text.
+#[test]
+fn a_dim_hint_is_read_whole() {
+    let row = |text: &str| {
+        let mut screen = Screen::new(40, 1, 0);
+        screen.feed(format!("❯ {text}").as_bytes());
+        dim_input(&screen, 0)
+    };
+    let joined = crate::term::JOINED;
+    assert_eq!(row(&format!("\x1b[2m{joined}\x1b[0m")).as_deref(), Some(joined));
+    assert_eq!(row("\x1b[2m漢字 x\x1b[0m").as_deref(), Some("漢字 x"));
+    assert_eq!(row("\x1b[2mone\x1b[0m \x1b[2mtwo\x1b[0m").as_deref(), Some("one two"));
+    assert_eq!(row("\x1b[2mone\x1b[0m \u{301}\x1b[2mtwo\x1b[0m"), None);
+}
+
+/// The stand-in for Claude Code's wrapping counts cells, as Claude Code does.
+#[test]
+fn the_wrapped_input_of_the_tests_reads_back_with_wide_characters() {
+    let joined = crate::term::JOINED;
+    for text in ["漢字 ".repeat(30), format!("{joined} ").repeat(9), "word ".repeat(40)] {
+        let mut screen = Screen::new(60, 12, 0);
+        screen.feed(&claude_wrapped_input(60, text.trim()));
+        assert!(line_rows(&screen).is_some_and(|rows| rows.len() > 1), "{}", screen.row_text(1));
+        assert!(rename_echo(&screen, text.trim()) && shows_wrapped(&screen, text.trim()));
+    }
 }

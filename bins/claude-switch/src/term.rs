@@ -81,6 +81,32 @@ pub struct Pumped {
     pub cursor_moved: bool,
 }
 
+/// Text whose characters are more than one `char`: an accent of its own, a thumb with a skin tone,
+/// a family of three and a heart in its emoji form. They take the columns 3, 5 and 6, 8 and 9,
+/// 11 and 12.
+#[cfg(test)]
+pub const JOINED: &str = "cafe\u{301} \u{1f44d}\u{1f3fd} \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} \u{2764}\u{fe0f}";
+
+/// Appends the character that starts in column `col` of `line`, whole: its `char` and what joined
+/// it (an accent, a skin tone, `U+FE0F`, the next emoji of a family). Nothing for the second cell
+/// of a wide character.
+pub fn push_char(out: &mut String, line: &mdshared_term::Line, col: usize) {
+    let cell = line.cell(col);
+    if !cell.is_spacer() {
+        out.push(cell.ch);
+        out.push_str(line.marks(col));
+    }
+}
+
+/// The columns `line` uses, up to and with its last one that `blank` does not say is empty: a wide
+/// character with its second cell, and a blank with a mark on it (`" \u{301}"`), which draws
+/// something.
+pub fn used_cols(line: &mdshared_term::Line, blank: impl Fn(&mdshared_term::Cell) -> bool) -> usize {
+    let last = (0..line.len()).rfind(|&col| !blank(&line.cell(col)) || !line.marks(col).is_empty());
+    let end = last.map_or(0, |col| col + 1);
+    if end < line.len() && line.cell(end).is_spacer() { end + 1 } else { end }
+}
+
 /// What a cursor's blink restarts on: where the cursor is (its absolute line, so output that
 /// scrolls under a cursor parked on the last row counts), how it looks, which screen it is on,
 /// and the cell it covers. A program that repaints elsewhere and puts the cursor back where it
@@ -92,17 +118,23 @@ pub struct CursorMark {
     cursor: mdshared_term::Cursor,
     alt_screen: bool,
     cell: Option<mdshared_term::Cell>,
+    /// A digest of what joined that cell's character (an accent, a skin tone).
+    marks: u64,
 }
 
 impl CursorMark {
     pub fn of(screen: &Screen) -> CursorMark {
+        use std::hash::{Hash, Hasher};
         let cursor = screen.cursor();
+        let mut marks = std::hash::DefaultHasher::new();
+        screen.line(cursor.row).map_or("", |line| line.marks(cursor.col)).hash(&mut marks);
         CursorMark {
             line: screen.screen_start() + cursor.row as u64,
             cursor,
             alt_screen: screen.modes().alt_screen,
             cell: (cursor.row < screen.rows() && cursor.col < screen.cols())
                 .then(|| screen.cell(cursor.row, cursor.col)),
+            marks: marks.finish(),
         }
     }
 }
@@ -401,6 +433,9 @@ pub(crate) mod tests {
         assert!(t.feed_marked(b"\x1b[6 q"), "a new shape");
         assert!(t.feed_marked(b"i\x08"), "the cell under it");
         assert!(!t.feed_marked(b"\x1b7\x1b[1;1Hx\x1b8"), "saved and restored");
+        t.feed("e\u{301}\x08".as_bytes());
+        assert!(t.feed_marked("e\u{300}\x08".as_bytes()), "only the accent of the cell under it");
+        assert!(!t.feed_marked("e\u{300}\x08".as_bytes()), "the same accent again");
         // Output that scrolls under a cursor parked on the last row.
         t.feed(b"\x1b[30;1H");
         assert!(t.feed_marked(b"\r\n"));

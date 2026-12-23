@@ -361,11 +361,14 @@ impl AppState {
 /// Switch can read `line` back on Claude Code's input: on one row as typed, or across rows when
 /// Claude Code can only break it where `rename_echo` expects, at single plain spaces. A part
 /// without spaces wider than a row's text is split in the middle with nothing dropped, so it
-/// never reads back. Widths are display columns (a wide character takes two).
+/// never reads back. Widths are display columns (a wide character takes two). Claude Code composes
+/// what it is given (2.1.355: the Ångström sign comes back as the letter `Å`), so a name that is not
+/// composed already would never read back either.
 fn checkable(line: &str, cols: usize) -> bool {
     let text = submission::screen::input_text_width(cols);
     let width = mdshared_term::str_width;
     line.chars().all(cell_by_cell)
+        && unicode_normalization::is_nfc(line)
         && (width(line) <= text
             || submission::screen::rename_rows_readable(line) && line.split(' ').all(|part| width(part) <= text))
 }
@@ -374,9 +377,11 @@ fn checkable(line: &str, cols: usize) -> bool {
 /// the character before it (a name in decomposed form), a zero-width space or joiner, a
 /// variation selector (the emoji form of `❤️`), an emoji skin tone, a flag's half or a tag.
 /// Claude Code and the terminal can then disagree on the cells, and the line never reads back.
+/// The terminal keeps such marks with their character, but drops some of what is invisible, and
+/// Windows' console counts a skin tone or a joined emoji wider than the terminal does.
 /// Scripts whose letters take such marks as a rule (Hebrew and Arabic points, the Indic and
-/// Southeast Asian scripts) are refused as a whole: their marks are not all in the terminal's
-/// table of zero-width characters.
+/// Southeast Asian scripts) are refused as a whole: some of their marks take a cell of their own.
+/// So is a symbol behind which Claude Code draws a blank of its own.
 fn cell_by_cell(c: char) -> bool {
     const REFUSED: &[(u32, u32)] = &[
         (0x0300, 0x036F),   // combining diacritical marks
@@ -407,7 +412,10 @@ fn cell_by_cell(c: char) -> bool {
         (0xE0100, 0xE01EF), // variation selectors, supplement
     ];
     let code = u32::from(c);
-    !c.is_control() && mdshared_term::char_width(c) > 0 && !REFUSED.iter().any(|&(lo, hi)| (lo..=hi).contains(&code))
+    !c.is_control()
+        && mdshared_term::char_width(c) > 0
+        && !submission::screen::gets_a_blank(c)
+        && !REFUSED.iter().any(|&(lo, hi)| (lo..=hi).contains(&code))
 }
 
 impl Tab {
@@ -1223,6 +1231,12 @@ mod tests {
             "Flag \u{1f1f9}\u{1f1f7}",
             "Zero\u{200b}width",
             "\u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947}",
+            // Claude Code 2.1.355 composes what it is given: the Ångström sign becomes the letter Å, a
+            // compatibility ideograph the ordinary one. Behind the finger it draws a second blank.
+            "10 \u{212b} gap",
+            "\u{fa19}\u{793e}",
+            "my \u{261d} list",
+            "\u{270c}ok",
         ] {
             let mut f = live();
             f.tab().cli_rename = Some(CliRename::new("s-1", name));
@@ -1230,10 +1244,39 @@ mod tests {
             assert!(f.writes().is_empty(), "{name}");
             assert_eq!(f.tab().cli_rename_status, Some(UNCHECKABLE), "{name}");
         }
-        for name in ["Café notes", "Toolkit review \u{1f63a}", "長い名前"] {
+        // Typed into Claude Code 2.1.355, these read back as they are.
+        for name in [
+            "Café notes",
+            "Toolkit review \u{1f63a}",
+            "長い名前",
+            "\u{ff76}\u{ff9e}\u{ff72}\u{ff84}\u{ff9e}",
+            "\u{1100}\u{1100}x",
+            "\u{a98f}\u{a983}x",
+            "my \u{2764} list",
+        ] {
             let mut f = live();
             f.tab().cli_rename = Some(CliRename::new("s-1", name));
             assert!(tick(&mut f, SECOND), "{name}");
+        }
+    }
+
+    /// Every character a name may have takes its own cells and reads back, whatever stands
+    /// before it. This is about the toolkit's terminal and its widths only: what Claude Code makes
+    /// of a name is in `names_that_do_not_read_back_cell_by_cell_are_never_typed`.
+    #[test]
+    fn every_character_a_name_may_have_reads_back_from_the_terminal() {
+        let accepted: Vec<char> = ('\0'..=char::MAX).filter(|c| cell_by_cell(*c)).collect();
+        assert!(accepted.len() > 100_000);
+        for part in accepted.chunks(60) {
+            let name = format!("x{}x", part.iter().collect::<String>());
+            let mut screen = mdshared_term::Screen::new(130, 1, 0);
+            screen.feed(name.as_bytes());
+            assert_eq!(screen.row_text(0), name, "{}", name.escape_unicode());
+            let cells: usize = name.chars().map(|c| usize::from(mdshared_term::char_width(c))).sum();
+            assert_eq!((screen.cursor().col, mdshared_term::str_width(&name)), (cells, cells));
+        }
+        for refused in ['\u{301}', '\u{200b}', '\u{200d}', '\u{fe0f}', '\u{1f3fd}', '\u{ad}', '\u{61c}', '\u{202e}'] {
+            assert!(!cell_by_cell(refused), "{}", refused.escape_unicode());
         }
     }
 

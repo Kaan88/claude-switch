@@ -12,7 +12,7 @@
 //! [`MIN_FONT`]; past that, lines wrap as a terminal that wide would show them. Nothing here
 //! writes to the terminal.
 use claude_switch_core::transcript::QuestionOption;
-use mdshared_term::char_width;
+use mdshared_term::str_width;
 use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::termview::Metrics;
 
@@ -95,7 +95,7 @@ pub(in crate::view::chat) struct State {
 
 /// How many cells a line takes, a tab its widest step.
 fn cells(line: &str) -> usize {
-    line.chars().map(|c| if c == '\t' { TAB } else { usize::from(char_width(c)) }).sum()
+    line.split('\t').map(str_width).sum::<usize>() + TAB * line.matches('\t').count()
 }
 
 impl Pane {
@@ -556,5 +556,12 @@ mod tests {
         state.panes[0].view = Rect::default();
         state.panes[0].dragging = true;
         state.drag_to(5.0, 5.0);
+    }
+
+    #[test]
+    fn a_line_is_measured_as_the_terminal_draws_it() {
+        assert_eq!(cells(crate::term::JOINED), 13);
+        assert_eq!(cells("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\t\u{2764}\u{fe0f}\tx"), 2 + TAB + 2 + TAB + 1);
+        assert_eq!((cells(""), cells("日本")), (0, 4));
     }
 }
