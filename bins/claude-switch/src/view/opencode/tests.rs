@@ -13,7 +13,7 @@ use mdshared_text::Bitmap;
 use mdshared_ui::gfx::{Face, Gfx, Painter, Rect};
 use mdshared_ui::host::Button;
 use mdshared_ui::keys::{KeyName, Mods};
-use mdshared_ui::textfield::Preedit;
+use mdshared_ui::textfield::{FieldInput, Preedit};
 use mdshared_ui::theme::Palette;
 
 use super::composer::{MODEL_SEARCH_THRESHOLD, PickerKind, TEST_OPEN_TERMINAL_ID, TEST_START_SERVER_ID, ToolbarHit};
@@ -957,6 +957,113 @@ fn model_agent_and_terminal_toolbar_controls_work_including_search_and_variants(
             variant: Some("medium".into()),
         })]
     );
+}
+
+/// The wheel moves the open model list the way it does everywhere else: turning it away from
+/// you (positive `dy`, as winit and `Event::Wheel` give it) shows earlier rows, turning it
+/// towards you shows later ones. The list once ran backwards. With `CS_PICKER_SHOTS` set, the
+/// open list is saved there in the dark and the light window.
+#[test]
+fn the_wheel_scrolls_the_open_model_list_the_right_way_round() {
+    let models: Vec<ModelInfo> = (0..60)
+        .map(|i| ModelInfo {
+            images: Some(true),
+            provider: "acme".into(),
+            id: format!("model-{i}"),
+            name: format!("Model {i}"),
+            variants: Vec::new(),
+            default_variant: None,
+        })
+        .collect();
+    let shots = std::env::var_os("CS_PICKER_SHOTS").map(PathBuf::from);
+    for (theme, pal) in [("dark", dark_pal()), ("light", light_pal())] {
+        let port = FakePort::new();
+        let mut st = ready_status();
+        st.models = models.clone();
+        port.push_status(st);
+        let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+        let now = Instant::now();
+        draw_frame(&mut pane, &pal, 900.0, 420.0, 1.0, now);
+        let model_r = pane.composer.hit_rect(ToolbarHit::Model).expect("Model chip");
+        pane.pointer_press(model_r.cx(), model_r.cy(), Button::Left, 1, Mods::default(), now);
+        pane.pointer_release(model_r.cx(), model_r.cy(), Button::Left, Mods::default(), now);
+        assert_eq!(pane.composer.picker_kind(), Some(PickerKind::Model));
+        draw_frame(&mut pane, &pal, 900.0, 420.0, 1.0, now);
+        let (row, _) = pane.composer.picker_row(1);
+        let (x, y) = (row.x + 40.0, row.cy());
+        let top = |pane: &OpenCodePane| pane.composer.picker_row(1).0.y;
+        let at_rest = top(&pane);
+
+        // Towards the person (negative `dy`) goes down the list: the rows move up.
+        pane.wheel(x, y, 0.0, -96.0, now);
+        draw_frame(&mut pane, &pal, 900.0, 420.0, 1.0, now);
+        let down = top(&pane);
+        assert!(down < at_rest - 50.0, "{theme}: wheeling down moves the rows up ({at_rest} -> {down})");
+        if let Some(dir) = &shots {
+            let bmp = draw_frame(&mut pane, &pal, 900.0, 420.0, 1.0, now);
+            bmp.write_png(&dir.join(format!("model-list-{theme}.png"))).unwrap();
+        }
+        // Away from the person (positive `dy`) comes back up, and stops at the top.
+        pane.wheel(x, y, 0.0, 96.0, now);
+        draw_frame(&mut pane, &pal, 900.0, 420.0, 1.0, now);
+        assert_eq!(top(&pane), at_rest, "{theme}: wheeling up returns to the top");
+        pane.wheel(x, y, 0.0, 96.0, now);
+        draw_frame(&mut pane, &pal, 900.0, 420.0, 1.0, now);
+        assert_eq!(top(&pane), at_rest, "{theme}: the top is the end");
+    }
+}
+
+/// The right-click menus of the model filter and of the find field scroll like every other list
+/// when the window is too short for them.
+#[test]
+fn the_wheel_scrolls_the_field_menus_the_right_way_round() {
+    let now = Instant::now();
+    let pal = dark_pal();
+    let short = |pane: &mut OpenCodePane| draw_frame(pane, &pal, 900.0, 100.0, 1.0, now);
+    // A field with undo opens the menu with Undo and Redo rows, one without it the plain menu.
+    let open = |input: &FieldInput| {
+        let plain = input.menu().and_then(|m| m.menu(0)).map(|m| (m.rect(), m.scroll()));
+        plain.or_else(|| input.edit_menu().and_then(|m| m.menu(0)).map(|m| (m.rect(), m.scroll())))
+    };
+    let check = |pane: &mut OpenCodePane, input: fn(&OpenCodePane) -> &FieldInput| {
+        let menu = |pane: &OpenCodePane| open(input(pane)).expect("the field's menu is open");
+        short(pane);
+        let (r, at_rest) = menu(pane);
+        assert_eq!(at_rest, 0.0);
+        pane.wheel(r.cx(), r.cy(), 0.0, -40.0, now);
+        assert!(menu(pane).1 > 0.0, "towards you goes down the menu");
+        pane.wheel(r.cx(), r.cy(), 0.0, 40.0, now);
+        assert_eq!(menu(pane).1, 0.0, "away from you comes back up");
+    };
+
+    let port = FakePort::new();
+    let mut st = ready_status();
+    st.models = (0..60)
+        .map(|i| ModelInfo {
+            images: Some(true),
+            provider: "acme".into(),
+            id: format!("model-{i}"),
+            name: format!("Model {i}"),
+            variants: Vec::new(),
+            default_variant: None,
+        })
+        .collect();
+    port.push_status(st);
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    draw_frame(&mut pane, &pal, 900.0, 600.0, 1.0, now);
+    let chip = pane.composer.hit_rect(ToolbarHit::Model).expect("Model chip");
+    click(&mut pane, chip, now);
+    draw_frame(&mut pane, &pal, 900.0, 600.0, 1.0, now);
+    let (field, _) = pane.composer.picker_filter();
+    pane.pointer_press(field.cx(), field.cy(), Button::Right, 1, Mods::default(), now);
+    check(&mut pane, |pane| pane.composer.picker_filter().1);
+
+    let mut pane = navigation_pane(&FakePort::new(), now);
+    crate::opencode_chat_tab::ChatPane::open_find(&mut pane);
+    draw_frame(&mut pane, &pal, 900.0, 600.0, 1.0, now);
+    let field = pane.find_field_rect;
+    pane.pointer_press(field.cx(), field.cy(), Button::Right, 1, Mods::default(), now);
+    check(&mut pane, |pane| &pane.find_input);
 }
 
 #[test]

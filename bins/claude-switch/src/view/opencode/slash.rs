@@ -740,6 +740,10 @@ impl SlashMenu {
         if !self.contains(pos.0, pos.1) {
             return SlashOutcome::Unused;
         }
+        // A sideways turn moves nothing.
+        if dy == 0.0 {
+            return SlashOutcome::Redraw;
+        }
         let entries = catalog_for(status, native, pins);
         let len = matching_indices(&entries, if self.toolbar { "" } else { draft }).len();
         self.step(len, dy < 0.0);
@@ -939,5 +943,26 @@ fn client_dispatch(action: ClientAction, arg: Option<String>) -> SlashDispatch {
         ClientAction::Agent => SlashDispatch::OpenAgentPicker,
         ClientAction::Sessions => SlashDispatch::OpenSessions,
         ClientAction::Terminal => SlashDispatch::OpenTerminal,
+    }
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    use super::*;
+
+    #[test]
+    fn a_sideways_wheel_keeps_the_chosen_command() {
+        let mut menu = SlashMenu::default();
+        menu.sync_from_draft("/");
+        menu.bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let status = Status { client_commands: Some(crate::native_chat::CLIENT_COMMANDS), ..Status::default() };
+        let mut turn = |dy: f32| {
+            menu.wheel((50.0, 50.0), dy, "/", &status, true, &[]);
+            menu.selected
+        };
+        turn(-40.0);
+        let chosen = turn(-40.0);
+        assert!(chosen > 0);
+        assert_eq!(turn(0.0), chosen);
     }
 }
