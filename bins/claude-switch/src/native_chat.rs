@@ -815,6 +815,16 @@ impl NativePort {
 }
 
 impl Port for NativePort {
+    fn remote_parent(&self) -> Option<crate::remote::Parent> {
+        let inner = self.inner.lock().unwrap();
+        let notices = inner.meter.notices.lock().unwrap();
+        Some(crate::remote::Parent::new(
+            &inner.session,
+            &inner.live,
+            notices.instructions.iter().flatten().chain(&notices.mcp).map(|notice| (notice.at, notice.text.as_str())),
+        ))
+    }
+
     fn native_endpoint(&self, pending: bool) -> Option<claude_switch_core::config::Endpoint> {
         self.inner.lock().unwrap().meter.submission_endpoint(pending)
     }

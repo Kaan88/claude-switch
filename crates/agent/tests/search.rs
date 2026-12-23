@@ -158,3 +158,19 @@ fn a_session_with_a_provider_offers_websearch_after_webfetch_and_asks_before_it(
     let fetch = tools.iter().position(|t| t == "WebFetch").unwrap();
     assert_eq!(tools.get(fetch + 1).map(String::as_str), Some("WebSearch"), "{tools:?}");
 }
+
+/// The key a search uses is kept out like the endpoint's: a provider's error may repeat it.
+#[test]
+fn a_session_hides_the_search_key() {
+    use claude_switch_agent::{Config, Format, Session};
+    let mut config = Config::new(Format::Anthropic, "http://127.0.0.1:9/v1", Secret::new("fixture-endpoint"), "model");
+    config.claude_home = None;
+    config.search = Some(SearchProvider {
+        name: "Brave".into(),
+        kind: SearchKind::Brave,
+        base_url: String::new(),
+        key: Some(Secret::new("fixture-search-key")),
+    });
+    let session = Session::open("search-key", config, Default::default(), std::sync::Arc::new(|| {})).unwrap();
+    assert!(!session.mask_text("Brave answered 401: bad fixture-search-key").contains("fixture-search-key"));
+}

@@ -43,6 +43,17 @@ unicode-normalization = "0.1"
 unicode-security = "0.1"
 unicode-segmentation = "1"
 
+# Remote mode reuses the workspace's HTTP and Markdown stack.
+async-stream = "0.3"
+crossbeam-queue = "0.3"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+
 [target.'cfg(unix)'.dependencies]
 # The Claude Code installer's process group: stopped, let go and ended together (`cc_update`).
 libc = "0.2"
