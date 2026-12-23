@@ -51,6 +51,23 @@ class Element {
   focus() {}
 }
 
+/** As `snapshot::encode_page`. */
+function pageOf({ items, most = 100 }, before) {
+  const end = before ? items.filter(item => order(item.key, before) < 0).length : items.length;
+  const start = Math.max(0, end - most);
+  return {
+    waiting: items.map(item => item.pending).filter(Boolean),
+    earlier: start ? items[start].key : null,
+    items: items.slice(start, end),
+  };
+}
+
+function order(a, b) {
+  const [left, right] = [a, b].map(key => key.split(".").map(BigInt));
+  const at = left.findIndex((part, n) => part !== right[n]);
+  return at < 0 ? 0 : left[at] < right[at] ? -1 : 1;
+}
+
 /** The page in a phone, with a server whose tabs and messages a test changes. */
 class Phone {
   now = 0;
@@ -59,7 +76,8 @@ class Phone {
   streams = [];
   scrolls = [];
   reloads = 0;
-  server = { run: "run1", state: "up", tabs: new Map() };
+  /** `ends`: the sign-in, on the server's clock, which is `ahead` of the phone's. */
+  server = { run: "run1", state: "up", tabs: new Map(), ends: 1e12, ahead: 0 };
 
   /** With another phone: the same one after a reload of the page. */
   constructor(before) {
@@ -134,8 +152,12 @@ class Phone {
       EventSource,
       AbortController,
       fetch: (path, options) => this.answer(path, options),
-      Date: { now: () => this.now },
-      setTimeout: (run, wait) => { this.timers.push({ run, at: this.now + wait }); return this.timers.at(-1); },
+      Date: { now: () => this.now, parse: Date.parse },
+      setTimeout: (run, wait) => {
+        assert(wait < 2 ** 31, "a browser runs a timer at once that has to wait longer");
+        this.timers.push({ run, at: this.now + wait });
+        return this.timers.at(-1);
+      },
       clearTimeout: timer => { this.timers = this.timers.filter(one => one !== timer); },
     }));
   }
@@ -143,6 +165,7 @@ class Phone {
   /** What Cloudflare and Switch answer. */
   async answer(path, { headers = {}, redirect, signal } = {}) {
     const request = { path, at: this.now };
+    const date = new Date(this.now + this.server.ahead).toUTCString();
     this.requests.push(request);
     const reply = (status, body = "", tag = null) => {
       request.status = status;
@@ -150,7 +173,7 @@ class Phone {
         status,
         ok: status >= 200 && status < 300,
         type: "basic",
-        headers: { get: name => (name.toLowerCase() === "etag" ? tag : null) },
+        headers: { get: name => ({ etag: tag, date })[name.toLowerCase()] ?? null },
         json: async () => JSON.parse(body),
       };
     };
@@ -170,19 +193,11 @@ class Phone {
       const rows = Array.from(tabs, ([id, tab]) => ({
         id, title: tab.title, folder: "", model: "", state: "Running", activity: "",
       }));
-      body = JSON.stringify({ server: run, tabs: rows });
+      body = JSON.stringify({ server: run, expires: this.server.ends / 1000, tabs: rows });
     } else {
       const tab = tabs.get(id);
       if (!tab) return reply(404);
-      const end = before ? tab.items.findIndex(item => item.key === before) : tab.items.length;
-      const start = Math.max(0, end - 100);
-      body = JSON.stringify({
-        generation: `${run}:${tab.generation ?? 1}`,
-        mask: 0,
-        waiting: tab.items.filter(item => item.pending).map(item => item.key),
-        earlier: start ? tab.items[start].key : null,
-        items: tab.items.slice(start, end),
-      });
+      body = JSON.stringify({ generation: `${run}:${tab.generation ?? 1}`, mask: tab.mask ?? 0, ...pageOf(tab, before) });
     }
     if (before) await this.held;
     const tag = `"${createHash("sha1").update(body).digest("hex")}"`;
@@ -317,7 +332,7 @@ test("a stream that went silent is opened again", async () => {
 test("the result of a call that left the newest page is read again", async () => {
   const phone = await reading(4);
   const { items } = phone.server.tabs.get("1");
-  items.push({ ...item(5, "Bash", "Tool"), pending: true });
+  items.push({ ...item(5, "Bash", "Tool"), pending: "5.0.0" });
   phone.say("1", 3);
   phone.update();
   await phone.pass(2000);
@@ -354,7 +369,7 @@ test("notices beside each other all stay when the page moves on", async () => {
 test("a tool that finishes while Earlier is on its way is not shown as running", async () => {
   const phone = await reading(150);
   const { items } = phone.server.tabs.get("1");
-  items[4] = { ...item(5, "Bash", "Tool"), pending: true };
+  items[4] = { ...item(5, "Bash", "Tool"), pending: "5.0.0" };
   phone.update();
   await phone.pass(2000);
   let arrive;
@@ -568,4 +583,248 @@ test("a message sent as one plain text keeps its lines, one with blocks does not
   await phone.pass(2000);
   const lines = phone.articles().map(node => node.children[1].className === "lines");
   assert.deepEqual(lines, [true, false, true]);
+});
+
+/** Half of the largest usize, from where `snapshot.rs` numbers notices; the kept pieces from a quarter. */
+const HALF = 2n ** 63n - 1n;
+
+/** A native chat whose items are numbered and marked as `snapshot.rs` does it. The window's own part
+    (streaming text, notices, cards) is the copy it published last, as there. */
+class Chat {
+  title = "Simulated";
+  generation = 1;
+  mask = 0;
+  stored = [];
+  kept = [];
+  now = { live: [], notices: [], status: null, cards: [] };
+  published = structuredClone(this.now);
+  /** Few, so that short chats have what long ones have in the app. */
+  most = 6;
+
+  publish() { this.published = structuredClone(this.now); }
+  get end() { return this.stored.length; }
+  save(blocks, id) { this.stored.push({ id, blocks }); }
+
+  get items() {
+    const { live, notices, status, cards } = this.published;
+    const items = [];
+    const add = (message, block, label, text, state) => {
+      const key = `${message}.${block}`;
+      // A long message goes on in further items.
+      (text.match(/.{1,12}/gs) ?? [""]).forEach((text, piece) => items.push(marked(`${key}.${piece}`, label, text, state)));
+    };
+    this.stored.forEach(({ blocks }, at) => blocks.forEach(({ label, text, waits }, block) => {
+      add(at + 1, block, label, text, waits ? "call" : label !== "Tool" && at + 1 === this.end ? "changing" : "");
+    }));
+    const known = new Set(this.stored.map(message => message.id));
+    live.forEach(({ id, text }, n) => { if (!known.has(id)) add(this.end + 1, n, "Assistant", text, "changing"); });
+    this.kept.filter(piece => !known.has(piece.id)).forEach(({ at, text }, n) => {
+      add(at, HALF / 2n + BigInt(n), "Assistant", text, "changing");
+    });
+    notices.slice(-3).forEach(({ at, text }, n) => add(at ?? this.end, HALF + BigInt(n), "Notice", text, "changing"));
+    items.sort((a, b) => order(a.key, b.key));
+    const last = items.length ? Number(items.at(-1).key.split(".")[0]) + 1 : 1;
+    if (status) add(last, 0, "Notice", status, "changing");
+    cards.forEach((text, n) => add(last, n + 1, "Permission", text, "changing"));
+    return items;
+  }
+}
+
+function marked(key, label, text, state) {
+  const row = { key, label, tokens: [{ kind: "text", value: text }] };
+  if (state === "call") row.pending = key;
+  if (state === "changing") row.pending = `${key}:${createHash("sha1").update(label + text).digest("hex").slice(0, 16)}`;
+  return row;
+}
+
+/** What the phone shows has to be the end of the chat as it is now, with nothing left out. */
+function assertShown(phone, chat, why) {
+  const want = chat.items.map(item => `${item.key} ${item.label}: ${item.tokens[0].value}`);
+  const shown = phone.articles().map(node => {
+    const [label, text] = node.children.map(child => child.textContent);
+    return `${node.dataset.key} ${label}: ${text}`;
+  });
+  assert(shown.length >= Math.min(chat.most, want.length), why);
+  assert.deepEqual(shown, want.slice(-shown.length), why);
+  assert.equal(phone.byId.earlier.hidden, shown.length === want.length, why);
+}
+
+test("half of an answer does not stay as the whole of it after the phone slept", async () => {
+  const phone = new Phone();
+  const chat = new Chat();
+  chat.most = 100;
+  for (let n = 1; n <= 4; n += 1) chat.save([{ label: "Assistant", text: `Message ${n}` }], `m${n}`);
+  chat.now.live = [{ id: "m5", text: "The first" }];
+  chat.now.cards = ["Bash"];
+  chat.publish();
+  phone.server.tabs.set("1", chat);
+  await phone.pass(2000);
+  phone.tap("1");
+  await phone.pass(2000);
+  assert.deepEqual(phone.articles().map(node => node.dataset.key), ["1.0.0", "2.0.0", "3.0.0", "4.0.0", "5.0.0", "6.1.0"]);
+
+  phone.document.hidden = true;
+  phone.document.fire("visibilitychange");
+  chat.save([{ label: "Assistant", text: "The first and the last." }], "m5");
+  // The newest hundred begin with the message that has the card's key.
+  chat.save([{ label: "Reasoning", text: "Hm" }, { label: "Assistant", text: "Next" }], "m6");
+  for (let n = 7; n <= 105; n += 1) chat.save([{ label: "Assistant", text: `Message ${n}` }], `m${n}`);
+  chat.now = { live: [], notices: [], status: null, cards: [] };
+  chat.publish();
+  phone.document.hidden = false;
+  phone.document.fire("visibilitychange");
+  await phone.pass(2000);
+  assertShown(phone, chat);
+  phone.byId.earlier.click();
+  await phone.pass(100);
+  assertShown(phone, chat);
+  assert(phone.byId.earlier.hidden);
+});
+
+/** A chat that goes on by chance while the phone reads it, sleeps, wakes and loads what was before. */
+async function simulate(seed) {
+  let state = seed;
+  const chance = below => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return Math.floor((state / 2 ** 32) * below);
+  };
+  const phone = new Phone();
+  const chat = new Chat();
+  let count = 0;
+  const words = () => `w${count += 1} `.repeat(1 + chance(4));
+  const message = () => chat.save(Array.from({ length: 1 + chance(3) }, () => ({ label: "Assistant", text: words() })), `m${count += 1}`);
+  const { now } = chat;
+  const steps = [
+    () => { if (now.live.length) now.live.at(-1).text += words(); else now.live.push({ id: `m${count += 1}`, text: words() }); },
+    () => { if (now.live.length < 3) now.live.push({ id: now.live[0]?.id ?? `m${count += 1}`, text: words() }); },
+    // The agent stores the answer; the window's copy of it goes with the next one it publishes.
+    () => {
+      if (!now.live.length) return;
+      const blocks = now.live.map(({ text }) => ({ label: "Assistant", text: text + words() }));
+      if (chance(2)) blocks.push({ label: "Tool", text: "Bash", waits: true });
+      chat.save(blocks, now.live[0].id);
+      now.live.length = 0;
+    },
+    () => {
+      const calls = chat.stored.flatMap(({ blocks }) => blocks).filter(block => block.waits);
+      if (calls.length) Object.assign(calls[chance(calls.length)], { waits: false, text: `Bash ${words()}` });
+    },
+    message,
+    () => { for (let n = chance(12); n > 0; n -= 1) message(); },
+    () => { const text = chat.stored.at(-1)?.blocks.at(-1); if (text?.label === "Assistant") text.text += words(); },
+    // Stopped: the window keeps what the conversation does not have, until it does.
+    () => { if (now.live.length && chat.end) chat.kept.push({ ...now.live.pop(), at: chat.end }); },
+    () => { if (chat.kept.length && chance(3) === 0) chat.save([{ label: "Assistant", text: words() }], chat.kept[0].id); },
+    () => now.notices.push({ at: null, text: words() }),
+    () => { for (const notice of now.notices) notice.at ??= chat.end; },
+    () => { now.notices.splice(chance(3), 9); now.notices.push({ at: null, text: words() }); },
+    () => { now.status = chance(2) ? words() : null; },
+    () => { if (chance(2)) now.cards.push(words()); else now.cards.shift(); },
+    () => { if (chance(8) === 0) chat.mask += 1; },
+    () => { if (chance(8) === 0) { chat.generation += 1; chat.stored.splice(chance(chat.end + 1)); chat.kept = []; now.notices = []; } },
+  ];
+  message();
+  chat.publish();
+  phone.server.tabs.set("1", chat);
+  await phone.pass(2000);
+  phone.tap("1");
+  await phone.pass(2000);
+  for (let round = 0; round < 25; round += 1) {
+    const asleep = chance(3) === 0;
+    if (asleep) {
+      phone.document.hidden = true;
+      phone.document.fire("visibilitychange");
+    }
+    for (let n = 1 + chance(5); n > 0; n -= 1) steps[chance(steps.length)]();
+    if (chance(4)) chat.publish();
+    if (asleep) {
+      phone.document.hidden = false;
+      phone.document.fire("visibilitychange");
+    } else {
+      phone.update();
+    }
+    // Sometimes Earlier is pressed while the newest page is on its way.
+    const early = chance(3) === 0 && !phone.byId.earlier.hidden && !phone.byId.earlier.disabled;
+    if (early) phone.byId.earlier.click();
+    await phone.pass(1100);
+    assertShown(phone, chat, `seed ${seed}, round ${round}`);
+    if (chance(4) === 0) {
+      for (let n = 0; n < 200 && !phone.byId.earlier.hidden; n += 1) {
+        phone.byId.earlier.click();
+        await phone.settle();
+        assertShown(phone, chat, `seed ${seed}, round ${round}, Earlier`);
+      }
+      assert(phone.byId.earlier.hidden, `seed ${seed}, round ${round}: Earlier reaches the start`);
+    }
+  }
+}
+
+test("whatever a chat does, the phone shows its end as it is now", async () => {
+  // More by hand: `SEEDS=5000 node --test app.test.mjs`.
+  for (let seed = 1; seed <= Number(process.env.SEEDS ?? 30); seed += 1) await simulate(seed);
+});
+
+/** The phone sleeps: nothing runs, and time goes on. */
+function sleep(phone, ms) {
+  phone.document.hidden = true;
+  phone.document.fire("visibilitychange");
+  phone.now += ms;
+}
+
+const MINUTE = 60_000;
+
+test("the page clears itself when the sign-in ends, also without a connection", async () => {
+  // The phone's clock is wrong, one way or the other.
+  for (const ahead of [0, 7 * MINUTE, -7 * MINUTE]) {
+    const phone = new Phone();
+    phone.server.ahead = 20 * MINUTE + ahead;
+    phone.server.ends = phone.server.ahead + 10 * MINUTE;
+    phone.open("1", 5);
+    await phone.pass(2000);
+    phone.tap("1");
+    await phone.pass(2000);
+    phone.server.state = "down";
+    await phone.pass(9 * MINUTE + 50_000);
+    assert.deepEqual(phone.shown(), range(1, 5), "it lasts until then");
+    await phone.pass(7000);
+    assert.deepEqual([phone.shown(), phone.rows()], [[], []]);
+    assert(!phone.byId.title.textContent.includes("Chat 1") && !phone.byId.signin.hidden);
+    assert.match(phone.status(), /sign-in has ended/);
+    const asked = phone.requests.length;
+    await phone.pass(10 * MINUTE);
+    assert.equal(phone.requests.length, asked);
+  }
+});
+
+test("a phone that slept past the end of the sign-in clears the page before anything else", async () => {
+  for (const wake of ["visibilitychange", "pageshow", "online"]) {
+    const phone = await reading(5);
+    phone.server.ends = 10 * MINUTE;
+    phone.update();
+    await phone.pass(2000);
+    sleep(phone, 11 * MINUTE);
+    phone.server.state = "down";
+    phone.document.hidden = false;
+    (wake === "visibilitychange" ? phone.document : phone.window).fire(wake);
+    assert.deepEqual([phone.shown(), phone.rows()], [[], []], wake);
+    assert.match(phone.status(), /sign-in has ended/);
+  }
+});
+
+test("a new sign-in, or a very long one, is not cut short", async () => {
+  const phone = await reading(5);
+  phone.server.ends = 10 * MINUTE;
+  phone.update();
+  await phone.pass(2000);
+  phone.server.ends = 40 * 24 * 60 * MINUTE;
+  phone.update();
+  await phone.pass(20 * MINUTE);
+  assert.deepEqual(phone.shown(), range(1, 5));
+  // Longer than a timer can wait.
+  phone.server.state = "down";
+  sleep(phone, 39 * 24 * 60 * MINUTE);
+  phone.document.hidden = false;
+  phone.document.fire("visibilitychange");
+  await phone.pass(2000);
+  assert.deepEqual(phone.shown(), range(1, 5));
 });

@@ -38,7 +38,7 @@ pub(crate) use native_page::Read as NativeRead;
 pub(crate) use native_page::key_jobs::{finish as finish_key_jobs, startup as start_key_jobs};
 pub(crate) use native_page::{AutoCheckError, AutoCheckRequest};
 pub(crate) use pages::Settings;
-pub(crate) use remote::refresh as refresh_remote_rows;
+pub(crate) use remote::{left as remote_emails_left, refresh as refresh_remote_rows, use_typed_emails};
 
 pub(crate) fn refresh_native_endpoint_rows(st: &mut AppState, before: &[claude_switch_core::config::Endpoint]) {
     native_page::refresh_after_save(st, before);
@@ -415,6 +415,7 @@ pub(crate) fn settings_event(st: &mut AppState, event: SettingsEvent) {
             }
         }
     }
+    remote::left(st);
 }
 
 fn page_form(st: &AppState, index: usize) -> Form {

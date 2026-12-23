@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::future::Future;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -14,16 +15,20 @@ use hyper::header::{
 };
 use hyper::{Method, Request, Response, StatusCode, server::conn::http1, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, oneshot, watch};
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use super::auth::{Access, Denied, unix_now};
 use super::events::Events;
-use super::snapshot::{self, Revision, Tab};
+use super::snapshot::{self, Kept, Revision, Tab};
 
 const MAX_CONNECTIONS: usize = 32;
+/// How long a new connection may take to send its first request. The tunnel connects to send one.
+const FIRST_REQUEST: Duration = Duration::from_millis(2500);
+/// The chats whose stored messages are kept built. Each takes about as much as its text.
+const KEPT_CHATS: usize = 4;
 /// `app.js` opens the stream again after two and a half of these without a word.
 const HEARTBEAT: Duration = Duration::from_secs(20);
 const COALESCE: Duration = Duration::from_millis(100);
@@ -43,6 +48,9 @@ struct View {
     changes: HashMap<u64, u64>,
     next_generation: u64,
     events: Events,
+    /// The chats read last, the newest last, by their generation: another session in the same tab
+    /// has another one, and so has a staged undo.
+    kept: VecDeque<(u64, Arc<Kept>)>,
 }
 
 impl View {
@@ -54,7 +62,20 @@ impl View {
             changes: HashMap::new(),
             next_generation: 0,
             events: Events::new(identity),
+            kept: VecDeque::new(),
         }
+    }
+
+    /// What is kept of the chat `generation`, which is open.
+    fn kept(&mut self, generation: u64) -> Arc<Kept> {
+        let at = self.kept.iter().position(|(kept, _)| *kept == generation);
+        let chat = at.and_then(|at| self.kept.remove(at)).unwrap_or_else(|| (generation, Arc::default()));
+        let kept = Arc::clone(&chat.1);
+        self.kept.push_back(chat);
+        if self.kept.len() > KEPT_CHATS {
+            self.kept.pop_front();
+        }
+        kept
     }
 
     fn refresh(&mut self, pending: Option<Vec<Tab>>) -> bool {
@@ -89,9 +110,38 @@ impl View {
             self.tabs = Arc::new(pending);
         }
         self.versions = versions;
+        // A closed tab's session is gone, maybe before the window says that the tab is.
+        let open: Vec<_> = self.tabs.iter().zip(&self.versions).filter(|(_, version)| version.is_some()).collect();
+        self.kept.retain(|(kept, _)| open.iter().any(|(tab, _)| self.generations[&tab.id] == *kept));
         self.events.changed();
         true
     }
+}
+
+/// What a connection has shown of itself.
+#[derive(Default)]
+struct Standing {
+    /// It sent a request.
+    asked: AtomicBool,
+    /// One of its requests came with a sign-in that may read.
+    passed: AtomicBool,
+}
+
+struct Connection {
+    standing: Arc<Standing>,
+    task: AbortHandle,
+}
+
+/// Whether one more connection fits. In a full table the oldest one that never showed a sign-in
+/// makes room, so that other programs on this PC cannot keep the phone out by connecting. One that
+/// did stays, whoever comes.
+fn make_room(connections: &mut Vec<Connection>) -> bool {
+    connections.retain(|connection| !connection.task.is_finished());
+    if connections.len() < MAX_CONNECTIONS {
+        return true;
+    }
+    let stranger = connections.iter().position(|connection| !connection.standing.passed.load(Ordering::Relaxed));
+    stranger.map(|at| connections.remove(at).task.abort()).is_some()
 }
 
 struct Site {
@@ -122,6 +172,7 @@ pub(super) async fn serve(
         history_reads: Arc::new(Semaphore::new(2)),
     });
     let mut tasks = JoinSet::new();
+    let mut connections = Vec::new();
     let mut tick = tokio::time::interval(COALESCE);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
@@ -140,22 +191,13 @@ pub(super) async fn serve(
                     tokio::time::sleep(COALESCE).await;
                     continue;
                 };
-                if tasks.len() >= MAX_CONNECTIONS {
+                if !make_room(&mut connections) {
                     continue;
                 }
                 let site = Arc::clone(&site);
-                tasks.spawn(async move {
-                    let service = service_fn(move |request| -> Reply {
-                        let site = Arc::clone(&site);
-                        Box::pin(async move { Ok(site.handle(request).await) })
-                    });
-                    let _ = http1::Builder::new()
-                        .timer(TokioTimer::new())
-                        .header_read_timeout(Duration::from_secs(10))
-                        .max_buf_size(32 * 1024)
-                        .serve_connection(TokioIo::new(stream), service)
-                        .await;
-                });
+                let standing = Arc::new(Standing::default());
+                let task = tasks.spawn(connection(site, stream, Arc::clone(&standing)));
+                connections.push(Connection { standing, task });
             }
         }
     }
@@ -163,8 +205,27 @@ pub(super) async fn serve(
     tasks.shutdown().await;
 }
 
+async fn connection(site: Arc<Site>, stream: TcpStream, standing: Arc<Standing>) {
+    let shown = Arc::clone(&standing);
+    let service = service_fn(move |request| -> Reply {
+        shown.asked.store(true, Ordering::Relaxed);
+        let (site, standing) = (Arc::clone(&site), Arc::clone(&shown));
+        Box::pin(async move { Ok(site.handle(request, &standing).await) })
+    });
+    let mut connection = std::pin::pin!(
+        http1::Builder::new()
+            .timer(TokioTimer::new())
+            .header_read_timeout(Duration::from_secs(10))
+            .max_buf_size(32 * 1024)
+            .serve_connection(TokioIo::new(stream), service)
+    );
+    if tokio::time::timeout(FIRST_REQUEST, &mut connection).await.is_err() && standing.asked.load(Ordering::Relaxed) {
+        let _ = connection.await;
+    }
+}
+
 impl Site {
-    async fn handle(&self, request: Request<Incoming>) -> Response<Body> {
+    async fn handle(&self, request: Request<Incoming>, standing: &Standing) -> Response<Body> {
         if !single_header(request.headers(), HOST.as_str()).is_some_and(|host| host.eq_ignore_ascii_case(&self.host))
             || request.uri().authority().is_some()
         {
@@ -178,6 +239,7 @@ impl Site {
             Err(Denied::Refused) => return refused(),
             Err(Denied::NoKeys) => return empty(StatusCode::SERVICE_UNAVAILABLE),
         };
+        standing.passed.store(true, Ordering::Relaxed);
         if request.method() != Method::GET {
             let mut wrong = empty(StatusCode::METHOD_NOT_ALLOWED);
             wrong.headers_mut().insert(ALLOW, Method::GET.as_str().parse().expect("static method"));
@@ -194,7 +256,7 @@ impl Site {
             }
             "/tabs" => {
                 let tabs = Arc::clone(&self.view.lock().unwrap().tabs);
-                let list = snapshot::list(&tabs, &self.identity);
+                let list = snapshot::list(&tabs, &self.identity, expires);
                 let mut hash = DefaultHasher::new();
                 list.hash(&mut hash);
                 let tag = format!("\"{}:{:x}\"", self.identity, hash.finish());
@@ -237,9 +299,16 @@ impl Site {
             return empty(StatusCode::SERVICE_UNAVAILABLE);
         };
         let generation_tag = format!("{}:{generation}", self.identity);
+        let kept = {
+            let mut view = self.view.lock().unwrap();
+            if view.generations.get(&id) != Some(&generation) {
+                return empty(StatusCode::NOT_FOUND);
+            }
+            view.kept(generation)
+        };
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            tabs.iter().find(|tab| tab.id == id).map(|tab| tab.page(before, &generation_tag))
+            tabs.iter().find(|tab| tab.id == id).map(|tab| tab.page(before, &generation_tag, &kept))
         })
         .await;
         if self.view.lock().unwrap().generations.get(&id) != Some(&generation) {
@@ -371,6 +440,84 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_millis(50), &mut read).await.is_err(), "it waits");
         drop(busy);
         assert_eq!(read.await.unwrap(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_showed_a_sign_in_never_makes_room() {
+        let mut tasks = JoinSet::new();
+        let mut connections: Vec<_> = (0..MAX_CONNECTIONS)
+            .map(|n| {
+                let standing = Arc::new(Standing::default());
+                standing.asked.store(n % 2 == 0, Ordering::Relaxed);
+                standing.passed.store(n != 3 && n != 5, Ordering::Relaxed);
+                Connection { standing, task: tasks.spawn(std::future::pending::<()>()) }
+            })
+            .collect();
+        let oldest = connections[3].task.clone();
+        let newer = connections[5].task.clone();
+        assert!(make_room(&mut connections));
+        assert_eq!(connections.len(), MAX_CONNECTIONS - 1);
+        assert!(tasks.join_next().await.unwrap().unwrap_err().is_cancelled());
+        assert!(oldest.is_finished() && !newer.is_finished());
+        newer.abort();
+        tasks.join_next().await;
+        // One that ended leaves its place by itself.
+        assert!(make_room(&mut connections));
+        assert_eq!(connections.len(), MAX_CONNECTIONS - 2);
+        for _ in 0..2 {
+            let standing = Arc::new(Standing::default());
+            standing.passed.store(true, Ordering::Relaxed);
+            connections.push(Connection { standing, task: tasks.spawn(std::future::pending::<()>()) });
+        }
+        assert!(!make_room(&mut connections), "all of them may read");
+        assert_eq!(connections.len(), MAX_CONNECTIONS);
+        assert_eq!(tasks.len(), MAX_CONNECTIONS);
+    }
+
+    #[test]
+    fn built_chats_are_few_never_shared_and_go_with_their_tab() {
+        use claude_switch_agent::{Config, Format, Secret, Session};
+
+        let scratch = crate::testing::Scratch::created("remote-chats");
+        let open = |id: u64| {
+            let mut config =
+                Config::new(Format::Anthropic, "http://127.0.0.1:1", Secret::new("key-of-a-test"), "model");
+            config.claude_home = None;
+            config.cwd = scratch.to_path_buf();
+            Arc::new(Session::open(format!("chat-{id}"), config, Default::default(), Arc::new(|| {})).unwrap())
+        };
+        let mut sessions: Vec<_> = (1..=6).map(open).collect();
+        let tabs =
+            |sessions: &[Arc<Session>]| sessions.iter().zip(1..).map(|(session, id)| Tab::of(id, session)).collect();
+        let mut view = View::new("server".into());
+        let kept = |view: &mut View, id: u64| {
+            let generation = view.generations[&id];
+            view.kept(generation)
+        };
+        view.refresh(Some(tabs(&sessions)));
+        let first = kept(&mut view, 1);
+        assert!(Arc::ptr_eq(&first, &kept(&mut view, 1)));
+        assert!(!Arc::ptr_eq(&first, &kept(&mut view, 2)));
+        for id in 3..=6 {
+            kept(&mut view, id);
+        }
+        assert_eq!(view.kept.len(), KEPT_CHATS);
+        assert_eq!(Arc::strong_count(&first), 1, "the one read longest ago went");
+
+        // Another session in the same tab, as after a change of the model.
+        let old = kept(&mut view, 6);
+        sessions[5] = open(7);
+        view.refresh(Some(tabs(&sessions)));
+        assert_eq!(Arc::strong_count(&old), 1);
+        assert!(!Arc::ptr_eq(&old, &kept(&mut view, 6)));
+        // Closed, before the window says so and after.
+        let (fifth, sixth) = (kept(&mut view, 5), kept(&mut view, 6));
+        sessions.pop();
+        assert!(view.refresh(None));
+        assert_eq!((Arc::strong_count(&fifth), Arc::strong_count(&sixth)), (2, 1));
+        sessions.pop();
+        view.refresh(Some(tabs(&sessions)));
+        assert_eq!(Arc::strong_count(&fifth), 1);
     }
 
     #[tokio::test]

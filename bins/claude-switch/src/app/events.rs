@@ -835,6 +835,7 @@ impl AppState {
     }
 
     fn finish_exit(&mut self, cx: &mut Cx<'_, Msg>) {
+        crate::dialogs::use_typed_emails(self);
         // Saves still under way on the writer thread land first, in their order.
         self.drain_config();
         crate::dialogs::finish_key_jobs(self);

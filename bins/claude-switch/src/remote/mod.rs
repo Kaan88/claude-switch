@@ -93,7 +93,8 @@ fn dns_name(name: &str) -> bool {
 }
 
 /// How long after the last key a change typed in Settings is used: each one ends the phone's
-/// connection, and half a port number is another port.
+/// connection, and half a port number is another port. The addresses wait for more than a pause
+/// ([`Service::type_emails`]).
 const TYPED: Duration = Duration::from_secs(1);
 /// How often the saved settings are read while Remote is on, so switching it off in one window
 /// ends it in all, and how often a port that was in use is tried again.
@@ -149,6 +150,9 @@ pub(crate) struct Service {
     pub(crate) error: Option<String>,
     /// When what was typed in Settings is used.
     typed: Option<Instant>,
+    /// The addresses as they stand in Settings while they are being typed, and when to look
+    /// whether their field is still there.
+    emails: Option<(String, Instant)>,
     /// Texts another window saved, which may still be typed there: a later read must find the same.
     unconfirmed: bool,
     /// The next [`CHECK`] or [`CHECK_OFF`].
@@ -173,15 +177,37 @@ impl Service {
         self.publish = None;
     }
 
+    /// The addresses were edited. Half of one can be somebody else's, so they are neither used nor
+    /// saved before the field is left or Enter is pressed (`dialogs::use_typed_emails`).
+    pub(crate) fn type_emails(&mut self, emails: String, now: Instant) {
+        self.emails = Some((emails, now + TYPED));
+    }
+
+    pub(crate) fn typed_emails(&self) -> Option<&str> {
+        self.emails.as_ref().map(|(emails, _)| emails.as_str())
+    }
+
+    pub(crate) fn take_typed_emails(&mut self) -> Option<String> {
+        self.emails.take().map(|(emails, _)| emails)
+    }
+
     /// The port it listens on.
     #[cfg(test)]
     pub(crate) fn listening(&self) -> Option<&str> {
         self.server.as_ref().and(self.requested.as_ref()).map(|settings| settings.port.as_str())
     }
 
+    /// The addresses in use. Without a look at the server: something else in a test run can hold its
+    /// port for a moment.
+    #[cfg(test)]
+    pub(crate) fn readers(&self) -> Vec<String> {
+        self.requested.as_ref().map(|settings| Endpoint::read(settings).unwrap().readers).unwrap_or_default()
+    }
+
     /// When [`AppState::remote_tick`] has something to do.
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        self.typed.into_iter().chain(self.check).chain(self.publish).min()
+        let emails = self.emails.as_ref().map(|(_, look)| *look);
+        self.typed.into_iter().chain(emails).chain(self.check).chain(self.publish).min()
     }
 
     fn configure(&mut self, settings: &Remote, allowed: bool) {
@@ -230,6 +256,13 @@ impl AppState {
         let error = self.remote.error.clone();
         if self.remote.typed.is_some_and(|at| at <= now) {
             self.configure_remote();
+        }
+        if let Some((_, look)) = &mut self.remote.emails
+            && *look <= now
+        {
+            // Another dialog can take the place of Settings without a word.
+            *look = now + TYPED;
+            crate::dialogs::remote_emails_left(self);
         }
         if self.remote.check.is_some_and(|at| at <= now) {
             let enabled = self.config.remote.enabled;
@@ -296,8 +329,8 @@ impl AppState {
 
     /// The settings came from another window; `before` were the ones here.
     ///
-    /// Settings saves every key typed, so a text may be half of one: it is used once a later read
-    /// finds it unchanged. Turning Remote on or off counts at once.
+    /// Settings saves every key typed (but the addresses only as a whole), so a text may be half of
+    /// one: it is used once a later read finds it unchanged. Turning Remote on or off counts at once.
     pub(crate) fn remote_adopted(&mut self, before: &Remote, now: Instant) {
         let settings = &self.config.remote;
         if !settings.enabled || *settings == (Remote { enabled: true, ..before.clone() }) {

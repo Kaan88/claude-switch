@@ -17,6 +17,8 @@ const ANSWER = 30_000;
 const WHOLE = 120_000;
 /** The server says something at least every 20 seconds. A stream lost on the way may stay silent. */
 const SILENT = 50_000;
+/** The longest a timer can wait, about 24 days. A longer one runs at once. */
+const LONGEST = 2 ** 31 - 1;
 const INTERRUPTED = "Connection interrupted. Retrying…";
 const ENDED = "Your sign-in has ended.";
 
@@ -25,7 +27,7 @@ let source;
 let generation;
 let cursor;
 let maskRevision;
-/** The tool calls without a result, by the newest page. */
+/** What can still change, as it is by the newest page: a call without a result, streaming text, a card. */
 let waiting = [];
 let olderPending = false;
 let dirty = false;
@@ -44,6 +46,9 @@ let notice = "";
 let retry;
 let reconnect;
 let silence;
+/** When the sign-in ends, by this phone's clock. */
+let ends = Infinity;
+let ending;
 const positions = new Map();
 
 /** What each message and tab on the page was built from. */
@@ -93,7 +98,7 @@ function arrange(container, nodes) {
 function itemNode(item) {
   const root = element("article");
   root.dataset.kind = item.label;
-  if (item.pending) root.dataset.pending = "1";
+  if (item.pending) root.dataset.pending = item.pending;
   root.append(element("h2", item.label));
   const body = element("div");
   // A message that comes as one plain text has only its line ends to show its lines with.
@@ -143,10 +148,17 @@ function order(a, b) {
   return at < 0 ? 0 : left[at] < right[at] ? -1 : 1;
 }
 
-/** What to show of the messages before the newest page. A result goes into its call, so a call shown
-    as running that has its result by now goes, with all before it: Earlier loads them again. */
-function current(nodes) {
-  return nodes.slice(nodes.findLastIndex(node => node.dataset.pending && !waiting.includes(node.dataset.key)) + 1);
+/** What to show of `nodes`, the messages before the one with the key `next`. A result goes into its
+    call, streaming text goes on, and a notice can come between two messages: from the last such
+    change on they are as they are now, and Earlier loads those before it again. */
+function current(nodes, next) {
+  if (!nodes.length) return nodes;
+  const keys = nodes.map(node => node.dataset.key);
+  const changed = nodes.findLastIndex(node => node.dataset.pending && !waiting.includes(node.dataset.pending));
+  const missing = waiting.map(mark => mark.split(":")[0])
+    .findLast(key => order(key, keys[0]) > 0 && order(key, next) < 0 && !keys.includes(key));
+  const before = missing === undefined ? -1 : keys.findLastIndex(key => order(key, missing) < 0);
+  return nodes.slice(Math.max(changed, before) + 1);
 }
 
 /** Shows the newest page, and keeps the messages before it. */
@@ -154,11 +166,13 @@ function merge(page) {
   const same = page.generation === generation && page.mask === maskRevision;
   const old = Array.from(items.children);
   const keys = new Set(page.items.map(item => item.key));
-  // Without a message in both, others are missing in between: Earlier loads them again.
-  const joined = same && old.some(node => keys.has(node.dataset.key));
-  const kept = joined ? old.filter(node => order(node.dataset.key, page.items[0].key) < 0) : [];
+  // Without a message in both, others are missing in between: Earlier loads them again. The key of
+  // one that can still change may be another item's by now.
+  const joined = same && old.some(node => !node.dataset.pending && keys.has(node.dataset.key));
+  const first = page.items[0]?.key;
+  const kept = joined ? old.filter(node => order(node.dataset.key, first) < 0) : [];
   waiting = page.waiting;
-  const before = current(kept);
+  const before = current(kept, first);
   if (before.length < kept.length) cursor = before[0]?.dataset.key;
   if (!before.length) cursor = page.earlier;
   generation = page.generation;
@@ -229,7 +243,7 @@ function renderTabs() {
   if (focused && focused !== document.activeElement) focused.focus({ preventScroll: true });
 }
 
-/** What `path` has now with its tag, or null when there is nothing newer than `tag`. */
+/** What `path` has now with its tag and its time, or null when there is nothing newer than `tag`. */
 async function read(path, tag) {
   const abort = new AbortController();
   let limit = setTimeout(() => abort.abort(), ANSWER);
@@ -250,6 +264,7 @@ async function answer(path, tag, signal, began) {
   const headers = { "X-Requested-With": "XMLHttpRequest" };
   if (tag) headers["If-None-Match"] = tag;
   const options = { cache: "no-store", credentials: "same-origin", redirect: "manual", headers, signal };
+  const asked = Date.now();
   const response = await fetch(path, options).catch(() => { throw new Error(INTERRUPTED); });
   began();
   if (response.status === 401 || response.status === 403 || response.type === "opaqueredirect") {
@@ -267,24 +282,43 @@ async function answer(path, tag, signal, began) {
   if (!response.ok) throw new Error(INTERRUPTED);
   const body = await response.json().catch(() => { throw new Error(INTERRUPTED); });
   if (signedOut) throw new Error(ENDED);
-  return { body, tag: response.headers.get("ETag") };
+  return { body, tag: response.headers.get("ETag"), asked, date: response.headers.get("Date") };
 }
 
 /** Leaves nothing to read on the screen. Only a new load of the page signs in again. */
 function signOut() {
   signedOut = true;
+  clearTimeout(ending);
   source?.close();
   clearTimeout(retry);
   clearTimeout(reconnect);
   clearTimeout(silence);
   positions.clear();
   list = undefined;
+  drawn = undefined;
   tabs.replaceChildren();
   items.replaceChildren();
   earlier.hidden = true;
   back.hidden = true;
   title.textContent = "Claude Switch";
   signIn.hidden = false;
+  tell(ENDED);
+}
+
+/** The sign-in lasts until `expires`, in Unix seconds, by the clock of the answer `read` gave: the
+    phone's own may be wrong. The answer names whole seconds, so this is up to one too early. */
+function signedInUntil(expires, { asked, date }) {
+  ends = asked + expires * 1000 - (Date.parse(date) + 1000 || asked);
+  watchEnd();
+}
+
+/** Clears the page when the sign-in ends, also without a connection. */
+function watchEnd() {
+  clearTimeout(ending);
+  if (signedOut) return;
+  const left = ends - Date.now();
+  if (left <= 0) signOut();
+  else if (left < Infinity) ending = setTimeout(watchEnd, Math.min(left, LONGEST));
 }
 
 /** Reads what changed: at once after a tap, else no more than once in PACE. */
@@ -320,7 +354,11 @@ async function sync() {
 async function readChanges() {
   const opened = active;
   const newer = await read("/tabs", list?.tag);
-  if (newer) list = { ...newer.body, tag: newer.tag };
+  if (newer) {
+    signedInUntil(newer.body.expires, newer);
+    if (signedOut) throw new Error(ENDED);
+    list = { ...newer.body, tag: newer.tag };
+  }
   if (list.server !== server) {
     const another = server !== undefined;
     server = list.server;
@@ -371,7 +409,7 @@ earlier.addEventListener("click", async () => {
     const missing = page.items.filter(item => !known.has(item.key));
     const nodes = nodesFor(items, missing, item => item.key, itemNode);
     // This page may be older than the newest one.
-    const shown = current(nodes);
+    const shown = current(nodes, boundary);
     items.prepend(...shown);
     cursor = shown.length < nodes.length ? shown[0]?.dataset.key ?? boundary : page.earlier;
     earlier.hidden = cursor === null;
@@ -390,6 +428,8 @@ function connect() {
   clearTimeout(reconnect);
   clearTimeout(silence);
   source?.close();
+  // The phone runs no timers while it sleeps.
+  watchEnd();
   if (document.hidden || signedOut) return;
   refresh();
   const stream = new EventSource("/events");

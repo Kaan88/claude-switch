@@ -158,7 +158,7 @@ async fn verifies_access_assertions_and_rotates_keys() {
     header.kid = Some("key-a".into());
     let hs256 = encode(&header, &good, &EncodingKey::from_secret(b"synthetic test-only HS256 key").unwrap()).unwrap();
     assert!(access.check(&hs256).await == Err(auth::Denied::Refused));
-    access.allow_refresh().await;
+    access.allow_refresh();
     assert_eq!(access.check(&token("key-b", KEY_B, &good)).await, Ok(now + 120));
     assert!(access.check(&token("key-a", KEY_A, &good)).await == Err(auth::Denied::Refused));
 }
@@ -193,6 +193,96 @@ async fn missing_keys_are_a_passing_fault_and_still_let_nobody_in() {
     }
     assert_eq!(get("nonsense".into()).await.unwrap().status(), 403);
     drop(stop);
+    task.await.unwrap();
+}
+
+/// While Cloudflare is slow, a phone whose key is here reads on, and nobody else gets in.
+#[tokio::test]
+async fn keys_that_are_here_are_used_while_others_are_fetched() {
+    let endpoint = Endpoint::read(&settings(47615)).unwrap();
+    let access = Arc::new(Access::fixture(&endpoint, &[JWK_A, JWK_B]));
+    let good = claims(&endpoint, unix_now() + 120);
+    let (a, b) = (token("key-a", KEY_A, &good), token("key-b", KEY_B, &good));
+    let forged = token("key-a", KEY_B, &good);
+    let check = |bearer: &str| {
+        let (access, bearer) = (Arc::clone(&access), bearer.to_owned());
+        tokio::spawn(async move { access.check(&bearer).await })
+    };
+    let moment = Duration::from_millis(50);
+    assert!(access.check(&a).await.is_ok());
+
+    let slow = access.hold_fetches().await;
+    access.allow_refresh();
+    let (closed, waiting) = (check(&b), check(&b));
+    tokio::time::sleep(moment).await;
+    assert_eq!(access.fetches(), 2);
+    assert!(tokio::time::timeout(moment, access.check(&a)).await.expect("it does not wait").is_ok());
+    assert_eq!(access.check(&forged).await, Err(auth::Denied::Refused));
+    // The connection that asked for them closes: the other one still gets them.
+    closed.abort();
+    tokio::time::sleep(moment).await;
+    assert!(!waiting.is_finished());
+    drop(slow);
+    assert!(waiting.await.unwrap().is_ok());
+    assert_eq!(access.fetches(), 2, "one fetch for both");
+
+    // As old as a key may get, it lets nobody in, neither during the fetch nor after a failed one.
+    let slow = access.hold_fetches().await;
+    access.expire_keys();
+    let late = check(&b);
+    tokio::time::sleep(moment).await;
+    assert!(!late.is_finished());
+    drop(slow);
+    assert_eq!(late.await.unwrap(), Err(auth::Denied::NoKeys));
+}
+
+/// Programs on this PC that only connect cannot keep the phone out.
+#[tokio::test]
+async fn silent_connections_make_room_and_end_soon() {
+    use tokio::io::AsyncReadExt;
+    use tokio::time::timeout;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let endpoint = Endpoint::read(&settings(addr.port())).unwrap();
+    let (stop, shutdown) = oneshot::channel();
+    let access = Access::fixture(&endpoint, &[JWK_A]);
+    let input = Arc::new(ArrayQueue::new(1));
+    let task = tokio::spawn(http::serve(listener, endpoint.host.clone(), access, "run".into(), input, shutdown));
+    let expires = unix_now() + 60;
+    let get = |path: &str, expires: u64| {
+        // A new connection each time.
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let bearer = token("key-a", KEY_A, &claims(&endpoint, expires));
+        let request = client.get(format!("http://{addr}{path}")).header("Host", &endpoint.host);
+        timeout(Duration::from_secs(1), request.header("Cf-Access-Jwt-Assertion", bearer).send())
+    };
+    let silent = async |count: usize| {
+        let mut all = Vec::new();
+        for _ in 0..count {
+            all.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+        }
+        all
+    };
+    let first = silent(40).await;
+    let mut events = get("/events", expires).await.expect("in time").unwrap();
+    assert!(events.chunk().await.unwrap().is_some());
+
+    let mut second = silent(80).await;
+    let began = Instant::now();
+    let tabs = get("/tabs", expires).await.expect("in time").unwrap();
+    // The page clears itself at this time, so a new sign-in is not "nothing new".
+    let tag = tabs.headers()["etag"].clone();
+    assert_eq!(tabs.json::<Value>().await.unwrap()["expires"], expires);
+    assert_eq!(get("/tabs", expires).await.unwrap().unwrap().headers()["etag"], tag);
+    assert_ne!(get("/tabs", expires + 1).await.unwrap().unwrap().headers()["etag"], tag);
+
+    let ended = timeout(Duration::from_secs(5), second.last_mut().unwrap().read(&mut [0; 1])).await;
+    assert_eq!(ended.expect("a silent connection ends").unwrap_or(0), 0);
+    assert!(began.elapsed() >= Duration::from_secs(1), "it had time for a request");
+    assert!(timeout(Duration::from_millis(100), events.chunk()).await.is_err(), "the phone's stream goes on");
+    drop((first, second, stop));
     task.await.unwrap();
 }
 

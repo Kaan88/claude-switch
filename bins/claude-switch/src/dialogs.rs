@@ -39,6 +39,7 @@ pub(crate) use settings::{
     close_settings, native_settings_key_env, native_settings_read_models, native_settings_take_job,
     native_settings_test_endpoint, native_settings_typed_models, native_settings_url, open_native_settings,
 };
+pub(crate) use settings::{remote_emails_left, use_typed_emails};
 
 pub const OK: u32 = 1;
 pub const CANCEL: u32 = 2;
@@ -1413,6 +1414,9 @@ pub fn key(st: &mut AppState, now: Instant, k: &KeyName, mods: Mods, text: Optio
             let o = form.key(&st.config, k, mods, text);
             st.dialog = Some(dialog);
             settings_event(st, o);
+            if *k == KeyName::Enter {
+                use_typed_emails(st);
+            }
             return true;
         }
         Dialog::Name { field, .. } => {

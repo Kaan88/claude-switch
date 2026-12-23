@@ -20,6 +20,10 @@
 - Write and Edit in native tabs no longer replace a file you save, or replace with a link, while they write it or right after. The agent is told that the file changed and must read it again. Write refuses a named pipe or device instead of waiting for it.
 - Stop in a native tab with commands in the background ends the turn at once, also while the disk is slow.
 - Settings › Remote can show your native tabs on your phone, read-only, through your own Cloudflare Access sign-in: the open tabs, and each chat live with its earlier messages. It is off by default, listens only on this PC, and answers only the email addresses you name there. Setup: [docs/REMOTE.md](docs/REMOTE.md).
+- Phone view: an answer that was still being written when the phone fell asleep no longer stays there half as if it were whole.
+- Phone view: the page clears itself when your sign-in ends, also offline or after the phone slept.
+- Settings › Remote uses a changed address in **Your email** when you press Enter or leave the field, no longer after a pause in the typing.
+- Phone view: other programs that only open connections to its port can no longer keep the phone out, and a phone reads on while Cloudflare's keys are fetched again. A long chat is no longer built anew for every read.
 - A native tab no longer starts an automatic summary on the size its chat had before the turn that just ended.
 - On Windows, a removed ChatGPT sign-in that Credential Manager shows again right afterwards is removed again, as API keys already were.
 - Saving or refreshing a ChatGPT sign-in in one Switch process and changing a key in another now take turns. Windows could show the older state of its key store for up to about a tenth of a second meanwhile, and a request made just then went out without its key or with the one before; on Linux one process could undo the other's change, and on macOS two could mix up the pieces of a sign-in.
