@@ -184,9 +184,9 @@ mod tests {
         let rows: Value =
             serde_json::from_str(&read(&c, input.as_object().unwrap(), &Default::default()).unwrap()).unwrap();
         assert_eq!((&rows["range"][0]["role"], &rows["range"][1]["role"]), (&json!("background"), &json!("user")));
-        // Nor do the user's words that a summary carries hold it.
+        // A summary carries it too, and not as the user's words.
         let words = crate::compaction::user_words(c.messages());
-        assert!(words.contains("User message 2: ") && !words.contains("User message 1: "), "{words}");
+        assert!(words.contains("User message 2: ") && words.contains("Background work 1: "), "{words}");
     }
 
     #[test]

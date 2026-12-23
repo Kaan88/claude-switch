@@ -373,6 +373,35 @@ fn a_writer_that_fails_or_is_not_there_is_not_tried_again() {
     }
 }
 
+/// An answer without a usable field is asked for once more, and then no more: neither after further
+/// growth, nor from the writer that would come next, whose part would hide the failure.
+#[test]
+fn a_background_writer_whose_answers_are_unusable_is_not_paid_again() {
+    let unknown = json!({"goal": "unknown", "stands": "unknown"}).to_string();
+    for answer in ["I looked at the work and it seems fine.", "{\"goal\":", &unknown] {
+        let (first, second) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (asked, next, answer) = (first.clone(), second.clone(), answer.to_owned());
+        let write =
+            move |data: &claude_switch_agent::compaction::Evidence, _: Result<&Config, &str>, _: &dyn Fn() -> bool| {
+                let written = data.make("", PART_CHARS, |_| {
+                    asked.fetch_add(1, SeqCst);
+                    Ok(answer.clone())
+                });
+                // As the tab does with two outside writers.
+                match written {
+                    Err(e) if data.check_request().is_err() => Err(e),
+                    Err(_) => data.make("", PART_CHARS, |_| {
+                        next.fetch_add(1, SeqCst);
+                        Ok(json!({"goal": "kept"}).to_string())
+                    }),
+                    written => written,
+                }
+            };
+        turns(3, Policy::new(HardPoint::Claude, Arc::new(write)).in_background());
+        assert_eq!((first.load(SeqCst), second.load(SeqCst)), (2, 0));
+    }
+}
+
 #[test]
 fn a_writer_that_failed_gives_way_to_the_one_other_settings_name() {
     let (settings, tried) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(Vec::new())));

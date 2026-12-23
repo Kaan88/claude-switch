@@ -33,8 +33,9 @@ picture is refused when the selected model does not support pictures. Other fiel
 
 - A line that comes while a turn runs **steers** it: the model reads it between two steps. One that
   comes too late for that starts the next turn. When the turn fails, the lines that wait behind it are
-  not sent, nor are those the job had already read from stdin: its result counts them in `unsent_user_messages`
-  and names them in `unsent_user_message_uuids`, and each can be sent again with the same UUID.
+  not sent, nor are those the job had already read from stdin, also when no other waits. Only after the limit of
+  model calls, or an internal fault that ended just that turn, are they sent. The failed turn's result counts
+  what was not sent in `unsent_user_messages` and names it in `unsent_user_message_uuids`, and each can be sent again with the same UUID.
 - After a turn the job waits for the next line. Once **stdin has closed** and the turn is over, it
   ends.
 - A line that is not a user message ends the job with an error (exit code 2), also in the middle of a
@@ -189,7 +190,8 @@ After a turn that failed or met a limit the job does not go on by itself. With s
 that turn's exit code, and its commands end with it. With stdin open it waits for the next prompt, and the
 model is told of the ended commands after that prompt's turn. As the job waits for none of them,
 `background_tasks_changed` says before such a result that there are none; the next turn names those that still run.
-A resumed job gives no command the ID of an earlier one. The
+A resumed job gives no command the ID of an earlier one, one that a subagent started and the model was told of
+included. A summary of the conversation keeps what the model was told of a command, as background work. The
 window's waking (`docs/NATIVE-AGENT.md`, "Background work") is off here: a command that reaches its
 time limit is ended, and an MCP call is given up after 10 minutes.
 

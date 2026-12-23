@@ -546,6 +546,17 @@ pub(crate) struct Submission {
     id: String,
     pub(crate) prompt: Prompt,
     pub(crate) pastes: Vec<std::ops::Range<usize>>,
+    /// The work that a notice of the running program tells of ([`Session::send_notice`]).
+    tells: Vec<String>,
+}
+
+/// When a message may be given to the session.
+#[derive(Clone, Copy, PartialEq)]
+enum When {
+    Always,
+    Idle,
+    /// No turn has ended that [`Session::drain`] has not told of yet.
+    EndsRead,
 }
 
 impl Submission {
@@ -554,6 +565,9 @@ impl Submission {
         message.id = Some(self.id.clone());
         if self.own {
             message.metadata.set_operation_note("background", "own", serde_json::json!(true));
+        }
+        if !self.tells.is_empty() {
+            crate::news::mark_told(&mut message, &self.tells);
         }
         if !self.pastes.is_empty() {
             let text_len = message
@@ -2568,9 +2582,22 @@ impl Session {
     }
 
     /// What the program itself tells the model, not the user: it starts a turn and leaves the
-    /// count of model calls since the user wrote as it is.
-    pub fn send_notice(&self, notice: impl Into<Prompt>) -> String {
-        self.send_handover(notice.into())
+    /// count of model calls since the user wrote as it is. `tells` are the IDs of the background
+    /// work it is about, which are not given out again.
+    pub fn send_notice(&self, notice: impl Into<Prompt>, tells: Vec<String>) -> String {
+        let id = format!("msg_{}", uuid::Uuid::new_v4());
+        self.sent(Submission { own: false, id: id.clone(), prompt: notice.into(), pastes: Vec::new(), tells });
+        id
+    }
+
+    /// [`Self::send_with_id`], but not past the end of a turn that [`Self::drain`] has not told of:
+    /// `None` then, and nothing was sent. That turn can have given back messages that come first.
+    pub fn send_after_ends(&self, id: String, prompt: impl Into<Prompt>) -> Option<bool> {
+        let own = self.inner.caller == Caller::Parent;
+        self.sent_when(
+            Submission { own, id, prompt: prompt.into(), pastes: Vec::new(), tells: Vec::new() },
+            When::EndsRead,
+        )
     }
 
     /// Submit with a caller's id. Returns false if the prompt was already recorded.
@@ -2580,26 +2607,31 @@ impl Session {
             id,
             prompt: prompt.into(),
             pastes: Vec::new(),
+            tells: Vec::new(),
         })
     }
 
     /// A handover's first message with a caller's id. Returns false if it was already recorded.
     pub fn send_handover_with_id(&self, id: String, prompt: impl Into<Prompt>) -> bool {
-        self.sent(Submission { own: false, id, prompt: prompt.into(), pastes: Vec::new() })
+        self.sent(Submission { own: false, id, prompt: prompt.into(), pastes: Vec::new(), tells: Vec::new() })
     }
 
     /// `send_with_id` and `send_handover_with_id`: what could not be given to the session comes
     /// back unsent, and the turn says why.
     fn sent(&self, submission: Submission) -> bool {
+        self.sent_when(submission, When::Always).unwrap_or_default()
+    }
+
+    fn sent_when(&self, submission: Submission, when: When) -> Option<bool> {
         let unsent = event::Unsent { id: submission.id.clone(), text: submission.prompt.text.clone() };
-        match self.submit(submission, None) {
+        match self.submit_inner(submission, None, when) {
             Ok(accepted) => accepted,
             Err(error) => {
                 self.inner.events.push([
                     Event::Unsent(vec![unsent]),
                     Event::Idle(End::Failed { kind: event::Failure::Other, message: error.to_string() }),
                 ]);
-                true
+                Some(true)
             }
         }
     }
@@ -2631,7 +2663,13 @@ impl Session {
         confirmed: Option<&UndoBoundary>,
     ) -> Result<bool, ActionError> {
         self.submit(
-            Submission { own: self.inner.caller == Caller::Parent, id, prompt: prompt.into(), pastes },
+            Submission {
+                own: self.inner.caller == Caller::Parent,
+                id,
+                prompt: prompt.into(),
+                pastes,
+                tells: Vec::new(),
+            },
             confirmed,
         )
     }
@@ -2655,7 +2693,7 @@ impl Session {
         pastes: Vec<std::ops::Range<usize>>,
         confirmed: Option<&UndoBoundary>,
     ) -> Result<bool, ActionError> {
-        self.submit(Submission { own: false, id, prompt: prompt.into(), pastes }, confirmed)
+        self.submit(Submission { own: false, id, prompt: prompt.into(), pastes, tells: Vec::new() }, confirmed)
     }
 
     /// Whether this prompt id was recorded, even if its turn failed or was undone.
@@ -2667,7 +2705,8 @@ impl Session {
         let id = format!("msg_{}", uuid::Uuid::new_v4());
         let mut prompt = prompt.into();
         prompt.text = self.mask_text(&prompt.text);
-        self.submit_inner(Submission { id, prompt, own: false, pastes: Vec::new() }, None, true).unwrap_or(false)
+        let submission = Submission { id, prompt, own: false, pastes: Vec::new(), tells: Vec::new() };
+        self.submit_inner(submission, None, When::Idle).is_ok_and(Option::unwrap_or_default)
     }
 
     pub(crate) fn used_keys(&self) -> crate::redact::Redactor {
@@ -2710,15 +2749,15 @@ impl Session {
     }
 
     fn submit(&self, submission: Submission, confirmed: Option<&UndoBoundary>) -> Result<bool, ActionError> {
-        self.submit_inner(submission, confirmed, false)
+        self.submit_inner(submission, confirmed, When::Always).map(Option::unwrap_or_default)
     }
 
     fn submit_inner(
         &self,
         submission: Submission,
         confirmed: Option<&UndoBoundary>,
-        idle_only: bool,
-    ) -> Result<bool, ActionError> {
+        when: When,
+    ) -> Result<Option<bool>, ActionError> {
         let action = self.action_state();
         if matches!(&action, Err(ActionError::Writer(_)))
             && let Some(file) = &self.inner.file
@@ -2727,12 +2766,20 @@ impl Session {
         }
         // Check after any takeover reload, including when it found changes that need review.
         if self.has_submission(&submission.id) {
-            return Ok(false);
+            return Ok(Some(false));
         }
         let (mut state, _) = action?;
-        if state.closed || state.selection_invalid || (idle_only && (state.running || !self.inner.may_continue(&state)))
+        // A turn's end is queued with the state held.
+        if when == When::EndsRead
+            && self.inner.events.queue.lock().unwrap().events.iter().any(|e| matches!(e, Event::Idle(_)))
         {
-            return Ok(false);
+            return Ok(None);
+        }
+        if state.closed
+            || state.selection_invalid
+            || (when == When::Idle && (state.running || !self.inner.may_continue(&state)))
+        {
+            return Ok(Some(false));
         }
         match (self.staged().as_ref(), confirmed) {
             (None, None) => {}
@@ -2751,7 +2798,7 @@ impl Session {
         }
         if state.running {
             state.queue.push_back(submission);
-            return Ok(true);
+            return Ok(Some(true));
         }
         let unanswered = !std::mem::take(&mut state.asking).is_empty();
         state.answered = false;
@@ -2767,7 +2814,7 @@ impl Session {
                 inner.run(cancel).await
             }
         });
-        Ok(true)
+        Ok(Some(true))
     }
 
     /// Answers a call that asked. An answer for a call that is not waiting is ignored. When the
@@ -4185,12 +4232,10 @@ impl Inner {
                 // Messages the turn took and could not save: they come back, and the ones behind
                 // them too, so that none overtakes another. After Stop and after a failure the
                 // waiting ones come back as well: they would go into the same failure one by one.
-                // Neither a limit of calls, as the user's next message starts the count over, nor a
-                // fault inside Switch, which ended that one turn, is a failure they would meet too.
                 let mut unsent: Vec<_> = self.events.steering.lock().unwrap().drain(..).collect();
                 if !unsent.is_empty()
                     || cancel.is_cancelled()
-                    || matches!(&end, End::Failed { message, .. } if !message.starts_with(panics::TURN))
+                    || end.gives_back()
                     || state.selection_invalid
                     || self.store.has_unsaved_results()
                 {

@@ -895,6 +895,71 @@ fn a_resumed_job_does_not_use_the_id_of_an_earlier_command_again() {
     assert!(told.contains("The background command bash_2 "), "{told}");
 }
 
+/// The same for a command of a subagent: only the notice of its end names it here.
+#[test]
+fn a_resumed_job_does_not_use_the_id_of_a_subagents_command_again() {
+    let place = Place::new("resumed-child");
+    let echo = |id: &str| {
+        let command = format!("echo {id}-word");
+        calls(&[Call(id, "Bash", json!({"command": command, "run_in_background": true}))])
+    };
+    let allowed = ["--allowedTools", "Bash(echo:*)"];
+    let task = Call("t1", "Task", json!({"description": "Look", "prompt": "Look around"}));
+    let model = FakeModel::start(vec![calls(&[task]), echo("child"), says("Looked."), says("Read."), says("Done.")]);
+    let first = run(&place, &model, &allowed, "go");
+    assert_eq!(first.code, Some(0), "{}", first.stderr);
+    let told = model.model_requests().last().unwrap().json()["messages"].to_string();
+    assert!(told.contains("The background command bash_1 "), "{told}");
+    let id = first.last()["session_id"].as_str().unwrap().to_owned();
+
+    let model = FakeModel::start(vec![echo("second"), says("It runs."), says("Done.")]);
+    let mut job = place.start(&model, &[&allowed[..], &["--resume", &id]].concat());
+    job.prompt("again", "go on");
+    job.close();
+    let end = job.end();
+    let results = end.blocks("tool_result");
+    let started = results.iter().find(|b| b["tool_use_id"] == "second").unwrap();
+    assert!(started.to_string().contains("with ID: bash_2"), "{started}");
+}
+
+/// The notice of a command's end does not fit, and the conversation is summarized in parts: the
+/// parts and the request after them hold it, as background work.
+#[test]
+fn a_failed_command_is_known_after_a_summary_in_parts() {
+    let place = Place::new("notice-summary");
+    let (command, finish) = held(&place);
+    for script in ["held.sh", "held.ps1"].map(|name| place.work.join(name)).iter().filter(|p| p.exists()) {
+        std::fs::write(script, std::fs::read_to_string(script).unwrap() + "exit 3\n").unwrap();
+    }
+    let start = Call("t1", "Bash", json!({"command": command, "run_in_background": true}));
+    let long = || fake::error(true, 400, "invalid_request_error", "prompt is too long: input exceeds limit");
+    let used = fake::Tokens { input: 150_000, ..Default::default() };
+    let model = FakeModel::start(vec![
+        calls(&[start]),
+        fake::anthropic_turn(&["It runs."], &[], used),
+        // The turn, then the summary with the whole history.
+        long(),
+        long(),
+        says(r#"{"goal":"wait for the command"}"#),
+        says("Report."),
+    ]);
+    let mut job = place.start(&model, &["--allowedTools", &format!("Bash({command}:*)"), "--context-window", "272000"]);
+    job.prompt("u1", "go");
+    assert_eq!(job.result()["result"], "It runs.");
+    finish();
+    assert_eq!(job.result()["result"], "Report.");
+    job.close();
+    assert_eq!(job.end().code, Some(0));
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 6);
+    let part = requests[4].json()["messages"].to_string();
+    assert!(part.contains("Conversation excerpt") && part.contains("User: go"), "{part}");
+    assert!(part.contains("Background work: <task-notification>") && !part.contains("User: <task"), "{part}");
+    assert!(part.contains("finished with exit code 3"), "{part}");
+    let next = requests[5].json()["messages"].to_string();
+    assert!(next.contains("wait for the command") && next.contains("finished with exit code 3"), "{next}");
+}
+
 /// With stdin closed nothing can follow a turn that failed: the job ends at once, and with it the
 /// command that still runs.
 #[test]

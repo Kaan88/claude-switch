@@ -373,6 +373,9 @@ impl Handover {
     }
 
     pub fn check_request(&self) -> Result<(), String> {
+        if let Some(why) = self.parts.as_ref().and_then(|parts| parts.unusable.get()) {
+            return Err(why.clone());
+        }
         for check in self.checks.iter().rev() {
             check()?;
         }

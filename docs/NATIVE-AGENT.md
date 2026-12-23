@@ -316,7 +316,7 @@ new prompt can act on that state as soon as the pane receives the event.
 Such a turn may do no more than any other: the same rules and questions apply. Output is passed on as
 data, marked as not coming from you.
 
-Each end reaches the model once. A telling counts only when it is in what the model reads: what a
+Each end reaches the model once, apart from what a summary written in parts repeats of it. A telling counts only when it is in what the model reads: what a
 compaction hides before the model answered, what an undo takes out, what could not be saved, is told
 again. Stop holds back results from work running at that moment until your next message is saved.
 Starting other work, resuming a goal or switching models does not release them. When you close the tab, pick another
@@ -617,7 +617,7 @@ dialog. A summary that starts meanwhile lets the part under way finish, uses it 
 an undo, closing the tab, a model change and a handover end the preparation, and nothing waits for it on the
 window's thread. A part is used only for the exact text it was written from; an undo also drops what is being
 written, and removes the saved parts once it is final if one was saved since the undone message. A writer that
-fails, or that cannot be started, is not tried again until the handover settings change or the tab is opened
+fails, cannot be started, or twice gives a part without a usable field, is not tried again until the handover settings change or the tab is opened
 again. One that was ended or found the saved parts in use tries again in the next turn. A summary waits for the
 saved parts for up to three minutes, and Stop, closing and a cancel end that wait.
 Stop also clears any compaction waiting for the end of this turn.

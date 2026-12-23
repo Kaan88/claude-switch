@@ -30,6 +30,8 @@ const COMMAND_OUTPUT: usize = 4_000;
 const CALL_OUTPUT: usize = 30_000;
 /// The message's note in its metadata, with what the window shows and the IDs told.
 const NOTE: &str = "background";
+/// In [`NOTE`]: the work the running program told of itself ([`mark_told`]).
+const TELLS: &str = "tells";
 /// How `Shells::answer_of` starts the answer it gives for a job the background waited for.
 pub(crate) const ALREADY: &str = "The background already waited for this: ";
 
@@ -292,9 +294,24 @@ pub(crate) fn is_news(message: &Message) -> bool {
 /// ([`crate::Session::send_notice`]): in either case not the user's words.
 pub(crate) fn tells_of_work(message: &Message) -> bool {
     is_news(message)
+        || note(message, TELLS).is_some()
         || message.role == Role::User
             && !own(message)
             && message.as_concat_text().trim_start().starts_with("<task-notification>")
+}
+
+/// Marks `message` as the running program's own word of the work `ids`, which nothing tells again.
+pub(crate) fn mark_told(message: &mut Message, ids: &[String]) {
+    message.metadata.set_operation_note(NOTE, TELLS, json!(ids));
+}
+
+/// Where in `messages` the notices begin that no answer followed. A summary hides them, and a
+/// session that wakes tells them again after it ([`scan_kept`]): the only ones it can leave out.
+pub(crate) fn unanswered(messages: &[Message]) -> usize {
+    let answer = |m: &Message| {
+        m.role == Role::Assistant && m.is_user_visible() && m.error_kind().is_none() && !m.content.is_empty()
+    };
+    messages.iter().rposition(answer).map_or(0, |at| at + 1)
 }
 
 /// Only saved submissions written by the user lift Stop for existing work.
@@ -465,6 +482,7 @@ pub(crate) fn used_ids(c: &Conversation) -> Vec<String> {
     let mut ids = Vec::new();
     for m in c.messages().iter().filter(|m| !crate::history::inherited(m)) {
         ids.extend(note(m, "ids").unwrap_or_default());
+        ids.extend(note(m, TELLS).unwrap_or_default());
         let reads = m.metadata.operation_note(NOTE, "reads").and_then(Value::as_array);
         ids.extend(reads.into_iter().flatten().filter_map(|r| Some(r["id"].as_str()?.to_owned())));
         // The answer that started it.

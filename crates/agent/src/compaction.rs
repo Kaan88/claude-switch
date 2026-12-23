@@ -216,7 +216,8 @@ fn replay_from(before: &[Message], summary: &str) -> usize {
 
 /// Steering belongs with the preceding exchange. Always keep the newest batch. A notice of
 /// background work is never kept: what no answer followed is told again after the summary
-/// (`news::scan`), so the model reads each end once.
+/// (`news::scan`), so the model reads each end once. What the headless program tells is kept as
+/// any message, since nothing tells it again.
 fn tail(before: &[Message], tokens: usize, verbatim: &str, replay: usize, redact: &Redactor) -> Vec<(usize, Message)> {
     let mut messages = before.iter().enumerate().rev().filter(|(_, m)| reconstructible(m));
     let batches = std::iter::from_fn(|| {
@@ -269,7 +270,7 @@ fn tail(before: &[Message], tokens: usize, verbatim: &str, replay: usize, redact
 }
 
 fn reconstructible(m: &Message) -> bool {
-    m.is_user_visible() && m.is_agent_visible() && m.error_kind().is_none() && !crate::news::tells_of_work(m)
+    m.is_user_visible() && m.is_agent_visible() && m.error_kind().is_none() && !crate::news::is_news(m)
 }
 
 #[cfg(test)]
@@ -366,11 +367,15 @@ fn local(before: &[Message], cut: usize, budget: usize, recall: bool, replay: us
     }
     for (i, text) in words {
         let index = i + 1;
-        let _ =
-            writeln!(out, "User message {index}: {}", claude_switch_core::compact::excerpt(&redact.text(&text), cap));
+        let (from, whose) = if crate::news::tells_of_work(&before[i]) {
+            ("Background work", "Notice")
+        } else {
+            ("User message", "User")
+        };
+        let _ = writeln!(out, "{from} {index}: {}", claude_switch_core::compact::excerpt(&redact.text(&text), cap));
         if text.len() > cap {
             let source = if recall { "SessionHistory" } else { "the session transcript" };
-            let _ = writeln!(out, "User text shortened. Full text in {source}, messages {index} through {index}.");
+            let _ = writeln!(out, "{whose} text shortened. Full text in {source}, messages {index} through {index}.");
         }
     }
     if !jobs.is_empty() {

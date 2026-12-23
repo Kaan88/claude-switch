@@ -81,6 +81,30 @@ fn messages_behind_a_failed_turn_come_back_in_order_and_none_is_sent() {
     assert!(!model.model_requests()[1].json().to_string().contains("third"));
 }
 
+/// A message that is given between the end of a turn and the word of it would overtake the ones that
+/// this turn gives back.
+#[test]
+fn a_message_does_not_pass_the_end_of_a_turn_that_was_not_told_of() {
+    let (release, gate) = mpsc::channel();
+    let model = FakeModel::start(vec![Reply::Gate(gate, Box::new(refused())), says("Good.")]);
+    let tab = open(&model, |_| ());
+    tab.s.send("first");
+    assert_eq!(tab.s.send_after_ends("u2".into(), "second"), Some(true));
+    release.send(()).unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    while tab.s.is_running() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(tab.s.send_after_ends("u3".into(), "third"), None);
+    assert!(!tab.s.is_running());
+    assert_eq!(back(&tab.rest()), [["u2"]]);
+    assert_eq!(tab.s.send_after_ends("u3".into(), "third"), Some(true));
+    assert_eq!(ends(&tab.rest()), [&End::Done]);
+    assert_eq!(tab.s.send_after_ends("u3".into(), "third"), Some(false), "it was recorded");
+    assert_eq!(model.model_requests().len(), 2);
+}
+
 #[test]
 fn an_error_that_passes_holds_no_message() {
     let (release, gate) = mpsc::channel();

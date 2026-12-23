@@ -9,6 +9,8 @@ pub(super) struct Options {
     pub background: bool,
     clean: Box<dyn Fn(&str) -> String + Send + Sync>,
     keep: Box<dyn Fn() -> bool + Send + Sync>,
+    /// Why the background asks no writer any more ([`Handover::check_request`]).
+    pub unusable: std::sync::OnceLock<String>,
 }
 
 /// Why a summary could not use the session's parts: another writer has them.
@@ -36,7 +38,8 @@ impl Handover {
             | super::Work::Failure(text)) = work;
             *text = clean(text);
         }
-        self.parts = Some(Options { background, clean: Box::new(clean), keep: Box::new(|| true) });
+        self.parts =
+            Some(Options { background, clean: Box::new(clean), keep: Box::new(|| true), unusable: Default::default() });
         self
     }
 
@@ -125,6 +128,13 @@ impl<'a> Cache<'a> {
         // Unknown fields are legal intermediate answers, but cannot
         // satisfy a final merge. Leave them retryable.
         if !fields.iter().any(|field| says_something(field)) {
+            if options.background {
+                // The writer has failed: what it writes would be paid again after each stretch of
+                // the conversation. Another writer does not take over, or this one is asked first
+                // the next time too.
+                let why = format!("{name} returned no readable handover fields after two attempts.");
+                return Err(options.unusable.get_or_init(|| why).clone());
+            }
             return Ok(fields);
         }
         if !(options.keep)() {

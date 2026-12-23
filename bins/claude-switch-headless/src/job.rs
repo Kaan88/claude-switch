@@ -274,14 +274,9 @@ impl<'a> Job<'a> {
                 Ok(Msg::Line(line)) if line.trim().is_empty() => self.inbox.line_done(),
                 Ok(Msg::Line(line)) => match input::message(&line) {
                     Ok(m) if m.prompt.pictures.is_empty() || self.session.supports_images() => {
-                        // What happened before the message came is told first. A turn that failed
-                        // meanwhile gives it back with the ones before it.
                         self.prompted = true;
                         self.in_hand = Some(m);
-                        self.events();
-                        if let Some(m) = self.in_hand.take() {
-                            self.send(m.prompt, Sent { uuid: m.uuid, line: true });
-                        }
+                        self.hand_over();
                     }
                     Ok(_) => return self.stop(Stop::input("The selected model does not support pictures.")),
                     Err(why) => return self.stop(Stop::input(why)),
@@ -305,6 +300,19 @@ impl<'a> Job<'a> {
         }
     }
 
+    /// Sends the prompt in hand. What happened before it came is told first, also what happens
+    /// until the session has it: a turn that failed gives it back with the ones before it.
+    fn hand_over(&mut self) {
+        loop {
+            self.events();
+            let Some(m) = self.in_hand.take() else { return };
+            if self.send(m.prompt.clone(), Sent { uuid: m.uuid.clone(), line: true }) {
+                return;
+            }
+            self.in_hand = Some(m);
+        }
+    }
+
     /// No turn runs and none is about to.
     fn at_rest(&self) -> bool {
         self.turn.is_none() && self.sent.is_empty()
@@ -321,7 +329,7 @@ impl<'a> Job<'a> {
         if self.failed {
             return self.closed.then_some(self.last.unwrap_or(exit::FAILED));
         }
-        let mut ended = Vec::new();
+        let (mut ended, mut ids) = (Vec::new(), Vec::new());
         for s in self.session.shells() {
             if let Some((how, _)) = &s.ended
                 && self.told.insert(s.id.clone())
@@ -337,6 +345,7 @@ impl<'a> Job<'a> {
                     Ending::Failed(why) => format!("could not be waited for: {why}"),
                 };
                 ended.push(format!("The background command {} ({}) {how}.", s.id, s.title));
+                ids.push(s.id);
             }
         }
         if !ended.is_empty() {
@@ -347,7 +356,7 @@ impl<'a> Job<'a> {
                 ended.join("\n")
             );
             // Not the user's words: the calls since the last prompt still count (`--max-turns`).
-            self.sent.insert(self.session.send_notice(text), Sent { uuid: None, line: false });
+            self.sent.insert(self.session.send_notice(text, ids), Sent { uuid: None, line: false });
             return None;
         }
         if !self.running_shells.is_empty() {
@@ -358,19 +367,20 @@ impl<'a> Job<'a> {
         self.closed.then_some(self.last.unwrap_or(exit::OK))
     }
 
-    fn send(&mut self, prompt: claude_switch_agent::Prompt, sent: Sent) {
+    /// `false` when a turn has ended meanwhile, and nothing was sent: its events come first.
+    fn send(&mut self, prompt: claude_switch_agent::Prompt, sent: Sent) -> bool {
         self.waiting = None;
-        let Some(id) = sent.uuid.clone() else {
-            self.sent.insert(self.session.send(prompt), sent);
-            return;
-        };
+        let id = sent.uuid.clone().unwrap_or_else(|| format!("msg_{}", uuid::Uuid::new_v4()));
         if self.sent.contains_key(&id) {
             self.reject_duplicate(&id, "is still waiting", &sent);
-        } else if self.session.send_with_id(id.clone(), prompt) {
-            self.sent.insert(id, sent);
-        } else {
-            self.reject_duplicate(&id, "was already recorded", &sent);
+            return true;
         }
+        match self.session.send_after_ends(id.clone(), prompt) {
+            None => return false,
+            Some(true) => _ = self.sent.insert(id, sent),
+            Some(false) => self.reject_duplicate(&id, "was already recorded", &sent),
+        }
+        true
     }
 
     fn reject_duplicate(&mut self, id: &str, reason: &str, sent: &Sent) {
@@ -515,6 +525,7 @@ impl<'a> Job<'a> {
                 self.flush();
                 // A background command's start or end that came with the turn's last step.
                 self.shells();
+                let gives_back = end.gives_back();
                 let (stop, text) = match end {
                     End::Done => (None, None),
                     End::TurnLimit => {
@@ -526,7 +537,9 @@ impl<'a> Job<'a> {
                     End::Failed { kind, message } => (Some(failed(kind, message)), None),
                 };
                 if stop.is_some() {
-                    self.give_back_read();
+                    if gives_back || !self.turn().unsent.is_empty() {
+                        self.give_back_read();
+                    }
                     if self.sent.is_empty() {
                         // The job waits for no command after this. The next turn names them again.
                         self.no_tasks();
@@ -571,12 +584,9 @@ impl<'a> Job<'a> {
         }
     }
 
-    /// The lines already read when a turn failed go back with the prompts before them that the
-    /// session gave back: none may overtake those.
+    /// The lines already read when a turn failed go back, after the prompts that the session gave
+    /// back: they were written before anybody could know of the failure, and none may overtake those.
     fn give_back_read(&mut self) {
-        if self.turn().unsent.is_empty() {
-            return;
-        }
         let in_hand = self.in_hand.take().map(|m| m.uuid);
         let mut uuids: Vec<_> = in_hand.into_iter().collect();
         let mut lines = self.inbox.read_so_far().into_iter();
@@ -951,6 +961,74 @@ mod tests {
             });
             more.join().unwrap();
         }
+    }
+
+    /// A prompt that was read before the turn failed goes back also when the session had none
+    /// waiting. The limit of calls and a fault inside Switch still let it follow.
+    #[test]
+    fn a_prompt_already_read_goes_back_when_no_other_waits() {
+        let fault = "The turn ended because of an internal fault in Switch. The conversation is saved.";
+        let failed = |message: &str| End::Failed { kind: Failure::Other, message: message.into() };
+        for (end, back) in [(failed("no"), true), (failed(fault), false), (End::TurnLimit, false)] {
+            let (mail, inbox) = inbox();
+            let line = |id: &str| {
+                json!({"type": "user", "uuid": id, "message": {"role": "user", "content": "go"}}).to_string()
+            };
+            mail.line(line("u3"));
+            with_inbox(&inbox, "http://127.0.0.1:1", |mut job, read| {
+                pending(&mut job, "first", "u1");
+                job.event(Event::Taken("first".into()));
+                job.in_hand = Some(input::message(&line("u2")).unwrap());
+                job.event(Event::Idle(end.clone()));
+                let result = read().into_iter().find(|e| e["type"] == "result").unwrap();
+                assert_eq!(result["is_error"], true);
+                if back {
+                    assert_eq!(result["unsent_user_message_uuids"], json!(["u2", "u3"]));
+                    // Nothing is left to run: with stdin closed the job ends with that failure.
+                    (job.prompted, job.closed) = (true, true);
+                    assert!(job.in_hand.is_none() && job.at_rest());
+                    assert_eq!(job.rest(), Some(exit::FAILED));
+                } else {
+                    assert!(result.get("unsent_user_messages").is_none());
+                    assert!(job.in_hand.is_some());
+                    assert!(matches!(job.inbox.next(Some(Instant::now())), Ok(Msg::Line(_))));
+                }
+            });
+        }
+    }
+
+    /// The turn ends after its events were read and before the next prompt is sent.
+    #[test]
+    fn a_prompt_does_not_overtake_those_of_a_turn_that_just_failed() {
+        use claude_switch_agent::fake::{self, FakeModel, Reply};
+
+        let (release, gate) = std::sync::mpsc::channel();
+        let refused = fake::error(true, 401, "authentication_error", "invalid key");
+        let good = fake::anthropic_turn(&["Good."], &[], Default::default());
+        let model = FakeModel::start(vec![Reply::Gate(gate, Box::new(refused)), good]);
+        with_job_at(&model.url, |mut job, read| {
+            for id in ["u1", "u2"] {
+                assert!(job.send(id.into(), Sent { uuid: Some(id.into()), line: false }));
+            }
+            job.events();
+            release.send(()).unwrap();
+            let until = Instant::now() + Duration::from_secs(20);
+            while job.session.is_running() {
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!job.send("u3".into(), Sent { uuid: Some("u3".into()), line: false }));
+            assert!(!job.session.is_running(), "it began a turn of its own");
+            // The first was taken.
+            job.sent.get_mut("u2").unwrap().line = true;
+            job.in_hand = Some(input::Message { uuid: Some("u3".into()), prompt: "u3".into() });
+            job.hand_over();
+            let result = read().into_iter().find(|e| e["type"] == "result").unwrap();
+            assert_eq!(result["user_message_uuids"], json!(["u1"]));
+            assert_eq!(result["unsent_user_message_uuids"], json!(["u2", "u3"]));
+            assert!(job.at_rest());
+        });
+        assert_eq!(model.model_requests().len(), 1);
     }
 
     #[test]

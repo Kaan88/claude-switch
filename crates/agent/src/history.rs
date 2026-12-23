@@ -1691,7 +1691,7 @@ fn format_record(
             record["nativeEndpointId"] = json!(id);
         }
     }
-    if crate::news::is_news(message) {
+    if crate::news::tells_of_work(message) {
         // As Claude Code marks one: Switch's readers do not take it for the user's words.
         record["origin"] = json!({"kind": "task-notification"});
     }
