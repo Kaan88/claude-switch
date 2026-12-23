@@ -67,7 +67,7 @@ pub struct Shells {
     pub(crate) sealed: Mutex<bool>,
     /// True once a real close has started; late registrations are refused and ended.
     closing: AtomicBool,
-    /// Incremented under `sealed` on each `pause_running()` snapshot: any work spawned before a
+    /// Incremented under `list` on each `pause_running()` snapshot: any work spawned before a
     /// Stop whose `register()` lands after `pause_running()` inherits the pause watermark, while
     /// new work started by a later automatic round (e.g. a resumed goal) does not.
     stop_epoch: AtomicU64,
@@ -84,7 +84,13 @@ pub struct Shells {
     /// Tests: a new command's leftover processes outlive the drain.
     #[cfg(test)]
     outlived: Mutex<bool>,
+    /// Tests: runs for each command while a Stop marks it.
+    #[cfg(test)]
+    pub(crate) pausing: Mutex<Option<Pausing>>,
 }
+
+#[cfg(test)]
+type Pausing = Box<dyn Fn(&Arc<Background>) + Send>;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Delivery {
@@ -1495,19 +1501,37 @@ impl Shells {
     }
 
     /// A new automatic round may start new work. Only an actual, saved
-    /// submission releases the executions in this snapshot.
-    pub(crate) fn pause_running(&self) {
+    /// submission releases the executions in this snapshot. Only in memory, so that Stop does not
+    /// wait for a disk: [`Self::save_paused`] saves what it returns.
+    pub(crate) fn pause_running(&self) -> Vec<Arc<Background>> {
+        let list = self.list.held();
+        let resume_at = self.users() + 1;
+        self.stop_epoch.fetch_add(1, Ordering::AcqRel);
+        let mark = |b: &&Arc<Background>| {
+            // Held over both: a command that ends now has ended before Stop, or saves its end with
+            // the mark.
+            let end = b.end.held();
+            if end.is_some() {
+                return false;
+            }
+            #[cfg(test)]
+            if let Some(run) = self.pausing.held().as_ref() {
+                run(b);
+            }
+            b.resume_at.swap(resume_at, Ordering::AcqRel) != resume_at || b.capture.is_some()
+        };
+        list.iter().filter(mark).cloned().collect()
+    }
+
+    /// Saves the work a Stop paused. What ended since saved its own end, and a sealed ledger was
+    /// saved by what sealed it.
+    pub(crate) fn save_paused(&self, paused: &[Arc<Background>]) {
         let gate = self.sealed.held();
         if *gate {
             return;
         }
-        let resume_at = self.users() + 1;
-        self.stop_epoch.fetch_add(1, Ordering::AcqRel);
-        let running: Vec<_> = self.list.held().iter().filter(|b| b.ending().is_none()).cloned().collect();
-        for b in running {
-            if b.resume_at.swap(resume_at, Ordering::AcqRel) != resume_at || b.capture.is_some() {
-                self.save_work(&b, true);
-            }
+        for b in paused.iter().filter(|b| b.ending().is_none()) {
+            self.save_work(b, true);
         }
     }
 
@@ -1588,6 +1612,18 @@ impl Shells {
             .held()
             .iter()
             .filter(|b| b.ending().is_none() && !b.is_call() && !matches!(b.work, Work::Agent))
+            .cloned()
+            .collect()
+    }
+
+    /// Running shell commands and background MCP/worker calls owned by this session (not
+    /// subagents), carried across a same-folder same-session model replacement.
+    pub(crate) fn running_same_session(&self) -> Vec<Arc<Background>> {
+        self.list
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|b| b.ending().is_none() && !matches!(b.work, Work::Agent))
             .cloned()
             .collect()
     }
@@ -1831,10 +1867,14 @@ impl Shells {
         if let Some(launch) = launch {
             let _ = shell.launch.set(launch);
         }
-        if self.stop_epoch.load(Ordering::Acquire) != shell.spawn_epoch {
-            shell.resume_at.fetch_max(self.users() + 1, Ordering::AcqRel);
+        {
+            // With the list held, a Stop either finds this work there or is seen here.
+            let mut list = self.list.held();
+            if self.stop_epoch.load(Ordering::Acquire) != shell.spawn_epoch {
+                shell.resume_at.fetch_max(self.users() + 1, Ordering::AcqRel);
+            }
+            list.push(shell.clone());
         }
-        self.list.held().push(shell.clone());
         self.save(shell);
         drop(gate);
         self.notify();
@@ -1934,6 +1974,8 @@ impl Shells {
         if from_child {
             shell.from_child.store(true, Ordering::Release);
         }
+        #[cfg(any(test, feature = "fake"))]
+        run_before_listed(cx.session_id());
         let Some(id) = self.add_with_launch(&shell, None, explicit_launch, gate.cancel) else {
             return Err(if gate.cancel.is_some_and(CancellationToken::is_cancelled) {
                 "The command was stopped.".into()
@@ -2050,7 +2092,8 @@ impl Shells {
     /// lookup. Never start a second request in the gap before it completes.
     pub(crate) fn answer_of(&self, server: &str, input: &Value, request: &str, scan: &mut Scan) -> Option<String> {
         use crate::news::ALREADY;
-        let list = self.list.held();
+        // Not held while output is read from the disk: Stop needs the list.
+        let list = self.list.held().clone();
         let mut answered = Vec::new();
         let mut waiting = Vec::new();
         let mut unknown = Vec::new();
@@ -2223,6 +2266,32 @@ impl Shells {
 impl std::fmt::Debug for Shells {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Shells")
+    }
+}
+
+/// For tests: runs `work` once, between the start of the next background command of session
+/// `session`, or of a subagent of it, and its listing.
+#[cfg(any(test, feature = "fake"))]
+pub fn before_listed(session: &str, work: impl FnOnce() + Send + 'static) {
+    BEFORE_LISTED.held().push((session.to_owned(), Box::new(work)));
+}
+
+#[cfg(any(test, feature = "fake"))]
+type BeforeListed = (String, Box<dyn FnOnce() + Send>);
+
+#[cfg(any(test, feature = "fake"))]
+static BEFORE_LISTED: Mutex<Vec<BeforeListed>> = Mutex::new(Vec::new());
+
+#[cfg(any(test, feature = "fake"))]
+fn run_before_listed(session: &str) {
+    let work = {
+        let mut waiting = BEFORE_LISTED.held();
+        let is_for =
+            |id: &str| session.strip_prefix(id).is_some_and(|rest| rest.is_empty() || rest.starts_with("-agent-"));
+        waiting.iter().position(|(id, _)| is_for(id)).map(|at| waiting.remove(at).1)
+    };
+    if let Some(work) = work {
+        off_runtime(work);
     }
 }
 
@@ -2550,6 +2619,31 @@ mod tests {
         let (text, lost, _, _) = out.page(out.at, KEEP + SLACK, &Redactor::default(), true);
         assert!(text.ends_with("THE END\n") && lost == 0, "{lost}");
         assert_eq!(out.page(0, 1000, &Redactor::default(), true).0.as_bytes(), &line.repeat(16)[..1000]);
+    }
+
+    /// A result read slowly from the disk does not hold up Stop.
+    #[test]
+    fn stop_does_not_wait_for_an_answer_that_is_being_read() {
+        let shells = Arc::new(Shells::default());
+        let b = shells.fixture(true);
+        b.collect(b"REPORT");
+        b.finish(Ending::Exit(0), &Arc::downgrade(&shells));
+        std::thread::scope(|scope| {
+            let reading = b.out.lock().unwrap();
+            let answer = scope.spawn(|| shells.answer_of("w", &json!({"job": "job_1"}), "look", &mut Scan::default()));
+            std::thread::sleep(Duration::from_millis(200));
+            let (done, stopped) = std::sync::mpsc::channel();
+            let stopping = shells.clone();
+            scope.spawn(move || {
+                stopping.pause_running();
+                let _ = done.send(());
+            });
+            let stopped = stopped.recv_timeout(Duration::from_secs(2));
+            assert!(!answer.is_finished());
+            drop(reading);
+            assert!(stopped.is_ok(), "Stop waited for the read");
+            assert!(answer.join().unwrap().unwrap().contains("REPORT"));
+        });
     }
 
     #[test]

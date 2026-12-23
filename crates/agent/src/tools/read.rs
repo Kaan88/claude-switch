@@ -115,6 +115,8 @@ impl Read {
         if !meta.is_file() {
             return Err(format!("{} is not a regular file.", shown(path)));
         }
+        // Taken before the content: a save while it is read must be read again.
+        let stamp = super::Stamp::of(path);
         let read_error = |e| format!("Cannot read {}: {e}", shown(path));
         let mut reader = BufReader::new(std::fs::File::open(path).map_err(read_error)?);
         let prefix = reader.fill_buf().map_err(read_error)?;
@@ -159,7 +161,7 @@ impl Read {
             out.push_str(&row);
             last = total;
         }
-        cx.note_read(path);
+        cx.note_stamp(path, stamp);
         if total == 0 {
             return Ok(vec![ContentBlock::text(format!("{} is empty.", shown(path)))]);
         }

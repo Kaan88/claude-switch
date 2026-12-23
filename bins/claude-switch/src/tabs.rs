@@ -227,6 +227,60 @@ impl OpenCodeWork {
         }
         parts.join(" ")
     }
+
+    pub fn native_close_warning(&self) -> String {
+        let mut parts = Vec::new();
+        match self.unsent {
+            0 => {}
+            1 => parts.push("A message has not been sent yet. Closing its tab discards it.".to_string()),
+            n => parts.push(format!("{n} messages have not been sent yet. Closing their tabs discards them.")),
+        }
+        if self.answers {
+            parts.push("Closing discards unfinished answers or rejection reasons.".into());
+        }
+        match self.drafts {
+            0 => {}
+            1 => parts.push("A native tab holds an unsent draft. Closing its tab discards it.".into()),
+            n => parts.push(format!("{n} native tabs hold unsent drafts. Closing their tabs discards them.")),
+        }
+        parts.join(" ")
+    }
+
+    pub fn native_quit_warning(&self, saved: bool) -> Vec<String> {
+        let mut parts = Vec::new();
+        match (self.unsent, saved) {
+            (0, _) => {}
+            (1, true) => parts.push("A message has not been sent yet. It is kept in the saved tab.".into()),
+            (1, false) => parts.push("A message has not been sent yet. Closing the window discards it.".into()),
+            (m, true) => parts.push(format!("{m} messages have not been sent yet. They are kept in the saved tabs.")),
+            (m, false) => parts.push(format!("{m} messages have not been sent yet. Closing the window discards them.")),
+        }
+        if self.answers {
+            parts.push("Closing the window discards unfinished answers or rejection reasons.".into());
+        }
+        match self.drafts {
+            0 => {}
+            1 => parts.push("A native tab holds an unsent draft. Closing the window discards it.".into()),
+            m => parts.push(format!("{m} native tabs hold unsent drafts. Closing the window discards them.")),
+        }
+        parts
+    }
+
+    pub fn native_restart_summary(&self) -> String {
+        let mut items = Vec::new();
+        match self.unsent {
+            0 => {}
+            1 => items.push("an unsent message"),
+            _ => items.push("unsent messages"),
+        }
+        if self.answers {
+            items.push("unfinished answers or rejection reasons");
+        }
+        if self.drafts > 0 {
+            items.push("an unsent draft");
+        }
+        crate::native_chat_tab::work::join_plain(&items)
+    }
 }
 
 /// Why a tab's mark turns (`Tab::busy`, `activity::Mark`).

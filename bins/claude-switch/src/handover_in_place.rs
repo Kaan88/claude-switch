@@ -147,6 +147,9 @@ pub(crate) struct Seen {
     /// waits with no time limit while its text stays in the box and the original may have gone
     /// on elsewhere meanwhile (verification V2-N1, 2026-12-01).
     pub original: Option<crate::auto_handover::Stamp>,
+    /// Pre-captured content digest of the source transcript prefix read when building the summary,
+    /// carried from the handover dialog so equal-length mutations before deletion are caught.
+    pub source_digest: Option<claude_switch_core::handed_over::SourceDigest>,
     /// True when this job compacts in place (`/compact`, keeping the session ID) instead of
     /// `/clear` + handover note.
     pub compact_in_place: bool,
@@ -213,6 +216,8 @@ pub struct DeleteAfter {
     pub(crate) new: String,
     /// The original's transcript when the handover finished: one that changed since is kept.
     pub(crate) stamp: Option<crate::auto_handover::Stamp>,
+    /// Verified coverage and successor delivery proof, rechecked under the delete lock.
+    pub(crate) proof: Option<crate::delete::HandoverDeleteProof>,
     pub(crate) since: Instant,
 }
 
@@ -1037,7 +1042,7 @@ impl AppState {
         let earlier = self.marks.handed_over_to(&from_session).map(str::to_owned);
         let earlier_coverage = self.marks.handed_over_coverage(&from_session);
         let before = self.marks.continuation_marks(new);
-        let after = self.link_continuation(tab, new, (&from_session, &from_name, &name), false);
+        let (after, _) = self.link_continuation(tab, new, (&from_session, &from_name, &name), false);
         if let Some(job) = self.tabs.get_mut(tab).and_then(|t| t.in_place.as_mut()) {
             if let Some(card) = &mut job.seen.progress {
                 card.advance(Phase::Send, Instant::now());
@@ -1056,16 +1061,16 @@ impl AppState {
         new: &str,
         (from, from_name, name): (&str, &str, &str),
         move_pin: bool,
-    ) -> ContinuationMarks {
+    ) -> (ContinuationMarks, Option<crate::delete::HandoverDeleteProof>) {
         let account = self.tabs.get(tab).and_then(|t| t.account.clone());
         let cwd = self.tabs.get(tab).and_then(|t| t.in_place.as_ref()).map(|j| j.cwd.clone());
         // Where the tab found or awaits it: the session's records may name another folder than
         // the one Claude Code runs in, whose project folder it writes to (owner, 2026-12-07).
         let found = self.tabs.get(tab).and_then(|t| t.pane.as_ref()?.transcript_of(new));
-        let file = found.or_else(|| {
-            account
-                .as_deref()
-                .and_then(|a| claude_switch_core::account(&self.config, a).ok())
+        let file = found.or_else(|| self.by_id.get(new).map(|&i| self.sessions[i].file.clone())).or_else(|| {
+            let acct = account.as_deref().unwrap_or(self.config.current.as_str());
+            claude_switch_core::account(&self.config, acct)
+                .ok()
                 .zip(cwd)
                 .map(|(a, cwd)| crate::view::handover_transcript(&a.cli_dir, &cwd, new))
         });
@@ -1081,16 +1086,34 @@ impl AppState {
             let percent = self.tabs.get(tab).and_then(|t| t.in_place.as_ref()?.seen.progress.as_ref()?.percent);
             self.marks.complete_handover(new, from, percent);
         }
-        let coverage = self.tabs.get(tab).and_then(|t| t.in_place.as_ref()).and_then(|job| {
-            let from_file = job
-                .auto_basis
-                .as_ref()
-                .map(|(f, _)| f.as_path())
-                .or_else(|| self.by_id.get(from).map(|&i| self.sessions[i].file.as_path()))?;
-            let skill_tail = job.seen.original.is_some_and(|s| s.allows_skill_tail());
-            claude_switch_core::handed_over::Coverage::capture(from_file, job.basis, new, skill_tail)
-                .map(|c| c.for_prompt(&job.prompt))
-        });
+        let (coverage, prompt_nonempty) = self
+            .tabs
+            .get(tab)
+            .and_then(|t| t.in_place.as_ref())
+            .map(|job| {
+                let skill_tail = job.seen.original.is_some_and(|s| s.allows_skill_tail());
+                let cov = job
+                    .seen
+                    .source_digest
+                    .as_ref()
+                    .filter(|d| d.covered_bytes == job.basis)
+                    .map(|d| d.bind(new, skill_tail))
+                    .or_else(|| {
+                        if job.seen.source_digest.is_some() {
+                            None
+                        } else {
+                            let from_file = job
+                                .auto_basis
+                                .as_ref()
+                                .map(|(f, _)| f.as_path())
+                                .or_else(|| self.by_id.get(from).map(|&i| self.sessions[i].file.as_path()))?;
+                            claude_switch_core::handed_over::Coverage::capture(from_file, job.basis, new, skill_tail)
+                        }
+                    })
+                    .map(|c| c.for_prompt(&job.prompt));
+                (cov, !job.prompt.is_empty())
+            })
+            .unwrap_or((None, false));
         self.marks.set_handed_over_to(from, new);
         match &coverage {
             Some(cov) => {
@@ -1122,14 +1145,27 @@ impl AppState {
             t.cli_rename = Some(crate::tabs::CliRename::after_handover(new, name));
             t.cli_rename_status = Some("Waiting for the handover's first turn.");
         }
-        installed
+        let proof = if prompt_nonempty
+            && let (Some(coverage), Some(successor_file)) = (coverage, file)
+            && let Some(expected_prompt_digest) = coverage.prompt_digest.clone()
+        {
+            Some(crate::delete::HandoverDeleteProof {
+                coverage,
+                successor_id: new.to_owned(),
+                successor_file,
+                expected_prompt_digest,
+            })
+        } else {
+            None
+        };
+        (installed, proof)
     }
 
     /// The first message was taken: link the new session as the old one's continuation.
     pub(crate) fn in_place_done(&mut self, tab: u64, new: &str) {
         let Some(job) = self.tabs.get(tab).and_then(|t| t.in_place.as_ref()) else { return };
         let (from_session, from_name, name) = (job.from_session.clone(), job.from_name.clone(), job.name.clone());
-        self.link_continuation(tab, new, (&from_session, &from_name, &name), true);
+        let (_, proof) = self.link_continuation(tab, new, (&from_session, &from_name, &name), true);
         let Some(job) = self.tabs.get_mut(tab).and_then(|t| t.in_place.take()) else { return };
         if let Some(t) = self.tabs.get_mut(tab) {
             t.handover_card.take_if(|c| c.source == job.from_session);
@@ -1148,7 +1184,7 @@ impl AppState {
         if job.delete_original {
             // What the summary covered at most: turns past its basis keep the original.
             let covered = job.seen.original.or(Some(crate::auto_handover::Stamp::covered_to(job.basis)));
-            self.delete_after_in_place(tab, (&job.from_session, covered), &job.from_name, new);
+            self.delete_after_in_place(tab, (&job.from_session, covered), &job.from_name, new, proof);
         }
     }
 
@@ -1254,6 +1290,7 @@ impl AppState {
         (old, original): (&str, Option<crate::auto_handover::Stamp>),
         title: &str,
         new: &str,
+        proof: Option<crate::delete::HandoverDeleteProof>,
     ) {
         if old.eq_ignore_ascii_case(new) {
             let why = "the tab does not show that it follows the new session.".into();
@@ -1262,13 +1299,24 @@ impl AppState {
         }
         let current = self.original_stamp(old);
         let stamp = original.or(current);
-        if self.tabs.get(tab).is_some_and(|t| follows(t, new)) {
+        if stamp.is_none() || proof.is_none() {
+            let why = "its transcript could not be verified.".into();
+            self.report_delete(Instant::now(), title, crate::delete::Deleted::Kept(why), Some(AFTER));
+            return;
+        }
+        let delivered = proof.as_ref().is_some_and(|p| {
+            p.successor_file.is_file()
+                && claude_switch_core::handed_over::prompt_delivered(&p.successor_file, &p.expected_prompt_digest)
+        });
+        let ready_now = self.tabs.get(tab).is_some_and(|t| follows(t, new) && (delivered || !t.term.running()));
+        if ready_now {
             let (old, title, new) = (old.to_owned(), title.to_owned(), new.to_owned());
             // The same check as a waiting request's, at once (V2-N1).
-            return self.finish_delete_after(DeleteAfter { old, title, new, stamp, since: Instant::now() }, Ok(()));
+            return self
+                .finish_delete_after(DeleteAfter { old, title, new, stamp, proof, since: Instant::now() }, Ok(()));
         }
         let (old, title, new) = (old.to_owned(), title.to_owned(), new.to_owned());
-        let request = DeleteAfter { old, title, new, stamp, since: Instant::now() };
+        let request = DeleteAfter { old, title, new, stamp, proof, since: Instant::now() };
         match self.tabs.get_mut(tab) {
             Some(t) => t.delete_after = Some(request),
             None => self.finish_delete_after(request, Err("its tab was closed.".into())),
@@ -1304,6 +1352,18 @@ impl AppState {
             let Some(request) = &t.delete_after else { continue };
             let pin = t.pane.as_ref().and_then(|pane| pane.pinned_id());
             let outcome = if follows(t, &request.new) {
+                let waiting_for_delivery = t.term.running()
+                    && now < request.since + DELETE_WAIT
+                    && request.proof.as_ref().is_some_and(|p| {
+                        !p.successor_file.is_file()
+                            || !claude_switch_core::handed_over::prompt_delivered(
+                                &p.successor_file,
+                                &p.expected_prompt_digest,
+                            )
+                    });
+                if waiting_for_delivery {
+                    continue;
+                }
                 Ok(())
             } else if !t.term.running() && !demo {
                 Err("the tab's program ended before it showed the new session.")
@@ -1332,20 +1392,35 @@ impl AppState {
     }
 
     fn finish_delete_after(&mut self, request: DeleteAfter, outcome: Result<(), String>) {
-        let DeleteAfter { old, title, stamp, .. } = request;
+        let DeleteAfter { old, title, stamp, proof, .. } = request;
         let now = Instant::now();
         match outcome {
-            Ok(()) if stamp.is_some_and(|stamp| !self.original_unchanged(&old, stamp)) => {
-                self.report_delete(
-                    now,
-                    &title,
-                    crate::delete::Deleted::Kept("the original changed after the handover.".into()),
-                    Some(AFTER),
-                );
-            }
             Ok(()) => {
+                let (Some(stamp), Some(proof)) = (stamp, proof) else {
+                    self.report_delete(
+                        now,
+                        &title,
+                        crate::delete::Deleted::Kept("its transcript could not be verified.".into()),
+                        Some(AFTER),
+                    );
+                    return;
+                };
+                if !self.original_unchanged(&old, stamp) {
+                    self.report_delete(
+                        now,
+                        &title,
+                        crate::delete::Deleted::Kept("the original changed after the handover.".into()),
+                        Some(AFTER),
+                    );
+                    return;
+                }
                 let canonical = self.by_id.get(&old).and_then(|&i| std::fs::canonicalize(&self.sessions[i].file).ok());
-                let guard = crate::delete::DeleteGuard { canonical, coverage: stamp, ..Default::default() };
+                let guard = crate::delete::DeleteGuard {
+                    canonical,
+                    coverage: Some(stamp),
+                    handover_proof: Some(proof),
+                    ..Default::default()
+                };
                 self.start_delete_guarded(now, &old, title, true, Some(AFTER), guard);
             }
             Err(why) => self.report_delete(now, &title, crate::delete::Deleted::Kept(why), Some(AFTER)),
@@ -1760,5 +1835,234 @@ Keep going.",
         assert_eq!((moved.percent, moved.current), (Some(71), Phase::Fresh));
         assert!(st.sessions.iter().any(|s| s.id == session.id));
         st.tabs.list.clear();
+    }
+
+    /// Phase 2 item 4: same-tab Claude Code handover (`in_place_done` with `delete_original`)
+    /// must verify original content digest and successor prompt delivery before deleting, just
+    /// like the ordinary handover path; unverified or mutated originals are kept with a notice.
+    #[test]
+    fn same_tab_claude_handover_verifies_original_content_and_successor_before_deleting() {
+        use claude_switch_core::delete::FolderBin;
+        use std::sync::Arc;
+
+        const OLD_ID: &str = "aaaaaaaa-1111-4000-8000-000000000001";
+        const NEW_ID: &str = "bbbbbbbb-2222-4000-8000-000000000002";
+        const PROMPT: &str = "## Goal\n\nContinue verified work.";
+
+        let setup = |tag: &str, orig_text: &str, succ_text: Option<&str>, mutate_orig: Option<&str>| {
+            let root = crate::testing::unique(&format!("cs-in-place-verify-{tag}"));
+            let _ = std::fs::remove_dir_all(&root);
+            let roots = claude_switch_core::Roots { home: root.join("home"), appdata: root.join("appdata") };
+            let cwd = root.join("work");
+            std::fs::create_dir_all(&cwd).unwrap();
+            let cli_dir = roots.primary_cli_dir();
+            let orig_file = crate::view::handover_transcript(&cli_dir, &cwd, OLD_ID);
+            let succ_file = crate::view::handover_transcript(&cli_dir, &cwd, NEW_ID);
+            std::fs::create_dir_all(orig_file.parent().unwrap()).unwrap();
+            std::fs::write(&orig_file, orig_text).unwrap();
+            if let Some(s) = succ_text {
+                std::fs::write(&succ_file, s).unwrap();
+            }
+            let basis = orig_text.len() as u64;
+            let cov = claude_switch_core::handed_over::Coverage::capture(&orig_file, basis, NEW_ID, false).unwrap();
+            let source_digest = claude_switch_core::handed_over::SourceDigest {
+                file: cov.file,
+                covered_bytes: cov.covered_bytes,
+                digest: cov.digest,
+            };
+            if let Some(mutated) = mutate_orig {
+                assert_eq!(mutated.len(), orig_text.len(), "equal-length mutation");
+                std::fs::write(&orig_file, mutated).unwrap();
+            }
+            let mut st = AppState::new(crate::source::Source::Real(roots.clone()), None, Default::default());
+            st.config.accounts = vec![claude_switch_core::Account {
+                slug: "main".into(),
+                name: "Main".into(),
+                color: [0; 3],
+                primary: true,
+                cli_dir: cli_dir.clone(),
+                desktop_dir: root.join("desktop"),
+            }];
+            let mut session = crate::demo::scan(&st.config).sessions[0].clone();
+            session.id = OLD_ID.into();
+            session.file = orig_file.clone();
+            session.cwd = cwd.clone();
+            session.title = "Old".into();
+            session.desktop_id = None;
+            session.desktop_account = None;
+            st.sessions = vec![session];
+            st.by_id = [(OLD_ID.to_owned(), 0)].into_iter().collect();
+            st.rebuild_view();
+            let bin = Arc::new(FolderBin::new(root.join("bin"), root.clone()));
+            st.recycle = bin;
+            let new =
+                crate::tabs::NewTab { label: "t".into(), color: [0; 3], session: None, account: Some("main".into()) };
+            let tab = st.tabs.open(new, crate::term::Term::empty((8, 4)));
+            let seen = Seen { source_digest: Some(source_digest), ..Default::default() };
+            {
+                let t = st.tabs.get_mut(tab).unwrap();
+                t.resume_id = Some(NEW_ID.into());
+                t.in_place = Some(InPlace {
+                    from_session: OLD_ID.into(),
+                    from_name: "Old".into(),
+                    name: "Old".into(),
+                    prompt: PROMPT.into(),
+                    saved: root.join("saved.md"),
+                    file_prompt: false,
+                    cwd: cwd.clone(),
+                    basis,
+                    pending_auto: None,
+                    auto_basis: None,
+                    reused: false,
+                    stage: Stage::Prompt,
+                    since: Instant::now(),
+                    delete_original: true,
+                    goal: None,
+                    token: token(),
+                    seen,
+                    linked: None,
+                });
+            }
+            st.in_place_done(tab, NEW_ID);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !st.delete_jobs.is_empty() {
+                st.take_delete_jobs(Instant::now());
+                assert!(Instant::now() < deadline, "delete worker timed out");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            (root, orig_file, st)
+        };
+
+        let orig_line = format!(
+            "{{\"type\":\"user\",\"uuid\":\"u1\",\"sessionId\":\"{OLD_ID}\",\"message\":{{\"role\":\"user\",\"content\":\"AAAA\"}}}}\n"
+        );
+        let mutated_line = format!(
+            "{{\"type\":\"user\",\"uuid\":\"u1\",\"sessionId\":\"{OLD_ID}\",\"message\":{{\"role\":\"user\",\"content\":\"ZZZZ\"}}}}\n"
+        );
+        let good_succ = format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u2",
+                "sessionId": NEW_ID,
+                "message": { "role": "user", "content": PROMPT },
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "a2",
+                "sessionId": NEW_ID,
+                "message": { "role": "assistant", "stop_reason": "end_turn", "content": [{ "type": "text", "text": "Continuing." }] },
+            })
+        );
+        let wrong_succ = format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u2",
+                "sessionId": NEW_ID,
+                "message": { "role": "user", "content": "unrelated prompt" },
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "a2",
+                "sessionId": NEW_ID,
+                "message": { "role": "assistant", "stop_reason": "end_turn", "content": [{ "type": "text", "text": "Continuing." }] },
+            })
+        );
+
+        // 1. Equal-length content mutation of the original transcript must keep the original and say so.
+        let (root1, orig1, st1) = setup("mutated", &orig_line, Some(&good_succ), Some(&mutated_line));
+        assert!(orig1.is_file(), "mutated original must NOT be deleted");
+        let (title1, body1) = st1.info.as_ref().map(|i| (i.title(), i.message())).unwrap_or_default();
+        assert_eq!(title1, "The original session was kept", "{title1}: {body1}");
+        assert!(body1.contains("changed"), "{body1}");
+        let _ = std::fs::remove_dir_all(&root1);
+
+        // 2. Unverified successor prompt delivery must keep the original and say so.
+        let (root2, orig2, st2) = setup("wrong-succ", &orig_line, Some(&wrong_succ), None);
+        assert!(orig2.is_file(), "original with unverified successor prompt must NOT be deleted");
+        let (title2, body2) = st2.info.as_ref().map(|i| (i.title(), i.message())).unwrap_or_default();
+        assert_eq!(title2, "The original session was kept", "{title2}: {body2}");
+        assert!(body2.contains("could not be verified"), "{body2}");
+        let _ = std::fs::remove_dir_all(&root2);
+
+        // 3. Unchanged original with verified delivered prompt in successor deletes the original.
+        let (root3, orig3, st3) = setup("verified", &orig_line, Some(&good_succ), None);
+        assert!(!orig3.is_file(), "verified original should be deleted; info={:?}", st3.info);
+        assert!(st3.info.is_none(), "{:?}", st3.info);
+        let _ = std::fs::remove_dir_all(&root3);
+
+        // 4. B3: after an API error on the continuation prompt, answering a DIFFERENT prompt must
+        // keep the original; an exact retry of the continuation prompt deletes it.
+        let err_then_wrong_succ = format!(
+            "{}\n{}\n{}\n{}\n",
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u2",
+                "sessionId": NEW_ID,
+                "message": { "role": "user", "content": PROMPT },
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "e2",
+                "isApiErrorMessage": true,
+                "sessionId": NEW_ID,
+                "message": { "role": "assistant", "content": [{ "type": "text", "text": "API error" }] },
+            }),
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u3",
+                "sessionId": NEW_ID,
+                "message": { "role": "user", "content": "Different prompt after error" },
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "a3",
+                "sessionId": NEW_ID,
+                "message": { "role": "assistant", "stop_reason": "end_turn", "content": [{ "type": "text", "text": "Done." }] },
+            })
+        );
+        let (root4, orig4, st4) = setup("b3-wrong-after-err", &orig_line, Some(&err_then_wrong_succ), None);
+        assert!(orig4.is_file(), "different prompt answered after API error must NOT delete original");
+        let (title4, body4) = st4.info.as_ref().map(|i| (i.title(), i.message())).unwrap_or_default();
+        assert_eq!(title4, "The original session was kept", "{title4}: {body4}");
+        let _ = std::fs::remove_dir_all(&root4);
+
+        let err_then_exact_retry = format!(
+            "{}\n{}\n{}\n{}\n",
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u2",
+                "sessionId": NEW_ID,
+                "message": { "role": "user", "content": PROMPT },
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "e2",
+                "isApiErrorMessage": true,
+                "sessionId": NEW_ID,
+                "message": { "role": "assistant", "content": [{ "type": "text", "text": "API error" }] },
+            }),
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u3",
+                "sessionId": NEW_ID,
+                "message": { "role": "user", "content": PROMPT },
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "a3",
+                "sessionId": NEW_ID,
+                "message": { "role": "assistant", "stop_reason": "end_turn", "content": [{ "type": "text", "text": "Continuing." }] },
+            })
+        );
+        let (root5, orig5, st5) = setup("b3-exact-retry", &orig_line, Some(&err_then_exact_retry), None);
+        assert!(
+            !orig5.is_file(),
+            "exact continuation retry after API error should delete original; info={:?}",
+            st5.info
+        );
+        assert!(st5.info.is_none(), "{:?}", st5.info);
+        let _ = std::fs::remove_dir_all(&root5);
     }
 }

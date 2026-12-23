@@ -47,7 +47,7 @@ pub use read::Read;
 pub use search::{SearchKind, SearchProvider, WebSearch};
 pub use todo::TodoWrite;
 pub use write::Write;
-pub(crate) use write::write_atomic;
+pub(crate) use write::{write_atomic, write_atomic_if};
 
 /// Output of one call. `Err` is shown to the model as the call's error.
 pub type Output = std::result::Result<String, String>;
@@ -59,7 +59,7 @@ pub struct Context {
     /// Background shells: they end with the session.
     pub shells: Arc<shells::Shells>,
     /// Where Write and Edit keep files as they were, for undo; none in a bare context.
-    undo: Option<Arc<crate::undo::Undo>>,
+    pub(crate) undo: Option<Arc<crate::undo::Undo>>,
     /// The prompt whose turn the tools run in (its message id).
     anchor: Mutex<Option<String>>,
     parent_anchor: Mutex<Option<String>>,
@@ -72,8 +72,6 @@ pub struct Context {
     child: bool,
     pub(crate) bash_approvals: Option<Arc<std::sync::Mutex<crate::bash_approval::Approvals>>>,
     pub(crate) bash_rules: Option<crate::rules::SharedRules>,
-    /// The session's MCP servers and their fingerprints, as the approval step has them.
-    pub(crate) servers: Vec<(String, String)>,
     /// Write and Edit calls a rule let run unasked, by call id: checked again just before they
     /// write, since a link made after the decision could lead out of the folder.
     folder_calls: Arc<Mutex<std::collections::HashSet<String>>>,
@@ -159,7 +157,6 @@ impl Context {
             child: false,
             bash_approvals: None,
             bash_rules: None,
-            servers: Vec::new(),
             folder_calls: Arc::default(),
             approved_reads: Arc::default(),
             private: Vec::new(),
@@ -376,8 +373,15 @@ impl Context {
         self.folder_calls.lock().unwrap().remove(request_id)
     }
 
-    /// The checks of a call just before it is made. They look at the disk.
-    fn recheck(&self, name: &str, input: Option<&JsonObject>, by_rule: bool) -> std::result::Result<(), String> {
+    /// The checks of a call just before it is made. They look at the disk. `servers` is what
+    /// [`Tools::servers_for`] says of it.
+    fn recheck(
+        &self,
+        name: &str,
+        input: Option<&JsonObject>,
+        by_rule: bool,
+        servers: &[(String, String)],
+    ) -> std::result::Result<(), String> {
         // Also a call approved on a card, as one from an older Switch.
         if !self.unattended
             && let Some(why) = self.refuses_own_folder(name, input)
@@ -392,15 +396,20 @@ impl Context {
             // Where the path leads first: its message says more than a changed setting's.
             self.check_write_boundary(true, raw, &self.resolve(raw))?;
         }
-        self.recheck_rule_call(name, input)
+        self.recheck_rule_call(name, input, servers)
     }
 
     /// Whether the rules, as they are now, still let a call run that they allowed before: the tab
     /// may have left Open mode, or a rule may be gone, while the call waited for its turn.
-    fn recheck_rule_call(&self, name: &str, input: Option<&JsonObject>) -> std::result::Result<(), String> {
+    fn recheck_rule_call(
+        &self,
+        name: &str,
+        input: Option<&JsonObject>,
+        servers: &[(String, String)],
+    ) -> std::result::Result<(), String> {
         let Some(rules) = self.bash_rules.as_ref().map(|rules| rules.read().unwrap().clone()) else { return Ok(()) };
         let input = Value::Object(input.cloned().unwrap_or_default());
-        let servers = self.servers.iter().map(|(s, fp)| (s.as_str(), fp.as_str()));
+        let servers = servers.iter().map(|(s, fp)| (s.as_str(), fp.as_str()));
         if rules.allows_call(&self.cwd, name, &input, servers) {
             return Ok(());
         }
@@ -494,11 +503,11 @@ impl Context {
         }
     }
 
-    /// After Write or Edit changed `path`.
-    pub fn after_change(&self, path: &Path) {
+    /// After Write or Edit wrote `written` to `path`.
+    pub fn after_change(&self, path: &Path, written: &[u8]) {
         let anchor = self.anchor.lock().unwrap().clone();
         if let (Some(undo), Some(anchor)) = (&self.undo, anchor) {
-            undo.after_change(&anchor, path);
+            undo.after_change(&anchor, path, written);
         }
     }
 
@@ -508,8 +517,22 @@ impl Context {
     }
 
     pub fn note_read(&self, path: &Path) {
-        if let Some(stamp) = Stamp::of(path) {
+        self.note_stamp(path, Stamp::of(path));
+    }
+
+    pub(crate) fn note_stamp(&self, path: &Path, stamp: Option<Stamp>) {
+        if let Some(stamp) = stamp {
             self.read.lock().unwrap().insert(path.to_path_buf(), stamp);
+        }
+    }
+
+    /// After a tool wrote `written`: the agent knows the file when it still holds that. A save of the
+    /// user's since then must be read first.
+    pub fn note_written(&self, path: &Path, written: &[u8]) {
+        // The stamp first: a save after it changes the stamp, one before it the bytes.
+        let stamp = Stamp::of(path);
+        if std::fs::read(path).is_ok_and(|now| now == written) {
+            self.note_stamp(path, stamp);
         }
     }
 
@@ -578,6 +601,39 @@ pub trait Handler: Send + Sync {
     }
 }
 
+#[derive(Clone)]
+struct ActiveSearch {
+    provider: search::SearchProvider,
+    tool: Tool,
+    handler: Arc<dyn Handler>,
+}
+
+/// Versioned snapshot of the live-reconfigurable tools (MCP servers and WebSearch) offered to the
+/// model for a single inference request.
+#[derive(Clone, Default)]
+struct OfferedSnapshot {
+    version: u64,
+    mcp: Vec<crate::mcp::OfferedServer>,
+    search: Option<ActiveSearch>,
+}
+
+/// Identity of the specific MCP server and tool offered to the model for one tool call.
+/// Used to bind initial approval, rule reconsideration, Always/AlwaysWide grants, and execution
+/// to that exact server definition and generation (B2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpOffer {
+    pub server: String,
+    pub tool: String,
+    pub fingerprint: String,
+    pub generation: u64,
+}
+
+#[derive(Clone)]
+enum BoundCall {
+    Mcp(Option<(crate::mcp::OfferedServer, String)>),
+    Search(Option<ActiveSearch>),
+}
+
 /// The tools as an oi-kit tool provider.
 pub struct Tools {
     pub(crate) cx: Arc<Context>,
@@ -594,6 +650,16 @@ pub struct Tools {
     handlers: Vec<Arc<dyn Handler>>,
     /// Whether Bash is offered, and the variables its commands run without.
     shell: Option<Vec<String>>,
+    /// Live WebSearch provider, updated from Settings on the next request without disturbing the
+    /// tool list when unchanged.
+    search: Mutex<Option<ActiveSearch>>,
+    /// Versioned tool snapshot captured right before each inference request.
+    offered: Mutex<OfferedSnapshot>,
+    /// Monotonic counter of offered snapshots on this tool provider.
+    snapshot_version: std::sync::atomic::AtomicU64,
+    /// Per-call binding recorded at approval time so execution runs on the exact server or search
+    /// provider the model was offered, even if Settings changes while an approval waits.
+    bound_calls: Mutex<std::collections::HashMap<String, BoundCall>>,
     definitions: Vec<Tool>,
 }
 
@@ -620,6 +686,10 @@ impl Tools {
             cx,
             handlers,
             shell,
+            search: Mutex::default(),
+            offered: Mutex::default(),
+            snapshot_version: std::sync::atomic::AtomicU64::new(0),
+            bound_calls: Mutex::default(),
             definitions,
             subagents: None,
             history_redactor: Default::default(),
@@ -709,18 +779,196 @@ impl Tools {
         self
     }
 
+    pub(crate) fn skills(&self) -> &[crate::skills::SkillFile] {
+        &self.skills
+    }
+
+    fn search_allowed(&self) -> bool {
+        self.only.as_ref().is_none_or(|o| o.iter().any(|n| n == search::NAME))
+            && !self.without.iter().any(|n| n == search::NAME)
+    }
+
     /// Adds WebSearch, after WebFetch, when Settings choose a search provider (M5 L9).
-    pub(crate) fn with_search(mut self, provider: Option<search::SearchProvider>) -> Tools {
-        let Some(provider) = provider else { return self };
-        if self.only.as_ref().is_some_and(|o| !o.iter().any(|n| n == search::NAME)) {
-            return self;
-        }
-        let handler = search::WebSearch(provider);
-        let Value::Object(schema) = handler.schema() else { unreachable!() };
-        let at = self.definitions.iter().position(|t| t.name == fetch::NAME).map_or(self.definitions.len(), |i| i + 1);
-        self.definitions.insert(at, Tool::new(search::NAME, handler.description(), Arc::new(schema)));
-        self.handlers.push(Arc::new(handler));
+    pub(crate) fn with_search(self, provider: Option<search::SearchProvider>) -> Tools {
+        self.set_search(provider);
         self
+    }
+
+    /// Updates WebSearch for the next request. Returns `false` when unchanged so the tool list
+    /// stays identical and the prompt cache holds.
+    pub(crate) fn set_search(&self, provider: Option<search::SearchProvider>) -> bool {
+        let provider = provider.filter(|_| self.search_allowed());
+        let mut slot = self.search.lock().unwrap();
+        if slot.as_ref().map(|s| &s.provider) == provider.as_ref() {
+            return false;
+        }
+        *slot = provider.map(|provider| {
+            let handler: Arc<dyn Handler> = Arc::new(search::WebSearch(provider.clone()));
+            let Value::Object(schema) = handler.schema() else { unreachable!("WebSearch schema is an object") };
+            let tool = Tool::new(search::NAME, handler.description(), Arc::new(schema));
+            ActiveSearch { provider, tool, handler }
+        });
+        true
+    }
+
+    fn base_definitions_with(&self, search: Option<&ActiveSearch>) -> Vec<Tool> {
+        let mut all = self.definitions.clone();
+        if self.search_allowed()
+            && let Some(active) = search
+        {
+            let at = all.iter().position(|t| t.name == fetch::NAME).map_or(all.len(), |i| i + 1);
+            all.insert(at, active.tool.clone());
+        }
+        all
+    }
+
+    fn base_definitions(&self) -> Vec<Tool> {
+        let search = self.search.lock().unwrap().clone();
+        self.base_definitions_with(search.as_ref())
+    }
+
+    /// Binds `call_id` to the exact MCP server or WebSearch provider that was offered to the model
+    /// in the inference that produced it, and returns `true` only when the call is an MCP quiet
+    /// tool whose server spec has NOT changed since it was offered.
+    pub(crate) fn bind_and_check_quiet(&self, call_id: &str, call_name: &str) -> bool {
+        let snap = self.offered.lock().unwrap().clone();
+        if call_name == search::NAME {
+            let search = if snap.version > 0 { snap.search } else { self.search.lock().unwrap().clone() };
+            self.bound_calls.lock().unwrap().insert(call_id.to_owned(), BoundCall::Search(search));
+            return false;
+        }
+        if call_name.starts_with(crate::mcp::PREFIX) {
+            let Some(mcp) = &self.mcp else {
+                return false;
+            };
+            let candidates = if snap.version > 0 { snap.mcp } else { mcp.snapshot() };
+            let mut matched = candidates.into_iter().filter_map(|s| s.tool_name(call_name).map(|t| (t.to_owned(), s)));
+            // Require a unique server+tool match: ambiguous wire names (e.g. `team` + `team__db`
+            // both exposing `mcp__team__db__read`) fail closed instead of guessing.
+            let offered = match (matched.next(), matched.next()) {
+                (Some((tool, server)), None) => Some((server, tool)),
+                _ => None,
+            };
+            let quiet =
+                offered.as_ref().is_some_and(|(s, _)| s.is_quiet(call_name) && mcp.is_current(s.generation, &s.spec));
+            self.bound_calls.lock().unwrap().insert(call_id.to_owned(), BoundCall::Mcp(offered));
+            return quiet;
+        }
+        false
+    }
+
+    /// Binds a restored pending MCP permission question strictly to the exact `(server,
+    /// fingerprint)` persisted with the question at ask time. If the record is missing (old
+    /// session) or no configured server matches that exact name and fingerprint, stores
+    /// `BoundCall::Mcp(None)` so approval fails closed and the model asks again.
+    pub(crate) fn bind_restored_mcp(
+        &self,
+        call_id: &str,
+        recorded: Option<&crate::approval::RecordedMcp>,
+    ) -> Option<McpOffer> {
+        let mut map = self.bound_calls.lock().unwrap();
+        let offered = recorded.and_then(|rec| {
+            let mcp = self.mcp.as_ref()?;
+            let server = mcp.match_exact(&rec.server, &rec.fingerprint)?;
+            Some((server, rec.tool.clone()))
+        });
+        let identity = offered.as_ref().map(|(s, tool)| McpOffer {
+            server: s.spec.name.clone(),
+            tool: tool.clone(),
+            fingerprint: s.spec.fingerprint(),
+            generation: s.generation,
+        });
+        map.insert(call_id.to_owned(), BoundCall::Mcp(offered));
+        identity
+    }
+
+    /// Returns the offered MCP server and tool identity bound to `call_id`, if any.
+    pub(crate) fn bound_mcp_offer(&self, call_id: &str) -> Option<McpOffer> {
+        let map = self.bound_calls.lock().unwrap();
+        match map.get(call_id) {
+            Some(BoundCall::Mcp(Some((s, tool)))) => Some(McpOffer {
+                server: s.spec.name.clone(),
+                tool: tool.clone(),
+                fingerprint: s.spec.fingerprint(),
+                generation: s.generation,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Returns the persistable `{server, tool, fingerprint}` record for a bound MCP call so it
+    /// can be saved alongside its `ToolConfirmation` message in the history file.
+    pub(crate) fn bound_mcp_recorded(&self, call_id: &str) -> Option<crate::approval::RecordedMcp> {
+        self.bound_mcp_offer(call_id).map(|o| crate::approval::RecordedMcp {
+            server: o.server,
+            tool: o.tool,
+            fingerprint: o.fingerprint,
+        })
+    }
+
+    /// Returns whether the MCP server bound to `call_id` is still the active live server
+    /// (same generation and spec). Returns `None` if `call_id` is not bound to an MCP server.
+    pub(crate) fn bound_mcp_is_current(&self, call_id: &str) -> Option<bool> {
+        let map = self.bound_calls.lock().unwrap();
+        match map.get(call_id) {
+            Some(BoundCall::Mcp(Some((s, _)))) => {
+                Some(self.mcp.as_ref().is_some_and(|m| m.is_current(s.generation, &s.spec)))
+            }
+            Some(BoundCall::Mcp(None)) => Some(false),
+            _ => None,
+        }
+    }
+
+    /// For an MCP call bound to `call_id`, returns:
+    /// - `Some(Some((name, fingerprint)))` if its offered server is still current,
+    /// - `Some(None)` if its offered server has changed, been removed, or was unconfirmed,
+    /// - `None` if `call_id` has no MCP binding yet.
+    pub(crate) fn bound_mcp_current_fingerprint(&self, call_id: &str) -> Option<Option<(String, String)>> {
+        let map = self.bound_calls.lock().unwrap();
+        match map.get(call_id) {
+            Some(BoundCall::Mcp(Some((s, _)))) => Some(
+                self.mcp
+                    .as_ref()
+                    .is_some_and(|m| m.is_current(s.generation, &s.spec))
+                    .then(|| (s.spec.name.clone(), s.spec.fingerprint())),
+            ),
+            Some(BoundCall::Mcp(None)) => Some(None),
+            _ => None,
+        }
+    }
+
+    /// Drops any retained MCP connection or search-provider reference for `call_id` when a call
+    /// is rejected, denied unattended, or invalidated.
+    pub(crate) fn release_bound_call(&self, call_id: &str) {
+        self.bound_calls.lock().unwrap().remove(call_id);
+    }
+
+    /// Drops all retained per-call MCP connection and search-provider references when a turn
+    /// stops, finishes, or closes.
+    pub(crate) fn clear_bound_calls(&self) {
+        self.bound_calls.lock().unwrap().clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bound_call_count(&self) -> usize {
+        self.bound_calls.lock().unwrap().len()
+    }
+
+    /// The MCP servers a rule may be matched against for the call `call_id`, as `(name,
+    /// fingerprint)`: only the one it is bound to, and none when that one changed. A call without
+    /// a binding has those offered now. The one place that says so, for the approval step, a card
+    /// that a rule releases and the check just before the call: servers come and go in an open tab.
+    pub(crate) fn servers_for(&self, call_id: &str) -> Vec<(String, String)> {
+        if let Some(bound) = self.bound_mcp_current_fingerprint(call_id) {
+            return bound.into_iter().collect();
+        }
+        let Some(mcp) = &self.mcp else { return Vec::new() };
+        let snap = self.offered.lock().unwrap().clone();
+        let list = if snap.version > 0 { snap.mcp } else { mcp.snapshot() };
+        list.into_iter()
+            .filter(|s| mcp.is_current(s.generation, &s.spec))
+            .map(|s| (s.spec.name.clone(), s.spec.fingerprint()))
+            .collect()
     }
 
     /// Adds the MCP servers' tools, which come after the session's own.
@@ -733,6 +981,9 @@ impl Tools {
     pub(crate) fn without(mut self, names: &[String]) -> Tools {
         self.definitions.retain(|t| !names.iter().any(|n| *n == t.name));
         self.without = names.to_vec();
+        if !self.search_allowed() {
+            *self.search.lock().unwrap() = None;
+        }
         self
     }
 
@@ -741,23 +992,30 @@ impl Tools {
     }
 
     pub fn names(&self) -> Vec<String> {
-        self.definitions.iter().map(|t| t.name.to_string()).collect()
+        self.base_definitions().into_iter().map(|t| t.name.to_string()).collect()
     }
 }
 
 #[async_trait]
 impl ToolProvider<Loaded> for Tools {
     async fn tools(&self, _session: &Loaded) -> Result<Vec<Tool>> {
-        let mut all = self.definitions.clone();
         if let Some(mcp) = &self.mcp {
-            // The first call starts the servers; the list is the same from then on. A server keeps
-            // its instructions when the first of its tools as listed is held back.
+            // Starts any pending servers; already-started servers and unchanged settings leave
+            // the tool list identical from turn to turn. A server keeps its instructions when the
+            // first of its tools as listed is held back.
             mcp.start().await;
+        }
+        let search = if self.search_allowed() { self.search.lock().unwrap().clone() } else { None };
+        let mcp_snap = self.mcp.as_ref().map(|m| m.snapshot()).unwrap_or_default();
+        let version = self.snapshot_version.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        *self.offered.lock().unwrap() = OfferedSnapshot { version, mcp: mcp_snap.clone(), search: search.clone() };
+        let mut all = self.base_definitions_with(search.as_ref());
+        if self.mcp.is_some() {
             let offered = |name: &str| {
                 self.only.as_ref().is_none_or(|o| o.iter().any(|n| n == name))
                     && !self.without.iter().any(|n| n == name)
             };
-            all.extend(mcp.tools(offered));
+            all.extend(crate::mcp::Mcp::offered_tools(&mcp_snap, offered));
         }
         Ok(all)
     }
@@ -790,7 +1048,8 @@ impl Tools {
         let rule_write = by_rule && writes;
         if by_rule || matches!(call.name.as_ref(), "Read" | "Grep" | "Glob" | "Write" | "Edit") {
             let (cx, name, input) = (self.cx.clone(), call.name.to_string(), call.arguments.clone());
-            let checked = crate::runtime::on_disk(move || cx.recheck(&name, input.as_ref(), by_rule)).await;
+            let servers = self.servers_for(request_id);
+            let checked = crate::runtime::on_disk(move || cx.recheck(&name, input.as_ref(), by_rule, &servers)).await;
             if let Err(why) = checked.and_then(|checked| checked) {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(why)]));
             }
@@ -839,7 +1098,35 @@ impl Tools {
             && let Some(mcp) = &self.mcp
         {
             let shells = self.cx.wake.then_some(&self.cx.shells);
-            return Ok(mcp.call(&call.name, call.arguments, request_id, shells, session).await);
+            let bound = self.bound_calls.lock().unwrap().remove(request_id);
+            return Ok(match bound {
+                Some(BoundCall::Mcp(Some((server, tool)))) => {
+                    mcp.call_bound(&server, &tool, call.arguments, request_id, shells, session).await
+                }
+                Some(BoundCall::Mcp(None)) => CallToolResult::error(vec![ContentBlock::text(
+                    "The MCP server for this tool changed or could not be confirmed. Ask again to use the current server.",
+                )]),
+                _ => {
+                    let snap = self.offered.lock().unwrap().clone();
+                    if snap.version > 0 {
+                        let mut matched =
+                            snap.mcp.into_iter().filter_map(|s| s.tool_name(&call.name).map(|t| (t.to_owned(), s)));
+                        match (matched.next(), matched.next()) {
+                            (Some((tool, server)), None) => {
+                                mcp.call_bound(&server, &tool, call.arguments, request_id, shells, session).await
+                            }
+                            _ => CallToolResult::error(vec![ContentBlock::text(format!(
+                                "No unique MCP tool named {}.",
+                                call.name
+                            ))]),
+                        }
+                    } else {
+                        CallToolResult::error(vec![ContentBlock::text(
+                            "The MCP server for this tool changed or could not be confirmed. Ask again to use the current server.",
+                        )])
+                    }
+                }
+            });
         }
         if call.name == crate::skills::NAME && !self.skills.is_empty() {
             let input = call.arguments.unwrap_or_default();
@@ -865,7 +1152,22 @@ impl Tools {
             use oi_kit_agent::machine::MachineSession as _;
             self.cx.set_anchor(last_prompt(session.conversation()));
         }
-        let Some(handler) = self.handlers.iter().find(|h| h.name() == call.name).cloned() else {
+        let handler = if call.name == search::NAME && self.search_allowed() {
+            match self.bound_calls.lock().unwrap().remove(request_id) {
+                Some(BoundCall::Search(active)) => active.map(|s| s.handler),
+                _ => {
+                    let snap = self.offered.lock().unwrap().clone();
+                    if snap.version > 0 {
+                        snap.search.map(|s| s.handler)
+                    } else {
+                        self.search.lock().unwrap().as_ref().map(|s| s.handler.clone())
+                    }
+                }
+            }
+        } else {
+            self.handlers.iter().find(|h| h.name() == call.name).cloned()
+        };
+        let Some(handler) = handler else {
             return Ok(CallToolResult::error(vec![ContentBlock::text(format!("No tool named {}.", call.name))]));
         };
         let cx = self.cx.clone();

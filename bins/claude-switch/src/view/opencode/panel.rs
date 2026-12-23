@@ -140,6 +140,14 @@ impl RailScroll {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PanelState {
+    choice: Option<bool>,
+    side: Option<Side>,
+    folded: BTreeSet<Section>,
+    expanded_todos: BTreeSet<usize>,
+}
+
 #[derive(Default)]
 pub(super) struct SidePanel {
     pub(super) native: bool,
@@ -241,6 +249,28 @@ impl SidePanel {
     pub fn enable_diff_comments(&mut self) {
         self.diff_overlay.comments = true;
     }
+
+    pub(super) fn state(&self) -> PanelState {
+        PanelState {
+            choice: self.choice,
+            side: self.side,
+            folded: self.folded.clone(),
+            expanded_todos: self.expanded_todos.clone(),
+        }
+    }
+
+    pub(super) fn restore_state(&mut self, state: PanelState) {
+        self.choice = state.choice;
+        self.side = state.side;
+        self.folded = state.folded;
+        self.expanded_todos = state.expanded_todos;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_state_for_test(&mut self, choice: Option<bool>, side: Option<Side>) {
+        self.choice = choice;
+        self.side = side;
+    }
     /// Computes the right-hand rail width for `area` (0 when hidden or window too narrow).
     /// Matches Claude Chat's `Layout::panel_width` (`(area.w * 0.24).clamp(252.0, 300.0)`).
     pub fn width_for(&self, area: Rect, panels: &PanelSnapshot) -> f32 {
@@ -252,6 +282,29 @@ impl SidePanel {
             return 0.0;
         }
         (area.w * 0.24).clamp(252.0, 300.0).min((area.w - 340.0).max(0.0))
+    }
+
+    pub fn has_room(area: Rect) -> bool {
+        area.w >= 600.0
+    }
+
+    pub fn is_open_rail(&self) -> bool {
+        self.rail_rect.w > 0.0
+    }
+
+    pub fn toggle(&mut self) {
+        let open = !self.is_open_rail();
+        self.choice = Some(open);
+    }
+
+    pub fn open_context(&mut self) {
+        self.choice = Some(true);
+        self.folded.remove(&Section::Context);
+    }
+
+    pub fn open_tab(&mut self, side: Side) {
+        self.choice = Some(true);
+        self.side = Some(side);
     }
 
     pub fn overlay_open(&self) -> bool {
@@ -552,6 +605,7 @@ impl SidePanel {
         side_area: Rect,
         composer_frame: Rect,
         corner_busy: bool,
+        hide_toggle_chip: bool,
         panels: &PanelSnapshot,
         diff_colours: look::Diff,
         mouse: (f32, f32),
@@ -565,8 +619,9 @@ impl SidePanel {
         if side_area.w <= 0.0 {
             self.details.hide();
             self.cards.hide();
-            // Draw compact Context / Details toggle pill (styled like Claude Chat's context chip).
-            if main_area.w >= 600.0 && main_area.h >= 60.0 {
+            // Draw compact Context / Details toggle pill (styled like Claude Chat's context chip)
+            // when the composer toolbar does not already show a Details button.
+            if !hide_toggle_chip && main_area.w >= 600.0 && main_area.h >= 60.0 {
                 let (n, _) = self.agent_count;
                 let label = if n > 0 { format!("Agents · {n}") } else { context_chip_label(&panels.context) };
                 let w = (p.measure(Face::Semibold, 11.5, &label) + 28.0).ceil().clamp(72.0, 180.0);

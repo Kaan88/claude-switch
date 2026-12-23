@@ -1135,6 +1135,7 @@ impl Compact {
             // Deleted once the tab has followed Claude Code to the new session (`in_place_done`).
             if let Some(job) = st.tabs.get_mut(tab).and_then(|t| t.in_place.as_mut()) {
                 job.delete_original = self.delete_original;
+                job.seen.source_digest = self.data.as_ref().and_then(|d| d.source_digest().cloned());
             }
             return Ok(());
         }
