@@ -22,8 +22,11 @@
 - Settings › Remote can show your native tabs on your phone, read-only, through your own Cloudflare Access sign-in: the open tabs, and each chat live with its earlier messages. It is off by default, listens only on this PC, and answers only the email addresses you name there. Setup: [docs/REMOTE.md](docs/REMOTE.md).
 - Phone view: an answer that was still being written when the phone fell asleep no longer stays there half as if it were whole.
 - Phone view: the page clears itself when your sign-in ends, also offline or after the phone slept.
-- Settings › Remote uses a changed address in **Your email** when you press Enter or leave the field, no longer after a pause in the typing.
-- Phone view: other programs that only open connections to its port can no longer keep the phone out, and a phone reads on while Cloudflare's keys are fetched again. A long chat is no longer built anew for every read.
+- Settings › Remote uses a changed address in **Your email** when you press Enter, leave the field or close Settings with its button, no longer after a pause in the typing or while you hold Peek. Escape and quitting drop it, and an address another window saved meanwhile is kept and said.
+- Phone view: other programs can no longer keep the phone out with silent connections to its port, and a phone reads on while Cloudflare's keys are fetched again. A long chat is no longer built anew for every read.
+- Phone view: messages of a chat that another window undid and wrote anew no longer stay on the page, what **Earlier** loaded stays while a long answer is written, and a failed answer is not shown twice for a moment.
+- Phone view: the list shows each tab's folder.
+- Changing a setting of the phone view no longer holds up the window while an agent copies a large file for Undo.
 - A native tab no longer starts an automatic summary on the size its chat had before the turn that just ended.
 - On Windows, a removed ChatGPT sign-in that Credential Manager shows again right afterwards is removed again, as API keys already were.
 - Saving or refreshing a ChatGPT sign-in in one Switch process and changing a key in another now take turns. Windows could show the older state of its key store for up to about a tenth of a second meanwhile, and a request made just then went out without its key or with the one before; on Linux one process could undo the other's change, and on macOS two could mix up the pieces of a sign-in.

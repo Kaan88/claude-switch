@@ -29,6 +29,10 @@ let cursor;
 let maskRevision;
 /** What can still change, as it is by the newest page: a call without a result, streaming text, a card. */
 let waiting = [];
+/** The newest of what is final, by the same page. */
+let recent = [];
+/** The chat's first message by the newest page. */
+let start = null;
 let olderPending = false;
 let dirty = false;
 let urgent = false;
@@ -57,7 +61,8 @@ const markup = new Set(["p", "h3", "blockquote", "pre", "ol", "ul", "li", "em", 
 
 /** Shows what is wrong now, else why the reader is back in the list. */
 function tell(wrong) {
-  problem = wrong;
+  // A read or a stream that fails after that has nothing more to say.
+  problem = signedOut ? ENDED : wrong;
   statusLine.textContent = problem || notice;
 }
 
@@ -154,31 +159,41 @@ function order(a, b) {
 function current(nodes, next) {
   if (!nodes.length) return nodes;
   const keys = nodes.map(node => node.dataset.key);
+  for (const node of nodes) {
+    if (!node.dataset.pending || !recent.includes(node.dataset.pending)) continue;
+    // It stayed as it was, and is final now.
+    delete node.dataset.pending;
+    contents.delete(node);
+  }
   const changed = nodes.findLastIndex(node => node.dataset.pending && !waiting.includes(node.dataset.pending));
-  const missing = waiting.map(mark => mark.split(":")[0])
+  const missing = [...waiting, ...recent].map(mark => mark.split(":")[0]).sort(order)
     .findLast(key => order(key, keys[0]) > 0 && order(key, next) < 0 && !keys.includes(key));
   const before = missing === undefined ? -1 : keys.findLastIndex(key => order(key, missing) < 0);
   return nodes.slice(Math.max(changed, before) + 1);
 }
 
+/** Offers Earlier while something lies before the first message here. */
+function offer() {
+  const top = items.firstElementChild?.dataset.key;
+  cursor = top && order(start, top) < 0 ? top : null;
+  earlier.hidden = cursor === null;
+}
+
 /** Shows the newest page, and keeps the messages before it. */
 function merge(page) {
   const same = page.generation === generation && page.mask === maskRevision;
-  const old = Array.from(items.children);
-  const keys = new Set(page.items.map(item => item.key));
-  // Without a message in both, others are missing in between: Earlier loads them again. The key of
-  // one that can still change may be another item's by now.
-  const joined = same && old.some(node => !node.dataset.pending && keys.has(node.dataset.key));
   const first = page.items[0]?.key;
-  const kept = joined ? old.filter(node => order(node.dataset.key, first) < 0) : [];
+  const kept = same && first ? Array.from(items.children).filter(node => order(node.dataset.key, first) < 0) : [];
   waiting = page.waiting;
-  const before = current(kept, first);
-  if (before.length < kept.length) cursor = before[0]?.dataset.key;
-  if (!before.length) cursor = page.earlier;
+  recent = page.recent;
+  start = page.start;
+  let before = current(kept, first);
+  // Others are missing in between: Earlier loads them again.
+  if (before.at(-1)?.dataset.key !== page.previous) before = [];
   generation = page.generation;
   maskRevision = page.mask;
   arrange(items, [...before, ...nodesFor(items, page.items, item => item.key, itemNode)]);
-  earlier.hidden = cursor === null;
+  offer();
 }
 
 function show(id) {
@@ -409,10 +424,8 @@ earlier.addEventListener("click", async () => {
     const missing = page.items.filter(item => !known.has(item.key));
     const nodes = nodesFor(items, missing, item => item.key, itemNode);
     // This page may be older than the newest one.
-    const shown = current(nodes, boundary);
-    items.prepend(...shown);
-    cursor = shown.length < nodes.length ? shown[0]?.dataset.key ?? boundary : page.earlier;
-    earlier.hidden = cursor === null;
+    items.prepend(...current(nodes, boundary));
+    offer();
     restore({ ...place, atEnd: false });
   } catch (error) {
     tell(error.message);

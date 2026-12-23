@@ -834,9 +834,9 @@ impl AppState {
         Ok(())
     }
 
-    fn finish_exit(&mut self, cx: &mut Cx<'_, Msg>) {
-        crate::dialogs::use_typed_emails(self);
-        // Saves still under way on the writer thread land first, in their order.
+    /// Saves still under way on the writer thread land first, in their order. An address that is
+    /// being typed in Settings is not among them: it may be half of one.
+    pub(crate) fn land_saves(&mut self) {
         self.drain_config();
         crate::dialogs::finish_key_jobs(self);
         self.drain_marks();
@@ -844,6 +844,10 @@ impl AppState {
         if self.marks_flush_at.is_some() {
             self.save_marks();
         }
+    }
+
+    fn finish_exit(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.land_saves();
         self.capture_window(cx);
         if let Err(stop) = self.exit_saves() {
             self.quit = false;

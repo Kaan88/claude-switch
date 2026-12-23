@@ -136,6 +136,8 @@ pub struct Store {
     pending: Arc<Mutex<VecDeque<Pending>>>,
     /// Counts the changes to `conversation`.
     version: Arc<std::sync::atomic::AtomicU64>,
+    /// Counts those that did more than add messages after the ones that were there.
+    rewrites: Arc<std::sync::atomic::AtomicU64>,
     users: Arc<std::sync::atomic::AtomicU64>,
     /// Resolve once per machine step, before taking any conversation lock.
     point: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
@@ -165,6 +167,7 @@ impl Store {
             history,
             pending: Arc::default(),
             version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            rewrites: Arc::default(),
         }
     }
 
@@ -181,6 +184,26 @@ impl Store {
 
     pub fn version(&self) -> u64 {
         self.version.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Until it is dropped, who asks for the messages waits, as while a turn stores one.
+    #[cfg(any(test, feature = "fake"))]
+    pub(crate) fn hold(&self) -> impl Drop + '_ {
+        self.conversation.lock().unwrap()
+    }
+
+    pub(crate) fn rewrites(&self) -> u64 {
+        self.rewrites.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Puts `conversation` in place of `current`, the locked one: who reads it under the lock
+    /// finds the count of rewrites that goes with it.
+    fn replace(&self, current: &mut Conversation, conversation: Conversation) {
+        if !conversation.messages().starts_with(current.messages()) {
+            self.rewrites.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        *current = conversation;
+        self.changed();
     }
 
     fn changed(&self) {
@@ -285,8 +308,7 @@ impl Store {
         self.users.store(users, std::sync::atomic::Ordering::Release);
         let mut current = self.conversation.lock().unwrap();
         if *current != conversation {
-            *current = conversation;
-            self.changed();
+            self.replace(&mut current, conversation);
         } else if display_changed {
             self.changed();
         }
@@ -317,8 +339,7 @@ impl Store {
         if let Some(h) = &self.history {
             h.cut(before)?;
         }
-        *self.conversation.lock().unwrap() = conversation;
-        self.changed();
+        self.replace(&mut self.conversation.lock().unwrap(), conversation);
         Ok(())
     }
 
@@ -484,8 +505,12 @@ impl EffectHandler<Loaded, Effect> for Store {
                         h.change(effect)?;
                     }
                     let mut current = self.conversation.lock().unwrap();
-                    apply(&mut current, effect);
-                    self.changed();
+                    if let ConversationEffect::ReplaceConversation(new) = effect {
+                        self.replace(&mut current, new.clone());
+                    } else {
+                        apply(&mut current, effect);
+                        self.changed();
+                    }
                 }
             }
         }

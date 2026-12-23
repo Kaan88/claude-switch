@@ -1,7 +1,8 @@
 use std::io;
 use std::net::{Ipv4Addr, TcpListener};
 use std::sync::Arc;
-use std::thread::{self, JoinHandle};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use claude_switch_core::config::Remote;
@@ -107,15 +108,26 @@ const CHECK_OFF: Duration = Duration::from_secs(30);
 /// written so far, and a phone reads once a second at most.
 const PUBLISH: Duration = Duration::from_millis(250);
 
+/// The window never waits for the server's thread: that one looks at the chats, and an agent that
+/// copies a large file for its undo can hold it up.
 struct Server {
     input: Arc<ArrayQueue<Vec<snapshot::Tab>>>,
-    shutdown: Option<oneshot::Sender<()>>,
-    thread: Option<JoinHandle<()>>,
+    /// The same socket as the thread's, for the next server on this port.
+    listener: TcpListener,
+    /// Set when it is over: from then on it answers nothing, whenever its thread comes to an end.
+    over: Arc<AtomicBool>,
+    /// Dropped, it ends the thread.
+    _shutdown: oneshot::Sender<()>,
 }
 
 impl Server {
-    fn start(endpoint: Endpoint) -> io::Result<Self> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, endpoint.port))?;
+    /// `before`: the server that ran until now, whose port may still be held by its thread.
+    fn start(endpoint: Endpoint, before: Option<Server>) -> io::Result<Self> {
+        let same = |server: &Server| server.listener.local_addr().is_ok_and(|addr| addr.port() == endpoint.port);
+        let listener = match before.filter(same) {
+            Some(before) => before.listener.try_clone()?,
+            None => TcpListener::bind((Ipv4Addr::LOCALHOST, endpoint.port))?,
+        };
         listener.set_nonblocking(true)?;
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let access = auth::Access::new(&endpoint).map_err(io::Error::other)?;
@@ -125,22 +137,32 @@ impl Server {
         let (stop, shutdown) = oneshot::channel();
         let input = Arc::new(ArrayQueue::new(1));
         let worker_input = Arc::clone(&input);
-        let thread = thread::Builder::new().name("remote-http".into()).spawn(move || {
-            runtime.block_on(http::serve(listener, endpoint.host, access, identity, worker_input, shutdown));
+        let over = Arc::new(AtomicBool::new(false));
+        let (ended, accepting) = (Arc::clone(&over), listener.try_clone()?);
+        thread::Builder::new().name("remote-http".into()).spawn(move || {
+            runtime.block_on(http::serve(accepting, endpoint.host, access, identity, worker_input, ended, shutdown));
             // A history read already on a blocking worker can finish independently of the listener.
             runtime.shutdown_background();
         })?;
-        Ok(Self { input, shutdown: Some(stop), thread: Some(thread) })
+        Ok(Self { input, listener, over, _shutdown: stop })
     }
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.shutdown.take();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.over.store(true, Ordering::Release);
     }
+}
+
+/// The addresses as they stand in Settings while they are being typed. Half of one can be somebody
+/// else's, so they are neither used nor saved before the field is left or Enter is pressed
+/// (`dialogs::use_typed_emails`).
+pub(crate) struct TypedEmails {
+    pub(crate) text: String,
+    /// The ones in use when the typing began: another window can save others meanwhile.
+    pub(crate) from: String,
+    /// When to look whether their field is still there.
+    look: Instant,
 }
 
 #[derive(Default)]
@@ -150,9 +172,7 @@ pub(crate) struct Service {
     pub(crate) error: Option<String>,
     /// When what was typed in Settings is used.
     typed: Option<Instant>,
-    /// The addresses as they stand in Settings while they are being typed, and when to look
-    /// whether their field is still there.
-    emails: Option<(String, Instant)>,
+    emails: Option<TypedEmails>,
     /// Texts another window saved, which may still be typed there: a later read must find the same.
     unconfirmed: bool,
     /// The next [`CHECK`] or [`CHECK_OFF`].
@@ -177,18 +197,19 @@ impl Service {
         self.publish = None;
     }
 
-    /// The addresses were edited. Half of one can be somebody else's, so they are neither used nor
-    /// saved before the field is left or Enter is pressed (`dialogs::use_typed_emails`).
-    pub(crate) fn type_emails(&mut self, emails: String, now: Instant) {
-        self.emails = Some((emails, now + TYPED));
+    /// The addresses were edited to `text`; `used` are the ones in use. Typed back to what they
+    /// were, they are no edit.
+    pub(crate) fn type_emails(&mut self, text: String, used: &str, now: Instant) {
+        let from = self.emails.take().map_or_else(|| used.to_owned(), |typed| typed.from);
+        self.emails = (text != from).then(|| TypedEmails { text, from, look: now + TYPED });
     }
 
     pub(crate) fn typed_emails(&self) -> Option<&str> {
-        self.emails.as_ref().map(|(emails, _)| emails.as_str())
+        self.emails.as_ref().map(|typed| typed.text.as_str())
     }
 
-    pub(crate) fn take_typed_emails(&mut self) -> Option<String> {
-        self.emails.take().map(|(emails, _)| emails)
+    pub(crate) fn take_typed_emails(&mut self) -> Option<TypedEmails> {
+        self.emails.take()
     }
 
     /// The port it listens on.
@@ -206,7 +227,7 @@ impl Service {
 
     /// When [`AppState::remote_tick`] has something to do.
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        let emails = self.emails.as_ref().map(|(_, look)| *look);
+        let emails = self.emails.as_ref().map(|typed| typed.look);
         self.typed.into_iter().chain(emails).chain(self.check).chain(self.publish).min()
     }
 
@@ -221,12 +242,13 @@ impl Service {
         if self.requested.as_ref() == Some(settings) {
             return;
         }
+        let before = self.server.take();
         self.stop();
         self.requested = Some(settings.clone());
         self.check = Some(Instant::now() + CHECK);
         match Endpoint::read(settings).map_err(str::to_owned).and_then(|endpoint| {
             let port = endpoint.port;
-            Server::start(endpoint).map_err(|e| match e.kind() {
+            Server::start(endpoint, before).map_err(|e| match e.kind() {
                 io::ErrorKind::AddrInUse => {
                     format!("Port {port} is in use. Trying again.")
                 }
@@ -257,12 +279,11 @@ impl AppState {
         if self.remote.typed.is_some_and(|at| at <= now) {
             self.configure_remote();
         }
-        if let Some((_, look)) = &mut self.remote.emails
-            && *look <= now
+        if let Some(typed) = &mut self.remote.emails
+            && typed.look <= now
         {
-            // Another dialog can take the place of Settings without a word.
-            *look = now + TYPED;
-            crate::dialogs::remote_emails_left(self);
+            typed.look = now + TYPED;
+            crate::dialogs::check_typed_emails(self);
         }
         if self.remote.check.is_some_and(|at| at <= now) {
             let enabled = self.config.remote.enabled;

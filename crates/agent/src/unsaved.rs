@@ -30,6 +30,11 @@ impl Kept {
         self.notice = Some(notice);
     }
 
+    /// The pieces, those to be pruned included.
+    pub fn pieces(&self) -> &[Unsaved] {
+        &self.pieces
+    }
+
     /// Whether nothing is kept.
     pub fn is_empty(&self) -> bool {
         self.pieces.is_empty()

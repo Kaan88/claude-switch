@@ -1729,14 +1729,26 @@ impl Session {
         self.read_unsaved(&mut self.inner.unsaved.lock().unwrap())
     }
 
-    /// Read the visible pieces without removing obsolete entries from the desktop's buffer.
-    pub fn preview_unsaved(&self) -> (Vec<crate::unsaved::Unsaved>, Option<String>) {
-        let mut kept = self.inner.unsaved.lock().unwrap().clone();
-        self.read_unsaved(&mut kept)
+    /// The kept pieces as they are, for a reader that has the messages: one whose message is
+    /// stored, or whose anchor is gone, may still be among them.
+    pub fn kept_unsaved(&self) -> Vec<crate::unsaved::Unsaved> {
+        self.inner.unsaved.lock().unwrap().pieces().to_vec()
     }
 
     pub fn staged_message_id(&self) -> Option<String> {
         self.inner.undo.staged_message_id()
+    }
+
+    /// See [`crate::undo::Undo::hold`].
+    #[cfg(any(test, feature = "fake"))]
+    pub fn hold_undo(&self) -> impl Drop + '_ {
+        self.inner.undo.hold()
+    }
+
+    /// See [`Store::hold`].
+    #[cfg(any(test, feature = "fake"))]
+    pub fn hold_conversation(&self) -> impl Drop + '_ {
+        self.inner.store.hold()
     }
 
     fn read_unsaved(&self, kept: &mut crate::unsaved::Kept) -> (Vec<crate::unsaved::Unsaved>, Option<String>) {
@@ -3354,10 +3366,22 @@ impl Session {
         self.shown_with_pictures(false)
     }
 
+    /// As [`Self::shown_text`], with the ids of all messages in their order, also of those not
+    /// shown: both of the same moment.
+    pub fn shown_text_and_ids(&self) -> (Vec<crate::shown::Shown>, Vec<Option<String>>) {
+        let conversation = self.conversation();
+        let ids = conversation.messages().iter().map(|message| message.id.clone()).collect();
+        (self.masked_shown(&conversation, false), ids)
+    }
+
     fn shown_with_pictures(&self, pictures: bool) -> Vec<crate::shown::Shown> {
+        self.masked_shown(&self.conversation(), pictures)
+    }
+
+    fn masked_shown(&self, conversation: &Conversation, pictures: bool) -> Vec<crate::shown::Shown> {
         use crate::shown::ShownKind::*;
         let keys = self.inner.redactor();
-        let mut shown = crate::shown::shown_with_pictures(&self.conversation(), pictures);
+        let mut shown = crate::shown::shown_with_pictures(conversation, pictures);
         for item in &mut shown {
             let mask = |t: &mut String| -> bool {
                 if let std::borrow::Cow::Owned(clean) = keys.text(t) {
@@ -3425,6 +3449,12 @@ impl Session {
     /// only then.
     pub fn version(&self) -> u64 {
         self.inner.store.version()
+    }
+
+    /// A number that stays while messages are only added after those there are. A message's place
+    /// ([`crate::shown::Shown::message`]) means the same message only while it does.
+    pub fn rewrites(&self) -> u64 {
+        self.inner.store.rewrites()
     }
 
     pub(crate) fn is_closed(&self) -> bool {

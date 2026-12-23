@@ -15,9 +15,11 @@ Keep Switch running and the PC awake while you use it.
    `my-team.cloudflareaccess.com`), **App AUD** (the application's Audience tag), and **Your
    email** (the address you sign in to Access with; separate several with commas). Switch checks
    the address itself: anyone else is refused, even if the Access policy lets them in, and
-   without an address nothing is served. A changed address is used and saved when you press Enter
-   or leave the field, not while you type: half of one can be somebody else's. The other fields
-   are used after a short pause.
+   without an address nothing is served. A changed address is used and saved when you press Enter,
+   go to another field or page, or close Settings with its button, not while you type: half of one
+   can be somebody else's. Escape, a click beside Settings and quitting drop it. If another window
+   saves an address while you type, that one stays and Switch says so. The other fields are used
+   after a short pause.
 4. Turn on **Phone view**, open your public HTTPS hostname on the phone, and sign in with Access.
    Turn off **Phone view** to release the port. It is one setting for all Switch windows: one of
    them serves the phone, with its own tabs, and another takes over when that one closes.
@@ -27,7 +29,8 @@ Use **Earlier** to load more history. Answer questions and approve tools on the 
 
 After the phone slept, a message that was still being written, a running tool, a notice or a card
 that changed meanwhile is not left on the page as it was. If it is not among the newest messages,
-the page starts after it, and **Earlier** loads it again with what came before.
+the page starts after it, and **Earlier** loads it again with what came before. When another window
+undid a prompt and went on with the same chat, the page loads the chat anew.
 
 When your sign-in ends, the page clears itself and asks you to sign in again, also when the phone
 has no connection or slept meanwhile. How long a sign-in lasts is the session duration of the

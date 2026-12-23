@@ -49,7 +49,7 @@ struct View {
     next_generation: u64,
     events: Events,
     /// The chats read last, the newest last, by their generation: another session in the same tab
-    /// has another one, and so has a staged undo.
+    /// has another one, and so has a staged undo or a history that was replaced.
     kept: VecDeque<(u64, Arc<Kept>)>,
 }
 
@@ -87,11 +87,11 @@ impl View {
         let mut generations = HashMap::new();
         let mut changes = HashMap::new();
         for (tab, version) in tabs.iter().zip(&versions) {
-            let undo = version.as_ref().and_then(|version| version.undo.as_ref());
+            let course = version.as_ref().map(|version| &version.course);
             let previous = self.tabs.iter().zip(&self.versions).any(|(old, old_version)| {
                 old.id == tab.id
                     && tab.same_session(old)
-                    && undo == old_version.as_ref().and_then(|version| version.undo.as_ref())
+                    && course == old_version.as_ref().map(|version| &version.course)
             });
             let generation = if previous {
                 self.generations[&tab.id]
@@ -151,6 +151,8 @@ struct Site {
     view: Arc<Mutex<View>>,
     changed: watch::Sender<()>,
     history_reads: Arc<Semaphore>,
+    /// The window has ended this server, or started another one with other settings.
+    over: Arc<AtomicBool>,
 }
 
 pub(super) async fn serve(
@@ -159,6 +161,7 @@ pub(super) async fn serve(
     access: Access,
     identity: String,
     input: Arc<ArrayQueue<Vec<Tab>>>,
+    over: Arc<AtomicBool>,
     mut shutdown: oneshot::Receiver<()>,
 ) {
     let Ok(listener) = TcpListener::from_std(listener) else { return };
@@ -170,6 +173,7 @@ pub(super) async fn serve(
         view: Arc::new(Mutex::new(View::new(identity))),
         changed,
         history_reads: Arc::new(Semaphore::new(2)),
+        over,
     });
     let mut tasks = JoinSet::new();
     let mut connections = Vec::new();
@@ -252,7 +256,7 @@ impl Site {
             "/app.js" => asset("text/javascript; charset=utf-8", include_bytes!("web/app.js")),
             "/events" => {
                 let last = single_header(request.headers(), "last-event-id");
-                stream(Arc::clone(&self.view), self.changed.subscribe(), last, expires)
+                stream(Arc::clone(&self.view), self.changed.subscribe(), last, expires, Arc::clone(&self.over))
             }
             "/tabs" => {
                 let tabs = Arc::clone(&self.view.lock().unwrap().tabs);
@@ -271,7 +275,14 @@ impl Site {
                 }
             }
         };
-        if expires <= unix_now() { refused() } else { response }
+        if self.over.load(Ordering::Acquire) {
+            // No refusal: the phone tries again, and the server after this one checks it.
+            empty(StatusCode::SERVICE_UNAVAILABLE)
+        } else if expires <= unix_now() {
+            refused()
+        } else {
+            response
+        }
     }
 
     /// A page of tab `id`. A phone that has the newest one already (`known`) gets no copy of it.
@@ -284,9 +295,12 @@ impl Site {
         } else {
             None
         };
-        let (tabs, generation, change) = {
+        let (tabs, generation, change, course) = {
             let view = self.view.lock().unwrap();
-            (Arc::clone(&view.tabs), view.generations.get(&id).copied(), view.changes.get(&id).copied())
+            let version =
+                view.tabs.iter().zip(&view.versions).find(|(tab, _)| tab.id == id).map(|(_, version)| version);
+            let course = version.and_then(Option::as_ref).map(|version| version.course.clone());
+            (Arc::clone(&view.tabs), view.generations.get(&id).copied(), view.changes.get(&id).copied(), course)
         };
         let Some(generation) = generation else { return empty(StatusCode::NOT_FOUND) };
         // Numbered before the page is read: what changes meanwhile makes the phone read once more.
@@ -308,7 +322,10 @@ impl Site {
         };
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            tabs.iter().find(|tab| tab.id == id).map(|tab| tab.page(before, &generation_tag, &kept))
+            let tab = tabs.iter().find(|tab| tab.id == id)?;
+            let page = tab.page(before, &generation_tag, &kept);
+            // Replaced since the last look: these items do not belong to this generation.
+            (tab.version().map(|version| version.course) == course).then_some(page)
         })
         .await;
         if self.view.lock().unwrap().generations.get(&id) != Some(&generation) {
@@ -317,6 +334,7 @@ impl Site {
         match result {
             Ok(Some(bytes)) if !bytes.is_empty() && before.is_some() => json(bytes),
             Ok(Some(bytes)) if !bytes.is_empty() => tagged(json(bytes), &tag),
+            Ok(None) => empty(StatusCode::NOT_FOUND),
             _ => empty(StatusCode::SERVICE_UNAVAILABLE),
         }
     }
@@ -348,6 +366,7 @@ fn stream(
     mut changed: watch::Receiver<()>,
     last: Option<&str>,
     expires: u64,
+    over: Arc<AtomicBool>,
 ) -> Response<Body> {
     let mut after = last.and_then(|last| view.lock().unwrap().events.cursor(last));
     let remaining =
@@ -357,7 +376,7 @@ fn stream(
         let mut heartbeat = tokio::time::interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
-            if Instant::now() >= deadline || unix_now() >= expires {
+            if Instant::now() >= deadline || unix_now() >= expires || over.load(Ordering::Acquire) {
                 break;
             }
             let next = view.lock().unwrap().events.next(after);
@@ -428,7 +447,103 @@ mod tests {
             view: Arc::new(Mutex::new(view)),
             changed: watch::channel(()).0,
             history_reads: Arc::new(Semaphore::new(2)),
+            over: Arc::default(),
         })
+    }
+
+    /// The session of a chat whose history file another window can write too.
+    fn on_file(folder: &crate::testing::Scratch, url: &str) -> Arc<claude_switch_agent::Session> {
+        use claude_switch_agent::{Config, Format, Secret, Session};
+
+        let mut config = Config::new(Format::Anthropic, format!("{url}/v1"), Secret::new("key-of-a-test"), "model");
+        config.claude_home = None;
+        config.cwd = folder.to_path_buf();
+        let file = folder.join("chat.jsonl");
+        Arc::new(Session::open_file("remote-shared", config, &file, Arc::new(|| {})).unwrap())
+    }
+
+    /// The prompt after an undo makes it final, as the window sends it.
+    fn say(session: &claude_switch_agent::Session, prompt: &str) {
+        match session.undo_boundary() {
+            Some(undo) => drop(session.try_send(prompt, Some(&undo)).unwrap()),
+            None => drop(session.send(prompt)),
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !session.drain().iter().any(|event| matches!(event, claude_switch_agent::Event::Idle(_))) {
+            assert!(std::time::Instant::now() < deadline, "the turn did not end");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Another window undoes, goes on and closes, and this one reads that into the session it has:
+    /// no staged undo was ever seen here, and the messages have the places of the old ones.
+    #[tokio::test]
+    async fn a_history_another_window_rewrote_is_another_generation() {
+        use claude_switch_agent::fake::{self, FakeModel};
+
+        let scratch = crate::testing::Scratch::created("remote-rewritten");
+        let answers = ["One.", "Two.", "Three.", "Two instead.", "Three instead.", "Four.", "Five."];
+        let turns = answers.iter().map(|answer| fake::anthropic_turn(&[answer], &[], Default::default()));
+        let model = FakeModel::start(turns.collect());
+        let owner = on_file(&scratch, &model.url);
+        for prompt in ["First", "Second", "Third"] {
+            say(&owner, prompt);
+        }
+        let reader = on_file(&scratch, &model.url);
+        let site = site(vec![Tab::of(1, &reader)]);
+        let read = async || {
+            site.view.lock().unwrap().refresh(None);
+            let response = site.transcript(1, None, None).await;
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+        };
+        let before = read().await;
+        assert!(before["items"].to_string().contains("Three."));
+
+        let rewrites = owner.rewrites();
+        let second = owner.shown_text()[2].message_id.clone().unwrap();
+        owner.stage_undo(&second, false).unwrap();
+        say(&owner, "Second again");
+        let undone = owner.rewrites();
+        assert_ne!(undone, rewrites, "also in the window that did it");
+        say(&owner, "Third again");
+        assert_eq!(owner.rewrites(), undone);
+        drop(owner);
+        // The first may only learn that the history changed: it has to be looked at again.
+        say(&reader, "Fourth");
+        if !read().await["items"].to_string().contains("Four.") {
+            say(&reader, "Fourth");
+        }
+        let after = read().await;
+        let text = after["items"].to_string();
+        assert!(text.contains("Three instead.") && text.contains("Four.") && !text.contains("Three.\""), "{text}");
+        assert_ne!(before["generation"], after["generation"]);
+
+        // Messages that are only added leave the generation, and with it what the phone loaded.
+        say(&reader, "Fifth");
+        let more = read().await;
+        assert!(more["items"].to_string().contains("Five."));
+        assert_eq!(more["generation"], after["generation"]);
+    }
+
+    /// The place of a message means another one from then on, and the phone would take these for
+    /// messages of the generation it asked for.
+    #[tokio::test]
+    async fn a_page_read_while_the_history_changed_is_not_given() {
+        use claude_switch_agent::fake::{self, FakeModel};
+
+        let scratch = crate::testing::Scratch::created("remote-between");
+        let turns = ["One.", "Two."].map(|answer| fake::anthropic_turn(&[answer], &[], Default::default()));
+        let model = FakeModel::start(turns.into());
+        let session = on_file(&scratch, &model.url);
+        say(&session, "First");
+        say(&session, "Second");
+        let site = site(vec![Tab::of(1, &session)]);
+        let second = session.shown_text()[2].message_id.clone().unwrap();
+        session.stage_undo(&second, false).unwrap();
+        assert_eq!(site.transcript(1, None, None).await.status(), StatusCode::NOT_FOUND);
+        site.view.lock().unwrap().refresh(None);
+        assert_eq!(site.transcript(1, None, None).await.status(), StatusCode::OK);
     }
 
     #[tokio::test]

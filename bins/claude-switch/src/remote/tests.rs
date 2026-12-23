@@ -174,8 +174,15 @@ async fn missing_keys_are_a_passing_fault_and_still_let_nobody_in() {
     let (stop, shutdown) = oneshot::channel();
     let input = Arc::new(ArrayQueue::new(1));
     let access = Access::fixture(&endpoint, &[]);
-    let task =
-        tokio::spawn(http::serve(listener, endpoint.host.clone(), access, "test-server".into(), input, shutdown));
+    let task = tokio::spawn(http::serve(
+        listener,
+        endpoint.host.clone(),
+        access,
+        "test-server".into(),
+        input,
+        Arc::default(),
+        shutdown,
+    ));
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let get = |bearer: String| {
         client
@@ -249,7 +256,15 @@ async fn silent_connections_make_room_and_end_soon() {
     let (stop, shutdown) = oneshot::channel();
     let access = Access::fixture(&endpoint, &[JWK_A]);
     let input = Arc::new(ArrayQueue::new(1));
-    let task = tokio::spawn(http::serve(listener, endpoint.host.clone(), access, "run".into(), input, shutdown));
+    let task = tokio::spawn(http::serve(
+        listener,
+        endpoint.host.clone(),
+        access,
+        "run".into(),
+        input,
+        Arc::default(),
+        shutdown,
+    ));
     let expires = unix_now() + 60;
     let get = |path: &str, expires: u64| {
         // A new connection each time.
@@ -317,6 +332,7 @@ async fn protects_http_routes_and_tears_down_the_stream_and_listener() {
         access,
         "test-server".into(),
         Arc::new(ArrayQueue::new(1)),
+        Arc::default(),
         shutdown,
     ));
     let bearer = token("key-a", KEY_A, &claims(&endpoint, unix_now() + 60));
@@ -367,6 +383,97 @@ async fn protects_http_routes_and_tears_down_the_stream_and_listener() {
     assert!(freed(addr.port()));
 }
 
+/// An agent that copies a large file for its undo holds up the server's thread, which looks at the
+/// chats. The window must not wait with it when a setting changes, nor find the port still taken.
+#[tokio::test]
+async fn the_window_never_waits_for_a_server_that_is_held_up() {
+    use claude_switch_agent::{Config, Format, Secret, Session};
+
+    let scratch = crate::testing::Scratch::created("remote-held");
+    let mut config = Config::new(Format::Anthropic, "http://127.0.0.1:1", Secret::new("key-of-a-test"), "model");
+    config.claude_home = None;
+    config.cwd = scratch.to_path_buf();
+    let session = Arc::new(Session::open("remote-held", config, Default::default(), Arc::new(|| {})).unwrap());
+    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
+    // What the server on the port says to a stranger, or nothing for a while.
+    let asked = async || {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let request = client.get(format!("http://127.0.0.1:{port}/tabs")).send();
+        let answer = tokio::time::timeout(Duration::from_millis(500), request).await.ok()?.ok()?;
+        Some(answer.status().as_u16())
+    };
+    let mut service = Service::default();
+    let mut settings = Remote { enabled: true, ..settings(port) };
+    service.configure(&settings, true);
+    let _ = service.server.as_ref().unwrap().input.force_push(vec![snapshot::Tab::of(1, &session)]);
+    assert_eq!(asked().await, Some(403));
+
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (hold, held) = std::sync::mpsc::channel();
+    let holder = thread::spawn({
+        let session = Arc::clone(&session);
+        move || {
+            let undo = session.hold_undo();
+            hold.send(()).unwrap();
+            // The time is for a window that waits: the test fails then instead of hanging.
+            let _ = released.recv_timeout(Duration::from_secs(20));
+            drop(undo);
+        }
+    });
+    held.recv().unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while asked().await.is_some() {
+        assert!(Instant::now() < until, "the server's thread is not held up");
+    }
+
+    let began = Instant::now();
+    settings.emails = "second@example.test".into();
+    service.configure(&settings, true);
+    assert!(began.elapsed() < Duration::from_secs(5), "the window waited for {:?}", began.elapsed());
+    assert_eq!(service.error, None);
+    assert_eq!(asked().await, Some(403), "the next server answers on the same port");
+
+    let _ = service.server.as_ref().unwrap().input.force_push(vec![snapshot::Tab::of(1, &session)]);
+    while asked().await.is_some() {
+        assert!(Instant::now() < until + Duration::from_secs(10), "the server's thread is not held up");
+    }
+    let began = Instant::now();
+    service.stop();
+    assert!(began.elapsed() < Duration::from_secs(5), "the window waited for {:?}", began.elapsed());
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    assert!(freed(port));
+}
+
+/// Its thread may still have a request then, and a phone's stream.
+#[tokio::test]
+async fn a_server_that_is_over_answers_nothing_more() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let endpoint = Endpoint::read(&settings(addr.port())).unwrap();
+    let (stop, shutdown) = oneshot::channel();
+    let access = Access::fixture(&endpoint, &[JWK_A]);
+    let input = Arc::new(ArrayQueue::new(1));
+    let over = Arc::new(AtomicBool::new(false));
+    let ended = Arc::clone(&over);
+    let task = tokio::spawn(http::serve(listener, endpoint.host.clone(), access, "run".into(), input, ended, shutdown));
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let bearer = token("key-a", KEY_A, &claims(&endpoint, unix_now() + 60));
+    let get = |path: &str| {
+        let request = client.get(format!("http://{addr}{path}")).header("Host", &endpoint.host);
+        request.header("Cf-Access-Jwt-Assertion", &bearer).send()
+    };
+    assert_eq!(get("/tabs").await.unwrap().status(), 200);
+    over.store(true, Ordering::Release);
+    // The next server says who may read. A refusal would tell the phone that its sign-in ended.
+    let response = get("/tabs").await.unwrap();
+    assert_eq!(response.status(), 503);
+    assert!(response.bytes().await.unwrap().is_empty());
+    drop(stop);
+    task.await.unwrap();
+}
+
 #[test]
 fn slow_and_restarted_readers_resync_replayable_readers_catch_up() {
     let mut events = events::Events::new("new".into());
@@ -406,7 +513,9 @@ fn closing_the_other_tabs_takes_their_chats_off_the_phone() {
     };
     let (keep, other) = (open("ses_keep"), open("ses_other"));
     let input = Arc::new(ArrayQueue::new(1));
-    app.remote.server = Some(Server { input: Arc::clone(&input), shutdown: None, thread: None });
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let server = Server { input: Arc::clone(&input), listener, over: Arc::default(), _shutdown: oneshot::channel().0 };
+    app.remote.server = Some(server);
     let sent = || input.pop().map(|tabs| tabs.iter().map(|tab| tab.id).collect::<Vec<_>>());
     app.publish_remote();
     assert_eq!(sent(), Some(vec![keep, other]));

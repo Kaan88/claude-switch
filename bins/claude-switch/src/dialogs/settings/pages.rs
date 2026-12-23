@@ -605,6 +605,11 @@ impl Settings {
         if self.rail_focus || self.peeking() { None } else { self.form.focused_text_id() }
     }
 
+    /// Whether text row `id` is being edited. Holding Peek does not leave it.
+    pub(crate) fn edits(&self, id: u32) -> bool {
+        !self.rail_focus && self.form.focused_text_id() == Some(id)
+    }
+
     /// The Menu key or Shift+F10 in a text row: its edit menu and where it stands (under the
     /// row's box, at its left edge).
     pub(crate) fn focused_text_menu(&mut self) -> Option<(EditMenu, (f32, f32))> {
