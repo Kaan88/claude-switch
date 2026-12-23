@@ -256,8 +256,14 @@ fn fixture_with_root(root: PathBuf, home: Option<&str>, appdata: &str, project_n
     let project = roots.primary_cli_dir().join("projects").join(project_name);
     let long = project.join(format!("{LONG}.jsonl"));
     let copy = project.join(format!("{COPY}.jsonl"));
-    put_old(&long, &[turn("user", "fix it", "1"), turn("assistant", "done", "2"), turn("user", "more", "3")]);
-    put_old(&copy, &[turn("user", "fix it", "8"), turn("assistant", "done", "9")]);
+    // Each linked to the one before, as Claude Code writes them: a prompt without a link is a new start.
+    let after = |mut turn: serde_json::Value, parent: &str| {
+        turn["parentUuid"] = parent.into();
+        turn
+    };
+    let more = after(turn("user", "more", "3"), "2");
+    put_old(&long, &[turn("user", "fix it", "1"), after(turn("assistant", "done", "2"), "1"), more]);
+    put_old(&copy, &[turn("user", "fix it", "8"), after(turn("assistant", "done", "9"), "8")]);
     let mut st = AppState::new(Source::Real(roots.clone()), None, Default::default());
     st.sessions = vec![make_session(&st, LONG, &long), make_session(&st, COPY, &copy)];
     st.by_id = st.sessions.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();

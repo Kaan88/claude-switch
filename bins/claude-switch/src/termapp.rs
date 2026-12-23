@@ -543,11 +543,12 @@ impl AppState {
             );
             return false;
         }
-        // What waits would be dropped and what fails would not be told.
-        if self.housekeeping_work.is_some() {
+        if self.housekeeping_holds_close(std::time::Instant::now()) {
             self.error(
                 "Not closed yet",
-                "Housekeeping is still moving something to the Recycle Bin. Close again once it finishes.".into(),
+                "Housekeeping was moving something to the Recycle Bin. It stops now, and what did not go yet stays. \
+                 Close again in a moment."
+                    .into(),
             );
             return false;
         }

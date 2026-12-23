@@ -900,6 +900,7 @@ pub fn recycle_note(
 ) -> Result<(), String> {
     let dir = directory(roots, false).map_err(|e| format!("The notes could not be read ({e})."))?;
     let _lock = crate::util::lock_beside(&dir.join("retention")).map_err(|e| format!("The notes are in use ({e})."))?;
+    let held = crate::delete::Held::open(path).map_err(|_| "It is no longer there.".to_owned())?;
     if !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && !reparse(&meta)) {
         return Err("It is no longer there.".into());
     }
@@ -907,7 +908,7 @@ pub fn recycle_note(
         return Err(why.into());
     }
     bin.check_recycle_only(path).map_err(|e| format!("The Recycle Bin cannot take it: {e}."))?;
-    bin.recycle_only(path).map_err(|e| format!("It could not be moved to the Recycle Bin ({e})."))
+    held.recycle(bin)
 }
 
 /// Publish a new Markdown file atomically; never replace any existing path.

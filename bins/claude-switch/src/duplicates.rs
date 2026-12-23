@@ -132,7 +132,7 @@ impl Row {
             }
             Kind::Almost(Own::Records) => format!(
                 "Every message is in “{holder}”, but something else is not: a prompt that was never sent, \
-                 a hook's output or another order."
+                 a hook's output, turns that were rewound there or another order."
             ),
             Kind::Almost(Own::Files) => format!(
                 "Every message is in “{holder}”, but its folder has files (agents' chats or long tool output) \

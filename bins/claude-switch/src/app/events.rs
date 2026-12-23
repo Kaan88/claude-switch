@@ -771,7 +771,7 @@ impl AppState {
             opening.job.cancel();
         }
         self.duplicates.cancel_scan();
-        if self.duplicates.changing() | self.housekeeping_moving(true) {
+        if self.duplicates.changing() | self.housekeeping_holds_close(cx.now()) {
             return true;
         }
         self.finish_exit(cx);

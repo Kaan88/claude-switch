@@ -27,14 +27,15 @@
 //!
 //! Three things a copy never shares are not part of that comparison, because they carry nothing of
 //! the chat: the context Claude Code writes for itself ([`records::own_context`]), the session's
-//! name, and a queued or last prompt that only repeats a message the same transcript holds (that
-//! message is compared).
+//! name, and the record of a queued or last prompt whose own message the same transcript holds (that
+//! message is compared). A turn on the active branch must also be on the other's: what a rewind left
+//! behind there is no longer the chat a reader sees.
 //!
 //! A pair that is mostly the same but not wholly is reported as [`Kind::Almost`] with what the
 //! shorter one has of its own. It can never be hidden.
 //!
 //! Right before hiding, [`still_holds`]
-//! re-reads the candidate's full content digest, the holder's scanned prefix digest, the 15-minute
+//! re-reads the full content digests of the candidate and the holder, the 15-minute
 //! quiet window, and the sibling folder match. The sibling folder stays in place.
 
 use std::collections::{HashMap, HashSet};
@@ -151,7 +152,7 @@ pub struct Entry {
     pub key: FileKey,
 }
 
-/// Byte count and SHA-256 content digest of a scanned file (or scanned prefix for a holder).
+/// Byte count and SHA-256 content digest of a scanned file.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Digest {
     pub bytes: u64,
@@ -170,7 +171,7 @@ pub struct Found {
     pub kind: Kind,
     /// Whole-file content digest of the candidate at scan time ([`still_holds`]).
     pub digest: Digest,
-    /// Scanned-prefix content digest of the holder at scan time ([`still_holds`]).
+    /// Whole-file content digest of the holder at scan time ([`still_holds`]).
     pub holder_digest: Digest,
 }
 
@@ -183,7 +184,7 @@ pub enum Kept {
     Changed,
     /// It was changed in the last [`QUIET_MS`].
     Fresh,
-    /// The longer session that holds it is gone, unreadable, or its scanned prefix changed.
+    /// The longer session that holds it is gone, unreadable, or changed.
     HolderMissing,
     /// Its sibling folder holds a file not present byte-identical in the holder's folder.
     FolderHasUniqueFiles,
@@ -228,11 +229,15 @@ pub struct Transcript {
     /// Uuids of records that are not compared, with the nearest compared record before each, so
     /// that a link to one of them is followed to what it stands for.
     passed: HashMap<Arc<str>, Option<Box<str>>>,
-    /// The texts of its own prompts, whitespace squeezed; only until [`Transcript::settle`].
-    prompts: Vec<String>,
-    /// Records that may only repeat one of `prompts`: index in `turns`, text, whether a part of a
-    /// prompt is enough.
-    repeats: Vec<(usize, String, bool)>,
+    /// The texts of its own prompts with their index in `turns`; only until [`Transcript::settle`].
+    prompts: Vec<(usize, String)>,
+    /// Prompts that were queued, likewise. Each is sent as one later prompt, or never.
+    queued: Vec<(usize, String)>,
+    /// Records of the last prompt, likewise.
+    last: Vec<(usize, String)>,
+    branch: crate::transcript::Branch,
+    /// How many records came so far.
+    read: u64,
     project: Option<Arc<str>>,
     folders: HashMap<String, Arc<str>>,
     uuids: HashSet<Arc<str>>,
@@ -252,6 +257,10 @@ pub struct Transcript {
 struct Record {
     digest: [u8; 32],
     message: bool,
+    /// Its place in the file.
+    at: u64,
+    /// No rewind left it behind.
+    active: bool,
     cwd: Option<Arc<str>>,
     uuid: Option<Arc<str>>,
     links: [Option<Box<str>>; RECORD_LINKS.len()],
@@ -360,6 +369,8 @@ impl Transcript {
             self.repeated_uuid |= !self.uuids.insert(Arc::clone(uuid));
         }
         self.calls.add(v);
+        self.read += 1;
+        self.branch.record(self.read, v);
         // A name is shown with the session wherever it is listed; it is no part of the chat.
         let named = kind == "custom-title" && v["customTitle"].is_string();
         if is_bookkeeping(v) || records::own_context(v) || named {
@@ -393,7 +404,7 @@ impl Transcript {
         }
         let message = matches!(kind, "user" | "assistant");
         self.note_prompts(kind, v);
-        self.turns.push(Record { digest, message, cwd, uuid, links });
+        self.turns.push(Record { digest, message, at: self.read, active: true, cwd, uuid, links });
 
         if matches!(kind, "custom-title" | "last-prompt" | "agent-setting") {
             return true;
@@ -419,39 +430,60 @@ impl Transcript {
 
     /// Remembers the text of a prompt, and of a record that may only repeat one.
     fn note_prompts(&mut self, kind: &str, v: &Value) {
+        let at = self.turns.len();
+        let mut sent = |content| self.prompts.extend(plain_texts(content).0.into_iter().map(|text| (at, text)));
         match kind {
-            "user" => self.prompts.extend(plain_texts(&v["message"]["content"]).0),
-            "attachment" if v["attachment"]["type"] == "queued_command" => {
-                self.prompts.extend(plain_texts(&v["attachment"]["prompt"]).0);
-            }
+            "user" => sent(&v["message"]["content"]),
+            "attachment" if v["attachment"]["type"] == "queued_command" => sent(&v["attachment"]["prompt"]),
             "queue-operation" => {
                 if let (texts, true) = plain_texts(&v["content"])
                     && let [text] = texts.as_slice()
                 {
-                    self.repeats.push((self.turns.len(), text.clone(), false));
+                    self.queued.push((at, text.clone()));
                 }
             }
             "last-prompt" if records::kind(v) == records::Kind::Aside => {
-                let text = squeezed(v["lastPrompt"].as_str().unwrap_or_default());
-                self.repeats.push((self.turns.len(), text.trim_end_matches('…').trim_end().to_owned(), true));
+                self.last.push((at, squeezed(v["lastPrompt"].as_str().unwrap_or_default())));
             }
             _ => {}
         }
     }
 
-    /// Once the whole file is read: drops the records that only repeat a prompt it holds. One that
-    /// repeats nothing (a prompt queued and never sent) stays and is compared.
+    /// Once the whole file is read: marks what a rewind left behind, and drops the records that
+    /// only repeat a prompt it holds. A queued prompt is dropped for one later prompt of its own, so
+    /// one that was never sent stays and is compared, also when its words were sent before. A last
+    /// prompt is dropped when it is that of the messages right around it.
     fn settle(&mut self) {
+        let left = std::mem::take(&mut self.branch).left();
+        for turn in &mut self.turns {
+            turn.active = !left.contains(&turn.at);
+        }
         let prompts = std::mem::take(&mut self.prompts);
-        let whole: HashSet<&str> = prompts.iter().map(String::as_str).collect();
-        let mut known: HashMap<String, bool> = HashMap::new();
         let mut drop = HashSet::new();
-        for (at, text, part) in std::mem::take(&mut self.repeats) {
-            let held = whole.contains(text.as_str())
-                || part
-                    && (text.is_empty()
-                        || *known.entry(text).or_insert_with_key(|text| prompts.iter().any(|p| p.contains(text))));
-            if held {
+        let mut later: HashMap<&str, std::collections::VecDeque<usize>> = HashMap::new();
+        for (at, text) in &prompts {
+            later.entry(text).or_default().push_back(*at);
+        }
+        for (at, text) in std::mem::take(&mut self.queued) {
+            let Some(sent) = later.get_mut(text.as_str()) else { continue };
+            while sent.front().is_some_and(|sent| *sent < at) {
+                sent.pop_front();
+            }
+            if sent.pop_front().is_some() {
+                drop.insert(at);
+            }
+        }
+        for (at, text) in std::mem::take(&mut self.last) {
+            let next = prompts.partition_point(|(sent, _)| *sent < at);
+            let same = |sent: usize| {
+                let of = prompts[sent].0;
+                let whole = |words: &str| match text.strip_suffix('…') {
+                    Some(cut) => words.starts_with(cut.trim_end()),
+                    None => words == text,
+                };
+                prompts.iter().filter(|(at, _)| *at == of).any(|(_, words)| whole(&squeezed(words)))
+            };
+            if text.is_empty() || next > 0 && same(next - 1) || next < prompts.len() && same(next) {
                 drop.insert(at);
             }
         }
@@ -515,17 +547,14 @@ fn squeezed(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The text blocks of a prompt, squeezed, and whether text is all it has.
+/// The text blocks of a prompt, and whether text is all it has.
 fn plain_texts(content: &Value) -> (Vec<String>, bool) {
+    let plain = |text: &str| text.trim().replace("\r\n", "\n");
     match content {
-        Value::String(text) => (vec![squeezed(text)], true),
+        Value::String(text) => (vec![plain(text)], true),
         Value::Array(blocks) => {
-            let texts: Vec<String> = blocks
-                .iter()
-                .filter(|b| b["type"] == "text")
-                .filter_map(|b| b["text"].as_str())
-                .map(squeezed)
-                .collect();
+            let texts: Vec<String> =
+                blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).map(plain).collect();
             let all = texts.len() == blocks.len();
             (texts, all)
         }
@@ -693,6 +722,7 @@ fn subsequence(part: &Transcript, whole: &Transcript) -> bool {
     for (index, want) in part.turns.iter().enumerate() {
         let matches = |have: &Record| {
             want.digest == have.digest
+                && (have.active || !want.active)
                 && want.cwd == have.cwd
                 && want.uuid.is_some() == have.uuid.is_some()
                 && want.links.iter().zip(&have.links).all(|(from, to)| match (from.as_deref(), to.as_deref()) {
@@ -859,8 +889,7 @@ pub fn find_all(all: &[Transcript], running: &HashSet<String>, ambiguous: &HashS
     // Pairs that went on separately after most of the chat: never to hide, but worth a reason.
     let tail = out.len();
     for group in by_first.values().filter(|group| group.len() > 1) {
-        let messages: HashMap<usize, HashSet<[u8; 32]>> =
-            group.iter().map(|&i| (i, all[i].turns.iter().filter(|r| r.message).map(|r| r.digest).collect())).collect();
+        let messages: HashMap<usize, HashMap<[u8; 32], usize>> = group.iter().map(|&i| (i, counted(&all[i]))).collect();
         for &a in group.iter().filter(|a| !listed.contains(*a) && !handed.contains(*a)) {
             let t = &all[a];
             let total = t.turns.iter().filter(|r| r.message).count();
@@ -868,7 +897,10 @@ pub fn find_all(all: &[Transcript], running: &HashSet<String>, ambiguous: &HashS
                 .iter()
                 .copied()
                 .filter(|&b| b != a && rank(b) < rank(a) && t.project.is_some() && t.project == all[b].project)
-                .map(|b| (t.turns.iter().filter(|r| r.message && messages[&b].contains(&r.digest)).count(), b))
+                .map(|b| {
+                    let held = |(digest, n): (&[u8; 32], &usize)| messages[&b].get(digest).map_or(0, |has| *has.min(n));
+                    (messages[&a].iter().map(held).sum::<usize>(), b)
+                })
                 .max_by(|x, y| x.0.cmp(&y.0).then_with(|| rank(y.1).cmp(&rank(x.1))));
             let Some((shared, b)) = holder.filter(|(shared, _)| *shared >= 2 && shared * 2 >= total) else { continue };
             if !quiet(t, running, &all_ambiguous, now_ms) {
@@ -881,6 +913,15 @@ pub fn find_all(all: &[Transcript], running: &HashSet<String>, ambiguous: &HashS
     }
     out[tail..].sort_by(|x, y| x.id.cmp(&y.id));
     Scan { found: out, left_out }
+}
+
+/// How often each message of `t` occurs.
+fn counted(t: &Transcript) -> HashMap<[u8; 32], usize> {
+    let mut count = HashMap::new();
+    for turn in t.turns.iter().filter(|r| r.message) {
+        *count.entry(turn.digest).or_default() += 1;
+    }
+    count
 }
 
 fn between(t: &Transcript, holder: &Transcript, kind: Kind) -> Found {
@@ -1063,42 +1104,11 @@ fn digest_open_file_with(mut f: &File, max: u64, before_final_stamp: impl FnOnce
     Some((Digest { bytes: total, sha256: finish_sha256(hasher) }, after.modified_ms()))
 }
 
-/// Computes the SHA-256 digest of the first `prefix_len` bytes of `file` (refusing symlinks,
-/// folders, shorter files and read errors). Growth is allowed only after a newline.
-pub fn prefix_digest(file: &Path, prefix_len: u64) -> Option<Digest> {
-    if prefix_len == 0 || prefix_len > MAX_HOLDER {
-        return None;
-    }
-    let meta = std::fs::symlink_metadata(file).ok()?;
-    if !meta.is_file() || is_reparse(&meta) {
-        return None;
-    }
-    let mut f = File::open(file).ok()?;
-    let mut hasher = Context::new(&SHA256);
-    let mut buf = [0u8; 64 * 1024];
-    let mut remaining = prefix_len;
-    let mut last = 0;
-    while remaining > 0 {
-        let want = (remaining as usize).min(buf.len());
-        let n = f.read(&mut buf[..want]).ok()?;
-        if n == 0 {
-            return None;
-        }
-        hasher.update(&buf[..n]);
-        last = buf[n - 1];
-        remaining -= n as u64;
-    }
-    if last != b'\n' && f.read(&mut buf[..1]).ok()? != 0 {
-        return None;
-    }
-    Some(Digest { bytes: prefix_len, sha256: finish_sha256(hasher) })
-}
-
 /// Checks right before hiding that a scan finding still holds:
 /// - the candidate's whole file re-hashes to the exact scanned SHA-256 and byte length,
 /// - the candidate has not been touched in the last [`QUIET_MS`],
-/// - the holder still exists as a distinct regular file and its scanned prefix re-hashes to the
-///   exact scanned SHA-256,
+/// - the holder still exists as a distinct regular file and re-hashes whole to the scanned
+///   SHA-256: what it got since, a rewind among it, was not compared,
 /// - every file in the candidate's sibling folder (if any) still exists byte-identical in the
 ///   holder's sibling folder.
 ///
@@ -1125,7 +1135,7 @@ pub fn verify_coverage(found: &Found) -> Result<(), Kept> {
     if !sibling_folder_covered(&found.key.file, &found.holder_key.file) {
         return Err(Kept::FolderHasUniqueFiles);
     }
-    if prefix_digest(&found.holder_key.file, found.holder_digest.bytes) != Some(found.holder_digest) {
+    if file_digest(&found.holder_key.file, MAX_HOLDER).map(|(digest, _)| digest) != Some(found.holder_digest) {
         return Err(Kept::HolderMissing);
     }
     Ok(())

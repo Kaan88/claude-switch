@@ -47,10 +47,10 @@ impl GroupKind {
     /// What the group is, and what removing one of its rows means.
     pub fn about(self) -> &'static str {
         match self {
-            Self::BuildFolders => "Cargo makes them again with the next build",
-            Self::Worktrees => "Removable once merged, pushed and free of changes",
+            Self::BuildFolders => "Cargo makes its output again with the next build",
+            Self::Worktrees => "Only listed; Git takes one away with git worktree remove",
             Self::FormerWorktrees => "Git no longer knows them; removable when nothing but its marker is left",
-            Self::HandoverNotes => "Removable a day after they were opened",
+            Self::HandoverNotes => "Removable a day after they were saved, unless they wait to be opened",
             Self::SessionMarks => "Names and pins of sessions that are gone; Switch clears them after 90 days",
         }
     }
@@ -175,10 +175,10 @@ pub struct Report {
 }
 
 impl Report {
-    /// Takes out a row that was removed, and what it added to the totals.
+    /// Takes out a row that was removed, with any row inside it, and what they added to the totals.
     pub fn removed(&mut self, removal: &Removal) {
         for group in &mut self.groups {
-            group.items.retain(|item| item.removal.as_ref() != Ok(removal));
+            group.items.retain(|item| !item.removal.as_ref().is_ok_and(|own| own.path().starts_with(removal.path())));
             group.count = group.items.len();
             group.total_size = group.items.iter().map(|item| item.size).sum();
         }
@@ -330,8 +330,8 @@ fn build_item(b: &Build) -> ReportItem {
     ReportItem {
         title: b.path.display().to_string(),
         summary: match &b.kept {
-            None => "Build output  ·  cargo makes it again with the next build".into(),
-            Some(why) => format!("Build output  ·  kept: {why}"),
+            None => "Build output  ·  unchanged for a day, and no project in use builds into it".into(),
+            Some(why) => format!("Build output  ·  {why}"),
         },
         path_note: None,
         size: b.size,
@@ -340,7 +340,7 @@ fn build_item(b: &Build) -> ReportItem {
         open_folder: Some(b.path.clone()),
         removal: match &b.kept {
             None => Ok(Removal::Build(b.path.clone())),
-            Some(why) => Err(format!("This build folder stays because {why}.")),
+            Some(why) => Err(why.clone()),
         },
     }
 }
@@ -377,19 +377,18 @@ fn worktree_item(w: &Worktree) -> ReportItem {
         safety,
         action: ItemAction::CopyCommand(command),
         open_folder: (!w.gone).then(|| w.path.clone()),
-        removal: worktree_removal(w),
+        removal: Err(worktree_stays(w)),
     }
 }
 
-/// A worktree may go when its commits are in the main branch and on a remote and nobody works in
-/// it. Files that are not committed are looked for right before it goes (`remove`).
-pub(super) fn worktree_removal(w: &Worktree) -> Result<Removal, String> {
-    let why = if w.gone {
-        "Its folder is already gone. Copy command gives the Git command that clears its entry."
+/// Worktrees are only listed: Switch cannot yet tell for certain that nobody needs one.
+fn worktree_stays(w: &Worktree) -> String {
+    let state = if w.gone {
+        return "Its folder is already gone. Copy command gives a preview of what Git would clear.".into();
     } else if w.busy {
         "A session or tab works in it."
     } else if w.locked {
-        "It is locked in Git, so it stays until it is unlocked there."
+        "It is locked in Git."
     } else if w.history_error.is_some() || w.merged.is_none() {
         "Git could not tell whether its commits are in the main branch."
     } else if w.merged == Some(false) {
@@ -397,9 +396,9 @@ pub(super) fn worktree_removal(w: &Worktree) -> Result<Removal, String> {
     } else if w.unpushed > 0 {
         "It has commits that are on no remote."
     } else {
-        return Ok(Removal::Worktree { repo: w.repo.clone(), path: w.path.clone() });
+        "Its commits are merged and pushed."
     };
-    Err(why.into())
+    format!("{state} Switch only lists worktrees; git worktree remove takes one away.")
 }
 
 fn worktree_assessment(w: &Worktree) -> (Safety, String) {
@@ -450,14 +449,7 @@ fn worktree_assessment(w: &Worktree) -> (Safety, String) {
         }
     };
 
-    parts.push(
-        if safety == Safety::LikelySafe {
-            "uncommitted work is checked before it goes"
-        } else {
-            "uncommitted work not checked"
-        }
-        .into(),
-    );
+    parts.push("uncommitted work not checked".into());
     (safety, parts.join("  ·  "))
 }
 
@@ -823,8 +815,8 @@ mod tests {
 
         let ok = find_wt("merged-ok");
         assert_eq!(ok.safety, Safety::LikelySafe);
-        assert!(ok.summary.contains("uncommitted work is checked before it goes"), "{}", ok.summary);
-        assert!(ok.removal.is_ok());
+        assert!(ok.summary.contains("uncommitted work not checked"), "{}", ok.summary);
+        assert!(ok.removal.as_ref().is_err_and(|why| why.contains("only lists worktrees")));
         assert!(ok.open_folder.is_some());
 
         let unk = find_wt("detached-base");
@@ -863,7 +855,12 @@ mod tests {
         let mut found = Found {
             builds: vec![
                 Build { path: PathBuf::from("/cargo/app"), size: 1_000, drive: PathBuf::from("/"), kept: None },
-                Build { path: "/cargo/used".into(), size: 900, drive: "/".into(), kept: Some("it is busy".into()) },
+                Build {
+                    path: "/cargo/used".into(),
+                    size: 900,
+                    drive: "/".into(),
+                    kept: Some("A session works in it.".into()),
+                },
             ],
             worktrees: vec![
                 wt("done", 2_000, Some(true), 0),
@@ -889,11 +886,8 @@ mod tests {
             paths.sort();
             paths
         };
-        assert_eq!(removable(&found), ["/cargo/app", "/h/old.md", "/work/done"].map(PathBuf::from));
-        found.worktrees[0].busy = true;
         assert_eq!(removable(&found), ["/cargo/app", "/h/old.md"].map(PathBuf::from));
-        found.worktrees[0].busy = false;
-        found.worktrees[0].locked = true;
-        assert_eq!(removable(&found).len(), 2);
+        found.builds[0].kept = Some("Something changed in it.".into());
+        assert_eq!(removable(&found), [PathBuf::from("/h/old.md")]);
     }
 }

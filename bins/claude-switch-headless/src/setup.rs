@@ -16,6 +16,7 @@ use claude_switch_agent::rules::Rules;
 use claude_switch_agent::{Config, Format, Secret};
 use claude_switch_core::Roots;
 use claude_switch_core::config as settings;
+use claude_switch_core::native_lock;
 use serde_json::{Value, json};
 
 use crate::Stop;
@@ -381,15 +382,37 @@ impl Saved {
 
 /// Where sessions are kept without `--session-dir`: the binary's own folder, not Claude Switch's.
 fn default_dir() -> Option<PathBuf> {
-    let var = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
-    let base = if cfg!(windows) {
-        var("LOCALAPPDATA")?
-    } else if cfg!(target_os = "macos") {
-        var("HOME")?.join("Library").join("Application Support")
-    } else {
-        var("XDG_STATE_HOME").or_else(|| Some(var("HOME")?.join(".local").join("state")))?
-    };
-    Some(base.join("claude-switch-headless").join("sessions"))
+    Some(native_lock::headless_folder()?.join(native_lock::SESSIONS))
+}
+
+/// Notes a session kept in a folder of the caller's, so that the window's Housekeeping sees that
+/// something works in `cwd`: a lock held until this process ends, and the folder beside it. The
+/// default folder needs none, as Housekeeping looks at the sessions there.
+pub fn note_elsewhere(args: &Args, cwd: &Path) -> Result<Option<Elsewhere>, String> {
+    if args.session_dir.is_none() {
+        return Ok(None);
+    }
+    let dir = native_lock::headless_folder().ok_or("there is no folder for it")?.join(native_lock::ELSEWHERE);
+    make_private(&dir).map_err(|e| e.to_string())?;
+    let file = dir.join(format!("{}.jsonl", uuid::Uuid::new_v4()));
+    let lock = native_lock::try_lock(&file)?;
+    let noted = Elsewhere { file, lock: Some(lock) };
+    std::fs::write(&noted.file, format!("{}\n", json!({"cwd": cwd.to_string_lossy()}))).map_err(|e| e.to_string())?;
+    Ok(Some(noted))
+}
+
+/// The note goes with the job; one that a killed job left is not locked, and counts for nothing.
+pub struct Elsewhere {
+    file: PathBuf,
+    lock: Option<native_lock::NativeLock>,
+}
+
+impl Drop for Elsewhere {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.file);
+        self.lock = None;
+        let _ = std::fs::remove_file(self.file.with_extension("lock"));
+    }
 }
 
 pub fn session(args: &Args, cwd: &Path) -> Result<Saved, Stop> {

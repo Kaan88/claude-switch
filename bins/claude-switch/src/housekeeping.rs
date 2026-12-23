@@ -6,10 +6,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use claude_switch_core::compact::{HandoverMarker, HandoverNote};
-use claude_switch_core::housekeeping::remove::{self, InUse, Removal};
+use claude_switch_core::housekeeping::remove::{self, Removal};
 use claude_switch_core::housekeeping::{
     self as hk, Build, Drive, Found, GroupKind, ItemAction, Loose, OrphanMark, Places, Report, ReportItem, Safety,
     Worktree, size_text,
@@ -105,7 +105,13 @@ pub struct Work {
     moved: usize,
     bytes: u64,
     kept: Vec<(Pick, String)>,
+    /// When the window was first asked to close meanwhile.
+    closing: Option<Instant>,
 }
+
+/// How long a window that is asked to close waits for a move. The checks stop at once and Git has a
+/// shorter limit, so only a shell that hangs takes longer; it would hold the window for good.
+const CLOSE_WAIT: Duration = Duration::from_secs(35);
 
 /// The page, kept behind its question, and the rows the question is about.
 #[derive(Clone)]
@@ -143,8 +149,10 @@ pub struct Housekeeping {
     at: Option<usize>,
     /// Why the row chosen last cannot be ticked, or what became of the last removal.
     why: Option<String>,
-    /// What stayed when it was to be removed, and why.
-    kept: HashMap<Removal, String>,
+    /// What stayed when it was to be removed, and why. A later look may find that it cannot go.
+    kept: HashMap<PathBuf, String>,
+    /// Something went while the list was still being made, which may show it.
+    outdated: bool,
     /// How far a removal is ("Moving 2 of 5…"); nothing can be ticked meanwhile.
     moving: Option<String>,
 }
@@ -211,12 +219,30 @@ impl AppState {
                 .list
                 .iter()
                 .flat_map(|tab| tab.session.iter().chain(&tab.resume_id).chain(&tab.last_verified))
-                .map(|id| id.to_ascii_lowercase()),
+                .map(String::as_str)
+                .chain(self.tabs.list.iter().filter_map(|tab| tab.native_session_id()))
+                .map(str::to_ascii_lowercase),
         );
         let from: Vec<String> =
             out.iter().filter_map(|id| self.marks.handover_from(id)).map(str::to_ascii_lowercase).collect();
         out.extend(from);
         out
+    }
+
+    /// What this window knows of the folders and sessions in use, and where to look.
+    fn housekeeping_places(&self, roots: &claude_switch_core::Roots) -> Places {
+        let places = Places {
+            folders: self.sessions.iter().map(|s| s.cwd.clone()).filter(|p| !p.as_os_str().is_empty()).collect(),
+            busy: self.busy_folders(),
+            active: self.housekeeping_active(),
+            build_roots: self.config.build_folders.iter().map(PathBuf::from).filter(|p| p.is_absolute()).collect(),
+            ..Places::default()
+        };
+        // Tests never look at this machine's own build output (`CARGO_TARGET_DIR`).
+        #[cfg(not(test))]
+        return places.with_environment(&roots.home);
+        #[cfg(test)]
+        Places { home: Some(roots.home.clone()), cargo_config_root: roots.home.parent().map(PathBuf::from), ..places }
     }
 
     /// Moves `picks` to the Recycle Bin, one after the other.
@@ -237,6 +263,7 @@ impl AppState {
             moved: 0,
             bytes: 0,
             kept: Vec::new(),
+            closing: None,
         });
         self.next_housekeeping_removal(now);
     }
@@ -245,31 +272,19 @@ impl AppState {
     fn next_housekeeping_removal(&mut self, now: Instant) {
         let Source::Real(roots) = &self.source else { return };
         let roots = roots.clone();
-        let mut in_use = InUse {
-            folders: self.busy_folders(),
-            sessions: self.housekeeping_active(),
-            home: Some(roots.home.clone()),
-        };
+        let here = self.housekeeping_places(&roots);
         let (config, bin, wake) = (self.config.clone(), Arc::clone(&self.recycle), self.wake_fn());
         let Some(work) = &mut self.housekeeping_work else { return };
         let Some(pick) = work.waiting.pop_front() else { return self.finish_housekeeping_removal(now) };
         let removal = pick.removal.clone();
-        let job = Job::start(wake, move |_, _| {
+        let job = Job::start(wake, move |cancel, _| {
             // Sessions started since, by another window or a terminal, are in the records on disk.
-            let (running, complete) = claude_switch_core::running::scan_checked(&roots, &config);
-            if !complete {
-                return Err("Switch could not tell which sessions run.".to_owned());
-            }
-            let marks =
-                Marks::load_for_inventory(&roots).map_err(|e| format!("marks.json could not be read ({e})."))?;
-            for session in running {
-                in_use.sessions.extend(marks.handover_from(&session.session_id).map(str::to_ascii_lowercase));
-                in_use.sessions.insert(session.session_id.to_ascii_lowercase());
-                in_use.folders.push(session.cwd);
-            }
-            in_use.folders.retain(|folder| !folder.as_os_str().is_empty());
-            remove::add_open_native(&roots, &marks, &mut in_use)?;
-            remove::remove(&removal, &roots, &in_use, bin.as_ref())
+            let in_use = || {
+                let mut places = here.clone();
+                remove::add_in_use(&roots, &config, &mut places)?;
+                Ok(places)
+            };
+            remove::remove(&removal, &roots, &in_use, bin.as_ref(), &|| cancel.cancelled())
         });
         match job {
             Ok(job) => work.moving = Some((pick, job)),
@@ -312,18 +327,16 @@ impl AppState {
         true
     }
 
-    /// Whether something is on its way to the Recycle Bin. What still waits is left alone when the
-    /// app is about to close.
-    pub fn housekeeping_moving(&mut self, closing: bool) -> bool {
-        match &mut self.housekeeping_work {
-            Some(work) => {
-                if closing {
-                    work.waiting.clear();
-                }
-                true
-            }
-            None => false,
+    /// Whether the window has to wait for a move before it closes. Asking stops the checks that run
+    /// and everything that waits, so it does not have to for long.
+    pub fn housekeeping_holds_close(&mut self, now: Instant) -> bool {
+        let Some(work) = &mut self.housekeeping_work else { return false };
+        let asked = *work.closing.get_or_insert(now);
+        work.kept.extend(work.waiting.drain(..).map(|pick| (pick, "The window was asked to close first.".to_owned())));
+        if let Some((_, job)) = &work.moving {
+            job.cancel();
         }
+        now.saturating_duration_since(asked) < CLOSE_WAIT
     }
 
     fn finish_housekeeping_removal(&mut self, now: Instant) {
@@ -332,17 +345,24 @@ impl AppState {
         if work.kept.is_empty() {
             self.toast(done.clone(), now);
         }
-        if let Some(Dialog::Housekeeping(d)) = &mut self.dialog {
+        if let Some(Dialog::Housekeeping(mut d)) = self.dialog.take_if(|d| matches!(d, Dialog::Housekeeping(_))) {
             d.moving = None;
+            if d.looking || d.outdated {
+                self.housekeeping_look(&mut d);
+            }
             d.why = Some(if work.kept.is_empty() {
                 format!("{done}. The space is free once you empty it.")
             } else {
-                format!("{done}. {} stayed; each says why.", work.kept.len())
+                format!("{done}. {} stayed; click one to read why.", work.kept.len())
             });
-            d.kept.extend(work.kept.into_iter().map(|(pick, why)| (pick.removal, why)));
+            d.kept.extend(work.kept.into_iter().map(|(pick, why)| (pick.removal.path().to_owned(), why)));
+            self.dialog = Some(Dialog::Housekeeping(d));
         } else if !work.kept.is_empty() {
-            let kept: Vec<String> =
-                work.kept.iter().map(|(pick, why)| format!("“{}” stayed. {why}", pick.title)).collect();
+            let kept: Vec<String> = work
+                .kept
+                .iter()
+                .map(|(pick, why)| format!("{} stayed. {why}", pick.removal.path().display()))
+                .collect();
             self.warn("Not everything was removed", format!("{done}.\n\n{}", kept.join("\n")));
         }
     }
@@ -378,6 +398,7 @@ impl AppState {
         d.open_notice = None;
         d.ticked.clear();
         d.kept.clear();
+        d.outdated = false;
         d.at = None;
         d.why = None;
         if !matches!(d.copy, CopyState::Copying(_)) {
@@ -388,48 +409,15 @@ impl AppState {
                 let roots = roots.clone();
                 let config = self.config.clone();
                 let known = self.housekeeping_known_ids();
-                let places = Places {
-                    folders: self
-                        .sessions
-                        .iter()
-                        .map(|s| s.cwd.clone())
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .collect(),
-                    busy: self.busy_folders(),
-                    active: self.housekeeping_active(),
-                    build_roots: self
-                        .config
-                        .build_folders
-                        .iter()
-                        .map(PathBuf::from)
-                        .filter(|p| p.is_absolute())
-                        .collect(),
-                    ..Places::default()
-                };
-                // Tests never look at this machine's own build output (`CARGO_TARGET_DIR`).
-                #[cfg(not(test))]
-                let places = places.with_environment(&roots.home);
-                #[cfg(test)]
-                let places = Places {
-                    home: Some(roots.home.clone()),
-                    cargo_config_root: roots.home.parent().map(PathBuf::from),
-                    ..places
-                };
+                let here = self.housekeeping_places(&roots);
                 self.housekeeping_run(generation, move || {
                     let listed = Marks::load_for_inventory(&roots);
-                    let mut places = places;
-                    let mut in_use = InUse {
-                        folders: std::mem::take(&mut places.busy),
-                        sessions: std::mem::take(&mut places.active),
-                        home: None,
-                    };
-                    let native = match &listed {
-                        Ok(marks) => remove::add_open_native(&roots, marks, &mut in_use),
-                        Err(_) => Ok(()),
-                    };
-                    (places.busy, places.active) = (in_use.folders, in_use.sessions);
+                    let mut places = here;
+                    let told = remove::add_in_use(&roots, &config, &mut places);
                     let mut found = hk::scan(&places, &roots, &config, &known);
-                    found.problems.extend(native.err());
+                    if listed.is_ok() {
+                        found.problems.extend(told.err());
+                    }
                     let listed = match listed {
                         Ok(listed) => listed,
                         Err(e) => {
@@ -539,6 +527,7 @@ impl Housekeeping {
             at: None,
             why: None,
             kept: HashMap::new(),
+            outdated: false,
             moving: None,
         }
     }
@@ -587,8 +576,9 @@ impl Housekeeping {
     }
 
     fn removed(&mut self, removal: &Removal) {
-        if let Some(report) = &mut self.report {
-            report.removed(removal);
+        match &mut self.report {
+            Some(report) => report.removed(removal),
+            None => self.outdated = true,
         }
         self.rebuild_lines();
     }
@@ -607,8 +597,13 @@ impl Housekeeping {
             .collect()
     }
 
+    /// What is ticked. A folder inside another ticked one goes with it, and is not counted twice.
     fn picks(&self) -> Vec<Pick> {
-        self.removable(None).into_iter().filter(|pick| self.ticked.contains(&pick.removal)).collect()
+        let mut picks = self.removable(None);
+        picks.retain(|pick| self.ticked.contains(&pick.removal));
+        let folders: Vec<PathBuf> = picks.iter().map(|pick| pick.removal.path().to_owned()).collect();
+        picks.retain(|pick| pick.removal.path().ancestors().skip(1).all(|outer| !folders.iter().any(|f| f == outer)));
+        picks
     }
 
     fn group_state(&self, kind: GroupKind) -> Option<TickState> {
@@ -637,16 +632,28 @@ impl Housekeeping {
     /// Ticks or unticks a row, or says why it cannot go.
     fn tick(&mut self, at: usize) {
         self.at = Some(at);
-        self.why = None;
+        self.why = self.item(at).and_then(|item| self.stayed(item)).cloned();
         match self.item(at).map(|item| item.removal.clone()) {
             Some(Ok(removal)) => {
                 if !self.ticked.remove(&removal) {
                     self.ticked.insert(removal);
                 }
             }
-            Some(Err(why)) => self.why = Some(why),
+            Some(Err(why)) => {
+                self.why.get_or_insert(why);
+            }
             None => {}
         }
+    }
+
+    /// Why the row stayed when it was to go.
+    fn stayed(&self, item: &ReportItem) -> Option<&String> {
+        let own = match (&item.removal, &item.action) {
+            (Ok(removal), _) => removal.path(),
+            (Err(_), ItemAction::CopyPath(path)) => path,
+            _ => return None,
+        };
+        self.kept.get(own)
     }
 
     fn tick_head(&mut self, at: usize) {
@@ -816,7 +823,7 @@ impl Housekeeping {
                         let tick = if idle { Tick::new(ticked) } else { Tick::disabled(ticked) };
                         draw_tick(p, &pal, tick_box, focus(tick));
                     }
-                    let kept = item.removal.as_ref().ok().and_then(|removal| self.kept.get(removal));
+                    let kept = self.stayed(&item);
                     let tx = r.x + TICK + 24.0;
                     let size = if item.size > 0 { size_text(item.size) } else { String::new() };
                     let sw = if size.is_empty() { 0.0 } else { p.measure(Face::Semibold, 12.0, &size) + 12.0 };
@@ -952,14 +959,14 @@ impl Housekeeping {
                 text.push('\n');
             }
         }
-        if picks.iter().any(|pick| matches!(pick.removal, Removal::Worktree { .. })) {
+        if picks.iter().any(|pick| matches!(pick.removal, Removal::Build(_))) {
             text.push_str(
-                "A worktree goes with the files Git ignores in it, such as .env files. \
-                 Its branch and commits stay in the repository.\n\n",
+                "A build folder goes with everything in it, also a file someone put there by hand. \
+                 Cargo makes only its own output again.\n\n",
             );
         }
         text.push_str(
-            "Switch looks at each one again right before it moves, and leaves what is in use or has changes. \
+            "Switch looks at each one again right before it moves, and leaves what it finds in use or changed. \
              The space is free once you empty the Recycle Bin.",
         );
         if st.source.is_demo() {

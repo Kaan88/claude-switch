@@ -163,9 +163,11 @@ Updated 2026-12-22. Read `DESIGN.md` first. Line numbers under "Open" are those 
   newest part of the chat, tool results included, as it was (growing with the model's window), and write the summary ahead of
   time, so that a handover is quick and a retry does not start over.
 
-- **Housekeeping is one long list with no way to act on it** (owner, 2026-12-22). `housekeeping.rs:511` `click` offers copy, open
-  folder, fold a group and look again. It needs actions per row and for a selection, and grouping or filters. Nothing is
-  deleted for good: use the Recycle Bin and ask first.
+- **Remove Git worktrees in Housekeeping** (cut from `fix/housekeeping` after two reviews, 2026-12-23). They are listed only.
+  Conditions of both reviews: the folder is held and its identity, HEAD, registration, lock, merged and pushed state and any
+  unfinished operation are checked again right before the move; a rest period, since an agent in the repository's root can
+  work in a worktree by path; commits only the worktree's own reflog knows keep it; files Git ignores are counted and named
+  in the question; no repository inside it, below `target` neither; and one real worktree moved by hand on Windows.
 
 - **Brave as a second search service in native tabs** (owner, 2026-12-22). `crates/agent/src/tools/search.rs` has Brave's web
   search as one of the providers, one used at a time. SearXNG stays first. To add: Brave takes over when SearXNG fails or finds
@@ -569,12 +571,12 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
   --workspace` (3,254 passed), CI on Windows and Linux, CodeQL. Not checked: the page on real data. Replaced on
   2026-12-22 (next item).
 - **Housekeeping can act, and Clean up duplicates says why** (owner, 2026-12-22, `fix/housekeeping`): Housekeeping
-  has a filter, a selection and Remove… to the Recycle Bin after one question, checked again per item right before
-  the move; rows that cannot go say why. Clean up duplicates compares what a fork really shares, lists pairs that are almost the
-  same with what is missing, and a row that cannot be ticked shows its reason on a click. The question names every path, and a native session
-  open in another window keeps its folder. Checked: the tests of
-  both pages and their core modules, clippy, pictures of both pages. Not checked: a real Recycle Bin call, the live
-  window.
+  has a filter, a selection and Remove… to the Recycle Bin for handover notes, empty former worktrees and, on Windows,
+  cargo build folders, after one question that names every path and with each item checked again right before the move. Clean up
+  duplicates compares what a fork really shares, lists pairs that are almost the same with what is missing, and a row that
+  cannot be ticked shows its reason on a click. Checked: the tests of both pages and their core modules, clippy, pictures of
+  both pages, and the real Windows Recycle Bin with small folders made for it. Not checked: the live window, a real Trash on
+  Linux or macOS.
 - **A refused ChatGPT handover is offered again after a restart** (merged 2026-12-14, PR #66): the submitted text is
   saved unopened before the shell call and settled only when the shell accepts the link; the active mark holds a
   flat `covers:` list of earlier revisions (only plain kept handovers of the same session). Checked: `cargo test

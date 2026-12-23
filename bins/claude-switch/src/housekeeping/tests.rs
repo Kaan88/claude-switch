@@ -399,14 +399,31 @@ fn reopening_drops_stale_scan_generation() {
 
 const HOUR: std::time::Duration = std::time::Duration::from_secs(3600);
 
-/// A window over temporary folders: a merged and pushed worktree, one with a draft, a build folder
-/// and two notes, all old enough to go.
+/// A window over temporary folders: a former worktree `was`, a merged and pushed worktree, a build
+/// folder and two notes, all old enough to go.
 struct Real {
     _scratch: Scratch,
     root: PathBuf,
     roots: Roots,
     bin: Arc<claude_switch_core::delete::FolderBin>,
     st: AppState,
+}
+
+/// Makes `root` and everything in it two days old.
+fn rest(root: &Path) {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_WRITE_ATTRIBUTES, and a folder opens only with FILE_FLAG_BACKUP_SEMANTICS.
+        options.access_mode(0x100).custom_flags(0x0200_0000);
+    }
+    #[cfg(not(windows))]
+    options.read(true);
+    if root.is_dir() {
+        std::fs::read_dir(root).unwrap().for_each(|entry| rest(&entry.unwrap().path()));
+    }
+    options.open(root).unwrap().set_modified(std::time::SystemTime::now() - 48 * HOUR).unwrap();
 }
 
 const CLOSED: &str = "99999999-0000-4000-8000-000000000021";
@@ -429,12 +446,15 @@ impl Real {
         git(&main, &["commit", "-q", "-m", "first"]);
         git(&main, &["remote", "add", "origin", remote.to_str().unwrap()]);
         git(&main, &["push", "-q", "origin", "main"]);
-        for name in ["done", "draft"] {
+        for name in ["done", "was"] {
             git(&main, &["worktree", "add", "-q", root.join(name).to_str().unwrap(), "-b", name]);
         }
-        put(&root.join("draft/idea.txt"), "not committed");
+        std::fs::remove_dir_all(main.join(".git/worktrees/was")).unwrap();
+        std::fs::remove_file(root.join("was/README")).unwrap();
         put(&root.join("cargo/tiles/CACHEDIR.TAG"), CARGO_TAG);
         put(&root.join("cargo/tiles/debug/deps/tiles"), &"x".repeat(4096));
+        put(&root.join("cargo/tiles/debug/.cargo-lock"), "");
+        rest(&root.join("cargo"));
         for id in [CLOSED, OPENED] {
             let note = claude_switch_core::compact::save(&roots, id, "the note").unwrap();
             let file = std::fs::File::options().write(true).open(note).unwrap();
@@ -502,9 +522,10 @@ impl Real {
 fn rows_are_ticked_by_mouse_by_keyboard_by_heading_and_all_at_once() {
     let mut t = Real::new("cs-hk-tick");
     t.page().set_filter(Filter::Removable);
-    t.page().expanded = [GroupKind::BuildFolders, GroupKind::Worktrees, GroupKind::HandoverNotes].into();
+    t.page().expanded = [GroupKind::BuildFolders, GroupKind::FormerWorktrees, GroupKind::HandoverNotes].into();
     t.page().rebuild_lines();
-    let tree = line_of(t.page(), "done");
+    assert!(!t.page().lines.iter().any(|l| matches!(l, Line::Item(i) if i.title.contains("branch done"))));
+    let tree = line_of(t.page(), "was");
     t.press(PICK_ROW + tree as u32);
     assert_eq!(t.ticked().len(), 1);
     t.press(PICK_ROW + tree as u32);
@@ -542,7 +563,8 @@ fn a_selection_is_asked_about_once_and_goes_to_the_bin_and_cancel_keeps_the_page
     t.press(REMOVE);
     let (title, text) = t.question();
     assert_eq!(title, format!("Move {} items ({size}) to the Recycle Bin?", picks.len()));
-    assert!(text.contains("2 worktrees") && text.contains("2 notes") && text.contains("1 build folder"), "{text}");
+    assert!(text.contains("1 former worktree folder") && text.contains("2 notes"), "{text}");
+    assert_eq!(text.contains("1 build folder") && text.contains("put there by hand"), cfg!(windows), "{text}");
     for pick in &picks {
         assert!(text.lines().any(|line| Path::new(line) == pick.removal.path()), "{pick:?} is not named in\n{text}");
     }
@@ -551,17 +573,25 @@ fn a_selection_is_asked_about_once_and_goes_to_the_bin_and_cancel_keeps_the_page
     assert!(t.bin.moved().is_empty());
 
     t.press(REMOVE);
+    put(&t.root.join("was/idea.txt"), "written after the question");
     crate::dialogs::click(&mut t.st, Instant::now(), crate::dialogs::OK, 0.0);
     t.finish();
-    assert!(!t.root.join("done").exists() && !t.root.join("cargo/tiles").exists());
+    assert_eq!(t.root.join("cargo/tiles").exists(), !cfg!(windows));
     assert_eq!(t.bin.moved().len(), picks.len() - 1);
     assert!(t.bin.removed_permanently().is_empty());
-    assert_eq!(std::fs::read_to_string(t.root.join("draft/idea.txt")).unwrap(), "not committed");
+    assert!(t.root.join("was/idea.txt").is_file() && t.root.join("done/README").is_file());
     let kept: Vec<String> = t.page().kept.values().cloned().collect();
     assert_eq!(kept.len(), 1);
-    assert!(kept[0].contains("1 changed or new file"), "{kept:?}");
+    assert!(kept[0].contains("contains files"), "{kept:?}");
     let left = t.page().removable(None);
     assert_eq!(left.len(), 1, "what went is off the page");
+
+    // Its reason is there to read, also once a later look finds that it cannot go at all.
+    t.page().expanded.insert(GroupKind::FormerWorktrees);
+    t.page().rebuild_lines();
+    let row = line_of(t.page(), "was");
+    t.press(PICK_ROW + row as u32);
+    assert_eq!(t.page().why.as_ref(), Some(&kept[0]));
 }
 
 /// The list was made while nothing ran. A session started since, in another window or a terminal,
@@ -572,13 +602,13 @@ fn a_session_that_starts_after_the_question_keeps_its_folder_and_its_note() {
     t.key(KeyName::Char('a'), true);
     t.press(REMOVE);
     let record = serde_json::json!({"pid":std::process::id(), "sessionId":OPENED,
-        "cwd":t.root.join("done"), "kind":"interactive", "startedAt":0});
+        "cwd":t.root.join("was"), "kind":"interactive", "startedAt":0});
     put(&t.roots.primary_cli_dir().join("sessions").join(format!("{}.json", std::process::id())), &record.to_string());
     let (running, _) = claude_switch_core::running::scan_checked(&t.roots, &t.st.config);
     assert_eq!(running.len(), 1, "the record counts as a running session");
     crate::dialogs::click(&mut t.st, Instant::now(), crate::dialogs::OK, 0.0);
     t.finish();
-    assert!(t.root.join("done/README").is_file());
+    assert!(t.root.join("was/.git").is_file());
     let kept: Vec<String> = t.page().kept.values().cloned().collect();
     assert!(kept.iter().any(|why| why.contains("A session or tab works in it")), "{kept:?}");
     assert!(kept.iter().any(|why| why.contains("is open")), "{kept:?}");
@@ -594,7 +624,7 @@ fn a_native_session_opened_elsewhere_after_the_question_keeps_its_folder() {
     let mut t = Real::new("cs-hk-native");
     t.key(KeyName::Char('a'), true);
     t.press(REMOVE);
-    let done = t.root.join("done");
+    let done = t.root.join("was");
     let transcript = claude_switch_core::config::native_history(&t.roots, &done, ID);
     let said = serde_json::json!({"type":"user", "uuid":"u1", "parentUuid":null, "sessionId":ID, "cwd":done,
         "timestamp":"2026-12-01T10:00:00.000Z", "message":{"role":"user", "content":"hello"}});
@@ -602,19 +632,17 @@ fn a_native_session_opened_elsewhere_after_the_question_keeps_its_folder() {
     let _lock = claude_switch_core::native_lock::try_lock(&transcript).unwrap();
     crate::dialogs::click(&mut t.st, Instant::now(), crate::dialogs::OK, 0.0);
     t.finish();
-    assert!(done.join("README").is_file());
+    assert!(done.join(".git").is_file());
     assert!(t.page().kept.values().any(|why| why.contains("A session or tab works in it")));
 }
 
 #[test]
-fn a_page_opened_during_a_move_and_a_closing_window_wait_for_it() {
+fn a_page_opened_during_a_move_shows_it_and_ends_with_a_fresh_list() {
     let mut t = Real::new("cs-hk-reopen");
     t.key(KeyName::Char('a'), true);
     let total = t.page().picks().len();
     t.press(REMOVE);
     crate::dialogs::click(&mut t.st, Instant::now(), crate::dialogs::OK, 0.0);
-    assert!(!t.st.ask_quit(), "the window stays until the moves are done");
-    assert!(t.st.info.is_some(), "and says so");
     t.st.dialog = None;
     t.st.ask_housekeeping();
     assert!(t.page().moving.as_ref().is_some_and(|text| text.contains(&format!("of {total}"))));
@@ -622,10 +650,78 @@ fn a_page_opened_during_a_move_and_a_closing_window_wait_for_it() {
     t.key(KeyName::Char('a'), true);
     t.key(KeyName::Delete, false);
     assert!(t.page().picks().is_empty());
+    // Behind a real window the list is still being made, and will show what goes meanwhile.
+    t.page().looking = true;
+    let late = t.page().report.take().unwrap();
+    while t.bin.moved().len() < total {
+        t.st.take_housekeeping_jobs(Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    if t.st.housekeeping_work.is_some() {
+        t.page().looking = false;
+        t.page().report = Some(late);
+    }
     t.finish();
-    assert!(t.page().moving.is_none());
-    assert_eq!(t.bin.moved().len(), total - 1);
+    assert!(t.page().moving.is_none() && !t.page().looking);
+    assert!(t.page().removable(None).is_empty(), "{:?}", t.page().removable(None));
     assert!(t.st.ask_quit());
+}
+
+/// Closing ends what waits and says so, and never waits for good.
+#[test]
+fn a_window_that_is_to_close_stops_the_moves_and_tells_what_stayed() {
+    let mut t = Real::new("cs-hk-close");
+    t.key(KeyName::Char('a'), true);
+    let total = t.page().picks().len();
+    t.press(REMOVE);
+    crate::dialogs::click(&mut t.st, Instant::now(), crate::dialogs::OK, 0.0);
+    assert!(!t.st.ask_quit(), "the one under way is waited for");
+    assert!(t.st.info.as_ref().is_some_and(|info| info.message().contains("did not go yet stays")));
+    let now = Instant::now();
+    assert!(t.st.housekeeping_holds_close(now));
+    assert!(!t.st.housekeeping_holds_close(now + CLOSE_WAIT), "a shell that hangs does not hold the window");
+    t.finish();
+    assert!(t.bin.moved().len() <= 1);
+    assert_eq!(t.page().kept.len() + t.bin.moved().len(), total);
+    assert!(t.page().kept.values().any(|why| why.contains("asked to close")));
+    assert!(t.st.ask_quit());
+}
+
+/// The chat is open here, so its folder is known although nothing was written in it yet.
+#[test]
+fn an_empty_native_chat_in_this_window_does_not_stop_every_removal() {
+    const ID: &str = "ses_empty_here";
+    let mut t = Real::new("cs-hk-empty-native");
+    let folder = t.root.join("done");
+    let transcript = claude_switch_core::config::native_history(&t.roots, &folder, ID);
+    put(&transcript, "");
+    let _lock = claude_switch_core::native_lock::try_lock(&transcript).unwrap();
+    let new = crate::tabs::NewTab { label: "new".into(), color: [0; 3], session: None, account: None };
+    let tab = t.st.tabs.open(new, crate::term::Term::empty((80, 24)));
+    let tab = t.st.tabs.get_mut(tab).unwrap();
+    tab.folder = Some(folder);
+    tab.native_opening = Some(ID.to_owned());
+    t.key(KeyName::Char('a'), true);
+    let total = t.page().picks().len();
+    t.press(REMOVE);
+    crate::dialogs::click(&mut t.st, Instant::now(), crate::dialogs::OK, 0.0);
+    t.finish();
+    assert_eq!(t.bin.moved().len(), total, "{:?}", t.page().kept);
+}
+
+#[test]
+fn a_folder_inside_a_ticked_one_is_counted_and_moved_once() {
+    let mut found = demo();
+    let outer = found.builds[0].clone();
+    let inner = Build { path: outer.path.join("target"), size: 1000, ..outer.clone() };
+    found.builds.push(inner);
+    let mut d = Housekeeping::new();
+    d.apply(Update { generation: 0, found, marks: Vec::new(), marks_total: 0 });
+    d.tick_all(Some(GroupKind::BuildFolders));
+    let picks = d.picks();
+    assert_eq!(picks.iter().map(|p| p.removal.path()).collect::<Vec<_>>(), [outer.path.as_path()]);
+    d.removed(&picks[0].removal);
+    assert!(d.removable(Some(GroupKind::BuildFolders)).is_empty());
 }
 
 #[test]
@@ -634,9 +730,12 @@ fn a_row_that_cannot_go_has_no_box_and_says_why() {
     let mut d = open(&mut st);
     d.expanded = d.report.as_ref().unwrap().groups.iter().map(|g| g.kind).collect();
     d.rebuild_lines();
-    for (title, why) in
-        [("branch eviction", "not merged"), ("00000000-note.md", "not opened yet"), ("Tile cache review", "90 days")]
-    {
+    for (title, why) in [
+        ("branch eviction", "not merged"),
+        ("branch cache", "only lists worktrees"),
+        ("00000000-note.md", "not opened yet"),
+        ("Tile cache review", "90 days"),
+    ] {
         let at = line_of(&d, title);
         assert!(d.click(&mut st, PICK_ROW + at as u32));
         assert!(d.picks().is_empty(), "{title}");

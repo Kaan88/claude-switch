@@ -4780,41 +4780,54 @@ found a long list with nothing to do on it useless, so what the user chooses can
 spoke against it handled per kind (`core::housekeeping::remove`). `ReportItem::removal` holds either what to
 move or the sentence that says why the row is only reported.
 
-- **Build folders** go when the tag is still there, no session or tab works in the project they
-  belong to, every entry at the top is one cargo makes, Git tracks nothing in them, and no link in
-  them leads out.
-- **Git worktrees** go when Git still lists them, they are not locked, nobody works in them, their
-  commits are in the main branch and on a remote, and `git status` (untracked files and submodules
-  included) reports nothing. What `git status` leaves out is looked for too: files marked
-  assume-unchanged or skip-worktree, another checkout in an ignored folder, and links that lead out of
-  the folder. The place must still be that worktree, at the listed commit; another repository there, or a
-  folder without its `.git`, stays. The question says that files Git ignores go with the folder. Branch and
-  commits stay in the repository, and so does the registration: the next scan lists it as a missing checkout
-  with the prune command. A missing checkout itself is only reported.
-- **Folders that once were worktrees** go when they hold nothing but the `.git` file.
-- **Handover notes** go when they were opened (no unopened marker), are older than 24 hours, and neither
+- **Build folders** go, on Windows only, when the tag is still there, no session or tab that Switch
+  knows of works in a project that may build into them, nothing in them changed in the last 24 hours,
+  every entry at the top is one cargo makes, Git tracks nothing in them, they hold no repository (with a
+  checkout or bare), no link in them leads out and no drive is mounted in them. A project may build into
+  its `target` and into every `target-dir` and `build-dir` that a Cargo configuration around it or Switch's own environment
+  names; of a path with a template (`D:/build/{workspace-path-hash}`) the folder before the template
+  counts. A configuration that cannot be read, or that uses `include`, keeps every build folder while
+  something works there. What a user put deeper down by hand is not recognized, and the question says so.
+- **Git worktrees** are only listed, with their state and a command to copy. Two reviews found what is
+  still missing for a safe removal; the conditions are in `docs/TODO.md`.
+- **Folders that once were worktrees** go when Git still does not list them and they hold nothing but the
+  `.git` file, which still names the same repository.
+- **Handover notes** go when they have no unopened marker, are older than 24 hours, and neither
   their session nor one it was handed over to is open. An unmarked note may be one on its way to
   its session, hence the day.
 - **Orphaned session marks** are only reported. They are entries in `marks.json`, take no space, and Switch
   prunes them after 90 days of observed absence.
 
-One question names the number, the size and every path of what goes, per kind. A worker then takes one item at
-a time. For each it reads the running sessions again and takes the open tabs, sessions waiting for an answer
-included, from the window as they are at that moment, and repeats every check above; a list of running sessions that
-cannot be read stops the move. On Windows it also renames the folder and back, which fails while any program has
-a file in it open or works in it. Then the folder goes to the Recycle Bin with the same call and size checks as a
-deleted session. What stays says why on its row. Closing the page does not stop the moves, and a page
-opened meanwhile shows them. The window does not close until they are done, and says so.
+One question names the number, the size and every path of what goes, per kind; a folder inside another chosen
+one goes with it and is counted once. A worker then takes one item at a time. It opens the item and keeps it
+open, so that no other folder or file can get its identity, does the long checks, and then looks a second time
+at everything that is quick to check: the sessions in use, the tag, the marker. Directly before the move the path must
+still lead to the item that was opened. What stays says why on its row. Closing the page does not stop
+the moves, and a page opened meanwhile shows them and looks again at the end.
 
-Native sessions have no running-session record. One open in another window or in the headless program is found by
-the writer lock beside its transcript; one whose folder cannot be told stops the move. A worktree also stays while
-a rebase, merge, cherry-pick, revert or bisect in it is unfinished, with a bare repository in it, or with a drive
-or folder mounted in it. `git status` is asked a second time as the last step before the move.
+What is in use comes from this window's tabs (sleeping ones and native chats included), Claude Code's records
+of running sessions, and writer locks. A native session in another window is found by the lock beside its
+transcript. The headless program keeps its sessions in its own folder, where Housekeeping reads the
+locks too; with `--session-dir` it holds a lock beside a small note there (`elsewhere/`) while it
+runs. A lock that cannot be tried, a record without a folder or a session whose folder nothing tells stops the
+move: not knowing means keep. A headless program older than this, a shell and a build started by hand are not
+known; the rest period and, on Windows, open files are what protects their folders. A sleeping tab of another
+window is not known either.
 
-What is left: the Recycle Bin and Trash take paths and not handles, so something that starts in
-the moment between the last check and the move is not seen. The folder can then be restored from
-the Recycle Bin, which is why nothing is deleted for good. Windows' Recycle Bin takes no path past
-200 UTF-16 units and nothing larger than its own limit; such a folder stays and its row says so.
+On Windows files and folders go through `IFileOperation` with `FOFX_RECYCLEONDELETE`, without connected
+files (`report.html` and `report_files`), and with a progress sink that ends anything but one move of the
+whole item to the Recycle Bin, so it cannot turn into a permanent delete and asks nothing. The shell
+refuses a folder in which a program has a file open. Afterwards the item kept open must be found in the
+Recycle Bin. The bin takes no path past 200 UTF-16 units and nothing larger than its own limit;
+such a folder stays and its row says so. On Linux a move is only ever a rename into the home Trash: on another
+drive it stays, because a copy followed by a delete loses what is written meanwhile. macOS uses the system's Trash.
+
+Each Git command has 30 seconds and is then ended with everything it started, and the item stays. When the
+window is asked to close, the checks stop, what did not move yet stays, and the window waits only for the
+move under way, at most 35 seconds in case the shell hangs.
+
+What is left: the shell takes a path and not a handle, so something that starts in the moment between the last
+look and the move is not seen. The item can then be restored from the Recycle Bin.
 
 ## Clean up duplicates
 
@@ -4846,8 +4859,10 @@ before a compaction) is the same when its id is.
 
 Three things differ between a session and its own fork without either holding a word of its own, so
 they are not compared (2026-12-22; before that no real fork could match): the context Claude Code writes for
-itself (`records::own_context`), the session's name (`custom-title`), and a queued or last prompt that
-only repeats a prompt the same transcript holds. A queued prompt that was never sent is compared. Links
+itself (`records::own_context`), the session's name (`custom-title`), and the record of a queued or last prompt
+whose own message the same transcript holds. Each queued prompt needs a later prompt of its own with the same
+text, so one that was never sent is compared, also when the same words were sent before. A last prompt must be that of the
+prompt right before or after it. Links
 to these records are followed to the nearest compared one. Seven top-level fields that only say which run
 wrote a record are not compared either (`RUN_FIELDS`: `requestSessionId`, `promptId`, `slug`, `forkedFrom`,
 `turnAttributionKey`, `entrypoint`, `sessionKind`): in the owner's sessions they are what differs between the same
@@ -4858,8 +4873,9 @@ is recorded during the scan.
 Three kinds are listed, each under its own heading:
 
 - **All in** (a copy): session A is in the same project as B, begins with the same record, and its records
-  appear in B in the same order (a subsequence, counting repeats). Of two sessions with the same records
-  (a branch nobody went on with) only the one changed later is listed. The holder named is the
+  appear in B in the same order (a subsequence, counting repeats). A record on A's active branch must also be on B's: after a rewind the turns
+  left behind are still in the file, but no longer in the chat. Of two sessions with the same records
+  (a branch nobody went on with) only the one changed later is listed; at equal times the ID decides. The holder named is the
   longest such session, which is never listed itself. Two sessions that went on separately from one
   handover note each hold turns the other lacks, so neither is a copy.
 - **Almost the same (report-only):** at least half of A's messages (and two or more) are in B, but not
@@ -4896,8 +4912,9 @@ refuses such a holder as defense in depth).
 **Hide** runs on Windows on a worker under the launch lock. Linux and macOS list the findings
 and leave transcripts visible because Switch cannot exclude concurrent writers there. The worker
 rechecks pins, running state, account
-identity, the holder's scanned prefix, the candidate's whole-file SHA-256 and the sibling
-folder's content coverage. Holder growth requires a newline at the scanned boundary.
+identity, the whole-file SHA-256 of both transcripts and the sibling folder's content coverage. The holder
+is kept open against writing and replacing until the candidate is hidden. One that grew since the scan is refused, since
+a rewind in the new part was not compared.
 Switch leaves the session's folder, marks and summaries in place.
 
 Before renaming anything, Switch writes a record to

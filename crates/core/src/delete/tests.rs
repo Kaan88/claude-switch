@@ -425,3 +425,35 @@ fn native_delete_refuses_ambiguous_ids_and_claude_uuids() {
     let err = delete_unattended(&roots, &config, ID, &bogus, &bin, || Ok(())).unwrap_err();
     assert!(bogus.is_file() && bin.moved().is_empty(), "err={err}");
 }
+
+/// Never a copy that is then deleted: across drives nothing moves.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_linux_trash_takes_a_folder_by_a_rename_or_not_at_all() {
+    use std::os::unix::fs::MetadataExt as _;
+    let t = crate::util::testing::TempDir::new("trash-rename");
+    let trash = t.0.join("Trash");
+    let make = |at: &std::path::Path| {
+        std::fs::create_dir_all(at).unwrap();
+        std::fs::write(at.join("a file"), "kept").unwrap();
+        at.to_owned()
+    };
+    for (n, name) in ["some folder", "some folder.2"].into_iter().enumerate() {
+        let folder = make(&t.0.join(format!("work-{n}")).join("some folder"));
+        rename_into_trash(&folder, &trash).unwrap();
+        assert!(!folder.exists());
+        assert_eq!(std::fs::read_to_string(trash.join("files").join(name).join("a file")).unwrap(), "kept");
+        let note = std::fs::read_to_string(trash.join("info").join(format!("{name}.trashinfo"))).unwrap();
+        assert!(note.starts_with("[Trash Info]\nPath=/") && note.contains("some%20folder\nDeletionDate=20"), "{note}");
+    }
+    // Another file system, where this computer has one to write to.
+    let shm = std::path::Path::new("/dev/shm");
+    if std::fs::metadata(shm).is_ok_and(|m| m.dev() != std::fs::metadata(&t.0).unwrap().dev()) {
+        let folder = make(&shm.join(format!("switch-trash-{}", std::process::id())));
+        let result = rename_into_trash(&folder, &trash);
+        let whole = folder.join("a file").is_file();
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(result.unwrap_err().to_string().contains("another drive") && whole);
+        assert_eq!(std::fs::read_dir(trash.join("info")).unwrap().count(), 2, "no note is left of it");
+    }
+}

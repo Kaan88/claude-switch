@@ -595,9 +595,9 @@ fn a_transcript_over_the_size_limit_is_skipped_and_kept() {
     assert!(read_within("dir", FileKey { account: "main".into(), file: t.0.clone() }, 1 << 30, || false).is_none());
 }
 
-/// Finding 1: `still_holds` compares full content SHA-256 of the candidate and scanned-prefix
-/// SHA-256 of the holder, catching a same-size edit with the old mtime restored and a holder
-/// rewritten in place (even if it grew larger).
+/// Finding 1: `still_holds` compares the full content SHA-256 of the candidate and of the holder,
+/// catching a same-size edit with the old mtime restored and a holder rewritten in place (even if it
+/// grew larger).
 #[test]
 fn still_holds_rejects_same_size_edit_with_old_mtime_and_rewritten_holder() {
     let (t, long, short) = pair("duplicates-digest");
@@ -606,10 +606,13 @@ fn still_holds_rejects_same_size_edit_with_old_mtime_and_rewritten_holder() {
     let found = scan(&entries, &none(), later).remove(0);
     assert_eq!(still_holds(&found, later), Ok(()));
 
-    // Appending a new turn to the holder keeps its scanned prefix byte-identical -> still ok.
+    // What the holder got since was not compared: a rewind there would leave the shared turns behind.
+    let scanned = std::fs::read(&long).unwrap();
     let mut long_append = File::options().append(true).open(&long).unwrap();
     writeln!(long_append, "{}", record("user", json!("follow-up"), "a4", "2026-12-01T10:05:00Z")).unwrap();
     drop(long_append);
+    assert_eq!(still_holds(&found, later), Err(Kept::HolderMissing));
+    std::fs::write(&long, scanned).unwrap();
     assert_eq!(still_holds(&found, later), Ok(()));
 
     // Same-size edit on the candidate with the exact old mtime restored -> caught by SHA-256!
@@ -632,7 +635,7 @@ fn still_holds_rejects_same_size_edit_with_old_mtime_and_rewritten_holder() {
     let mut rewritten = lines("z", 4);
     rewritten.push_str(&format!(
         "{}\n",
-        record("user", json!("extra padding to make it longer"), "z9", "2026-12-01T10:09:00Z")
+        record("assistant", json!("extra padding to make it longer"), "z9", "2026-12-01T10:09:00Z")
     ));
     assert!(rewritten.len() as u64 > found.holder_digest.bytes);
     put(&long, &rewritten);
@@ -854,22 +857,6 @@ fn agent_settings_are_compared_as_whole_records() {
     assert_eq!(find(&[holder, copy], &none(), NOW).len(), 1);
 }
 
-#[test]
-fn holder_growth_requires_a_newline_at_the_scanned_boundary() {
-    let (_t, long, short) = pair("dup-no-trailing-newline");
-    let text = lines("a", 4);
-    put(&long, text.strip_suffix('\n').unwrap());
-    old(&long);
-    let entries = [entry("long", "main", &long), entry("short", "main", &short)];
-    let later = crate::modified_ms(&short) + QUIET_MS + 1000;
-    let found = scan(&entries, &none(), later).remove(0);
-    assert_eq!(still_holds(&found, later), Ok(()));
-    let mut file = File::options().append(true).open(&long).unwrap();
-    writeln!(file, "{}", record("user", json!("new turn"), "new", "2026-12-02T12:00:00Z")).unwrap();
-    drop(file);
-    assert_eq!(still_holds(&found, later), Err(Kept::HolderMissing));
-}
-
 /// Finding 5: a metadata error on a project entry (e.g. a broken junction or dangling symlink)
 /// marks `ambiguous_transcript_ids` and `ScanCache` as partial rather than silently skipping it.
 #[test]
@@ -967,7 +954,8 @@ fn newer_bookkeeping_is_ignored_and_a_call_without_its_message_keeps_the_candida
         format!("{}\n", record("assistant", use_, &format!("{tag}-call"), "2026-12-01T11:00:00Z"))
     };
     let whole = std::fs::read_to_string(&long).unwrap();
-    put(&long, &format!("{whole}{}{}", call("long"), lines("later", 1)));
+    let later = record("assistant", json!("later"), "later", "2026-12-01T11:01:00Z");
+    put(&long, &format!("{whole}{}{later}\n", call("long")));
     old(&long);
     let announced = |input: &str| {
         call("short")
@@ -1084,6 +1072,16 @@ fn a_session_with_anything_of_its_own_is_only_reported_with_what_it_is() {
         (
             "a prompt that was queued and never sent",
             vec![json!({"type":"queue-operation", "operation":"enqueue", "content":"unsent idea"})],
+            Own::Records,
+        ),
+        (
+            "a prompt queued again and not sent again",
+            vec![json!({"type":"queue-operation", "operation":"enqueue", "content":"step 1"})],
+            Own::Records,
+        ),
+        (
+            "a last prompt that is not the last one it holds",
+            vec![json!({"type":"last-prompt", "lastPrompt":"step 1", "leafUuid":"step 3-answer"})],
             Own::Records,
         ),
         (
@@ -1225,4 +1223,65 @@ fn a_fork_with_run_fields_of_its_own_is_found_and_kept_once_either_file_changes(
     std::fs::write(&pair.first, first).unwrap();
     std::fs::write(&pair.branch, &branch[..branch.len() / 2]).unwrap();
     assert_eq!(still_holds(&scan.found[0], later), Err(Kept::HolderMissing));
+}
+
+/// Each queued prompt is one sent later; which of them repeats which is told by their order.
+#[test]
+fn a_queued_prompt_is_held_only_by_a_prompt_of_its_own_after_it() {
+    let build = |records: &[(&str, &str)]| {
+        let mut t = Transcript::default();
+        for (k, (kind, text)) in records.iter().enumerate() {
+            assert!(t.add(&match *kind {
+                "queue" => json!({"type":"queue-operation", "operation":"enqueue", "content":text}),
+                _ => record(kind, json!(text), &format!("u{k}"), "2026-12-01T10:00:00Z"),
+            }));
+        }
+        t.settle();
+        t.turns.len()
+    };
+    assert_eq!(build(&[("queue", "again"), ("user", "again")]), 1);
+    assert_eq!(build(&[("user", "again"), ("queue", "again")]), 2);
+    assert_eq!(build(&[("queue", "again"), ("queue", "again"), ("user", "again")]), 2);
+    assert_eq!(build(&[("queue", "again"), ("queue", "again"), ("user", "again"), ("user", "again")]), 2);
+    assert_eq!(build(&[("queue", "if x:\n    y"), ("user", "if x:\ny")]), 2, "another indentation is another prompt");
+}
+
+/// After a rewind the turns it replaced stay in the file, but the chat is no longer that one.
+#[test]
+fn a_chat_whose_turns_the_other_rewound_is_not_a_copy() {
+    let turns = [
+        ("user", "plan it", "u1", None),
+        ("assistant", "a plan", "a1", Some("u1")),
+        ("user", "build it", "u2", Some("a1")),
+        ("assistant", "built", "a2", Some("u2")),
+        ("user", "no, start over", "u3", Some("a1")),
+        ("assistant", "again", "a3", Some("u3")),
+        ("user", "good", "u4", Some("a3")),
+    ];
+    let build = |id: &str, turns: &[(&str, &str, &str, Option<&str>)]| {
+        let mut t =
+            Transcript { id: id.into(), key: key("main", id), modified_ms: NOW - 2 * HOUR, ..Transcript::default() };
+        for (role, text, uuid, parent) in turns {
+            let mut turn = record(role, json!(text), uuid, "2026-12-01T10:00:00Z");
+            turn["parentUuid"] = json!(parent);
+            assert!(t.add(&turn));
+        }
+        t.settle();
+        t
+    };
+    let kinds = |copy: usize| {
+        let found = find_all(&[build("holder", &turns), build("copy", &turns[..copy])], &none(), &none(), NOW).found;
+        found.into_iter().map(|f| (f.id, f.kind)).collect::<Vec<_>>()
+    };
+    assert_eq!(kinds(2), [("copy".to_owned(), Kind::Copy)], "both go on from there");
+    assert_eq!(kinds(4), [("copy".to_owned(), Kind::Almost(Own::Records))], "what was built is off the branch");
+    assert_eq!(kinds(6), [("copy".to_owned(), Kind::Copy)], "both were rewound");
+}
+
+#[test]
+fn a_repeated_message_counts_as_held_only_as_often_as_the_other_has_it() {
+    let holder = transcript("holder", NOW - 3 * HOUR, &[BASE[0], BASE[1], BASE[2], BASE[3], BASE[0]], "a");
+    let own = transcript("own", NOW - 2 * HOUR, &[BASE[0], BASE[1], BASE[1], BASE[1]], "b");
+    let found = find_all(&[holder, own], &none(), &none(), NOW).found;
+    assert_eq!(found.iter().map(|f| f.kind).collect::<Vec<_>>(), [Kind::Almost(Own::Messages(2))]);
 }
