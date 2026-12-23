@@ -38,7 +38,9 @@ pub(crate) use native_page::Read as NativeRead;
 pub(crate) use native_page::key_jobs::{finish as finish_key_jobs, startup as start_key_jobs};
 pub(crate) use native_page::{AutoCheckError, AutoCheckRequest};
 pub(crate) use pages::Settings;
-pub(crate) use remote::{check_typed as check_typed_emails, refresh as refresh_remote_rows, use_typed_emails};
+pub(crate) use remote::{
+    refresh as refresh_remote_rows, refused as remote_emails_refused, typing as types_emails, use_typed_emails,
+};
 
 pub(crate) fn refresh_native_endpoint_rows(st: &mut AppState, before: &[claude_switch_core::config::Endpoint]) {
     native_page::refresh_after_save(st, before);
@@ -396,15 +398,6 @@ pub(crate) enum SettingsEvent {
     Page(usize),
 }
 
-/// [`settings_event`] of Escape or a press beside Settings. If it closes Settings, an address that
-/// is being typed is dropped: it may be half of one, and nobody said that it is whole.
-pub(crate) fn settings_dismissed(st: &mut AppState, event: SettingsEvent) {
-    if matches!(event, SettingsEvent::Form(Outcome::Closed)) {
-        st.remote.take_typed_emails();
-    }
-    settings_event(st, event);
-}
-
 pub(crate) fn settings_event(st: &mut AppState, event: SettingsEvent) {
     match event {
         SettingsEvent::Form(outcome) => settings_outcome(st, outcome),
@@ -417,6 +410,7 @@ pub(crate) fn settings_event(st: &mut AppState, event: SettingsEvent) {
                 settings.show_page(st, index);
                 st.settings_category = Some(name);
                 st.dialog = Some(Dialog::Settings(settings));
+                remote::refresh(st);
                 if leaving_native {
                     st.flush_native_window_edits();
                     st.apply_pending_native_model_refreshes();
@@ -424,7 +418,7 @@ pub(crate) fn settings_event(st: &mut AppState, event: SettingsEvent) {
             }
         }
     }
-    remote::left(st);
+    remote::catch_up(st);
 }
 
 fn page_form(st: &AppState, index: usize) -> Form {

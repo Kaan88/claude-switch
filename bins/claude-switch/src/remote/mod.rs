@@ -95,7 +95,7 @@ fn dns_name(name: &str) -> bool {
 
 /// How long after the last key a change typed in Settings is used: each one ends the phone's
 /// connection, and half a port number is another port. The addresses wait for more than a pause
-/// ([`Service::type_emails`]).
+/// (`dialogs::use_typed_emails`).
 const TYPED: Duration = Duration::from_secs(1);
 /// How often the saved settings are read while Remote is on, so switching it off in one window
 /// ends it in all, and how often a port that was in use is tried again.
@@ -114,6 +114,8 @@ struct Server {
     input: Arc<ArrayQueue<Vec<snapshot::Tab>>>,
     /// The same socket as the thread's, for the next server on this port.
     listener: TcpListener,
+    /// Ends by itself only when something is wrong, which it gives.
+    thread: thread::JoinHandle<io::Result<()>>,
     /// From its end on it answers nothing, whenever its thread comes to an end.
     _over: Over,
     /// Dropped, it ends the thread.
@@ -138,6 +140,10 @@ impl Server {
             Some(before) => before.listener,
             None => TcpListener::bind((Ipv4Addr::LOCALHOST, endpoint.port))?,
         };
+        Self::on(listener, endpoint)
+    }
+
+    fn on(listener: TcpListener, endpoint: Endpoint) -> io::Result<Self> {
         let accepting = same_socket(&listener)?;
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let access = auth::Access::new(&endpoint).map_err(io::Error::other)?;
@@ -149,12 +155,14 @@ impl Server {
         let worker_input = Arc::clone(&input);
         let over = Over::default();
         let ended = Arc::clone(&over.0);
-        thread::Builder::new().name("remote-http".into()).spawn(move || {
-            runtime.block_on(http::serve(accepting, endpoint.host, access, identity, worker_input, ended, shutdown));
+        let thread = thread::Builder::new().name("remote-http".into()).spawn(move || {
+            let serving = http::serve(accepting, endpoint.host, access, identity, worker_input, ended, shutdown);
+            let served = runtime.block_on(serving);
             // A history read already on a blocking worker can finish independently of the listener.
             runtime.shutdown_background();
+            served
         })?;
-        Ok(Self { input, listener, _over: over, _shutdown: stop })
+        Ok(Self { input, listener, thread, _over: over, _shutdown: stop })
     }
 }
 
@@ -166,17 +174,6 @@ fn same_socket(listener: &TcpListener) -> io::Result<TcpListener> {
     Ok(same)
 }
 
-/// The addresses as they stand in Settings while they are being typed. Half of one can be somebody
-/// else's, so they are neither used nor saved before the field is left or Enter is pressed
-/// (`dialogs::use_typed_emails`).
-pub(crate) struct TypedEmails {
-    pub(crate) text: String,
-    /// The ones in use when the typing began: another window can save others meanwhile.
-    pub(crate) from: String,
-    /// When to look whether their field is still there.
-    look: Instant,
-}
-
 #[derive(Default)]
 pub(crate) struct Service {
     requested: Option<Remote>,
@@ -184,7 +181,8 @@ pub(crate) struct Service {
     pub(crate) error: Option<String>,
     /// When what was typed in Settings is used.
     typed: Option<Instant>,
-    emails: Option<TypedEmails>,
+    /// The addresses entered in Settings, until their save has ended: they read after it, not before.
+    saving: Option<String>,
     /// Texts another window saved, which may still be typed there: a later read must find the same.
     unconfirmed: bool,
     /// The next [`CHECK`] or [`CHECK_OFF`].
@@ -209,19 +207,15 @@ impl Service {
         self.publish = None;
     }
 
-    /// The addresses were edited to `text`; `used` are the ones in use. Typed back to what they
-    /// were, they are no edit.
-    pub(crate) fn type_emails(&mut self, text: String, used: &str, now: Instant) {
-        let from = self.emails.take().map_or_else(|| used.to_owned(), |typed| typed.from);
-        self.emails = (text != from).then(|| TypedEmails { text, from, look: now + TYPED });
-    }
-
-    pub(crate) fn typed_emails(&self) -> Option<&str> {
-        self.emails.as_ref().map(|typed| typed.text.as_str())
-    }
-
-    pub(crate) fn take_typed_emails(&mut self) -> Option<TypedEmails> {
-        self.emails.take()
+    /// Why the server ended by itself, if it did. That frees its port. A running one is not waited
+    /// for.
+    fn ended(&mut self) -> Option<String> {
+        let server = self.server.take_if(|server| server.thread.is_finished())?;
+        let why = match server.thread.join() {
+            Ok(Err(error)) => error.to_string(),
+            Ok(Ok(())) | Err(_) => "an internal error".into(),
+        };
+        Some(format!("Phone view stopped: {why}. Trying again."))
     }
 
     /// The port it listens on.
@@ -239,8 +233,7 @@ impl Service {
 
     /// When [`AppState::remote_tick`] has something to do.
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        let emails = self.emails.as_ref().map(|typed| typed.look);
-        self.typed.into_iter().chain(emails).chain(self.check).chain(self.publish).min()
+        self.typed.into_iter().chain(self.check).chain(self.publish).min()
     }
 
     fn configure(&mut self, settings: &Remote, allowed: bool) {
@@ -275,8 +268,56 @@ impl Service {
 
 impl AppState {
     pub(crate) fn configure_remote(&mut self) {
-        self.remote.configure(&self.config.remote, !self.source.is_demo() && !self.config_damaged);
+        self.serve_remote(&self.usable_remote());
+    }
+
+    fn serve_remote(&mut self, settings: &Remote) {
+        self.remote.configure(settings, !self.source.is_demo() && !self.config_damaged);
         self.publish_remote();
+    }
+
+    /// The settings here, with the addresses that are saved: a save can still be refused.
+    fn usable_remote(&self) -> Remote {
+        Remote { emails: self.saved_config().remote.emails.clone(), ..self.config.remote.clone() }
+    }
+
+    /// Enter was pressed after `emails` in Settings: they are used once they are saved.
+    pub(crate) fn save_remote_emails(&mut self, emails: String) {
+        self.config.remote.emails.clone_from(&emails);
+        self.remote.saving = Some(emails);
+        self.save_config();
+    }
+
+    /// A save has ended, or a later one is on its way; `refused` says why something was not saved.
+    pub(crate) fn remote_emails_saved(&mut self, refused: Option<String>) {
+        let saved = self.saved_config().remote.emails.clone();
+        if let Some(emails) = self.remote.saving.take_if(|emails| **emails != saved) {
+            if self.config_job.is_some() && self.config.remote.emails == emails {
+                self.remote.saving = Some(emails);
+            } else {
+                self.config.remote.emails.clone_from(&saved);
+                crate::dialogs::remote_emails_refused(self, &emails, &saved);
+                let why = refused.map(|why| format!("{why} ")).unwrap_or_default();
+                let used = if saved.is_empty() { "None is" } else { &format!("{saved} is still") };
+                self.error("Your email was not changed", format!("{why}{used} in use. You typed: {emails}"));
+            }
+        } else {
+            self.remote.saving = None;
+        }
+    }
+
+    /// The addresses saved by this window read from now on, and those they replace do not. What is
+    /// still being typed in another field stays out.
+    pub(crate) fn use_saved_remote_emails(&mut self) {
+        let saved = &self.saved_config().remote.emails;
+        let Some(requested) = self.remote.requested.as_ref().filter(|settings| settings.emails != *saved) else {
+            return;
+        };
+        let settings = Remote { emails: saved.clone(), ..requested.clone() };
+        let (typed, unconfirmed) = (self.remote.typed, self.remote.unconfirmed);
+        self.serve_remote(&settings);
+        self.remote.typed = typed;
+        self.remote.unconfirmed = unconfirmed;
     }
 
     /// A text in Settings › Remote was edited: it is used once the typing pauses. Nothing listens
@@ -291,16 +332,13 @@ impl AppState {
         if self.remote.typed.is_some_and(|at| at <= now) {
             self.configure_remote();
         }
-        if let Some(typed) = &mut self.remote.emails
-            && typed.look <= now
-        {
-            typed.look = now + TYPED;
-            crate::dialogs::check_typed_emails(self);
-        }
         if self.remote.check.is_some_and(|at| at <= now) {
             let enabled = self.config.remote.enabled;
             let settled = self.remote.typed.is_none() && !self.remote.unconfirmed;
-            if enabled && settled && self.remote.server.is_none() {
+            if let Some(why) = self.remote.ended() {
+                // Said until the next check, which starts it again.
+                self.remote.error = Some(why);
+            } else if enabled && settled && self.remote.server.is_none() {
                 self.remote.requested = None;
                 self.configure_remote();
             }
@@ -363,12 +401,18 @@ impl AppState {
     /// The settings came from another window; `before` were the ones here.
     ///
     /// Settings saves every key typed (but the addresses only as a whole), so a text may be half of
-    /// one: it is used once a later read finds it unchanged. Turning Remote on or off counts at once.
+    /// one: it is used once a later read finds it unchanged. Turning Remote on or off counts at once,
+    /// and so does the end of the addresses that read until now.
     pub(crate) fn remote_adopted(&mut self, before: &Remote, now: Instant) {
-        let settings = &self.config.remote;
-        if !settings.enabled || *settings == (Remote { enabled: true, ..before.clone() }) {
+        let settings = self.usable_remote();
+        let requested = self.remote.requested.as_ref();
+        if !settings.enabled || requested == Some(&settings) || settings == (Remote { enabled: true, ..before.clone() })
+        {
             self.configure_remote();
         } else {
+            if requested.is_some_and(|requested| requested.emails != settings.emails) {
+                self.remote.stop();
+            }
             self.remote.unconfirmed = true;
             self.remote.check = Some(now + CHECK);
         }

@@ -15,14 +15,18 @@ Keep Switch running and the PC awake while you use it.
    `my-team.cloudflareaccess.com`), **App AUD** (the application's Audience tag), and **Your
    email** (the address you sign in to Access with; separate several with commas). Switch checks
    the address itself: anyone else is refused, even if the Access policy lets them in, and
-   without an address nothing is served. A changed address is used and saved when you press Enter,
-   go to another field or page, or close Settings with its button, not while you type: half of one
-   can be somebody else's. Escape, a click beside Settings and quitting drop it. If another window
-   saves an address while you type, that one stays and Switch says so. The other fields are used
-   after a short pause.
+   without an address nothing is served. A changed address is used only when you press Enter in
+   the field, because half of one can be somebody else's. If you leave the field, it stays there
+   with "Press Enter to use it."; closing Settings in any way, or quitting, drops it. It reads
+   once it is saved. If that fails, or another window saved an address meanwhile, the saved one
+   stays in use and Switch says so, with what you typed. The other fields are used after a short
+   pause.
 4. Turn on **Phone view**, open your public HTTPS hostname on the phone, and sign in with Access.
    Turn off **Phone view** to release the port. It is one setting for all Switch windows: one of
-   them serves the phone, with its own tabs, and another takes over when that one closes.
+   them serves the phone, with its own tabs, and another takes over when that one closes. When you
+   change the address in another window than that, it ends the phone's connection within about
+   three seconds and lets the new address read about three seconds later. If the phone view stops
+   by itself, the switch says why, and Switch starts it again after a few seconds.
 
 The phone shows conversation text, reasoning, tools and their results, and pending cards.
 Use **Earlier** to load more history. Answer questions and approve tools on the PC.
@@ -41,4 +45,4 @@ connection has about two and a half seconds to send its first request, and when 
 the oldest one that never showed a valid sign-in makes room for the next.
 
 The keys a tab uses itself (its endpoint's, also replaced ones, and its search key) are hidden on
-the phone. Any other key or password that a tool prints is shown, as it is on the PC.
+the phone, also where a text was cut inside one. Any other key or password that a tool prints is shown, as it is on the PC.

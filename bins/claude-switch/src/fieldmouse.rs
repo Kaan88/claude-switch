@@ -363,7 +363,7 @@ impl AppState {
         let row = form.text_row_at(x, y);
         let o = with_gfx(|gfx| form.pointer_press(x, y, mods, clicks.min(3) as u8, now, gfx, scale));
         self.field_mouse.held = row.map(FieldId::Settings);
-        dialogs::settings_dismissed(self, o);
+        dialogs::settings_event(self, o);
     }
 
     /// A right press on a field opens Cut, Copy, Paste, Select all. True when it did.

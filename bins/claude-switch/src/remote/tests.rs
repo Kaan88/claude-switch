@@ -200,7 +200,7 @@ async fn missing_keys_are_a_passing_fault_and_still_let_nobody_in() {
     }
     assert_eq!(get("nonsense".into()).await.unwrap().status(), 403);
     drop(stop);
-    task.await.unwrap();
+    task.await.unwrap().unwrap();
 }
 
 /// While Cloudflare is slow, a phone whose key is here reads on, and nobody else gets in.
@@ -298,7 +298,7 @@ async fn silent_connections_make_room_and_end_soon() {
     assert!(began.elapsed() >= Duration::from_secs(1), "it had time for a request");
     assert!(timeout(Duration::from_millis(100), events.chunk()).await.is_err(), "the phone's stream goes on");
     drop((first, second, stop));
-    task.await.unwrap();
+    task.await.unwrap().unwrap();
 }
 
 /// Whether the port can be taken again. Something else in this test run can hold it for a moment, such
@@ -340,6 +340,7 @@ async fn protects_http_routes_and_tears_down_the_stream_and_listener() {
     for path in ["/", "/style.css", "/app.js", "/tabs", "/tabs/1", "/events", "/unknown"] {
         let response = client.get(format!("http://{addr}{path}")).header("Host", &endpoint.host).send().await.unwrap();
         assert_eq!(response.status(), 403, "{path}");
+        assert_eq!(response.headers()["cross-origin-resource-policy"], "same-origin", "{path}");
         assert!(response.text().await.unwrap().starts_with("This sign-in cannot read this page."));
     }
     let response =
@@ -362,6 +363,7 @@ async fn protects_http_routes_and_tears_down_the_stream_and_listener() {
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["cross-origin-resource-policy"], "same-origin");
     assert!(response.headers()["content-security-policy"].to_str().unwrap().contains("default-src 'none'"));
     assert!(response.text().await.unwrap().contains("Claude Switch"));
 
@@ -379,7 +381,7 @@ async fn protects_http_routes_and_tears_down_the_stream_and_listener() {
     assert!(stream.chunk().await.unwrap().is_none());
     assert!(unix_now() >= expires);
     drop(stop);
-    task.await.unwrap();
+    task.await.unwrap().unwrap();
     assert!(freed(addr.port()));
 }
 
@@ -498,7 +500,7 @@ async fn a_server_that_is_over_answers_nothing_more() {
     assert_eq!(response.status(), 503);
     assert!(response.bytes().await.unwrap().is_empty());
     drop(stop);
-    task.await.unwrap();
+    task.await.unwrap().unwrap();
 }
 
 #[test]
@@ -521,7 +523,7 @@ fn slow_and_restarted_readers_resync_replayable_readers_catch_up() {
 
 #[test]
 fn closing_the_other_tabs_takes_their_chats_off_the_phone() {
-    use crate::{source::Source, tabs::NewTab, term::Term};
+    use crate::{tabs::NewTab, term::Term};
 
     let mut app = AppState::new(Source::Demo, Some(false), Default::default());
     let mut open = |session: &str| {
@@ -541,8 +543,9 @@ fn closing_the_other_tabs_takes_their_chats_off_the_phone() {
     let (keep, other) = (open("ses_keep"), open("ses_other"));
     let input = Arc::new(ArrayQueue::new(1));
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let thread = thread::spawn(|| Ok(()));
     let server =
-        Server { input: Arc::clone(&input), listener, _over: Over::default(), _shutdown: oneshot::channel().0 };
+        Server { input: Arc::clone(&input), listener, thread, _over: Over::default(), _shutdown: oneshot::channel().0 };
     app.remote.server = Some(server);
     let sent = || input.pop().map(|tabs| tabs.iter().map(|tab| tab.id).collect::<Vec<_>>());
     app.publish_remote();
@@ -562,6 +565,106 @@ fn closing_the_other_tabs_takes_their_chats_off_the_phone() {
 
     app.close_other_tabs(keep);
     assert_eq!(sent(), Some(vec![keep]));
+}
+
+/// A window on a settings file of its own, where Remote is on.
+fn one_window(name: &str) -> (AppState, u16, crate::testing::Scratch) {
+    use claude_switch_core::{Roots, config};
+
+    let scratch = crate::testing::Scratch::new(name);
+    let folder = scratch.to_path_buf();
+    let roots = Roots { home: folder.clone(), appdata: folder };
+    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
+    let mut config = config::load(&roots);
+    config.remote = Remote { enabled: true, ..settings(port) };
+    config::save(&roots, &config).unwrap();
+    let mut app = AppState::new(Source::Real(roots), None, Default::default());
+    app.configure_remote();
+    assert!(app.remote.server.is_some(), "{:?}", app.remote.error);
+    (app, port, scratch)
+}
+
+/// Its thread is not asked before a check, and one that runs is not waited for.
+#[test]
+fn a_server_that_ended_by_itself_frees_its_port_says_why_and_is_started_again() {
+    let (mut app, port, _scratch) = one_window("cs-remote-ended");
+    let mut now = Instant::now();
+    let mut check = |app: &mut AppState| {
+        now += 2 * CHECK;
+        app.remote_tick(now)
+    };
+    check(&mut app);
+    assert!(app.remote.server.is_some() && app.remote.error.is_none(), "it runs");
+    let ends: [(fn() -> io::Result<()>, &str); 2] = [
+        (|| Err(io::Error::other("no such socket")), "Phone view stopped: no such socket. Trying again."),
+        (|| panic!("the server's thread"), "an internal error"),
+    ];
+    for (end, why) in ends {
+        app.remote.server.as_mut().unwrap().thread = thread::spawn(end);
+        while !app.remote.server.as_ref().unwrap().thread.is_finished() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(check(&mut app), "the row is drawn again");
+        assert!(app.remote.error.as_ref().unwrap().contains(why), "{:?}", app.remote.error);
+        assert!(app.remote.server.is_none() && freed(port));
+        assert!(check(&mut app));
+        assert!(app.remote.server.is_some() && app.remote.error.is_none(), "{:?}", app.remote.error);
+    }
+}
+
+/// The real thread, with a handle that the system does not take as a socket.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_socket_that_cannot_be_registered_ends_the_server_with_the_reason() {
+    let scratch = crate::testing::Scratch::created("remote-no-socket");
+    let file = std::fs::File::create(scratch.join("file")).unwrap();
+    let listener = TcpListener::from(std::os::fd::OwnedFd::from(file));
+    let server = Server::on(listener, Endpoint::read(&settings(47615)).unwrap()).unwrap();
+    let mut service = Service { server: Some(server), ..Service::default() };
+    let until = Instant::now() + Duration::from_secs(10);
+    let why = loop {
+        if let Some(why) = service.ended() {
+            break why;
+        }
+        assert!(Instant::now() < until, "the thread goes on");
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert!(why.contains("os error"), "{why}");
+    assert!(service.server.is_none());
+}
+
+/// Whoever another window removed is out as soon as that is read, not once it is confirmed.
+#[test]
+fn an_address_another_window_removed_reads_no_longer() {
+    let (mut app, port, _scratch) = one_window("cs-remote-removed");
+    let mut other = AppState::new(app.source.clone(), None, Default::default());
+    let mut now = Instant::now();
+    let mut check = |app: &mut AppState| {
+        now += CHECK;
+        app.remote_tick(now)
+    };
+    other.save_remote_emails("other@example.test".into());
+    let asked = Arc::clone(&app.remote.server.as_ref().unwrap()._over.0);
+    assert!(check(&mut app));
+    assert!(app.remote.server.is_none() && asked.load(Ordering::Acquire), "stopped at once");
+    assert!(freed(port));
+    check(&mut app);
+    assert!(app.remote.server.is_some());
+    assert_eq!(app.remote.readers(), ["other@example.test"]);
+
+    // Another field alone leaves the server on until it is confirmed.
+    other.config.remote.hostname = "half".into();
+    other.save_config();
+    assert!(check(&mut app));
+    assert!(app.remote.server.is_some());
+
+    // The same when a save of something else here brings it in.
+    other.save_remote_emails("third@example.test".into());
+    app.config.show_usage = !app.config.show_usage;
+    app.save_config();
+    app.drain_config();
+    assert_eq!(app.config.remote.emails, "third@example.test");
+    assert!(app.remote.server.is_none());
 }
 
 #[test]

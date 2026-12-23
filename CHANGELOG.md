@@ -22,7 +22,9 @@
 - Settings › Remote can show your native tabs on your phone, read-only, through your own Cloudflare Access sign-in: the open tabs, and each chat live with its earlier messages. It is off by default, listens only on this PC, and answers only the email addresses you name there. Setup: [docs/REMOTE.md](docs/REMOTE.md).
 - Phone view: an answer that was still being written when the phone fell asleep no longer stays there half as if it were whole.
 - Phone view: the page clears itself when your sign-in ends, also offline or after the phone slept.
-- Settings › Remote uses a changed address in **Your email** when you press Enter, leave the field or close Settings with its button, no longer after a pause in the typing or while you hold Peek. Escape and quitting drop it, and an address another window saved meanwhile is kept and said.
+- Settings › Remote uses a changed address in **Your email** only when you press Enter in the field, and only once it is saved. If you leave the field it stays there, marked, and closing Settings drops it. If the save fails, or another window saved an address meanwhile, the saved one stays in use and Switch says what you typed.
+- Phone view: an address removed in another window is out as soon as this one reads the change, and a phone view that stopped by itself says why and starts again.
+- Phone view: titles, folders, models, activities and notices that were cut inside one of the tab's keys no longer show its beginning.
 - Phone view: other programs can no longer keep the phone out with silent connections to its port, and a phone reads on while Cloudflare's keys are fetched again. A long chat is no longer built anew for every read.
 - Phone view: messages of a chat that another window undid and wrote anew no longer stay on the page, what **Earlier** loaded stays while a long answer is written, and a failed answer is not shown twice for a moment.
 - Phone view: the list shows each tab's folder.

@@ -1,5 +1,6 @@
 use mdshared_ui::settings::{Row, Value};
 
+use super::Settings;
 use crate::dialogs::Dialog;
 use crate::state::AppState;
 
@@ -15,9 +16,20 @@ pub(super) fn owns(id: u32) -> bool {
     (ENABLED..=EMAILS).contains(&id)
 }
 
+/// The addresses as they stand in their field. Half of one can be somebody else's, so they are
+/// neither used nor saved before Enter ([`use_typed_emails`]).
+pub(super) struct Typed {
+    text: String,
+    /// The ones in use when the typing began: another window can save others meanwhile.
+    from: String,
+}
+
 pub(super) fn rows(st: &AppState) -> Vec<Row> {
     let settings = &st.config.remote;
-    let typed = st.remote.typed_emails();
+    let typed = match &st.dialog {
+        Some(Dialog::Settings(page)) => page.emails.as_ref().map(|typed| &typed.text),
+        _ => None,
+    };
     vec![
         Row::toggle(ENABLED, "Phone view", settings.enabled)
             .help(st.remote.error.as_deref().unwrap_or("Read-only access to native tabs through Cloudflare Access.")),
@@ -37,20 +49,17 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Value) {
     if st.config_damaged || st.source.is_demo() {
         return;
     }
-    if id == EMAILS {
-        if let Value::Text(emails) = value {
-            // `me@example.co` on the way to `me@example.com` is someone else: neither used nor
-            // saved, where another window would find it, before the field is left.
-            st.remote.type_emails(emails, &st.config.remote.emails, std::time::Instant::now());
-            refresh(st);
-            left(st);
-        }
-        return;
-    }
-    // Another field: the addresses were left.
-    use_typed_emails(st);
     let settings = &mut st.config.remote;
     match (id, value) {
+        (EMAILS, Value::Text(text)) => {
+            // `me@example.co` on the way to `me@example.com` is someone else: neither used nor
+            // saved, where another window would find it. Typed back to what it was, it is no edit.
+            if let Some(Dialog::Settings(page)) = &mut st.dialog {
+                let from = page.emails.take().map_or_else(|| settings.emails.clone(), |typed| typed.from);
+                page.emails = (text != from).then_some(Typed { text, from });
+            }
+            return refresh(st);
+        }
         (ENABLED, Value::Bool(enabled)) => settings.enabled = enabled,
         (PORT, Value::Text(port)) => settings.port = port,
         (HOSTNAME, Value::Text(host)) => settings.hostname = host,
@@ -67,37 +76,20 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Value) {
     refresh(st);
 }
 
-/// Uses the typed addresses once their field does not have the keyboard any more: after Tab, a
-/// press on another row, another page, or Settings closed by its button.
-pub(super) fn left(st: &mut AppState) {
-    if !matches!(&st.dialog, Some(Dialog::Settings(page)) if page.edits(EMAILS)) {
-        use_typed_emails(st);
-    }
+/// Whether Your email has the keyboard.
+pub(crate) fn typing(page: &Settings) -> bool {
+    page.focused_text_id() == Some(EMAILS)
 }
 
-/// As [`left`], from time to time. Something else can take the place of Settings while an address
-/// is being typed, such as the question whether to quit: nobody said then that it is whole.
-pub(crate) fn check_typed(st: &mut AppState) {
-    if matches!(&st.dialog, Some(Dialog::Settings(_))) {
-        left(st);
-    } else {
-        st.remote.take_typed_emails();
-    }
-}
-
-/// Saves the typed addresses, if there are any, and lets them read from now on. Enter does. Those
-/// another window saved meanwhile stay, and what was typed is said.
+/// Enter in Your email: saves the typed addresses, which then may read. Those another window saved
+/// meanwhile stay, and what was typed is said.
 pub(crate) fn use_typed_emails(st: &mut AppState) {
-    let Some(typed) = st.remote.take_typed_emails() else { return };
+    let Some(Dialog::Settings(page)) = &mut st.dialog else { return };
+    let Some(typed) = page.emails.take() else { return };
     let used = &st.config.remote.emails;
     if !st.config_damaged && *used != typed.text {
         if *used == typed.from {
-            st.config.remote.emails.clone_from(&typed.text);
-            st.save_config();
-            // Not if another window's change turned out to be saved already.
-            if st.config.remote.enabled && st.config.remote.emails == typed.text {
-                st.configure_remote();
-            }
+            st.save_remote_emails(typed.text);
         } else {
             let used = if used.is_empty() { "nothing" } else { used };
             let text = format!(
@@ -110,13 +102,35 @@ pub(crate) fn use_typed_emails(st: &mut AppState) {
     refresh(st);
 }
 
-/// Shows the settings, and why nothing listens, as they are now.
+/// The addresses `emails` could not be saved, and `used` stay: what is typed by now goes on from
+/// those.
+pub(crate) fn refused(st: &mut AppState, emails: &str, used: &str) {
+    if let Some(Dialog::Settings(page)) = &mut st.dialog
+        && let Some(typed) = page.emails.as_mut().filter(|typed| typed.from == emails)
+    {
+        used.clone_into(&mut typed.from);
+    }
+    refresh(st);
+}
+
+/// Shows the settings, and why nothing listens, as they are now, or once the button is up
+/// ([`catch_up`]).
 pub(crate) fn refresh(st: &mut AppState) {
     let rows = rows(st);
     if let Some(Dialog::Settings(settings)) = &mut st.dialog
         && settings.category() == NAME
     {
-        settings.form.set_rows(rows);
+        settings.remote_stale = settings.held();
+        if !settings.remote_stale {
+            settings.form.set_rows(rows);
+        }
+    }
+}
+
+/// [`refresh`] that waited for the button.
+pub(super) fn catch_up(st: &mut AppState) {
+    if matches!(&st.dialog, Some(Dialog::Settings(page)) if page.remote_stale) {
+        refresh(st);
     }
 }
 
@@ -149,10 +163,10 @@ mod tests {
             (HOSTNAME, "switch.example.test"),
             (TEAM, "team.cloudflareaccess.com"),
             (AUD, "switch-app"),
-            (EMAILS, "me@example.test"),
         ] {
             apply(&mut st, id, text(value));
         }
+        st.save_remote_emails("me@example.test".into());
         assert_eq!((st.remote.listening(), st.remote.deadline()), (None, None), "off, so nothing waits");
         apply(&mut st, ENABLED, Value::Bool(true));
         assert_eq!(st.remote.listening(), Some(first.as_str()));
@@ -257,69 +271,191 @@ mod tests {
         }
     }
 
+    /// The caption under Your email.
+    fn help(st: &AppState) -> String {
+        let Some(Dialog::Settings(page)) = &st.dialog else { panic!("Settings is closed") };
+        let row = page.form.rows().iter().find(|row| row.id() == Some(EMAILS));
+        let Some(Row::Text { help, .. }) = row else { panic!("no such field") };
+        help.clone()
+    }
+
+    const SIZE: (f32, f32) = (1000.0, 700.0);
+
+    /// Draws Settings, so that its controls have their places.
+    fn draw(st: &mut AppState) {
+        use mdshared_ui::gfx::{Gfx, Painter, Rect};
+
+        let mut gfx = Gfx::new();
+        let mut bitmap = mdshared_text::Bitmap::new(SIZE.0 as u32, SIZE.1 as u32);
+        let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        let window = Rect::new(0.0, 0.0, SIZE.0, SIZE.1);
+        crate::dialogs::draw_with(st, &mut Default::default(), Instant::now(), &mut painter, window, 1.0);
+    }
+
+    /// The middle of row `id`'s control, or of Close.
+    fn place(st: &mut AppState, id: Option<u32>) -> (f32, f32) {
+        draw(st);
+        let Some(Dialog::Settings(page)) = &st.dialog else { panic!("Settings is closed") };
+        let form = &page.form;
+        let rect = id.map_or_else(
+            || form.close_rect(),
+            |id| form.control_rect(form.rows().iter().position(|row| row.id() == Some(id)).unwrap()),
+        );
+        (rect.cx(), rect.cy())
+    }
+
+    /// The mouse button as the window gets it.
+    fn button(st: &mut AppState, (x, y): (f32, f32), down: bool) {
+        use mdshared_ui::host::{Button, Event};
+
+        let button = Button::Left;
+        let event = if down { Event::Press { x, y, button, clicks: 1 } } else { Event::Release { x, y, button } };
+        st.offscreen_mouse(SIZE, event);
+    }
+
+    fn click(st: &mut AppState, id: Option<u32>) {
+        let at = place(st, id);
+        button(st, at, true);
+        draw(st);
+        button(st, at, false);
+    }
+
     /// Half of an address can be somebody else's.
     #[test]
-    fn a_typed_address_reads_nothing_before_enter_or_the_next_field() {
+    fn only_enter_in_its_field_uses_a_typed_address() {
         let mut windows = Windows::new();
         let (mut st, mut other) = (windows.open(), windows.open());
         at_emails(&mut st);
         typed(&mut st, "m");
-        windows.pause(&mut st);
-        windows.pause(&mut other);
-        assert_eq!(shown(&st), "me@example.com", "what was typed stays in the field");
-        windows.used(&st, "me@example.co");
-        assert_eq!(other.config.remote.emails, "me@example.co");
+        let mut waits = |st: &mut AppState, how: &str| {
+            windows.pause(st);
+            windows.pause(&mut other);
+            windows.used(st, "me@example.co");
+            assert_eq!(other.config.remote.emails, "me@example.co", "{how}");
+            assert_eq!((shown(st).as_str(), help(st).as_str()), ("me@example.com", "Press Enter to use it."), "{how}");
+        };
+        waits(&mut st, "a pause");
+        press(&mut st, KeyName::Tab, None);
+        waits(&mut st, "Tab");
+        click(&mut st, Some(PORT));
+        waits(&mut st, "a click in another field");
+        press(&mut st, KeyName::Enter, None);
+        waits(&mut st, "Enter in another field");
+        let native = super::super::pages().iter().position(|(name, _)| *name == super::super::NATIVE_AGENT).unwrap();
+        let own = super::super::pages().iter().position(|(name, _)| *name == NAME).unwrap();
+        for page in [native, own] {
+            draw(&mut st);
+            let Some(Dialog::Settings(settings)) = &st.dialog else { panic!("Settings is closed") };
+            let rail = settings.category_rect(page);
+            button(&mut st, (rail.cx(), rail.cy()), true);
+            button(&mut st, (rail.cx(), rail.cy()), false);
+        }
+        waits(&mut st, "another page");
+        click(&mut st, Some(EMAILS));
         press(&mut st, KeyName::Enter, None);
         windows.used(&st, "me@example.com");
-        assert_eq!(shown(&st), "me@example.com");
+        assert_eq!((shown(&st).as_str(), help(&st).starts_with("Nobody else")), ("me@example.com", true));
         windows.pause(&mut other);
         assert_eq!(other.config.remote.emails, "me@example.com");
-
-        typed(&mut st, ".x");
-        press(&mut st, KeyName::Tab, None);
-        windows.used(&st, "me@example.com.x");
-        // Settings closed by its button.
-        at_emails(&mut st);
-        typed(&mut st, "y");
-        super::super::close_settings(&mut st);
-        assert!(st.dialog.is_none());
-        windows.used(&st, "me@example.com.xy");
     }
 
+    /// Typing in Your email and then pressing a control used to rebuild the page under the button.
     #[test]
-    fn escape_and_quitting_drop_a_half_typed_address() {
+    fn a_control_pressed_after_typing_an_address_does_what_it_says() {
         let mut windows = Windows::new();
         let mut st = windows.open();
-        let dropped = |st: &mut AppState, windows: &mut Windows| {
-            assert_eq!(st.remote.typed_emails(), None);
-            windows.pause(st);
-            windows.used(st, "me@example.co");
-            at_emails(st);
-            assert_eq!(shown(st), "me@example.co");
-        };
         at_emails(&mut st);
         typed(&mut st, "m");
-        press(&mut st, KeyName::Escape, None);
-        assert!(st.dialog.is_none());
-        dropped(&mut st, &mut windows);
-
-        // A press beside Settings.
-        typed(&mut st, "m");
-        st.settings_press(-1.0, -1.0, Default::default(), 1, Instant::now(), 1.0);
-        assert!(st.dialog.is_none());
-        dropped(&mut st, &mut windows);
-
-        // Something else in the place of Settings.
-        typed(&mut st, "m");
-        st.dialog = None;
-        assert!(st.remote.deadline().unwrap() <= Instant::now() + Duration::from_secs(1));
-        windows.pause(&mut st);
-        dropped(&mut st, &mut windows);
-
-        typed(&mut st, "m");
-        st.land_saves();
-        assert!(st.exit_saves().is_ok());
+        click(&mut st, Some(ENABLED));
+        assert!(!st.config.remote.enabled && !config::saved_remote(&windows.roots).unwrap().enabled);
+        assert!(st.remote.readers().is_empty(), "nothing listens");
+        assert_eq!(shown(&st), "me@example.com");
+        click(&mut st, Some(ENABLED));
         windows.used(&st, "me@example.co");
+        click(&mut st, None);
+        assert!(st.dialog.is_none(), "closed");
+        windows.pause(&mut st);
+        windows.used(&st, "me@example.co");
+    }
+
+    /// New rows drop a press, so those of a server fault or of another window wait for the button.
+    #[test]
+    fn what_changes_while_a_button_is_held_does_not_take_its_control_away() {
+        let mut windows = Windows::new();
+        let (mut st, mut other) = (windows.open(), windows.open());
+        let toggle_help = |st: &AppState| {
+            let Some(Dialog::Settings(page)) = &st.dialog else { panic!("Settings is closed") };
+            let Row::Toggle { help, .. } = &page.form.rows()[0] else { panic!("no such switch") };
+            help.clone()
+        };
+        st.dialog = Some(crate::dialogs::settings_page(&mut st, Some(NAME)));
+        // Moved off before it is let go: the page then shows what it was told meanwhile.
+        let at = place(&mut st, Some(ENABLED));
+        button(&mut st, at, true);
+        st.remote.error = Some("Phone view stopped.".into());
+        refresh(&mut st);
+        assert!(!toggle_help(&st).contains("stopped"));
+        draw(&mut st);
+        button(&mut st, (at.0, SIZE.1 - 1.0), false);
+        assert_eq!(toggle_help(&st), "Phone view stopped.");
+
+        other.save_remote_emails("other@example.test".into());
+        let at = place(&mut st, Some(ENABLED));
+        button(&mut st, at, true);
+        windows.pause(&mut st);
+        assert_eq!(st.config.remote.emails, "other@example.test");
+        draw(&mut st);
+        button(&mut st, at, false);
+        assert!(!st.config.remote.enabled, "switched off");
+        assert_eq!(shown(&st), "other@example.test");
+
+        let at = place(&mut st, None);
+        button(&mut st, at, true);
+        other.save_remote_emails("third@example.test".into());
+        windows.now += Duration::from_secs(60);
+        windows.pause(&mut st);
+        draw(&mut st);
+        button(&mut st, at, false);
+        assert!(st.dialog.is_none(), "closed");
+    }
+
+    /// However Settings ends, and whatever comes in its place.
+    #[test]
+    fn a_typed_address_ends_with_its_settings_window() {
+        use crate::{tabs::NewTab, term::Term};
+
+        let mut windows = Windows::new();
+        let mut st = windows.open();
+        let tab = NewTab { label: "work".into(), color: [0; 3], session: None, account: None };
+        let mut term = Term::empty((8, 4));
+        term.program = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+        st.tabs.open(tab, term);
+        type Close = fn(&mut AppState);
+        let ways: [(&str, Close); 6] = [
+            ("Escape", |st| press(st, KeyName::Escape, None)),
+            ("Close", |st| click(st, None)),
+            ("a click beside it", |st| {
+                draw(st);
+                button(st, (1.0, 1.0), true);
+                button(st, (1.0, 1.0), false);
+            }),
+            ("the quit question", |st| assert!(!st.ask_quit())),
+            ("another Settings window", |st| st.dialog = Some(crate::dialogs::settings_page(st, None))),
+            ("quitting", |st| {
+                st.land_saves();
+                assert!(st.exit_saves().is_ok());
+            }),
+        ];
+        for (way, close) in ways {
+            at_emails(&mut st);
+            assert_eq!(shown(&st), "me@example.co", "before {way}");
+            typed(&mut st, "m");
+            assert_eq!(shown(&st), "me@example.com", "before {way}");
+            close(&mut st);
+            windows.used(&st, "me@example.co");
+            windows.pause(&mut st);
+            windows.used(&st, "me@example.co");
+        }
     }
 
     /// Peek takes the keyboard from the field for as long as it is held.
@@ -337,6 +473,7 @@ mod tests {
         };
         peek(&mut st, Some(By::Mouse));
         windows.pause(&mut st);
+        press(&mut st, KeyName::Enter, None);
         windows.used(&st, "me@example.co");
         peek(&mut st, None);
         windows.pause(&mut st);
@@ -348,22 +485,18 @@ mod tests {
     }
 
     #[test]
-    fn a_pending_address_never_takes_the_place_of_another_windows() {
+    fn a_typed_address_never_takes_the_place_of_another_windows() {
         let mut windows = Windows::new();
         let (mut st, mut other) = (windows.open(), windows.open());
-        let mut save = |emails: &str| {
-            other.config.remote.emails = emails.into();
-            other.save_config();
-        };
         // Typed, and typed back: no edit, so the other window's is shown and stays.
         at_emails(&mut st);
         typed(&mut st, "m");
         press(&mut st, KeyName::Backspace, None);
         assert_eq!(shown(&st), "me@example.co");
-        save("other@example.test");
+        other.save_remote_emails("other@example.test".into());
         windows.pause(&mut st);
         assert_eq!(shown(&st), "other@example.test");
-        super::super::close_settings(&mut st);
+        press(&mut st, KeyName::Enter, None);
         windows.pause(&mut st);
         windows.used(&st, "other@example.test");
         assert!(st.info.is_none());
@@ -371,23 +504,106 @@ mod tests {
         // An edit: the other window's stays, and both are named.
         at_emails(&mut st);
         typed(&mut st, ".tr");
-        save("third@example.test");
+        other.save_remote_emails("third@example.test".into());
         windows.pause(&mut st);
         assert_eq!(shown(&st), "other@example.test.tr", "still being typed");
-        super::super::close_settings(&mut st);
+        press(&mut st, KeyName::Enter, None);
         windows.used(&st, "third@example.test");
+        assert_eq!(shown(&st), "third@example.test");
         let said = format!("{:?}", st.info.take().expect("it is said"));
         assert!(said.contains("third@example.test") && said.contains("other@example.test.tr"), "{said}");
+    }
 
-        // The same before this window has read the other one's.
+    /// Holds the thread that writes the settings, as a slow disk does, until it is dropped.
+    struct SlowDisk(Option<std::sync::mpsc::Sender<()>>);
+
+    impl SlowDisk {
+        fn new() -> Self {
+            let (go, wait) = std::sync::mpsc::channel::<()>();
+            crate::save_queue::set_threaded(true);
+            drop(crate::save_queue::submit(|| {}, move || wait.recv().is_ok()));
+            Self(Some(go))
+        }
+
+        /// The saves that wait land, as they do when the window wakes.
+        fn go(&mut self, st: &mut AppState) {
+            self.0 = None;
+            st.drain_config();
+            crate::save_queue::set_threaded(false);
+        }
+    }
+
+    impl Drop for SlowDisk {
+        fn drop(&mut self) {
+            crate::save_queue::set_threaded(false);
+        }
+    }
+
+    #[test]
+    fn an_address_reads_only_once_its_save_has_succeeded() {
+        let mut windows = Windows::new();
+        let (mut st, mut other) = (windows.open(), windows.open());
         at_emails(&mut st);
-        typed(&mut st, ".tr");
-        save("fourth@example.test");
+        typed(&mut st, "m");
+        let mut disk = SlowDisk::new();
         press(&mut st, KeyName::Enter, None);
-        assert_eq!(windows.on_disk(), "fourth@example.test");
-        assert!(st.info.take().is_some(), "it is said");
-        assert_ne!(st.remote.readers(), ["third@example.test.tr"]);
+        // Nor when another setting starts the server again meanwhile.
+        for _ in 0..2 {
+            assert_eq!(
+                (windows.on_disk().as_str(), st.remote.readers()),
+                ("me@example.co", vec!["me@example.co".into()])
+            );
+            apply(&mut st, HOSTNAME, Value::Text("new.example.test".into()));
+            st.remote_tick(windows.now + Duration::from_secs(5));
+        }
+        disk.go(&mut st);
+        windows.used(&st, "me@example.com");
+        assert!(st.info.is_none());
+
+        // Another window saved another one meanwhile, which this one has not read yet.
+        windows.pause(&mut other);
+        typed(&mut st, ".tr");
+        let mut disk = SlowDisk::new();
+        press(&mut st, KeyName::Enter, None);
+        crate::save_queue::set_threaded(false);
+        other.save_remote_emails("other@example.test".into());
+        assert_eq!(windows.on_disk(), "other@example.test");
+        assert_eq!(st.remote.readers(), ["me@example.com"]);
+        disk.go(&mut st);
+        assert_eq!(windows.on_disk(), "other@example.test");
+        let said = format!("{:?}", st.info.take().expect("it is said"));
+        assert!(said.contains("other@example.test") && said.contains("me@example.com.tr"), "{said}");
+        assert_eq!(shown(&st), "other@example.test");
+        assert!(st.remote.readers().is_empty(), "the one that was removed is out");
         windows.pause(&mut st);
-        windows.used(&st, "fourth@example.test");
+        windows.used(&st, "other@example.test");
+    }
+
+    /// The disk takes nothing: who could read still can, and nobody else.
+    #[test]
+    fn a_refused_save_leaves_the_saved_address_in_use_and_says_what_was_typed() {
+        let windows = Windows::new();
+        let mut st = windows.open();
+        at_emails(&mut st);
+        typed(&mut st, "m");
+        let mut disk = SlowDisk::new();
+        press(&mut st, KeyName::Enter, None);
+        // Typed on while that save waits.
+        typed(&mut st, "x");
+        let mut lock = windows.roots.config_file().into_os_string();
+        lock.push(".lock");
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        disk.go(&mut st);
+        windows.used(&st, "me@example.co");
+        let said = format!("{:?}", st.info.take().expect("it is said"));
+        assert!(said.contains("me@example.co is still in use. You typed: me@example.com\""), "{said}");
+        assert_eq!((shown(&st).as_str(), help(&st).as_str()), ("me@example.comx", "Press Enter to use it."));
+        // What was typed since goes on from the address that stayed.
+        std::fs::remove_dir(&lock).unwrap();
+        press(&mut st, KeyName::Backspace, None);
+        press(&mut st, KeyName::Enter, None);
+        windows.used(&st, "me@example.com");
+        assert!(st.info.is_none());
     }
 }

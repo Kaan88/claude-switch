@@ -163,8 +163,8 @@ pub(super) async fn serve(
     input: Arc<ArrayQueue<Vec<Tab>>>,
     over: Arc<AtomicBool>,
     mut shutdown: oneshot::Receiver<()>,
-) {
-    let Ok(listener) = TcpListener::from_std(listener) else { return };
+) -> std::io::Result<()> {
+    let listener = TcpListener::from_std(listener)?;
     let (changed, _) = watch::channel(());
     let site = Arc::new(Site {
         access,
@@ -207,6 +207,7 @@ pub(super) async fn serve(
     }
     drop(listener);
     tasks.shutdown().await;
+    Ok(())
 }
 
 async fn connection(site: Arc<Site>, stream: TcpStream, standing: Arc<Standing>) {
@@ -419,6 +420,8 @@ fn response(status: StatusCode, mime: &'static str, body: Body) -> Response<Body
         .header(CACHE_CONTROL, "no-store")
         .header(CONTENT_SECURITY_POLICY, CSP)
         .header("x-content-type-options", "nosniff")
+        // Not `Sec-Fetch-Site`: the way back from the sign-in is a request from another site.
+        .header("cross-origin-resource-policy", "same-origin")
         .header("referrer-policy", "no-referrer")
         .body(body)
         .expect("static response headers")

@@ -156,6 +156,7 @@ impl AppState {
                 self.source.load_config(),
             ))),
         };
+        let mut not_saved = None;
         match done {
             Ok(saved) => {
                 // Changed here meanwhile: what was saved is the new baseline, and the edits made
@@ -182,6 +183,7 @@ impl AppState {
                     self.sync_worker_accounts();
                 }
                 if let Some(error) = refused {
+                    not_saved = Some(error.to_string());
                     self.error("The settings were not saved", error.to_string());
                 }
                 if edited {
@@ -190,6 +192,7 @@ impl AppState {
             }
             Err(failed) => {
                 let (error, (file, damaged)) = *failed;
+                not_saved = Some(error.to_string());
                 self.config_damaged = damaged;
                 // A change made while the save ran is kept, on top of the file's settings, and
                 // saved with the next change; the failed save's own change shows as not saved.
@@ -223,6 +226,7 @@ impl AppState {
                 }
             }
         }
+        self.remote_emails_saved(not_saved);
         // A save can bring in another window's endpoints: the native tabs' waits are judged again.
         crate::dialogs::refresh_native_endpoint_rows(self, &endpoints);
         self.native_endpoints_changed(&endpoints);
@@ -231,6 +235,8 @@ impl AppState {
         } else if self.config.remote != remote {
             self.remote_adopted(&remote, Instant::now());
             crate::dialogs::refresh_remote_rows(self);
+        } else {
+            self.use_saved_remote_emails();
         }
         if self.config_job.is_none() {
             self.apply_pending_native_model_refreshes();

@@ -110,9 +110,11 @@ impl Tab {
         Self { id: tab.id, title, folder, model, state, activity, notice, cards, parent }
     }
 
+    /// `text` was cut at `limit`: of a key across that cut nothing is shown, however short the part.
     fn mask(&self, text: &str, limit: usize) -> String {
         self.session().map_or_else(String::new, |session| {
-            if text.len() >= limit - 3 { session.mask_stream_text(text) } else { session.mask_text(text) }
+            let clean = session.mask_ended_text(text);
+            if text.len() >= limit - 3 { session.mask_stream_text(&clean) } else { clean }
         })
     }
 
@@ -179,12 +181,13 @@ impl Tab {
     }
 
     fn clean_title(&self) -> String {
-        self.session().and_then(|session| session.title()).map(|title| prefix(&title, 1024).to_owned()).unwrap_or_else(
-            || {
-                let title = self.mask(&self.title, 1024);
-                if title.is_empty() { "Native tab".into() } else { title }
-            },
-        )
+        // The saved title is without whole keys. Made from the first prompt, it can end inside one.
+        let saved = |session: Arc<Session>| {
+            let title = session.mask_ended_text(&session.title()?);
+            Some(prefix(&title, 1024).to_owned())
+        };
+        let title = self.session().and_then(saved).unwrap_or_else(|| self.mask(&self.title, 1024));
+        if title.is_empty() { "Native tab".into() } else { title }
     }
 
     /// `kept` is this chat's own.
@@ -1086,6 +1089,26 @@ mod tests {
         let page = Tab { parent: Some(parent), ..Tab::sample(1) }.page(None, "first", &Kept::default());
         let page = String::from_utf8(page).unwrap();
         assert!(page.contains("Escaped it is") && !page.contains("fixture"), "{page}");
+
+        // What stands beside the messages can be cut inside the key too, with a mark or without.
+        let tab = Tab {
+            title: "fixture-sec… and more".into(),
+            folder: "/work/fixture-sec".into(),
+            model: "fixture-secre".into(),
+            activity: "Bash: echo fixture-secr… in the background".into(),
+            notice: Some("Not sent: fixture-secret [line cut]".into()),
+            parent: Some(Parent::new(&session, &[], std::iter::empty())),
+            ..Tab::sample(1)
+        };
+        let list = String::from_utf8(list(std::slice::from_ref(&tab), "run", 0)).unwrap();
+        assert!(list.contains("/work/") && list.contains("in the background"), "{list}");
+        assert!(!list.contains("fixture"), "{list}");
+        let page = String::from_utf8(tab.page(None, "first", &Kept::default())).unwrap();
+        assert!(page.contains("Not sent") && !page.contains("fixture"), "{page}");
+        // At this list's own cut not even a few letters of it are left.
+        let folder = format!("{}fixt", "x".repeat(1020));
+        let shown = Tab { folder, ..tab }.summary().folder;
+        assert!(shown.starts_with('x') && !shown.contains('f'), "{shown}");
 
         // The cut for a long text falls into the mark a tool left after a part of the key.
         let most = MAX_TEXT - CUT.len();
