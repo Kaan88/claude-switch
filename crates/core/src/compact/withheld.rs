@@ -92,7 +92,7 @@ pub(super) fn text(text: &str) -> String {
             (token.len() >= 16 && !stands_for(token)).then(|| end + 1..end + 1 + token.len())
         } else {
             let key = word.len() >= 20 && word.contains(|c: char| c.is_ascii_digit());
-            (key && PREFIXES.iter().any(|prefix| word.starts_with(prefix))).then(|| start..end)
+            (key && PREFIXES.iter().any(|prefix| word.starts_with(prefix))).then_some(start..end)
         };
         at = end;
         if let Some(gone) = gone {
