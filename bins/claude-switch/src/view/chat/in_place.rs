@@ -107,6 +107,10 @@ pub(super) struct FirstRead {
     due: Instant,
     /// Since when the window has taken no writes: that time is added to `due`.
     held: Option<Instant>,
+    /// Of an automatic handover, which nobody has to be there for.
+    automatic: bool,
+    /// The Yes goes although the window takes no writes (`AppState::release_automatic`).
+    unattended: bool,
     blocker: &'static str,
 }
 
@@ -259,6 +263,8 @@ impl FirstRead {
             epoch: pane.chat.output_epoch,
             due: Instant::now() + READ_WAIT,
             held: None,
+            automatic: automatic(h),
+            unattended: h.seen.unattended,
             blocker: "the submitted first message was not yet recorded",
         })
     }
@@ -272,6 +278,8 @@ impl FirstRead {
             epoch: 0,
             due: Instant::now() + READ_WAIT,
             held: None,
+            automatic: false,
+            unattended: false,
             blocker: "",
         }
     }
@@ -367,14 +375,32 @@ enum Step {
 }
 
 impl AppState {
+    #[cfg(test)]
     pub(super) fn handover_reads_tick(&mut self, now: Instant, may_write: bool) -> bool {
+        self.handover_reads_tick_in(now, may_write, false)
+    }
+
+    /// `only_minimized`: that alone keeps the window from taking writes.
+    pub(super) fn handover_reads_tick_in(
+        &mut self,
+        now: Instant,
+        window_allows_writes: bool,
+        only_minimized: bool,
+    ) -> bool {
         let mut candidates = Vec::new();
         // A JSON tab's Read is answered by its request's id when it comes (`stream::drain`).
         for tab in self.tabs.list.iter_mut().filter(|t| t.stream.is_none()) {
             let Some(pane) = &mut tab.pane else { continue };
-            // A minimized window or a dialog over it takes no writes: that time does not count
-            // against the wait, so the Yes still goes once the window is back (every check below
-            // is made again then).
+            // A dialog over the window takes no writes: that time does not count against the wait,
+            // so the Yes still goes once the window is back (every check below is made again
+            // then), and an automatic handover's after a while without it, as its other steps.
+            let mut may_write = window_allows_writes;
+            if let Some(read) = pane.chat.handover_read.as_mut() {
+                let left = read.held.is_some_and(|since| now.saturating_duration_since(since) >= UNATTENDED);
+                read.unattended =
+                    !window_allows_writes && (only_minimized || read.automatic && (read.unattended || left));
+                may_write |= read.unattended;
+            }
             match pane.chat.handover_read.as_mut() {
                 Some(read) if !may_write => read.held = read.held.or(Some(now)),
                 Some(read) => {
@@ -438,9 +464,11 @@ impl AppState {
             let Some(read) = pane.chat.handover_read.as_ref().filter(|read| read.is_first_prompt(&pane.model)) else {
                 continue;
             };
-            let saved = read.saved.clone();
+            let (saved, unattended) = (read.saved.clone(), read.unattended);
             if super::question::approve_handover_read(tab, now, &saved) {
-                tab.pane.as_mut().unwrap().chat.handover_read = None;
+                let chat = &mut tab.pane.as_mut().unwrap().chat;
+                chat.handover_read = None;
+                super::question::handover_read_unattended(chat, unattended);
                 changed = true;
             }
         }
@@ -3726,6 +3754,52 @@ Continue.",
         let (mut r, settled) = prepared_read("read-gave-up", &handover_path());
         assert!(!r.st.handover_reads_tick(settled + READ_WAIT + Duration::from_secs(1), true));
         assert!(r.chat().handover_read.is_none() && r.chat().writes.is_empty());
+    }
+
+    #[test]
+    fn an_automatic_handovers_read_is_answered_past_a_dialog_left_open_and_nothing_else_is() {
+        use crate::view::chat::question::screens::recorded::recorded;
+        for (automatic, unattended) in [(true, true), (true, false), (false, false)] {
+            let (mut r, settled) = prepared_read("read-dialog", &handover_path());
+            set_pending_read(&mut r, &handover_path());
+            let read = r.chat().handover_read.as_mut().unwrap();
+            // As the handover's last step left it.
+            (read.automatic, read.unattended) = (automatic, unattended);
+            // Another file's prompt gets no key, whoever is there.
+            r.tab().term.screen = recorded(&read_outside().replace("h.md)", "g.md)"));
+            assert!(!r.st.handover_reads_tick(settled, false) && r.chat().writes.is_empty());
+            r.tab().term.screen = recorded(&read_outside());
+            assert_eq!(r.st.handover_reads_tick(settled, false), unattended, "a dialog just opened holds it");
+            let later = settled + UNATTENDED;
+            assert_eq!(r.st.handover_reads_tick(later, false), automatic && !unattended);
+            assert_eq!(r.chat().writes, if automatic { vec![b"\r".to_vec()] } else { vec![] });
+        }
+    }
+
+    /// The highlight is moved to Yes first: the Enter that follows is let through as well.
+    #[test]
+    fn an_unattended_read_whose_highlight_has_to_move_gets_its_enter_too() {
+        let prompt = |yes: char, no: char| {
+            let mut screen = mdshared_term::Screen::new(150, 12, 0);
+            let (dash, path) = ("╌".repeat(149), handover_path());
+            let text = format!(
+                " Read file\r\n{dash}\r\n Read({path})\r\n{dash}\r\n Do you want to proceed?\r\n {yes} 1. Yes\r\n {no} 2. No\r\n\r\n Esc to cancel · Tab to amend"
+            );
+            screen.feed(text.as_bytes());
+            screen
+        };
+        let (mut r, settled) = prepared_read("read-dialog-moves", &handover_path());
+        set_pending_read(&mut r, &handover_path());
+        r.chat().handover_read.as_mut().unwrap().automatic = true;
+        r.chat().handover_read.as_mut().unwrap().unattended = true;
+        r.tab().term.screen = prompt(' ', '❯');
+        assert!(r.st.handover_reads_tick(settled, false));
+        let moved = r.chat().writes.len();
+        assert!(moved > 0 && !r.chat().writes.contains(&b"\r".to_vec()), "{:?}", r.chat().writes);
+        r.tab().term.screen = prompt('❯', ' ');
+        r.chat().output(settled, true, false);
+        r.st.progress_chat_tabs(settled + super::super::QUIET, false);
+        assert_eq!(r.chat().writes[moved..], [b"\r".to_vec()]);
     }
 
     /// Text appended as it is: a record Claude Code is in the middle of writing has no line end.

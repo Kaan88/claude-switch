@@ -484,6 +484,8 @@ enum Subject {
         path: std::path::PathBuf,
         call: ItemId,
         turn: (u64, Option<u64>),
+        /// Its Enter goes although the window takes no writes (`in_place::FirstRead`).
+        unattended: bool,
     },
     /// Claude Code's list of blocked calls: its rows with their marks.
     Blocked {
@@ -2547,9 +2549,17 @@ pub(super) fn approve_handover_read(tab: &mut Tab, now: Instant, saved: &Path) -
     };
     let epoch = pane.chat.output_epoch;
     let turn = (pane.model.chat.generation, pane.model.chat.prompt);
-    let subject = Subject::HandoverRead { shown, path: saved.to_owned(), call, turn };
+    let subject = Subject::HandoverRead { shown, path: saved.to_owned(), call, turn, unattended: false };
     let step = Step { item: None, subject, target, then: Then::Choose, stage: Stage::Moving, due: now + STEP, epoch };
     start(tab, now, step, from)
+}
+
+/// The Yes just started ([`approve_handover_read`]) was allowed for this one Read although the
+/// window takes no writes: so is its Enter.
+pub(super) fn handover_read_unattended(chat: &mut Chat, allowed: bool) {
+    if let Some(Step { subject: Subject::HandoverRead { unattended, .. }, .. }) = &mut chat.question.step {
+        *unattended = allowed;
+    }
 }
 
 /// User choices take priority, even if the screen has not yet moved or the card refuses the click.
@@ -3150,7 +3160,10 @@ pub(super) fn advance(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
             Action::Fail(CHANGED)
         }
         Subject::Form(run) => look_form(&tab.term.screen, &step, run, now, may_write && fresh),
-        _ => look(&tab.term.screen, &step, now, may_write && fresh),
+        subject => {
+            let allowed = may_write || matches!(subject, Subject::HandoverRead { unattended: true, .. });
+            look(&tab.term.screen, &step, now, allowed && fresh)
+        }
     };
     let epoch = tab.pane.as_ref().unwrap().chat.output_epoch;
     let result = match action {

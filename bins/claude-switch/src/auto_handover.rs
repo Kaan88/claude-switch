@@ -1156,6 +1156,8 @@ struct Sample {
     /// Agent mode only: read as running only because a Stop hook's feedback is the latest record
     /// (looked at again at each poll, as it may never be followed: see [`SENT_BACK_WAIT`]).
     sent_back: bool,
+    /// The summary kept on disk ([`landing::kept`]); `None` outside when it was not looked for.
+    summary: Option<Option<compact::Finished>>,
 }
 
 /// Whether the model runs with a 1M window without a `[1m]` suffix (Claude Code's model docs:
@@ -1183,13 +1185,19 @@ fn long_by_default(model: &str) -> bool {
 /// `[1m]` models; 200K with 1M context turned off; 1M once the context is past the ordinary
 /// window, which it otherwise cannot be).
 pub fn window(model: Option<&str>, context: u64, limits: &Limits) -> u64 {
+    compaction_window(model, context, limits).max(context).min(LONG_WINDOW)
+}
+
+/// [`window`] as it is set or by default. A context past it (compaction is off in these tabs) does
+/// not raise it: the point and the hard limit would move on with the turn that runs past them.
+fn compaction_window(model: Option<&str>, context: u64, limits: &Limits) -> u64 {
     let long = model.is_some_and(|m| m.to_ascii_lowercase().contains("[1m]") || long_by_default(m));
     // A transcript can omit the [1m] opt-in. The guess is only for unconfigured windows.
     let cap = if limits.no_long && context <= WINDOW { WINDOW } else { LONG_WINDOW };
     let model_window = if long || context > WINDOW { cap } else { WINDOW };
     let auto = (limits.percent.is_none() && model.is_some_and(long_by_default)).then_some(AUTO_WINDOW);
     let set = limits.window.filter(|&w| w >= MIN_COMPACT_WINDOW).or(auto);
-    set.map_or(model_window, |w| w.max(context).min(cap))
+    set.map_or(model_window, |w| w.min(cap))
 }
 
 /// The model's whole context window: 1M for `[1m]` and long-by-default models (unless 1M context
@@ -1223,8 +1231,8 @@ pub fn point(model: Option<&str>, context: u64, limits: &Limits, set: HardPoint)
             (window, window * u64::from(p) / 100)
         }
         HardPoint::Claude => {
-            let window = window(model, context, limits);
-            (window, threshold(window, None, limits.percent))
+            let at = threshold(compaction_window(model, context, limits), None, limits.percent);
+            (window(model, context, limits), at)
         }
     }
 }
@@ -1599,13 +1607,17 @@ fn sample_band(sample: &Sample, prefs: &compact::Preferences, limits: &Limits) -
 }
 
 fn sample_band_for(sample: &Sample, set: HardPoint, limits: &Limits) -> rollover::Band {
-    let model = sample.model.as_deref();
-    let (window, at) = point(model, sample.context, limits, set);
+    band_for(sample.model.as_deref(), sample.context, set, limits)
+}
+
+/// The points for a context of `model`: for the watcher and for a goal's look alike.
+fn band_for(model: Option<&str>, context: u64, set: HardPoint, limits: &Limits) -> rollover::Band {
+    let (window, at) = point(model, context, limits, set);
     let mut band = rollover::band(window, at);
     if set == HardPoint::Claude {
         // Claude Code's own compaction is off in these tabs: past its point there is room up to
         // the model's window, not only up to the compaction window.
-        band.force = rollover::band(model_window(model, sample.context, limits), at).force;
+        band.force = rollover::band(model_window(model, context, limits), at).force;
     }
     band
 }
@@ -2098,7 +2110,19 @@ impl AppState {
                     let floor = t.auto.marker_floor(&session);
                     let agent = (t.auto.chain.clone(), t.auto.has_note(&session));
                     let set = t.auto.effective_point(prefs.auto_point);
-                    Some((t.id, session, file, old, cli_dir, background, t.auto.attachment_epoch, floor, agent, set))
+                    let recall = match &self.source {
+                        Source::Real(roots)
+                            if self.auto_can_run(t.id)
+                                && t.auto.may_recall(&session)
+                                && !rollover_compact_in_place(prefs.continue_in(), t, &session)
+                                && self.marks.handed_over_to(&session).is_none() =>
+                        {
+                            Some(roots.clone())
+                        }
+                        _ => None,
+                    };
+                    let agent = (agent, set, recall);
+                    Some((t.id, session, file, old, cli_dir, background, t.auto.attachment_epoch, floor, agent))
                 })
                 .collect();
             self.compact.auto.next = Some(now + POLL);
@@ -2112,68 +2136,72 @@ impl AppState {
                 let samples = watch
                     .into_iter()
                     .take_while(|_| !cancel.cancelled())
-                    .filter_map(
-                        |(tab, session, file, old, cli_dir, background, attachment_epoch, floor, agent, set)| {
-                            let (chain, note_received) = agent;
-                            let sampled = stamp(&file)?;
-                            if Some(sampled) == old {
-                                return None;
-                            }
-                            // Here, off the window's thread, so the handover dialog's look at the
-                            // session's agent reads only what was added since (review M4).
-                            let _ = claude_switch_core::sessions::agent_setting(&file);
-                            let Answered { context, model, ended, answer, turn, prompt, hook_answered, sent_back } =
-                                if prefs.trigger == rollover::Mode::Agent {
-                                    read_answer(&file, floor)?
-                                } else {
-                                    let (context, model, ended) = read(&file)?;
-                                    Answered {
-                                        context,
-                                        model,
-                                        ended,
-                                        answer: None,
-                                        turn: None,
-                                        prompt: None,
-                                        hook_answered: false,
-                                        sent_back: false,
-                                    }
-                                };
-                            let mut sample = Sample {
-                                tab,
-                                session,
-                                stamp: sampled,
-                                context,
-                                model,
-                                ended,
-                                background: Background::Unchecked,
-                                note_received,
-                                attachment_epoch,
-                                answer,
-                                turn,
-                                prompt,
-                                hook_answered,
-                                sent_back,
+                    .filter_map(|(tab, session, file, old, cli_dir, background, attachment_epoch, floor, agent)| {
+                        let ((chain, note_received), set, recall) = agent;
+                        let sampled = stamp(&file)?;
+                        if Some(sampled) == old {
+                            return None;
+                        }
+                        // Here, off the window's thread, so the handover dialog's look at the
+                        // session's agent reads only what was added since (review M4).
+                        let _ = claude_switch_core::sessions::agent_setting(&file);
+                        let Answered { context, model, ended, answer, turn, prompt, hook_answered, sent_back } =
+                            if prefs.trigger == rollover::Mode::Agent {
+                                read_answer(&file, floor)?
+                            } else {
+                                let (context, model, ended) = read(&file)?;
+                                Answered {
+                                    context,
+                                    model,
+                                    ended,
+                                    answer: None,
+                                    turn: None,
+                                    prompt: None,
+                                    hook_answered: false,
+                                    sent_back: false,
+                                }
                             };
-                            let limits = cli_dir
-                                .as_deref()
-                                .map(|dir| account_limits(dir, sample.model.as_deref()))
-                                .unwrap_or_default();
-                            let now = Instant::now();
-                            let due = !matches!(
-                                decision_for(&sample, prefs.trigger, set, &limits, &chain, now),
-                                rollover::Decision::Wait | rollover::Decision::Force { .. }
-                            );
-                            if let Some((cursor, floor)) = background
-                                && due
-                            {
-                                let until = Instant::now() + BACKGROUND_SCAN;
-                                sample.background = scan_background(&cursor, &file, floor, &|| {
-                                    cancel.cancelled() || Instant::now() >= until
-                                });
-                            }
-                            (stamp(&file) == Some(sampled)).then_some((file, sample, limits))
-                        },
-                    )
+                        let mut sample = Sample {
+                            tab,
+                            session,
+                            stamp: sampled,
+                            context,
+                            model,
+                            ended,
+                            background: Background::Unchecked,
+                            note_received,
+                            attachment_epoch,
+                            answer,
+                            turn,
+                            prompt,
+                            hook_answered,
+                            sent_back,
+                            summary: None,
+                        };
+                        let limits = cli_dir
+                            .as_deref()
+                            .map(|dir| account_limits(dir, sample.model.as_deref()))
+                            .unwrap_or_default();
+                        if let Some(roots) = recall
+                            && sample.context >= sample_band_for(&sample, set, &limits).open
+                        {
+                            sample.summary = Some(landing::kept(&roots, &sample.session, &file));
+                        }
+                        let now = Instant::now();
+                        let due = !matches!(
+                            decision_for(&sample, prefs.trigger, set, &limits, &chain, now),
+                            rollover::Decision::Wait | rollover::Decision::Force { .. }
+                        );
+                        if let Some((cursor, floor)) = background
+                            && due
+                        {
+                            let until = Instant::now() + BACKGROUND_SCAN;
+                            sample.background = scan_background(&cursor, &file, floor, &|| {
+                                cancel.cancelled() || Instant::now() >= until
+                            });
+                        }
+                        (stamp(&file) == Some(sampled)).then_some((file, sample, limits))
+                    })
                     .collect();
                 let idle = idle_target.filter(|_| !cancel.cancelled()).and_then(|(tab, session, file, old)| {
                     let sampled = stamp(&file)?;
@@ -2386,11 +2414,10 @@ impl AppState {
         }
         let limits = self.cached_limits(tab, model);
         let set = tab.auto.effective_point(self.config.compact.auto_point);
-        let (window, at) = point(model, context, &limits, set);
-        if tab.auto.held_by_regrow(session, context, (window, at)) {
+        let band = band_for(model, context, set, &limits);
+        if tab.auto.held_by_regrow(session, context, (band.window, band.at)) {
             return false; // The watcher skips this sample after a cancel (review of M1).
         }
-        let band = rollover::band(window, at);
         // A window too small for the band runs the fixed rule: no marker counts there.
         band.has_room() && context >= band.open
     }
@@ -2475,10 +2502,8 @@ impl AppState {
             let lands = automatic && !compact_in_place && sample.context >= band.open;
             if !lands {
                 tab.auto.landing.of(&sample.session).why = None;
-            } else if let Source::Real(roots) = &self.source
-                && self.marks.handed_over_to(&sample.session).is_none()
-            {
-                tab.auto.recall_finished(roots, &sample.session, sample.prompt, sample.context >= band.at);
+            } else if let Some(kept) = sample.summary.take() {
+                tab.auto.recall_finished(&sample.session, kept, sample.prompt, sample.context >= band.at);
             }
             // Before anything reads the note: an overtaken one is gone for this sample's decision.
             if overtaken(tab, &sample) {
@@ -3428,6 +3453,8 @@ impl AppState {
         };
         let busy = tab.in_place.is_some()
             || self.auto_handover_making(tab.id)
+            // Its summary is being written ahead: the offer comes once it is there, to go with it.
+            || self.compact.auto.ahead.as_ref().is_some_and(|a| a.session.eq_ignore_ascii_case(session))
             || self.handover_continuing(session).is_some()
             || self.compact.jobs.of(session).is_some()
             || tab.auto.note.as_ref().is_some_and(|n| !matches!(n, Note::Ready { .. }))
@@ -3744,6 +3771,7 @@ mod tests {
             prompt: None,
             hook_answered: false,
             sent_back: false,
+            summary: None,
         }
     }
 
@@ -4498,7 +4526,7 @@ ROLLOVER: READY",
             handover_line("dialog", "s3", None, None, HardPoint::Tokens(250_000)),
             "dialog session=s3 context=unread threshold=250K"
         );
-        assert!(line.contains("(Claude Code's point, 387K of 420K)"), "{line}");
+        assert!(line.contains("(Claude Code's point, 367K of 420K)"), "{line}");
         // An automatic start logs the sample it was decided on, not a later read (review F25).
         let decided = Decided {
             background_wait: None,
@@ -4708,6 +4736,49 @@ ROLLOVER: READY",
         assert!(band.has_room());
         let small = Sample { model: Some("claude-sonnet-4-6".into()), ..sample(100_000, true) };
         assert!(!sample_band(&small, &prefs, &Limits::default()).has_room());
+        // A turn that runs on past the point does not push the hard limit ahead of itself.
+        for context in [403_699, 410_000, 500_000, 900_000] {
+            let running = Sample { model: opus.model.clone(), ..sample(context, false) };
+            let band = sample_band(&running, &prefs, &Limits::default());
+            assert_eq!((band.at, band.force), (367_000, 403_700), "{context}");
+            let decided = decision(&running, &prefs, &Limits::default(), &rollover::Chain::default(), Instant::now());
+            assert_eq!(matches!(decided, rollover::Decision::Force { .. }), context >= 403_700, "{context}");
+        }
+    }
+
+    /// A summary written ahead and one for the idle offer would both be paid for.
+    #[test]
+    fn no_idle_offer_while_the_sessions_summary_is_being_written_ahead() {
+        use crate::{tabs::NewTab, term::Term};
+        const S: &str = "aaaaaaaa-0000-4000-8000-0000000000d1";
+        let scratch = crate::testing::Scratch::created("cs-idle-ahead");
+        let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        let mut st = AppState::new(Source::Real(roots), Some(false), Default::default());
+        st.config.compact.idle_offer = true;
+        let new = NewTab { label: "t".into(), color: [0; 3], session: Some(S.into()), account: Some("main".into()) };
+        let id = st.tabs.open(new, Term::empty((8, 4)));
+        let pane =
+            st.new_session_pane(crate::view::model::Source::File(scratch.join("s.jsonl")), scratch.to_path_buf());
+        let tab = st.tabs.get_mut(id).unwrap();
+        (tab.pane, tab.resume_id) = (Some(pane), Some(S.into()));
+        tab.term.program = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+        tab.auto.idle_sample = Some(IdleSample {
+            session: S.into(),
+            stamp: Stamp(std::time::UNIX_EPOCH, 1),
+            context: Some(240_000),
+            usage_ms: Some(0),
+            cache_ttl: None,
+            ended: true,
+        });
+        let offered = |st: &AppState| st.tab_idle_offer(st.tabs.get(id).unwrap(), Instant::now(), 10_800_000).is_some();
+        assert!(offered(&st));
+        let job = Job::start(st.wake_fn(), |_, _| Ok(None)).unwrap();
+        let ahead =
+            landing::Ahead { tab: id, session: S.into(), job, paid: Default::default(), fell_back: Default::default() };
+        st.compact.auto.ahead = Some(ahead);
+        assert!(!offered(&st));
+        st.compact.auto.ahead = None;
+        assert!(offered(&st), "it comes once the summary is there");
     }
 
     #[test]
@@ -5685,6 +5756,18 @@ ROLLOVER: READY",
             opus,
             Some((10, "Step done.\n\nROLLOVER: READY"))
         ));
+        // Claude Code's own point has room up to the model's window: a goal sees the marker there
+        // that the watcher takes.
+        let point = HardPoint::Claude;
+        st.tabs.get_mut(b).unwrap().auto.set_point(Some(point));
+        for (context, taken) in [(330_000, false), (340_000, true)] {
+            let s = Sample { context, answer: marked.answer.clone(), model: marked.model.clone(), ..sample(0, true) };
+            let decided = decision_for(&s, rollover::Mode::Agent, point, &limits, &chain, now);
+            assert_eq!(matches!(decided, rollover::Decision::Roll { .. }), taken, "{context}");
+            let answer = Some((10, "Step done.\n\nROLLOVER: READY"));
+            assert_eq!(st.auto_rollover_marked(st.tabs.get(b).unwrap(), context, opus, answer), taken, "{context}");
+        }
+        st.tabs.get_mut(b).unwrap().auto.set_point(None);
         // Running turn at 165K forces tab A (110% of 150K) while tab B waits.
         let mut running = sample(165_000, false);
         running.model = opus.map(str::to_owned);

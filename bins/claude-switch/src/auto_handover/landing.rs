@@ -189,12 +189,16 @@ fn read(brief: &Brief, cancelled: &dyn Fn() -> bool) -> Result<Option<(Handover,
 fn land(brief: &Brief, finished: &Finished, any: bool, cancelled: &dyn Fn() -> bool) -> Result<Land, String> {
     let file = &brief.session.file;
     let Some((data, sampled)) = read(brief, cancelled)? else { return Ok(Land::Moved) };
+    if !finished.fits(file) {
+        return Ok(Land::Not(REPLACED));
+    }
     let note = brief.note.as_deref();
     let data = data.with_newest(String::new());
     let base = data.append_context(finished.body.clone()).len() + note.map_or(0, str::len);
     let recent = brief.recent.min(ROOM.saturating_sub(base) / 4).max(RECENT_MIN);
+    // Unreadable now: read again at the next try, as one that is being written.
     let Ok(newest) = compact::newest(file, sampled.1, finished.basis, recent, ADDED, note) else {
-        return Ok(Land::Not(OUTGROWN));
+        return Ok(Land::Moved);
     };
     if newest.replaced {
         return Ok(Land::Not(REPLACED));
@@ -223,14 +227,13 @@ fn summarize(
     let data = Handover::read_cancel(brief.session.clone(), brief.name.clone(), cancelled)
         .map_err(|e| format!("Could not read the transcript: {e}"))?
         .with_goal(brief.goal.as_deref());
-    let basis = data.basis();
-    if !whole(file, basis) {
+    if !whole(file, data.basis()) {
         return Ok(None);
     }
+    let finished =
+        Finished::of(&data, brief.note.clone()).map_err(|e| format!("Could not read the transcript: {e}"))?;
     paid.store(true, Ordering::Relaxed);
-    let body = write(data)?;
-    let finished = Finished::new(&brief.session.id, file, basis, body, brief.note.clone())
-        .map_err(|e| format!("The transcript changed under the summary: {e}"))?;
+    let finished = finished.with_body(write(data)?);
     if let Some(roots) = roots {
         // Only a restart or a crash needs the file; without it the summary is written again.
         let _ = finished.save(roots);
@@ -250,9 +253,7 @@ pub(super) fn make(
     let file = &brief.session.file;
     let mut kept = brief.finished.clone();
     let mut why = None;
-    if kept.as_ref().is_some_and(|f| !f.fits(file)) {
-        (kept, why) = (None, Some(REPLACED));
-    }
+
     if let Some(finished) = &kept {
         match land(brief, finished, brief.hard, cancelled)? {
             Land::Ready(done) => return Ok(End::Ready(Box::new(done))),
@@ -300,6 +301,16 @@ pub(super) fn make(
     }
 }
 
+/// The summary kept on disk for `session` (Switch was restarted since), if it still goes with
+/// `file`: one of a transcript that was rewritten or compacted since is no use, nor is the note it
+/// was made with. Reads both files: not for the window's thread.
+pub(super) fn kept(roots: &Roots, session: &str, file: &std::path::Path) -> Option<Finished> {
+    let finished = Finished::load(roots, session)?;
+    let end = stamp(file)?.1;
+    let replaced = || compact::newest(file, end, finished.basis, 0, ADDED, None).map(|newest| newest.replaced);
+    (finished.fits(file) && matches!(replaced(), Ok(false))).then_some(finished)
+}
+
 /// A summary being written ahead of its handover.
 pub(super) struct Ahead {
     pub tab: u64,
@@ -321,15 +332,20 @@ impl TabAuto {
         Some(("Automatic handover waiting", self.landing.why?))
     }
 
-    /// The summary kept on disk for `session` (Switch was restarted since), looked for once, with
-    /// the note it was made with when the handover is due (`due`): the agent is not asked for
-    /// another one. Below its point a session only reopened is not handed over for an old note.
-    pub(super) fn recall_finished(&mut self, roots: &Roots, session: &str, prompt: Option<u64>, due: bool) {
+    /// Whether [`kept`] is still to be looked for.
+    pub(super) fn may_recall(&self, session: &str) -> bool {
+        !self.landing.is_of(session) || !self.landing.looked && self.landing.finished.is_none()
+    }
+
+    /// What was looked for ([`kept`]), taken once, with the note it was made with when the
+    /// handover is due (`due`): the agent is not asked for another one. Below its point a session
+    /// only reopened is not handed over for an old note.
+    pub(super) fn recall_finished(&mut self, session: &str, kept: Option<Finished>, prompt: Option<u64>, due: bool) {
         let landing = self.landing.of(session);
         if std::mem::replace(&mut landing.looked, true) || landing.finished.is_some() {
             return;
         }
-        let Some(finished) = Finished::load(roots, session) else { return };
+        let Some(finished) = kept else { return };
         // A message of the user's since then: the note is old, the summary with it added is not.
         if due && self.note.is_none() && finished.note.is_some() && prompt.is_none_or(|at| at < finished.basis) {
             self.note = Some(Note::Ready { session: session.to_owned(), note: finished.note.clone(), elapsed: None });
@@ -721,21 +737,68 @@ mod tests {
         make(&brief, Some(&roots), |_| Ok("## Goal\n\n> Ship it.".into()), &paid, &|| false).unwrap();
         report(&brief, "While Switch was closed.");
         // A new window knows nothing but the file.
+        let found = || kept(&roots, &brief.session.id, &brief.session.file);
         let mut auto = TabAuto::default();
-        auto.recall_finished(&roots, &brief.session.id, None, false);
+        assert!(auto.may_recall(&brief.session.id));
+        auto.recall_finished(&brief.session.id, found(), None, false);
         assert!(auto.note.is_none(), "one only reopened is not handed over for its old note");
+        assert!(!auto.may_recall(&brief.session.id), "looked for once");
         let mut auto = TabAuto::default();
-        auto.recall_finished(&roots, &brief.session.id, None, true);
+        auto.recall_finished(&brief.session.id, found(), None, true);
         assert!(matches!(&auto.note, Some(Note::Ready { note: Some(note), .. }) if note == NOTE), "not asked again");
         brief.finished = auto.landing.finished.clone();
         let done = ready(attempt(&brief, unpaid).0);
         assert!(done.text.contains("Ship it.") && done.text.contains("While Switch was closed."));
         // Claude Code compacted the chat: the old summary does not go with what follows.
         add(&brief, json!({"type":"system","subtype":"compact_boundary"}));
+        // Nor is the note it was made with taken back.
+        assert!(kept(&roots, &brief.session.id, &brief.session.file).is_none());
         brief.may_pay = false;
         assert!(matches!(attempt(&brief, unpaid).0, Ok(End::Later(REPLACED))));
         Finished::forget(&roots, &brief.session.id);
         assert!(Finished::load(&roots, &brief.session.id).is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A transcript rewritten while the writer ran, with the same length and a longer tail, is not
+    /// the one the summary read.
+    #[test]
+    fn a_transcript_rewritten_under_the_writer_does_not_pass_for_the_one_it_read() {
+        let (root, mut brief) = chat("rewritten");
+        for _ in 0..200 {
+            answer(&brief, &"word ".repeat(100));
+        }
+        let roots = Roots { home: root.join("home"), appdata: root.join("appdata") };
+        let rewrite = |_: Handover| {
+            // Far from the end: everything the last records say is the same.
+            let text = std::fs::read_to_string(&brief.session.file).unwrap();
+            std::fs::write(&brief.session.file, text.replacen("Understood.", "Never mind.", 1)).unwrap();
+            Ok("## Goal\n\n> Ship it.".to_owned())
+        };
+        let paid = AtomicBool::new(false);
+        let finished = summarize(&brief, Some(&roots), rewrite, &paid, &|| false).unwrap().unwrap();
+        assert!(!finished.fits(&brief.session.file));
+        assert!(kept(&roots, &brief.session.id, &brief.session.file).is_none());
+        (brief.finished, brief.may_pay) = (Some(finished), false);
+        assert!(matches!(attempt(&brief, unpaid).0, Ok(End::Later(REPLACED))));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn at_the_hard_limit_the_summary_goes_however_much_was_written_since() {
+        let (root, mut brief) = chat("huge");
+        brief.finished = ready(attempt(&brief, |_| Ok("## Goal\n\n> Ship it.".into())).0).finished;
+        report(&brief, "The first report since.");
+        let output = "x".repeat(6 * 1024 * 1024);
+        for n in 0..3 {
+            add(
+                &brief,
+                json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":n.to_string(),"content":output}]}}),
+            );
+        }
+        (brief.hard, brief.may_pay) = (true, false);
+        let done = ready(attempt(&brief, unpaid).0);
+        assert!(done.text.contains("Ship it.") && done.text.contains("The first report since."));
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -29,8 +29,8 @@ pub struct Finished {
 }
 
 impl Finished {
-    /// A summary of the first `basis` bytes of `file`, still without its `body`: made before the
-    /// writer starts, so that a transcript rewritten meanwhile does not pass for the one it read.
+    /// A summary of what `data` read, still without its `body`: made before the writer starts, so
+    /// that a transcript rewritten meanwhile does not pass for the one it read.
     pub fn of(data: &super::Handover, note: Option<String>) -> io::Result<Self> {
         let (session, basis) = (data.session.id.clone(), data.basis());
         let mark = match data.source_digest() {
@@ -39,6 +39,11 @@ impl Finished {
             None => prefix_digest(&data.session.file, basis)?,
         };
         Ok(Self { session, body: String::new(), basis, note, mark })
+    }
+
+    /// `body` as the summary of the first `basis` bytes of `file` as they are now.
+    pub fn new(session: &str, file: &Path, basis: u64, body: String, note: Option<String>) -> io::Result<Self> {
+        Ok(Self { session: session.to_owned(), body, basis, note, mark: prefix_digest(file, basis)? })
     }
 
     pub fn with_body(self, body: String) -> Self {
