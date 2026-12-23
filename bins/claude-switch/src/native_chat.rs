@@ -51,7 +51,7 @@ const CONTEXT_FULL: &str =
     "The conversation still does not fit after compaction and one retry. Hand it over to a new tab.";
 /// What the tab says of a turn's text that is on screen and in no file: the advice first, the error after it.
 /// Shown where [`End::TurnLimit`] ended a turn.
-const TURN_LIMIT: &str = "Switch stopped here: the limit of model calls without a new message from you was reached. Send a message to go on.";
+pub(crate) const TURN_LIMIT: &str = "Switch stopped here: the limit of model calls without a new message from you was reached. Send a message to go on.";
 const NOT_SAVED: &str = "Not saved: what the model wrote is still on screen; copy it if you need it.";
 #[derive(Debug)]
 pub enum CompactionOutcome {

@@ -269,7 +269,7 @@ impl Parent {
                 ShownKind::Prompt(text) => ("You", text.clone()),
                 ShownKind::Answer(text) => ("Assistant", text.clone()),
                 ShownKind::Thought(text) => ("Reasoning", text.clone()),
-                ShownKind::Error(text) => ("Error", text.clone()),
+                ShownKind::Error(text) => error(text),
                 ShownKind::Compacted(text) => ("Compacted", text.clone()),
                 ShownKind::Background(text) => ("Background", text.clone()),
                 ShownKind::Tool { name, input, result, .. } => {
@@ -335,6 +335,15 @@ fn clipped(session: &Session, text: &str) -> String {
     let mut start = prefix(&session.mask_ended_text(text), most).to_owned();
     start.push_str(CUT);
     start
+}
+
+/// An error's label and text. The stop at Switch's own limit is none, as in the window.
+fn error(text: &str) -> (&'static str, String) {
+    if claude_switch_agent::is_limit(text) {
+        ("Notice", crate::native_chat::TURN_LIMIT.to_owned())
+    } else {
+        ("Error", text.to_owned())
+    }
 }
 
 /// Adds all of a message, a long one in several items.
@@ -606,6 +615,14 @@ mod tests {
         assert!(!page["earlier"].is_null());
         assert!(!page["items"].as_array().unwrap().is_empty());
         assert!(page["items"].as_array().unwrap().len() < PAGE_ITEMS);
+    }
+
+    #[test]
+    fn the_call_limit_is_a_notice_and_other_errors_stay_errors() {
+        let recorded =
+            "I've reached the maximum number of actions I can do without user input. Would you like me to continue?";
+        assert_eq!(error(recorded), ("Notice", crate::native_chat::TURN_LIMIT.to_owned()));
+        assert_eq!(error("overloaded"), ("Error", "overloaded".to_owned()));
     }
 
     #[test]

@@ -293,7 +293,7 @@ Text in the message box is not touched. You are notified at the end of that turn
 Stop or Undo during an automatic summary discards it. A handover you asked for goes on once its summary is written;
 the new session then waits for you.
 
-The tab can make up to 1,000 model calls after each message you write. This includes calls by
+The tab can make up to 1,000 model calls after each message you write, summaries not counted. This includes calls by
 subagents, goal rounds, reviews, the title request and scheduled continuations. The count starts
 over when your message enters the conversation, including while a turn is running. Taking a queued
 message back leaves the count alone. The count survives a restart or model change. Subagents

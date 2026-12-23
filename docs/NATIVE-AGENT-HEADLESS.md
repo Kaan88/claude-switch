@@ -62,7 +62,7 @@ A flag, or a value, that is not listed here is an error.
 | `--allowedTools RULE…` | See below. `--allowed-tools` too |
 | `--disallowedTools NAME…` | Tools not offered to the model, whole ones only. `--disallowed-tools` too |
 | `--mcp-config FILE` | `{"mcpServers": {"name": {"command", "args", "env"}}}`, stdio servers |
-| `--max-turns N` | Model calls per prompt, 1,000 by default including summaries and rejected calls |
+| `--max-turns N` | Model calls per prompt, 1,000 by default including rejected calls; summaries are not counted |
 | `--timeout SECONDS` | The whole job; no limit without it |
 | `--background-wait SECONDS` | How long a finished turn waits for background commands, 1800 by default |
 | `-p`, `--print`, `--verbose`, `--strict-mcp-config`, `--input-format stream-json`, `--output-format stream-json` | Taken, and always so |
