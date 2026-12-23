@@ -696,6 +696,37 @@ fn every_turn_names_its_conversation_to_the_gateway_in_both_formats() {
     }
 }
 
+/// A model that starts a background command for "run" and one more for "run again", and answers
+/// whatever else it is told.
+fn starts_commands() -> FakeModel {
+    let start = |id: &str| {
+        let input = serde_json::json!({"command": "echo built", "run_in_background": true});
+        fake::anthropic_turn(&[], &[fake::Call(id, "Bash", input)], Tokens::default())
+    };
+    FakeModel::start_dynamic(move |request| {
+        let messages = request.json()["messages"].to_string();
+        match (messages.contains("run again"), messages.contains("\"c2\""), messages.contains("\"c1\"")) {
+            (true, false, _) => start("c2"),
+            (false, _, false) => start("c1"),
+            _ => fake::anthropic_turn(&["Good."], &[], Tokens::default()),
+        }
+    })
+}
+
+/// Until `count` commands have ended and the session rests.
+fn commands_ended(s: &Session, wake: &mpsc::Receiver<()>, count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while s.is_running() || s.shells().iter().filter(|sh| sh.ended.is_some()).count() < count {
+        for event in s.drain() {
+            if let Event::Ask { id, .. } = event {
+                s.answer(&id, claude_switch_agent::Answer::Once);
+            }
+        }
+        assert!(Instant::now() < deadline, "{:?}", s.shells());
+        let _ = wake.recv_timeout(Duration::from_millis(20));
+    }
+}
+
 /// One record of background work that cannot be read costs that record only.
 #[test]
 fn an_unreadable_work_record_does_not_keep_the_session_from_opening() {
@@ -703,35 +734,10 @@ fn an_unreadable_work_record_does_not_keep_the_session_from_opening() {
 
     let dir = Dir::new("unreadable-work");
     let file = dir.0.join("s.jsonl");
-    let start = |id: &str| {
-        let input = serde_json::json!({"command": "echo built", "run_in_background": true});
-        fake::anthropic_turn(&[], &[fake::Call(id, "Bash", input)], Tokens::default())
-    };
-    let says = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
-    // Whatever wakes the session is answered too.
-    let model = FakeModel::start_dynamic(move |request| {
-        let messages = request.json()["messages"].to_string();
-        match (messages.contains("run again"), messages.contains("\"c2\""), messages.contains("\"c1\"")) {
-            (true, false, _) => start("c2"),
-            (false, _, false) => start("c1"),
-            _ => says("Good."),
-        }
-    });
-    let ended = |s: &Session, wake: &mpsc::Receiver<()>, count: usize| {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while s.is_running() || s.shells().iter().filter(|sh| sh.ended.is_some()).count() < count {
-            for event in s.drain() {
-                if let Event::Ask { id, .. } = event {
-                    s.answer(&id, claude_switch_agent::Answer::Once);
-                }
-            }
-            assert!(Instant::now() < deadline, "{:?}", s.shells());
-            let _ = wake.recv_timeout(Duration::from_millis(20));
-        }
-    };
+    let model = starts_commands();
     let (s, wake) = session(&model, &file);
     s.send("run");
-    ended(&s, &wake, 1);
+    commands_ended(&s, &wake, 1);
     let before = s.shells();
     drop(s);
 
@@ -739,10 +745,12 @@ fn an_unreadable_work_record_does_not_keep_the_session_from_opening() {
     let work = saved.lines().rfind(|l| l.contains("\"op\":\"work\"")).unwrap();
     let mut record: serde_json::Value = serde_json::from_str(work).unwrap();
     let mut lines = String::new();
-    // A later state of work that is known, work of which nothing else is known, and no work at all.
+    // A later state of work whose end was read, work of which nothing else is known, and no work
+    // at all.
     record["item"]["end"] = "in a way of a later version".into();
     lines += &format!("{record}\n");
     record["item"]["id"] = "bash_7".into();
+    record["item"]["call"] = serde_json::Value::Null;
     lines += &format!("{record}\n");
     record["item"] = "nothing".into();
     lines += &format!("{record}\n");
@@ -754,11 +762,76 @@ fn an_unreadable_work_record_does_not_keep_the_session_from_opening() {
     assert!(matches!(before[0].ended, Some((Ending::Exit(0), _))), "{before:?}");
     // The number of the unreadable one is taken: the model may have been told of it.
     s.send("run again");
-    ended(&s, &wake, 2);
+    commands_ended(&s, &wake, 2);
     let ids: Vec<_> = s.shells().into_iter().map(|sh| sh.id).collect();
     assert_eq!(ids, ["bash_1", "bash_8"]);
     let asked: String = model.model_requests().iter().map(|r| r.json().to_string()).collect();
     assert!(!asked.contains("bash_7") && !asked.contains("could not be recovered"), "{asked}");
     // Nothing of the conversation is unread, so a summary may take its place.
     s.compact("what was done", s.version()).unwrap();
+}
+
+/// The end of a command was saved and cannot be read: whether it did its work is not known, and
+/// the model is told that instead of being told to run it again.
+#[test]
+fn work_whose_end_cannot_be_read_is_not_told_as_lost() {
+    use claude_switch_agent::tools::shells::Ending;
+
+    for how in ["a later version", "torn", "without an id", "no other record"] {
+        let dir = Dir::new("unreadable-end");
+        let file = dir.0.join("s.jsonl");
+        let model = starts_commands();
+        let (s, wake) = session(&model, &file);
+        s.send("run");
+        commands_ended(&s, &wake, 1);
+        drop(s);
+
+        // The file as it was when the end had just been saved: the model was not told of it yet.
+        let saved = std::fs::read_to_string(&file).unwrap();
+        let is_work = |line: &str| line.contains("\"op\":\"work\"");
+        let end = saved.lines().position(|l| is_work(l) && l.contains("\"Exit\":0")).unwrap();
+        // A quick command can end before the answer that names it is saved.
+        let started = saved.lines().position(|l| l.contains("with ID: bash_1")).unwrap();
+        let mut lines: Vec<String> = saved.lines().take(end.max(started) + 1).map(str::to_owned).collect();
+        let last = lines.remove(end);
+        lines.retain(|l| !l.contains("task-notification"));
+        let mut record: serde_json::Value = serde_json::from_str(&last).unwrap();
+        lines.push(match how {
+            "torn" => last[..last.len() / 2].to_owned(),
+            "a later version" => {
+                record["item"]["end"] = serde_json::json!([{"Paused": "for a while"}, 1]);
+                record.to_string()
+            }
+            _ => {
+                record["item"] = "nothing".into();
+                record.to_string()
+            }
+        });
+        if how == "no other record" {
+            let nothing = lines.pop().unwrap();
+            lines.retain(|l| !is_work(l));
+            lines.push(nothing);
+        }
+        std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+        let asked_before = model.model_requests().len();
+
+        let (s, wake) = session(&model, &file);
+        s.writer_status().unwrap();
+        let known = usize::from(how != "no other record");
+        let ends: Vec<_> = s.shells().into_iter().map(|sh| sh.ended.map(|(how, _)| how)).collect();
+        assert_eq!(ends, vec![Some(Ending::Unread); known], "{how}");
+        // Told with the next message. The conversation names the number, whatever became of the records.
+        s.send("run again");
+        commands_ended(&s, &wake, known + 1);
+        assert_eq!(s.shells().last().unwrap().id, "bash_2", "{how}");
+        let asked: String = model.model_requests()[asked_before..].iter().map(|r| r.json().to_string()).collect();
+        assert_eq!(asked.contains("of its result cannot be read"), known == 1, "{how}: {asked}");
+        assert_eq!(asked.contains("Do not simply start it again"), known == 1, "{how}: {asked}");
+        assert!(!asked.contains("could not be recovered"), "{how}: {asked}");
+        drop(s);
+        // The next opening says the same, though the record was saved again meanwhile.
+        let (s, _wake) = session(&model, &file);
+        assert_eq!(s.shells().len(), known + 1, "{how}");
+        assert!(known == 0 || matches!(s.shells()[0].ended, Some((Ending::Unread, _))), "{how}: {:?}", s.shells());
+    }
 }

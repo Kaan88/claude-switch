@@ -368,9 +368,37 @@ pub(crate) struct Record {
     pub file: Option<String>,
     #[serde(skip)]
     pub archive: Option<Archive>,
-    /// The saved record could not be read: nothing but its id is known.
-    #[serde(skip)]
+    /// How the work ended was saved and could not be read ([`Ending::Unread`]). Versions that do
+    /// not know this read [`Ending::Lost`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unread: bool,
+}
+
+impl Record {
+    /// What can still be told of a saved record that is damaged or from a later version.
+    pub fn unreadable(item: &Value) -> Self {
+        let text = |key: &str| item[key].as_str().map(str::to_owned);
+        Self {
+            id: text("id").unwrap_or_default(),
+            call: text("call").unwrap_or_default(),
+            owner: text("owner"),
+            launch: text("launch"),
+            title: text("title").unwrap_or_default(),
+            start: item["start"].as_i64().unwrap_or_default(),
+            unread: true,
+            ..Default::default()
+        }
+    }
+
+    /// The same for a line of which only the start was written, when it is such a record.
+    pub fn torn(line: &[u8]) -> Option<Self> {
+        let line = String::from_utf8_lossy(&line[..line.len().min(1024)]);
+        line.contains("\"op\":\"work\"").then(|| {
+            let id =
+                line.split_once("\"item\":{\"id\":\"").and_then(|(_, rest)| Some(rest.split_once('"')?.0.to_owned()));
+            Self { id: id.unwrap_or_default(), unread: true, ..Default::default() }
+        })
+    }
 }
 
 /// How background work ended.
@@ -384,6 +412,9 @@ pub enum Ending {
     Expired,
     /// It ended when an earlier run of the session closed.
     Lost,
+    /// How it ended was saved, and the record cannot be read. Never saved itself ([`Record::unread`]).
+    #[serde(skip)]
+    Unread,
 }
 
 /// One piece of background work as the Shells panel shows it.
@@ -716,9 +747,9 @@ impl Background {
             preview: command_preview,
             file: out.archive.as_ref().filter(|_| end.is_some()).map(|_| uuid::Uuid::new_v4().to_string()),
             archive: out.archive.clone(),
-            unread: false,
+            unread: matches!(end, Some((Ending::Unread, _))),
             output,
-            end,
+            end: end.map(|(end, at)| (if end == Ending::Unread { Ending::Lost } else { end }, at)),
             killed: self.killed.load(Ordering::Acquire),
         }
     }
@@ -1651,11 +1682,24 @@ impl Shells {
         let mut positions = std::collections::HashMap::new();
         let mut latest = Vec::new();
         for (index, record) in records.into_iter().enumerate() {
-            if let Some(n) = record.id.split_once('_').and_then(|(_, n)| n.parse::<u64>().ok()) {
-                self.next.fetch_max(n, Ordering::Relaxed);
-            }
-            if record.unread {
-                continue;
+            self.reserve(&record.id);
+            if record.unread && record.end.is_none() {
+                // An end that was read stays: only the output it goes with is saved again later.
+                let open =
+                    latest.iter_mut().map(|(known, _): &mut (Record, bool)| known).filter(|known| known.end.is_none());
+                if record.id.is_empty() {
+                    // It can be of any work that had not ended by then.
+                    open.for_each(|known| known.unread = true);
+                    continue;
+                }
+                if positions.contains_key(&record.id) {
+                    open.filter(|known| known.id == record.id).for_each(|known| known.unread = true);
+                    continue;
+                }
+                // Without its call nothing says that the conversation still has it.
+                if record.call.is_empty() {
+                    continue;
+                }
             }
             let pos = *positions.entry(record.id.clone()).or_insert(latest.len());
             let entry = (record, index >= known);
@@ -1670,6 +1714,15 @@ impl Shells {
                 continue;
             }
             self.install(cx, record, imported);
+        }
+    }
+
+    /// Keeps the number in the ID of earlier work from being given out again. Commands and calls
+    /// share them.
+    pub(crate) fn reserve(&self, id: &str) {
+        let number = id.strip_prefix("bash_").or_else(|| id.strip_prefix("call_"));
+        if let Some(n) = number.and_then(|n| n.parse::<u32>().ok()) {
+            self.next.fetch_max(n.into(), Ordering::Relaxed);
         }
     }
 
@@ -1717,7 +1770,9 @@ impl Shells {
         out.push(r.output.as_bytes());
         out.archive = r.archive;
         *b.end.get_mut().unwrap() =
-            Some(r.end.unwrap_or_else(|| (if r.killed { Ending::Killed } else { Ending::Lost }, now_ms())));
+            Some(r.end.unwrap_or_else(|| (if r.killed { Ending::Killed } else { Ending::Lost }, now_ms())))
+                // That it was ended on purpose is known all the same.
+                .map(|(end, at)| (if r.unread && !r.killed { Ending::Unread } else { end }, at));
         if transfer {
             self.save(&b);
         }
@@ -2389,6 +2444,7 @@ fn status_line(shell: &Background, ending: Option<Ending>) -> String {
         Some(Ending::Failed(e)) => format!("Status: could not be waited for: {e}"),
         Some(Ending::Expired) => "Status: ended, it ran longer than background work may".into(),
         Some(Ending::Lost) => "Status: the ending could not be recovered".into(),
+        Some(Ending::Unread) => "Status: ended, but its result cannot be read".into(),
     }
 }
 

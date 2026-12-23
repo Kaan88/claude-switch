@@ -334,8 +334,11 @@ When a handover is ready, a separate notice brings the new session the results t
 - `tools/shells.rs` is the session's ledger. Each start, change to a worker wait, cancellation and
   end is a native record in the session file, a subagent's background run included. The same writer
   and pending queue as for tool results save them in order. Reopening restores completed work even
-  when its notice is still visible. A start with no end is reported as lost. A record that cannot be
-  read is skipped: nothing is said of it, and its ID is not given to other work. The launching message
+  when its notice is still visible. A start with no end is reported as lost. When the
+  record of an end cannot be read (damaged, or from a later version), the agent is told that the result cannot
+  be read and that it should not simply run the work again (`Ending::Unread`). A record without an ID counts for
+  all work that had not ended by then. An end that was read stays, and a record of nothing known is skipped. The
+  numbers of all IDs that the conversation or a record names are never given to other work; only a fork counts anew. The launching message
   distinguishes a pending tool response from an undone start, even when a provider reuses a call ID.
   Each stopped run records how many saved user submissions will release it. Automatic rounds do not
   advance that count, so a goal that is set or resumed after Stop goes on with new work while what
@@ -608,9 +611,15 @@ Two consecutive summaries that leave more than three quarters of the point in us
 automatic work with an explanation. A completed final answer is shown and saved.
 Background preparation leaves the last call for
 the turn. The turn does not wait for it: a part that is still written when the turn ends is saved for the
-next summary, and no second one starts beside it. A part is used only for the exact text it was written from,
-so one of an undone turn is never used. A summary that starts meanwhile lets the part under way finish, uses it
-and writes the rest itself. Stop, closing the tab, a model change and a handover end the preparation.
+next summary. One owner in the session (`compaction/preparation.rs`) says when a writer may start and what ends
+it: never two at once, and none while a summary of the conversation is written, also one from the **Hand over…**
+dialog. A summary that starts meanwhile lets the part under way finish, uses it and writes the rest itself. Stop,
+an undo, closing the tab, a model change and a handover end the preparation, and nothing waits for it on the
+window's thread. A part is used only for the exact text it was written from; an undo also drops what is being
+written, and removes the saved parts once it is final if one was saved since the undone message. A writer that
+fails, or that cannot be started, is not tried again until the handover settings change or the tab is opened
+again. One that was ended or found the saved parts in use tries again in the next turn. A summary waits for the
+saved parts for up to three minutes, and Stop, closing and a cancel end that wait.
 Stop also clears any compaction waiting for the end of this turn.
 The context panel includes reported outside writer tokens and costs in the totals. It shows
 **not counted** when a writer gives no counts. Summary requests do not fill the tab's window.

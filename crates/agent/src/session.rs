@@ -475,6 +475,8 @@ struct State {
     /// failed turn and in a session just opened. The news waits for the next message.
     quiet: bool,
     handing_over: bool,
+    /// Ends the writer of the handover the user asked for.
+    handover_cancel: CancellationToken,
     /// The session was closed.
     closed: bool,
     /// The turn goes on from words of the user (a question's answer, a reason for a no): news waits
@@ -756,7 +758,8 @@ struct Events {
     /// Messages the running turn took between two steps and has not saved yet.
     steering: Arc<Mutex<VecDeque<event::Unsent>>>,
     usage: Arc<crate::compaction::Meter>,
-    parts: Arc<crate::compaction::Progress>,
+    parts: Arc<crate::compaction::Preparation>,
+    window_told: Arc<AtomicBool>,
     /// Model calls of the running turn whose usage came as zeros, since the last real count.
     uncounted: Arc<std::sync::atomic::AtomicU32>,
     /// The same as the queue's.
@@ -1231,6 +1234,9 @@ impl Session {
         let cx = self.inner.tools.context();
         let mut records = std::mem::take(&mut *file.work.lock().unwrap());
         let known = records.len();
+        for id in crate::news::used_ids(&conversation).iter().chain(records.iter().map(|r| &r.id)) {
+            cx.shells.reserve(id);
+        }
         if self.inner.config.wake {
             crate::news::legacy(&mut conversation, &mut records);
             self.inner.tools.context().shells.restore(
@@ -1334,6 +1340,7 @@ impl Session {
             uncounted: Arc::default(),
             usage: Arc::default(),
             parts: Arc::default(),
+            window_told: Arc::default(),
         };
         let mut history = history;
         let mut records = file.as_ref().map(|h| std::mem::take(&mut *h.work.lock().unwrap())).unwrap_or_default();
@@ -1443,6 +1450,11 @@ impl Session {
             // Weak: the tools' shells hold the store, so a strong handle here would keep both alive.
             let tools_for_store = Arc::downgrade(&tools);
             store.set_mcp_ask_lookup(move |call_id| tools_for_store.upgrade()?.bound_mcp_recorded(call_id));
+        }
+        // Also where earlier work is not told of: a second command of the same ID would be taken for
+        // the first, output already read included.
+        for id in crate::news::used_ids(&store.snapshot()).iter().chain(records.iter().map(|r| &r.id)) {
+            tools.context().shells.reserve(id);
         }
         if config.wake && writable {
             tools.context().shells.restore(tools.context(), store.clone(), records, known, skip_live);
@@ -1662,6 +1674,7 @@ impl Session {
         let messages = conversation.messages();
         let at = messages.iter().position(|m| m.id.as_deref() == Some(message_id));
         let staged = self.inner.undo.stage(message_id, &prompts, files)?;
+        self.inner.events.parts.undone();
         // The subagents the undone turns started go with them, along with any background shells
         // they started (including after a model switch or MCP restart).
         if let Some(at) = at {
@@ -1948,11 +1961,20 @@ impl Session {
 
     /// The conversation as this session has it, for a summary written from it.
     pub fn summary_snapshot(&self) -> Result<crate::compaction::Snapshot, String> {
-        self.inner.events.parts.summary_wanted();
+        let hold = self.inner.events.parts.hold();
         let (config, capture) = self.inner.summary_client()?;
         let inner = self.inner.clone();
         Ok(crate::compaction::Snapshot::new(&config, self.conversation(), Some(capture), self.redactor())
-            .track(Arc::new(move || inner.summary_client())))
+            .track(Arc::new(move || inner.summary_client()))
+            .held(hold))
+    }
+
+    /// For a summary written without the session's saved parts: ends the background writer, and
+    /// none starts until what is returned is dropped.
+    pub fn hold_parts(&self) -> crate::compaction::Hold {
+        let hold = self.inner.events.parts.hold();
+        self.inner.events.parts.stop();
+        hold
     }
 
     /// The effective context window currently in use for this session.
@@ -2133,6 +2155,7 @@ impl Session {
             answer_timer: _,      // dropped: the old session's timer ends when it closes
             quiet,                // carried: copied to replacement after redirect_running
             handing_over: _,      // waited for: window waits while live.writing()
+            handover_cancel: _,   // the same
             closed: _,            // dropped: old session is marked closed once open succeeds
             answered: _,          // dropped: no turn is running
             switching: _,         // carried by window's Meter::transfer_to into replacement
@@ -2191,8 +2214,6 @@ impl Session {
         self.inner.events.parts.close();
         drop(sealed);
         drop(state);
-        // The next session writes the parts of the same file.
-        self.inner.events.parts.ended(KILL_CLOSE_WAIT);
         if let Some(s) = &self.inner.subagents {
             s.close_all(true);
         }
@@ -2201,7 +2222,12 @@ impl Session {
 
     /// Keep completions for the destination while the pane writes the summary.
     pub fn handing_over(&self, writing: bool) {
-        self.inner.state.lock().unwrap().handing_over = writing;
+        let mut state = self.inner.state.lock().unwrap();
+        state.handing_over = writing;
+        if !writing {
+            state.handover_cancel.cancel();
+        }
+        drop(state);
         if !writing {
             self.inner.wake_soon();
         }
@@ -3055,6 +3081,14 @@ impl Session {
         writer
     }
 
+    /// What ends the writer of a handover the user asked for: closing, and [`Self::handing_over`]
+    /// with `false`, which is also the user's cancel.
+    pub fn handover_cancel(&self) -> CancellationToken {
+        let token = self.inner.close_cancel.child_token();
+        self.inner.state.lock().unwrap().handover_cancel = token.clone();
+        token
+    }
+
     /// Cancelled when this session closes (tab close, app exit, or replacement), so in-flight
     /// manual summary requests abort immediately.
     pub fn close_cancel(&self) -> CancellationToken {
@@ -3533,7 +3567,10 @@ impl Session {
             {
                 let _ = panics::caught_now(|| file.close_writer());
             }
-            inner.events.parts.ended(KILL_CLOSE_WAIT);
+            // Never on the window's thread.
+            if background {
+                inner.events.parts.ended(KILL_CLOSE_WAIT);
+            }
             drop(closing_path);
         };
         if background {
@@ -3718,7 +3755,12 @@ impl Inner {
         if let Some(at) = conversation.messages().iter().position(|m| m.id.as_deref() == Some(&staged.message_id)) {
             let kept = Conversation::new_unvalidated(conversation.messages()[..at].iter().cloned());
             self.events.usage.reset();
+            let undone = conversation.messages()[at].created.max(0) as u64;
             self.store.cut(&staged.message_id, kept).map_err(|e| format!("Could not save the undo: {e}"))?;
+            if let Some(file) = &self.file {
+                let since = std::time::UNIX_EPOCH + std::time::Duration::from_secs(undone);
+                claude_switch_core::compact::forget_parts_since(file.path(), since);
+            }
             if let Some(children) = &self.subagents {
                 children.discard_from(at);
             }
@@ -4262,7 +4304,8 @@ impl Inner {
                 used: self.used.clone(),
                 check_point: Default::default(),
                 usage: self.events.usage.clone(),
-                progress: self.events.parts.clone(),
+                window_told: self.events.window_told.clone(),
+                parts: self.events.parts.clone(),
                 cancel: cancel.clone(),
                 retried: AtomicBool::new(false),
                 overflow_recoveries: Default::default(),

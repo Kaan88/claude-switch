@@ -125,7 +125,7 @@ pub fn read(c: &Conversation, input: &JsonObject, redactor: &crate::redact::Reda
             if !value.is_empty() {
                 let role = if m.is_tool_response() {
                     "tool"
-                } else if crate::news::is_news(m) {
+                } else if crate::news::tells_of_work(m) {
                     "background"
                 } else if m.role == rmcp::model::Role::User {
                     "user"
@@ -172,6 +172,21 @@ mod tests {
             assert!(!rows.to_string().contains(word));
             assert_eq!(ask(json!({"query":word}))["matches"], json!([]));
         }
+    }
+
+    #[test]
+    fn a_program_that_tells_of_background_work_is_not_the_user() {
+        let text = "<task-notification>\nThe background command bash_1 ended.\n</task-notification>\n\nGo on.";
+        let mut typed = Message::user().with_text(text);
+        typed.metadata.set_operation_note("background", "own", json!(true));
+        let c = Conversation::new_unvalidated([Message::user().with_text(text), typed]);
+        let input = json!({"start":1,"end":2});
+        let rows: Value =
+            serde_json::from_str(&read(&c, input.as_object().unwrap(), &Default::default()).unwrap()).unwrap();
+        assert_eq!((&rows["range"][0]["role"], &rows["range"][1]["role"]), (&json!("background"), &json!("user")));
+        // Nor do the user's words that a summary carries hold it.
+        let words = crate::compaction::user_words(c.messages());
+        assert!(words.contains("User message 2: ") && !words.contains("User message 1: "), "{words}");
     }
 
     #[test]

@@ -129,6 +129,9 @@ fn summary(b: &Background) -> String {
     let after = b.lasted().map(duration).unwrap_or_default();
     match b.ending() {
         Some(Ending::Lost) => format!("{what} \"{title}\" was interrupted or its ending could not be recovered."),
+        Some(Ending::Unread) => {
+            format!("{what} \"{title}\" no longer runs, and what this session saved of its result cannot be read.")
+        }
         Some(Ending::Exit(0)) if b.is_call() || b.is_agent() => {
             format!("{what} \"{title}\" was answered after {after}.")
         }
@@ -150,8 +153,17 @@ fn result(b: &Background, read: usize) -> (String, String, usize) {
 }
 
 fn result_now(b: &Background, read: usize) -> (String, String, usize) {
-    if matches!(b.ending(), Some(Ending::Lost)) {
-        let note = if b.is_agent() {
+    let unread = b.ending() == Some(Ending::Unread);
+    if unread || b.ending() == Some(Ending::Lost) {
+        let note = if unread {
+            if b.is_call() {
+                "It may have been answered. Do not simply make the same call again: find out first what it did. A \
+                 worker's job keeps its answer under its job ID."
+            } else {
+                "It may have done its work, failed or been interrupted. Do not simply start it again: look first at \
+                 what it left behind."
+            }
+        } else if b.is_agent() {
             "Start a new subagent if you still need the result."
         } else if b.is_call() {
             "No answer will come from it any more. What it waited for may have ended, gone on or been stopped \
@@ -164,13 +176,9 @@ fn result_now(b: &Background, read: usize) -> (String, String, usize) {
             && !b.is_call()
             && let Some((text, preview_note, to)) = b.command_preview(read)
         {
-            return (
-                text,
-                format!(
-                    "Its exit code is unavailable. It may have written more after the last saved preview. {preview_note}"
-                ),
-                to,
-            );
+            let more = "Its exit code is unavailable. It may have written more after the last saved preview.";
+            let first = if unread { format!("{note} ") } else { String::new() };
+            return (text, format!("{first}{more} {preview_note}"), to);
         }
         return (String::new(), note.to_owned(), read);
     }
@@ -233,7 +241,11 @@ pub(crate) fn message(ended: &[Arc<Background>], steered: bool, scan: &Scan) -> 
             note.push_str(&refusal);
         }
         ranges.push(Read { request: None, id: b.id().to_owned(), from, to, end: true });
-        let status = if matches!(b.ending(), Some(Ending::Exit(0))) { "completed" } else { "failed" };
+        let status = match b.ending() {
+            Some(Ending::Exit(0)) => "completed",
+            Some(Ending::Unread) => "unknown",
+            _ => "failed",
+        };
         text.push_str(&format!(
             "<task-notification>\n<task-id>{}</task-id>\n<status>{status}</status>\n<summary>{summary}</summary>\n",
             b.id()
@@ -274,6 +286,15 @@ pub(crate) fn shown(message: &Message) -> Option<Vec<String>> {
 /// Whether `message` is the program's notice of background work, not the user's words.
 pub(crate) fn is_news(message: &Message) -> bool {
     message.metadata.operation_note(NOTE, "ids").is_some()
+}
+
+/// [`is_news`], or the program that runs the session told of the work itself
+/// ([`crate::Session::send_notice`]): in either case not the user's words.
+pub(crate) fn tells_of_work(message: &Message) -> bool {
+    is_news(message)
+        || message.role == Role::User
+            && !own(message)
+            && message.as_concat_text().trim_start().starts_with("<task-notification>")
 }
 
 /// Only saved submissions written by the user lift Stop for existing work.
@@ -436,6 +457,31 @@ fn delivery(c: &Conversation, mut visible: bool, recent: usize) -> Scan {
         }
     }
     scan
+}
+
+/// Every ID of a command or call that the conversation tells of, whoever still reads it. A fork
+/// counts its own work anew: what it took over never counts as that.
+pub(crate) fn used_ids(c: &Conversation) -> Vec<String> {
+    let mut ids = Vec::new();
+    for m in c.messages().iter().filter(|m| !crate::history::inherited(m)) {
+        ids.extend(note(m, "ids").unwrap_or_default());
+        let reads = m.metadata.operation_note(NOTE, "reads").and_then(Value::as_array);
+        ids.extend(reads.into_iter().flatten().filter_map(|r| Some(r["id"].as_str()?.to_owned())));
+        // The answer that started it.
+        for content in &m.content {
+            let MessageContent::ToolResponse(response) = content else { continue };
+            let Ok(answer) = &response.tool_result else { continue };
+            for text in answer.content.iter().filter_map(|c| c.as_text()) {
+                for start in [STARTED, MOVED] {
+                    let id = text.text.split_once(start).map(|(_, rest)| {
+                        rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect::<String>()
+                    });
+                    ids.extend(id);
+                }
+            }
+        }
+    }
+    ids
 }
 
 /// Import pre-ledger histories once when opening them. New responses are

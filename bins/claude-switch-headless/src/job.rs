@@ -1,9 +1,10 @@
 //! One job: the session's events turned into Claude Code's, prompts from stdin into turns or into
 //! the running one, every ask declined, and an end that leaves nothing running.
 
-use std::collections::{HashMap, HashSet};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::time::{Duration, Instant};
 
@@ -40,6 +41,11 @@ pub struct Inbox {
     lines: Receiver<()>,
     /// A wake is under way: one is enough for any number of events.
     awake: Arc<AtomicBool>,
+    /// Lines of stdin that were read, and those of them that the main loop has taken.
+    read: Arc<AtomicUsize>,
+    taken: Cell<usize>,
+    /// Messages that were taken and put back: the next ones.
+    kept: RefCell<VecDeque<Msg>>,
 }
 
 /// Where the program's threads write to it.
@@ -48,13 +54,17 @@ pub struct Mailbox {
     msgs: Sender<Msg>,
     lines: SyncSender<()>,
     awake: Arc<AtomicBool>,
+    read: Arc<AtomicUsize>,
 }
 
 pub fn inbox() -> (Mailbox, Inbox) {
     let (tx, msgs) = mpsc::channel();
     let (line, lines) = mpsc::sync_channel(LINES);
-    let awake = Arc::<AtomicBool>::default();
-    (Mailbox { msgs: tx, lines: line, awake: awake.clone() }, Inbox { msgs, lines, awake })
+    let (awake, read) = (Arc::<AtomicBool>::default(), Arc::<AtomicUsize>::default());
+    (
+        Mailbox { msgs: tx, lines: line, awake: awake.clone(), read: read.clone() },
+        Inbox { msgs, lines, awake, read, taken: Cell::new(0), kept: RefCell::default() },
+    )
 }
 
 impl Mailbox {
@@ -64,6 +74,7 @@ impl Mailbox {
 
     /// A line of stdin; waits while [`LINES`] are under way.
     pub fn line(&self, line: String) {
+        self.read.fetch_add(1, Ordering::SeqCst);
         let _ = self.lines.send(());
         self.send(Msg::Line(line));
     }
@@ -81,15 +92,46 @@ impl Mailbox {
 impl Inbox {
     /// The next message; a timeout when there is none by `until`.
     pub fn next(&self, until: Option<Instant>) -> Result<Msg, RecvTimeoutError> {
-        let msg = match until {
-            Some(t) => self.msgs.recv_timeout(t.saturating_duration_since(Instant::now()))?,
-            None => self.msgs.recv().map_err(|_| RecvTimeoutError::Disconnected)?,
+        let kept = self.kept.borrow_mut().pop_front();
+        let msg = match (kept, until) {
+            (Some(msg), _) => msg,
+            (None, Some(t)) => self.msgs.recv_timeout(t.saturating_duration_since(Instant::now()))?,
+            (None, None) => self.msgs.recv().map_err(|_| RecvTimeoutError::Disconnected)?,
         };
+        if matches!(msg, Msg::Line(_)) {
+            self.taken.set(self.taken.get() + 1);
+        }
         if matches!(msg, Msg::Wake) {
             // Before the events are taken: one that comes from here on wakes again.
             self.awake.store(false, Ordering::SeqCst);
         }
         Ok(msg)
+    }
+
+    /// The lines of stdin that were read by now, also one the reader still waits with: a line must
+    /// have been dealt with before. The other messages stay.
+    fn read_so_far(&self) -> Vec<String> {
+        let all = self.read.load(Ordering::SeqCst);
+        let (mut lines, mut others) = (Vec::new(), VecDeque::new());
+        while self.taken.get() < all {
+            match self.next(Some(Instant::now() + WIND_UP)) {
+                Ok(Msg::Line(line)) => lines.push(line),
+                Ok(other) => others.push_back(other),
+                Err(_) => break,
+            }
+        }
+        let mut kept = self.kept.borrow_mut();
+        others.append(&mut kept);
+        *kept = others;
+        lines
+    }
+
+    /// Lines that [`Self::read_so_far`] gave come next after all.
+    fn put_back(&self, lines: impl DoubleEndedIterator<Item = String>) {
+        for line in lines.rev() {
+            self.taken.set(self.taken.get() - 1);
+            self.kept.borrow_mut().push_front(Msg::Line(line));
+        }
     }
 
     /// A line is dealt with: the reader may bring another.
@@ -131,6 +173,11 @@ pub struct Job<'a> {
     last: Option<i32>,
     /// The last turn failed, met a limit or was stopped: only a prompt goes on after it.
     failed: bool,
+    /// A prompt that is about to be sent.
+    in_hand: Option<input::Message>,
+    /// What there is to say of the job itself while no turn follows: it waits for the next one, so
+    /// that a result stays the last event.
+    held: Vec<Value>,
 }
 
 struct Sent {
@@ -143,8 +190,10 @@ struct Sent {
 struct Turn {
     started: Instant,
     uuids: Vec<String>,
-    /// Prompts that waited behind the turn and came back.
+    /// Prompts that came back: the turn's own when it was refused, then those that waited behind it.
     unsent: Vec<Sent>,
+    /// The turn has begun with its prompt, or that was this program's own.
+    begun: bool,
     /// The answer since the last tool call.
     answer: Vec<String>,
     /// Model calls, failed ones too.
@@ -159,6 +208,7 @@ impl Turn {
             started: Instant::now(),
             uuids: Vec::new(),
             unsent: Vec::new(),
+            begun: false,
             answer: Vec::new(),
             calls: 0,
             usage: Usage::default(),
@@ -191,6 +241,8 @@ impl<'a> Job<'a> {
             prompted: false,
             last: None,
             failed: false,
+            in_hand: None,
+            held: Vec::new(),
         }
     }
 
@@ -222,10 +274,14 @@ impl<'a> Job<'a> {
                 Ok(Msg::Line(line)) if line.trim().is_empty() => self.inbox.line_done(),
                 Ok(Msg::Line(line)) => match input::message(&line) {
                     Ok(m) if m.prompt.pictures.is_empty() || self.session.supports_images() => {
-                        // What happened before the message came is told first.
-                        self.events();
+                        // What happened before the message came is told first. A turn that failed
+                        // meanwhile gives it back with the ones before it.
                         self.prompted = true;
-                        self.send(m.prompt, Sent { uuid: m.uuid, line: true });
+                        self.in_hand = Some(m);
+                        self.events();
+                        if let Some(m) = self.in_hand.take() {
+                            self.send(m.prompt, Sent { uuid: m.uuid, line: true });
+                        }
                     }
                     Ok(_) => return self.stop(Stop::input("The selected model does not support pictures.")),
                     Err(why) => return self.stop(Stop::input(why)),
@@ -256,18 +312,18 @@ impl<'a> Job<'a> {
 
     /// Between turns: tells the model of background commands that ended, waits for those that
     /// run, and ends the job once stdin has closed. After a turn that did not end well the job
-    /// does not go on by itself: the model hears of the commands after the next prompt's turn.
+    /// does not go on by itself and waits for no command: the model hears of them after the next
+    /// prompt's turn.
     fn rest(&mut self) -> Option<i32> {
         if !self.prompted {
             return None;
         }
-        if self.failed && self.closed {
-            return Some(self.last.unwrap_or(exit::FAILED));
+        if self.failed {
+            return self.closed.then_some(self.last.unwrap_or(exit::FAILED));
         }
         let mut ended = Vec::new();
         for s in self.session.shells() {
             if let Some((how, _)) = &s.ended
-                && !self.failed
                 && self.told.insert(s.id.clone())
             {
                 let how = match how {
@@ -277,6 +333,7 @@ impl<'a> Job<'a> {
                         self.args.background_wait.as_secs()
                     ),
                     Ending::Killed | Ending::Expired | Ending::Lost => "was ended".to_owned(),
+                    Ending::Unread => "ended, but its result cannot be read".to_owned(),
                     Ending::Failed(why) => format!("could not be waited for: {why}"),
                 };
                 ended.push(format!("The background command {} ({}) {how}.", s.id, s.title));
@@ -364,7 +421,13 @@ impl<'a> Job<'a> {
                 self.flush();
                 if let Some(sent) = self.sent.remove(&id) {
                     self.dealt_with(&sent);
-                    self.turn().uuids.extend(sent.uuid);
+                    let turn = self.turn();
+                    turn.begun = true;
+                    turn.uuids.extend(sent.uuid);
+                    for event in std::mem::take(&mut self.held) {
+                        self.event_out("system", event);
+                    }
+                    self.shells();
                 }
             }
             Event::Text { message, text } => {
@@ -420,12 +483,14 @@ impl<'a> Job<'a> {
                         self.dealt_with(&sent);
                         if sent.line {
                             self.turn().unsent.push(sent);
+                        } else {
+                            self.turn().begun = true;
                         }
                     }
                 }
             }
             Event::Calling => self.turn().calls += 1,
-            Event::Warning(text) => self.event_out("system", json!({"subtype": "warning", "message": text})),
+            Event::Warning(text) => self.system(json!({"subtype": "warning", "message": text})),
             Event::Retry(r) => self.event_out(
                 "system",
                 json!({"subtype": "api_retry", "attempt": r.attempt, "max_retries": r.max, "error": r.error}),
@@ -460,6 +525,13 @@ impl<'a> Job<'a> {
                     End::Stopped => (Some(Stop::new("cancelled", exit::CANCELLED, "The turn was stopped.")), None),
                     End::Failed { kind, message } => (Some(failed(kind, message)), None),
                 };
+                if stop.is_some() {
+                    self.give_back_read();
+                    if self.sent.is_empty() {
+                        // The job waits for no command after this. The next turn names them again.
+                        self.no_tasks();
+                    }
+                }
                 self.result(stop, text);
             }
         }
@@ -499,8 +571,56 @@ impl<'a> Job<'a> {
         }
     }
 
+    /// The lines already read when a turn failed go back with the prompts before them that the
+    /// session gave back: none may overtake those.
+    fn give_back_read(&mut self) {
+        if self.turn().unsent.is_empty() {
+            return;
+        }
+        let in_hand = self.in_hand.take().map(|m| m.uuid);
+        let mut uuids: Vec<_> = in_hand.into_iter().collect();
+        let mut lines = self.inbox.read_so_far().into_iter();
+        while let Some(line) = lines.next() {
+            if line.trim().is_empty() {
+                self.inbox.line_done();
+                continue;
+            }
+            match input::message(&line) {
+                Ok(m) if m.prompt.pictures.is_empty() || self.session.supports_images() => uuids.push(m.uuid),
+                // It ends the job, as it would have in its turn.
+                _ => {
+                    self.inbox.put_back(std::iter::once(line).chain(lines.by_ref()).collect::<Vec<_>>().into_iter());
+                }
+            }
+        }
+        for uuid in uuids {
+            let sent = Sent { uuid, line: true };
+            self.dealt_with(&sent);
+            self.turn().unsent.push(sent);
+        }
+    }
+
+    /// An event about the job itself. After a result it waits for the next turn, if one comes.
+    fn system(&mut self, event: Value) {
+        if self.last.is_some() && self.at_rest() {
+            self.held.push(event);
+        } else {
+            self.event_out("system", event);
+        }
+    }
+
+    fn no_tasks(&mut self) {
+        if !self.running_shells.is_empty() {
+            self.running_shells.clear();
+            self.event_out("system", json!({"subtype": "background_tasks_changed", "tasks": []}));
+        }
+    }
+
     /// Says which background commands run, when that changed.
     fn shells(&mut self) {
+        if self.failed && self.at_rest() {
+            return;
+        }
         let running: Vec<_> = self.session.shells().into_iter().filter(|s| s.ended.is_none()).collect();
         let ids: Vec<String> = running.iter().map(|s| s.id.clone()).collect();
         if ids == self.running_shells {
@@ -514,7 +634,7 @@ impl<'a> Job<'a> {
         self.event_out("system", json!({"subtype": "background_tasks_changed", "tasks": tasks}));
     }
 
-    fn mcp(&self) {
+    fn mcp(&mut self) {
         let servers: Vec<Value> = self
             .session
             .mcp()
@@ -528,10 +648,7 @@ impl<'a> Job<'a> {
                 }
             })
             .collect();
-        self.event_out(
-            "system",
-            json!({"subtype": "mcp_status", "mcp_servers": servers, "tools": self.session.tool_names()}),
-        );
+        self.system(json!({"subtype": "mcp_status", "mcp_servers": servers, "tools": self.session.tool_names()}));
     }
 
     /// The turn's result event.
@@ -567,13 +684,21 @@ impl<'a> Job<'a> {
             self.out.say(&s.message);
         }
         if !turn.unsent.is_empty() {
-            let n = turn.unsent.len();
-            self.out.say(&match n {
-                1 => "1 waiting prompt was not sent.".to_owned(),
-                _ => format!("{n} waiting prompts were not sent."),
-            });
-            event["unsent_user_message_uuids"] =
-                turn.unsent.into_iter().filter_map(|s| s.uuid).collect::<Vec<_>>().into();
+            event["unsent_user_messages"] = turn.unsent.len().into();
+            let waiting = turn.unsent.len() - usize::from(!turn.begun);
+            if !turn.begun {
+                self.out.say("The prompt was not sent.");
+            }
+            match waiting {
+                0 => {}
+                1 => self.out.say("1 waiting prompt was not sent."),
+                n => self.out.say(&format!("{n} waiting prompts were not sent.")),
+            }
+            // Only those that came with one: the count is of all.
+            let uuids: Vec<_> = turn.unsent.into_iter().filter_map(|s| s.uuid).collect();
+            if !uuids.is_empty() {
+                event["unsent_user_message_uuids"] = uuids.into();
+            }
         }
         if let Some(id) = rejected_uuid {
             event["rejected_user_message_uuid"] = json!(id);
@@ -607,10 +732,7 @@ impl<'a> Job<'a> {
         if stop.kind == "cancelled" && self.last.is_some() && self.at_rest() && self.running_shells.is_empty() {
             return stop.code;
         }
-        if !self.running_shells.is_empty() {
-            self.running_shells.clear();
-            self.event_out("system", json!({"subtype": "background_tasks_changed", "tasks": []}));
-        }
+        self.no_tasks();
         let code = stop.code;
         let subtype = (stop.kind == "time_limit").then_some("error_timeout");
         self.result(Some(stop), subtype);
@@ -646,6 +768,10 @@ mod tests {
 
     fn with_job_at(base_url: &str, test: impl FnOnce(Job<'_>, &dyn Fn() -> Vec<Value>)) {
         let (_mail, inbox) = inbox();
+        with_inbox(&inbox, base_url, test);
+    }
+
+    fn with_inbox(inbox: &Inbox, base_url: &str, test: impl FnOnce(Job<'_>, &dyn Fn() -> Vec<Value>)) {
         let (out, read) = Out::capture();
         let crate::args::Parsed::Run(args) = crate::args::parse(
             ["--model", "test", "--base-url", base_url, "--api-format", "anthropic"].into_iter().map(str::to_owned),
@@ -658,7 +784,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cs-headless-job-{}", uuid::Uuid::new_v4()));
         config.cwd = dir.clone();
         let session = Session::open_file("test", config, &dir.join("test.jsonl"), Arc::new(|| ())).unwrap();
-        test(Job::new(session, &out, &args, &inbox), &read);
+        test(Job::new(session, &out, &args, inbox), &read);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -758,6 +884,73 @@ mod tests {
             assert_eq!(code, exit::CANCELLED);
             assert!(read().is_empty());
         });
+    }
+
+    /// Lines that were read when the turn failed do not overtake the ones it gave back: neither
+    /// one in the inbox, nor the one the reader still waits with.
+    #[test]
+    fn a_line_already_read_goes_back_with_the_ones_before_it() {
+        let user = |uuid: String| {
+            json!({"type": "user", "uuid": uuid, "message": {"role": "user", "content": "go"}}).to_string()
+        };
+        for bad in [false, true] {
+            let (mail, inbox) = inbox();
+            let reader = mail.clone();
+            let lines: Vec<String> = (0..LINES + 2).map(|i| user(format!("u{i}"))).collect();
+            let more = std::thread::spawn(move || {
+                for (i, line) in lines.into_iter().enumerate() {
+                    if i == 5 {
+                        // Of another kind, between them.
+                        reader.send(Msg::Wake);
+                    }
+                    reader.line(if bad && i == LINES { "not a prompt".into() } else { line });
+                }
+            });
+            // All but the last are under way or in the inbox, and the reader waits with that.
+            let until = Instant::now() + Duration::from_secs(20);
+            while inbox.read.load(Ordering::SeqCst) < LINES + 1 {
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            with_inbox(&inbox, "http://127.0.0.1:1", |mut job, read| {
+                let mut waiting = Vec::new();
+                while waiting.len() < 3 {
+                    if let Msg::Line(line) = job.inbox.next(None).unwrap() {
+                        let uuid = input::message(&line).unwrap().uuid.unwrap();
+                        waiting.push(Unsent { id: uuid.clone(), text: "go".into() });
+                        job.sent.insert(uuid.clone(), Sent { uuid: Some(uuid), line: true });
+                    }
+                }
+                let Msg::Line(line) = job.inbox.next(None).unwrap() else { panic!("a line") };
+                job.in_hand = Some(input::message(&line).unwrap());
+                job.turn().begun = true;
+                job.event(Event::Unsent(waiting));
+                job.event(Event::Idle(End::Failed { kind: Failure::Other, message: String::new() }));
+                let result = read().into_iter().find(|e| e["type"] == "result").unwrap();
+                let back = result["unsent_user_message_uuids"].as_array().unwrap().clone();
+                // The reader got room only when the turn had failed: its last line can be newer.
+                let expected: Vec<Value> = (0..back.len()).map(|i| json!(format!("u{i}"))).collect();
+                assert_eq!(back, expected, "in order");
+                assert_eq!(back.len(), result["unsent_user_messages"].as_u64().unwrap() as usize);
+                assert!(if bad { back.len() == LINES } else { back.len() > LINES }, "{}", back.len());
+                assert!(job.in_hand.is_none());
+                // A line that is no prompt ends the job as it would have: it stays, and what follows.
+                let expected = LINES + 2 - back.len();
+                let (mut lines, mut wakes) = (Vec::new(), 0);
+                while lines.len() < expected || wakes == 0 {
+                    match job.inbox.next(Some(Instant::now() + Duration::from_secs(20))).unwrap() {
+                        Msg::Line(line) => {
+                            job.inbox.line_done();
+                            lines.push(line);
+                        }
+                        Msg::Wake => wakes += 1,
+                        _ => panic!("another message"),
+                    }
+                }
+                assert_eq!((lines.first().is_some_and(|l| l == "not a prompt"), wakes), (bad, 1));
+            });
+            more.join().unwrap();
+        }
     }
 
     #[test]

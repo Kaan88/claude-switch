@@ -3345,6 +3345,7 @@ impl Inner {
                     None => (ChildState::Running, None),
                     Some((Ending::Exit(0), at)) => (ChildState::Finished, Some(at)),
                     Some((Ending::Killed | Ending::Lost, at)) => (ChildState::Stopped, Some(at)),
+                    Some((Ending::Unread, at)) => (ChildState::Unknown, Some(at)),
                     Some((_, at)) => (ChildState::Failed, Some(at)),
                 };
                 Shell {

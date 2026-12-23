@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use claude_switch_core::Session;
-use claude_switch_core::compact::{Handover, HardPoint, PART_CHARS, Preferences};
+use claude_switch_core::compact::{Handover, HardPoint, PART_CHARS, PARTS_BUSY, Preferences};
 
 use crate::panics::Held as _;
 use oi_kit_agent::inference::InferenceRunner;
@@ -19,7 +19,7 @@ use oi_kit_provider_types::conversation::message::{Message, MessageErrorKind};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Capture, Evidence, Snapshot, Written,
+    Capture, Evidence, Preparation, Snapshot, Written,
     evidence::{PART_FAILED, TOO_LARGE},
 };
 use crate::Config;
@@ -67,6 +67,11 @@ impl Policy {
     }
     pub fn prepares_parts(&self) -> bool {
         self.resolve().background
+    }
+
+    /// Whether the settings still give this writer.
+    pub(super) fn is_current(&self) -> bool {
+        self.current.as_ref().is_none_or(|check| check())
     }
 
     pub fn while_current(mut self, current: impl Fn() -> bool + Send + Sync + 'static) -> Self {
@@ -157,24 +162,7 @@ pub fn running_point(point: HardPoint, window: Option<u64>) -> Option<u64> {
     threshold(point, Some(w)).map(|t| t.min(w - (w / 5).max(64_000).min(w / 2)))
 }
 
-#[derive(Default)]
-pub(crate) struct Progress {
-    /// The user was told that the window is not known and too small as assumed.
-    window_told: AtomicBool,
-    writing: AtomicBool,
-    scanned: AtomicU64,
-    closed: AtomicBool,
-    /// Ends the part that is written. It can go on after its turn, and into the next ones.
-    writer: crate::panics::Mutex<CancellationToken>,
-    /// A summary of the conversation is wanted: the background makes no further request, so that
-    /// the summary waits for one part at most and uses what is saved.
-    wanted: AtomicBool,
-    /// The next reads of the transcript that fail as one beside an append does, for tests.
-    #[cfg(any(test, feature = "fake"))]
-    pub lost_reads: std::sync::atomic::AtomicUsize,
-}
-
-impl Progress {
+impl Preparation {
     /// The transcript, read beside a turn that appends to it. A read during an append is refused,
     /// and one model call makes several within milliseconds, so the waits grow. They stay short:
     /// closing the session waits for this.
@@ -195,41 +183,6 @@ impl Progress {
         }
         None
     }
-
-    /// Ends the part that is written, with its request.
-    pub fn stop(&self) {
-        self.writer.lock().unwrap().cancel();
-    }
-
-    pub fn close(&self) {
-        self.closed.store(true, Ordering::Release);
-        self.stop();
-    }
-
-    /// Waits until no part is written any more, so that the next session on the file finds its
-    /// parts free. A writer that does not end in time is left to its own end.
-    pub fn ended(&self, limit: std::time::Duration) {
-        let deadline = std::time::Instant::now() + limit;
-        while self.writing.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-    }
-
-    pub fn summary_wanted(&self) {
-        self.wanted.store(true, Ordering::Release);
-    }
-}
-
-/// Held while a part is written. A writer that panics is not started again.
-struct Writing(Arc<Progress>);
-
-impl Drop for Writing {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            self.0.scanned.store(u64::MAX, Ordering::Relaxed);
-        }
-        self.0.writing.store(false, Ordering::Release);
-    }
 }
 
 pub const WRITER_CHANGED: &str = "Handover settings changed.";
@@ -239,7 +192,9 @@ pub const SUMMARY_FAILED: &str =
 pub(crate) type Current = dyn Fn() -> Result<(Config, Arc<Capture>), String> + Send + Sync;
 
 pub(crate) struct Running {
-    pub progress: Arc<Progress>,
+    /// The user was told that the window is not known and too small as assumed.
+    pub window_told: Arc<AtomicBool>,
+    pub parts: Arc<Preparation>,
     pub runner: InferenceRunner<'static, Loaded, Effect>,
     pub current: Arc<Current>,
     pub verified: Option<Arc<Capture>>,
@@ -301,65 +256,58 @@ impl Running {
     // Check only after substantial growth. Reading, filtering, consent,
     // writing and locking all happen off the inference thread.
     fn prepare_parts(&self, used: u64, conversation: &Conversation) {
-        if used < 32_000
-            || self.budget.suspended()
-            || self.budget.background_deferred.load(Ordering::Acquire)
-            || self.progress.writing.load(Ordering::Acquire)
-            || !self.policy.prepares_parts()
-        {
+        if used < 32_000 || self.budget.suspended() || self.budget.background_deferred.load(Ordering::Acquire) {
             return;
         }
-        let Ok(info) = self.file.metadata() else { return };
-        let size = info.len();
-        if size < self.progress.scanned.load(Ordering::Relaxed).saturating_add(48_000)
-            || self.progress.writing.swap(true, Ordering::AcqRel)
-        {
-            return;
-        }
-        let before = self.progress.scanned.swap(size, Ordering::Relaxed);
-        let Ok((mut config, capture)) = self.writer_config() else {
-            self.progress.writing.store(false, Ordering::Release);
+        let Some(size) = self.file.metadata().ok().map(|info| info.len()).filter(|size| self.parts.due(*size)) else {
             return;
         };
-        // Stop ends it with the turn, and also once the turn is over (`Progress::stop`).
-        let cancel = self.cancel.child_token();
-        config.summary_cancel = Some(cancel.clone());
-        *self.progress.writer.lock().unwrap() = cancel.clone();
-        self.progress.wanted.store(false, Ordering::Release);
-        let (file, policy, progress) = (self.file.clone(), self.policy.clone(), self.progress.clone());
-        let budget = self.budget.clone();
-        let used = self.used.clone();
+        // One writer for the whole run: what it is and whether it may prepare parts is read once.
+        let policy = self.policy.resolve();
+        if !policy.background || !policy.is_current() {
+            return;
+        }
+        let Ok((mut config, capture)) = self.writer_config() else { return };
+        // Stop ends it with the turn, and also once the turn is over.
+        let Some(ticket) = self.parts.start(size, &policy, &self.cancel) else { return };
+        config.summary_cancel = Some(ticket.cancel().clone());
+        let (file, parts, budget, used) =
+            (self.file.clone(), self.parts.clone(), self.budget.clone(), self.used.clone());
         let source =
             Snapshot::new(&config, conversation.clone(), Some(capture), self.redactor()).track(self.current.clone());
         // The turn does not wait for it.
         tokio::task::spawn_blocking(move || {
-            let _writing = Writing(progress.clone());
-            let stopped = || cancel.is_cancelled() || progress.closed.load(Ordering::Acquire) || budget.suspended();
-            let Some(session) = progress.transcript(&file, stopped) else {
-                // Nothing was read: the next inference tries again without further growth.
-                progress.scanned.store(before, Ordering::Relaxed);
-                return;
-            };
-            if let Ok(data) = Handover::read_for_compaction(session, "native".into(), stopped)
-                && !stopped()
-            {
-                let wanted = progress.clone();
-                let data = Self::evidence(data, &config, used, true).before_request(move || {
-                    if wanted.wanted.load(Ordering::Acquire) { Err("A summary is written.".into()) } else { Ok(()) }
-                });
-                if policy.prepares_parts() && policy.write(data, source, Ok(&config), &stopped).is_err() && !stopped() {
-                    // Never turn a failing background writer into a retry loop.
-                    // Foreground compaction still has its normal retry.
-                    // A reserved foreground call defers this part only
-                    // until a fresh turn budget, even without further growth,
-                    // and a summary that took over only until it is written.
-                    let deferred =
-                        budget.background_deferred.load(Ordering::Acquire) || progress.wanted.load(Ordering::Acquire);
-                    progress.scanned.store(if deferred { 0 } else { u64::MAX }, Ordering::Relaxed);
-                }
-                // No turn may be running any more: what the writer cost is counted now.
-                budget.wake();
+            let cancel = ticket.cancel().clone();
+            let stopped = || cancel.is_cancelled() || budget.suspended();
+            // Nothing was read: the next inference tries again without further growth.
+            let Some(session) = parts.transcript(&file, stopped) else { return ticket.later() };
+            let data = Handover::read_for_compaction(session, "native".into(), stopped);
+            if stopped() {
+                return ticket.later();
             }
+            let Ok(data) = data else { return ticket.done() };
+            let keep = cancel.clone();
+            let data = Self::evidence(data, &config, used, true)
+                .keep_parts_while(move || !keep.is_cancelled())
+                .before_request(ticket.check());
+            match policy.write(data, source, Ok(&config), &stopped) {
+                Ok(_) => ticket.done(),
+                // It was ended, gave way, found the parts taken or the settings changed: nothing
+                // says that the writer does not work.
+                Err(why)
+                    if stopped()
+                        || ticket.yielded()
+                        || budget.background_deferred.load(Ordering::Acquire)
+                        || [WRITER_CHANGED, PARTS_BUSY].iter().any(|passing| why.contains(passing)) =>
+                {
+                    ticket.later()
+                }
+                // Never turn a failing background writer into a retry loop.
+                // Foreground compaction still has its normal retry.
+                Err(_) => drop(ticket),
+            }
+            // No turn may be running any more: what the writer cost is counted now.
+            budget.wake();
         });
     }
 
@@ -369,7 +317,6 @@ impl Running {
         point: u64,
         allow_retry: bool,
     ) -> Result<OperationResult<Effect>> {
-        self.progress.summary_wanted();
         let attempts = if allow_retry { 2 } else { 1 };
         let parts_started = Arc::new(AtomicBool::new(false));
         for attempt in 0..attempts {
@@ -383,7 +330,8 @@ impl Running {
             let source = Snapshot::new(&config, conversation.clone(), Some(capture), self.redactor())
                 .track(self.current.clone())
                 .retry_transient(allow_retry)
-                .parts_started(parts_started.clone());
+                .parts_started(parts_started.clone())
+                .held(self.parts.hold());
             let turn = crate::retry::Carried::from_turn();
             let result = tokio::task::spawn_blocking(move || {
                 let stopped = || cancel.is_cancelled();
@@ -494,7 +442,7 @@ impl Inference<Loaded, Effect> for Running {
             if self.config.child {
                 bail!("{why}");
             }
-            if !self.progress.window_told.swap(true, Ordering::Relaxed) {
+            if !self.window_told.swap(true, Ordering::Relaxed) {
                 self.budget.warn(why);
             }
         }

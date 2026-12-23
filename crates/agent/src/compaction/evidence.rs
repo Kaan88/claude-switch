@@ -26,6 +26,8 @@ pub(super) const PART_FAILED: &str =
 const MAX_RECOVERY_REQUESTS: u32 = 24;
 const MAX_SPLIT_DEPTH: u8 = 4;
 const MIN_SPLIT_CHARS: usize = 512;
+/// Said, not passed over: a background writer that has come down to this has written nothing.
+const NOT_IN_PARTS: &str = "The tab's model writes no summary parts in the background.";
 
 /// The text may contain material approved only for the session's own destination.
 #[derive(Clone)]
@@ -78,6 +80,8 @@ pub struct Snapshot {
     /// Flipped true as soon as `Evidence::own` sends its first provider request so `Running::summarize`
     /// never restarts part-wise compaction from scratch (B7).
     parts_started: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Keeps the background writer still until the summary is written.
+    hold: Option<super::Hold>,
 }
 
 impl Snapshot {
@@ -99,6 +103,7 @@ impl Snapshot {
             current: None,
             retry_transient: false,
             parts_started: None,
+            hold: None,
         }
     }
 
@@ -114,6 +119,11 @@ impl Snapshot {
 
     pub(crate) fn parts_started(mut self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
         self.parts_started = Some(flag);
+        self
+    }
+
+    pub(crate) fn held(mut self, hold: super::Hold) -> Self {
+        self.hold = Some(hold);
         self
     }
 
@@ -210,6 +220,9 @@ impl Evidence {
         stopped: &dyn Fn() -> bool,
         mut send: impl FnMut(&Config, &str) -> Result<String, String>,
     ) -> Result<String, String> {
+        if self.public.preparing_parts() {
+            return Err(NOT_IN_PARTS.into());
+        }
         if !self.source.matches(writer) {
             let budget = super::Policy::local_part_chars(writer).saturating_sub(256);
             let redact = self.source.redactor().and(&writer.api_key);
@@ -225,7 +238,7 @@ impl Evidence {
             return Err("The tab's summary writer changed.".into());
         }
         if self.public.preparing_parts() {
-            return Ok(String::new());
+            return Err(NOT_IN_PARTS.into());
         }
         let capture = self.source.capture.as_ref().ok_or("The tab's summary client is unavailable.")?;
         // Every key the session used, and the writer's own.
@@ -507,7 +520,7 @@ fn parts(history: &[Message], redact: &Redactor, budget: usize) -> Vec<String> {
     let mut part = String::new();
     for m in history {
         let go_on = !m.is_user_visible() && m.as_concat_text() == super::GO_ON;
-        if m.error_kind().is_some() || crate::news::is_news(m) || go_on {
+        if m.error_kind().is_some() || crate::news::tells_of_work(m) || go_on {
             continue;
         }
         for block in m.agent_visible_content().content {

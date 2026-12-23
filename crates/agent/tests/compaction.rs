@@ -1223,10 +1223,10 @@ fn a_final_summary_after_a_changed_writer_gets_no_private_background_part() {
             Arc::new(move |data, own, _| {
                 let mut writer = own.unwrap().clone();
                 if data.preparing_parts() {
-                    let result = data.own("", &writer, &|| false)?;
-                    assert!(result.is_empty());
+                    let result = data.own("", &writer, &|| false);
+                    assert!(result.is_err());
                     checked.send(()).unwrap();
-                    return Ok(result);
+                    return result;
                 }
                 match changed {
                     "model" => writer.model.push_str("-other"),

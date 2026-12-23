@@ -6,6 +6,7 @@ pub(crate) mod findings;
 mod ledger;
 mod meter;
 pub(crate) mod overflow;
+mod preparation;
 use crate::redact::Redactor;
 mod request;
 mod running;
@@ -15,9 +16,11 @@ use oi_kit_provider_types::conversation::Conversation;
 use oi_kit_provider_types::conversation::message::{Message, MessageContent, MessageMetadata};
 /// In the text of a failed summary: the service refused the request for good.
 pub use oi_kit_provider_types::retry::REFUSED;
+pub use preparation::Hold;
+pub(crate) use preparation::Preparation;
 pub(crate) use request::Capture;
+pub(crate) use running::Running;
 pub use running::{Policy, SUMMARY_FAILED, WRITER_CHANGED, running_point, threshold};
-pub(crate) use running::{Progress, Running};
 
 /// What the model reads after the summary.
 pub const CONTINUATION: &str = "Your context was compacted. Here is a summary of the conversation so \
@@ -266,7 +269,12 @@ fn tail(before: &[Message], tokens: usize, verbatim: &str, replay: usize, redact
 }
 
 fn reconstructible(m: &Message) -> bool {
-    m.is_user_visible() && m.is_agent_visible() && m.error_kind().is_none() && !crate::news::is_news(m)
+    m.is_user_visible() && m.is_agent_visible() && m.error_kind().is_none() && !crate::news::tells_of_work(m)
+}
+
+#[cfg(test)]
+pub(crate) fn user_words(messages: &[Message]) -> String {
+    local(messages, messages.len(), 30_000, false, 0, &Redactor::default())
 }
 
 /// Assemble session recall material at request time. Only the session's own
