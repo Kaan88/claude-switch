@@ -251,6 +251,10 @@ check those too:
 - `long-paste`: a handover continued in place is pasted as one message of many lines, up to
   15,000 characters (a longer one is read from its file). Claude Code shows it as its paste
   marker within the 5 seconds Chat waits for it before Enter, and answers it once entered.
+- `joined`: accents and joined emoji pasted into the input. Claude Code composes accents, draws only
+  the first part of an emoji with a skin tone or a family, and puts a blank of its own behind a
+  symbol that can take a skin tone; Chat must take what it draws for the message before Enter. No
+  model request.
 - `context`: `/context` after one turn. Chat must find its `<local-command-stdout>` result.
   Chat keeps the transcript's grid colours (SGR) when present and renders plain output when
   Claude Code writes none.
