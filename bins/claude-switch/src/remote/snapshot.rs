@@ -181,7 +181,7 @@ impl Tab {
     }
 
     fn clean_title(&self) -> String {
-        // The saved title is without whole keys. Made from the first prompt, it can end inside one.
+        // The saved title is without whole keys. It can still be cut inside one.
         let saved = |session: Arc<Session>| {
             let title = session.mask_ended_text(&session.title()?);
             Some(prefix(&title, 1024).to_owned())

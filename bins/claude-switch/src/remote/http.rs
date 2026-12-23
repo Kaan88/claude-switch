@@ -531,6 +531,29 @@ mod tests {
 
     /// The place of a message means another one from then on, and the phone would take these for
     /// messages of the generation it asked for.
+    #[test]
+    fn a_saved_title_that_was_cut_inside_a_key_does_not_show_the_part() {
+        use claude_switch_agent::Secret;
+        use claude_switch_agent::fake::{self, FakeModel};
+        use std::time::Instant;
+
+        let scratch = crate::testing::Scratch::created("remote-title");
+        let turns =
+            ["Yes.", "Use fixture-sec… here"].map(|text| fake::anthropic_turn(&[text], &[], Default::default()));
+        let model = FakeModel::start(turns.into());
+        let session = on_file(&scratch, &model.url);
+        session.protect_key(&Secret::new("fixture-secret-12345"));
+        say(&session, "Can you?");
+        session.name_itself();
+        let until = Instant::now() + Duration::from_secs(10);
+        while session.title().is_none() {
+            assert!(Instant::now() < until, "no title came");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let list = String::from_utf8(snapshot::list(&[Tab::of(1, &session)], "run", 0)).unwrap();
+        assert!(list.contains("Use ") && list.contains("… here") && !list.contains("fixture"), "{list}");
+    }
+
     #[tokio::test]
     async fn a_page_read_while_the_history_changed_is_not_given() {
         use claude_switch_agent::fake::{self, FakeModel};

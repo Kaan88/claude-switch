@@ -25,11 +25,11 @@ pub(super) struct Typed {
 }
 
 pub(super) fn rows(st: &AppState) -> Vec<Row> {
+    rows_with(st, None)
+}
+
+fn rows_with(st: &AppState, typed: Option<&Typed>) -> Vec<Row> {
     let settings = &st.config.remote;
-    let typed = match &st.dialog {
-        Some(Dialog::Settings(page)) => page.emails.as_ref().map(|typed| &typed.text),
-        _ => None,
-    };
     vec![
         Row::toggle(ENABLED, "Phone view", settings.enabled)
             .help(st.remote.error.as_deref().unwrap_or("Read-only access to native tabs through Cloudflare Access.")),
@@ -37,7 +37,7 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
         Row::text(HOSTNAME, "Hostname", settings.hostname.clone()),
         Row::text(TEAM, "Team domain", settings.team_domain.clone()),
         Row::text(AUD, "App AUD", settings.audience.clone()),
-        Row::text(EMAILS, "Your email", typed.unwrap_or(&settings.emails)).help(if typed.is_some() {
+        Row::text(EMAILS, "Your email", typed.map_or(&settings.emails, |typed| &typed.text)).help(if typed.is_some() {
             "Press Enter to use it."
         } else {
             "Nobody else can read. Separate with commas."
@@ -116,7 +116,10 @@ pub(crate) fn refused(st: &mut AppState, emails: &str, used: &str) {
 /// Shows the settings, and why nothing listens, as they are now, or once the button is up
 /// ([`catch_up`]).
 pub(crate) fn refresh(st: &mut AppState) {
-    let rows = rows(st);
+    let rows = match &st.dialog {
+        Some(Dialog::Settings(settings)) => rows_with(st, settings.emails.as_ref()),
+        _ => return,
+    };
     if let Some(Dialog::Settings(settings)) = &mut st.dialog
         && settings.category() == NAME
     {
@@ -432,6 +435,7 @@ mod tests {
         st.tabs.open(tab, term);
         type Close = fn(&mut AppState);
         let ways: [(&str, Close); 6] = [
+            ("the quit question", |st| assert!(!st.ask_quit())),
             ("Escape", |st| press(st, KeyName::Escape, None)),
             ("Close", |st| click(st, None)),
             ("a click beside it", |st| {
@@ -439,7 +443,6 @@ mod tests {
                 button(st, (1.0, 1.0), true);
                 button(st, (1.0, 1.0), false);
             }),
-            ("the quit question", |st| assert!(!st.ask_quit())),
             ("another Settings window", |st| st.dialog = Some(crate::dialogs::settings_page(st, None))),
             ("quitting", |st| {
                 st.land_saves();
@@ -452,7 +455,10 @@ mod tests {
             typed(&mut st, "m");
             assert_eq!(shown(&st), "me@example.com", "before {way}");
             close(&mut st);
-            windows.used(&st, "me@example.co");
+            // Opened again at once, and left.
+            at_emails(&mut st);
+            assert_eq!(shown(&st), "me@example.co", "after {way}");
+            press(&mut st, KeyName::Tab, None);
             windows.pause(&mut st);
             windows.used(&st, "me@example.co");
         }

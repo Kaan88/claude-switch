@@ -595,7 +595,8 @@ fn a_server_that_ended_by_itself_frees_its_port_says_why_and_is_started_again() 
     };
     check(&mut app);
     assert!(app.remote.server.is_some() && app.remote.error.is_none(), "it runs");
-    let ends: [(fn() -> io::Result<()>, &str); 2] = [
+    type End = fn() -> io::Result<()>;
+    let ends: [(End, &str); 2] = [
         (|| Err(io::Error::other("no such socket")), "Phone view stopped: no such socket. Trying again."),
         (|| panic!("the server's thread"), "an internal error"),
     ];
