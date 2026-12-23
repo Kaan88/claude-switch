@@ -244,6 +244,20 @@ fn undo_and_redo_give_up_an_old_prompt_that_is_still_loading() {
     }
 }
 
+/// A path starts with `/` on Linux and macOS, as a command does. With no command to offer, the menu
+/// leaves Up to the earlier prompts.
+#[test]
+fn up_recalls_a_prompt_from_a_draft_that_is_only_a_path() {
+    let (mut pane, _) = pane_with_prompts(&["old prompt"]);
+    let path = "/tmp/no-such-command-folder/notes.txt";
+    let _ = pane.paste(path, None, Instant::now());
+    press(&mut pane, KeyName::Home, ctrl());
+    press(&mut pane, KeyName::Up, Mods::default());
+    assert_eq!(pane.composer.text(), "old prompt");
+    press(&mut pane, KeyName::Escape, Mods::default());
+    assert_eq!(pane.composer.text(), path);
+}
+
 mod model {
     //! What the message box has to keep, written out plainly: every text, card, picture and file
     //! has a name of its own, and a draft is the steps that brought them in.

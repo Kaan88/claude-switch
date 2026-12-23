@@ -770,6 +770,11 @@ impl SlashMenu {
                 self.close();
                 SlashOutcome::Redraw
             }
+            // Nothing to choose from, as for a path: the keys are the message box's.
+            KeyName::Up | KeyName::Down if !mods.shift && !self.toolbar && matches.is_empty() => {
+                self.close();
+                SlashOutcome::Unused
+            }
             KeyName::Up if !mods.shift => {
                 self.step(matches.len(), false);
                 SlashOutcome::Redraw
