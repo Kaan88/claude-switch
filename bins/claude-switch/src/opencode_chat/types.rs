@@ -733,6 +733,8 @@ pub struct Status {
     pub next_prompt: Option<String>,
     /// A pending model switch is waiting for an in-flight summary to finish.
     pub(crate) native_switch_waiting: bool,
+    /// The held messages that go by themselves once the pending model change is done.
+    pub(crate) native_sends_waiting: Vec<String>,
     /// A requested handover is waiting for running subagents to finish.
     pub(crate) native_handover_waiting: bool,
     /// The tab's current model is no longer listed on its endpoint.

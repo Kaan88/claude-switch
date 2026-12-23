@@ -79,7 +79,7 @@ pub const ENDPOINT_CHANGED: &str =
 
 /// Said when a message is kept because another model, effort or endpoint is chosen by now.
 pub const TARGET_CHANGED: &str =
-    "The model changed after you sent the message, so it was not sent. Choose Send now to send it to the new one.";
+    "Not sent: the message was for another model or effort. Choose Send now to send it to the one selected now.";
 
 const HANDOVER_HELD: &str = "The model is changing, so the handover was not sent. Choose Send now once it has changed.";
 
@@ -3014,6 +3014,18 @@ impl Inner {
             *since = Some(std::time::Instant::now());
         }
         drop(since);
+        let waiting: Vec<String> = self.meter.switch_sends.lock().unwrap().iter().map(|sent| sent.id.clone()).collect();
+        if self.status.native_sends_waiting != waiting {
+            self.status.native_sends_waiting = waiting;
+            self.status_changed = true;
+        }
+        // The message these speak of was sent or taken back.
+        if matches!(self.status.notice.as_deref(), Some(TARGET_CHANGED | HANDOVER_HELD))
+            && !self.status.outgoing.iter().any(|o| o.state == SendState::Held)
+        {
+            self.status.notice = None;
+            self.status_changed = true;
+        }
         if self.status_changed {
             self.status_changed = false;
             out.push(Update::Status(Box::new(self.status.clone())));

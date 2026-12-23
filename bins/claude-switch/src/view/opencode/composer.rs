@@ -373,6 +373,11 @@ impl Composer {
         self.limit_notice = Some(msg.into());
     }
 
+    /// Takes `msg` away when it no longer holds; another notice stays.
+    pub fn drop_notice(&mut self, msg: &str) {
+        self.limit_notice.take_if(|shown| shown == msg);
+    }
+
     pub fn clear_draft(&mut self) {
         self.deferred_returns.clear();
         self.pictures.clear();

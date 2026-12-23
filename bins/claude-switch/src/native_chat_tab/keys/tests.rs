@@ -2643,6 +2643,44 @@ fn another_model_or_effort_picked_on_the_same_endpoint_leaves_the_message_held()
     }
 }
 
+/// The model the tab is on is picked again while a change waits: the message for the other one stays
+/// held. The tab says so until it is sent by hand or taken back.
+#[test]
+fn the_notice_of_a_held_message_goes_with_the_message() {
+    use super::super::tests::{dispatch_send, stage_send};
+    use crate::native_chat::TARGET_CHANGED;
+    const TEXT: &str = "For the other model";
+    let (finish, gate) = std::sync::mpsc::channel();
+    let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let mut replies = vec![fake::Reply::Gate(gate, Box::new(say("First done.")))];
+    replies.extend((0..8).map(|_| say(".")));
+    let mut f = fixture_with("held-notice", replies, script("."), &|_, _| {});
+    let id = f.id;
+    let pick = |f: &mut Fixture, provider: String| {
+        let m = ModelRef { provider, id: "sonnet".into(), variant: None };
+        f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(m);
+        f.st.drain_opencode_chats(Instant::now());
+    };
+    f.say(id, "First");
+    wait(&mut f, "the turn runs", |f| f.asked() == 1);
+    let (a, b) = (f.a_name.clone(), f.b_name.clone());
+    pick(&mut f, b);
+    stage_send(&mut f.st, id, TEXT);
+    dispatch_send(&mut f.st, id);
+    pick(&mut f, a);
+    finish.send(()).unwrap();
+    f.turn_ends(id);
+    let status =
+        |f: &Fixture| f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().clone();
+    let held = status(&f);
+    assert_eq!(held.outgoing.len(), 1);
+    assert_eq!(held.notice.as_deref(), Some(TARGET_CHANGED));
+    f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().send_held_now(held.outgoing[0].id.clone());
+    wait(&mut f, "sent by hand", |f| f.a.model_requests().iter().any(|r| r.json().to_string().contains(TEXT)));
+    f.turn_ends(id);
+    assert_eq!(status(&f).notice, None);
+}
+
 /// The endpoint, model and effort a message goes to are those at the moment it is sent. Whatever is
 /// picked before the checkpoint is saved, it goes there or stays held, and says so.
 #[test]
@@ -2770,10 +2808,15 @@ fn a_message_sent_while_a_pick_waits_for_a_subagent_goes_to_the_picked_model() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(sent_to(&f), Vec::<String>::new(), "the pick still waits for the subagent");
+    let status =
+        |f: &Fixture| f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().clone();
+    let held = status(&f);
+    assert_eq!(held.native_sends_waiting, [held.outgoing[0].id.clone()], "it goes by itself");
     release_child.send(()).unwrap();
     wait(&mut f, "the message goes to the picked model", |f| !sent_to(f).is_empty());
     f.turn_ends(id);
     assert!(sent_to(&f).iter().all(|m| m == "other"), "{:?}", sent_to(&f));
+    assert!(status(&f).native_sends_waiting.is_empty());
 }
 
 /// "Stop and send now" lets a queued message go once the turn has stopped. Another model picked

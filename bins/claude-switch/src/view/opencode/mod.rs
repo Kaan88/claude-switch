@@ -85,6 +85,8 @@ const HELD_TIP: &str = "Starts a new turn with the waiting messages, in order. O
 const HELD_NOTE: &str = "Not sent: stopped before it went in. Your next message sends it first.";
 const NATIVE_HELD_NOTE: &str = "Waiting for you to choose Send now.";
 const NATIVE_HELD_TIP: &str = "Start a new turn with this message.";
+/// A held message that needs no Send now.
+const NATIVE_SWITCH_NOTE: &str = "Goes in once the model has changed.";
 const HELD_SENDING_NOTE: &str = "Sending it now…";
 /// Widest a wrapped tooltip gets.
 const TIP_W: f32 = 320.0;
@@ -1654,6 +1656,8 @@ impl OpenCodePane {
                 SendState::Held => (
                     if self.status.sending_now {
                         HELD_SENDING_NOTE
+                    } else if self.goes_after_switch(&item.id) {
+                        NATIVE_SWITCH_NOTE
                     } else if self.native {
                         NATIVE_HELD_NOTE
                     } else {
@@ -1719,7 +1723,11 @@ impl OpenCodePane {
                     let w = (p.measure(Face::Semibold, 11.5, label) + 18.0).ceil();
                     let mut button = OutButton::new(hit, label, w);
                     if matches!(button.hit, OutgoingHit::SendNow(_)) {
-                        let (enabled, tip) = send_now_button(&gate, &self.status.run, effective_state);
+                        let (enabled, tip) = if self.goes_after_switch(&item.id) {
+                            (false, NATIVE_SWITCH_NOTE)
+                        } else {
+                            send_now_button(&gate, &self.status.run, effective_state)
+                        };
                         button.enabled = enabled;
                         button.tip = Some(tip);
                     }
@@ -2617,7 +2625,7 @@ impl OpenCodePane {
                 // The status may have moved on since the frame that drew it.
                 let gate = self.send_now_gate();
                 let Some(item) = self.status.outgoing.iter().find(|o| o.id == id) else { return PaneEvent::Redraw };
-                if !send_now_button(&gate, &self.status.run, &item.state).0 {
+                if self.goes_after_switch(&id) || !send_now_button(&gate, &self.status.run, &item.state).0 {
                     return PaneEvent::Redraw;
                 }
                 if self.native
@@ -2627,6 +2635,7 @@ impl OpenCodePane {
                     return PaneEvent::Redraw;
                 }
                 if self.port.send(Command::SendNow { id: id.clone() }) {
+                    self.composer.drop_notice(crate::native_chat::TARGET_CHANGED);
                     // It is disabled now: keep the keyboard on the same row.
                     if self.outgoing_focus.as_ref().is_some_and(|f| matches!(f, OutgoingHit::SendNow(_))) {
                         self.outgoing_focus = Some(OutgoingHit::TakeBack(id));
@@ -2640,6 +2649,7 @@ impl OpenCodePane {
                     && !self.has_pending_or_staged_take_back(&id)
                 {
                     let record = Unsent { id, text: o.text.clone(), cancelling: true };
+                    self.composer.drop_notice(crate::native_chat::TARGET_CHANGED);
                     self.pending_ops.push(StagedOp {
                         destination: None,
                         checkpoint_gen: None,
@@ -2663,6 +2673,11 @@ impl OpenCodePane {
             }
         }
         PaneEvent::Redraw
+    }
+
+    /// Whether the held message goes by itself once the pending model change is done.
+    fn goes_after_switch(&self, id: &str) -> bool {
+        self.status.native_sends_waiting.iter().any(|waiting| waiting == id)
     }
 
     /// What every Send now shares: the link, one already going, a question to answer first (a

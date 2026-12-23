@@ -3707,6 +3707,7 @@ impl Chat {
             native_goal: None,
             next_prompt: None,
             native_switch_waiting: false,
+            native_sends_waiting: Vec::new(),
             native_handover_waiting: false,
             native_model_unlisted: false,
             native_models_note: None,

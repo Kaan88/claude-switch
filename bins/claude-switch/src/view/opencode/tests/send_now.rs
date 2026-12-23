@@ -43,6 +43,25 @@ fn a_native_held_row_describes_sending_only_that_message() {
     );
 }
 
+/// A message sent while a model change waits goes by itself: its row says so, and offers no Send now.
+#[test]
+fn a_held_row_that_waits_for_a_model_change_says_that_it_goes_by_itself() {
+    let now = Instant::now();
+    let mut status = queued(RunState::Idle, false);
+    status.outgoing[0].state = SendState::Held;
+    status.native_sends_waiting = vec![status.outgoing[0].id.clone()];
+    let id = status.outgoing[0].id.clone();
+    let (mut pane, _) = pane_with(status, now);
+    pane.set_native();
+    let mut gfx = Gfx::new();
+    let mut bmp = Bitmap::new(900, 700);
+    let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+    let rows = pane.measure_outgoing(&mut painter, 600.0);
+    assert_eq!(rows[0].note, "Goes in once the model has changed.");
+    draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+    assert!(pane.outgoing_disabled.iter().any(|(_, hit)| *hit == send_now(&id)), "Send now is not offered");
+}
+
 fn tip_rect(pane: &OpenCodePane, id: &str) -> Rect {
     let hit = send_now(id);
     let drawn = pane.outgoing_hits.iter().chain(&pane.outgoing_disabled).find(|(_, h)| *h == hit);
