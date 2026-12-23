@@ -83,6 +83,8 @@ pub const TARGET_CHANGED: &str =
 
 const HANDOVER_HELD: &str = "The model is changing, so the handover was not sent. Choose Send now once it has changed.";
 
+/// The version of the page of a subagent that waits for its place.
+const WAITING: u64 = u64::MAX - 1;
 const CHECKING_PICTURES: &str = "Checking whether this model can take pictures.";
 const PICTURES_UNKNOWN: &str =
     "Could not tell if this model can take pictures. Your message and pictures were kept unsent.";
@@ -670,6 +672,8 @@ struct Inner {
     viewing: Option<String>,
     /// The subagent and its conversation's version the items were built from.
     child_built: Option<(String, u64)>,
+    /// A subagent's record waits to be written: said once.
+    children_unsaved: bool,
     /// The conversation of a subagent from before the tab was opened, read from its file.
     past_child: Option<mdshared_app::job::Job<Result<Vec<Shown>, String>>>,
     /// The Task calls whose subagent can be opened, as the items have them.
@@ -967,6 +971,7 @@ impl NativePort {
             mcp_waiting: Vec::new(),
             viewing: None,
             child_built: None,
+            children_unsaved: false,
             past_child: None,
             subagent_calls: Vec::new(),
             busy: None,
@@ -2875,6 +2880,11 @@ impl Inner {
         }
         self.refresh_bash_asks();
         self.refresh_ask_deadlines();
+        let unsaved = self.session.children_unsaved();
+        if unsaved && !self.children_unsaved {
+            self.notice("Could not save a subagent to this chat's history. Switch tries again with the next message.");
+        }
+        self.children_unsaved = unsaved;
         if self.session.take_lost_cost() {
             self.status.panels.context.estimated = Some(false);
             self.notice("Could not save extra session cost to history; reopened totals may be incomplete.");
@@ -3303,8 +3313,12 @@ impl Inner {
     fn build_child(&mut self) -> Option<Update> {
         let id = self.viewing.clone()?;
         let child = self.session.child(&id);
-        let version = child.as_ref().map_or(u64::MAX, |c| c.version());
-        let first = self.child_built.as_ref().is_none_or(|(built, _)| *built != id);
+        // One that waits for its place has no conversation yet, and none to read from a file.
+        let waiting =
+            child.is_none() && self.session.children().iter().any(|c| c.id == id && c.state == SubState::Waiting);
+        let version = child.as_ref().map_or(if waiting { WAITING } else { u64::MAX }, |c| c.version());
+        let built = self.child_built.as_ref().filter(|(built, _)| *built == id);
+        let first = built.is_none_or(|(_, v)| *v == WAITING && version == u64::MAX);
         if !first && self.child_built.as_ref().is_some_and(|(_, v)| *v == version) {
             return None;
         }
@@ -3312,6 +3326,7 @@ impl Inner {
         let mut message_ids = BTreeMap::new();
         let (shown, running) = match &child {
             Some(child) => (Ok(child.shown()), child.is_running() || child.is_asking()),
+            None if waiting => (Ok(Vec::new()), false),
             None if first => {
                 let (session, child, wake) = (self.session.clone(), id.clone(), self.wake.clone());
                 let read = move |_: &_, _: &_| session.past_child(&child).unwrap_or_else(|| Ok(Vec::new()));
@@ -3335,6 +3350,11 @@ impl Inner {
         if let Err(why) = &shown {
             let text = format!("The subagent's conversation could not be opened: {why}.");
             let kind = ItemKind::Notice { kind: NoticeKind::ApiError, text };
+            items.insert(ItemId { offset: 0, block: 0 }, Item { timestamp: None, kind });
+        }
+        if waiting {
+            let text = "This subagent waits for a place. It starts when another one ends.".into();
+            let kind = ItemKind::Notice { kind: NoticeKind::Info, text };
             items.insert(ItemId { offset: 0, block: 0 }, Item { timestamp: None, kind });
         }
         let message_ids = Arc::new(message_ids);

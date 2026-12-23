@@ -384,16 +384,12 @@ pub(in crate::view) fn activate(pane: &mut Pane, tab: u64, side: Side, hit: Hit)
         }
         Action::Expand(key) => chat.details.toggle(key),
         Action::Preview(file) => {
-            if file.available() {
-                pane.ui.open_markdown(file, &mut pane.model);
-                return Activated::Focus;
-            }
-            chat.details.message = Some("The file is no longer available.");
+            // The viewer says so when the file is gone: the disk is not asked here.
+            pane.ui.open_markdown(file, &mut pane.model);
+            return Activated::Focus;
         }
         Action::DefaultApp(file) => {
-            if !file.open(false) {
-                chat.details.message = Some("Could not open the file in its default app.");
-            }
+            pane.model.open_file(&file, false);
         }
         Action::Jump(id) => {
             if !pane.ui.jump_to_tool(&pane.model, id) {

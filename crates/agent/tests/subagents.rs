@@ -1618,7 +1618,25 @@ fn an_undone_task_takes_its_subagent_along_also_from_the_reopened_session() {
         .filter(|r| matches!(&r.kind, claude_switch_agent::shown::ShownKind::Prompt(t) if t == "second"));
     let prompt = prompts.next_back().unwrap().message_id.unwrap();
     s.stage_undo(&prompt, false).unwrap();
-    assert_eq!(s.children().iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), ["kept"]);
+    let titles = |s: &Session| s.children().into_iter().map(|c| c.title).collect::<Vec<_>>();
+    assert_eq!(titles(&s), ["kept"]);
+    // A redo brings it back, here and in a session opened while the undo was staged.
+    let back = |s: &Session| {
+        s.redo(false).unwrap();
+        assert_eq!(titles(s), ["kept", "undone"]);
+        let rows = task_rows(s);
+        assert!(rows.len() == 2 && rows.iter().all(|(_, child)| child.is_some()), "{rows:?}");
+        let child = rows[1].1.clone().unwrap();
+        assert!(format!("{:?}", s.past_child(&child).unwrap().unwrap()).contains("child"));
+    };
+    back(&s);
+    s.stage_undo(&prompt, false).unwrap();
+    s.close();
+    drop(s);
+    let (s, _wake) = open_saved(&model, &dir);
+    assert_eq!(titles(&s), ["kept"]);
+    back(&s);
+    s.stage_undo(&prompt, false).unwrap();
     s.close();
     drop(s);
     let (s, wake) = open_saved(&model, &dir);
@@ -1630,6 +1648,132 @@ fn an_undone_task_takes_its_subagent_along_also_from_the_reopened_session() {
     let (again, _wake) = open_saved(&model, &dir);
     assert_eq!(again.children().iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), ["kept"]);
     assert_eq!(task_rows(&again).len(), 1);
+    drop(again);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_redo_brings_back_a_child_that_ran_in_this_session() {
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("t1", "Task", json!({"description": "Done", "prompt": "go"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["child"], &[], Tokens::default()),
+        fake::anthropic_turn(&["one"], &[], Tokens::default()),
+    ]);
+    let dir = scratch("redo-live");
+    let (s, wake) = open_saved(&model, &dir);
+    s.send("first");
+    until(&s, &wake, "idle", idle);
+    let prompt = s.shown()[0].message_id.clone().unwrap();
+    s.stage_undo(&prompt, false).unwrap();
+    assert!(s.children().is_empty());
+    s.redo(false).unwrap();
+    assert_eq!(s.children()[0].state, ChildState::Done);
+    assert_eq!(task_rows(&s)[0].1.as_deref(), Some(s.children()[0].id.as_str()));
+    assert!(!s.has_active_children());
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_subagent_record_that_could_not_be_saved_is_tried_again_and_said() {
+    // What cannot be written: everything of it, or only how it ended.
+    for broken in ["native-child", "\"state\":\"done\""] {
+        for retried_by_a_message in [true, false] {
+            let model = FakeModel::start(vec![
+                fake::anthropic_turn(
+                    &[],
+                    &[Call("t1", "Task", json!({"description": "Look", "prompt": "go"}))],
+                    Tokens::default(),
+                ),
+                fake::anthropic_turn(&["child"], &[], Tokens::default()),
+                fake::anthropic_turn(&["one"], &[], Tokens::default()),
+                fake::anthropic_turn(&["two"], &[], Tokens::default()),
+            ]);
+            let dir = scratch("unsaved");
+            let (s, wake) = open_saved(&model, &dir);
+            assert!(!s.children_unsaved());
+            s.fail_history_on(Some(broken));
+            s.send("first");
+            until(&s, &wake, "first idle", idle);
+            assert!(s.children_unsaved(), "{broken}");
+            s.fail_history_on(None);
+            if retried_by_a_message {
+                s.send("second");
+                until(&s, &wake, "second idle", idle);
+                assert!(!s.children_unsaved(), "{broken}");
+            }
+            s.close();
+            drop(s);
+            let (again, _wake) = open_saved(&model, &dir);
+            assert_eq!(again.children().len(), 1, "{broken}");
+            assert_eq!(again.children()[0].state, ChildState::Done, "{broken}");
+            assert_eq!(task_rows(&again), [("Look".to_owned(), Some(again.children()[0].id.clone()))]);
+            drop(again);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+#[test]
+fn a_state_word_of_a_newer_version_reads_as_ended() {
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("t1", "Task", json!({"description": "Look", "prompt": "go"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["child"], &[], Tokens::default()),
+        fake::anthropic_turn(&["one"], &[], Tokens::default()),
+    ]);
+    let dir = scratch("newer-word");
+    let (s, wake) = open_saved(&model, &dir);
+    s.send("first");
+    until(&s, &wake, "idle", idle);
+    s.close();
+    drop(s);
+    let file = dir.join("parent.jsonl");
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("\"state\":\"done\""), "{text}");
+    std::fs::write(&file, text.replace("\"state\":\"done\"", "\"state\":\"archived\"")).unwrap();
+    let (again, _wake) = open_saved(&model, &dir);
+    let child = &again.children()[0];
+    assert_eq!(child.state, ChildState::Stopped);
+    assert!(child.ended_ms.is_some() && !again.has_active_children());
+    assert_eq!(task_rows(&again)[0].1.as_ref(), Some(&child.id));
+    drop(again);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_unsaved_subagent_record_goes_along_when_the_model_is_changed() {
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("t1", "Task", json!({"description": "Look", "prompt": "go"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["child"], &[], Tokens::default()),
+        fake::anthropic_turn(&["one"], &[], Tokens::default()),
+    ]);
+    let dir = scratch("unsaved-switch");
+    let (s, wake) = open_saved(&model, &dir);
+    s.fail_history_on(Some("native-child"));
+    s.send("first");
+    until(&s, &wake, "first idle", idle);
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "haiku");
+    config.cwd = dir.clone();
+    config.claude_home = None;
+    let next = s.reopen_file(config, Arc::new(|| {}), None).unwrap();
+    drop(s);
+    next.close();
+    drop(next);
+    let (again, _wake) = open_saved(&model, &dir);
+    assert_eq!(again.children().len(), 1);
+    assert_eq!(again.children()[0].state, ChildState::Done);
     drop(again);
     let _ = std::fs::remove_dir_all(&dir);
 }

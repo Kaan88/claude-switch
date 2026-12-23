@@ -94,6 +94,10 @@ pub struct History {
     pub(crate) work: Mutex<Vec<Record>>,
     /// Which Task call started which subagent, as the file has it, for the session to take.
     pub(crate) children: Mutex<Vec<ChildRecord>>,
+    /// Records of subagents that could not be written yet ([`Self::child`]).
+    unsaved_children: Mutex<Vec<ChildRecord>>,
+    /// Whether there are such, to ask without waiting for a write under way.
+    children_unsaved: std::sync::atomic::AtomicBool,
     pub(crate) users: std::sync::atomic::AtomicU64,
     /// The model calls by kind since the user's last message (`session::Calls`), as the file's
     /// newest `native-budget` record has them.
@@ -1023,6 +1027,8 @@ impl History {
             environment,
             work: Mutex::new(work),
             children: Mutex::new(children),
+            unsaved_children: Mutex::default(),
+            children_unsaved: false.into(),
             users: users.into(),
             calls: Mutex::new(calls),
             path: path.to_path_buf(),
@@ -1147,6 +1153,7 @@ impl History {
         let mut old = self.state.lock().unwrap();
         old.writer.check()?;
         self.write_costs(&mut old);
+        self.write_children(&mut old);
         #[cfg(any(test, feature = "fake"))]
         if self.broken.lock().unwrap().as_deref() == Some("reopen") {
             return Err(anyhow::anyhow!("simulated reopen failure"));
@@ -1168,9 +1175,14 @@ impl History {
     }
 
     /// `next` took the writer over in [`Self::replace_writer`]. What this instance is told of a cost
-    /// after that goes to `next`.
+    /// after that goes to `next`, and so do the records of subagents that still wait.
     pub(crate) fn replaced_by(&self, next: Arc<History>) {
-        let _ = self.successor.set(next);
+        let _ = self.successor.set(next.clone());
+        // The caller holds this state's lock, so no record is queued here after this.
+        let waiting = std::mem::take(&mut *self.unsaved_children.lock().unwrap());
+        for record in &waiting {
+            next.child(record);
+        }
     }
 
     pub(crate) fn close_writer(&self) {
@@ -1178,6 +1190,7 @@ impl History {
         // After a model change what is queued here goes on to the next writer by whoever queued it.
         if self.successor.get().is_none() {
             self.write_costs(&mut state);
+            self.write_children(&mut state);
         }
         self.closed(&mut state);
     }
@@ -1451,10 +1464,42 @@ impl History {
         self.write(&mut state, record, false)
     }
 
-    /// A subagent started, went on or ended.
-    pub(crate) fn child(&self, child: &ChildRecord) -> io::Result<()> {
+    /// A subagent started, went on or ended. A record that cannot be written waits: it is tried
+    /// again with the next record or message, and before the writer closes or moves on. False
+    /// while one waits.
+    pub(crate) fn child(&self, child: &ChildRecord) -> bool {
         let mut state = self.state.lock().unwrap();
-        self.write(&mut state, json!({"type": CHILD_TYPE, "sessionId": self.session_id, "child": child}), false)
+        if let (Writer::Closed, Some(next)) = (&state.writer, self.successor.get()) {
+            drop(state);
+            return next.child(child);
+        }
+        {
+            let mut waiting = self.unsaved_children.lock().unwrap();
+            // The newest record of a call says all: an older one written after it would undo it.
+            waiting.retain(|old| !old.same_call(child));
+            waiting.push(child.clone());
+        }
+        self.write_children(&mut state)
+    }
+
+    fn write_children(&self, state: &mut State) -> bool {
+        let mut waiting = self.unsaved_children.lock().unwrap();
+        waiting.retain(|child| {
+            let record = json!({"type": CHILD_TYPE, "sessionId": self.session_id, "child": child});
+            let failed = self.write(state, record, false).is_err();
+            if failed {
+                // What a write cut short left would read as another program's change, and stop
+                // the subagent itself.
+                let _ = state.separate_tail();
+            }
+            failed
+        });
+        self.children_unsaved.store(!waiting.is_empty(), std::sync::atomic::Ordering::Release);
+        waiting.is_empty()
+    }
+
+    pub(crate) fn children_unsaved(&self) -> bool {
+        self.children_unsaved.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(crate) fn work(&self, item: &Record) -> io::Result<()> {
@@ -1591,6 +1636,7 @@ impl History {
             cost.nanos = cost.nanos.saturating_add(nanos);
             cost.estimated = true;
         }
+        self.write_children(&mut state);
         Ok(())
     }
 

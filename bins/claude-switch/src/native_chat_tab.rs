@@ -4529,7 +4529,7 @@ impl AppState {
             if session.shells().iter().any(|s| s.ended.is_none()) {
                 return true;
             }
-            if session.children().iter().any(|c| c.ended_ms.is_none()) {
+            if session.has_active_children() {
                 return true;
             }
         }

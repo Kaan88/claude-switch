@@ -347,11 +347,22 @@ fn painted_file_name_and_arrow_are_disjoint_and_removed_markdown_is_not_opened()
     assert!(matches!(activate(&mut pane, TAB, Side::Files, expand), Activated::None));
     assert!(pane.chat.details.expanded.iter().any(|k| matches!(k, Key::File(_))));
     std::fs::remove_file(demo.cwd().join(md)).unwrap();
-    assert!(
-        matches!(activate(&mut pane, TAB, Side::Files, open), Activated::None),
-        "stale metadata must not give the viewer focus"
-    );
-    assert_eq!(pane.chat.details.message, Some("The file is no longer available."));
+    // Nor does the click ask the disk: the viewer says that the file is gone.
+    let hold = crate::view::links::held::hold(demo.cwd());
+    let started = std::time::Instant::now();
+    assert!(matches!(activate(&mut pane, TAB, Side::Files, open), Activated::Focus));
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "the window waited for the drive");
+    drop(hold);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let answer = loop {
+        pane.model.collect();
+        if let Some(answer) = pane.model.take_markdown() {
+            break answer;
+        }
+        assert!(std::time::Instant::now() < until, "no answer");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert!(answer.is_err_and(|e| e.to_string().contains("no longer available")));
 }
 
 pub(in crate::view) fn mcp_task(offset: u64, id: &str, status: McpStatus, result: Option<&str>) -> McpTask {

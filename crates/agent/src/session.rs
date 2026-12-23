@@ -1239,7 +1239,7 @@ impl Session {
         }
         if let Some(s) = &self.inner.subagents {
             let records = std::mem::take(&mut *file.children.lock().unwrap());
-            s.restore(records, &conversation, self.inner.undo.staged_message_id().as_deref(), true);
+            s.restore(records, &conversation, self.inner.undo.staged_message_id().as_deref());
             self.inner.events.push([Event::Children]);
         }
         let title = file.title();
@@ -1450,17 +1450,20 @@ impl Session {
         }
         if let Some(s) = &subagents {
             let events = events.clone();
-            let relayed = events.clone();
+            let (relayed, woken) = (events.clone(), events.clone());
             s.set_notify(Arc::new(move || events.push([Event::Children])));
             s.set_relay(Arc::new(move |e| relayed.push([e])));
             if let Some(file) = &file {
                 let records = std::mem::take(&mut *file.children.lock().unwrap());
                 if !records.is_empty() {
-                    s.restore(records, &store.snapshot(), undo.staged_message_id().as_deref(), writable);
+                    s.restore(records, &store.snapshot(), undo.staged_message_id().as_deref());
                 }
                 let file = file.clone();
                 s.set_save(Box::new(move |record| {
-                    let _ = file.child(record);
+                    if !file.child(record) {
+                        // The window says so ([`Session::children_unsaved`]).
+                        woken.wake();
+                    }
                 }));
             }
         }
@@ -1677,7 +1680,7 @@ impl Session {
         // they started (including after a model switch or MCP restart).
         if let Some(at) = at {
             if let Some(children) = &self.inner.subagents {
-                children.discard_from(at);
+                children.discard_from(at, false);
             }
             self.inner.tools.context().shells.kill_undone_child_shells(&messages[at..]);
         }
@@ -1700,6 +1703,11 @@ impl Session {
         }
         confirmed(self.staged().as_ref())?;
         let left = self.inner.undo.redo(restore_files);
+        if left.is_ok()
+            && let Some(children) = &self.inner.subagents
+        {
+            children.bring_back();
+        }
         self.inner.tools.context().shells.clear_undone_launches();
         // News waited while the undo was staged.
         self.inner.wake_soon();
@@ -2376,6 +2384,12 @@ impl Session {
                 }
             });
         }
+    }
+
+    /// Whether the session's file could not take a record of its subagents yet. It is tried again
+    /// with the next message; until then a reopened chat would not know of that subagent.
+    pub fn children_unsaved(&self) -> bool {
+        self.inner.file.as_ref().is_some_and(|f| f.children_unsaved())
     }
 
     pub fn take_lost_cost(&self) -> bool {
@@ -3741,7 +3755,7 @@ impl Inner {
             self.events.usage.reset();
             self.store.cut(&staged.message_id, kept).map_err(|e| format!("Could not save the undo: {e}"))?;
             if let Some(children) = &self.subagents {
-                children.discard_from(at);
+                children.discard_from(at, true);
             }
         }
         // What the undone turns told of background work went with them: it is told again with the

@@ -83,9 +83,9 @@ impl Markdown {
         std::mem::replace(&mut self.offset, offset) != offset
     }
 
-    pub fn editor(&mut self) {
+    pub fn editor(&mut self, m: &mut Model) {
         if let Some(file) = &self.file {
-            self.error = (!file.open(false)).then_some("Could not open the named file in its default app.");
+            self.error = (!m.open_file(file, false)).then_some(super::super::model::REFUSED);
         }
     }
 }

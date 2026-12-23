@@ -342,7 +342,7 @@ impl Ui {
                 }
             } else if let Some(file) = row.body.as_ref().and_then(|text| text.files.get(&target)).cloned() {
                 if mods.ctrl || mods.shift || !file.markdown() {
-                    file.open(mods.ctrl || mods.shift);
+                    m.open_file(&file, mods.ctrl || mods.shift);
                 } else {
                     self.open_markdown(file, m);
                 }
@@ -416,7 +416,7 @@ impl Ui {
             Action::File(file) => self.open_markdown(file, m),
             Action::Editor => {
                 if let Some(pane) = &mut self.markdown {
-                    pane.editor();
+                    pane.editor(m);
                 }
             }
             Action::Reading => self.next_reading(),
@@ -519,7 +519,7 @@ impl Ui {
             }
             // Outside the session and not its own: shown in its folder, as its link would be.
             Destination::File(file) if file.reveal_only() => {
-                file.open(true);
+                m.open_file(&file, true);
             }
             Destination::File(file) => self.open_markdown(file, m),
             Destination::Picture(id, index) => self.overlay = Some(Overlay::open(m, id, index)),

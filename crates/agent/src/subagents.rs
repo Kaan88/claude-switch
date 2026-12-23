@@ -110,7 +110,7 @@ pub fn schema(models: &[String], efforts: &[&str], wake: bool) -> Value {
 }
 
 /// Where a child stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChildState {
     /// Waiting for a place: as many run as the limit allows.
@@ -144,7 +144,7 @@ pub(crate) struct ChildRecord {
     model: String,
     started_ms: i64,
     /// How and when it ended; without them the session was closed while it ran.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "end_state")]
     state: Option<ChildState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ended_ms: Option<i64>,
@@ -153,7 +153,21 @@ pub(crate) struct ChildRecord {
     position: usize,
 }
 
+/// Only ends are recorded, so any other word, a newer version's, says that it ended too.
+fn end_state<'de, D: serde::Deserializer<'de>>(record: D) -> Result<Option<ChildState>, D::Error> {
+    let word: Value = serde::Deserialize::deserialize(record)?;
+    Ok((!word.is_null()).then(|| match word.as_str() {
+        Some("done") => ChildState::Done,
+        Some("failed") => ChildState::Failed,
+        _ => ChildState::Stopped,
+    }))
+}
+
 impl ChildRecord {
+    pub(crate) fn same_call(&self, other: &ChildRecord) -> bool {
+        self.is_of(&other.launch, &other.call)
+    }
+
     fn is_of(&self, launch: &str, call: &str) -> bool {
         self.launch == launch && self.call == call
     }
@@ -225,6 +239,12 @@ type Notify = Arc<dyn Fn() + Send + Sync>;
 type Relay = Arc<dyn Fn(Event) + Send + Sync>;
 type Save = Box<dyn Fn(&ChildRecord) + Send + Sync>;
 
+/// Takes out every call of the children that a message from `at` on started or went on with.
+fn take_from(calls: &mut Vec<ChildRecord>, at: usize) -> Vec<ChildRecord> {
+    let gone: Vec<String> = calls.iter().filter(|c| c.position >= at).map(|c| c.id.clone()).collect();
+    calls.extract_if(.., |c| gone.contains(&c.id)).collect()
+}
+
 #[derive(Default)]
 struct Step {
     message: Option<(Option<String>, usize)>,
@@ -252,6 +272,8 @@ pub struct Subagents {
     /// The Task calls with a child, oldest first. Locked after `children` where both are. A child
     /// only named here is one from before the session was opened: it can be read, not resumed.
     calls: Mutex<Vec<ChildRecord>>,
+    /// Those a staged undo took away, for a redo. Locked after `calls`.
+    undone: Mutex<Vec<ChildRecord>>,
     /// Writes a record to the parent's file.
     save: OnceLock<Save>,
     notify: Mutex<Option<Notify>>,
@@ -301,6 +323,7 @@ impl Subagents {
             place: tokio::sync::Notify::new(),
             children: Mutex::default(),
             calls: Mutex::default(),
+            undone: Mutex::default(),
             save: OnceLock::new(),
             notify: Mutex::default(),
             settled: OnceLock::new(),
@@ -332,20 +355,15 @@ impl Subagents {
     }
 
     /// Takes the calls the parent's file recorded. A child whose Task call, or a later one that
-    /// went on with it, was undone is gone, as in the session that undid it. Where another window
-    /// has the writer (`writer` false) a child without an end may still run there: it is left out.
-    /// `undone` is the first message a staged undo hides: what follows counts as undone.
-    pub(crate) fn restore(
-        &self,
-        records: Vec<ChildRecord>,
-        conversation: &Conversation,
-        undone: Option<&str>,
-        writer: bool,
-    ) {
+    /// went on with it, was undone is gone, as in the session that undid it; `undone`, the first
+    /// message a staged undo hides, keeps what it hides for a redo. One without a recorded end
+    /// does not run here: it was cut off.
+    pub(crate) fn restore(&self, records: Vec<ChildRecord>, conversation: &Conversation, undone: Option<&str>) {
         let mut places = std::collections::HashMap::new();
+        let mut cut = usize::MAX;
         for (i, m) in conversation.messages().iter().enumerate() {
             if undone.is_some() && m.id.as_deref() == undone {
-                break;
+                cut = cut.min(i);
             }
             if !crate::history::inherited(m)
                 && let Some(launch) = crate::news::launch(m)
@@ -363,21 +381,32 @@ impl Subagents {
                     continue;
                 }
             }
-            match calls.iter_mut().find(|c| c.is_of(&record.launch, &record.call)) {
+            match calls.iter_mut().find(|c| c.same_call(&record)) {
                 Some(old) => *old = record,
                 None => calls.push(record),
             }
         }
+        // One written late, after its first try failed, still stands where it was made.
+        calls.sort_by_key(|c| c.position);
         let children = self.children.lock().unwrap();
         let mut current = self.calls.lock().unwrap();
-        calls.retain(|c| {
-            !gone.contains(&c.id)
-                && !children.iter().any(|live| live.id == c.id)
-                && (writer || c.state.is_some())
-                && self.file(&c.id).is_some_and(|f| f.is_file())
-        });
+        calls.retain(|c| !gone.contains(&c.id) && !children.iter().any(|live| live.id == c.id) && self.has_file(&c.id));
+        *self.undone.lock().unwrap() = take_from(&mut calls, cut);
         calls.extend(current.drain(..).filter(|c| children.iter().any(|live| live.id == c.id)));
         *current = calls;
+    }
+
+    fn has_file(&self, id: &str) -> bool {
+        self.file(id).is_some_and(|f| f.is_file())
+    }
+
+    /// A redo: the children the staged undo took away are there again, to read.
+    pub(crate) fn bring_back(&self) {
+        let mut calls = self.calls.lock().unwrap();
+        calls.extend(self.undone.lock().unwrap().drain(..).filter(|c| self.has_file(&c.id)));
+        calls.sort_by_key(|c| c.position);
+        drop(calls);
+        self.changed();
     }
 
     /// A child's own file. Its id came from the parent's: it is a name, never a path.
@@ -413,13 +442,14 @@ impl Subagents {
         Some(crate::history::conversation(&self.file(id)?))
     }
 
-    /// Records how the run of `child` ended, unless an undo took it away. Without a place in the
-    /// file (its writer is gone) only this session knows.
+    /// Records how the run of `child` ended, unless an undo that is final took it away.
     fn ended(&self, child: &Child, state: ChildState, at: i64) {
         let record = {
             let mut calls = self.calls.lock().unwrap();
+            let mut undone = self.undone.lock().unwrap();
             let Some(launch) = &child.launch else { return };
-            let Some(record) = calls.iter_mut().find(|c| c.is_of(launch, &child.call)) else { return };
+            let mut all = calls.iter_mut().chain(undone.iter_mut());
+            let Some(record) = all.find(|c| c.is_of(launch, &child.call)) else { return };
             (record.state, record.ended_ms) = (Some(state), Some(at));
             record.clone()
         };
@@ -570,8 +600,9 @@ impl Subagents {
     }
 
     /// The children the turns from `at` started go: they are stopped and forgotten. A run in the
-    /// background ends in the ledger as killed, so it is not told of.
-    pub(crate) fn discard_from(&self, at: usize) {
+    /// background ends in the ledger as killed, so it is not told of. Until the undo is `last` a
+    /// redo can bring them back.
+    pub(crate) fn discard_from(&self, at: usize, last: bool) {
         *self.step.lock().unwrap() = Step::default();
         self.children.lock().unwrap().retain(|c| {
             if c.position < at {
@@ -585,9 +616,13 @@ impl Subagents {
             false
         });
         let mut calls = self.calls.lock().unwrap();
-        let gone: Vec<String> = calls.iter().filter(|c| c.position >= at).map(|c| c.id.clone()).collect();
-        calls.retain(|c| !gone.contains(&c.id));
-        drop(calls);
+        let taken = take_from(&mut calls, at);
+        let mut undone = self.undone.lock().unwrap();
+        undone.extend(taken);
+        if last {
+            undone.clear();
+        }
+        drop((calls, undone));
         self.place.notify_waiters();
         self.changed();
     }
