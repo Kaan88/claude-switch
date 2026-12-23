@@ -39,6 +39,8 @@ fn rows_with(st: &AppState, typed: Option<&Typed>) -> Vec<Row> {
         Row::text(AUD, "App AUD", settings.audience.clone()),
         Row::text(EMAILS, "Your email", typed.map_or(&settings.emails, |typed| &typed.text)).help(if typed.is_some() {
             "Press Enter to use it."
+        } else if st.remote.saving.is_some() {
+            "Saving. It is used once it is saved."
         } else {
             "Nobody else can read. Separate with commas."
         }),
@@ -279,6 +281,14 @@ mod tests {
         let Some(Dialog::Settings(page)) = &st.dialog else { panic!("Settings is closed") };
         let row = page.form.rows().iter().find(|row| row.id() == Some(EMAILS));
         let Some(Row::Text { help, .. }) = row else { panic!("no such field") };
+        help.clone()
+    }
+
+    /// The caption under Phone view.
+    fn state(st: &AppState) -> String {
+        let Some(Dialog::Settings(page)) = &st.dialog else { panic!("Settings is closed") };
+        let row = page.form.rows().iter().find(|row| row.id() == Some(ENABLED));
+        let Some(Row::Toggle { help, .. }) = row else { panic!("no such switch") };
         help.clone()
     }
 
@@ -580,9 +590,107 @@ mod tests {
         let said = format!("{:?}", st.info.take().expect("it is said"));
         assert!(said.contains("other@example.test") && said.contains("me@example.com.tr"), "{said}");
         assert_eq!(shown(&st), "other@example.test");
-        assert!(st.remote.readers().is_empty(), "the one that was removed is out");
+        assert_eq!(st.remote.readers(), ["other@example.test"], "the one that was removed is out");
         windows.pause(&mut st);
         windows.used(&st, "other@example.test");
+    }
+
+    #[test]
+    fn an_address_whose_save_ended_shows_at_once_whether_the_phone_view_runs() {
+        let windows = Windows::new();
+        let mut st = windows.open();
+        st.save_remote_emails(String::new());
+        at_emails(&mut st);
+        let missing = state(&st);
+        assert_eq!(st.remote.error.as_ref(), Some(&missing));
+
+        typed(&mut st, "me@example.com");
+        let mut disk = SlowDisk::new();
+        press(&mut st, KeyName::Enter, None);
+        assert_eq!((state(&st), help(&st).split('.').next()), (missing.clone(), Some("Saving")));
+        // It ends while a button is held: the control under it stays until the release.
+        let at = place(&mut st, Some(HOSTNAME));
+        button(&mut st, at, true);
+        disk.go(&mut st);
+        windows.used(&st, "me@example.com");
+        assert_eq!(state(&st), missing);
+        button(&mut st, at, false);
+        assert!(state(&st).starts_with("Read-only access"), "{}", state(&st));
+        assert!(help(&st).starts_with("Nobody else"), "{}", help(&st));
+
+        // And the other way round.
+        at_emails(&mut st);
+        typed(&mut st, ",me");
+        let mut disk = SlowDisk::new();
+        press(&mut st, KeyName::Enter, None);
+        disk.go(&mut st);
+        assert_eq!(st.remote.listening(), None);
+        assert_eq!(st.remote.error.as_ref(), Some(&state(&st)));
+    }
+
+    /// The refusal brings in what the other window saved, under an edit made here since.
+    #[test]
+    fn a_refused_address_and_a_later_edit_leave_the_phone_view_running() {
+        let mut windows = Windows::new();
+        let (mut st, mut other) = (windows.open(), windows.open());
+        let before = st.remote.listening().unwrap().to_owned();
+        let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port().to_string();
+        at_emails(&mut st);
+        typed(&mut st, "m");
+        let mut disk = SlowDisk::new();
+        press(&mut st, KeyName::Enter, None);
+        apply(&mut st, PORT, Value::Text(free.clone()));
+        crate::save_queue::set_threaded(false);
+        other.save_remote_emails("other@example.test".into());
+        disk.go(&mut st);
+        assert!(st.info.is_some());
+        windows.used(&st, "other@example.test");
+        assert_eq!(st.remote.listening(), Some(before.as_str()), "the port may still be typed");
+        drop(other);
+        windows.pause(&mut st);
+        windows.used(&st, "other@example.test");
+        assert_eq!(st.remote.listening(), Some(free.as_str()));
+    }
+
+    #[test]
+    fn a_refused_address_keeps_a_closing_window_open_once() {
+        use crate::app::ExitStop;
+
+        // Found by the exit itself, or by the window just before it.
+        let found: [fn(&mut AppState); 2] = [AppState::land_saves, AppState::drain_config];
+        for find in found {
+            let windows = Windows::new();
+            let (mut st, mut other) = (windows.open(), windows.open());
+            at_emails(&mut st);
+            typed(&mut st, "m");
+            let mut disk = SlowDisk::new();
+            press(&mut st, KeyName::Enter, None);
+            crate::save_queue::set_threaded(false);
+            other.save_remote_emails("other@example.test".into());
+            st.dialog = None;
+            st.quit = true;
+            disk.0 = None;
+            find(&mut st);
+            st.land_saves();
+            let Err(ExitStop::Email(why)) = st.exit_saves() else { panic!("the window closed") };
+            assert!(why.contains("other@example.test is still in use. You typed: me@example.com"), "{why}");
+            assert!(st.exit_saves().is_ok(), "closed again");
+        }
+
+        // One that was said while the window was open does not stop it.
+        let windows = Windows::new();
+        let (mut st, mut other) = (windows.open(), windows.open());
+        at_emails(&mut st);
+        typed(&mut st, "m");
+        let mut disk = SlowDisk::new();
+        press(&mut st, KeyName::Enter, None);
+        crate::save_queue::set_threaded(false);
+        other.save_remote_emails("last@example.test".into());
+        disk.go(&mut st);
+        assert!(st.info.is_some());
+        st.quit = true;
+        st.land_saves();
+        assert!(st.exit_saves().is_ok());
     }
 
     /// The disk takes nothing: who could read still can, and nobody else.

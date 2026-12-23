@@ -19,13 +19,13 @@ Keep Switch running and the PC awake while you use it.
    the field, because half of one can be somebody else's. If you leave the field, it stays there
    with "Press Enter to use it."; closing Settings in any way, or quitting, drops it. It reads
    once it is saved. If that fails, or another window saved an address meanwhile, the saved one
-   stays in use and Switch says so, with what you typed. The other fields are used after a short
-   pause.
+   stays in use and Switch says so, with what you typed; if you were quitting, the window stays
+   open for that, and closes when you close it again. The other fields are used after a short pause.
 4. Turn on **Phone view**, open your public HTTPS hostname on the phone, and sign in with Access.
    Turn off **Phone view** to release the port. It is one setting for all Switch windows: one of
-   them serves the phone, with its own tabs, and another takes over when that one closes. When you
-   change the address in another window than that, it ends the phone's connection within about
-   three seconds and lets the new address read about three seconds later. If the phone view stops
+   them serves the phone, with its own tabs, and another takes over when that one closes. An
+   address you change in another window than that is used within about three seconds: the phone's
+   connection ends, and only the new address reads from then on, still with the same tabs. If the phone view stops
    by itself, the switch says why, and Switch starts it again after a few seconds.
 
 The phone shows conversation text, reasoning, tools and their results, and pending cards.

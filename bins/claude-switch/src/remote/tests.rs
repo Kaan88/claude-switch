@@ -634,7 +634,8 @@ fn a_socket_that_cannot_be_registered_ends_the_server_with_the_reason() {
     assert!(service.server.is_none());
 }
 
-/// Whoever another window removed is out as soon as that is read, not once it is confirmed.
+/// Whoever another window removed is out as soon as that is read, and the new address is in. The
+/// other texts may still be typed there: they wait for the next read.
 #[test]
 fn an_address_another_window_removed_reads_no_longer() {
     let (mut app, port, _scratch) = one_window("cs-remote-removed");
@@ -644,28 +645,79 @@ fn an_address_another_window_removed_reads_no_longer() {
         now += CHECK;
         app.remote_tick(now)
     };
+    let over = |app: &AppState| Arc::clone(&app.remote.server.as_ref().unwrap()._over.0);
+    let used = |app: &AppState| {
+        let used = app.remote.requested.as_ref().unwrap();
+        (used.emails.clone(), used.hostname.clone(), used.port.clone())
+    };
+    let (_, host, own) = used(&app);
     other.save_remote_emails("other@example.test".into());
-    let asked = Arc::clone(&app.remote.server.as_ref().unwrap()._over.0);
+    let asked = over(&app);
     assert!(check(&mut app));
-    assert!(app.remote.server.is_none() && asked.load(Ordering::Acquire), "stopped at once");
-    assert!(freed(port));
-    check(&mut app);
+    assert!(asked.load(Ordering::Acquire), "stopped at once");
     assert!(app.remote.server.is_some());
     assert_eq!(app.remote.readers(), ["other@example.test"]);
 
     // Another field alone leaves the server on until it is confirmed.
     other.config.remote.hostname = "half".into();
     other.save_config();
+    let asked = over(&app);
     assert!(check(&mut app));
-    assert!(app.remote.server.is_some());
+    assert!(!asked.load(Ordering::Acquire));
 
-    // The same when a save of something else here brings it in.
+    // The same when a save of something else here brings it in, and with a port that is none.
+    other.config.remote.port = "x".into();
     other.save_remote_emails("third@example.test".into());
     app.config.show_usage = !app.config.show_usage;
     app.save_config();
     app.drain_config();
-    assert_eq!(app.config.remote.emails, "third@example.test");
-    assert!(app.remote.server.is_none());
+    assert!(asked.load(Ordering::Acquire));
+    assert!(app.remote.server.is_some());
+    assert_eq!(used(&app), ("third@example.test".into(), host.clone(), own.clone()));
+    // Those are used once they are confirmed.
+    other.config.remote.port = own.clone();
+    other.config.remote.hostname = "whole.example.test".into();
+    other.save_config();
+    check(&mut app);
+    assert_eq!(used(&app), ("third@example.test".into(), host, own.clone()));
+    check(&mut app);
+    assert_eq!(used(&app), ("third@example.test".into(), "whole.example.test".into(), own));
+
+    // No address at all: nobody reads, also while another field waits.
+    let asked = over(&app);
+    other.config.remote.hostname = "half".into();
+    other.save_remote_emails(String::new());
+    check(&mut app);
+    assert!(asked.load(Ordering::Acquire) && app.remote.server.is_none());
+    assert!(freed(port));
+}
+
+/// The phone goes on showing the tabs of the window that served it, whichever window looks first.
+#[test]
+fn a_changed_address_leaves_the_phone_view_in_its_window() {
+    let (mut first, _, _scratch) = one_window("cs-remote-stays");
+    let mut second = AppState::new(first.source.clone(), None, Default::default());
+    second.configure_remote();
+    let mut now = Instant::now();
+    let mut check = |app: &mut AppState| {
+        now += CHECK;
+        app.remote_tick(now);
+    };
+    for n in 0..6 {
+        let address = format!("reader{n}@example.test");
+        // Changed in either window.
+        let changed = if n % 3 == 2 { &mut first } else { &mut second };
+        changed.save_remote_emails(address.clone());
+        for turn in 0..4 {
+            let (one, two) = if n % 2 == 0 { (&mut first, &mut second) } else { (&mut second, &mut first) };
+            check(one);
+            check(two);
+            assert!(second.remote.server.is_none(), "{n} {turn}: the other window took the port");
+            assert!(first.remote.server.is_some(), "{n} {turn}: {:?}", first.remote.error);
+            assert_eq!(first.remote.readers(), [address.as_str()]);
+        }
+    }
+    first.remote.stop();
 }
 
 #[test]

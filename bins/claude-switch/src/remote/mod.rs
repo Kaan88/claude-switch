@@ -182,7 +182,9 @@ pub(crate) struct Service {
     /// When what was typed in Settings is used.
     typed: Option<Instant>,
     /// The addresses entered in Settings, until their save has ended: they read after it, not before.
-    saving: Option<String>,
+    pub(crate) saving: Option<String>,
+    /// Why they were not saved, when the window was already closing: it stays open to say so.
+    pub(crate) refused_at_exit: Option<String>,
     /// Texts another window saved, which may still be typed there: a later read must find the same.
     unconfirmed: bool,
     /// The next [`CHECK`] or [`CHECK_OFF`].
@@ -299,16 +301,18 @@ impl AppState {
                 crate::dialogs::remote_emails_refused(self, &emails, &saved);
                 let why = refused.map(|why| format!("{why} ")).unwrap_or_default();
                 let used = if saved.is_empty() { "None is" } else { &format!("{saved} is still") };
-                self.error("Your email was not changed", format!("{why}{used} in use. You typed: {emails}"));
+                let text = format!("{why}{used} in use. You typed: {emails}");
+                self.remote.refused_at_exit = self.quit.then(|| text.clone());
+                self.error("Your email was not changed", text);
             }
         } else {
             self.remote.saving = None;
         }
     }
 
-    /// The addresses saved by this window read from now on, and those they replace do not. What is
-    /// still being typed in another field stays out.
-    pub(crate) fn use_saved_remote_emails(&mut self) {
+    /// The saved addresses read from now on, and those they replace do not. The server keeps its port
+    /// meanwhile, and what is still being typed in another field stays out.
+    fn use_saved_remote_emails(&mut self) {
         let saved = &self.saved_config().remote.emails;
         let Some(requested) = self.remote.requested.as_ref().filter(|settings| settings.emails != *saved) else {
             return;
@@ -398,21 +402,33 @@ impl AppState {
         true
     }
 
+    /// A save of the settings has ended; `before` were the ones here.
+    pub(crate) fn remote_saved(&mut self, before: &Remote) {
+        if self.config_damaged {
+            self.configure_remote();
+        } else if self.config.remote != *before {
+            self.remote_adopted(before, Instant::now());
+        } else {
+            self.use_saved_remote_emails();
+        }
+        crate::dialogs::refresh_remote_rows(self);
+    }
+
     /// The settings came from another window; `before` were the ones here.
     ///
-    /// Settings saves every key typed (but the addresses only as a whole), so a text may be half of
-    /// one: it is used once a later read finds it unchanged. Turning Remote on or off counts at once,
-    /// and so does the end of the addresses that read until now.
-    pub(crate) fn remote_adopted(&mut self, before: &Remote, now: Instant) {
+    /// Settings saves every key typed, so a text may be half of one: it is used once a later read
+    /// finds it unchanged. The addresses are only saved whole: they count at once, with the other
+    /// texts as they are in use. So does turning Remote on or off.
+    fn remote_adopted(&mut self, before: &Remote, now: Instant) {
         let settings = self.usable_remote();
-        let requested = self.remote.requested.as_ref();
-        if !settings.enabled || requested == Some(&settings) || settings == (Remote { enabled: true, ..before.clone() })
-        {
+        if !settings.enabled || settings == (Remote { enabled: true, ..before.clone() }) {
+            self.configure_remote();
+            return;
+        }
+        self.use_saved_remote_emails();
+        if self.remote.requested.as_ref() == Some(&settings) {
             self.configure_remote();
         } else {
-            if requested.is_some_and(|requested| requested.emails != settings.emails) {
-                self.remote.stop();
-            }
             self.remote.unconfirmed = true;
             self.remote.check = Some(now + CHECK);
         }
