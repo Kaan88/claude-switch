@@ -180,29 +180,43 @@ fn left_over(roots: &crate::Roots, name: &str, generation: Option<u8>, from: usi
 
 /// How many pieces the current value has, and their generation.
 fn read_count(roots: &crate::Roots, name: &str) -> io::Result<(usize, Option<u8>)> {
-    let Some(text) = entry::read(roots, &count(name))? else { return Ok((0, None)) };
+    Ok(entry::read(roots, &count(name))?.map_or((0, None), |text| counted(&text)))
+}
+
+fn counted(text: &str) -> (usize, Option<u8>) {
     let text = text.trim();
     let (n, generation) = match text.split_once('@') {
         Some((n, g)) => (n, g.parse::<u8>().ok().filter(|g| *g <= 1)),
         None => (text, None),
     };
-    Ok((n.parse::<usize>().unwrap_or(0).min(MAX_PIECES), generation))
+    (n.parse::<usize>().unwrap_or(0).min(MAX_PIECES), generation)
 }
+
+/// How long a long value whose pieces do not fit its count is looked at again: another process is
+/// saving a new one just then, or Credential Manager still shows a part as it was (see `entry`).
+const COMES_WHOLE: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// A long value saved with [`save_long`]; `None` when there is none or a piece is missing.
 pub fn read_long(roots: &crate::Roots, name: &str) -> io::Result<Option<String>> {
-    let (n, generation) = read_count(roots, name)?;
-    if n == 0 {
-        return Ok(None);
-    }
-    let mut out = String::new();
-    for i in 0..n {
-        match entry::read(roots, &piece(name, generation, i))? {
-            Some(p) => out.push_str(&p),
-            None => return Ok(None),
+    let until = std::time::Instant::now() + COMES_WHOLE;
+    loop {
+        let Some(count) = entry::read_dated(roots, &count(name))? else { return Ok(None) };
+        let (n, generation) = counted(&count.value);
+        if n == 0 {
+            return Ok(None);
         }
+        let mut whole = Some(String::new());
+        for i in 0..n {
+            // The count is written last: a piece dated after it is a later value's.
+            let piece = entry::read_dated(roots, &piece(name, generation, i))?
+                .filter(|piece| piece.written.zip(count.written).is_none_or(|(piece, count)| piece <= count));
+            whole = whole.zip(piece).map(|(whole, piece)| whole + &piece.value);
+        }
+        if whole.is_some() || std::time::Instant::now() >= until {
+            return Ok(whole);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
     }
-    Ok(Some(out))
 }
 
 /// Removes a long value and its pieces; nothing to remove is not an error.
@@ -388,15 +402,23 @@ mod imp {
         }
     }
 
-    pub fn read(_roots: &crate::Roots, target: &str) -> io::Result<Option<String>> {
+    pub fn read(_roots: &crate::Roots, target: &str) -> io::Result<Option<super::entry::Shown>> {
         credential(&wide(target), |cred| {
+            let date = cred.LastWritten;
+            let written = Some((u64::from(date.dwHighDateTime) << 32) | u64::from(date.dwLowDateTime));
             if cred.CredentialBlobSize == 0 {
-                return String::new();
+                return super::entry::Shown { value: String::new(), written };
             }
             // SAFETY: CredReadW returned this blob and its size; it lives for the callback.
             let bytes = unsafe { std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize) };
-            String::from_utf8_lossy(bytes).into_owned()
+            super::entry::Shown { value: String::from_utf8_lossy(bytes).into_owned(), written }
         })
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// The next removals delete the entry and then say it is still there.
+        pub(super) static FAIL_REMOVAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     pub fn remove(_roots: &crate::Roots, target: &str) -> io::Result<()> {
@@ -406,6 +428,10 @@ mod imp {
             if CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) == 0 && GetLastError() != ERROR_NOT_FOUND {
                 return Err(io::Error::last_os_error());
             }
+        }
+        #[cfg(test)]
+        if FAIL_REMOVAL.with(std::cell::Cell::get) {
+            return confirm_removal(|| Ok(true), std::time::Duration::ZERO);
         }
         // The same target and generic type identify one credential. Confirm absence before
         // clearing the caller's pending removal, without reading the credential blob.
@@ -455,6 +481,13 @@ pub mod testing {
     #[must_use]
     pub struct Unreliable(String);
 
+    impl Unreliable {
+        /// How often the entry was read wrongly: whether a test met what it is about.
+        pub fn reads(&self) -> usize {
+            fixture::reads(&self.0)
+        }
+    }
+
     impl Drop for Unreliable {
         fn drop(&mut self) {
             fixture::end(&self.0);
@@ -480,12 +513,21 @@ pub mod testing {
             name
         }
 
-        /// `stale`: the store goes on showing the present record for a moment after another was
-        /// saved, as Credential Manager does. Else every read of it fails. Holds for this guard's
-        /// name alone, also for reads by other threads.
+        /// `stale`: the store goes on showing the present record after another was saved, as
+        /// Credential Manager does for a moment. Else every read of it fails. Holds for this
+        /// guard's name alone, also for reads by other threads.
         pub fn unreliable_reads(&self, short: &str, stale: bool) -> Unreliable {
+            self.shown_wrongly(short, stale.then(|| self.read(short).unwrap().unwrap()))
+        }
+
+        /// The store shows `value`, as one written before anything the test saved.
+        pub fn shows(&self, short: &str, value: &str) -> Unreliable {
+            self.shown_wrongly(short, Some(value.to_owned()))
+        }
+
+        fn shown_wrongly(&self, short: &str, value: Option<String>) -> Unreliable {
             let target = super::target(&self.endpoint(short));
-            fixture::begin(&target, stale.then(|| self.read(short).unwrap().unwrap()));
+            fixture::begin(&target, value);
             Unreliable(target)
         }
 
@@ -675,6 +717,20 @@ mod tests {
             let _writing = super::writing(&roots);
             super::entry::save(&roots, target, value).unwrap();
         };
+        // The store itself no longer has it, whatever this process remembers. Credential Manager
+        // may show it once more for a moment.
+        let gone = |target: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                if super::entry::shown(&roots, target).unwrap().is_none() {
+                    return true;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
         let long: String = (0..5000).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
         super::save_long(&roots, &name, &long).unwrap();
         assert_eq!(super::read_long(&roots, &name).unwrap().as_deref(), Some(long.as_str()));
@@ -682,7 +738,7 @@ mod tests {
         assert_eq!(super::read_long(&roots, &name).unwrap().as_deref(), Some("short"));
         for g in [None, Some(0), Some(1)] {
             for i in 1..4 {
-                assert_eq!(super::entry::read(&roots, &super::piece(&name, g, i)).unwrap(), None, "the old pieces go");
+                assert!(gone(&super::piece(&name, g, i)), "the old pieces go");
             }
         }
         // A value kept before generations is still read, and replaced by a generation.
@@ -692,13 +748,13 @@ mod tests {
         assert_eq!(super::read_long(&roots, &name).unwrap().as_deref(), Some("legacy"));
         super::save_long(&roots, &name, "new").unwrap();
         assert_eq!(super::read_long(&roots, &name).unwrap().as_deref(), Some("new"));
-        assert_eq!(super::entry::read(&roots, &super::piece(&name, None, 0)).unwrap(), None);
+        assert!(gone(&super::piece(&name, None, 0)));
         // A save that stopped after its pieces but before the count leaves the old value whole.
         plant(&super::piece(&name, Some(0), 0), "half");
         assert_eq!(super::read_long(&roots, &name).unwrap().as_deref(), Some("new"));
         super::remove_long(&roots, &name).unwrap();
         assert_eq!(super::read_long(&roots, &name).unwrap(), None);
-        assert_eq!(super::entry::read(&roots, &super::piece(&name, Some(0), 0)).unwrap(), None);
+        assert!(gone(&super::piece(&name, Some(0), 0)));
         assert!(super::save_long(&roots, &name, "é").is_err());
         // A removal that stopped after the count and the last piece is finished by the next one.
         for _ in 0..2 {
@@ -711,11 +767,101 @@ mod tests {
             }
             super::remove_long(&roots, &name).unwrap();
             for i in 0..n {
-                assert_eq!(super::entry::read(&roots, &super::piece(&name, g, i)).unwrap(), None, "piece {i}");
+                assert!(gone(&super::piece(&name, g, i)), "piece {i}");
             }
             // The next save is of the other generation.
             plant(&super::count(&name), "0@1");
         }
+    }
+
+    /// Two windows renew one ChatGPT sign-in, one after the other and both at once: each always
+    /// reads one of the saved values whole, and soon the last one, also from the other process.
+    /// (Its count alternates between two values, so the other's is one this process had itself.)
+    /// The test starts itself again as the second process.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn two_processes_renewing_one_sign_in_keep_one_whole() {
+        use std::io::{BufRead as _, Write as _};
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+        const SHARED: [&str; 3] = ["CS_TEST_SIGN_IN_HOME", "CS_TEST_SIGN_IN_APPDATA", "CS_TEST_SIGN_IN_NAME"];
+
+        let sign_in = |tag: &str| format!("{tag:>8}").repeat(600);
+        // The sign-in's tag; anything else than one value whole fails.
+        let whole = |roots: &crate::Roots, name: &str| {
+            let value = super::read_long(roots, name).unwrap().expect("the sign-in is lost");
+            let tag = value[..8].trim().to_owned();
+            assert!(value == sign_in(&tag), "the sign-in is mixed, beginning with {tag}");
+            tag
+        };
+        let whole_for_a_while = |roots: &crate::Roots, name: &str| {
+            let until = Instant::now() + Duration::from_millis(400);
+            while Instant::now() < until {
+                whole(roots, name);
+            }
+        };
+
+        if let [Some(home), Some(appdata), Some(name)] = SHARED.map(std::env::var_os) {
+            let roots = crate::Roots { home: home.into(), appdata: appdata.into() };
+            let name = name.into_string().unwrap();
+            println!("\nREADY");
+            for ask in std::io::stdin().lines().map(Result::unwrap) {
+                if ask != "which" {
+                    super::save_long(&roots, &name, &sign_in(&ask)).unwrap();
+                    whole_for_a_while(&roots, &name);
+                }
+                println!("\nHAS {}", whole(&roots, &name));
+            }
+            return;
+        }
+        let t = crate::util::testing::TempDir::new("native-sign-in-processes");
+        let roots = t.roots();
+        let keys = super::testing::Keys::new(&roots);
+        let name = keys.endpoint("sign-in");
+        let mut other = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "secret::tests::two_processes_renewing_one_sign_in_keep_one_whole", "--nocapture"])
+            .envs(SHARED.iter().zip([roots.home.as_os_str(), roots.appdata.as_os_str(), name.as_ref()]))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut asks = other.stdin.take().unwrap();
+        let mut said = std::io::BufReader::new(other.stdout.take().unwrap()).lines().map(Result::unwrap);
+        assert!(said.any(|line| line == "READY"), "the other process started");
+
+        let mut ask = |what: &str| {
+            writeln!(asks, "{what}").unwrap();
+        };
+        let mut has = || said.find_map(|line| line.strip_prefix("HAS ").map(str::to_owned)).expect("it answers");
+
+        for round in 0..3 {
+            let (ours, theirs) = (format!("a{round}"), format!("b{round}"));
+            keys.save_long("sign-in", &sign_in(&ours)).unwrap();
+            assert_eq!(whole(&roots, &name), ours);
+            ask(&theirs);
+            assert_eq!(has(), theirs);
+            // Seen at once, not only when this process's own save is long past.
+            let until = Instant::now() + Duration::from_millis(500);
+            while whole(&roots, &name) != theirs {
+                assert!(Instant::now() < until, "the other process's sign-in is the newer one");
+            }
+        }
+        for round in 0..6 {
+            ask(&format!("d{round}"));
+            keys.save_long("sign-in", &sign_in(&format!("c{round}"))).unwrap();
+            whole_for_a_while(&roots, &name);
+            has();
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                ask("which");
+                if has() == whole(&roots, &name) {
+                    break;
+                }
+                assert!(Instant::now() < until, "both have the same sign-in in the end");
+            }
+        }
+        drop(asks);
+        assert!(other.wait().unwrap().success());
     }
 
     #[test]

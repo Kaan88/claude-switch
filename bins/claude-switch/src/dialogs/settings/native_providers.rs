@@ -76,6 +76,32 @@ impl Default for New {
     }
 }
 
+impl New {
+    pub(super) fn has_key(&self) -> bool {
+        !self.key.trim().is_empty()
+    }
+}
+
+/// Puts a provider that could not be added back into the form, with its key. A key typed there
+/// since stays instead.
+pub(super) fn type_again(st: &mut AppState, endpoint: Endpoint, key: String) {
+    let Some((provider, preset)) = endpoint.provider.and_then(|p| providers::find(&p.id).map(|preset| (p, preset)))
+    else {
+        return;
+    };
+    if st.native_page.new.has_key() {
+        return;
+    }
+    st.native_page.new_name = endpoint.name;
+    st.native_page.new = New {
+        text: preset.name.clone(),
+        pick: Pick::Preset(&preset.id),
+        values: provider.values.into_iter().collect(),
+        key,
+        deployments: provider.typed.join(", "),
+    };
+}
+
 /// Marks this page's list and read-only rows on the settings form (kept by id).
 pub(super) fn mark(form: &mut Form) {
     let names = [OWN, CHATGPT].into_iter().chain(providers::all().iter().map(|p| p.name.as_str()));
@@ -176,7 +202,7 @@ pub(super) fn add_rows(st: &AppState) -> Vec<Row> {
 
 /// A name no endpoint has: the provider's, else with a number.
 fn free_name(st: &AppState, name: &str) -> String {
-    let taken = |n: &str| st.config.native_agent.endpoints.iter().any(|e| e.name == n);
+    let taken = |n: &str| st.config.native_agent.endpoints.iter().any(|e| super::native_page::same_name(&e.name, n));
     std::iter::once(name.to_owned()).chain((2..).map(|n| format!("{name} {n}"))).find(|n| !taken(n)).unwrap_or_default()
 }
 
@@ -560,6 +586,53 @@ mod tests {
         assert_eq!(names, ["Mine", "Groq"]);
         let row = native_page::rows(&st).into_iter().find(|r| r.id() == Some(id(0, ADDRESS))).unwrap();
         assert!(matches!(row, Row::Text { value, .. } if value == e.base_url), "the host stays in sight");
+    }
+
+    /// The settings cannot be written, so neither the provider nor its key is kept: the form has
+    /// both again, and a close says so.
+    #[test]
+    fn a_provider_the_settings_do_not_take_is_in_the_form_again_with_its_key() {
+        let scratch = crate::testing::Scratch::created("cs-provider-refused");
+        let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        let mut st = demo();
+        st.source = Source::Real(roots.clone());
+        // A file where the settings' folder should be.
+        let folder = roots.config_file().parent().unwrap().to_owned();
+        std::fs::create_dir_all(folder.parent().unwrap()).unwrap();
+        std::fs::write(&folder, "").unwrap();
+        text(&mut st, PICK, "Azure AI Foundry");
+        text(&mut st, NEW_FIELD, "https://r.services.ai.azure.com");
+        text(&mut st, NEW_DEPLOYMENTS, "mine, gpt-5");
+        text(&mut st, NEW_KEY, "sk-typed-secret");
+        let name = shown(&st, NEW_NAME);
+        apply(&mut st, ADD, None);
+        // As the close does.
+        st.drain_config();
+        let why = native_page::key_jobs::finish(&mut st).unwrap_err();
+        assert!(why.contains("could not be added") && why.contains("close again") && !why.contains("sk-"), "{why}");
+        assert!(st.config.native_agent.endpoints.is_empty());
+        assert_eq!(st.native_page.new.key, "sk-typed-secret");
+        assert_eq!(shown(&st, NEW_NAME), name);
+        assert_eq!(shown(&st, NEW_FIELD), "https://r.services.ai.azure.com");
+        assert_eq!(shown(&st, NEW_DEPLOYMENTS), "mine, gpt-5");
+        native_page::key_jobs::finish(&mut st).expect("the second close exits");
+    }
+
+    /// Windows keeps one key for names that differ only by case.
+    #[test]
+    fn a_name_that_differs_only_by_case_is_taken() {
+        let mut st = demo();
+        for name in ["Gateway", "gateway", "GATEWAY"] {
+            text(&mut st, NEW_NAME, name);
+            text(&mut st, NEW_URL, "http://gw");
+            apply(&mut st, ADD, None);
+        }
+        assert_eq!(st.config.native_agent.endpoints.len(), 1);
+        assert!(st.info.is_some(), "and says so");
+        text(&mut st, NEW_NAME, "GROQ");
+        apply(&mut st, ADD, None);
+        text(&mut st, PICK, "Groq");
+        assert_eq!(shown(&st, NEW_NAME), "Groq 2", "nor is it proposed");
     }
 
     #[test]

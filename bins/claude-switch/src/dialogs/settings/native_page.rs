@@ -220,6 +220,11 @@ impl Read {
         }
     }
 
+    /// A typed key has not reached the store yet.
+    pub(crate) fn saves_key(&self) -> bool {
+        self.credentials.saves()
+    }
+
     pub(crate) fn key_is_changing(&self, name: &str) -> bool {
         self.credentials.changing(name)
     }
@@ -640,7 +645,7 @@ fn add_search(st: &mut AppState) {
         Some("Give it a name.")
     } else if kind == SearchKind::SearXng && url.is_empty() {
         Some("A SearXNG provider needs its address.")
-    } else if list.iter().any(|p| p.name == name) {
+    } else if list.iter().any(|p| same_name(&p.name, &name)) {
         Some("A search provider has that name already.")
     } else if list.len() >= SHOWN_SEARCH {
         Some("Sixteen search providers is the most.")
@@ -1433,12 +1438,18 @@ pub(super) fn open_page(st: &mut AppState, url: &str) {
     }
 }
 
+/// Credential Manager keeps one entry for names that differ only by case: their keys would
+/// overwrite each other. The same on every system, since the settings may move to another.
+pub(super) fn same_name(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
 /// Why a new endpoint cannot be called `name`, if it cannot.
 pub(super) fn name_problem(st: &AppState, name: &str) -> Option<&'static str> {
     let endpoints = &st.config.native_agent.endpoints;
     if name.is_empty() {
         Some("Give it a name.")
-    } else if endpoints.iter().any(|e| e.name == name) {
+    } else if endpoints.iter().any(|e| same_name(&e.name, name)) {
         Some("An endpoint has that name already.")
     } else if endpoints.len() >= SHOWN_ENDPOINTS {
         Some("Sixteen endpoints is the most.")
@@ -2245,6 +2256,9 @@ mod tests {
         add(&mut st, "Brave", 2, "");
         let agent = &st.config.native_agent;
         assert_eq!(agent.search.len(), 2, "names are unique");
+        add(&mut st, "BRAVE", 2, "");
+        let agent = &st.config.native_agent;
+        assert_eq!(agent.search.len(), 2, "also by case: Windows keeps one key for both");
         assert_eq!(agent.search[1].kind, SearchKind::Brave);
         assert_eq!(agent.search_provider().unwrap().name, "Home", "the first until one is chosen");
         let rows = rows(&st);

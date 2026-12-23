@@ -728,7 +728,7 @@ fn check_handover(case: &str, send_now: bool) {
         }
         // The new key is saved without a second Settings notification, and the store goes on
         // showing the old one for a moment, as Credential Manager does.
-        let _shows_old = f.keys.unreliable_reads("Keys fixture A", true);
+        let shows_old = f.keys.unreliable_reads("Keys fixture A", true);
         f.keys.save_at("Keys fixture A", Some(&f.origin_a), KA2).unwrap();
         if send_now {
             f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().send_held_now(pending[0].id.clone());
@@ -747,6 +747,7 @@ fn check_handover(case: &str, send_now: bool) {
             "a request after the refusal did not carry the new key:{}",
             told(&f.a, &["Fresh prompt", "continue-fixture"])
         );
+        assert!(shows_old.reads() > 0, "the store was not read while it showed the old key");
     }
 }
 
@@ -2904,11 +2905,12 @@ fn saved_replacement(stale: bool) {
     assert!(f.a.model_requests().iter().all(|r| r.header("x-api-key") == Some(KA)));
     let changed = f.st.native_session(id).unwrap().key_change_flag();
     assert!(!changed.load(std::sync::atomic::Ordering::Acquire));
+    let old = f.keys.read("Keys fixture A").unwrap().unwrap();
     let unreliable = f.keys.unreliable_reads("Keys fixture A", stale);
     crate::dialogs::NativeRead::save_test_key(&mut f.st, &f.a_name, KA2);
-    if !stale {
-        drop(unreliable);
-    }
+    // Where no read worked during the save, the store shows the old key after it all the same.
+    let shows_old = if stale { unreliable } else { f.keys.shows("Keys fixture A", &old) };
+    let before = shows_old.reads();
     assert!(
         f.st.info.is_none() && f.st.toasts.current().any(|(_, t)| t == "The key is saved."),
         "Settings did not report a successful save"
@@ -2918,6 +2920,7 @@ fn saved_replacement(stale: bool) {
     f.turn_ends(id);
     assert_eq!(f.asked(), 3);
     assert!(f.a.model_requests()[2].header("x-api-key") == Some(KA2), "{}", told(&f.a, &[]));
+    assert!(shows_old.reads() > before, "the store was not read while it showed the old key");
 }
 
 #[test]
@@ -2927,9 +2930,11 @@ fn saved_replacement_for_search_is_unbound_and_leaves_the_endpoint_alone() {
     let name = f.keys.endpoint(short);
     f.keys.save(short, KA).unwrap();
     let changed = f.st.native_session(f.id).unwrap().key_change_flag();
-    let _shows_old = f.keys.unreliable_reads(short, true);
+    let shows_old = f.keys.unreliable_reads(short, true);
     crate::dialogs::NativeRead::save_test_key(&mut f.st, &name, KA2);
+    let before = shows_old.reads();
     assert!(secret::read_unbound(&f.roots, &name).unwrap().as_deref() == Some(KA2));
+    assert!(shows_old.reads() > before);
     assert!(f.st.info.is_none() && f.st.toasts.current().any(|(_, t)| t == "The key is saved."));
     assert!(!changed.load(std::sync::atomic::Ordering::Acquire));
 }
