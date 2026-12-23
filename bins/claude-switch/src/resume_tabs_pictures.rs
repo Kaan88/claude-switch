@@ -94,7 +94,7 @@ pub(super) fn resolve(prompt: &mut PromptText, items: &Value, files: &Files) {
 /// Whether `text` names a picture [`restore`] left out.
 pub(super) fn missing(text: &str, files: &Files) -> bool {
     let mut missing = false;
-    let _ = check(text, |hash, _, _| {
+    let _ = check(text, |hash, _| {
         missing |= !files.contains_key(hash);
         Ok(0)
     });
@@ -103,7 +103,7 @@ pub(super) fn missing(text: &str, files: &Files) -> bool {
 
 // Both directions charge every reference, even if multiple tabs share a file.
 // Finish validation before creating files or replacing the previous snapshot.
-fn check(text: &str, mut size: impl FnMut(&str, &str, usize) -> io::Result<usize>) -> io::Result<()> {
+fn check(text: &str, mut size: impl FnMut(&str, &str) -> io::Result<usize>) -> io::Result<()> {
     if !text.contains("\"pictureSha256\"") {
         return Ok(());
     }
@@ -114,7 +114,7 @@ fn check(text: &str, mut size: impl FnMut(&str, &str, usize) -> io::Result<usize
         let Some(hash) = item.get("pictureSha256") else { return Ok(()) };
         let hash = hash.as_str().filter(|s| valid(s)).ok_or_else(bad)?;
         let mime = item["mime"].as_str().filter(|s| s.starts_with("image/") && s.len() <= 128).ok_or_else(bad)?;
-        let len = size(hash, mime, room.min(MAX_FILE))?;
+        let len = size(hash, mime)?;
         if len > MAX_FILE {
             return Err(bad());
         }
@@ -127,7 +127,7 @@ fn check(text: &str, mut size: impl FnMut(&str, &str, usize) -> io::Result<usize
 
 pub(super) fn stage(file: &Path, text: &str, files: &Files) -> Result<BTreeSet<String>, Refusal> {
     let mut keep = BTreeSet::new();
-    check(text, |hash, _, _| {
+    check(text, |hash, _| {
         let bytes =
             files.get(hash).and_then(Picture::bytes).ok_or_else(|| io::Error::other("Missing saved picture"))?;
         keep.insert(hash.to_owned());
@@ -152,7 +152,7 @@ pub(super) fn stage(file: &Path, text: &str, files: &Files) -> Result<BTreeSet<S
 /// would be removed.
 pub(super) fn restore(file: &Path, text: &str) -> io::Result<Files> {
     let mut files = Files::new();
-    check(text, |hash, mime, limit| {
+    check(text, |hash, mime| {
         if let Some(pic) = files.get(hash) {
             return Ok(pic.bytes().unwrap().len());
         }
@@ -163,7 +163,7 @@ pub(super) fn restore(file: &Path, text: &str) -> io::Result<Files> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
             Err(e) => return Err(io::Error::other(e)),
         }
-        let bytes = read_bounded(&p, limit).map_err(io::Error::other)?;
+        let bytes = read_bounded(&p, MAX_FILE).map_err(io::Error::other)?;
         let len = bytes.len();
         let pic = Picture::inline(mime, bytes);
         if key(&pic) != hash {
@@ -274,6 +274,27 @@ mod tests {
         let (saved, images) = disk::load(&other).unwrap();
         assert_eq!(saved, text);
         assert!(!missing(&saved, &images));
+    }
+
+    #[test]
+    fn a_damaged_picture_larger_than_the_room_left_is_left_out_and_the_rest_loads() {
+        let dir = crate::testing::Scratch::created("oc-picture-room");
+        let file = dir.join("tabs.json");
+        let large = Picture::inline("image/png", vec![42; 20 * 1024 * 1024]);
+        let damaged = Picture::inline("image/png", vec![7]);
+        for pic in [&large, &damaged] {
+            fs::write(path(&file, &key(pic)), pic.bytes().unwrap()).unwrap();
+        }
+        // 51 of 20 MiB leave 4 MiB of the total.
+        let mut pictures = vec![large.clone(); 51];
+        pictures.push(damaged.clone());
+        let mut files = Files::new();
+        let text = json!([{"kind": "native", "draftFiles": references(&pictures, &mut files)}]).to_string();
+        assert_eq!(restore(&file, &text).unwrap(), files);
+        fs::write(path(&file, &key(&damaged)), vec![0; 6 * 1024 * 1024]).unwrap();
+        let restored = restore(&file, &text).unwrap();
+        assert_eq!(restored.keys().collect::<Vec<_>>(), [&key(&large)]);
+        assert!(missing(&text, &restored));
     }
 
     #[test]

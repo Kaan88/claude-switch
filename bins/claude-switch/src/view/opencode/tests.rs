@@ -342,6 +342,30 @@ fn undo_return_removes_only_its_pictures_and_redo_restores_them() {
 }
 
 #[test]
+fn undo_return_removes_the_chip_of_its_missing_picture_and_redo_restores_it() {
+    use crate::opencode_chat::types::PromptText;
+    for pictures in [vec![], vec![sample_picture()]] {
+        let port = FakePort::new();
+        port.push_status(ready_status());
+        let mut pane = OpenCodePane::new(Box::new(port), PathBuf::from("/repo"), "another draft".into());
+        let now = Instant::now();
+        draw_frame(&mut pane, &dark_pal(), 900., 700., 1., now);
+        let original = pane.composer.prompt();
+        let returned =
+            PromptText { full: "caption".into(), pictures: pictures.into(), unavailable: true, ..Default::default() };
+        pane.composer.put_back(&returned);
+        let both = pane.composer.prompt();
+        assert!(both.unavailable && pane.composer.picture_issue().is_some());
+        let ctrl = Mods { ctrl: true, ..Default::default() };
+        pane.key(Some(&KeyName::Char('z')), ctrl, None, false, now);
+        assert_eq!(pane.composer.prompt(), original);
+        assert_eq!(pane.composer.picture_issue(), None, "the draft can be sent again");
+        pane.key(Some(&KeyName::Char('y')), ctrl, None, false, now);
+        assert_eq!(pane.composer.prompt(), both);
+    }
+}
+
+#[test]
 fn visible_thumbnail_retries_a_full_preview_queue() {
     let mut model = crate::view::model::Model::in_memory();
     let id = ItemId { offset: 10, block: 0 };

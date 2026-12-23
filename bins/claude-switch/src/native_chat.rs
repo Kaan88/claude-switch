@@ -601,9 +601,12 @@ struct Inner {
     session: Arc<Session>,
     model_lookup: Option<ModelLookup>,
     picture_wait: Option<mdshared_app::job::Job<()>>,
-    /// Messages with pictures that wait for the model's capability, each with the undo the user
-    /// confirmed for it: checked again when the message is delivered.
+    /// Messages with pictures that wait for the model's capability, and what was sent after them,
+    /// in order. Each with the undo the user confirmed for it: checked again when the message is
+    /// delivered.
     waiting_for_pictures: Vec<(String, Option<RevertInfo>)>,
+    /// The messages the notice of a missing picture speaks of.
+    refused_without_picture: Vec<String>,
     status: Status,
     status_changed: bool,
     notices_changed: bool,
@@ -929,6 +932,7 @@ impl NativePort {
             model_lookup: None,
             picture_wait: None,
             waiting_for_pictures: Vec::new(),
+            refused_without_picture: Vec::new(),
             status,
             status_changed: true,
             notices_changed: false,
@@ -1055,13 +1059,15 @@ impl Port for NativePort {
     }
 
     fn native_is_held(&self, id: &str) -> bool {
+        // One refused for its pictures never left either: it goes along to another model, and is
+        // held there.
         self.inner
             .lock()
             .unwrap()
             .status
             .outgoing
             .iter()
-            .any(|o| o.id == id && matches!(o.state, SendState::Held | SendState::Draft))
+            .any(|o| o.id == id && matches!(o.state, SendState::Held | SendState::Draft | SendState::Failed(_)))
     }
 }
 
@@ -1132,6 +1138,9 @@ impl Inner {
     fn send_text(&mut self, id: String, text: PromptText, expected: Option<&RevertInfo>) -> bool {
         if text.unavailable {
             self.picture_unsent(&id, text, crate::opencode_chat::types::PICTURE_GONE);
+            if !self.refused_without_picture.contains(&id) {
+                self.refused_without_picture.push(id);
+            }
             return true;
         }
         self.meter.limit.lock().unwrap().clear();
@@ -1152,6 +1161,14 @@ impl Inner {
             }
             return true;
         }
+        // It goes after the picture message that waits, never before it.
+        if !self.waiting_for_pictures.is_empty() {
+            if !self.waiting_for_pictures.iter().any(|(waiting, _)| *waiting == id) {
+                self.set_outgoing(&id, text, SendState::Held);
+                self.waiting_for_pictures.push((id, expected.cloned()));
+            }
+            return true;
+        }
         self.deliver(id, text, expected)
     }
 
@@ -1161,9 +1178,6 @@ impl Inner {
         use claude_switch_agent::session::ActionError;
 
         if !text.pictures.is_empty() {
-            if self.waiting_for_pictures.iter().any(|(waiting, _)| waiting == &id) {
-                return true;
-            }
             match self.picture_support() {
                 Some(true) => {}
                 Some(false) => {
@@ -1277,10 +1291,16 @@ impl Inner {
     }
 
     fn finish_picture_wait(&mut self) {
-        if self.waiting_for_pictures.is_empty() {
+        if self.waiting_for_pictures.is_empty() && self.picture_wait.is_none() {
             return;
         }
-        if self.model_lookup.is_some()
+        // None is left once the message with the picture was taken back.
+        let pictures = self
+            .waiting_for_pictures
+            .iter()
+            .any(|(id, _)| self.status.outgoing.iter().any(|o| o.id == *id && !o.text.pictures.is_empty()));
+        if pictures
+            && self.model_lookup.is_some()
             && self.picture_wait.as_ref().and_then(mdshared_app::job::Job::finished).is_none()
         {
             return;
@@ -1298,11 +1318,11 @@ impl Inner {
             }
             let Some(outgoing) = self.status.outgoing.iter().find(|o| o.id == id).cloned() else { continue };
             match self.picture_support() {
-                Some(true) => {
+                support if support == Some(true) || outgoing.text.pictures.is_empty() => {
                     self.send_text(id, outgoing.text, expected.as_ref());
                 }
                 Some(false) => self.picture_unsent(&id, outgoing.text, PICTURES_UNSUPPORTED),
-                None => self.picture_unsent(&id, outgoing.text, PICTURES_UNKNOWN),
+                _ => self.picture_unsent(&id, outgoing.text, PICTURES_UNKNOWN),
             }
         }
     }
@@ -2984,7 +3004,11 @@ impl Inner {
             || self.session.is_suspended();
         self.advance_limit(idle && !suspended);
         self.advance_goal(
-            !suspended && own_idle && self.status.run == RunState::Idle && self.status.native_limit.is_none(),
+            !suspended
+                && own_idle
+                && self.status.run == RunState::Idle
+                && self.status.native_limit.is_none()
+                && self.waiting_for_pictures.is_empty(),
         );
         if !self.meter.prompt_suggestions.load(std::sync::atomic::Ordering::Relaxed) {
             self.meter.suggest_waits.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -3029,9 +3053,11 @@ impl Inner {
             self.status_changed = true;
         }
         // The message these speak of was sent or taken back.
+        let outgoing = &self.status.outgoing;
+        self.refused_without_picture.retain(|id| outgoing.iter().any(|o| o.id == *id));
         let settled = match self.status.notice.as_deref() {
             Some(TARGET_CHANGED | HANDOVER_HELD) => !self.status.outgoing.iter().any(|o| o.state == SendState::Held),
-            Some(crate::opencode_chat::types::PICTURE_GONE) => !self.status.outgoing.iter().any(|o| o.text.unavailable),
+            Some(crate::opencode_chat::types::PICTURE_GONE) => self.refused_without_picture.is_empty(),
             _ => false,
         };
         if settled {

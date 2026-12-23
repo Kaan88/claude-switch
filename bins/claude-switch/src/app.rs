@@ -38,6 +38,13 @@ pub(crate) enum PressOwner {
     Session(Option<u64>),
 }
 
+impl PressOwner {
+    /// Whether the press is on what tab `id` shows (`None` for Sessions and Workers).
+    pub(crate) fn in_tab(&self, id: Option<u64>) -> bool {
+        matches!(self, Self::Chat(tab) | Self::OpenCode(tab) | Self::Terminal(tab) | Self::Session(tab) if *tab == id)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Mouse {
     size: (f32, f32),
@@ -981,12 +988,8 @@ impl AppState {
         self.pressed = None;
         self.field_mouse.cancel();
         self.folder_scroll_cancel();
-        self.list_bar.cancel();
         self.tabs.drag = None;
         self.opencode_chat_press_lost();
-        if self.splitter.release() {
-            self.save_window();
-        }
         self.session_pointer_lost();
         if let Some(p) = &mut self.palette {
             p.cancel();

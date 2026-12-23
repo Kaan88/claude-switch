@@ -434,7 +434,7 @@ impl Composer {
             if !self.insert_snapshot(&display, returned) {
                 return false;
             }
-            if !text.pictures.is_empty()
+            if (text.unavailable || !text.pictures.is_empty())
                 && let Some(step) = self.editor.undo_head().and_then(|id| self.cards.history.get_mut(&id))
             {
                 group = Some(Arc::new(()));
@@ -442,7 +442,9 @@ impl Composer {
             }
         }
         if text.unavailable {
-            self.pictures.push(super::pictures::Chip::unavailable());
+            let mut chip = super::pictures::Chip::unavailable();
+            chip.returned = group.clone();
+            self.pictures.push(chip);
             self.cards.invalidate();
             self.last_page();
         }

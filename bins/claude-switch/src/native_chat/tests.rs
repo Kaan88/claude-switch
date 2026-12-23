@@ -261,35 +261,43 @@ fn a_held_message_whose_picture_is_gone_is_not_sent_and_comes_back_whole() {
         unavailable: true,
         ..Default::default()
     };
-    let saved = [("some", text(vec![kept])), ("all", text(vec![]))].map(|(id, text)| Unsent {
-        id: id.into(),
-        text,
-        cancelling: false,
-    });
-    assert!(pane.port.send(Command::Adopt { operation: 1, unsent: saved.to_vec() }));
-    for Unsent { id, text, .. } in saved {
+    let unsent = |id: &str, text| Unsent { id: id.into(), text, cancelling: false };
+    let saved = [unsent("some", text(vec![kept])), unsent("all", text(vec![]))];
+    // Never sent, so the notice does not speak of it.
+    let untouched = unsent("untouched", text(vec![]));
+    let adopted = saved.iter().cloned().chain([untouched]).collect();
+    assert!(pane.port.send(Command::Adopt { operation: 1, unsent: adopted }));
+    for Unsent { id, text, .. } in &saved {
         for command in [Command::SendNow { id: id.clone() }, Command::Resend { operation: 2, id: id.clone() }] {
             assert!(pane.port.send(command));
             pane.drain();
-            let row = pane.status.outgoing.iter().find(|o| o.id == id).expect("kept");
+            let row = pane.status.outgoing.iter().find(|o| o.id == *id).expect("kept");
             assert_eq!(row.state, SendState::Failed(crate::opencode_chat::types::PICTURE_GONE.into()));
-            assert_eq!(row.text, text);
+            assert_eq!(row.text, *text);
             assert_eq!(pane.status.notice.as_deref(), Some(crate::opencode_chat::types::PICTURE_GONE));
             assert_eq!(pane.status.run, RunState::Idle);
         }
-        assert!(pane.port.send(Command::TakeBack { operation: 3, id: id.clone() }));
-        let back = pane.port.drain().into_iter().find_map(|update| match update {
-            Update::PutBack { id: from, text } if from == id => Some(text),
-            _ => None,
-        });
-        assert_eq!(back, Some(text), "its words, the picture that is left, and the mark");
     }
+    let notices = [Some(crate::opencode_chat::types::PICTURE_GONE), None];
+    for (Unsent { id, text, .. }, notice) in saved.into_iter().zip(notices) {
+        assert!(pane.port.send(Command::TakeBack { operation: 3, id: id.clone() }));
+        let mut back = None;
+        for update in pane.port.drain() {
+            match update {
+                Update::PutBack { id: from, text } if from == id => back = Some(text),
+                Update::Status(status) => pane.status = *status,
+                _ => {}
+            }
+        }
+        assert_eq!(back, Some(text), "its words, the picture that is left, and the mark");
+        assert_eq!(pane.status.notice.as_deref(), notice, "it goes with the last message it speaks of: {id}");
+    }
+    assert_eq!(pane.status.outgoing.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["untouched"]);
     assert!(model.requests().is_empty(), "nothing went to the model");
     // Sent from the box without the mark, it goes.
     pane.send(4, "again", "Compare these two");
-    pane.until("sent", |p| p.status.run == RunState::Idle && p.status.outgoing.is_empty());
+    pane.until("sent", |p| p.status.run == RunState::Idle && p.status.outgoing.len() == 1);
     assert_eq!(model.model_requests().len(), 1);
-    assert_eq!(pane.status.notice, None, "both were taken back: nothing more to say of them");
 }
 
 #[test]
@@ -1679,6 +1687,89 @@ fn a_picture_waits_for_model_support_and_stays_unsent_on_timeout() {
     assert_eq!(inner.status.outgoing[0].text.pictures.len(), 1);
     assert!(model.requests().is_empty());
     release.send(()).unwrap();
+}
+
+/// A pane whose message "picture" waits for the model's picture check, until the sender is used.
+fn waiting_for_the_picture_check(model: &FakeModel, dir: &std::path::Path) -> (Pane, mpsc::Sender<()>) {
+    let mut pane = open(model, dir);
+    let (release, blocked) = mpsc::channel();
+    {
+        let mut inner = pane.port.inner.lock().unwrap();
+        let mut models = inner.status.models.clone();
+        models[0].images = Some(true);
+        let wake = inner.wake.clone();
+        inner.model_lookup = Some(
+            ModelLookup::start(
+                move || wake(),
+                move |_, _| {
+                    let _ = blocked.recv();
+                    models
+                },
+            )
+            .unwrap(),
+        );
+        // The check has its own time limit. It must not end the wait before the test does.
+        inner.picture_wait =
+            Some(mdshared_app::job::Job::start(|| {}, |_, _| std::thread::sleep(Duration::from_secs(60))).unwrap());
+    }
+    let text = PromptText {
+        full: "Look at this".into(),
+        pictures: Arc::new(vec![claude_switch_core::transcript::Picture::inline("image/png", vec![1])]),
+        ..Default::default()
+    };
+    assert!(pane.port.send(Command::Send { operation: 1, id: "picture".into(), text }));
+    pane.drain();
+    assert_eq!(pane.status.outgoing[0].state, SendState::Held);
+    (pane, release)
+}
+
+#[test]
+fn a_message_sent_after_a_waiting_picture_goes_after_it() {
+    let dir = tempfile_dir("picture-order");
+    let model = FakeModel::start((0..3).map(|_| answer("Done.")).collect());
+    let (mut pane, release) = waiting_for_the_picture_check(&model, &dir);
+    pane.send(2, "later", "Then this");
+    pane.send(3, "last", "And this");
+    pane.drain();
+    assert!(!pane.port.inner.lock().unwrap().session.is_running(), "nothing overtakes the picture");
+    assert!(pane.status.outgoing.iter().all(|o| o.state == SendState::Held));
+    release.send(()).unwrap();
+    let last = || model.model_requests().last().map(|r| r.json()["messages"].to_string()).unwrap_or_default();
+    pane.until("all sent", |_| last().contains("And this"));
+    let last = last();
+    let at = |text: &str| last.find(text).unwrap_or_else(|| panic!("{text}: {last}"));
+    assert!(at("image/png") < at("Then this") && at("Then this") < at("And this"), "{last}");
+}
+
+#[test]
+fn a_message_behind_a_waiting_picture_goes_once_the_picture_is_taken_back() {
+    let dir = tempfile_dir("picture-order-back");
+    let model = FakeModel::start(vec![answer("Done.")]);
+    let (mut pane, _release) = waiting_for_the_picture_check(&model, &dir);
+    pane.send(2, "later", "Then this");
+    assert!(pane.port.send(Command::TakeBack { operation: 3, id: "picture".into() }));
+    pane.until("the other one sent", |p| p.status.run == RunState::Idle && p.status.outgoing.is_empty());
+    assert_eq!(pane.put_back, ["Look at this"]);
+    assert_eq!(pane.status.notice, None, "no picture is checked any more");
+    let sent = model.model_requests()[0].json()["messages"].to_string();
+    assert!(sent.contains("Then this") && !sent.contains("image/png"), "{sent}");
+}
+
+#[test]
+fn a_goal_waits_for_a_picture_message_sent_before_it() {
+    let dir = tempfile_dir("picture-goal");
+    let model = FakeModel::start(vec![answer("Done.")]);
+    let (mut pane, release) = waiting_for_the_picture_check(&model, &dir);
+    let reviewer = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    let meter = pane.port.inner.lock().unwrap().meter.clone();
+    *meter.goal.lock().unwrap() = Some(super::goal::Goal::start("Ship it", 3, reviewer));
+    pane.drain();
+    assert!(!pane.port.inner.lock().unwrap().session.is_running(), "the goal's prompt does not overtake it");
+    release.send(()).unwrap();
+    pane.until("the picture sent", |_| !model.model_requests().is_empty());
+    *meter.goal.lock().unwrap() = None;
+    let first = model.model_requests()[0].json()["messages"].to_string();
+    assert!(first.contains("image/png") && !first.contains("Ship it"), "{first}");
 }
 
 /// An undo confirmed with a message that has a picture: the message waits for the model's

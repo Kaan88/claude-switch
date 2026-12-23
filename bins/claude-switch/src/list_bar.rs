@@ -98,6 +98,22 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_switch_lets_go_of_the_lists_scrollbar_and_splitter() {
+        use mdshared_ui::splitter::Axis;
+        let mut st = app();
+        let tab = crate::tabs::NewTab { label: "t".into(), color: [0; 3], account: None, session: None };
+        let id = st.tabs.open_background(tab, crate::term::Term::empty((10, 3)));
+        let (track, thumb) = st.list_scroll_track.unwrap();
+        assert!(st.list_bar_press(track.cx(), thumb.cy(), Instant::now()));
+        let area = Rect::new(0.0, 40.0, 1200.0, 600.0);
+        let grip = st.splitter.rects(area, Axis::Horizontal).1;
+        assert!(st.splitter.press(area, Axis::Horizontal, grip.cx(), grip.cy()));
+        st.show_tab(id);
+        assert!(st.list_bar.held().is_none(), "the scrollbar");
+        assert!(!st.splitter.dragging(), "the splitter");
+    }
+
+    #[test]
     fn the_bar_widens_while_the_pointer_is_over_it_not_only_while_pressed() {
         let mut st = app();
         let (track, thumb) = st.list_scroll_track.unwrap();

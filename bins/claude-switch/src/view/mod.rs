@@ -1219,7 +1219,17 @@ impl AppState {
         // A card's field and the find bar have the same name in every tab: the drag would go on in
         // the next one's.
         self.field_mouse.cancel();
-        if self.session_view.splitter.release() {
+        // Back in this tab with the button still down, the release would act on what was pressed
+        // before. A press on the window's own controls, such as the tab clicked, goes on.
+        let before = self.mouse_presses.len();
+        self.mouse_presses.retain(|(_, owner)| !owner.in_tab(id));
+        if self.mouse_presses.len() != before {
+            self.pressed = None;
+            self.chat_press_subject = None;
+        }
+        self.list_bar.cancel();
+        // Both: `|` and not `||`.
+        if self.session_view.splitter.release() | self.splitter.release() {
             self.save_window();
         }
         let Some(tab) = id.and_then(|id| self.tabs.get_mut(id)) else { return };

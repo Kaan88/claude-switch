@@ -4095,7 +4095,8 @@ impl ChatPane for OpenCodePane {
     }
 
     fn switching_blocked(&self) -> bool {
-        self.composer.picture_issue().is_some()
+        // A missing or failed picture's chip goes along with the draft: only one still loading waits.
+        self.composer.unsaved_pictures()
             || !self.pending_ops.is_empty()
             || !self.staged_sends.is_empty()
             || !self.staged_take_backs.is_empty()
@@ -4155,6 +4156,7 @@ impl ChatPane for OpenCodePane {
         let Some((record, separate)) = self.handover.as_ref() else { return false };
         if (!separate && record.text != self.composer.saved_draft().prompt)
             || self.status.session.is_some()
+            || self.composer.picture_issue().is_some()
             || self.switching_blocked()
         {
             if let Some((record, true)) = self.handover.take() {

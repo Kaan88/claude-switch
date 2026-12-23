@@ -2746,6 +2746,69 @@ fn native_goal_default_reviewer_uses_the_live_connection() {
     assert!(changed.model_requests().is_empty());
 }
 
+/// A tab whose goal's every answer meets it, about to move from sonnet to opus.
+fn goal_tab_with_two_models(name: &str) -> (AppState, u64, FakeModel) {
+    let verdict = r#"{"verdict":"met","changed":true,"reason":"done"}"#;
+    let model = FakeModel::start((0..8).map(|_| fake::anthropic_turn(&[verdict], &[], Tokens::default())).collect());
+    let (mut st, id, _) = tab_with_history(name, &model);
+    st.config.native_agent.endpoints[0].models.push(NativeModel {
+        id: "opus".into(),
+        context_window: None,
+        manual_window: false,
+        efforts: vec![],
+        default_effort: None,
+    });
+    (st, id, model)
+}
+
+fn pick_opus(st: &AppState, id: u64) {
+    *st.native_lives[&id].meter.switch.lock().unwrap() =
+        Some(ModelRef { provider: "Claude".into(), id: "opus".into(), variant: None });
+}
+
+#[test]
+fn a_refused_message_without_its_picture_holds_up_no_model_change_message_or_goal() {
+    use crate::opencode_chat::types::{PICTURE_GONE, PromptText, SendState, Unsent};
+    let (mut st, id, model) = goal_tab_with_two_models("picture-gone-switch");
+    let text = PromptText { full: "Compare these".into(), unavailable: true, ..Default::default() };
+    let damaged = Unsent { id: "damaged".into(), text, cancelling: false };
+    let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
+    pane.adopt_native_work(None, vec![damaged.clone()]);
+    pane.send_held_now(damaged.id.clone());
+    pane.drain(Instant::now());
+    let row = pane.attention_status().unwrap().outgoing.iter().find(|o| o.id == damaged.id).unwrap();
+    assert_eq!(row.state, SendState::Failed(PICTURE_GONE.into()));
+
+    pick_opus(&st, id);
+    stage_send(&mut st, id, "A whole message");
+    st.set_goal(Instant::now(), id, "work");
+    dispatch_send(&mut st, id);
+    wait(&mut st, "the message and the goal", |st| !st.native_goal_active(id));
+    assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().model, "opus");
+    let requests: Vec<_> = model.model_requests().iter().map(|r| r.json()).collect();
+    assert!(requests.iter().all(|r| r["model"] == "opus"));
+    assert!(requests.iter().any(|r| r.to_string().contains("A whole message")));
+    assert!(requests.iter().all(|r| !r.to_string().contains("Compare these")), "never sent");
+    assert_eq!(st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attach().unsent, [damaged], "nor lost");
+}
+
+#[test]
+fn a_missing_pictures_chip_in_the_box_goes_along_to_another_model() {
+    use crate::opencode_chat::types::PromptText;
+    let (mut st, id, model) = goal_tab_with_two_models("picture-chip-switch");
+    let prompt = PromptText { full: "Compare these".into(), unavailable: true, ..Default::default() };
+    let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
+    pane.adopt_native_work(Some(DraftText { prompt: prompt.clone(), ..Default::default() }), vec![]);
+    assert_eq!(pane.draft().unwrap().prompt, prompt);
+    pick_opus(&st, id);
+    st.set_goal(Instant::now(), id, "work");
+    wait(&mut st, "the goal", |st| !st.native_goal_active(id));
+    assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().model, "opus");
+    assert!(model.model_requests().iter().all(|r| !r.json().to_string().contains("Compare these")), "never sent");
+    let draft = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().draft();
+    assert_eq!(draft.unwrap().prompt, prompt, "nor lost");
+}
+
 #[test]
 fn native_goal_switch_precedes_the_next_round() {
     let model = FakeModel::start(

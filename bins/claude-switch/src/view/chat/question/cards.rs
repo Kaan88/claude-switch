@@ -2992,6 +2992,27 @@ mod tests {
         assert!(st.same_chat_press(yes_target));
     }
 
+    #[test]
+    fn a_press_on_a_choice_does_not_act_after_a_tab_switch_there_and_back() {
+        use mdshared_ui::host::{Button, Event};
+        let (_demo, mut st, id, shown_at) = window(BENCH, shots::PERMISSION);
+        let mut anim = mdshared_ui::anim::Animator::new();
+        shots::frame_at(&mut st, &mut anim, shown_at, WINDOW);
+        let yes = Draw::target(Hit::Option(0));
+        let at = st.hits.iter().find(|(_, t)| *t == yes).expect("Yes choice painted").0;
+        assert!(st.chat_press_at(Some(yes), at.cx(), at.cy(), 1, Mods::default(), shown_at + ARM_DELAY));
+        st.mouse_presses.push((Button::Left, crate::app::PressOwner::Chat(Some(id))));
+        assert!(st.same_chat_press(yes));
+
+        st.show_tab(crate::tabs::SESSIONS);
+        st.show_tab(id);
+        assert_eq!(st.pressed, None);
+        assert!(!st.same_chat_press(yes));
+        // An action would come back from this as one to run, which it refuses.
+        st.offscreen_mouse((WINDOW.w, WINDOW.h), Event::Release { x: at.cx(), y: at.cy(), button: Button::Left });
+        assert!(chat(&mut st, id).writes.is_empty(), "nothing was approved");
+    }
+
     /// Finding #4: after a docked card closes and leaves a non-docked denial strip visible over
     /// the composer, typing and Enter must reach the composer instead of being swallowed.
     #[test]
