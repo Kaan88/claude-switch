@@ -159,10 +159,9 @@ impl PromptText {
         if self.pictures.is_empty() {
             return None;
         }
-        // OpenCode 2.5.1 SessionPrompt.materializeAttachment checks the
-        // unencoded size before normalizing the picture.
+        // The unencoded size.
         if self.pictures.iter().any(|p| p.bytes().is_none_or(|b| b.len() > PICTURE_LIMIT)) {
-            return Some("OpenCode accepts up to 20 MiB per picture. Remove or resize the larger picture.");
+            return Some("A picture can have up to 20 MiB. Remove or resize the larger picture.");
         }
         (image_support(model, models) == Some(false))
             .then_some("This model can’t take pictures. Choose an image model or remove the pictures.")

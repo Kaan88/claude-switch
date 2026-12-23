@@ -1,14 +1,10 @@
 //! A synchronous OpenCode V2 CLI client. Call it from a worker in GUI applications.
 mod process;
 
-use serde_json::Value;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
-
-const REQUEST: Duration = Duration::from_secs(20);
-const SERVICE: Duration = Duration::from_secs(60);
 
 /// Finds a native executable; never returns a PATH batch shim.
 pub fn find_program() -> Option<PathBuf> {
@@ -62,60 +58,6 @@ pub fn run(mut command: Command, args: &[&str], timeout: Duration) -> Result<Str
     } else {
         Err(format!("opencode {} failed: {}", args.join(" "), String::from_utf8_lossy(&output.stderr).trim()))
     }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Status {
-    /// None if no executable was discovered.
-    pub path: Option<PathBuf>,
-    /// None if the executable did not return a version.
-    pub version: Option<String>,
-    /// None if the service did not return a recognized session map.
-    pub running: Option<usize>,
-}
-
-/// Reports whether the discovered executable and its already-running service answer.
-pub fn status(command: impl Fn() -> Option<Command>) -> Status {
-    let Some(version_command) = command() else { return Status::default() };
-    let path = Some(PathBuf::from(version_command.get_program()));
-    let version = run(version_command, &["--version"], REQUEST).ok().filter(|s| !s.is_empty());
-    let running = service_sessions(&command);
-    Status { path, version, running }
-}
-
-/// Checks the service before asking the API, which may otherwise auto-start OpenCode.
-pub fn service_sessions(command: impl Fn() -> Option<Command>) -> Option<usize> {
-    let endpoint = run(command()?, &["service", "status"], REQUEST).ok()?;
-    if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
-        return None;
-    }
-    active_sessions(command()?)
-}
-
-/// Studio-compatible direct API probe; the CLI may start its service when needed.
-pub fn active_sessions(command: Command) -> Option<usize> {
-    active(command, REQUEST).ok()
-}
-
-fn active(command: Command, timeout: Duration) -> Result<usize, String> {
-    let text = run(command, &["api", "session.active"], timeout)?;
-    let value: Value = serde_json::from_str(&text).map_err(|_| "Invalid OpenCode session response.")?;
-    let data = value["data"].as_object().ok_or("Invalid OpenCode session response.")?;
-    data.values().try_fold(0, |count, session| match session["type"].as_str() {
-        Some("running") => Ok(count + 1),
-        Some("idle" | "retry") => Ok(count),
-        _ => Err("Unrecognized OpenCode active-session entry.".into()),
-    })
-}
-
-/// Restarts the service, falling back to stop/start, and returns the verified running count.
-pub fn restart_service(command: impl Fn() -> Command) -> Result<usize, String> {
-    if run(command(), &["service", "restart"], SERVICE).is_err() {
-        run(command(), &["service", "stop"], Duration::from_secs(30))
-            .map_err(|e| format!("Could not stop OpenCode before restarting: {e}"))?;
-        run(command(), &["service", "start"], SERVICE)?;
-    }
-    active(command(), SERVICE).map_err(|e| format!("OpenCode restarted but does not answer: {e}"))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
