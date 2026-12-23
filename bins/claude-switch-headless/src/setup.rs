@@ -186,7 +186,8 @@ pub fn config(
     }
     c.effort = args.effort;
     c.context_window = endpoint.context_window;
-    c.compaction = Some(claude_switch_agent::compaction::Policy::local(endpoint.compact.clone()).in_background());
+    // Without parts written ahead: only a writer of another program makes them (`Policy::in_background`).
+    c.compaction = Some(claude_switch_agent::compaction::Policy::local(endpoint.compact.clone()));
     c.subagent_models = endpoint.models.clone();
     // A subagent on another model of the endpoint runs in that model's window.
     c.subagent_windows = endpoint.windows.clone();
@@ -574,5 +575,19 @@ mod tests {
         let cr_rules = cr_cfg.rules.read().unwrap();
         assert!(cr_rules.allows(&cwd, Shell::here(), "Bash", &json!({"command": "cargo run --bin app"})));
         assert!(!cr_rules.allows(&cwd, Shell::here(), "Bash", &json!({"command": "cargo build"})));
+    }
+
+    /// The job's own model writes its summaries, and it writes no parts ahead: it asks for one
+    /// summary with the conversation it already sent.
+    #[test]
+    fn a_job_prepares_no_summary_it_cannot_use() {
+        let line = ["--model", "m", "--base-url", "http://127.0.0.1:1", "--api-format", "anthropic", "--no-settings"];
+        let crate::args::Parsed::Run(args) = crate::args::parse(line.into_iter().map(str::to_owned)).unwrap() else {
+            panic!("expected run arguments");
+        };
+        let endpoint = endpoint(&args, None).unwrap_or_else(|s| panic!("{}", s.message));
+        let config = config(&args, &endpoint, Secret::new("k"), &std::env::temp_dir(), None)
+            .unwrap_or_else(|s| panic!("{}", s.message));
+        assert!(!config.compaction.unwrap().prepares_parts());
     }
 }

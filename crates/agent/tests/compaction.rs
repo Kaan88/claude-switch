@@ -1072,11 +1072,12 @@ fn a_part_whose_reads_fell_beside_appends_is_still_written() {
         let (s, rx) = long(&model, &dir, policy);
         s.lose_part_reads_for_test(lost);
         s.send("work");
-        // The end of a turn waits for the part, so the counts are final.
         assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
+        s.part_ended_for_test();
         assert_eq!(written.load(Ordering::SeqCst), in_first_turn, "{lost} lost");
         s.send("next");
         assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
+        s.part_ended_for_test();
         assert_eq!(written.load(Ordering::SeqCst), 1, "{lost} lost");
     }
 }
@@ -1222,10 +1223,10 @@ fn a_final_summary_after_a_changed_writer_gets_no_private_background_part() {
             Arc::new(move |data, own, _| {
                 let mut writer = own.unwrap().clone();
                 if data.preparing_parts() {
-                    let result = data.own("", &writer, &|| false)?;
-                    assert!(result.is_empty());
+                    let result = data.own("", &writer, &|| false);
+                    assert!(result.is_err());
                     checked.send(()).unwrap();
-                    return Ok(result);
+                    return result;
                 }
                 match changed {
                     "model" => writer.model.push_str("-other"),

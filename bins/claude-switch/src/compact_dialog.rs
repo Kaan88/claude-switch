@@ -931,7 +931,9 @@ impl Compact {
         crate::auto_handover::log_handover(roots, "dialog", &self.session, cli_dir.as_deref(), set);
         let focus = self.focus.text.clone();
         let roots = roots.clone();
+        let hold = self.hold_parts(st);
         self.job = Job::start(st.wake_fn(), move |cancel, _| {
+            let _hold = hold;
             runner::make(&roots, &program, &model, &data, &focus, || cancel.cancelled()).map(Update::Preview)
         })
         .map_err(|_| self.error("Could not start the handover worker.".into()))
@@ -978,7 +980,9 @@ impl Compact {
             .map_or(st.config.compact.auto_point, |t| t.auto.effective_point(st.config.compact.auto_point));
         crate::auto_handover::log_handover(roots, "dialog, Claude", &self.session, cli_dir.as_deref(), set);
         let focus = self.focus.text.clone();
+        let hold = self.hold_parts(st);
         self.job = Job::start(st.wake_fn(), move |cancel, _| {
+            let _hold = hold;
             let program = runner::claude()?;
             runner::make_with_claude(&program, &accounts, &data, &focus, || cancel.cancelled()).map(Update::Preview)
         })
@@ -1035,7 +1039,9 @@ impl Compact {
             .map_or(st.config.compact.auto_point, |t| t.auto.effective_point(st.config.compact.auto_point));
         crate::auto_handover::log_handover(roots, "dialog, native agent", &self.session, None, set);
         let focus = self.focus.text.clone();
+        let hold = self.hold_parts(st);
         self.job = Job::start(st.wake_fn(), move |cancel, _| {
+            let _hold = hold;
             data.make_consented(&focus, claude_switch_core::compact::PART_CHARS, |input| {
                 if cancel.cancelled() {
                     return Err("Stopped.".into());
@@ -1047,6 +1053,12 @@ impl Compact {
         .map_err(|_| self.error("Could not start the handover worker.".into()))
         .ok();
         self.generating = self.job.is_some();
+    }
+
+    /// This writer has no part in the saved parts of an open native tab: the tab's own background
+    /// writer stands back until it is done.
+    fn hold_parts(&self, st: &AppState) -> Option<claude_switch_agent::compaction::Hold> {
+        st.native_session(self.source_tab?).map(|session| session.hold_parts())
     }
 
     /// "Do it with Claude instead" on a failed OpenCode handover: never offered by itself.

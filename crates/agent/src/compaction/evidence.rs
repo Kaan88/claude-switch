@@ -26,6 +26,8 @@ pub(super) const PART_FAILED: &str =
 const MAX_RECOVERY_REQUESTS: u32 = 24;
 const MAX_SPLIT_DEPTH: u8 = 4;
 const MIN_SPLIT_CHARS: usize = 512;
+/// Said, not passed over: a background writer that has come down to this has written nothing.
+const NOT_IN_PARTS: &str = "The tab's model writes no summary parts in the background.";
 
 /// The text may contain material approved only for the session's own destination.
 #[derive(Clone)]
@@ -78,6 +80,8 @@ pub struct Snapshot {
     /// Flipped true as soon as `Evidence::own` sends its first provider request so `Running::summarize`
     /// never restarts part-wise compaction from scratch (B7).
     parts_started: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Keeps the background writer still until the summary is written.
+    hold: Option<super::Hold>,
 }
 
 impl Snapshot {
@@ -99,6 +103,7 @@ impl Snapshot {
             current: None,
             retry_transient: false,
             parts_started: None,
+            hold: None,
         }
     }
 
@@ -114,6 +119,11 @@ impl Snapshot {
 
     pub(crate) fn parts_started(mut self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
         self.parts_started = Some(flag);
+        self
+    }
+
+    pub(crate) fn held(mut self, hold: super::Hold) -> Self {
+        self.hold = Some(hold);
         self
     }
 
@@ -210,6 +220,9 @@ impl Evidence {
         stopped: &dyn Fn() -> bool,
         mut send: impl FnMut(&Config, &str) -> Result<String, String>,
     ) -> Result<String, String> {
+        if self.public.preparing_parts() {
+            return Err(NOT_IN_PARTS.into());
+        }
         if !self.source.matches(writer) {
             let budget = super::Policy::local_part_chars(writer).saturating_sub(256);
             let redact = self.source.redactor().and(&writer.api_key);
@@ -225,7 +238,7 @@ impl Evidence {
             return Err("The tab's summary writer changed.".into());
         }
         if self.public.preparing_parts() {
-            return Ok(String::new());
+            return Err(NOT_IN_PARTS.into());
         }
         let capture = self.source.capture.as_ref().ok_or("The tab's summary client is unavailable.")?;
         // Every key the session used, and the writer's own.
@@ -406,7 +419,8 @@ Focus for this summary: {focus}"
             .ok_or("The model's window is too small for a summary request.")?;
         let view = projected(&self.source.history, self.point, &redact);
         let visible = view.as_ref().unwrap_or(&self.source.history).agent_visible_messages();
-        let mut queue: VecDeque<(String, u8)> = parts(&visible, &redact, budget).into_iter().map(|p| (p, 0)).collect();
+        let mut queue: VecDeque<(String, u8)> =
+            parts(&visible, &redact, budget, self.source.owner.wake).into_iter().map(|p| (p, 0)).collect();
         let mut summaries = Vec::new();
         while let Some((part, depth)) = queue.pop_front() {
             let text = format!(
@@ -502,12 +516,16 @@ pub(super) fn clean<T: serde::Serialize + serde::de::DeserializeOwned>(
 
 // A fallback may need several requests. Split at UTF-8 boundaries and keep each
 // part's findings directly, so a merge cannot discard evidence a part recovered.
-fn parts(history: &[Message], redact: &Redactor, budget: usize) -> Vec<String> {
+// Only a notice that is certain to come again after the summary is left out: with `wake`, one
+// of this session that no answer followed.
+fn parts(history: &[Message], redact: &Redactor, budget: usize, wake: bool) -> Vec<String> {
     let mut out = Vec::new();
     let mut part = String::new();
-    for m in history {
+    let unanswered = crate::news::unanswered(history);
+    for (i, m) in history.iter().enumerate() {
+        let again = wake && i >= unanswered && crate::news::is_news(m) && !crate::history::inherited(m);
         let go_on = !m.is_user_visible() && m.as_concat_text() == super::GO_ON;
-        if m.error_kind().is_some() || crate::news::is_news(m) || go_on {
+        if m.error_kind().is_some() || again || go_on {
             continue;
         }
         for block in m.agent_visible_content().content {
@@ -515,6 +533,8 @@ fn parts(history: &[Message], redact: &Redactor, budget: usize) -> Vec<String> {
                 MessageContent::Text(t) => (
                     if m.is_compaction_summary() {
                         "Previous summary"
+                    } else if crate::news::tells_of_work(m) {
+                        "Background work"
                     } else if m.role == Role::User {
                         "User"
                     } else {
@@ -631,11 +651,26 @@ mod tests {
     }
 
     #[test]
-    fn fallback_parts_leave_background_reports_to_the_ledger() {
+    fn fallback_parts_leave_out_only_the_background_reports_that_come_again() {
         let mut notice = Message::user().with_text("worker output");
         notice.metadata.set_operation_note("background", "ids", serde_json::json!(["worker"]));
-        let text = parts(&[notice, Message::user().with_text("instruction")], &Redactor::default(), 256).join("");
-        assert!(text.contains("instruction") && !text.contains("worker output"));
+        let told = Message::user().with_text("<task-notification>\nbash_1 failed\n</task-notification>");
+        let words = Message::user().with_text("instruction");
+        let text = |history: &[Message], wake| parts(history, &Redactor::default(), 256, wake).join("");
+        // The session tells it again after the summary.
+        let waiting = [notice.clone(), told.clone(), words.clone()];
+        let left = text(&waiting, true);
+        assert!(left.contains("User: instruction") && !left.contains("worker output"), "{left}");
+        // Nothing tells of the headless program's own word again.
+        assert!(left.contains("Background work: <task-notification>\nbash_1 failed"), "{left}");
+        // Nor of any notice in a session that does not wake, of one the model answered, or of one
+        // that a fork took over.
+        assert!(text(&waiting, false).contains("Background work: worker output"));
+        let answered = text(&[notice.clone(), Message::assistant().with_text("seen"), words.clone()], true);
+        assert!(answered.contains("Background work: worker output"), "{answered}");
+        let mut fork = Conversation::new_unvalidated([notice]);
+        crate::history::mark_fork_prefix(&mut fork);
+        assert!(text(fork.messages(), true).contains("worker output"));
     }
 
     #[test]
@@ -659,7 +694,7 @@ mod tests {
             None,
             Redactor::default(),
         );
-        let text = parts(source.history.messages(), &Redactor::new(&config.api_key), 13).join("");
+        let text = parts(source.history.messages(), &Redactor::new(&config.api_key), 13, true).join("");
         assert!(text.contains("the key is [key removed]"), "{text}");
         assert!(text.contains("echo [key removed]") && text.contains("declined for [key removed]"), "{text}");
         assert!(!text.contains(key) && text.contains("it said [key removed]"), "{text}");

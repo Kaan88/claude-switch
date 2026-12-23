@@ -6,6 +6,7 @@ pub(crate) mod findings;
 mod ledger;
 mod meter;
 pub(crate) mod overflow;
+mod preparation;
 use crate::redact::Redactor;
 mod request;
 mod running;
@@ -15,9 +16,11 @@ use oi_kit_provider_types::conversation::Conversation;
 use oi_kit_provider_types::conversation::message::{Message, MessageContent, MessageMetadata};
 /// In the text of a failed summary: the service refused the request for good.
 pub use oi_kit_provider_types::retry::REFUSED;
+pub use preparation::Hold;
+pub(crate) use preparation::Preparation;
 pub(crate) use request::Capture;
+pub(crate) use running::Running;
 pub use running::{Policy, SUMMARY_FAILED, WRITER_CHANGED, running_point, threshold};
-pub(crate) use running::{Progress, Running};
 
 /// What the model reads after the summary.
 pub const CONTINUATION: &str = "Your context was compacted. Here is a summary of the conversation so \
@@ -213,7 +216,8 @@ fn replay_from(before: &[Message], summary: &str) -> usize {
 
 /// Steering belongs with the preceding exchange. Always keep the newest batch. A notice of
 /// background work is never kept: what no answer followed is told again after the summary
-/// (`news::scan`), so the model reads each end once.
+/// (`news::scan`), so the model reads each end once. What the headless program tells is kept as
+/// any message, since nothing tells it again.
 fn tail(before: &[Message], tokens: usize, verbatim: &str, replay: usize, redact: &Redactor) -> Vec<(usize, Message)> {
     let mut messages = before.iter().enumerate().rev().filter(|(_, m)| reconstructible(m));
     let batches = std::iter::from_fn(|| {
@@ -267,6 +271,11 @@ fn tail(before: &[Message], tokens: usize, verbatim: &str, replay: usize, redact
 
 fn reconstructible(m: &Message) -> bool {
     m.is_user_visible() && m.is_agent_visible() && m.error_kind().is_none() && !crate::news::is_news(m)
+}
+
+#[cfg(test)]
+pub(crate) fn user_words(messages: &[Message]) -> String {
+    local(messages, messages.len(), 30_000, false, 0, &Redactor::default())
 }
 
 /// Assemble session recall material at request time. Only the session's own
@@ -344,25 +353,35 @@ fn local(before: &[Message], cut: usize, budget: usize, recall: bool, replay: us
         }
     }
     let mut out = String::new();
-    let mut left = budget;
+    let notice = |i: usize| crate::news::tells_of_work(&before[i]);
     // Retain short instructions even in the presence of one huge paste.
-    let mut sizes: Vec<_> = words.iter().map(|(_, s)| s.len()).collect();
-    sizes.sort_unstable();
-    let mut cap = budget;
-    for (i, size) in sizes.iter().enumerate() {
-        cap = left / (sizes.len() - i);
-        if *size > cap {
-            break;
+    let share = |budget: usize, notices: bool| {
+        let mut left = budget;
+        let mut sizes: Vec<_> = words.iter().filter(|(i, _)| notice(*i) == notices).map(|(_, s)| s.len()).collect();
+        sizes.sort_unstable();
+        let mut cap = budget;
+        for (i, size) in sizes.iter().enumerate() {
+            cap = left / (sizes.len() - i);
+            if *size > cap {
+                break;
+            }
+            left -= *size;
         }
-        left -= *size;
-    }
+        cap
+    };
+    // Notices of background work take nothing from the user's words: they get what those leave free, and
+    // never less than a quarter.
+    let words_cap = share(budget, false);
+    let taken: usize = words.iter().filter(|(i, _)| !notice(*i)).map(|(_, s)| s.len().min(words_cap)).sum();
+    let notices_cap = share((budget / 4).max(budget.saturating_sub(taken)), true);
     for (i, text) in words {
         let index = i + 1;
-        let _ =
-            writeln!(out, "User message {index}: {}", claude_switch_core::compact::excerpt(&redact.text(&text), cap));
+        let (from, whose, cap) =
+            if notice(i) { ("Background work", "Notice", notices_cap) } else { ("User message", "User", words_cap) };
+        let _ = writeln!(out, "{from} {index}: {}", claude_switch_core::compact::excerpt(&redact.text(&text), cap));
         if text.len() > cap {
             let source = if recall { "SessionHistory" } else { "the session transcript" };
-            let _ = writeln!(out, "User text shortened. Full text in {source}, messages {index} through {index}.");
+            let _ = writeln!(out, "{whose} text shortened. Full text in {source}, messages {index} through {index}.");
         }
     }
     if !jobs.is_empty() {
@@ -477,6 +496,51 @@ mod tests {
         assert!(extra.contains(&words));
         assert!(!extra.contains("worker output") && !extra.contains("shortened"));
         assert_eq!(replay_from(&before, &words), before.len());
+    }
+
+    #[test]
+    fn notices_of_a_program_leave_the_allowance_of_the_users_words_alone() {
+        let words = "keep this instruction ".repeat(700)[..15_000].to_owned();
+        let mut before = vec![Message::user().with_text(&words)];
+        let told = |i: usize| {
+            format!(
+                "<task-notification>\nThe background command bash_{i} (sh build.sh --part {i} --all) finished with exit \
+                 code {i}.\nBashOutput reads what a command wrote.\n</task-notification>\n\nGo on with the job. If it is \
+                 done, give your final report."
+            )
+        };
+        for i in 1..=7 {
+            let mut notice = Message::user().with_text(told(i));
+            crate::news::mark_told(&mut notice, &[format!("bash_{i}")]);
+            before.extend([notice, Message::assistant().with_text("seen")]);
+        }
+        let extra = local(&before, before.len(), 16_000, false, 0, &Redactor::default());
+        assert!(extra.contains(&format!("User message 1: {words}\n")));
+        for i in 1..=7 {
+            assert!(extra.contains(&format!("Background work {}: {}\n", i * 2, told(i))), "{i}");
+        }
+        assert!(!extra.contains("shortened"));
+        // They stay within the whole allowance, also where no words of the user need any of it.
+        let extra = local(&before[1..], before.len() - 1, 800, false, 0, &Redactor::default());
+        assert_eq!(extra.matches("Notice text shortened").count(), 7);
+    }
+
+    #[test]
+    fn a_long_notice_gets_what_the_users_words_leave_free() {
+        let ended: Vec<_> = (1..=3)
+            .map(|i| {
+                format!("The background command bash_{i} ({}) finished with exit code {i}.", "make step; ".repeat(195))
+            })
+            .collect();
+        let told = format!("<task-notification>\n{}\n</task-notification>\n\nGo on with the job.", ended.join("\n"));
+        assert!((6_000..7_000).contains(&told.len()), "{}", told.len());
+        let mut notice = Message::user().with_text(&told);
+        crate::news::mark_told(&mut notice, &["bash_1", "bash_2", "bash_3"].map(String::from));
+        let before = [Message::user().with_text("Build it."), notice, Message::assistant().with_text("seen")];
+        let extra = local(&before, before.len(), 16_000, false, 0, &Redactor::default());
+        assert!(extra.contains("User message 1: Build it.\n"));
+        assert!(extra.contains(&format!("Background work 2: {told}\n")));
+        assert!(!extra.contains("shortened"));
     }
 
     #[test]

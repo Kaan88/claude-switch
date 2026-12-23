@@ -4759,7 +4759,8 @@ impl AppState {
                 if let Some((program, model)) = opencode {
                     match crate::compact_runner::make_metered(&roots, &program, model, data, &focus, stopped, report) {
                         Ok(text) => return Ok(text),
-                        Err(e) if stopped() => return Err(e),
+                        // A refused request is no fault of this writer: the next one is refused too.
+                        Err(e) if stopped() || data.check_request().is_err() => return Err(e),
                         Err(e) => failed.push(format!("OpenCode failed ({e})")),
                     }
                 }
@@ -4771,7 +4772,7 @@ impl AppState {
                     });
                     match written {
                         Ok(text) => return Ok(text),
-                        Err(e) if stopped() => return Err(e),
+                        Err(e) if stopped() || data.check_request().is_err() => return Err(e),
                         Err(e) => failed.push(format!("Claude failed ({e})")),
                     }
                 }
@@ -4830,7 +4831,7 @@ impl AppState {
         let signal = match (automatic, in_place) {
             (true, _) => owner.idle_summary_cancel(),
             (false, true) => owner.asked_summary_cancel(),
-            (false, false) => owner.close_cancel(),
+            (false, false) => owner.handover_cancel(),
         };
         let guard = signal.clone();
         // Policy checks this immediately before each request, including retries.
