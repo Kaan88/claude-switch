@@ -525,3 +525,135 @@ fn a_json_tabs_model_chip_follows_a_model_reply_before_and_after_the_first_messa
     assert!(chat.observe_stream_model(Some(&(2, "Set model to `sonnet (claude-sonnet-5-5)`".into()))));
     assert_eq!(chat.chip_model(&info), Some("claude-sonnet-5-5"));
 }
+
+/// What was typed is compared with what the input shows: a lost accent would leave a message
+/// waiting for an echo that is there.
+#[test]
+fn the_input_reads_back_with_accents_and_joined_emoji() {
+    let joined = crate::term::JOINED;
+    let rule = "─".repeat(60);
+    let shown = |text: &str| {
+        let mut screen = mdshared_term::Screen::new(60, 4, 0);
+        screen.feed(format!("{rule}\r\n\r\n{rule}\x1b[2;1H❯\u{a0}{text}").as_bytes());
+        screen
+    };
+    for text in [joined, "e\u{301}", "\u{1f44d}\u{1f3fd}", "\u{2764}\u{fe0f} x"] {
+        let screen = shown(text);
+        assert_eq!(prompt(&screen).as_deref(), Some(text), "{}", text.escape_unicode());
+        assert!(screen::shows_lines(&screen, text) && screen::rename_echo(&screen, text));
+    }
+    assert!(!screen::rename_echo(&shown(joined), &joined.replace('\u{301}', "")));
+    // A command with a mark on its last letter is not the command.
+    assert!(screen::exact_command(&shown("/clear"), "/clear"));
+    assert!(!screen::exact_command(&shown("/clear\u{301}"), "/clear"));
+    // A dim hint is no input, its marks neither.
+    let dim = shown(&format!("\x1b[2m{joined}\x1b[0m"));
+    assert_eq!(prompt(&dim).as_deref(), Some(""));
+    assert!(!screen::shows_lines(&dim, joined) && !screen::shows_line(&dim, joined));
+    // Over two rows, as Claude Code breaks a long line.
+    let line = format!("{joined} and some more words that go on up to the end {joined} so it is long");
+    let (first, second) = line.split_at(line.find(" the end").unwrap());
+    let mut screen = mdshared_term::Screen::new(60, 5, 0);
+    screen.feed(format!("{rule}\r\n❯\u{a0}{first}\r\n\r\n{rule}\x1b[3;1H  {}", second.trim_start()).as_bytes());
+    assert_eq!(screen::line_rows(&screen), Some(vec![first.to_owned(), second.trim_start().to_owned()]));
+    assert!(screen::rename_echo(&screen, &line) && screen::shows_wrapped(&screen, &line));
+}
+
+/// Claude Code composes accents, and draws only the first part of an emoji with anything after it.
+/// The message is there all the same: Enter must not wait for the rest of it.
+#[test]
+fn a_message_reads_back_as_claude_code_draws_it() {
+    let rule = "─".repeat(60);
+    let shown = |text: &str| {
+        let mut screen = mdshared_term::Screen::new(60, 4, 0);
+        screen.feed(format!("{rule}\r\n\r\n{rule}\x1b[2;1H❯\u{a0}{text}").as_bytes());
+        screen
+    };
+    for (typed, drawn) in [
+        ("\u{1f44d}\u{1f3fd} x", "\u{1f44d} x"),
+        ("good work \u{1f44d}\u{1f3fd} thanks", "good work \u{1f44d} thanks"),
+        ("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} x", "\u{1f468} x"),
+        ("\u{1f937}\u{200d}\u{2642}\u{fe0f} x", "\u{1f937} x"),
+        ("1\u{fe0f}\u{20e3} x", "1\u{fe0f} x"),
+        ("a n\u{303} b", "a \u{f1} b"),
+        ("x \u{1f1f9}\u{1f1f7}\u{1f1ec}\u{1f1e7} y", "x \u{1f1f9}\u{1f1ec} y"),
+        ("\u{261d}\u{1f3fd} x", "\u{261d}  x"),
+    ] {
+        let screen = shown(drawn);
+        assert!(screen::shows_line(&screen, typed), "{}", typed.escape_unicode());
+        assert!(screen::shows_lines(&screen, typed), "{}", typed.escape_unicode());
+        assert!(!screen::rename_echo(&screen, typed), "a rename reads back exactly");
+    }
+    for (typed, other) in [
+        ("\u{1f44d}\u{1f3fd} x", "\u{1f44e} x"),
+        ("cafe\u{301} x", "cafe x"),
+        ("1\u{fe0f}\u{20e3} x", "2\u{fe0f} x"),
+        ("\u{1f1f9}\u{1f1f7} x", "\u{1f1ec} x"),
+        ("\u{915}\u{94d}\u{200d}\u{937} x", "\u{915}\u{94d}\u{200d}\u{92f} x"),
+        ("\u{1f44d}\u{1f3fd} x", "\u{1f44d}"),
+    ] {
+        let screen = shown(other);
+        assert!(!screen::shows_line(&screen, typed) && !screen::shows_lines(&screen, typed), "{typed} is not {other}");
+    }
+    // A tab shows as a blank, also behind a symbol of one cell.
+    let mut rows = mdshared_term::Screen::new(60, 5, 0);
+    rows.feed(format!("{rule}\r\n❯\u{a0}\u{2713} one\r\n\r\n{rule}\x1b[3;1H  \u{2713} two").as_bytes());
+    assert!(screen::shows_lines(&rows, "\u{2713}\tone\n\u{2713}\ttwo"));
+    assert!(!screen::shows_lines(&rows, "\u{2713}\tone\n\u{2713}\tten"));
+    // A message of which nothing is drawn is not an empty input.
+    let empty = shown("");
+    assert!(!screen::shows_line(&empty, "\u{200b}") && !screen::shows_lines(&empty, "\u{200b}"));
+}
+
+/// Claude Code 2.1.355 counts the pasted text itself, not what it draws of it: 798 letters and a
+/// thumb with a skin tone (802 UTF-16 units) became a marker, with the plain thumb (800) they did
+/// not. The accent and the tone are gone only from what the input shows.
+#[test]
+fn a_typed_part_is_judged_by_its_own_length_not_by_what_is_drawn_of_it() {
+    let apart = screen::PASTES_APART;
+    let card = "one\ntwo\nthree\nfour\nfive";
+    let shows = |shown: &str, typed: &str| {
+        let mut screen = mdshared_term::Screen::new(100, 20, 0);
+        screen.feed(format!("❯ {shown}").as_bytes());
+        screen::shows_lines(&screen, &format!("{typed}{apart}{card}{apart}"))
+    };
+    let markers = "[Pasted text #1][Pasted text #2 +4 lines]";
+    let letters = "a".repeat(798);
+    for whole in ["\u{1f44d}\u{1f3fd}", "\u{1f469}\u{200d}\u{1f4bb}", "e\u{301}e\u{301}"] {
+        assert!(shows(markers, &format!("{letters}{whole}")), "{}", whole.escape_unicode());
+    }
+    assert!(!shows(markers, &format!("{letters}\u{1f44d}")), "800 units are shown as typed");
+    // Typed text and a card beside it, drawn as Claude Code draws them.
+    assert!(shows("cafe \u{1f44d} [Pasted text #1 +4 lines]", "cafe \u{1f44d}\u{1f3fd} "));
+    assert!(!shows("cafe \u{1f44e} [Pasted text #1 +4 lines]", "cafe \u{1f44d}\u{1f3fd} "));
+}
+
+/// Which symbols get a blank of their own behind them, of all 207 emoji that are text by default,
+/// typed into Claude Code 2.1.355: only the nine that can take a skin tone. Behind any other symbol
+/// a blank is the user's.
+#[test]
+fn only_a_symbol_that_takes_a_skin_tone_gets_a_blank_of_its_own() {
+    let shows = |shown: &str, typed: &str| {
+        let mut screen = mdshared_term::Screen::new(60, 3, 0);
+        screen.feed(format!("❯ {shown}").as_bytes());
+        screen::shows_line(&screen, typed)
+    };
+    let nine = [
+        '\u{261d}',
+        '\u{26f9}',
+        '\u{270c}',
+        '\u{270d}',
+        '\u{1f3cb}',
+        '\u{1f3cc}',
+        '\u{1f574}',
+        '\u{1f575}',
+        '\u{1f590}',
+    ];
+    for c in nine {
+        assert!(shows(&format!("{c}  ok"), &format!("{c} ok")) && shows(&format!("{c} ok"), &format!("{c}ok")), "{c}");
+    }
+    for c in ['\u{2713}', '\u{2717}', '\u{2605}', '\u{2764}', '\u{26a0}', '\u{1f5f7}'] {
+        assert!(shows(&format!("{c} ok"), &format!("{c} ok")) && shows(&format!("{c}ok"), &format!("{c}ok")), "{c}");
+        assert!(!shows(&format!("{c}ok"), &format!("{c} ok")) && !shows(&format!("{c} ok"), &format!("{c}ok")), "{c}");
+    }
+}

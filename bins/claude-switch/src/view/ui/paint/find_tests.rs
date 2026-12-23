@@ -211,3 +211,32 @@ fn find_searches_recorded_paste_cards_and_the_viewer_reuses_the_stored_paste() {
     assert!(copy_arc.as_ref().is_some_and(|c| Arc::ptr_eq(c, &stored)), "viewer Copy reuses the stored paste");
     assert_eq!(ui.message_source(&Id::Message(prompt_id)), Some(paste));
 }
+
+/// What is counted is marked, also where the match is only a part of a character: the accent alone, a
+/// skin tone, one member of a family.
+#[test]
+fn a_match_inside_a_character_marks_the_character_in_command_output() {
+    use crate::view::ui::grid::{Grid, tests::cells};
+    let grid = Grid::new(&format!("{}| end", crate::term::JOINED), cells(), 400.0);
+    let text: Vec<char> = grid.text().chars().collect();
+    let at: Vec<usize> = grid.text().char_indices().map(|(at, _)| at).chain([grid.text().len()]).collect();
+    for (query, col, cols) in [
+        ("\u{301}", 3.0, 1.0),
+        ("\u{1f3fd}", 5.0, 2.0),
+        ("\u{1f467}", 8.0, 2.0),
+        ("\u{fe0f}", 11.0, 2.0),
+        ("end", 15.0, 3.0),
+    ] {
+        let mut found = Vec::new();
+        let matcher = crate::termfind::Matcher::new(query, Default::default()).unwrap().unwrap();
+        matcher.find(&text, &mut found);
+        // The bytes `find_refresh` marks, and the match's own alone.
+        let raw = grid.text().find(query).unwrap();
+        assert_eq!(found.len(), 1, "{}", query.escape_unicode());
+        for range in [at[found[0].0]..at[found[0].1 + 1], raw..raw + query.len()] {
+            let marks = grid.rects(range);
+            assert_eq!(marks.len(), 1, "{}", query.escape_unicode());
+            assert_eq!((marks[0].x, marks[0].w), (col * 7.0, cols * 7.0), "{}", query.escape_unicode());
+        }
+    }
+}

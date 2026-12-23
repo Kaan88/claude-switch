@@ -4308,3 +4308,17 @@ fn review_drawer_owns_navigation_and_interrupt() {
         }
     }
 }
+
+#[test]
+fn accents_and_joined_emoji_stay_in_the_view_without_the_box() {
+    use screens::recorded::{PREVIEW_ASKED, recorded};
+    let joined = crate::term::JOINED;
+    let mut screen = recorded(PREVIEW_ASKED);
+    let (_, rows) = screens::side_box(&screen).expect("the box beside the choices");
+    assert!(rows.start > 0);
+    screen.feed(format!("\x1b7\x1b[1;1H\x1b[2K{joined}| end\x1b8").as_bytes());
+    let view = screens::question_view(&screen);
+    assert!(matches!(view, std::borrow::Cow::Owned(_)), "a copy was made");
+    assert_eq!(view.row_text(0), format!("{joined}| end"));
+    assert_eq!(view.line(0), screen.line(0));
+}

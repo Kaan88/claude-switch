@@ -9,6 +9,7 @@
 use mdshared_ui::focus::draw_ring;
 use mdshared_ui::gfx::mix;
 use mdshared_ui::glyph;
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::*;
 use crate::view::look;
@@ -150,10 +151,35 @@ pub(super) struct WellLine {
     pub tone: Option<WellTone>,
 }
 
+/// The widest a character of two cells is drawn in a card's wells: an emoji font's advance is up to
+/// 1.36 of the size (Segoe UI Emoji), more than the two cells a monospace font gives it.
+const WIDE_W: f32 = MONO_SIZE * 1.4;
+
+/// How wide a whole character, with what joined it, is counted in a monospace row.
+fn drawn_width(character: &str, char_w: f32) -> f32 {
+    match mdshared_term::str_width(character) {
+        2 => WIDE_W.max(2.0 * char_w),
+        cells => cells as f32 * char_w,
+    }
+}
+
+/// How many bytes of `text` fit in `width` of a monospace row: whole characters, at least one.
+pub(super) fn fitting(text: &str, width: f32, char_w: f32) -> usize {
+    let mut used = 0.0;
+    for (at, character) in text.grapheme_indices(true) {
+        used += drawn_width(character, char_w);
+        // A hundredth of a pixel for the sum's rounding.
+        if used > width + 0.01 && at > 0 {
+            return at;
+        }
+    }
+    text.len()
+}
+
 /// Wraps monospace lines to fit `inner_w` without truncating any character.
 pub(super) fn wrap_well_lines(raw: &[String], inner_w: f32, mono_char_w: f32) -> Vec<WellLine> {
     let char_w = if mono_char_w > 0.5 { mono_char_w } else { 7.5 };
-    let max_cols = ((inner_w / char_w).floor() as usize).max(12);
+    let width = (inner_w / char_w).floor().max(12.0) * char_w;
     let mut out = Vec::new();
     for entry in raw {
         for raw_line in entry.split('\n') {
@@ -167,28 +193,27 @@ pub(super) fn wrap_well_lines(raw: &[String], inner_w: f32, mono_char_w: f32) ->
                 out.push(WellLine { text: String::new(), tone });
                 continue;
             }
-            let chars: Vec<char> = clean.chars().collect();
-            let mut start = 0;
-            while start < chars.len() {
-                let rem = chars.len() - start;
-                if rem <= max_cols {
-                    out.push(WellLine { text: chars[start..].iter().collect(), tone });
-                    break;
+            let mut rest = clean;
+            while !rest.is_empty() {
+                let mut end = fitting(rest, width, char_w);
+                if end < rest.len() {
+                    // Broken behind a blank or a separator in the row's second half, when it has one.
+                    let mut before = 0.0;
+                    for (at, character) in rest[..end].grapheme_indices(true) {
+                        if before + 0.01 >= width / 2.0 && matches!(character, " " | "/" | "\\" | "&" | "|" | ";") {
+                            end = at + 1;
+                        }
+                        before += drawn_width(character, char_w);
+                    }
                 }
-                let end = start + max_cols;
-                let min_break = start + max_cols / 2;
-                let split = (min_break..end)
-                    .rev()
-                    .find(|&i| matches!(chars[i], ' ' | '/' | '\\' | '&' | '|' | ';'))
-                    .map_or(end, |i| i + 1);
-                out.push(WellLine { text: chars[start..split].iter().collect(), tone });
-                start = split;
+                let (line, tail) = rest.split_at(end);
+                out.push(WellLine { text: line.to_owned(), tone });
+                rest = tail;
             }
         }
     }
     out
 }
-
 /// Computes the vertical scrollbar thumb rectangle inside `track` for `scroll` in `0..=over`.
 pub(super) fn thumb_rect(track: Rect, view_h: f32, over: f32, scroll: f32) -> Option<Rect> {
     if over <= 0.5 || track.h <= 4.0 {
@@ -2044,6 +2069,30 @@ mod tests {
     use crate::view::chat::readme_shots::{self as shots, Size};
 
     const WINDOW: Size = Size { w: 1100.0, h: 820.0, scale: 1.0 };
+
+    #[test]
+    fn a_wells_lines_break_by_their_cells_and_between_whole_characters() {
+        use unicode_segmentation::UnicodeSegmentation;
+        let lines = |text: &str| -> Vec<String> {
+            wrap_well_lines(&[text.to_owned()], 200.0, 10.0).into_iter().map(|l| l.text).collect()
+        };
+        for piece in
+            ["漢", "e\u{301}", "\u{1f44d}\u{1f3fd}", "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", "\u{2764}\u{fe0f}"]
+        {
+            let text = format!("x{}", piece.repeat(50));
+            let lines = lines(&text);
+            assert_eq!(lines.concat(), text);
+            for line in &lines {
+                assert!(mdshared_term::str_width(line) <= 20, "{}", line.escape_unicode());
+                assert!(line.graphemes(true).all(|g| g == piece || g == "x"), "{}", line.escape_unicode());
+            }
+        }
+        // Narrow text breaks where it did: at a blank or a slash in the row's second half.
+        assert_eq!(lines("cargo test --locked -p app/one"), ["cargo test --locked ", "-p app/one"]);
+        assert_eq!(lines("abcdefghijklmno/pqrstuvwx"), ["abcdefghijklmno/", "pqrstuvwx"]);
+        assert_eq!(lines("abc defghijklmnopqrstuvwx"), ["abc defghijklmnopqrs", "tuvwx"]);
+        assert_eq!(lines("漢漢漢漢漢漢 漢漢漢漢漢漢"), ["漢漢漢漢漢漢 ", "漢漢漢漢漢漢"]);
+    }
 
     #[test]
     fn fast_clicks_and_validation_share_a_fixed_screen_card() {
