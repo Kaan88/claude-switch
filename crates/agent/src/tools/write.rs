@@ -114,10 +114,18 @@ fn names(path: &std::path::Path) -> Option<u64> {
 pub(super) fn real_file(named: &std::path::Path) -> Result<std::path::PathBuf, String> {
     use crate::path_policy::{link_target, link_target_for_write};
     let Some(real) = link_target(named) else { return Ok(named.to_path_buf()) };
-    if link_target_for_write(named).as_deref() != Some(&real) || link_target(&real).is_some() {
-        return Err(format!("{} is a link that leads to no file.", shown(named)));
+    let there = |path| std::fs::metadata(path).is_ok();
+    if link_target_for_write(named).as_deref() != Some(&real)
+        || link_target(&real).is_some()
+        || (!there(named) && there(&real))
+    {
+        return Err(leads_nowhere(named));
     }
     Ok(real)
+}
+
+fn leads_nowhere(named: &std::path::Path) -> String {
+    format!("{} is a link that leads to no file.", shown(named))
 }
 
 /// Why a file that is no UTF-8 text is not changed, and how to go on.
@@ -201,7 +209,15 @@ pub(super) fn replace_read(
         allowed().map_err(std::io::Error::other)?;
         Ok(real_file(named).is_ok_and(|now| now == path) && there(path, place)? == *old)
     };
-    if write_atomic_if(path, new, still)? { Ok(()) } else { Err(changed(path)) }
+    if !write_atomic_if(path, new, still)? {
+        return Err(changed(path));
+    }
+    // A link whose file was not there: only now the system can say whether it leads to it.
+    if *old == There::Nothing && named != path && std::fs::metadata(named).is_err() && std::fs::metadata(path).is_ok() {
+        let _ = std::fs::remove_file(path);
+        return Err(leads_nowhere(named));
+    }
+    Ok(())
 }
 
 /// Writes beside the target and renames over it, so a reader never sees half a file.

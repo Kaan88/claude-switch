@@ -434,7 +434,8 @@ pub fn link_target(path: &Path) -> Option<PathBuf> {
 }
 
 /// [`link_target`], when a file made there is one the link then leads to: a `..` behind a folder that is
-/// not there leads nowhere.
+/// not there leads nowhere, nor does a target that Windows cannot follow. Windows drops such a `..` before
+/// it looks, so there the caller has to see whether the link does lead to the file it made.
 pub fn link_target_for_write(path: &Path) -> Option<PathBuf> {
     link_target(path)?;
     resolve_with_hops(path, 0, true)
@@ -962,6 +963,9 @@ fn resolve_with_hops(full: &Path, hops: usize, strict: bool) -> Option<PathBuf> 
                     && meta.file_type().is_symlink()
                     && let Ok(target) = std::fs::read_link(&prefix)
                 {
+                    if strict && !can_follow_on(cfg!(windows), &target) {
+                        return None;
+                    }
                     let base = prefix.parent().unwrap_or_else(|| Path::new(""));
                     let mut next = if target.is_absolute() { target } else { base.join(target) };
                     for part in &parts[split..] {
@@ -985,6 +989,12 @@ fn resolve_with_hops(full: &Path, hops: usize, strict: bool) -> Option<PathBuf> 
         }
     }
     Some(resolved)
+}
+
+/// Whether the system follows a link with this `target`. Windows takes no `/` in one: it keeps the target
+/// as the program that made the link wrote it, and then finds nothing, also where the file is there.
+fn can_follow_on(windows: bool, target: &Path) -> bool {
+    !(windows && target.to_string_lossy().contains('/'))
 }
 
 /// Lexically normalizes `.` and `..` without touching the filesystem, and strips Windows `\\?\`.
@@ -1371,6 +1381,14 @@ mod tests {
 
     /// Windows opens `.git` for `.git.`, `.git ` and `.git::$INDEX_ALLOCATION`. Before there is such a
     /// file the system does not say so, and the name alone has to do.
+    #[test]
+    fn windows_follows_no_link_whose_target_has_a_slash() {
+        for (target, windows) in [("src/a.txt", false), ("/src", false), (r"src\a.txt", true), ("a.txt", true)] {
+            assert_eq!(can_follow_on(true, Path::new(target)), windows, "{target}");
+            assert!(can_follow_on(false, Path::new(target)), "{target}");
+        }
+    }
+
     #[test]
     fn names_that_windows_reads_as_one_are_one() {
         let eq = |windows, a: &str, b: &str| name_eq_on(windows, OsStr::new(a), OsStr::new(b));

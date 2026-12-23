@@ -686,6 +686,31 @@ fn a_link_that_a_write_would_not_mend_is_refused() {
     let why = write().unwrap_err();
     assert!(why.contains("leads to no file"), "{why}");
     assert!(!t.0.join("notes.txt").exists());
+    // Written as Windows wants it, the system says whether it leads there: a write that is reported can be
+    // read through the link, and one that is refused leaves nothing behind.
+    std::fs::remove_file(&link).unwrap();
+    file_link(&link, &["missing", "..", "notes.txt"].iter().collect::<std::path::PathBuf>());
+    let wrote = write();
+    assert_eq!(wrote.is_ok(), std::fs::read_to_string(&link).is_ok_and(|text| text == "new"), "{wrote:?}");
+    assert_eq!(wrote.is_ok(), t.0.join("notes.txt").exists(), "{wrote:?}");
+    assert!(cfg!(windows) || wrote.is_err(), "{wrote:?}");
+    if cfg!(windows) {
+        // Past the test's own capture: which of the two it was belongs in the job's log.
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), "a link to missing\\..\\notes.txt: {wrote:?}");
+    }
+    let _ = std::fs::remove_file(t.0.join("notes.txt"));
+    // A slash in the target also hides a file that is there from Windows.
+    std::fs::remove_file(&link).unwrap();
+    std::fs::create_dir(t.0.join("src")).unwrap();
+    std::fs::write(t.0.join("src/a.txt"), "old").unwrap();
+    file_link(&link, Path::new("src/a.txt"));
+    let read = Read.call(&cx, &input(json!({"file_path": "link.txt"})));
+    let _ = Read.call(&cx, &input(json!({"file_path": "src/a.txt"})));
+    let wrote = write();
+    assert_eq!(wrote.is_ok(), read.is_ok(), "{read:?} {wrote:?}");
+    let now = if wrote.is_ok() { "new" } else { "old" };
+    assert_eq!(std::fs::read_to_string(t.0.join("src/a.txt")).unwrap(), now, "{wrote:?}");
     // One that only leads to a file that is not made yet is written through.
     std::fs::remove_file(&link).unwrap();
     file_link(&link, Path::new("notes.txt"));
