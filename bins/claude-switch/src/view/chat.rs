@@ -1292,6 +1292,11 @@ impl Chat {
         self.drawer_key_held
     }
 
+    /// The same for the text such a key types beside its press: Space opens the drawer too.
+    pub(crate) fn drops_held_text(&self, text: &str) -> bool {
+        self.drawer_key_held && text == " "
+    }
+
     pub(super) fn shell_manager_focus(&mut self) -> bool {
         if self.enabled {
             self.open_drawer();

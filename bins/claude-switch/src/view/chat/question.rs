@@ -2273,6 +2273,14 @@ impl Chat {
         let item = pending.as_ref().map(|p| p.item);
         let mut changed = false;
         if self.question.item != item {
+            // What was typed answers the call it was typed for, never the next one. A question read
+            // from the screen first is the same one when its call follows in the transcript.
+            let same_question = self.question.item.is_none()
+                && self.question.menu.as_ref().is_none_or(|menu| {
+                    let title = collapse(&menu.title);
+                    matches!(pending.as_ref().map(|p| p.kind), Some(Kind::Question(Some(questions)))
+                        if menu.question && questions.iter().any(|q| collapse(&q.question) == title))
+                });
             let step = self.question.step.take();
             if let Some(step) = step.as_ref().filter(|step| step.stage == Stage::Sent) {
                 // "Chat about this" and "No, and tell Claude" return to the prompt; the text
@@ -2334,7 +2342,7 @@ impl Chat {
                 denials_watch,
                 ..Card::default()
             };
-            if item.is_none() {
+            if !same_question {
                 self.question.field.clear();
             }
             changed = true;

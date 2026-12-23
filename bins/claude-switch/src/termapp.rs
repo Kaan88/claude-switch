@@ -768,8 +768,11 @@ impl AppState {
         }
     }
 
-    /// Text an input method committed.
+    /// Text an input method committed, or a key typed beside its press.
     pub fn term_text(&mut self, text: &str) {
+        if self.tabs.shown().and_then(|tab| tab.pane.as_ref()).is_some_and(|pane| pane.chat.drops_held_text(text)) {
+            return;
+        }
         self.typing.frame = crate::typing::KeyFrame::Terminal;
         crate::keytrace::to_terminal();
         self.note_chat_terminal_input();

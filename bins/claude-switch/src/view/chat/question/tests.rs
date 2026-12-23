@@ -2852,6 +2852,63 @@ fn open_terminal_on_a_card_gives_the_terminal_the_keyboard() {
     }
 }
 
+/// The Space that opens the terminal also types a space beside its press, and so does its repeat.
+#[test]
+fn space_held_on_open_terminal_types_nothing_there() {
+    let mut f = Fixture::new(vec![question(false)]);
+    f.sync();
+    let now = Instant::now() + Duration::from_secs(5);
+    f.chat().question.focus_target = Some(Hit::Open);
+    assert!(key(f.tab(), now, &KeyName::Space, Mods::default(), None));
+    let before = f.chat().last_input;
+    let mut space = KeyPress { name: Some(KeyName::Space), mods: Mods::default(), text: None, repeat: true };
+    f.app.term_text(" ");
+    f.app.term_key(now, &space);
+    f.app.term_text(" ");
+    assert_eq!(f.chat().last_input, before, "the held key types nothing");
+    space.repeat = false;
+    f.app.term_key(now, &space);
+    f.app.term_text(" ");
+    assert_ne!(f.chat().last_input, before, "pressed again, it is the terminal's");
+}
+
+/// What was typed for one card is never sent as the answer to the next.
+#[test]
+fn text_typed_for_a_card_goes_when_another_call_takes_its_place() {
+    let now = Instant::now();
+    for next in [None, Some("cargo publish")] {
+        let mut f = Fixture::new(vec![question(false)]);
+        f.screen(&menu(0, None), now);
+        f.sync();
+        f.chat().question.field.set_text("use staging instead");
+        f.screen(&menu(1, None), now);
+        f.sync();
+        assert_eq!(f.chat().question.field.text(), "use staging instead", "the same call, drawn again");
+        let model = &mut f.tab().pane.as_mut().unwrap().model;
+        let first = model.items.values().next().unwrap().kind.clone();
+        let kind = next.map_or(first, |command| shell("toolu_2", command));
+        model.items.insert(ItemId { offset: AT + 100, block: 0 }, Item { kind, timestamp: None });
+        model.chat.pending = Some(AT + 100);
+        f.sync();
+        assert_eq!(f.chat().question.field.text(), "", "next: {next:?}");
+    }
+}
+
+/// The screen may show a question before the transcript has its call: the text typed meanwhile stays.
+#[test]
+fn text_typed_for_a_question_on_the_screen_stays_when_its_call_arrives() {
+    let mut f = Fixture::new(vec![question(false)]);
+    f.tab().pane.as_mut().unwrap().model.chat.pending = None;
+    f.screen(&menu(0, None), Instant::now());
+    f.sync();
+    assert!(f.chat().question.item.is_none() && f.chat().question.menu.is_some());
+    f.chat().question.field.set_text("Both of us");
+    f.tab().pane.as_mut().unwrap().model.chat.pending = Some(AT);
+    f.sync();
+    assert!(f.chat().question.item.is_some());
+    assert_eq!(f.chat().question.field.text(), "Both of us");
+}
+
 #[test]
 fn enter_held_on_open_terminal_answers_nothing_there() {
     let mut f = Fixture::new(vec![question(false)]);
