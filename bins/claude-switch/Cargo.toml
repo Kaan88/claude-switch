@@ -11,17 +11,17 @@ opencode-cli = { path = "../../crates/opencode" }
 claude-switch-stream = { path = "../../crates/stream" }
 # The native agent (docs/NATIVE-AGENT-PLAN.md); its Settings page and tab show only with --native-agent.
 claude-switch-agent = { path = "../../crates/agent" }
-mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "513492aaa64672eb0429ff8030a52a5cf3ddb918", features = ["host-shadow", "client-margin", "term"] }
-mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "513492aaa64672eb0429ff8030a52a5cf3ddb918", features = ["exchange-required"] }
+mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "480d3c9bc48b0b4827777129ff6a1296d883854e", features = ["host-shadow", "client-margin", "term"] }
+mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "480d3c9bc48b0b4827777129ff6a1296d883854e", features = ["exchange-required"] }
 # HTTPS downloads for the app and Claude Code updaters.
-mdshared-fetch = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "513492aaa64672eb0429ff8030a52a5cf3ddb918" }
-mdshared-term = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "513492aaa64672eb0429ff8030a52a5cf3ddb918" }
-mdshared-pty = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "513492aaa64672eb0429ff8030a52a5cf3ddb918" }
-mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "513492aaa64672eb0429ff8030a52a5cf3ddb918" }
-mdshared-highlight = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "513492aaa64672eb0429ff8030a52a5cf3ddb918" }
-mdshared-md-preview = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "513492aaa64672eb0429ff8030a52a5cf3ddb918" }
-mdshared-md-render = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "513492aaa64672eb0429ff8030a52a5cf3ddb918" }
-mdshared-md-core = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "513492aaa64672eb0429ff8030a52a5cf3ddb918" }
+mdshared-fetch = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "480d3c9bc48b0b4827777129ff6a1296d883854e" }
+mdshared-term = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "480d3c9bc48b0b4827777129ff6a1296d883854e" }
+mdshared-pty = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "480d3c9bc48b0b4827777129ff6a1296d883854e" }
+mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "480d3c9bc48b0b4827777129ff6a1296d883854e" }
+mdshared-highlight = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "480d3c9bc48b0b4827777129ff6a1296d883854e" }
+mdshared-md-preview = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "480d3c9bc48b0b4827777129ff6a1296d883854e" }
+mdshared-md-render = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "480d3c9bc48b0b4827777129ff6a1296d883854e" }
+mdshared-md-core = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "480d3c9bc48b0b4827777129ff6a1296d883854e" }
 png = "0.18"
 # Whether two paths are one file (the native claude.exe, a running process's image).
 same-file = "1"
@@ -60,7 +60,7 @@ libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Notices through the desktop's notification server (`tray_linux.rs`); Windows shows tray balloons.
-mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "513492aaa64672eb0429ff8030a52a5cf3ddb918", features = ["notify"] }
+mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "480d3c9bc48b0b4827777129ff6a1296d883854e", features = ["notify"] }
 # Pictures from the Wayland clipboard (Chat's paste). Already in the build through arboard.
 wl-clipboard-rs = "0.9.3"
 
