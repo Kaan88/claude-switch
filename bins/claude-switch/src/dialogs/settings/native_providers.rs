@@ -76,6 +76,18 @@ impl Default for New {
     }
 }
 
+impl New {
+    pub(super) fn has_key(&self) -> bool {
+        !self.key.trim().is_empty()
+    }
+}
+
+/// Empties the form: the settings have the provider.
+pub(super) fn clear(st: &mut AppState) {
+    st.native_page.new = New::default();
+    st.native_page.new_name.clear();
+}
+
 /// Marks this page's list and read-only rows on the settings form (kept by id).
 pub(super) fn mark(form: &mut Form) {
     let names = [OWN, CHATGPT].into_iter().chain(providers::all().iter().map(|p| p.name.as_str()));
@@ -128,6 +140,10 @@ fn new_address(preset: &Preset, new: &New) -> String {
 pub(super) fn add_rows(st: &AppState) -> Vec<Row> {
     let page = &st.native_page;
     let new = &page.new;
+    if page.adds_provider() {
+        // The form keeps what was typed until the settings have it, and takes nothing meanwhile.
+        return vec![Row::header("Add a provider"), Row::header(format!("Adding {}…", page.new_name.trim()))];
+    }
     let mut rows = vec![
         Row::header("Add a provider"),
         Row::text(PICK, "Provider", new.text.clone())
@@ -176,7 +192,7 @@ pub(super) fn add_rows(st: &AppState) -> Vec<Row> {
 
 /// A name no endpoint has: the provider's, else with a number.
 fn free_name(st: &AppState, name: &str) -> String {
-    let taken = |n: &str| st.config.native_agent.endpoints.iter().any(|e| e.name == n);
+    let taken = |n: &str| st.config.native_agent.endpoints.iter().any(|e| super::native_page::same_name(&e.name, n));
     std::iter::once(name.to_owned()).chain((2..).map(|n| format!("{name} {n}"))).find(|n| !taken(n)).unwrap_or_default()
 }
 
@@ -196,6 +212,7 @@ fn pick(st: &mut AppState, text: String) -> bool {
     let Some(found) = found.filter(|f| *f != st.native_page.new.pick) else { return false };
     let text = std::mem::take(&mut st.native_page.new.text);
     st.native_page.new = New { text, pick: found, ..New::default() };
+    super::native_page::key_jobs::form_changed(st);
     st.native_page.new_name = match found {
         Pick::Preset(id) => providers::find(id).map(|p| free_name(st, &p.name)).unwrap_or_default(),
         _ => String::new(),
@@ -271,8 +288,6 @@ pub(super) fn add(st: &mut AppState) {
         (_, Err(why)) => return st.error("The provider was not added", why),
         (None, Ok(address)) => address,
     };
-    let new = std::mem::take(&mut st.native_page.new);
-    st.native_page.new_name.clear();
     let mut endpoint = Endpoint {
         name,
         format: NativeFormat::Provider,
@@ -280,17 +295,18 @@ pub(super) fn add(st: &mut AppState) {
         provider: Some(Provider { id: preset.id.clone(), values, ..Provider::default() }),
         ..Endpoint::default()
     };
-    use_typed(&mut endpoint, &new.deployments);
-    let has_key = !new.key.trim().is_empty();
+    use_typed(&mut endpoint, &st.native_page.new.deployments);
     if !st.source.is_demo() {
         // Reserve a fresh credential identity before writing either the key or the endpoint.
         endpoint.provider.as_mut().unwrap().key_name = Some(claude_switch_agent::chatgpt::new_host_id());
     }
-    if has_key && !st.source.is_demo() {
+    if st.native_page.new.has_key() && !st.source.is_demo() {
         let secret = endpoint.secret();
-        st.native_page.typed_keys.insert(secret.clone(), new.key);
+        // The form is emptied once the settings have the provider.
+        st.native_page.typed_keys.insert(secret.clone(), st.native_page.new.key.clone());
         super::native_page::key_jobs::save(st, &secret, Some(endpoint));
     } else {
+        clear(st);
         let ep_name = endpoint.name.clone();
         let i = st.config.native_agent.add_endpoint(endpoint);
         st.bump_native_endpoint_generation(&ep_name);
@@ -560,6 +576,115 @@ mod tests {
         assert_eq!(names, ["Mine", "Groq"]);
         let row = native_page::rows(&st).into_iter().find(|r| r.id() == Some(id(0, ADDRESS))).unwrap();
         assert!(matches!(row, Row::Text { value, .. } if value == e.base_url), "the host stays in sight");
+    }
+
+    /// The settings cannot be written, so neither the provider nor its key is kept: the form has
+    /// both again, and a close says so.
+    #[test]
+    fn a_provider_the_settings_do_not_take_is_in_the_form_again_with_its_key() {
+        let scratch = crate::testing::Scratch::created("cs-provider-refused");
+        let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        let mut st = demo();
+        st.source = Source::Real(roots.clone());
+        // A file where the settings' folder should be.
+        let folder = roots.config_file().parent().unwrap().to_owned();
+        std::fs::create_dir_all(folder.parent().unwrap()).unwrap();
+        std::fs::write(&folder, "").unwrap();
+        text(&mut st, PICK, "Azure AI Foundry");
+        text(&mut st, NEW_FIELD, "https://r.services.ai.azure.com");
+        text(&mut st, NEW_DEPLOYMENTS, "mine, gpt-5");
+        text(&mut st, NEW_KEY, "sk-typed-secret");
+        let name = shown(&st, NEW_NAME);
+        apply(&mut st, ADD, None);
+        // As the close does.
+        st.drain_config();
+        let why = native_page::key_jobs::finish(&mut st).unwrap_err();
+        assert!(why.contains("could not be added") && why.contains("close again") && !why.contains("sk-"), "{why}");
+        assert!(st.config.native_agent.endpoints.is_empty());
+        assert_eq!(st.native_page.new.key, "sk-typed-secret");
+        assert_eq!(shown(&st, NEW_NAME), name);
+        assert_eq!(shown(&st, NEW_FIELD), "https://r.services.ai.azure.com");
+        assert_eq!(shown(&st, NEW_DEPLOYMENTS), "mine, gpt-5");
+        native_page::key_jobs::finish(&mut st).expect("the second close exits");
+    }
+
+    /// The settings are slow to take a provider, and then do not. Meanwhile the form takes neither
+    /// another one nor a second Add, so there is nothing its return could write over, and the key
+    /// is never without a place.
+    #[test]
+    fn nothing_typed_is_lost_while_a_provider_waits_for_the_settings() {
+        let scratch = crate::testing::Scratch::created("cs-provider-waits");
+        let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        let mut st = demo();
+        st.source = Source::Real(roots.clone());
+        let folder = roots.config_file().parent().unwrap().to_owned();
+        std::fs::create_dir_all(folder.parent().unwrap()).unwrap();
+        std::fs::write(&folder, "").unwrap();
+        let hold = native_page::key_jobs::tests::hold(&mut st);
+        text(&mut st, PICK, "Groq");
+        text(&mut st, NEW_KEY, "sk-first");
+        apply(&mut st, ADD, None);
+        assert!(!ids(&st).iter().any(|row| (NEW_NAME..ADD_ROWS_END).contains(row)), "the form waits");
+        for (row, typed) in [(PICK, "Mistral"), (NEW_NAME, "Mine"), (NEW_KEY, "sk-second")] {
+            text(&mut st, row, typed);
+        }
+        apply(&mut st, ADD, None);
+        st.drain_config();
+        drop(hold);
+        let why = native_page::key_jobs::finish(&mut st).unwrap_err();
+        assert!(why.contains("Groq could not be added") && !why.contains("Mistral") && !why.contains("sk-"), "{why}");
+        assert!(st.config.native_agent.endpoints.is_empty());
+        assert_eq!((shown(&st, PICK), shown(&st, NEW_NAME)), ("Groq".into(), "Groq".into()));
+        assert_eq!(st.native_page.new.key, "sk-first");
+
+        // The user gives that one up for another: a close names only what is in the form.
+        apply(&mut st, ADD, None);
+        assert_eq!(st.native_page.new.key, "sk-first", "refused again");
+        text(&mut st, PICK, "Mistral");
+        text(&mut st, NEW_KEY, "sk-second");
+        native_page::key_jobs::finish(&mut st).expect("nothing refused is left");
+        apply(&mut st, ADD, None);
+        let why = native_page::key_jobs::finish(&mut st).unwrap_err();
+        assert!(why.contains("Mistral AI could not be added") && !why.contains("Groq"), "{why}");
+    }
+
+    /// Once the settings have it the form is free again, also when the key is then refused.
+    #[test]
+    fn the_form_is_empty_once_the_settings_have_the_provider() {
+        let scratch = crate::testing::Scratch::created("cs-provider-taken");
+        let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+        let mut st = demo();
+        st.source = Source::Real(roots);
+        text(&mut st, PICK, "Groq");
+        text(&mut st, NEW_KEY, "sk-first");
+        // Nothing of this test reaches the store.
+        native_page::key_jobs::tests::NO_THREADS.set(true);
+        apply(&mut st, ADD, None);
+        st.drain_config();
+        let why = native_page::key_jobs::finish(&mut st).unwrap_err();
+        native_page::key_jobs::tests::NO_THREADS.set(false);
+        assert!(why.contains("the key of Groq") && !why.contains("could not be added"), "{why}");
+        let secret = st.config.native_agent.endpoints[0].secret();
+        assert_eq!(st.native_page.typed_keys.get(&secret).map(String::as_str), Some("sk-first"), "in its own field");
+        assert!(!st.native_page.new.has_key() && shown(&st, NEW_NAME).is_empty() && ids(&st).contains(&NEW_URL));
+    }
+
+    /// Windows keeps one key for names that differ only by case.
+    #[test]
+    fn a_name_that_differs_only_by_case_is_taken() {
+        let mut st = demo();
+        for name in ["Gateway", "gateway", "GATEWAY"] {
+            text(&mut st, NEW_NAME, name);
+            text(&mut st, NEW_URL, "http://gw");
+            apply(&mut st, ADD, None);
+        }
+        assert_eq!(st.config.native_agent.endpoints.len(), 1);
+        assert!(st.info.is_some(), "and says so");
+        text(&mut st, NEW_NAME, "GROQ");
+        apply(&mut st, ADD, None);
+        text(&mut st, PICK, "Groq");
+        assert_eq!(shown(&st, NEW_NAME), "Groq 2", "nor is it proposed");
     }
 
     #[test]

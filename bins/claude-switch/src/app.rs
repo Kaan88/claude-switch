@@ -788,6 +788,9 @@ impl AppState {
             }
             return MouseAction::Done;
         }
+        if topbar::press_info_over_dialog(self, x, y) {
+            return MouseAction::Done;
+        }
         if matches!(self.dialog, Some(Dialog::Settings(_))) {
             self.capture(Button::Left, PressOwner::Settings);
             self.settings_press(x, y, cx.mods, clicks, cx.now, cx.scale);

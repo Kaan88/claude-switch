@@ -53,14 +53,15 @@ impl NativeAgent {
     pub fn add_endpoint(&mut self, mut e: Endpoint) -> usize {
         if let Some(p) = &mut e.provider {
             let original = p.key_name.as_deref().unwrap_or(&e.name);
-            let taken = |key: &str| {
-                self.endpoints
-                    .iter()
-                    .filter_map(|other| Some(other.provider.as_ref()?.key_name.as_deref().unwrap_or(&other.name)))
-                    .any(|other| other == key)
+            let keys = || {
+                let providers = self.endpoints.iter().filter_map(|x| Some((x, x.provider.as_ref()?)));
+                providers.map(|(x, p)| p.key_name.as_deref().unwrap_or(&x.name))
             };
-            if taken(original) {
-                p.key_name = (2..).map(|n| format!("{original} {n}")).find(|key| !taken(key));
+            // One that differs only by case is kept as it is: it may have shared that key all along.
+            if keys().any(|other| other == original) {
+                // Windows would keep one key for names that differ only by case.
+                let free = |key: &String| !keys().any(|other| other.to_lowercase() == key.to_lowercase());
+                p.key_name = (2..).map(|n| format!("{original} {n}")).find(free);
             }
         }
         let at = match e.provider {
@@ -225,6 +226,15 @@ mod tests {
         assert_eq!(reopened.endpoints[0].secret(), "provider/Groq");
         let index = reopened.add_endpoint(groq("Groq"));
         assert_ne!(reopened.endpoints[index].secret(), reopened.endpoints[0].secret());
+    }
+
+    #[test]
+    fn a_key_name_given_on_load_is_not_another_ones_in_other_case() {
+        let row = |name: &str| json!({"name": name, "provider": "groq"});
+        let agent =
+            NativeAgent::default().with_providers(&json!([row("Groq"), row("groq 2"), row("Groq"), row("GROQ")]));
+        let secrets: Vec<_> = agent.endpoints.iter().map(Endpoint::secret).collect();
+        assert_eq!(secrets, ["provider/Groq", "provider/groq 2", "provider/Groq 3", "provider/GROQ"]);
     }
 
     #[test]

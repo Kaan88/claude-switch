@@ -455,6 +455,8 @@ pub struct AppState {
     pub goal_next: Option<Instant>,
     pub toasts: Stack<String>,
     pub info: Option<InfoBar>,
+    /// The `info` that says why the window did not close: it is seen over an open dialog.
+    pub(crate) info_over_dialog: crate::topbar::InfoOverDialog,
     pub dialog: Option<Dialog>,
     /// Generation counter for housekeeping scans so stale results are dropped.
     pub housekeeping_gen: u64,
@@ -701,6 +703,7 @@ impl AppState {
             goal_next: None,
             toasts: Stack::new(),
             info: None,
+            info_over_dialog: Default::default(),
             dialog: None,
             housekeeping_gen: 0,
             housekeeping_clipboard: None,

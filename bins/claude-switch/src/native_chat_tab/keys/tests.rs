@@ -154,6 +154,25 @@ fn keys(server: &FakeModel) -> Vec<String> {
     server.model_requests().iter().map(|r| r.header("x-api-key").unwrap_or("").to_owned()).collect()
 }
 
+/// Every request A had, for a failure's message: a turn or a title, of the original session or of
+/// the new one, which `new`'s words tell, and which of A's keys it carried, never the key itself.
+fn told(server: &FakeModel, new: &[&str]) -> String {
+    let one = |(n, r): (usize, &fake::Recorded)| {
+        let body = r.json();
+        let what = if body["system"].to_string().contains("You name chat sessions") { "title" } else { "turn" };
+        let said = body["messages"].to_string();
+        let session = if new.iter().any(|words| said.contains(words)) { "new" } else { "original" };
+        let key = match r.header("x-api-key") {
+            Some(KA) => "the OLD key",
+            Some(KA2) => "the new key",
+            Some("") | None => "NO key",
+            Some(_) => "ANOTHER key",
+        };
+        format!("\n  request {n}: a {what} of the {session} session with {key}")
+    };
+    server.model_requests().iter().enumerate().map(one).collect()
+}
+
 impl Fixture {
     /// Sends `text` as tab `id`'s message, as its pane does once the message box takes Enter.
     fn say(&mut self, id: u64, text: &str) {
@@ -623,7 +642,8 @@ fn check_handover(case: &str, send_now: bool) {
     let (started, reading) = std::sync::mpsc::channel();
     let (resume, gate) = std::sync::mpsc::channel();
     let gate = std::sync::Mutex::new(gate);
-    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reads = attempts.clone();
     super::NEXT_LOADER.set(Some(Box::new(move || {
         assert_ne!(window, std::thread::current().id());
         let n = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -701,7 +721,14 @@ fn check_handover(case: &str, send_now: bool) {
     }
 
     if matches!(case, "stale" | "stale-writing") {
-        // The store catches up without a second Settings notification.
+        // The refused handover's read is the only one so far: none is under way that could put
+        // the old key back. (Told of the change after arming, the same worker may read twice.)
+        if case == "stale-writing" {
+            assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+        // The new key is saved without a second Settings notification, and the store goes on
+        // showing the old one for a moment, as Credential Manager does.
+        let shows_old = f.keys.unreliable_reads("Keys fixture A", true);
         f.keys.save_at("Keys fixture A", Some(&f.origin_a), KA2).unwrap();
         if send_now {
             f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().send_held_now(pending[0].id.clone());
@@ -715,7 +742,12 @@ fn check_handover(case: &str, send_now: bool) {
         let requests = f.a.model_requests();
         let expected = if send_now { "continue-fixture" } else { "Fresh prompt" };
         assert!(requests[2].json()["messages"].to_string().contains(expected));
-        assert!(requests[2..].iter().all(|r| r.header("x-api-key") == Some(KA2)), "stale credential after refusal");
+        assert!(
+            requests[2..].iter().all(|r| r.header("x-api-key") == Some(KA2)),
+            "a request after the refusal did not carry the new key:{}",
+            told(&f.a, &["Fresh prompt", "continue-fixture"])
+        );
+        assert!(shows_old.reads() > 0, "the store was not read while it showed the old key");
     }
 }
 
@@ -2921,9 +2953,12 @@ fn saved_replacement(stale: bool) {
     assert!(f.a.model_requests().iter().all(|r| r.header("x-api-key") == Some(KA)));
     let changed = f.st.native_session(id).unwrap().key_change_flag();
     assert!(!changed.load(std::sync::atomic::Ordering::Acquire));
-    f.keys.during_unreliable_reads("Keys fixture A", stale, || {
-        crate::dialogs::NativeRead::save_test_key(&mut f.st, &f.a_name, KA2);
-    });
+    let old = f.keys.read("Keys fixture A").unwrap().unwrap();
+    let unreliable = f.keys.unreliable_reads("Keys fixture A", stale);
+    crate::dialogs::NativeRead::save_test_key(&mut f.st, &f.a_name, KA2);
+    // Where no read worked during the save, the store shows the old key after it all the same.
+    let shows_old = if stale { unreliable } else { f.keys.shows("Keys fixture A", &old) };
+    let before = shows_old.reads();
     assert!(
         f.st.info.is_none() && f.st.toasts.current().any(|(_, t)| t == "The key is saved."),
         "Settings did not report a successful save"
@@ -2932,7 +2967,8 @@ fn saved_replacement(stale: bool) {
     f.say(id, "Next");
     f.turn_ends(id);
     assert_eq!(f.asked(), 3);
-    assert!(f.a.model_requests()[2].header("x-api-key") == Some(KA2));
+    assert!(f.a.model_requests()[2].header("x-api-key") == Some(KA2), "{}", told(&f.a, &[]));
+    assert!(shows_old.reads() > before, "the store was not read while it showed the old key");
 }
 
 #[test]
@@ -2942,10 +2978,11 @@ fn saved_replacement_for_search_is_unbound_and_leaves_the_endpoint_alone() {
     let name = f.keys.endpoint(short);
     f.keys.save(short, KA).unwrap();
     let changed = f.st.native_session(f.id).unwrap().key_change_flag();
-    f.keys.during_unreliable_reads(short, true, || {
-        crate::dialogs::NativeRead::save_test_key(&mut f.st, &name, KA2);
-    });
+    let shows_old = f.keys.unreliable_reads(short, true);
+    crate::dialogs::NativeRead::save_test_key(&mut f.st, &name, KA2);
+    let before = shows_old.reads();
     assert!(secret::read_unbound(&f.roots, &name).unwrap().as_deref() == Some(KA2));
+    assert!(shows_old.reads() > before);
     assert!(f.st.info.is_none() && f.st.toasts.current().any(|(_, t)| t == "The key is saved."));
     assert!(!changed.load(std::sync::atomic::Ordering::Acquire));
 }

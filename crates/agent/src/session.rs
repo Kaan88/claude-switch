@@ -475,6 +475,8 @@ struct State {
     /// failed turn and in a session just opened. The news waits for the next message.
     quiet: bool,
     handing_over: bool,
+    /// Ends the writer of the handover the user asked for.
+    handover_cancel: CancellationToken,
     /// The session was closed.
     closed: bool,
     /// The turn goes on from words of the user (a question's answer, a reason for a no): news waits
@@ -544,6 +546,17 @@ pub(crate) struct Submission {
     id: String,
     pub(crate) prompt: Prompt,
     pub(crate) pastes: Vec<std::ops::Range<usize>>,
+    /// The work that a notice of the running program tells of ([`Session::send_notice`]).
+    tells: Vec<String>,
+}
+
+/// When a message may be given to the session.
+#[derive(Clone, Copy, PartialEq)]
+enum When {
+    Always,
+    Idle,
+    /// No turn has ended that [`Session::drain`] has not told of yet.
+    EndsRead,
 }
 
 impl Submission {
@@ -552,6 +565,9 @@ impl Submission {
         message.id = Some(self.id.clone());
         if self.own {
             message.metadata.set_operation_note("background", "own", serde_json::json!(true));
+        }
+        if !self.tells.is_empty() {
+            crate::news::mark_told(&mut message, &self.tells);
         }
         if !self.pastes.is_empty() {
             let text_len = message
@@ -756,7 +772,8 @@ struct Events {
     /// Messages the running turn took between two steps and has not saved yet.
     steering: Arc<Mutex<VecDeque<event::Unsent>>>,
     usage: Arc<crate::compaction::Meter>,
-    parts: Arc<crate::compaction::Progress>,
+    parts: Arc<crate::compaction::Preparation>,
+    window_told: Arc<AtomicBool>,
     /// Model calls of the running turn whose usage came as zeros, since the last real count.
     uncounted: Arc<std::sync::atomic::AtomicU32>,
     /// The same as the queue's.
@@ -885,6 +902,10 @@ impl Budget {
 
     pub(crate) fn warn(&self, text: String) {
         self.events.push([Event::Warning(text)]);
+    }
+
+    pub(crate) fn wake(&self) {
+        self.events.wake();
     }
 }
 
@@ -1228,6 +1249,9 @@ impl Session {
         let cx = self.inner.tools.context();
         let mut records = std::mem::take(&mut *file.work.lock().unwrap());
         let known = records.len();
+        for id in crate::news::used_ids(&conversation).iter().chain(records.iter().map(|r| &r.id)) {
+            cx.shells.reserve(id);
+        }
         if self.inner.config.wake {
             crate::news::legacy(&mut conversation, &mut records);
             self.inner.tools.context().shells.restore(
@@ -1335,6 +1359,7 @@ impl Session {
             uncounted: Arc::default(),
             usage: Arc::default(),
             parts: Arc::default(),
+            window_told: Arc::default(),
         };
         let mut history = history;
         let mut records = file.as_ref().map(|h| std::mem::take(&mut *h.work.lock().unwrap())).unwrap_or_default();
@@ -1446,6 +1471,11 @@ impl Session {
             let tools_for_targets = tools_for_store.clone();
             store.set_mcp_ask_lookup(move |call_id| tools_for_store.upgrade()?.bound_mcp_recorded(call_id));
             store.set_write_ask_lookup(move |call_id| tools_for_targets.upgrade()?.context().asked_target(call_id));
+        }
+        // Also where earlier work is not told of: a second command of the same ID would be taken for
+        // the first, output already read included.
+        for id in crate::news::used_ids(&store.snapshot()).iter().chain(records.iter().map(|r| &r.id)) {
+            tools.context().shells.reserve(id);
         }
         if config.wake && writable {
             tools.context().shells.restore(tools.context(), store.clone(), records, known, skip_live);
@@ -1666,6 +1696,7 @@ impl Session {
         let messages = conversation.messages();
         let at = messages.iter().position(|m| m.id.as_deref() == Some(message_id));
         let staged = self.inner.undo.stage(message_id, &prompts, files)?;
+        self.inner.events.parts.undone();
         // The subagents the undone turns started go with them, along with any background shells
         // they started (including after a model switch or MCP restart).
         if let Some(at) = at {
@@ -1952,10 +1983,20 @@ impl Session {
 
     /// The conversation as this session has it, for a summary written from it.
     pub fn summary_snapshot(&self) -> Result<crate::compaction::Snapshot, String> {
+        let hold = self.inner.events.parts.hold();
         let (config, capture) = self.inner.summary_client()?;
         let inner = self.inner.clone();
         Ok(crate::compaction::Snapshot::new(&config, self.conversation(), Some(capture), self.redactor())
-            .track(Arc::new(move || inner.summary_client())))
+            .track(Arc::new(move || inner.summary_client()))
+            .held(hold))
+    }
+
+    /// For a summary written without the session's saved parts: ends the background writer, and
+    /// none starts until what is returned is dropped.
+    pub fn hold_parts(&self) -> crate::compaction::Hold {
+        let hold = self.inner.events.parts.hold();
+        self.inner.events.parts.stop();
+        hold
     }
 
     /// The effective context window currently in use for this session.
@@ -2053,6 +2094,12 @@ impl Session {
         self.inner.events.parts.lost_reads.store(n, Ordering::SeqCst);
     }
 
+    /// Waits until no part summary is written in the background.
+    #[cfg(any(test, feature = "fake"))]
+    pub fn part_ended_for_test(&self) {
+        self.inner.events.parts.ended(std::time::Duration::from_secs(10));
+    }
+
     /// The session's background shells, oldest first. A subagent sees only its own entries;
     /// the parent (and user panel) sees all.
     pub fn shells(&self) -> Vec<crate::tools::shells::ShellInfo> {
@@ -2130,6 +2177,7 @@ impl Session {
             answer_timer: _,      // dropped: the old session's timer ends when it closes
             quiet,                // carried: copied to replacement after redirect_running
             handing_over: _,      // waited for: window waits while live.writing()
+            handover_cancel: _,   // the same
             closed: _,            // dropped: old session is marked closed once open succeeds
             answered: _,          // dropped: no turn is running
             switching: _,         // carried by window's Meter::transfer_to into replacement
@@ -2185,6 +2233,7 @@ impl Session {
         state.closed = true;
         std::mem::take(&mut state.suggestion_cancel).cancel();
         self.inner.close_cancel.cancel();
+        self.inner.events.parts.close();
         drop(sealed);
         drop(state);
         if let Some(s) = &self.inner.subagents {
@@ -2195,7 +2244,12 @@ impl Session {
 
     /// Keep completions for the destination while the pane writes the summary.
     pub fn handing_over(&self, writing: bool) {
-        self.inner.state.lock().unwrap().handing_over = writing;
+        let mut state = self.inner.state.lock().unwrap();
+        state.handing_over = writing;
+        if !writing {
+            state.handover_cancel.cancel();
+        }
+        drop(state);
         if !writing {
             self.inner.wake_soon();
         }
@@ -2232,6 +2286,7 @@ impl Session {
         *sealed = true;
         state.closed = true;
         self.inner.close_cancel.cancel();
+        self.inner.events.parts.close();
         drop(sealed);
         drop(state);
         if let Some(s) = &self.inner.subagents {
@@ -2534,6 +2589,25 @@ impl Session {
         id
     }
 
+    /// What the program itself tells the model, not the user: it starts a turn and leaves the
+    /// count of model calls since the user wrote as it is. `tells` are the IDs of the background
+    /// work it is about, which are not given out again.
+    pub fn send_notice(&self, notice: impl Into<Prompt>, tells: Vec<String>) -> String {
+        let id = format!("msg_{}", uuid::Uuid::new_v4());
+        self.sent(Submission { own: false, id: id.clone(), prompt: notice.into(), pastes: Vec::new(), tells });
+        id
+    }
+
+    /// [`Self::send_with_id`], but not past the end of a turn that [`Self::drain`] has not told of:
+    /// `None` then, and nothing was sent. That turn can have given back messages that come first.
+    pub fn send_after_ends(&self, id: String, prompt: impl Into<Prompt>) -> Option<bool> {
+        let own = self.inner.caller == Caller::Parent;
+        self.sent_when(
+            Submission { own, id, prompt: prompt.into(), pastes: Vec::new(), tells: Vec::new() },
+            When::EndsRead,
+        )
+    }
+
     /// Submit with a caller's id. Returns false if the prompt was already recorded.
     pub fn send_with_id(&self, id: String, prompt: impl Into<Prompt>) -> bool {
         self.sent(Submission {
@@ -2541,26 +2615,31 @@ impl Session {
             id,
             prompt: prompt.into(),
             pastes: Vec::new(),
+            tells: Vec::new(),
         })
     }
 
     /// A handover's first message with a caller's id. Returns false if it was already recorded.
     pub fn send_handover_with_id(&self, id: String, prompt: impl Into<Prompt>) -> bool {
-        self.sent(Submission { own: false, id, prompt: prompt.into(), pastes: Vec::new() })
+        self.sent(Submission { own: false, id, prompt: prompt.into(), pastes: Vec::new(), tells: Vec::new() })
     }
 
     /// `send_with_id` and `send_handover_with_id`: what could not be given to the session comes
     /// back unsent, and the turn says why.
     fn sent(&self, submission: Submission) -> bool {
+        self.sent_when(submission, When::Always).unwrap_or_default()
+    }
+
+    fn sent_when(&self, submission: Submission, when: When) -> Option<bool> {
         let unsent = event::Unsent { id: submission.id.clone(), text: submission.prompt.text.clone() };
-        match self.submit(submission, None) {
+        match self.submit_inner(submission, None, when) {
             Ok(accepted) => accepted,
             Err(error) => {
                 self.inner.events.push([
                     Event::Unsent(vec![unsent]),
                     Event::Idle(End::Failed { kind: event::Failure::Other, message: error.to_string() }),
                 ]);
-                true
+                Some(true)
             }
         }
     }
@@ -2592,7 +2671,13 @@ impl Session {
         confirmed: Option<&UndoBoundary>,
     ) -> Result<bool, ActionError> {
         self.submit(
-            Submission { own: self.inner.caller == Caller::Parent, id, prompt: prompt.into(), pastes },
+            Submission {
+                own: self.inner.caller == Caller::Parent,
+                id,
+                prompt: prompt.into(),
+                pastes,
+                tells: Vec::new(),
+            },
             confirmed,
         )
     }
@@ -2616,7 +2701,7 @@ impl Session {
         pastes: Vec<std::ops::Range<usize>>,
         confirmed: Option<&UndoBoundary>,
     ) -> Result<bool, ActionError> {
-        self.submit(Submission { own: false, id, prompt: prompt.into(), pastes }, confirmed)
+        self.submit(Submission { own: false, id, prompt: prompt.into(), pastes, tells: Vec::new() }, confirmed)
     }
 
     /// Whether this prompt id was recorded, even if its turn failed or was undone.
@@ -2628,7 +2713,8 @@ impl Session {
         let id = format!("msg_{}", uuid::Uuid::new_v4());
         let mut prompt = prompt.into();
         prompt.text = self.mask_text(&prompt.text);
-        self.submit_inner(Submission { id, prompt, own: false, pastes: Vec::new() }, None, true).unwrap_or(false)
+        let submission = Submission { id, prompt, own: false, pastes: Vec::new(), tells: Vec::new() };
+        self.submit_inner(submission, None, When::Idle).is_ok_and(Option::unwrap_or_default)
     }
 
     pub(crate) fn used_keys(&self) -> crate::redact::Redactor {
@@ -2671,15 +2757,15 @@ impl Session {
     }
 
     fn submit(&self, submission: Submission, confirmed: Option<&UndoBoundary>) -> Result<bool, ActionError> {
-        self.submit_inner(submission, confirmed, false)
+        self.submit_inner(submission, confirmed, When::Always).map(Option::unwrap_or_default)
     }
 
     fn submit_inner(
         &self,
         submission: Submission,
         confirmed: Option<&UndoBoundary>,
-        idle_only: bool,
-    ) -> Result<bool, ActionError> {
+        when: When,
+    ) -> Result<Option<bool>, ActionError> {
         let action = self.action_state();
         if matches!(&action, Err(ActionError::Writer(_)))
             && let Some(file) = &self.inner.file
@@ -2688,12 +2774,20 @@ impl Session {
         }
         // Check after any takeover reload, including when it found changes that need review.
         if self.has_submission(&submission.id) {
-            return Ok(false);
+            return Ok(Some(false));
         }
         let (mut state, _) = action?;
-        if state.closed || state.selection_invalid || (idle_only && (state.running || !self.inner.may_continue(&state)))
+        // A turn's end is queued with the state held.
+        if when == When::EndsRead
+            && self.inner.events.queue.lock().unwrap().events.iter().any(|e| matches!(e, Event::Idle(_)))
         {
-            return Ok(false);
+            return Ok(None);
+        }
+        if state.closed
+            || state.selection_invalid
+            || (when == When::Idle && (state.running || !self.inner.may_continue(&state)))
+        {
+            return Ok(Some(false));
         }
         match (self.staged().as_ref(), confirmed) {
             (None, None) => {}
@@ -2712,7 +2806,7 @@ impl Session {
         }
         if state.running {
             state.queue.push_back(submission);
-            return Ok(true);
+            return Ok(Some(true));
         }
         let unanswered = !std::mem::take(&mut state.asking).is_empty();
         state.answered = false;
@@ -2728,7 +2822,7 @@ impl Session {
                 inner.run(cancel).await
             }
         });
-        Ok(true)
+        Ok(Some(true))
     }
 
     /// Answers a call that asked. An answer for a call that is not waiting is ignored. When the
@@ -3042,16 +3136,18 @@ impl Session {
         writer
     }
 
+    /// What ends the writer of a handover the user asked for: closing, and [`Self::handing_over`]
+    /// with `false`, which is also the user's cancel.
+    pub fn handover_cancel(&self) -> CancellationToken {
+        let token = self.inner.close_cancel.child_token();
+        self.inner.state.lock().unwrap().handover_cancel = token.clone();
+        token
+    }
+
     /// Cancelled when this session closes (tab close, app exit, or replacement), so in-flight
     /// manual summary requests abort immediately.
     pub fn close_cancel(&self) -> CancellationToken {
         self.inner.close_cancel.clone()
-    }
-
-    /// What ends a handover's summary: closing, and the window, when the user cancels it. Not
-    /// [`Self::stop`]: the window hears of the user's Stop itself and cancels the handover then.
-    pub fn handover_cancel(&self) -> CancellationToken {
-        self.inner.close_cancel.child_token()
     }
 
     /// Stops the running turn, or leaves the calls that wait for an answer unrun. Messages waiting
@@ -3076,6 +3172,8 @@ impl Session {
             if self.inner.caller == Caller::Parent {
                 self.inner.calls.stopped.store(true, Ordering::Release);
             }
+            // Also a part whose turn is over.
+            self.inner.events.parts.stop();
             state.quiet = true;
             let unsent: Vec<_> = state.queue.drain(..).map(Submission::unsent).collect();
             let asking = !std::mem::take(&mut state.asking).is_empty() && !state.running;
@@ -3480,6 +3578,7 @@ impl Session {
             // Never call close_asks() here: ordinary close preserves unanswered parent permission
             // questions in history for reopen (only explicit Stop writes interrupted results).
             self.inner.close_cancel.cancel();
+            self.inner.events.parts.close();
             std::mem::take(&mut state.idle_summary).cancel();
             std::mem::take(&mut state.suggestion_cancel).cancel();
             if let Some(cancel) = &state.cancel {
@@ -3522,6 +3621,10 @@ impl Session {
                 && let Some(file) = &inner.file
             {
                 let _ = panics::caught_now(|| file.close_writer());
+            }
+            // Never on the window's thread.
+            if background {
+                inner.events.parts.ended(KILL_CLOSE_WAIT);
             }
             drop(closing_path);
         };
@@ -3707,7 +3810,12 @@ impl Inner {
         if let Some(at) = conversation.messages().iter().position(|m| m.id.as_deref() == Some(&staged.message_id)) {
             let kept = Conversation::new_unvalidated(conversation.messages()[..at].iter().cloned());
             self.events.usage.reset();
+            let undone = conversation.messages()[at].created.max(0) as u64;
             self.store.cut(&staged.message_id, kept).map_err(|e| format!("Could not save the undo: {e}"))?;
+            if let Some(file) = &self.file {
+                let since = std::time::UNIX_EPOCH + std::time::Duration::from_secs(undone);
+                claude_switch_core::compact::forget_parts_since(file.path(), since);
+            }
             if let Some(children) = &self.subagents {
                 children.discard_from(at);
             }
@@ -4136,10 +4244,12 @@ impl Inner {
                 // After Stop, an error or a limit only the user starts the next turn.
                 state.quiet |= stopped || end != End::Done;
                 // Messages the turn took and could not save: they come back, and the ones behind
-                // them too, so that none overtakes another.
+                // them too, so that none overtakes another. After Stop and after a failure the
+                // waiting ones come back as well: they would go into the same failure one by one.
                 let mut unsent: Vec<_> = self.events.steering.lock().unwrap().drain(..).collect();
                 if !unsent.is_empty()
                     || cancel.is_cancelled()
+                    || end.gives_back()
                     || state.selection_invalid
                     || self.store.has_unsaved_results()
                 {
@@ -4253,7 +4363,8 @@ impl Inner {
                 used: self.used.clone(),
                 check_point: Default::default(),
                 usage: self.events.usage.clone(),
-                progress: self.events.parts.clone(),
+                window_told: self.events.window_told.clone(),
+                parts: self.events.parts.clone(),
                 cancel: cancel.clone(),
                 retried: AtomicBool::new(false),
                 overflow_recoveries: Default::default(),
@@ -4385,7 +4496,6 @@ impl Inner {
         self.events.silence.set(None);
         drop(emit);
         drop(machine);
-        self.events.parts.finish(&cancel).await;
         let _ = forward.await;
         let (result, reset) = match ran {
             Ok(ran) => ran,
