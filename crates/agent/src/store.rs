@@ -183,6 +183,12 @@ impl Store {
         self.version.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Counts on from the store this one replaces, which held the same conversation: what was
+    /// written from an earlier version of it stays outdated.
+    pub(crate) fn count_on(&self, from: &Store) {
+        self.version.fetch_add(from.version(), std::sync::atomic::Ordering::AcqRel);
+    }
+
     fn changed(&self) {
         self.version.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }

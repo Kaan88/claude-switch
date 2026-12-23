@@ -3522,8 +3522,10 @@ fn failed_handover_client_build_holds_the_original_submission_without_taking_it(
         Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
     pane.drain();
     assert!(pane.port.send(Command::Handover { operation: 1, id: record.id.clone(), text: record.text.clone() }));
+    // The message comes back just before the turn says why it ended.
     pane.until("held after client failure", |p| {
-        p.status.outgoing.iter().any(|o| o.id == record.id && o.state == SendState::Held)
+        p.status.run == RunState::Idle
+            && p.status.outgoing.iter().any(|o| o.id == record.id && o.state == SendState::Held)
     });
     assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 1);
     assert!(pane.status.notice.as_deref().is_some_and(|s| s.contains("model client")));
@@ -3566,6 +3568,7 @@ fn a_message_saved_behind_a_summary_that_stayed_here_waits_for_a_press() {
         let session = pane.port.inner.lock().unwrap().session.clone();
         session.bind_handover(summary.id.clone(), &"checkpoint".into(), |_| false);
         pane.port.submitting(&[summary.id.clone(), "after".into()]);
+        start_goal(&pane, "sonnet", 3);
         assert!(pane.port.send(if saved {
             Command::Handover { operation: 1, id: summary.id.clone(), text: summary.text.clone() }
         } else {
@@ -3575,6 +3578,7 @@ fn a_message_saved_behind_a_summary_that_stayed_here_waits_for_a_press() {
         pane.send(2, "after", "Apply what we agreed on");
         settle(&mut pane);
         assert_eq!(held(&pane), [summary.id.as_str(), "after"], "saved: {saved}");
+        assert!(pane.status.native_goal.as_ref().is_some_and(|goal| !goal.active), "nor does the goal: {saved}");
         assert!(model.model_requests().is_empty(), "saved: {saved}");
         // A new press sends it.
         pane.port.submitting(&[]);
@@ -3582,6 +3586,29 @@ fn a_message_saved_behind_a_summary_that_stayed_here_waits_for_a_press() {
         pane.until("sent", |p| p.status.run == RunState::Idle && !model.model_requests().is_empty());
         assert_eq!(held(&pane), [summary.id.as_str()]);
     }
+}
+
+/// A summary that stayed is sent again by hand while the model changes: it stays, and what the user
+/// had already sent for the next model still goes.
+#[test]
+fn a_held_summary_sent_during_a_model_change_holds_up_nothing_sent_before() {
+    use crate::opencode_chat::types::Unsent;
+    let model = FakeModel::start(Vec::new());
+    let (port, _wake) = open_port(&model, &tempfile_dir("held-summary-change"));
+    let on = port.inner.lock().unwrap().status.model.clone().unwrap();
+    let endpoint = claude_switch_core::config::Endpoint { name: on.provider.clone(), ..Default::default() };
+    port.inner.lock().unwrap().meter.destinations.lock().unwrap().push(endpoint);
+    let summary = Unsent::handover("checkpoint");
+    assert!(port.send(Command::Adopt { operation: 1, unsent: vec![summary.clone()] }));
+    assert!(port.send(Command::Model(ModelRef { id: "next".into(), ..on })));
+    assert!(port.send(Command::Send { operation: 2, id: "for-next".into(), text: "Go on".into() }));
+    let waiting = || port.inner.lock().unwrap().meter.switch_sends.lock().unwrap().len();
+    assert_eq!(waiting(), 1);
+    assert!(port.send(Command::SendNow { id: summary.id.clone() }));
+    assert_eq!(waiting(), 1, "it still goes to the next model");
+    // Nor when the pane hands over a summary the port already holds.
+    assert!(port.send(Command::Adopt { operation: 3, unsent: vec![summary] }));
+    assert_eq!(waiting(), 1);
 }
 
 #[test]

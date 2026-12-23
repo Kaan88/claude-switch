@@ -2891,11 +2891,97 @@ fn a_model_change_is_refused_while_a_handover_waits_or_is_written() {
         };
         assert_eq!(boxed(&st).as_deref(), Some("/model opus"), "nothing typed is lost, writing: {writing}");
 
+        let said = |st: &AppState| {
+            let said = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().composer_notice();
+            said.is_some_and(|said| said == crate::native_chat::CHANGE_AFTER_HANDOVER)
+        };
+        st.drain_opencode_chats(Instant::now());
+        assert!(said(&st), "while it holds, writing: {writing}");
         st.cancel_native_handover(id);
+        st.drain_opencode_chats(Instant::now());
+        assert!(!said(&st), "it goes with the handover, writing: {writing}");
         st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().key(Instant::now(), &enter);
         assert_eq!(picked(&st, id).as_deref(), Some("opus"), "writing: {writing}");
         assert_eq!(boxed(&st), None);
     }
+}
+
+/// A change that turned up in spite of the refusals ends a handover that waits, before its summary
+/// is asked for, and one that is written, before it is used.
+#[test]
+fn a_model_change_beside_a_handover_ends_the_handover() {
+    for writing in [false, true] {
+        let (mut st, id, model, finish) = tab_with_a_held_reply("change-beside-handover", r#"{"goal":"work"}"#);
+        let session = st.tabs.get(id).unwrap().native.clone().unwrap().session;
+        if !writing {
+            stage_send(&mut st, id, "First");
+            dispatch_send(&mut st, id);
+        }
+        st.start_native_handover(id);
+        wait(&mut st, "the request", |_| model.model_requests().len() == 2);
+        assert_eq!(st.native_lives[&id].handover_waiting, !writing);
+        pick_opus(&st, id);
+        st.toasts.clear();
+        finish.send(()).unwrap();
+        wait(&mut st, "the handover ended", |st| !st.native_writing(id));
+        let said = if writing { "given up" } else { "once the model has changed" };
+        assert!(st.toasts.find(|t| t.contains(said)).is_some(), "writing: {writing}");
+        wait(&mut st, "the change is made", |st| st.tabs.get(id).unwrap().native.as_ref().unwrap().model == "opus");
+        assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().session, session, "writing: {writing}");
+        let summaries = model.model_requests().iter().filter(|r| r.json().to_string().contains("checkpoint")).count();
+        assert_eq!(summaries, usize::from(writing));
+    }
+}
+
+/// The dialog of the toolbar and of "Hand over as..." is another way to a handover.
+#[test]
+fn the_handover_dialog_is_refused_while_a_model_change_waits() {
+    use crate::dialogs::Dialog;
+    let (mut st, id, _model, _finish) = tab_with_a_held_reply("dialog-after-pick", "Done.");
+    let session = st.tabs.get(id).unwrap().native.clone().unwrap().session;
+    pick_opus(&st, id);
+    // A copy of the conversation is no handover.
+    let (source, ..) = st.prepare_native_handover_source(&session, Some(id), None).unwrap();
+    for from_tab in [true, false] {
+        if from_tab {
+            st.ask_tab_compact(id, None)
+        } else {
+            st.ask_compact_for(source.clone(), None, false)
+        }
+        assert!(st.dialog.is_none(), "from the tab: {from_tab}");
+        assert!(st.info.take().is_some_and(|i| i.message().contains("once the model has changed")));
+    }
+    // Picked while the dialog is open.
+    *st.native_lives[&id].meter.switch.lock().unwrap() = None;
+    st.ask_tab_compact(id, None);
+    let Some(Dialog::Compact(mut dialog)) = st.dialog.take() else { panic!("the dialog opens") };
+    pick_opus(&st, id);
+    dialog.make_with_claude(&mut st);
+    assert!(dialog.error_message().is_some_and(|why| why.contains("once the model has changed")));
+}
+
+/// What the dialog wrote is of the conversation as it was: still good after a change of the model
+/// alone, and outdated by a message sent after it, however alike the two turns are.
+#[test]
+fn a_dialogs_handover_is_outdated_by_a_message_after_a_model_change_not_by_the_change() {
+    let (mut st, id, _model, finish) = tab_with_a_held_reply("dialog-then-pick", "Done.");
+    finish.send(()).unwrap();
+    let session = st.tabs.get(id).unwrap().native.clone().unwrap().session;
+    let change = |st: &mut AppState, to: &str| {
+        let to = ModelRef { provider: "Claude".into(), id: to.into(), variant: None };
+        st.switch_native_model(id, to).unwrap();
+        opened(st, id);
+    };
+    // Each session of the tab has one turn, so that their own counts are the same.
+    change(&mut st, "opus");
+    seed_turn(&mut st, id, "Work on opus");
+    let (.., version) = st.prepare_native_handover_source(&session, Some(id), None).unwrap();
+    assert!(version.is_some_and(|v| v > 0));
+    change(&mut st, "sonnet");
+    assert_eq!(st.verify_handover_source(Some(id), &session, version, true), Ok(()));
+    seed_turn(&mut st, id, "Work on sonnet");
+    let why = st.verify_handover_source(Some(id), &session, version, true).unwrap_err();
+    assert!(why.contains("changed after handover preparation"), "{why}");
 }
 
 /// The picture of another message has nothing to do with a summary that the program wrote.

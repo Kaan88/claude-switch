@@ -10,6 +10,7 @@
 //! - A message that goes by itself says so, and one that says so does go.
 //! - A handover comes after every message sent before it.
 //! - A handover and a model change that waits are never there together: the later one is refused.
+//! - A handover's summary whose key check fails late stays, and everything sent after it with it.
 //!
 //! `CS_ORDER_SEED` runs one seed, `CS_ORDER_RUNS` that many from it on.
 use std::sync::mpsc;
@@ -64,6 +65,8 @@ struct Run {
     handover: bool,
     /// Its summary is being written.
     writing: bool,
+    /// A summary was sent and its key is still checked: the answer, and the press it was.
+    checking: Option<(mpsc::Sender<bool>, usize)>,
     presses: usize,
     operation: u64,
     seen: usize,
@@ -122,6 +125,7 @@ impl Run {
             taking: Vec::new(),
             handover: false,
             writing: false,
+            checking: None,
             presses: 0,
             operation: 0,
             seen: 0,
@@ -234,6 +238,44 @@ impl Run {
         self.port.inner.lock().unwrap().session.handing_over(holds);
     }
 
+    /// Nothing goes by itself any more, so that this can be the new session.
+    fn may_hand_over(&self) -> bool {
+        self.rests()
+            && !self.handover
+            && !self.writing
+            && self.meter.handover_refused().is_none()
+            && self.sent.iter().all(|s| s.done || s.pressed.is_none())
+    }
+
+    /// The first message of a handover's new session: its summary, whose key is checked first.
+    fn send_summary(&mut self, step: usize) -> String {
+        let id = format!("s{step:03}z");
+        let (answer, gate) = mpsc::channel();
+        let gate = Mutex::new(gate);
+        let session = self.port.inner.lock().unwrap().session.clone();
+        let checked = move |_: &Config| gate.lock().unwrap().recv().unwrap_or(false);
+        session.bind_handover(id.clone(), &id.as_str().into(), checked);
+        self.press(&id, false);
+        self.checking = Some((answer, self.presses));
+        let text = PromptText { handover: true, ..id.as_str().into() };
+        let operation = self.operation();
+        self.command(Command::Handover { operation, id: id.clone(), text });
+        id
+    }
+
+    /// The key check ends. Refused, the summary stays, and all that was sent after it.
+    fn checked(&mut self, good: bool) {
+        let Some((answer, summary)) = self.checking.take() else { return };
+        if !good {
+            for sent in self.sent.iter_mut().filter(|s| s.pressed.as_ref().is_some_and(|(at, _)| *at >= summary)) {
+                sent.pressed = None;
+                sent.done |= sent.goal;
+            }
+        }
+        answer.send(good).unwrap();
+        self.settle();
+    }
+
     /// The summary is cancelled, so the session goes on.
     fn end_summary(&mut self) -> bool {
         let wrote = std::mem::take(&mut self.writing);
@@ -313,7 +355,8 @@ impl Run {
             self.drain();
             let running = self.port.inner.lock().unwrap().session.is_running();
             let rests = if running {
-                self.status.run == RunState::Running && !self.gates.lock().unwrap().is_empty()
+                self.status.run == RunState::Running
+                    && (self.checking.is_some() || !self.gates.lock().unwrap().is_empty())
             } else {
                 self.status.run == RunState::Idle
             };
@@ -416,6 +459,9 @@ impl Run {
                 sent.done |= sent.goal;
             }
         }
+        drop(inner);
+        // Stopped, it comes back whatever the key is.
+        self.checked(true);
     }
 
     /// Whether the pick was taken.
@@ -452,6 +498,7 @@ impl Run {
         // The window ends with the app, and makes no change beside a handover.
         (self.handover, self.writing) = (false, false);
         if !change {
+            self.checking = None;
             // The old session ends with the app: nothing of it goes on beside the new one.
             let session = self.port.inner.lock().unwrap().session.clone();
             session.close();
@@ -488,7 +535,14 @@ impl Run {
         let rows = |run: &Run, pick: &dyn Fn(&Outgoing) -> bool| -> Vec<String> {
             run.status.outgoing.iter().filter(|o| pick(o)).map(|o| o.id.clone()).collect()
         };
-        let said = match self.roll(21) {
+        // Rare by chance alone: a summary once nothing waits, and a pick or a message during its check.
+        let event = match (self.checking.is_some(), self.roll(23)) {
+            (true, 8..=14) => 15,
+            (true, 17..=19) => 0,
+            (false, 0) if self.may_hand_over() => 20,
+            (_, event) => event,
+        };
+        let said = match event {
             0..=6 => {
                 let id = format!("m{step:03}z");
                 let picture = self.roll(3) == 0;
@@ -575,11 +629,16 @@ impl Run {
                 if self.status.run == RunState::Running && !queued.is_empty() {
                     let id = queued[self.roll(queued.len())].clone();
                     self.command(Command::SendNow { id });
-                    self.stopped(&queued);
+                    // Those behind a summary that is still checked do not go without it.
+                    let batch = if self.checking.is_some() { &[][..] } else { &queued };
+                    self.stopped(batch);
                     format!("Stop and send now {queued:?}")
                 } else if self.rests() && !held.is_empty() {
                     let id = held[self.roll(held.len())].clone();
-                    self.press(&id, false);
+                    // A summary is not sent while the model changes; what waits for that still goes.
+                    if !(id.starts_with('s') && self.meter.switch.lock().unwrap().is_some()) {
+                        self.press(&id, false);
+                    }
                     self.command(Command::SendNow { id: id.clone() });
                     format!("Send now {id}")
                 } else if !failed.is_empty() {
@@ -606,6 +665,17 @@ impl Run {
                         self.say_handover(!self.meter.sends_wait.load(std::sync::atomic::Ordering::Acquire));
                     }
                     format!("handover: {may}")
+                }
+            }
+            20 | 21 => {
+                if self.checking.is_some() {
+                    let good = self.roll(2) == 0;
+                    self.checked(good);
+                    format!("the summary's key is good: {good}")
+                } else if self.may_hand_over() {
+                    format!("summary {}", self.send_summary(step))
+                } else {
+                    "no summary".into()
                 }
             }
             _ => {
@@ -667,6 +737,7 @@ impl Run {
                 let _ = gate.send(());
             }
             self.end_summary();
+            self.checked(true);
             self.settle();
             let Some(left) = self.sent.iter().find(|s| !s.done && s.pressed.is_some()) else { break };
             if Instant::now() > deadline {

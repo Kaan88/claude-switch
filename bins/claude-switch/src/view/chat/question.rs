@@ -568,17 +568,20 @@ impl MenuShown {
         };
         let Some(question) = at.and_then(|at| questions.get(at)).filter(|_| self.question) else { return false };
         let options = question.options.len();
-        let same = |(shown, option): (&String, &claude_switch_core::transcript::QuestionOption)| {
+        let same = |(i, (shown, option)): (usize, (&String, &claude_switch_core::transcript::QuestionOption))| {
             let label = if question.multi_select {
                 screens::checkbox(shown).map(|(_, label)| label)
             } else {
                 Some(shown.as_str())
             };
-            label.is_some_and(|label| label_matches(label, &collapse(&option.label)))
+            let note = self.notes.get(i).map_or("", String::as_str);
+            label.is_some_and(|label| {
+                label_matches(label, &collapse(&option.label)) && whole_choice(label, note, option)
+            })
         };
         collapse(&self.title) == collapse(&question.question)
             && self.choices.len() >= options
-            && self.choices.iter().zip(&question.options).all(same)
+            && self.choices.iter().zip(&question.options).enumerate().all(same)
             // What follows the choices is the CLI's own, never a choice this call does not have.
             && self.choices.iter().enumerate().skip(options).all(|(i, shown)| {
                 self.other.is_some_and(|(other, _)| other == i)
@@ -1795,6 +1798,17 @@ fn label_matches(text: &str, label: &str) -> bool {
     // The label alone, the label with its description on the same row, or a long label wrapped
     // at a space (its first row only).
     text == label || after(text, label) || text.chars().count() >= 12 && after(label, text)
+}
+
+/// Whether a choice's row and the rows under it say `option` and nothing else: its label, alone or
+/// with its description. One label can be the start of another, which `label_matches` lets pass.
+fn whole_choice(row: &str, note: &str, option: &claude_switch_core::transcript::QuestionOption) -> bool {
+    let shown = squash(row) + &squash(note);
+    let label = squash(&option.label);
+    let whole = format!("{label}{}", squash(&option.description));
+    // Cut by the screen, but not within the label.
+    let cut = |rest: &str| rest.len() > label.len() && whole.starts_with(rest);
+    shown == whole || note.is_empty() && shown == label || shown.strip_suffix('…').is_some_and(cut)
 }
 
 fn question_menu(

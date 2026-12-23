@@ -1971,6 +1971,11 @@ impl AppState {
         Err("Send at least one turn before handing over this native session.".into())
     }
 
+    /// Why no handover of native tab `id` may begin now ([`crate::native_chat::Meter::handover_refused`]).
+    pub(crate) fn native_handover_refused(&self, id: u64) -> Option<&'static str> {
+        self.native_lives.get(&id)?.meter.handover_refused()
+    }
+
     /// Verifies that the handover source (Claude tab or native session) is still valid and
     /// ready before sending text to any summary writer (B12).
     pub(crate) fn verify_handover_source(
@@ -1988,6 +1993,9 @@ impl AppState {
                 };
                 if native.session != id {
                     return Err("The tab's session changed. Nothing was sent.".into());
+                }
+                if let Some(why) = self.native_handover_refused(tid) {
+                    return Err(why.into());
                 }
                 if let Some(live) = self.native_lives.get(&tid)
                     && let Some(session) = live.meter.session()
@@ -4952,7 +4960,7 @@ impl AppState {
             self.toast("Nothing to hand over yet.".into(), Instant::now());
             return;
         }
-        if let Some(why) = self.native_lives.get(&id).and_then(|l| l.meter.handover_refused()) {
+        if let Some(why) = self.native_handover_refused(id) {
             self.toast(why.into(), Instant::now());
             return;
         }
@@ -4994,7 +5002,7 @@ impl AppState {
         if self.native_lives.get(&id).is_some_and(|l| l.meter.is_selection_invalid()) {
             return;
         }
-        if let Some(why) = self.native_lives.get(&id).and_then(|l| l.meter.handover_refused()) {
+        if let Some(why) = self.native_handover_refused(id) {
             self.cancel_native_handover(id);
             self.toast(why.into(), Instant::now());
             return;

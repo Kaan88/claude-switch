@@ -1273,13 +1273,17 @@ impl Inner {
         }
         self.meter.limit.lock().unwrap().clear();
         if self.changing_target() {
+            // Sent again by hand, it has nothing behind it: what waits for the change was sent before.
+            let first = !self.status.outgoing.iter().any(|o| o.id == id);
             let generated = text.handover;
             self.set_outgoing(&id, text, SendState::Held);
             if self.session.is_selection_invalid() {
                 return true;
             }
             if generated {
-                self.summary_stays();
+                if first {
+                    self.summary_stays();
+                }
                 self.notice(HANDOVER_HELD);
                 return true;
             }
@@ -1294,9 +1298,14 @@ impl Inner {
         self.submit(Waiting { id, expected: expected.cloned(), behind }, text)
     }
 
-    /// The handover's summary did not go in: what the user sent after it does not go without it.
+    /// The handover's summary did not go in: what the user sent after it does not go without it,
+    /// wherever it waits. The session's own queue comes back with the summary.
     fn summary_stays(&mut self) {
         self.line.clear();
+        self.meter.switch_sends.lock().unwrap().clear();
+        if let Some(goal) = self.meter.goal.lock().unwrap().as_mut().filter(|goal| goal.unstarted().is_some()) {
+            goal.pause("Paused");
+        }
         self.without_summary = self.submitting.iter().map(|(id, _)| id.clone()).collect();
     }
 
@@ -2120,7 +2129,8 @@ impl Inner {
                 self.ack(operation);
                 self.refresh_recorded();
                 for u in unsent {
-                    let summary = u.text.handover && !self.session.has_submission(&u.id);
+                    let known = self.status.outgoing.iter().any(|o| o.id == u.id);
+                    let summary = u.text.handover && !known && !self.session.has_submission(&u.id);
                     self.sent_behind(&u.id);
                     self.without_summary.retain(|id| *id != u.id);
                     self.adopt(u);

@@ -1082,7 +1082,7 @@ impl Session {
             keys: _,              // dropped: rebuilt for the new endpoint/key
             key_loader: _,        // dropped: replaced by incoming key_loader
             used: _,              // carried via file.replace_writer's merged redactor
-            store: _,             // carried via history file reload
+            store,                // carried via history file reload; its version goes on below
             tools: _,             // carried: running shells handed over
             events: _,            // dropped: old pane's event channel ends with old port
             turn: _,              // dropped: switch_model requires !state.running
@@ -1145,6 +1145,7 @@ impl Session {
                             skip_live,
                         )?;
                         file.replaced_by(next);
+                        session.inner.store.count_on(store);
                         Ok(session)
                     },
                 )

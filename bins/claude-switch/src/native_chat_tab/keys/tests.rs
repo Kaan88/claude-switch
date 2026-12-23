@@ -719,6 +719,58 @@ fn check_handover(case: &str, send_now: bool) {
     }
 }
 
+/// The summary's key is refused after the user picked another model and sent a message for it: the
+/// change is made, and the message does not go into the empty conversation.
+#[test]
+fn a_message_for_the_next_model_waits_when_the_summary_before_it_is_refused() {
+    use super::super::tests::{dispatch_send, stage_send};
+    use crate::opencode_chat::types::SendState;
+    let (release, gate) = std::sync::mpsc::channel();
+    let reply = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let summary = fake::Reply::Gate(gate, Box::new(reply(r#"{"goal":"continue-fixture"}"#)));
+    let mut f = fixture_with("late-refusal", vec![reply("Original answer."), summary], script("."), &|_, _| {});
+    let id = f.id;
+    let source = f.st.native_session(id).unwrap();
+    source.send("Original prompt");
+    // Not drained by the window, which would ask for a title.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while source.is_running() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    source.drain();
+    f.st.start_native_handover(id);
+    wait(&mut f, "summary request", |f| f.asked() >= 2);
+    let (started, reading) = std::sync::mpsc::channel();
+    let (refuse, gate) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Mutex::new(gate);
+    super::NEXT_LOADER.set(Some(Box::new(move || {
+        let _ = started.send(());
+        let _ = gate.lock().unwrap().recv();
+        Err("Fixture key unavailable".into())
+    })));
+    release.send(()).unwrap();
+    wait(&mut f, "the summary's key is read", |_| reading.try_recv().is_ok());
+    let status =
+        |f: &Fixture| f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().clone();
+    wait(&mut f, "the summary is on its way", |f| status(f).outgoing.iter().any(|o| o.state == SendState::Sending));
+    let pick = ModelRef { provider: f.b_name.clone(), id: "sonnet".into(), variant: None };
+    f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(pick);
+    stage_send(&mut f.st, id, "Apply what we agreed on");
+    dispatch_send(&mut f.st, id);
+    assert_eq!(f.st.native_meter(id).unwrap().switch_sends.lock().unwrap().len(), 1, "it waits for the change");
+    drop(refuse);
+    wait(&mut f, "the tab is on B", |f| {
+        f.st.tabs.get(id).unwrap().native.as_ref().unwrap().endpoint == f.b_name && f.ready(id)
+    });
+    f.turn_ends(id);
+    assert!(f.b.model_requests().is_empty(), "nothing goes without the summary");
+    let status = status(&f);
+    assert_eq!(status.outgoing.len(), 2);
+    assert!(status.outgoing.iter().all(|o| o.state == SendState::Held), "{:?}", status.outgoing);
+    assert!(status.outgoing[0].text.handover && status.native_sends_waiting.is_empty());
+}
+
 #[test]
 fn failed_switch_keeps_the_original_writer_and_pane() {
     let mut f = fixture("bad-switch", ".", ".");

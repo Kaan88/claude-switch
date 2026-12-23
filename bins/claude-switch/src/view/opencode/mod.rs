@@ -504,6 +504,12 @@ impl OpenCodePane {
             self.panel.observe_order(&self.status.panels);
             changed = true;
         }
+        if self.composer.limit_notice() == Some(crate::native_chat::CHANGE_AFTER_HANDOVER)
+            && self.port.change_refused().is_none()
+        {
+            self.composer.drop_notice(crate::native_chat::CHANGE_AFTER_HANDOVER);
+            changed = true;
+        }
         self.tell_submissions();
         let updates = self.port.drain_with_switch_blocked(&|| {
             self.switching_blocked()

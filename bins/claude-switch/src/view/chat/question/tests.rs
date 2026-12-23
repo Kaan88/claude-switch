@@ -2939,6 +2939,39 @@ fn text_typed_for_a_question_on_the_screen_goes_when_the_call_asks_another() {
     }
 }
 
+/// One label can be the start of another. The same choice stays the same however the screen draws it.
+#[test]
+fn text_typed_for_a_question_on_the_screen_stays_only_for_the_very_same_choices() {
+    let long = "Production in the European region";
+    // The first choice's rows on the screen, the call's label, and whether they are the same.
+    let cases = [
+        ("Production servers Europe\r\n     I write it", "Production servers", false),
+        ("Production servers\r\n     I write it", "Production servers Europe", false),
+        ("Production servers\r\n     Another description", "Production servers", false),
+        ("Production servers\r\n     I write it", "Production servers", true),
+        ("Production servers", "Production servers", true),
+        ("Production servers I write it", "Production servers", true),
+        ("Production in the\r\n     European region\r\n     I write it", long, true),
+        ("Production in the\r\n     European region\r\n     I write it", "Production in the", false),
+        ("Production servers\r\n     I wri…", "Production servers", true),
+        ("Production ser…", "Production servers", false),
+    ];
+    for (rows, label, same) in cases {
+        let mut asked = question(false);
+        asked.options[0].label = label.into();
+        let mut f = Fixture::new(vec![asked]);
+        f.tab().pane.as_mut().unwrap().model.chat.pending = None;
+        f.screen(&menu(0, None).replace("Me\r\n     I write it", rows), Instant::now());
+        f.sync();
+        assert!(f.chat().question.menu.is_some(), "{rows:?}");
+        f.chat().question.field.set_text("Both of us");
+        f.tab().pane.as_mut().unwrap().model.chat.pending = Some(AT);
+        f.sync();
+        assert!(f.chat().question.item.is_some());
+        assert_eq!(f.chat().question.field.text(), if same { "Both of us" } else { "" }, "{rows:?} for {label:?}");
+    }
+}
+
 #[test]
 fn enter_held_on_open_terminal_answers_nothing_there() {
     let mut f = Fixture::new(vec![question(false)]);
