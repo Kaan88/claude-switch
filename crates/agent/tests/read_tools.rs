@@ -575,6 +575,7 @@ fn read_names_utf_16_and_does_not_show_it() {
         t.file(name, bytes(text));
         let why = Read.call(&t.cx(), &input(json!({"file_path": name}))).unwrap_err();
         assert!(why.contains("UTF-16"), "{name}: {why}");
+        assert!(why.contains("into a copy, because Undo does not cover commands"), "{name}: {why}");
     }
 }
 
@@ -631,8 +632,8 @@ fn grep_says_when_it_searched_files_that_are_not_utf_8() {
 #[test]
 fn grep_finds_the_end_of_a_line_in_crlf_files() {
     let t = Tree::new("grep-crlf");
-    t.file("dos.txt", "one end\r\nend two\r\n\r\nend\r\n");
-    t.file("unix.txt", "one end\nend two\n\nend\n");
+    t.file("dos.txt", "one end\r\nend two\r\n\r\nend\r\ndocs\\report\r\n");
+    t.file("unix.txt", "one end\nend two\n\nend\ndocs\\report\n");
     for file in ["dos.txt", "unix.txt"] {
         let grep = |pattern: &str| {
             let input = json!({"pattern": pattern, "output_mode": "content", "path": file});
@@ -644,6 +645,7 @@ fn grep_finds_the_end_of_a_line_in_crlf_files() {
         assert_eq!(grep("^$"), ["3"], "{file}");
         assert_eq!(grep("^.{7}$"), ["1", "2"], "{file}");
         assert_eq!(grep(r"end\s"), ["2"], "{file}");
+        assert_eq!(grep(r"\\report$"), ["5"], "{file}");
         assert_eq!(grep(r"end\r"), if file == "dos.txt" { &["1", "4"][..] } else { &["No matches found."] }, "{file}");
     }
 }

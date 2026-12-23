@@ -130,9 +130,10 @@ impl Read {
         }
         if !command_log && (prefix.starts_with(b"\xFF\xFE") || prefix.starts_with(b"\xFE\xFF")) {
             return Err(format!(
-                "{} looks like UTF-16 text, which Read does not show; it was not read. Convert it to UTF-8 with a \
-                 command, or read and write it with commands.",
-                shown(path)
+                "{} looks like UTF-16 text, which Read does not show; it was not read. {}; or read and write it with \
+                 commands.",
+                shown(path),
+                super::write::INTO_A_COPY
             ));
         }
         if prefix.contains(&0) {

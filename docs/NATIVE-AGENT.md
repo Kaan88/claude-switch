@@ -183,7 +183,9 @@ skills, and the tools of the tab's MCP servers.
   protected file or to nothing, or that has a protected name itself, asks. A card for a link names the
   file that will change. The answer holds for the file the link led to when the card came, also after
   a restart or when another window takes over the chat; a card saved by an earlier version holds for
-  the file it shows when it comes back. A link through a folder that is not there is refused.
+  the file it shows when it comes back. A link that leads to no file and would not lead to a new one either, such
+  as one through a folder that is not there, is refused without a question. If a link turns out not to
+  lead to the file that was written, the file stays, Undo knows of it, and the agent is told where it is.
 - **Files with other names (hard links).** Write and Edit replace the file they are given, so the other
   names keep the text it had, and the agent is told so. This is not refused: package stores such as
   pnpm's fill a project's folders with hard links, and writing in place would change the store and
@@ -192,7 +194,8 @@ skills, and the tools of the tab's MCP servers.
   and time are the same. A Read that failed, such as one past the end of the file, does not count.
 - **Line ends.** Edit finds a place whatever its line ends are, counts all of them, and each keeps its
   own. Write keeps CRLF in a file that has only that. In a file that mixes both, a line that stays
-  keeps its own, and a new line takes that of the line before it.
+  keeps its own, one that takes the place of another takes that one's, and a new line takes that of the
+  line before it. An Edit that would leave the file as it is changes nothing and says so.
 - **Text that is not UTF-8.** Read shows it with a note that some letters are not shown right, and
   Grep marks such letters with a replacement sign and says so. Grep also names such files when it
   finds nothing in them, since a pattern with a letter outside ASCII cannot match there. Write and
@@ -286,7 +289,8 @@ skills, and the tools of the tab's MCP servers.
   session's own command logs and its subagents' logs.
   Seven-day retention starts once each command finishes.
 - **Undo** keeps a file if it was changed outside the tools between edits in the same turn. In a folder
-  that tells `Notes.txt` from `notes.txt`, also on Windows and macOS, they are two files.
+  that tells `Notes.txt` from `notes.txt`, also on Windows and macOS, they are two files,
+  and so are two files of one name in folders that it tells apart in that way.
 - **WebFetch** reads one page of text, up to 5 MiB, within 30 seconds, and gives the model at most
   100,000 characters, and says when it cut the page. It cannot sign in or run scripts. A redirect to
   another host, to another port or from `https` to `http` is not followed: the model is told the

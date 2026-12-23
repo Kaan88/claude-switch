@@ -66,6 +66,19 @@ struct Lines {
     names_cr: bool,
 }
 
+/// Whether a regular expression has a carriage return in it, and not only an `r` behind an escaped `\`.
+fn names_cr(pattern: &str) -> bool {
+    let mut rest = pattern;
+    while let Some(at) = rest.find(['\r', '\\']) {
+        let escaped = &rest[at + 1..];
+        if rest[at..].starts_with('\r') || ["r", "x0d", "x0D"].iter().any(|cr| escaped.starts_with(cr)) {
+            return true;
+        }
+        rest = escaped.char_indices().nth(1).map_or("", |(next, _)| &escaped[next..]);
+    }
+    false
+}
+
 impl Matcher for Lines {
     type Captures = NoCaptures;
     type Error = NoError;
@@ -169,8 +182,7 @@ impl Grep {
             .case_insensitive(flag(input, "-i").unwrap_or(false))
             .build(pattern)
             .map_err(|e| format!("Not a valid regular expression: {e}"))?;
-        let names_cr = ["\r", "\\r", "\\x0d", "\\x0D"].iter().any(|cr| pattern.contains(cr));
-        let matcher = Lines { regex: matcher, names_cr };
+        let matcher = Lines { regex: matcher, names_cr: names_cr(pattern) };
         let only = match string(input, "glob") {
             Some(g) => Some(
                 globset::GlobBuilder::new(&g.replace('\\', "/"))
@@ -296,6 +308,22 @@ impl Grep {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_r_behind_an_escaped_backslash_is_no_carriage_return() {
+        for (pattern, names) in [
+            (r"end\r", true),
+            ("end\r", true),
+            (r"a\x0d", true),
+            (r"\\\r$", true),
+            (r"\\report$", false),
+            (r"\\x0d", false),
+            (r"\ş\\r\", false),
+            ("r", false),
+        ] {
+            assert_eq!(names_cr(pattern), names, "{pattern}");
+        }
+    }
 
     #[test]
     fn a_file_is_not_read_on_once_the_limit_is_reached() {

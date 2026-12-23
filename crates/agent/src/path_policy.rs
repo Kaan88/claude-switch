@@ -1091,7 +1091,8 @@ fn component_eq(a: Component<'_>, b: Component<'_>) -> bool {
 /// Whether two names are one file's in the same folder. On Windows without regard to case, as its file
 /// systems compare it: letter by letter, and with none of its own for `ı`, whose capital is an ASCII `I`.
 fn name_eq_on(windows: bool, a: &OsStr, b: &OsStr) -> bool {
-    if !windows {
+    // The same letters: nearly every call, and a script may make many thousands.
+    if a == b || !windows {
         return a == b;
     }
     let (Some(a), Some(b)) = (a.to_str(), b.to_str()) else { return a.eq_ignore_ascii_case(b) };

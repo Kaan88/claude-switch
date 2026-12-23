@@ -127,8 +127,8 @@ impl ToolApproval<Loaded> for Policy {
 
 /// What a look at the disk finds out about one call.
 struct Found {
-    /// It names Switch's own folder: refused whatever the rules say.
-    own: Option<String>,
+    /// It names Switch's own folder, or a link that no write goes through: refused whatever the rules say.
+    refused: Option<String>,
     allowed: bool,
     reason: Option<String>,
     /// For a command: what it would run with.
@@ -169,9 +169,9 @@ impl Policy {
             let (name, call, input) = (name.clone(), call.clone(), input.clone());
             let (tools, call_id) = (self.tools.clone(), id.to_owned());
             crate::runtime::on_disk(move || {
-                let mut found = Found { own: None, allowed: true, reason: None, scope: None, remembered: false };
-                found.own = own.and_then(|cx| cx.refuses_own_folder(&name, call.arguments.as_ref()));
-                if found.own.is_some() || quiet {
+                let mut found = Found { refused: None, allowed: true, reason: None, scope: None, remembered: false };
+                found.refused = own.and_then(|cx| cx.refuses_own_folder(&name, call.arguments.as_ref()));
+                if found.refused.is_some() || quiet {
                     return found;
                 }
                 if reads {
@@ -202,6 +202,9 @@ impl Policy {
                     found.scope = Some(scope);
                 }
                 if !found.allowed {
+                    if matches!(name.as_str(), "Write" | "Edit") {
+                        found.refused = tools.context().refuses_link(&input);
+                    }
                     found.reason = crate::rules::naming_the_link(&cwd, &name, &input, found.reason);
                 }
                 found
@@ -212,7 +215,7 @@ impl Policy {
             Ok(found) => found,
             Err(reason) => return ApprovalDecision::Deny { reason },
         };
-        if let Some(reason) = found.own {
+        if let Some(reason) = found.refused {
             return ApprovalDecision::Deny { reason };
         }
         if quiet {

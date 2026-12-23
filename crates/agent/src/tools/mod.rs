@@ -385,6 +385,11 @@ impl Context {
         self.approved_reads.lock().unwrap().remove(request_id)
     }
 
+    /// Why a Write or Edit through a link is refused whatever the answer to its question would be.
+    pub(crate) fn refuses_link(&self, input: &Value) -> Option<String> {
+        write::real_file(&self.resolve(input["file_path"].as_str()?)).err()
+    }
+
     /// The file a Write or Edit call that asks is for, to save with the question.
     pub(crate) fn asked_target(&self, request_id: &str) -> Option<PathBuf> {
         self.asked_targets.lock().unwrap().get(request_id).cloned()

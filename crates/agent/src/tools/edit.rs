@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use serde_json::{Value, json};
 
-use super::write::{check_read, not_utf8, other_names, read_now, real_file, replace_read};
+use super::write::{check_read, not_utf8, other_names, read_now, real_file, replace_read, where_it_is};
 use super::{Context, Handler, Output, flag, shown, string};
 use crate::undo::{Place, There};
 
@@ -75,47 +75,50 @@ impl Edit {
             out.extend_from_slice(b"\xEF\xBB\xBF");
         }
         out.extend_from_slice(changed.as_bytes());
+        if out == *bytes {
+            return Err(format!("{} already reads like that: nothing to change.", shown(&path)));
+        }
         cx.check_write_boundary(rule_authorized, raw_path, &named)?;
         let names = other_names(&path);
         cx.before_change(&path)?;
         replace_read(&named, &path, &place, &now, &out, || cx.check_write_boundary(rule_authorized, raw_path, &named))?;
         cx.after_change(&path, &out);
         cx.note_written(&path, &out);
+        let link = where_it_is(&named, &path)?;
         Ok(if count == 1 {
-            format!("Edited {}.{names}", shown(&path))
+            format!("Edited {}.{link}{names}", shown(&path))
         } else {
-            format!("Edited {}: {count} places replaced.{names}", shown(&path))
+            format!("Edited {}: {count} places replaced.{link}{names}", shown(&path))
         })
     }
 }
 
-/// A text as the model sees it (Read shows no `\r`), and which of its line ends are `\r\n`.
+/// A text as the model sees it (Read shows no `\r`), and its line ends.
 struct Lines {
     text: String,
-    /// Where in `text` the line ends stand that are `\r\n` in the file.
-    crlf: Vec<usize>,
+    /// Where each line end stands in `text`, and whether it is `\r\n` in the file.
+    ends: Vec<(usize, bool)>,
 }
 
 impl Lines {
     fn of(file: &str) -> Lines {
-        let mut lines = Lines { text: String::with_capacity(file.len()), crlf: Vec::new() };
-        for (n, part) in file.split("\r\n").enumerate() {
-            if n > 0 {
-                lines.crlf.push(lines.text.len());
+        let mut lines = Lines { text: String::with_capacity(file.len()), ends: Vec::new() };
+        for part in file.split_inclusive('\n') {
+            let line = part.strip_suffix('\n').unwrap_or(part);
+            let text = line.strip_suffix('\r').filter(|_| line.len() < part.len()).unwrap_or(line);
+            lines.text.push_str(text);
+            if line.len() < part.len() {
+                lines.ends.push((lines.text.len(), text.len() < line.len()));
                 lines.text.push('\n');
             }
-            lines.text.push_str(part);
         }
         lines
     }
 
-    fn is_crlf(&self, at: usize) -> bool {
-        self.crlf.binary_search(&at).is_ok()
-    }
-
     /// Whether each line end within `place` is `\r\n`.
     fn ends(&self, place: &Range<usize>) -> Vec<bool> {
-        self.text[place.clone()].match_indices('\n').map(|(at, _)| self.is_crlf(place.start + at)).collect()
+        let from = self.ends.partition_point(|(at, _)| *at < place.start);
+        self.ends[from..].iter().take_while(|(at, _)| *at < place.end).map(|(_, crlf)| *crlf).collect()
     }
 
     /// The file's own text within `place`.
@@ -123,42 +126,104 @@ impl Lines {
         push_lines(&self.text[place.clone()], self.ends(&place), out);
     }
 
-    /// `new` for the text within `place`: a line that stays keeps its own end, and one that comes in
-    /// takes that of the line before it.
+    /// `new` for the text within `place`: a line that stays keeps its own end, one that takes the place
+    /// of another takes that one's, and one that comes in takes that of the line before it.
     fn put(&self, place: Range<usize>, new: &str, out: &mut String) {
-        let old: Vec<&str> = self.text[place.clone()].split('\n').collect();
+        if !new.contains('\n') {
+            out.push_str(new);
+            return;
+        }
         let ends = self.ends(&place);
         // The end of the line that the place stands in, or else of the one before it.
-        let around = match self.text[place.end..].find('\n') {
-            Some(at) => self.is_crlf(place.end + at),
-            None => self.text[..place.start].rfind('\n').is_some_and(|at| self.is_crlf(at)),
-        };
+        let after = self.ends.partition_point(|(at, _)| *at < place.end);
+        let around = self.ends.get(after).or_else(|| self.ends[..after].last()).is_some_and(|(_, crlf)| *crlf);
+        let old: Vec<&str> = self.text[place].split('\n').collect();
         let lines: Vec<&str> = new.split('\n').collect();
-        let most = old.len().min(lines.len());
-        let start = old.iter().zip(&lines).take_while(|(a, b)| a == b).count().min(most);
-        let end = old.iter().rev().zip(lines.iter().rev()).take_while(|(a, b)| a == b).count().min(most - start);
-        // Between them: a line whose text is there once, or always with the same end.
-        let mut same: HashMap<&str, Option<bool>> = HashMap::new();
-        for (line, crlf) in old.iter().zip(&ends) {
-            same.entry(line).and_modify(|known| *known = known.filter(|known| known == crlf)).or_insert(Some(*crlf));
+        let stays = unchanged(&old, &lines);
+        // Lines that are gone from their place: one of the same text elsewhere is one that moved.
+        let mut gone: HashMap<&str, bool> = HashMap::new();
+        let mut from = 0;
+        for at in stays.iter().flatten().copied().chain([old.len()]) {
+            gone.extend((from..at).filter_map(|n| Some((old[n], *ends.get(n)?))));
+            from = at + 1;
         }
         let mut before = ends.first().copied().unwrap_or(around);
         let mut kept = Vec::with_capacity(lines.len());
+        // The line of the old text whose place the next one has, and the next that stays.
+        let (mut at, mut next) = (0, stays.iter().flatten().copied().chain([old.len()]).peekable());
         for (n, line) in lines[..lines.len() - 1].iter().enumerate() {
-            let own = if n < start {
-                ends.get(n).copied()
-            } else if lines.len() - n <= end {
-                ends.get(old.len() - (lines.len() - n)).copied()
-            } else if lines.len() == old.len() {
-                ends.get(n).copied()
+            let own = if let Some(own) = stays[n] {
+                next.next();
+                at = own + 1;
+                ends.get(own).copied()
             } else {
-                same.get(line).copied().flatten()
+                let place = next.peek().is_some_and(|next| at < *next).then_some(at);
+                at += usize::from(place.is_some());
+                gone.remove(line).or_else(|| ends.get(place?).copied())
             };
             before = own.unwrap_or(before);
             kept.push(before);
         }
         push_lines(new, kept, out);
     }
+}
+
+/// For each line of `new`, the one of `old` that it is. Lines that are alike at both ends are the same
+/// ones, and so are those that each text has once, in the same order; between them the same again.
+fn unchanged(old: &[&str], new: &[&str]) -> Vec<Option<usize>> {
+    let mut same = vec![None; new.len()];
+    let mut todo = vec![(0..old.len(), 0..new.len())];
+    while let Some((mut o, mut n)) = todo.pop() {
+        while !o.is_empty() && !n.is_empty() && old[o.start] == new[n.start] {
+            same[n.start] = Some(o.start);
+            (o.start, n.start) = (o.start + 1, n.start + 1);
+        }
+        while !o.is_empty() && !n.is_empty() && old[o.end - 1] == new[n.end - 1] {
+            (o.end, n.end) = (o.end - 1, n.end - 1);
+            same[n.end] = Some(o.end);
+        }
+        if o.is_empty() || n.is_empty() {
+            continue;
+        }
+        // How often each line is there, and where.
+        let mut seen: HashMap<&str, [(usize, usize); 2]> = HashMap::new();
+        for (side, (text, range)) in [(old, o.clone()), (new, n.clone())].into_iter().enumerate() {
+            for at in range {
+                let seen = &mut seen.entry(text[at]).or_default()[side];
+                *seen = (seen.0 + 1, at);
+            }
+        }
+        let pairs: Vec<(usize, usize)> = n
+            .clone()
+            .filter_map(|at| match seen[new[at]] {
+                [(1, own), (1, _)] => Some((own, at)),
+                _ => None,
+            })
+            .collect();
+        // The most of them that keep their order: `last[k]` ends a row of `k + 1`.
+        let (mut last, mut before): (Vec<usize>, Vec<Option<usize>>) = (Vec::new(), Vec::new());
+        for (at, pair) in pairs.iter().enumerate() {
+            let row = last.partition_point(|&l| pairs[l].0 < pair.0);
+            before.push(row.checked_sub(1).map(|row| last[row]));
+            match last.get_mut(row) {
+                Some(l) => *l = at,
+                None => last.push(at),
+            }
+        }
+        let mut at = last.last().copied();
+        let any = at.is_some();
+        while let Some(pair) = at {
+            let (own, line) = pairs[pair];
+            same[line] = Some(own);
+            todo.push((own + 1..o.end, line + 1..n.end));
+            (o.end, n.end) = (own, line);
+            at = before[pair];
+        }
+        if any {
+            todo.push((o, n));
+        }
+    }
+    same
 }
 
 fn push_lines(text: &str, crlf: Vec<bool>, out: &mut String) {
@@ -173,7 +238,7 @@ fn push_lines(text: &str, crlf: Vec<bool>, out: &mut String) {
 /// A file's whole new text with the line ends of the old one, where that has any `\r\n`.
 pub(super) fn with_line_ends_of(old: &str, new: &str) -> String {
     let lines = Lines::of(old);
-    if lines.crlf.is_empty() {
+    if !lines.ends.iter().any(|(_, crlf)| *crlf) {
         return new.to_owned();
     }
     let mut out = String::with_capacity(new.len());
@@ -188,14 +253,13 @@ pub fn replace(text: &str, old: &str, new: &str, all: bool) -> Result<(String, u
     if old == new {
         return Err("old_string and new_string differ only in line ends, which are kept: nothing to change.".into());
     }
-    let places: Vec<Range<usize>> = file.text.match_indices(&old).map(|(at, _)| at..at + old.len()).collect();
-    let count = places.len();
+    let count = file.text.matches(&old).count();
     if count == 1 || (count > 1 && all) {
         let (mut out, mut done) = (String::with_capacity(text.len()), 0);
-        for place in places {
-            file.push(done..place.start, &mut out);
-            done = place.end;
-            file.put(place, &new, &mut out);
+        for (at, _) in file.text.match_indices(&old) {
+            file.push(done..at, &mut out);
+            done = at + old.len();
+            file.put(at..done, &new, &mut out);
         }
         file.push(done..file.text.len(), &mut out);
         return Ok((out, count));
@@ -265,6 +329,44 @@ mod tests {
     fn crlf_is_kept() {
         let (out, _) = replace("one\r\ntwo\r\nthree\r\n", "two\nthree", "2\n3", false).unwrap();
         assert_eq!(out, "one\r\n2\r\n3\r\n");
+    }
+
+    /// A change that adds as many lines as it takes away leaves the others their ends.
+    #[test]
+    fn a_line_that_stays_keeps_its_end_when_others_come_and_go() {
+        let text = "A\r\nB\nC\r\nD\n";
+        for (new, out) in [
+            ("A\nX\nB\nD\n", "A\r\nX\r\nB\nD\n"),
+            ("B\nC\nD\nE\n", "B\nC\r\nD\nE\n"),
+            // One that takes the place of another, and one that moved.
+            ("A\nb\nC\nD\n", "A\r\nb\nC\r\nD\n"),
+            ("A\nC\nB\nD\n", "A\r\nC\r\nB\nD\n"),
+        ] {
+            assert_eq!(super::with_line_ends_of(text, new), out, "{new:?}");
+            assert_eq!(replace(text, "A\nB\nC\nD\n", new, false).unwrap().0, out, "{new:?}");
+        }
+        // Lines that are there more than once.
+        let (text, new) = ("{\r\n}\n{\r\n\n}\r\nend\n", "{\n}\nnew\n{\n\nx\n}\n");
+        assert_eq!(super::with_line_ends_of(text, new), "{\r\n}\nnew\n{\r\n\nx\n}\r\n");
+    }
+
+    /// A file of one long line, with a match in each few bytes: twice the size is about twice the work.
+    #[test]
+    fn the_time_for_many_places_grows_with_the_file() {
+        for new in ["\"b\"", "\"b\n\""] {
+            let time = |places: usize| {
+                let text = "\"a\",".repeat(places);
+                let started = std::time::Instant::now();
+                assert_eq!(replace(&text, "\"a\"", new, true).unwrap().1, places);
+                started.elapsed()
+            };
+            let least = |places| (0..5).map(|_| time(places)).min().unwrap();
+            let (small, large) = (least(20_000), least(160_000));
+            // In step with the size it is 8, and with its square 64.
+            assert!(large < small * 24, "{new:?}: {small:?}, then {large:?} for 8 times as much");
+        }
+        // What is not to be replaced is counted all the same.
+        assert!(replace(&"ab".repeat(9), "a", "b", false).unwrap_err().contains("9 times"));
     }
 
     #[test]

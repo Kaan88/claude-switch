@@ -686,20 +686,21 @@ fn a_link_that_a_write_would_not_mend_is_refused() {
     let why = write().unwrap_err();
     assert!(why.contains("leads to no file"), "{why}");
     assert!(!t.0.join("notes.txt").exists());
-    // Written as Windows wants it, the system says whether it leads there: a write that is reported can be
-    // read through the link, and one that is refused leaves nothing behind.
+    // Written as Windows wants it, the system says whether it leads there, and the result says so too.
     std::fs::remove_file(&link).unwrap();
     file_link(&link, &["missing", "..", "notes.txt"].iter().collect::<std::path::PathBuf>());
     let wrote = write();
-    assert_eq!(wrote.is_ok(), std::fs::read_to_string(&link).is_ok_and(|text| text == "new"), "{wrote:?}");
-    assert_eq!(wrote.is_ok(), t.0.join("notes.txt").exists(), "{wrote:?}");
-    assert!(cfg!(windows) || wrote.is_err(), "{wrote:?}");
     if cfg!(windows) {
+        let leads = std::fs::read_to_string(&link).is_ok_and(|text| text == "new");
+        let said = wrote.unwrap();
+        assert_eq!(said.contains("does not lead to this file"), !leads, "{said}");
         // Past the test's own capture: which of the two it was belongs in the job's log.
         use std::io::Write as _;
-        let _ = writeln!(std::io::stdout(), "a link to missing\\..\\notes.txt: {wrote:?}");
+        let _ = writeln!(std::io::stdout(), "a link to missing\\..\\notes.txt leads there: {leads}");
+        std::fs::remove_file(t.0.join("notes.txt")).unwrap();
+    } else {
+        assert!(wrote.is_err() && !t.0.join("notes.txt").exists(), "{wrote:?}");
     }
-    let _ = std::fs::remove_file(t.0.join("notes.txt"));
     // A slash in the target also hides a file that is there from Windows.
     std::fs::remove_file(&link).unwrap();
     std::fs::create_dir(t.0.join("src")).unwrap();
@@ -716,6 +717,46 @@ fn a_link_that_a_write_would_not_mend_is_refused() {
     file_link(&link, Path::new("notes.txt"));
     write().unwrap();
     assert_eq!(std::fs::read_to_string(&link).unwrap(), "new");
+}
+
+/// No answer to its card would have mattered.
+#[test]
+fn a_write_through_a_broken_link_is_refused_without_a_question() {
+    let t = Tree::new("ask-broken-link");
+    if !file_link(&t.0.join("link.txt"), Path::new("missing/../notes.txt")) {
+        return;
+    }
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("w1", "Write", json!({"file_path": "link.txt", "content": "agent"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Then not."], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, &t.0);
+    s.send("write it");
+    let events = settle(&s, &wake);
+    assert!(asks(&events).is_empty(), "{events:?}");
+    let body = model.model_requests()[1].json()["messages"].to_string();
+    assert!(body.contains("leads to no file"), "{body}");
+    assert!(!t.0.join("notes.txt").exists());
+}
+
+/// The text is the same but for spaces that the place was found without.
+#[test]
+fn an_edit_that_changes_nothing_leaves_the_file_alone() {
+    let t = Tree::new("same-text");
+    let (file, other) = (t.file("a.txt", "one\r\n"), t.0.join("store.txt"));
+    std::fs::hard_link(&file, &other).unwrap();
+    let cx = Context::new(t.0.clone());
+    Read.call(&cx, &input(json!({"file_path": "a.txt"}))).unwrap();
+    let why =
+        Edit.call(&cx, &input(json!({"file_path": "a.txt", "old_string": "one ", "new_string": "one"}))).unwrap_err();
+    assert!(why.contains("nothing to change"), "{why}");
+    // Still one file with two names.
+    std::fs::write(&other, "both").unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "both");
 }
 
 /// Package stores such as pnpm's share a project's files with other projects this way.

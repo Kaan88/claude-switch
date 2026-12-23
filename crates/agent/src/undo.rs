@@ -793,13 +793,25 @@ fn prune_blobs(dir: &Path, state: &State) {
 }
 
 /// Where `path` leads now, to compare: its folder as the system resolves it, also one that is not
-/// made yet, and without regard to case on Windows and macOS, except in a folder that keeps two names
-/// apart which differ only in that.
+/// made yet, and without regard to case on Windows and macOS, except for a name in a folder that keeps
+/// two apart which differ only in that.
 fn leads(path: &Path) -> String {
     let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return folded(path) };
-    let folder = crate::path_policy::resolve_path(Path::new(""), folder);
-    let file = folder.join(name);
-    if ignores_case() && heeds_case(&folder) { file.to_string_lossy().into_owned() } else { folded(&file) }
+    let file = crate::path_policy::resolve_path(Path::new(""), folder).join(name);
+    if ignores_case() { folded_but(&file, heeds_case) } else { folded(&file) }
+}
+
+/// `path` in lower case, but for each name in a folder that `heeds` case.
+fn folded_but(path: &Path, heeds: impl Fn(&Path) -> bool) -> String {
+    let (mut folder, mut out) = (PathBuf::new(), PathBuf::new());
+    for part in path.components() {
+        let name = part.as_os_str().to_string_lossy();
+        let lower = name.to_lowercase();
+        let own = matches!(part, std::path::Component::Normal(_)) && *name != lower && heeds(&folder);
+        out.push(if own { &*name } else { &lower });
+        folder.push(part);
+    }
+    out.to_string_lossy().into_owned()
 }
 
 fn folded(path: &Path) -> String {
@@ -1442,6 +1454,70 @@ pub(crate) mod tests {
         assert_eq!((read(&big).as_deref(), read(&small).as_deref()), (Some("new big"), Some("new small")));
         // Elsewhere two spellings are one file.
         IGNORES_CASE.set(cfg!(any(windows, target_os = "macos")));
+    }
+
+    /// `Film` and `film` in a folder that heeds case are two, also where they themselves do not.
+    #[test]
+    fn a_name_keeps_its_case_only_in_a_folder_that_heeds_it() {
+        let heeds = |folder: &Path| folder.ends_with("Cs");
+        let key = |path: &str| folded_but(&path.split('/').collect::<PathBuf>(), heeds);
+        assert_ne!(key("Top/Cs/Film/Notes.txt"), key("Top/Cs/film/Notes.txt"));
+        assert_eq!(key("Top/Cs/Film/Notes.txt"), key("top/Cs/Film/notes.txt"));
+        // Elsewhere it is what an earlier version saved: the whole path in lower case.
+        for path in ["Top/Film/Notes.TXT", "Çay/İki.txt"] {
+            assert_eq!(key(path), path.split('/').collect::<PathBuf>().to_string_lossy().to_lowercase());
+        }
+        let real = tempfile::tempdir().unwrap().path().join("Notes.txt");
+        assert_eq!(folded_but(&real, |_| false), real.to_string_lossy().to_lowercase());
+    }
+
+    /// The link of a write may change, and its file may be another's, before the tool looks where it led.
+    #[test]
+    fn a_file_written_through_a_link_that_broke_is_kept_and_named() {
+        for (existed, others, gone) in
+            [(false, false, false), (false, true, false), (true, false, false), (false, false, true)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let (f, l) = (dir.path().join("f.txt"), dir.path().join("l.txt"));
+            if !file_link(&l, Path::new("f.txt")) {
+                return;
+            }
+            let cx = tools(dir.path(), 0);
+            if existed {
+                std::fs::write(&f, "text").unwrap();
+                cx.note_read(&f);
+            }
+            let (mut n, file, link) = (0, f.clone(), l.clone());
+            *cx.undo.as_ref().unwrap().meanwhile.lock().unwrap() = Some(Box::new(move |_| {
+                n += 1;
+                if n == 2 {
+                    std::fs::remove_file(&link).unwrap();
+                    file_link(&link, Path::new("nowhere"));
+                    if others {
+                        std::fs::write(&file, "mine").unwrap();
+                    }
+                    if gone {
+                        std::fs::remove_file(&file).unwrap();
+                    }
+                }
+            }));
+            let wrote = call(&cx, existed, &l, "text", "agent");
+            if gone {
+                assert!(wrote.as_ref().is_err_and(|why| why.contains("could not be found afterwards")), "{wrote:?}");
+                continue;
+            }
+            let said = wrote.unwrap();
+            assert!(said.contains("does not lead to this file") && said.contains("f.txt"), "{said}");
+            assert_eq!(read(&f).as_deref(), Some(if others { "mine" } else { "agent" }));
+            // Undo knows of the write, and leaves what is someone else's.
+            cx.undo.as_ref().unwrap().stage("A", &["A".into()], true).unwrap();
+            let left = match (existed, others) {
+                (true, _) => Some("text"),
+                (_, true) => Some("mine"),
+                _ => None,
+            };
+            assert_eq!(read(&f).as_deref(), left);
+        }
     }
 
     /// The chat's other window may have kept a file and not logged it yet.

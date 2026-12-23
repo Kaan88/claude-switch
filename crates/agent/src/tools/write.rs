@@ -71,10 +71,11 @@ impl Write {
         })?;
         cx.after_change(&path, &bytes);
         cx.note_written(&path, &bytes);
+        let link = where_it_is(&named, &path)?;
         Ok(if old != There::Nothing {
-            format!("Wrote {} ({} lines).{names}", shown(&path), content.lines().count())
+            format!("Wrote {} ({} lines).{link}{names}", shown(&path), content.lines().count())
         } else {
-            format!("Created {} ({} lines).", shown(&path), content.lines().count())
+            format!("Created {} ({} lines).{link}", shown(&path), content.lines().count())
         })
     }
 }
@@ -119,13 +120,35 @@ pub(super) fn real_file(named: &std::path::Path) -> Result<std::path::PathBuf, S
         || link_target(&real).is_some()
         || (!there(named) && there(&real))
     {
-        return Err(leads_nowhere(named));
+        return Err(format!("{} is a link that leads to no file.", shown(named)));
     }
     Ok(real)
 }
 
-fn leads_nowhere(named: &std::path::Path) -> String {
-    format!("{} is a link that leads to no file.", shown(named))
+/// After a write through the link `named`: what to add to the result when the link does not lead to the
+/// file written, `path`. The file stays, since by now it may be someone else's.
+pub(super) fn where_it_is(named: &std::path::Path, path: &std::path::Path) -> Output {
+    let there = |path| std::fs::metadata(path).is_ok();
+    if named == path {
+        return Ok(String::new());
+    }
+    let leads = match (std::fs::canonicalize(named), std::fs::canonicalize(path)) {
+        (Ok(a), Ok(b)) => a == b,
+        // Some drives do not say where a file really is.
+        _ => there(named) && there(path),
+    };
+    if leads {
+        Ok(String::new())
+    } else if there(path) {
+        Ok(format!(" The link {} does not lead to this file: use the file's own path.", shown(named)))
+    } else {
+        Err(format!(
+            "{} was written through the link {}, but could not be found afterwards. Look whether it is there before \
+             going on.",
+            shown(path),
+            shown(named)
+        ))
+    }
 }
 
 /// Why a file that is no UTF-8 text is not changed, and how to go on.
@@ -137,11 +160,13 @@ pub(super) fn not_utf8(path: &std::path::Path) -> String {
     )
 }
 
+pub(super) const INTO_A_COPY: &str = "Convert it to UTF-8 with a command, into a copy, because Undo does not cover \
+                                      commands, and read that copy";
+
 /// How to go on with a file that is no UTF-8 text.
 pub(super) fn own_encoding() -> String {
     format!(
-        "Convert it to UTF-8 with a command, into a copy, because Undo does not cover commands, and read that copy; \
-         or write the file in its own encoding with a command. For Windows-1254, for example: {}",
+        "{INTO_A_COPY}; or write the file in its own encoding with a command. For Windows-1254, for example: {}",
         convert_example(super::bash::shell_name())
     )
 }
@@ -152,10 +177,10 @@ fn convert_example(shell: &str) -> &'static str {
         s if s.starts_with("PowerShell") => {
             "Get-Content -Encoding 1254 film.srt | Set-Content -Encoding utf8 film.utf8.srt"
         }
-        // It takes no numbers: `Default` is the system's own encoding.
+        // Its commands take no number, and `Default` is the encoding of the system, often another.
         s if s.starts_with("Windows PowerShell") => {
-            "Get-Content -Encoding Default film.srt | Set-Content -Encoding utf8 film.utf8.srt, where Default is this \
-             system's own encoding"
+            "[IO.File]::WriteAllText(\"$PWD\\film.utf8.srt\", [IO.File]::ReadAllText(\"$PWD\\film.srt\", \
+             [Text.Encoding]::GetEncoding(1254)))"
         }
         _ => "iconv -f WINDOWS-1254 -t UTF-8 film.srt > film.utf8.srt",
     }
@@ -209,15 +234,7 @@ pub(super) fn replace_read(
         allowed().map_err(std::io::Error::other)?;
         Ok(real_file(named).is_ok_and(|now| now == path) && there(path, place)? == *old)
     };
-    if !write_atomic_if(path, new, still)? {
-        return Err(changed(path));
-    }
-    // A link whose file was not there: only now the system can say whether it leads to it.
-    if *old == There::Nothing && named != path && std::fs::metadata(named).is_err() && std::fs::metadata(path).is_ok() {
-        let _ = std::fs::remove_file(path);
-        return Err(leads_nowhere(named));
-    }
-    Ok(())
+    if write_atomic_if(path, new, still)? { Ok(()) } else { Err(changed(path)) }
 }
 
 /// Writes beside the target and renames over it, so a reader never sees half a file.
@@ -318,7 +335,7 @@ mod tests {
     fn the_example_for_another_encoding_names_it() {
         for (shell, encoding) in [
             ("PowerShell 7 (pwsh)", "Get-Content -Encoding 1254 film.srt | Set-Content -Encoding utf8 film.utf8.srt"),
-            ("Windows PowerShell 5.1", "-Encoding Default"),
+            ("Windows PowerShell 5.1", "\"$PWD\\film.srt\", [Text.Encoding]::GetEncoding(1254)"),
             ("bash", "-f WINDOWS-1254"),
         ] {
             assert!(super::convert_example(shell).contains(encoding), "{shell}");
