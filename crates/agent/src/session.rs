@@ -1248,6 +1248,10 @@ impl Session {
         for ask in asks.iter().filter(|ask| ask.name.starts_with(crate::mcp::PREFIX)) {
             self.inner.tools.bind_restored_mcp(&ask.id, ask.mcp.as_ref());
         }
+        for ask in &asks {
+            cx.restore_asked_target(ask);
+        }
+        self.refresh_ask_reasons();
         let rules = self.inner.config.rules.read().unwrap();
         let rev = self.inner.config.rules.revision();
         let mut approvals = self.inner.bash_approvals().held();
@@ -1439,7 +1443,9 @@ impl Session {
         {
             // Weak: the tools' shells hold the store, so a strong handle here would keep both alive.
             let tools_for_store = Arc::downgrade(&tools);
+            let tools_for_targets = tools_for_store.clone();
             store.set_mcp_ask_lookup(move |call_id| tools_for_store.upgrade()?.bound_mcp_recorded(call_id));
+            store.set_write_ask_lookup(move |call_id| tools_for_targets.upgrade()?.context().asked_target(call_id));
         }
         if config.wake && writable {
             tools.context().shells.restore(tools.context(), store.clone(), records, known, skip_live);
@@ -1468,13 +1474,14 @@ impl Session {
                 if ask.name.starts_with(crate::mcp::PREFIX) {
                     let _ = tools.bind_restored_mcp(&ask.id, ask.mcp.as_ref());
                 }
+                tools.context().restore_asked_target(ask);
                 if ask.name == crate::tools::bash::NAME
                     && let Ok(scope) = crate::bash_approval::Scope::new_at(&config.cwd, &rules, rev, &ask.input)
                 {
                     approvals.waiting.insert(ask.id.clone(), scope);
                 }
                 if let Some(reason) =
-                    rules.ask_reason(&config.cwd, crate::command_safety::Shell::here(), &ask.name, &ask.input)
+                    rules.card_reason(&config.cwd, crate::command_safety::Shell::here(), &ask.name, &ask.input)
                 {
                     reasons.insert(ask.id.clone(), reason);
                 }
@@ -2975,7 +2982,7 @@ impl Session {
         map.clear();
         for ask in pending {
             if let Some(reason) =
-                rules.ask_reason(&self.inner.config.cwd, crate::command_safety::Shell::here(), &ask.name, &ask.input)
+                rules.card_reason(&self.inner.config.cwd, crate::command_safety::Shell::here(), &ask.name, &ask.input)
             {
                 map.insert(ask.id, reason);
             }

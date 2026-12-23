@@ -3776,6 +3776,78 @@ fn outside_folder_edit_card_offers_session_and_always_and_skips_protected_files(
     pane.until("idle", |p| p.status.run == RunState::Idle);
 }
 
+/// A link out of the folder: the card names the file that changes, and offers its folder.
+#[test]
+fn a_link_out_of_the_folder_names_its_file_and_offers_that_folder() {
+    let root = tempfile_dir("link-card");
+    let (project, shared) = (root.join("project"), root.join("shared-docs"));
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(shared.join("a.txt"), "one").unwrap();
+    std::fs::write(project.join("own.txt"), "one").unwrap();
+    for (link, target) in [("away.txt", shared.join("a.txt")), ("in.txt", project.join("own.txt"))] {
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(target, project.join(link));
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(target, project.join(link));
+        // ERROR_PRIVILEGE_NOT_HELD.
+        if cfg!(windows) && made.as_ref().is_err_and(|e| e.raw_os_error() == Some(1314)) {
+            println!("skipped: no right to make symbolic links");
+            return;
+        }
+        made.unwrap();
+    }
+    let write = |id, file: &str| Call(id, "Write", json!({"file_path": file, "content": "two"}));
+    let model = FakeModel::start(vec![fake::anthropic_turn(
+        &[],
+        &[write("w1", "away.txt"), write("w2", "in.txt")],
+        Tokens::default(),
+    )]);
+    let mut pane = open(&model, &project);
+    pane.send(1, "m1", "Write");
+    pane.until("both ask", |p| p.status.asks.len() == 2);
+    let cards: Vec<_> =
+        pane.status.asks.iter().map(|a| if let Ask::Permission(p) = a { p } else { panic!() }).collect();
+    let real = claude_switch_agent::path_policy::strip_verbatim(shared.canonicalize().unwrap());
+    let message = cards[0].message.as_deref().unwrap();
+    assert!(message.contains(&real.join("a.txt").display().to_string()), "{message}");
+    assert_eq!(
+        cards[0].native_scope,
+        Some(NativeScope::OutsideFolder { folder: real.display().to_string(), display: "shared-docs".into() })
+    );
+    let message = cards[1].message.as_deref().unwrap();
+    assert!(message.contains("own.txt"), "{message}");
+    assert_eq!((&cards[1].native_scope, cards[1].save.as_slice()), (&None, &["own.txt".to_owned()][..]));
+}
+
+/// The settings would leave out so long a rule when they are read again.
+#[test]
+fn a_command_too_long_to_save_is_offered_for_the_session() {
+    let dir = tempfile_dir("long-command");
+    let long = format!("my-own-tool-that-is-nowhere {}", "a".repeat(1100));
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("b1", "Bash", json!({"command": long}))], Tokens::default()),
+        fake::anthropic_turn(&[], &[Call("b2", "Bash", json!({"command": long}))], Tokens::default()),
+        answer("Ran."),
+    ]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "m1", "Run it");
+    pane.until("asked", |p| !p.status.asks.is_empty());
+    let Ask::Permission(ask) = pane.status.asks[0].clone() else { panic!() };
+    assert!(ask.save.is_empty() && ask.native_scope.is_none(), "no Always: {:?}", ask.save);
+    assert!(ask.for_session);
+    assert_eq!(ask.covers.session, Some(SessionCommand::Exact { outside: false }));
+    assert!(pane.port.send(Command::Permission { key: ask.key, decision: Decision::ForSession, message: None }));
+    pane.until("done", |p| p.status.run == RunState::Idle && p.status.asks.is_empty());
+    assert_eq!(pane.status.answers.processed, 1, "the second one did not ask");
+    let meter = pane.port.inner.lock().unwrap().meter.clone();
+    assert!(meter.always.lock().unwrap().is_empty());
+    assert_eq!(
+        *meter.session_only.lock().unwrap(),
+        vec![(NativeRuleKind::Command, vec![(long, NativeCommandMatch::Exact)], None)]
+    );
+}
+
 #[test]
 fn outside_sandbox_auto_prompt_offers_session_prefix_and_always_outside_and_refuses_shells() {
     let dir = tempfile_dir("outside-auto-prefix");

@@ -33,6 +33,21 @@ impl Drop for Tree {
     }
 }
 
+/// A symbolic link to a file. `false`: this user has not the right that Windows asks for.
+fn file_link(at: &Path, target: &Path) -> bool {
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(target, at);
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(target, at);
+    // ERROR_PRIVILEGE_NOT_HELD.
+    if cfg!(windows) && made.as_ref().is_err_and(|e| e.raw_os_error() == Some(1314)) {
+        println!("skipped: no right to make symbolic links");
+        return false;
+    }
+    made.unwrap();
+    true
+}
+
 fn input(v: Value) -> serde_json::Map<String, Value> {
     v.as_object().unwrap().clone()
 }
@@ -546,4 +561,310 @@ fn a_saved_rule_runs_its_command_without_asking() {
         "{events:?}"
     );
     assert_eq!(asks(&events), vec![("t2".to_owned(), "Bash".to_owned())]);
+}
+
+#[test]
+fn a_file_that_is_not_utf_8_is_not_replaced_from_what_read_showed() {
+    let t = Tree::new("write-1254");
+    let old = b"na\xfe\xfd ba\xf0\r\n";
+    let file = t.file("film.srt", old);
+    let cx = Context::new(t.0.clone());
+    Read.call(&cx, &input(json!({"file_path": "film.srt"}))).unwrap();
+    let write = input(json!({"file_path": "film.srt", "content": "na\u{fffd}\u{fffd} ba\u{fffd}\n"}));
+    let edit = input(json!({"file_path": "film.srt", "old_string": "na", "new_string": "ne"}));
+    for why in [Write.call(&cx, &write).unwrap_err(), Edit.call(&cx, &edit).unwrap_err()] {
+        assert!(why.contains("not UTF-8") && why.contains("onvert it") && why.contains("own encoding"), "{why}");
+        assert!(why.contains("into a copy,") && why.contains("Undo does not cover commands"), "{why}");
+        assert_eq!(why.contains("Get-Content -Encoding"), cfg!(windows), "{why}");
+    }
+    assert_eq!(std::fs::read(&file).unwrap(), old);
+    // Converted, it is a file like any other.
+    std::fs::write(&file, "naşı bağ\r\n").unwrap();
+    Read.call(&cx, &input(json!({"file_path": "film.srt"}))).unwrap();
+    Write.call(&cx, &input(json!({"file_path": "film.srt", "content": "başka\n"}))).unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), "başka\r\n".as_bytes());
+}
+
+/// An answer is for the file the link led to when the card came, not for another one it leads to by now.
+#[test]
+fn an_approved_write_through_a_link_holds_for_the_file_it_was_asked_for() {
+    let t = Tree::new("ask-link");
+    let (a, b) = (t.file("a.txt", "text\n"), t.file("b.txt", "text\n"));
+    let link = t.0.join("link.txt");
+    if !file_link(&link, &a) {
+        return;
+    }
+    let read = |id, file: &str| Call(id, "Read", json!({"file_path": file}));
+    let edit = json!({"file_path": "link.txt", "old_string": "text", "new_string": "agent"});
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[read("r1", "a.txt"), read("r2", "b.txt")], Tokens::default()),
+        fake::anthropic_turn(&[], &[Call("e1", "Edit", edit.clone())], Tokens::default()),
+        fake::anthropic_turn(&[], &[Call("e2", "Edit", edit)], Tokens::default()),
+        fake::anthropic_turn(&["Changed."], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, &t.0);
+    s.send("change it");
+    settle(&s, &wake);
+    let why = s.ask_reason("e1").expect("the card names the file that changes");
+    assert!(why.contains("a.txt"), "{why}");
+    std::fs::remove_file(&link).unwrap();
+    file_link(&link, &b);
+    s.answer("e1", Answer::Once);
+    let events = settle(&s, &wake);
+    let refused = |e: &Event| matches!(e, Event::ToolResult { output, is_error: true, .. } if output.contains("make the call again"));
+    assert!(events.iter().any(refused), "{events:?}");
+    let texts = || [&a, &b].map(|file| std::fs::read_to_string(file).unwrap());
+    assert_eq!(texts(), ["text\n", "text\n"]);
+    // Asked again, it is for the other file.
+    s.answer("e2", Answer::Once);
+    settle(&s, &wake);
+    assert_eq!(texts(), ["text\n", "agent\n"]);
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+}
+
+/// What two saves in one tick of the file system's clock look like, or a tool that sets the time back.
+#[test]
+fn a_change_of_the_same_length_and_time_is_not_overwritten() {
+    for edit in [false, true] {
+        let t = Tree::new("same-stamp");
+        let file = t.file("a.txt", "text one\n");
+        let cx = Context::new(t.0.clone());
+        Read.call(&cx, &input(json!({"file_path": "a.txt"}))).unwrap();
+        let time = std::fs::metadata(&file).unwrap().modified().unwrap();
+        std::fs::write(&file, "text two\n").unwrap();
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(time).unwrap();
+        let call = || {
+            if edit {
+                Edit.call(&cx, &input(json!({"file_path": "a.txt", "old_string": "text", "new_string": "agent"})))
+            } else {
+                Write.call(&cx, &input(json!({"file_path": "a.txt", "content": "agent\n"})))
+            }
+        };
+        let why = call().unwrap_err();
+        assert!(why.contains("changed since it was read"), "{why}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "text two\n");
+        Read.call(&cx, &input(json!({"file_path": "a.txt"}))).unwrap();
+        call().unwrap();
+    }
+}
+
+#[test]
+fn a_read_that_fails_allows_no_write() {
+    let t = Tree::new("failed-read");
+    let file = t.file("a.txt", "one\ntwo\n");
+    let cx = Context::new(t.0.clone());
+    Read.call(&cx, &input(json!({"file_path": "a.txt", "offset": 9}))).unwrap_err();
+    let why = Write.call(&cx, &input(json!({"file_path": "a.txt", "content": "new\n"}))).unwrap_err();
+    assert!(why.contains("Read"), "{why}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\ntwo\n");
+}
+
+#[test]
+fn write_keeps_the_line_ends_of_a_file_that_mixes_them() {
+    let t = Tree::new("write-mixed");
+    let file = t.file("a.txt", "\u{feff}one\r\ntwo\nthree\nfour\r\nfive\n");
+    let cx = Context::new(t.0.clone());
+    let write = |content: &str| {
+        Read.call(&cx, &input(json!({"file_path": "a.txt"}))).unwrap();
+        Write.call(&cx, &input(json!({"file_path": "a.txt", "content": content}))).unwrap();
+        std::fs::read_to_string(&file).unwrap().strip_prefix('\u{feff}').unwrap().to_owned()
+    };
+    assert_eq!(write("one\ntwo\n3\nfour\nfive\n"), "one\r\ntwo\n3\nfour\r\nfive\n");
+    // A line that comes in takes the ending of the one before it; those after it keep their own.
+    assert_eq!(write("one\nnew\ntwo\n3\nfour\nmore\nfive\n"), "one\r\nnew\r\ntwo\n3\nfour\r\nmore\r\nfive\n");
+}
+
+#[test]
+fn a_link_that_a_write_would_not_mend_is_refused() {
+    let t = Tree::new("broken-link");
+    let link = t.0.join("link.txt");
+    if !file_link(&link, Path::new("missing/../notes.txt")) {
+        return;
+    }
+    let cx = Context::new(t.0.clone());
+    let write = || Write.call(&cx, &input(json!({"file_path": "link.txt", "content": "new"})));
+    let why = write().unwrap_err();
+    assert!(why.contains("leads to no file"), "{why}");
+    assert!(!t.0.join("notes.txt").exists());
+    // Written as Windows wants it, the system says whether it leads there, and the result says so too.
+    std::fs::remove_file(&link).unwrap();
+    file_link(&link, &["missing", "..", "notes.txt"].iter().collect::<std::path::PathBuf>());
+    let wrote = write();
+    if cfg!(windows) {
+        let leads = std::fs::read_to_string(&link).is_ok_and(|text| text == "new");
+        let said = wrote.unwrap();
+        assert_eq!(said.contains("does not lead to this file"), !leads, "{said}");
+        // Past the test's own capture: which of the two it was belongs in the job's log.
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), "a link to missing\\..\\notes.txt leads there: {leads}");
+        std::fs::remove_file(t.0.join("notes.txt")).unwrap();
+    } else {
+        assert!(wrote.is_err() && !t.0.join("notes.txt").exists(), "{wrote:?}");
+    }
+    // A slash in the target also hides a file that is there from Windows.
+    std::fs::remove_file(&link).unwrap();
+    std::fs::create_dir(t.0.join("src")).unwrap();
+    std::fs::write(t.0.join("src/a.txt"), "old").unwrap();
+    file_link(&link, Path::new("src/a.txt"));
+    let read = Read.call(&cx, &input(json!({"file_path": "link.txt"})));
+    let _ = Read.call(&cx, &input(json!({"file_path": "src/a.txt"})));
+    let wrote = write();
+    assert_eq!(wrote.is_ok(), read.is_ok(), "{read:?} {wrote:?}");
+    let now = if wrote.is_ok() { "new" } else { "old" };
+    assert_eq!(std::fs::read_to_string(t.0.join("src/a.txt")).unwrap(), now, "{wrote:?}");
+    // One that only leads to a file that is not made yet is written through.
+    std::fs::remove_file(&link).unwrap();
+    file_link(&link, Path::new("notes.txt"));
+    write().unwrap();
+    assert_eq!(std::fs::read_to_string(&link).unwrap(), "new");
+}
+
+/// No answer to its card would have mattered.
+#[test]
+fn a_write_through_a_broken_link_is_refused_without_a_question() {
+    let t = Tree::new("ask-broken-link");
+    if !file_link(&t.0.join("link.txt"), Path::new("missing/../notes.txt")) {
+        return;
+    }
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("w1", "Write", json!({"file_path": "link.txt", "content": "agent"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Then not."], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, &t.0);
+    s.send("write it");
+    let events = settle(&s, &wake);
+    assert!(asks(&events).is_empty(), "{events:?}");
+    let body = model.model_requests()[1].json()["messages"].to_string();
+    assert!(body.contains("leads to no file"), "{body}");
+    assert!(!t.0.join("notes.txt").exists());
+}
+
+/// The text is the same but for spaces that the place was found without.
+#[test]
+fn an_edit_that_changes_nothing_leaves_the_file_alone() {
+    let t = Tree::new("same-text");
+    let (file, other) = (t.file("a.txt", "one\r\n"), t.0.join("store.txt"));
+    std::fs::hard_link(&file, &other).unwrap();
+    let cx = Context::new(t.0.clone());
+    Read.call(&cx, &input(json!({"file_path": "a.txt"}))).unwrap();
+    let why =
+        Edit.call(&cx, &input(json!({"file_path": "a.txt", "old_string": "one ", "new_string": "one"}))).unwrap_err();
+    assert!(why.contains("nothing to change"), "{why}");
+    // Still one file with two names.
+    std::fs::write(&other, "both").unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "both");
+}
+
+/// Package stores such as pnpm's share a project's files with other projects this way.
+#[test]
+fn a_file_with_other_names_is_written_and_the_model_is_told() {
+    let t = Tree::new("hard-link");
+    let (file, other) = (t.file("a.txt", "one\n"), t.0.join("store.txt"));
+    std::fs::hard_link(&file, &other).unwrap();
+    let cx = Context::new(t.0.clone());
+    Read.call(&cx, &input(json!({"file_path": "a.txt"}))).unwrap();
+    let edit = |old: &str, new: &str| {
+        Edit.call(&cx, &input(json!({"file_path": "a.txt", "old_string": old, "new_string": new}))).unwrap()
+    };
+    let out = edit("one", "two");
+    assert!(out.contains("hard link"), "{out}");
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "one\n", "the other name keeps the old text");
+    // By now it is a file of its own.
+    assert!(!edit("two", "three").contains("hard link"));
+    std::fs::hard_link(&file, t.0.join("again.txt")).unwrap();
+    Read.call(&cx, &input(json!({"file_path": "a.txt"}))).unwrap();
+    let out = Write.call(&cx, &input(json!({"file_path": "a.txt", "content": "four\n"}))).unwrap();
+    assert!(out.contains("hard link"), "{out}");
+}
+
+/// [`open`] with the conversation in `file`.
+fn open_saved(model: &FakeModel, cwd: &Path, file: &Path) -> (Session, mpsc::Receiver<()>) {
+    let (tx, rx) = mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    config.cwd = cwd.to_path_buf();
+    config.claude_home = None;
+    (Session::open_file("sess-1", config, file, wake).unwrap(), rx)
+}
+
+/// A question that waits through a restart is still for the file its link led to when it was asked.
+#[test]
+fn a_question_that_comes_back_holds_for_the_file_it_was_asked_for() {
+    // As it was saved, as an earlier version saved it, and that with the link changed only then.
+    for (saved, moved_before) in [(true, true), (true, false), (false, true), (false, false)] {
+        let t = Tree::new(&format!("reopen-link-{saved}-{moved_before}"));
+        let (link, session) = (t.0.join("link.txt"), t.0.join("s.jsonl"));
+        if !file_link(&link, Path::new("one.txt")) {
+            return;
+        }
+        let write = json!({"file_path": "link.txt", "content": "agent"});
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(&[], &[Call("w1", "Write", write)], Tokens::default()),
+            fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+        ]);
+        {
+            let (s, wake) = open_saved(&model, &t.0, &session);
+            s.send("write it");
+            assert_eq!(asks(&settle(&s, &wake)).len(), 1);
+        }
+        let point_elsewhere = || {
+            std::fs::remove_file(&link).unwrap();
+            file_link(&link, Path::new("two.txt"));
+        };
+        if !saved {
+            let text = std::fs::read_to_string(&session).unwrap();
+            assert!(text.contains("write_targets"));
+            std::fs::write(&session, text.replace("write_targets", "of_another_time")).unwrap();
+        }
+        if moved_before {
+            point_elsewhere();
+        }
+        let (s, wake) = open_saved(&model, &t.0, &session);
+        // An older card holds for what it shows now.
+        let shown = if moved_before { "two.txt" } else { "one.txt" };
+        assert!(s.ask_reason("w1").is_some_and(|why| why.contains(shown)));
+        if !moved_before {
+            point_elsewhere();
+        }
+        s.answer("w1", Answer::Once);
+        let events = settle(&s, &wake);
+        let refused = |e: &Event| matches!(e, Event::ToolResult { output, is_error: true, .. } if output.contains("make the call again"));
+        let writes = !saved && moved_before;
+        assert_eq!(events.iter().any(refused), !writes, "{saved} {moved_before}: {events:?}");
+        assert_eq!([t.0.join("one.txt").exists(), t.0.join("two.txt").exists()], [false, writes]);
+    }
+}
+
+/// Some endpoints number their calls anew in each answer.
+#[test]
+fn a_call_that_takes_the_id_of_a_rejected_write_is_its_own() {
+    let t = Tree::new("same-id");
+    t.file("a.txt", "one\n");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("call_0", "Write", json!({"file_path": "new.txt", "content": "x"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Then not."], &[], Tokens::default()),
+        fake::anthropic_turn(&[], &[Call("call_0", "Read", json!({"file_path": "a.txt"}))], Tokens::default()),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, &t.0);
+    s.send("write it");
+    settle(&s, &wake);
+    s.answer("call_0", Answer::Reject);
+    settle(&s, &wake);
+    s.send("read it");
+    let events = settle(&s, &wake);
+    let read =
+        |e: &Event| matches!(e, Event::ToolResult { output, is_error: false, .. } if output.contains("     1\tone"));
+    assert!(events.iter().any(read), "{events:?}");
 }
