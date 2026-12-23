@@ -297,7 +297,7 @@ The tab can make up to 1,000 model calls after each message you write. This incl
 subagents, goal rounds, reviews, the title request and scheduled continuations. The count starts
 over when your message enters the conversation, including while a turn is running. Taking a queued
 message back leaves the count alone. The count survives a restart or model change. Subagents
-leave the last 20 calls for the parent to finish and report. The limit notice lists the calls by use. A turn started by background news can use up to 40 of those calls. At the limit the goal
+leave the last 20 calls for the parent to finish and report. The limit notice lists the calls by use. A turn started by background news counts towards the same limit and has no smaller one. At the limit the goal
 pauses and the tab waits for you.
 
 Nothing starts by itself after **Stop**, after a failed turn (an error, a used-up limit, the limit of
@@ -352,8 +352,7 @@ When a handover is ready, a separate notice brings the new session the results t
   tab's model calls at dispatch, shared with the subagents, the reviewer and the title request; the
   history records the count. Only one writer can hold a conversation file, and automatic work checks
   that the file still holds what the tab read and wrote: the file's end and time at once, and, when
-  only the time moved, the whole file compared off the thread. `budget.rs` also keeps a turn that
-  only news started to `Config::wake_turns` calls.
+  only the time moved, the whole file compared off the thread.
 - The message has Claude Code's `<task-notification>` shape and `origin`, which Switch's transcript
   readers know. In a running turn it is wrapped in `<system-reminder>`, as a steered message is.
 - Each call shares ownership of its server process. A handover reuses a running server when

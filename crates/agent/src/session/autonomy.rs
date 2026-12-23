@@ -285,12 +285,10 @@ impl Session {
 
     pub fn budget_notice(&self) -> String {
         let [parent, children, reviews, titles] = *self.inner.calls.used.lock().unwrap();
-        let reason = if self.budget_exhausted() {
-            "Model call limit reached"
-        } else if self.inner.config.child {
+        let reason = if self.inner.config.child && !self.budget_exhausted() {
             "Subagent limit reached"
         } else {
-            "Background turn limit reached"
+            "Model call limit reached"
         };
         format!("{reason} · tab {parent}, subagents {children}, reviews {reviews}, titles {titles}")
     }

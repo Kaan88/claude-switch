@@ -50,6 +50,8 @@ pub type Summarized = Result<(claude_switch_agent::compaction::Written, u64), St
 const CONTEXT_FULL: &str =
     "The conversation still does not fit after compaction and one retry. Hand it over to a new tab.";
 /// What the tab says of a turn's text that is on screen and in no file: the advice first, the error after it.
+/// Shown where [`End::TurnLimit`] ended a turn.
+const TURN_LIMIT: &str = "Switch stopped here: the limit of model calls without a new message from you was reached. Send a message to go on.";
 const NOT_SAVED: &str = "Not saved: what the model wrote is still on screen; copy it if you need it.";
 #[derive(Debug)]
 pub enum CompactionOutcome {
@@ -3706,6 +3708,10 @@ fn item(s: &Shown, running: bool) -> Item {
         },
         ShownKind::Answer(text) => ItemKind::Assistant { markdown: text.clone(), thought: false },
         ShownKind::Thought(text) => ItemKind::Notice { kind: NoticeKind::Thought, text: text.clone() },
+        // Switch's own limit, not the provider's error.
+        ShownKind::Error(text) if claude_switch_agent::is_limit(text) => {
+            ItemKind::Notice { kind: NoticeKind::Info, text: TURN_LIMIT.to_owned() }
+        }
         ShownKind::Error(text) => ItemKind::Notice { kind: NoticeKind::ApiError, text: text.clone() },
         ShownKind::Background(text) => ItemKind::Notice { kind: NoticeKind::TaskNotification, text: text.clone() },
         ShownKind::Compacted(text) => ItemKind::Notice { kind: NoticeKind::Compaction, text: text.clone() },
