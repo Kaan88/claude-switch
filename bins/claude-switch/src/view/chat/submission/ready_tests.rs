@@ -1518,6 +1518,28 @@ fn a_command_taken_by_the_cli_lets_the_next_message_go() {
     assert!(chat.staging.owned.is_none() && chat.error.is_none());
 }
 
+/// A command's words are compared as Claude Code draws them, like a message's.
+#[test]
+fn a_command_with_an_accent_or_a_joined_emoji_gets_its_enter() {
+    for (typed, drawn, other) in [
+        ("/compact keep the cafe\u{301} notes", "/compact keep the caf\u{e9} notes", "/compact keep the cafe notes"),
+        ("/compact \u{1f44d}\u{1f3fd} only", "/compact \u{1f44d} only", "/compact \u{1f44e} only"),
+    ] {
+        let mut f = Live::new();
+        f.show(PLAIN_IDLE);
+        f.pass(SECOND);
+        let now = f.now;
+        AppState::submit_slash(f.tab(), now, typed, false);
+        assert_eq!(f.writes(), [typed.as_bytes().to_vec()]);
+        f.show(&holding(other));
+        f.pass(SECOND / 10);
+        assert!(f.writes().is_empty(), "{other} is not {typed}");
+        f.show(&holding(drawn));
+        f.pass(SECOND / 10);
+        assert_eq!(f.writes(), [b"\r".to_vec()], "{drawn} is {typed}");
+    }
+}
+
 #[test]
 fn text_of_anyone_elses_is_never_taken_off() {
     let mut f = Live::new();
