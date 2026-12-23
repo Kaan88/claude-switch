@@ -107,6 +107,22 @@ fn dns_name(name: &str) -> bool {
         })
 }
 
+/// Takes over from `theirs` what `ours` still has as it is in `base`.
+pub(crate) fn follow(ours: &mut Remote, base: &Remote, theirs: &Remote) {
+    fn one<T: PartialEq + Clone>(ours: &mut T, base: &T, theirs: &T) {
+        if ours == base {
+            ours.clone_from(theirs);
+        }
+    }
+    let Remote { enabled, port, hostname, team_domain, audience, emails } = ours;
+    one(enabled, &base.enabled, &theirs.enabled);
+    one(port, &base.port, &theirs.port);
+    one(hostname, &base.hostname, &theirs.hostname);
+    one(team_domain, &base.team_domain, &theirs.team_domain);
+    one(audience, &base.audience, &theirs.audience);
+    one(emails, &base.emails, &theirs.emails);
+}
+
 /// How often the saved settings are read while Remote is on, so switching it off in one window
 /// ends it in all, and how often a port that was in use is tried again.
 const CHECK: Duration = Duration::from_secs(3);

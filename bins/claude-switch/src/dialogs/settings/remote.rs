@@ -47,14 +47,15 @@ fn label(id: u32) -> &'static str {
     FIELDS.iter().find(|field| field.0 == id).map_or("", |field| field.1)
 }
 
-/// Why `text` cannot be right. A field can be emptied, but for the port.
+/// Why `text` cannot be right. Only the addresses can be emptied: then nobody may read. Without
+/// one of the others there is no phone view, which is what the switch is for.
 fn wrong(id: u32, text: &str) -> Option<&'static str> {
     match id {
         PORT => remote::port(text).err(),
-        _ if text.trim().is_empty() => None,
         HOSTNAME => remote::hostname(text).err(),
         TEAM => remote::team(text).err(),
         AUD => remote::audience(text).err(),
+        _ if text.trim().is_empty() => None,
         _ => remote::addresses(text).err(),
     }
 }
@@ -146,23 +147,27 @@ pub(crate) fn left(st: &mut AppState) {
     }
 }
 
-/// Says what was `entered` over the values `before` it and is not in the settings now that a save
-/// has ended, `why` it was refused, and what is used instead.
-pub(crate) fn say_not_saved(st: &mut AppState, before: &Remote, entered: &Remote, why: Option<String>) {
-    let (mut before, mut entered, mut used) = (before.clone(), entered.clone(), st.config.remote.clone());
+/// Says what was `entered` over the values `known` to be saved and is not in the settings now that
+/// a save has ended, `why` it was refused, and what is used instead. `before` was saved when that
+/// save began.
+pub(crate) fn say_not_saved(st: &mut AppState, before: &Remote, known: &Remote, entered: &Remote, why: Option<String>) {
+    let (mut before, mut known) = (before.clone(), known.clone());
+    let (mut entered, mut used) = (entered.clone(), st.config.remote.clone());
     let mut said: Vec<String> = why.into_iter().collect();
     let reasons = said.len();
-    if entered.enabled != before.enabled && used.enabled != entered.enabled {
+    if entered.enabled != known.enabled && used.enabled != entered.enabled {
         said.push(format!("{SWITCH} is still {}.", if used.enabled { "on" } else { "off" }));
     }
     for (id, label) in FIELDS {
         let (entered, used) = (field(&mut entered, id), field(&mut used, id));
-        if entered == field(&mut before, id) || entered == used {
+        if entered == field(&mut known, id) || entered == used {
             continue;
         }
         said.push(format!("{label} is still \"{used}\", you typed \"{entered}\"."));
-        // What is typed there by now goes on from the value that stayed.
-        if let Some(Dialog::Settings(page)) = &mut st.dialog
+        // What is typed there by now goes on from the value that stayed, but not over another
+        // window's: entering it says so.
+        if used == field(&mut before, id)
+            && let Some(Dialog::Settings(page)) = &mut st.dialog
             && let Some(draft) = page.draft.as_mut().filter(|draft| draft.id == id && draft.from == *entered)
         {
             draft.from.clone_from(used);
@@ -301,11 +306,15 @@ mod tests {
         }
     }
 
+    fn typing_in(st: &AppState, id: u32) -> bool {
+        matches!(&st.dialog, Some(Dialog::Settings(page)) if page.focused_text_id() == Some(id))
+    }
+
     /// Opens Settings with the keyboard at the end of field `id`.
     fn at(st: &mut AppState, id: u32) {
         st.dialog = Some(crate::dialogs::settings_page(st, Some(NAME)));
         for _ in 0..20 {
-            if matches!(&st.dialog, Some(Dialog::Settings(page)) if page.focused_text_id() == Some(id)) {
+            if typing_in(st, id) {
                 return press(st, KeyName::End, None);
             }
             press(st, KeyName::Tab, None);
@@ -320,6 +329,11 @@ mod tests {
     /// Opens Settings and types `text` in place of what field `id` holds.
     fn retype(st: &mut AppState, id: u32, text: &str) {
         at(st, id);
+        type_over(st, id, text);
+    }
+
+    /// The same in the field `id` that has the keyboard.
+    fn type_over(st: &mut AppState, id: u32, text: &str) {
         let all = mdshared_ui::keys::Mods { ctrl: true, ..Default::default() };
         crate::dialogs::key(st, Instant::now(), &KeyName::Char('a'), all, None);
         press(st, KeyName::Backspace, None);
@@ -469,6 +483,10 @@ mod tests {
             (PORT, "70000", "a port from 1 to 65535"),
             (HOSTNAME, "https://switch.example.test", "without https"),
             (HOSTNAME, "127.0.0.1", "without https"),
+            (HOSTNAME, "", "without https"),
+            (HOSTNAME, "  ", "without https"),
+            (TEAM, "", "cloudflareaccess.com"),
+            (AUD, "", "AUD tag"),
             (TEAM, "example.test", "cloudflareaccess.com"),
             (AUD, "a tag", "AUD tag"),
             (EMAILS, "me@example.co, you", "email address"),
@@ -485,6 +503,35 @@ mod tests {
         assert!(st.info.is_none() && st.remote.listening().is_none());
         windows.pause(&mut other);
         assert!(other.config.remote.emails.is_empty() && other.remote.listening().is_none());
+    }
+
+    /// Every field but the port is empty then, and is left so on the way through.
+    #[test]
+    fn the_first_setup_goes_from_field_to_field() {
+        let windows = Windows::new();
+        let mut st = windows.open();
+        let port = free_port();
+        saves(&mut st, |remote| *remote = Remote::default());
+        at(&mut st, PORT);
+        for _ in 0..4 {
+            press(&mut st, KeyName::Tab, None);
+        }
+        assert!(typing_in(&st, EMAILS) && st.info.is_none());
+        at(&mut st, PORT);
+        for (id, text) in [
+            (PORT, port.as_str()),
+            (HOSTNAME, "switch.example.test"),
+            (TEAM, "team.cloudflareaccess.com"),
+            (AUD, "switch-app"),
+            (EMAILS, "me@example.test"),
+        ] {
+            assert!(typing_in(&st, id));
+            type_over(&mut st, id, text);
+            press(&mut st, KeyName::Tab, None);
+        }
+        assert!(st.info.is_none() && st.remote.used().is_none(), "off");
+        click(&mut st, Some(ENABLED));
+        assert_eq!((st.remote.listening(), st.remote.readers()), (Some(port.as_str()), vec!["me@example.test".into()]));
     }
 
     /// Typing in a field and then pressing a control used to rebuild the page under the button.
@@ -800,6 +847,78 @@ mod tests {
         assert_eq!((&st.config.remote.port, st.config.remote.emails.as_str()), (&port, "other@example.test.tr"));
     }
 
+    /// What was typed on top of a refused value goes on from the one that stayed, but another
+    /// window's is not overwritten without a word.
+    #[test]
+    fn typing_on_over_a_refused_value_keeps_what_another_window_saved() {
+        for (id, [first, second, theirs]) in [
+            (PORT, [free_port(), free_port(), free_port()]),
+            (EMAILS, ["first@example.test", "second@example.test", "theirs@example.test"].map(String::from)),
+        ] {
+            let mut windows = Windows::new();
+            let (mut st, mut other) = (windows.open(), windows.open());
+            at(&mut st, id);
+            let mut disk = SlowDisk::new();
+            type_over(&mut st, id, &first);
+            press(&mut st, KeyName::Enter, None);
+            type_over(&mut st, id, &second);
+            crate::save_queue::set_threaded(false);
+            saves(&mut other, |remote| field(remote, id).clone_from(&theirs));
+            disk.go(&mut st);
+            assert!(said(&mut st).contains(&format!("is still '{theirs}', you typed '{first}'.")));
+            assert_eq!(shown_in(&st, id), second, "still being typed");
+            press(&mut st, KeyName::Enter, None);
+            let text = said(&mut st);
+            assert!(text.contains(&format!("to '{theirs}'")) && text.contains(&format!("typed '{second}'")), "{text}");
+            assert_eq!(shown_in(&st, id), theirs);
+            windows.agree(&mut st, &mut other);
+            assert_eq!(*field(&mut st.config.remote, id), theirs);
+        }
+    }
+
+    /// A save of something else waits: what is shown and what a click changes is what is saved.
+    #[test]
+    fn the_page_follows_the_other_window_while_another_save_waits() {
+        let mut windows = Windows::new();
+        let (mut st, mut other) = (windows.open(), windows.open());
+        at(&mut st, HOSTNAME);
+        let mut disk = SlowDisk::new();
+        st.config.show_archived = !st.config.show_archived;
+        let archived = st.config.show_archived;
+        st.save_config();
+        entered(&mut st, HOSTNAME, "mine.example.test");
+        crate::save_queue::set_threaded(false);
+        saves(&mut other, |remote| {
+            remote.enabled = false;
+            remote.emails = "other@example.test".into();
+        });
+        crate::save_queue::set_threaded(true);
+        let until = Instant::now() + Duration::from_secs(10);
+        while st.remote.used().is_some() {
+            assert!(Instant::now() < until, "still on");
+            windows.pause(&mut st);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(shown(&st), "other@example.test");
+        assert!(help(&st).starts_with("Nobody else") && state(&st).starts_with("Read-only"), "{}", state(&st));
+        assert_eq!(
+            (shown_in(&st, HOSTNAME).as_str(), help_of(&st, HOSTNAME).as_str()),
+            ("mine.example.test", "Saving. It counts once it is saved.")
+        );
+        // Shown off, so a click turns it on.
+        click(&mut st, Some(ENABLED));
+        assert!(st.config.remote.enabled && state(&st).starts_with("Saving"));
+        disk.go(&mut st);
+        assert!(st.info.is_none(), "{:?}", st.info);
+        windows.agree(&mut st, &mut other);
+        assert_eq!(st.config.show_archived, archived);
+        let remote = &st.config.remote;
+        assert_eq!(
+            (remote.enabled, remote.hostname.as_str(), remote.emails.as_str()),
+            (true, "mine.example.test", "other@example.test")
+        );
+    }
+
     /// Half of a hostname in one window, and a save in the other: the half used to be saved, came in
     /// with that save, and the pause after typing there ended the wait for the rest of it.
     #[test]
@@ -924,7 +1043,7 @@ mod tests {
                 AUD => format!("{kind}{n}"),
                 _ => format!("{kind}{n}@example.test"),
             };
-            match dice(12) {
+            match dice(14) {
                 0..3 => entered(st, id, &value(dice(3), "whole")),
                 3 => {
                     retype(st, id, &value(dice(3), "whole"));
@@ -958,6 +1077,11 @@ mod tests {
                         }
                     }
                 }
+                8 => {
+                    st.config.show_archived = !st.config.show_archived;
+                    st.save_config();
+                }
+                9 => st.follow_native_settings(),
                 _ => {
                     windows.now += Duration::from_secs(10);
                     st.remote_tick(windows.now);
