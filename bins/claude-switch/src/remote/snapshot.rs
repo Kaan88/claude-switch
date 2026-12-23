@@ -1,7 +1,9 @@
-use std::collections::HashSet;
-use std::sync::{Arc, Weak};
+use std::borrow::Borrow;
+use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
-use claude_switch_agent::{Session, shown::ShownKind};
+use claude_switch_agent::{Session, shown::ShownKind, unsaved::Unsaved};
 use serde::Serialize;
 
 use crate::opencode_chat::types::{Ask, FieldKind, LinkState, RunState, Status};
@@ -15,6 +17,8 @@ const PAGE_ITEMS: usize = 100;
 const MAX_TEXT: usize = 32 * 1024;
 /// Where a longer message goes on in a next item. The rest is for the fence of a cut code block.
 const PIECE: usize = MAX_TEXT - 1024;
+/// The newest messages, of which each page says what they are now.
+const RECENT: usize = 8;
 const CUT: &str = "…\nCut here, read the rest on the PC.";
 /// The message, its block, and the piece of a long one.
 type ItemKey = (usize, usize, usize);
@@ -54,11 +58,26 @@ impl PartialEq for Parent {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Revision {
     history: u64,
     mask: usize,
-    pub(super) undo: Option<String>,
+    pub(super) course: Course,
+}
+
+/// What has to stay the same for an item's key to mean the same item. Another window can have
+/// undone and gone on differently, which this one then reads into the same session.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Course {
+    rewrites: u64,
+    undo: Option<String>,
+}
+
+impl Revision {
+    fn of(session: &Session) -> Self {
+        let course = Course { rewrites: session.rewrites(), undo: session.staged_message_id() };
+        Self { history: session.version(), mask: session.mask_revision(), course }
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -80,7 +99,7 @@ impl Tab {
         let status = pane.and_then(|pane| pane.attention_status());
         let parent = pane.and_then(|pane| pane.remote_parent());
         let title = prefix(&tab.title(), 1024).into();
-        let folder = tab.cwd.as_deref().map(|path| prefix(&path.to_string_lossy(), 1024).into()).unwrap_or_default();
+        let folder = tab.folder.as_deref().map(|path| prefix(&path.to_string_lossy(), 1024).into()).unwrap_or_default();
         let (state, activity) = activity(status);
         let model = status
             .and_then(|status| status.model.as_ref())
@@ -91,9 +110,11 @@ impl Tab {
         Self { id: tab.id, title, folder, model, state, activity, notice, cards, parent }
     }
 
+    /// `text` was cut at `limit`: of a key across that cut nothing is shown, however short the part.
     fn mask(&self, text: &str, limit: usize) -> String {
         self.session().map_or_else(String::new, |session| {
-            if text.len() >= limit - 3 { session.mask_stream_text(text) } else { session.mask_text(text) }
+            let clean = session.mask_ended_text(text);
+            if text.len() >= limit - 3 { session.mask_stream_text(&clean) } else { clean }
         })
     }
 
@@ -123,16 +144,17 @@ impl Tab {
     }
 
     #[cfg(test)]
+    pub(super) fn of(id: u64, session: &Arc<Session>) -> Self {
+        Self { parent: Some(Parent::new(session, &[], std::iter::empty())), ..Self::sample(id) }
+    }
+
+    #[cfg(test)]
     pub(super) fn renamed(id: u64, title: &str) -> Self {
         Self { title: title.into(), ..Self::sample(id) }
     }
 
     pub(super) fn version(&self) -> Option<Revision> {
-        self.session().map(|session| Revision {
-            history: session.version(),
-            mask: session.mask_revision(),
-            undo: session.staged_message_id(),
-        })
+        self.session().map(|session| Revision::of(&session))
     }
 
     fn mask_revision(&self) -> usize {
@@ -159,15 +181,17 @@ impl Tab {
     }
 
     fn clean_title(&self) -> String {
-        self.session().and_then(|session| session.title()).map(|title| prefix(&title, 1024).to_owned()).unwrap_or_else(
-            || {
-                let title = self.mask(&self.title, 1024);
-                if title.is_empty() { "Native tab".into() } else { title }
-            },
-        )
+        // The saved title is without whole keys. It can still be cut inside one.
+        let saved = |session: Arc<Session>| {
+            let title = session.mask_ended_text(&session.title()?);
+            Some(prefix(&title, 1024).to_owned())
+        };
+        let title = self.session().and_then(saved).unwrap_or_else(|| self.mask(&self.title, 1024));
+        if title.is_empty() { "Native tab".into() } else { title }
     }
 
-    pub(super) fn page(&self, before: Option<ItemKey>, generation: &str) -> Vec<u8> {
+    /// `kept` is this chat's own.
+    pub(super) fn page(&self, before: Option<ItemKey>, generation: &str, kept: &Kept) -> Vec<u8> {
         // Kept for the whole read, so the tab's end cannot leave half a page.
         let session = self.session();
         if self.parent.is_some() && session.is_none() {
@@ -176,7 +200,7 @@ impl Tab {
         // If new keys were registered during the read, rebuild or let the next request try again.
         for _ in 0..2 {
             let revision = self.mask_revision();
-            let page = self.build_page(before, generation);
+            let page = self.build_page(before, generation, kept);
             if self.mask_revision() == revision {
                 return page;
             }
@@ -184,17 +208,28 @@ impl Tab {
         Vec::new()
     }
 
-    fn build_page(&self, before: Option<ItemKey>, generation: &str) -> Vec<u8> {
+    fn build_page(&self, before: Option<ItemKey>, generation: &str, kept: &Kept) -> Vec<u8> {
         let session = self.session();
-        let mut items = self.parent.as_ref().map(Parent::items).unwrap_or_default();
+        let chat = self.parent.as_ref().zip(session.as_ref()).map(|(parent, session)| {
+            // First, so that the messages read next have what these follow.
+            let unsaved = session.kept_unsaved();
+            let stored = kept.stored(session);
+            let changing = parent.changing(session, &stored, unsaved);
+            (stored, changing)
+        });
+        let mut items: Vec<&Item> =
+            chat.iter().flat_map(|(stored, changing)| stored.items.iter().chain(changing)).collect();
+        items.sort_by_key(|item| item.key);
         let status_items = items.last().map_or(1, |item| item.key.0 + 1);
+        let mut status = Vec::new();
         if let Some(text) = &self.notice {
-            items.push(Item::new((status_items, 0, 0), "Notice", self.mask(text, MAX_TEXT)));
+            status.push(Item::changing((status_items, 0, 0), "Notice", self.mask(text, MAX_TEXT)));
         }
         for (i, card) in self.cards.iter().enumerate() {
             let text = session.as_ref().map(|session| clipped(session, &card.text)).unwrap_or_default();
-            items.push(Item::new((status_items, i + 1, 0), card.label, text));
+            status.push(Item::changing((status_items, i + 1, 0), card.label, text));
         }
+        items.extend(&status);
         let masked = |text: &str| {
             let clean = session.as_ref()?.mask_ended_text(text);
             (clean != text).then_some(clean)
@@ -203,40 +238,46 @@ impl Tab {
     }
 }
 
-/// `masked` gives a text without its keys, if it has any. `waiting` in the page names every tool
-/// call without a result, also those before it: the phone may still show them that way.
-fn encode_page(
-    items: &[Item],
+/// `masked` gives a text without its keys, if it has any. `waiting` in the page has the
+/// [`Item::mark`] of every item that can still change, also of those before the page: the phone
+/// may still show them as they were. `recent` has the numbers of the final ones among the newest
+/// messages: the phone may have them from when they could still change, or not know that they came.
+/// `start` is the chat's first item, and `previous` the one before the page.
+fn encode_page<I: Borrow<Item>>(
+    items: &[I],
     before: Option<ItemKey>,
     generation: &str,
     mask: usize,
     masked: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<u8> {
+    let items = || items.iter().map(Borrow::borrow);
+    let list = |marks: Vec<String>| marks.iter().map(|mark| format!("\"{mark}\"")).collect::<Vec<_>>().join(",");
+    let waiting = list(items().filter_map(Item::mark).collect());
+    let recent = list(items().filter(|item| item.state == State::Recent).map(Item::numbered).collect());
     let mut page = Vec::new();
-    let mut bytes = 256;
-    let mut earlier = None;
-    let mut candidates = items.iter().rev().filter(|item| before.is_none_or(|before| item.key < before));
-    for item in candidates.by_ref().take(PAGE_ITEMS) {
-        let encoded = serde_json::to_vec(&item.render(masked)).expect("item serializes");
-        if bytes + encoded.len() + 1 > MAX_RESPONSE {
-            earlier = page.last().map(|(key, _)| *key);
-            break;
+    let mut bytes = 256 + waiting.len() + recent.len();
+    let mut previous = None;
+    for item in items().rev().filter(|item| before.is_none_or(|before| item.key < before)) {
+        let encoded = (page.len() < PAGE_ITEMS).then(|| serde_json::to_vec(&item.render(masked)));
+        match encoded.map(|encoded| encoded.expect("item serializes")) {
+            Some(encoded) if bytes + encoded.len() < MAX_RESPONSE => {
+                bytes += encoded.len() + 1;
+                page.push(encoded);
+            }
+            _ => {
+                previous = Some(item);
+                break;
+            }
         }
-        bytes += encoded.len() + 1;
-        page.push((item.key, encoded));
     }
-    if earlier.is_none() && candidates.next().is_some() {
-        earlier = page.last().map(|(key, _)| *key);
-    }
-    let waiting: Vec<_> =
-        items.iter().filter(|item| item.pending).map(|item| format!("\"{}\"", written(item.key))).collect();
+    let key = |item: Option<&Item>| item.map_or_else(|| "null".into(), |item| format!("\"{}\"", written(item.key)));
     let mut json = format!(
-        "{{\"generation\":\"{generation}\",\"mask\":{mask},\"waiting\":[{}],\"earlier\":{},\"items\":[",
-        waiting.join(","),
-        earlier.map_or_else(|| "null".into(), |key| format!("\"{}\"", written(key))),
+        "{{\"generation\":\"{generation}\",\"mask\":{mask},\"waiting\":[{waiting}],\"recent\":[{recent}],\"start\":{},\"previous\":{},\"items\":[",
+        key(items().next()),
+        key(previous),
     )
     .into_bytes();
-    for (i, (_, item)) in page.into_iter().rev().enumerate() {
+    for (i, item) in page.into_iter().rev().enumerate() {
         if i > 0 {
             json.push(b',');
         }
@@ -246,16 +287,58 @@ fn encode_page(
     json
 }
 
-impl Parent {
-    fn items(&self) -> Vec<Item> {
-        let Some(session) = self.session.upgrade() else { return Vec::new() };
-        let staged = session.staged_message_id();
-        let shown = session.shown_text();
-        let hidden = staged.as_ref().and_then(|undo| {
-            shown.iter().find(|item| item.message_id.as_deref() == Some(undo.as_str())).map(|item| item.message)
-        });
-        let known: HashSet<_> = shown.iter().filter_map(|item| item.message_id.as_deref()).collect();
-        let end = shown.last().map_or(0, |item| item.message + 1);
+/// The stored messages of a chat as the phone shows them. It holds no session: a closed tab's chat
+/// ends with the tab.
+struct Stored {
+    revision: Revision,
+    items: Vec<Item>,
+    /// The place of each message by its id, counted from 0, also of those not shown.
+    places: HashMap<String, usize>,
+    /// The places of those shown, in order.
+    shown: Vec<usize>,
+    /// The first part of the last shown message's keys.
+    end: usize,
+    /// The first message a staged undo hides, counted from 0: also the key of the one before it.
+    hidden: Option<usize>,
+}
+
+/// The stored messages of one chat, as they were last built. While an answer streams a phone reads
+/// every second, and the stored messages are the same each time: copying them (under the lock the
+/// agent writes them with) and masking them again takes longer the longer the chat is.
+#[derive(Default)]
+pub(super) struct Kept(Mutex<Option<Arc<Stored>>>);
+
+impl Kept {
+    /// They are used again only while the messages, the keys to hide and the staged undo are the
+    /// same. [`Tab::page`] looks at the keys once more after the read.
+    fn stored(&self, session: &Session) -> Arc<Stored> {
+        // A read that panicked left what was there before it.
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let revision = Revision::of(session);
+        if let Some(stored) = kept.as_ref().filter(|stored| stored.revision == revision) {
+            return Arc::clone(stored);
+        }
+        let stored = Arc::new(Stored::read(session, revision));
+        // What changed while it was read may be in it or not.
+        *kept = (stored.revision == Revision::of(session)).then(|| Arc::clone(&stored));
+        stored
+    }
+}
+
+impl Stored {
+    fn read(session: &Session, revision: Revision) -> Self {
+        let (shown, ids) = session.shown_text_and_ids();
+        let mut places = HashMap::new();
+        for (place, id) in ids.into_iter().enumerate() {
+            if let Some(id) = id {
+                places.entry(id).or_insert(place);
+            }
+        }
+        let hidden = revision.course.undo.as_ref().and_then(|undo| places.get(undo)).copied();
+        let mut order: Vec<_> = shown.iter().map(|item| item.message).collect();
+        order.dedup();
+        let end = order.last().map_or(0, |last| last + 1);
+        let recent = order[order.len().saturating_sub(RECENT)..].first().copied().unwrap_or_default();
         let mut items = Vec::new();
         for item in &shown {
             if hidden.is_some_and(|start| item.message >= start) {
@@ -282,33 +365,58 @@ impl Parent {
                 }
             };
             let (message, block) = (item.message + 1, item.block);
+            let whole = if item.message >= recent { State::Recent } else { State::Done };
             if label == "Tool" {
-                let pending = matches!(&item.kind, ShownKind::Tool { result: None, .. });
-                items.push(Item { pending, ..Item::new((message, block, 0), label, clipped(&session, &text)) });
+                let state = match &item.kind {
+                    ShownKind::Tool { result: None, .. } => State::Call,
+                    _ => whole,
+                };
+                items.push(Item { key: (message, block, 0), label, text: clipped(session, &text), state });
             } else {
+                // The last message can still grow, but not what the user sent.
+                let state = if message == end && label != "You" { State::Changing } else { whole };
                 // Whole keys are masked already, so no cut can fall into one. An answer that was
                 // stopped may end inside a key.
-                push_whole(&mut items, (message, block), label, session.mask_ended_text(&text));
+                push_whole(&mut items, (message, block), label, session.mask_ended_text(&text), state);
             }
         }
+        Self { revision, items, places, shown: order, end, hidden }
+    }
+
+    /// The first part of the keys of what followed the message `id`: that of the last shown message
+    /// there was then. `None` when the message is not here any more.
+    fn after(&self, id: &str) -> Option<usize> {
+        let place = *self.places.get(id)?;
+        let shown = self.shown.partition_point(|shown| *shown <= place);
+        Some(shown.checked_sub(1).map_or(self.end, |last| self.shown[last] + 1))
+    }
+}
+
+impl Parent {
+    /// What is not a stored message. All of it can still change or move: streamed text goes on and
+    /// becomes a message, a kept piece goes when its message is stored, and a notice without a
+    /// place stays at the end. One with a place gets another number when notices come or go.
+    fn changing(&self, session: &Session, stored: &Stored, unsaved: Vec<Unsaved>) -> Vec<Item> {
+        let &Stored { end, hidden, .. } = stored;
+        let mut items = Vec::new();
         if hidden.is_none() {
             for (i, (id, text, thought)) in self.live.iter().enumerate() {
-                if !known.contains(id.as_str()) {
+                // Between a failed turn's end and the window's next copy a text is in both.
+                let kept = unsaved.iter().any(|piece| piece.id == *id && piece.thought == *thought);
+                if !stored.places.contains_key(id) && !kept {
                     let label = if *thought { "Reasoning" } else { "Assistant" };
-                    push_whole(&mut items, (end + 1, i), label, session.mask_stream_text(text));
+                    push_whole(&mut items, (end + 1, i), label, session.mask_stream_text(text), State::Changing);
                 }
             }
         }
 
-        let (unsaved, _) = session.preview_unsaved();
-        for (i, piece) in unsaved.into_iter().enumerate() {
-            let offset = shown
-                .iter()
-                .find(|item| item.message_id.as_deref() == Some(piece.anchor.as_str()))
-                .map_or(end, |item| item.message + 1);
+        let unsaved = unsaved.into_iter().filter(|piece| !stored.places.contains_key(&piece.id));
+        for (i, piece) in unsaved.enumerate() {
+            let Some(offset) = stored.after(&piece.anchor) else { continue };
             if hidden.is_none_or(|start| offset <= start) {
                 let label = if piece.thought { "Reasoning" } else { "Assistant" };
-                push_whole(&mut items, (offset, usize::MAX / 4 + i), label, session.mask_ended_text(&piece.text));
+                let text = session.mask_ended_text(&piece.text);
+                push_whole(&mut items, (offset, usize::MAX / 4 + i), label, text, State::Changing);
             }
         }
         for (i, (at, notice)) in self.notices.iter().enumerate() {
@@ -317,9 +425,19 @@ impl Parent {
                 // `new` may have cut a long one.
                 let cut = notice.len() >= MAX_TEXT - 3;
                 let text = if cut { session.mask_stream_text(notice) } else { session.mask_ended_text(notice) };
-                items.push(Item::new((at, usize::MAX / 2 + i, 0), "Notice", text));
+                items.push(Item::changing((at, usize::MAX / 2 + i, 0), "Notice", text));
             }
         }
+        items
+    }
+
+    /// The whole chat, in order.
+    #[cfg(test)]
+    fn items(&self) -> Vec<Item> {
+        let session = self.session.upgrade().unwrap();
+        let stored = Stored::read(&session, Revision::of(&session));
+        let mut items = self.changing(&session, &stored, session.kept_unsaved());
+        items.extend(stored.items);
         items.sort_by_key(|item| item.key);
         items
     }
@@ -338,9 +456,15 @@ fn clipped(session: &Session, text: &str) -> String {
 }
 
 /// Adds all of a message, a long one in several items.
-fn push_whole(items: &mut Vec<Item>, (message, block): (usize, usize), label: &'static str, text: String) {
+fn push_whole(
+    items: &mut Vec<Item>,
+    (message, block): (usize, usize),
+    label: &'static str,
+    text: String,
+    state: State,
+) {
     for (piece, text) in pieces(text).into_iter().enumerate() {
-        items.push(Item::new((message, block, piece), label, text));
+        items.push(Item { key: (message, block, piece), label, text, state });
     }
 }
 
@@ -428,15 +552,16 @@ struct Summary {
     activity: String,
 }
 
-/// The tab list, with the server's `identity`: another run of Switch numbers its tabs from 1 again.
-pub(super) fn list(tabs: &[Tab], identity: &str) -> Vec<u8> {
+/// The tab list, with the server's `identity` (another run of Switch numbers its tabs from 1 again)
+/// and when the reader's sign-in ends, in Unix seconds.
+pub(super) fn list(tabs: &[Tab], identity: &str, expires: u64) -> Vec<u8> {
     let mut tabs: Vec<_> = tabs.iter().filter(|tab| !tab.closed()).collect();
     tabs.sort_by_key(|tab| match tab.state {
         "Waiting" => 0,
         "Running" => 1,
         _ => 2,
     });
-    let mut json = format!("{{\"server\":\"{identity}\",\"tabs\":[").into_bytes();
+    let mut json = format!("{{\"server\":\"{identity}\",\"expires\":{expires},\"tabs\":[").into_bytes();
     let start = json.len();
     for tab in tabs {
         let revision = tab.mask_revision();
@@ -456,18 +581,52 @@ pub(super) fn list(tabs: &[Tab], identity: &str) -> Vec<u8> {
     json
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    /// The phone may keep it for as long as the chat is the same.
+    Done,
+    /// The same, but in one of the [`RECENT`] messages.
+    Recent,
+    /// A tool call without its result, which is added to this item later.
+    Call,
+    /// Its text can still change, or its key can come to mean another item.
+    Changing,
+}
+
 #[derive(Clone, PartialEq)]
 struct Item {
     key: ItemKey,
     label: &'static str,
     text: String,
-    /// A tool call without its result, which is added to this item later.
-    pending: bool,
+    state: State,
 }
+
+/// Its own for each run, so that a text's number says nothing about a key that only
+/// [`Item::render`] finds in it.
+static NUMBERS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 
 impl Item {
     fn new(key: ItemKey, label: &'static str, text: String) -> Self {
-        Self { key, label, text, pending: false }
+        Self { key, label, text, state: State::Done }
+    }
+
+    fn changing(key: ItemKey, label: &'static str, text: String) -> Self {
+        Self { state: State::Changing, ..Self::new(key, label, text) }
+    }
+
+    /// What names an item that can still change, as it is now. Without its text the phone would
+    /// take the start of an answer for the whole of it.
+    fn mark(&self) -> Option<String> {
+        match self.state {
+            State::Done | State::Recent => None,
+            State::Call => Some(written(self.key)),
+            State::Changing => Some(self.numbered()),
+        }
+    }
+
+    /// Its key, with a number for its text.
+    fn numbered(&self) -> String {
+        format!("{}:{:x}", written(self.key), NUMBERS.hash_one((self.label, &self.text)))
     }
 
     fn render(&self, masked: &dyn Fn(&str) -> Option<String>) -> Rendered<'_> {
@@ -482,7 +641,7 @@ impl Item {
         let once = masked(&plain);
         let bare = render::without_escapes(once.as_deref().unwrap_or(&plain));
         let tokens = masked(&bare).or(once).map_or(tokens, |text| vec![render::Token::Text(text.into())]);
-        Rendered { key: written(self.key), label: self.label, tokens, pending: self.pending }
+        Rendered { key: written(self.key), label: self.label, tokens, pending: self.mark() }
     }
 }
 
@@ -491,8 +650,8 @@ struct Rendered<'a> {
     key: String,
     label: &'static str,
     tokens: Vec<render::Token<'a>>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pending: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending: Option<String>,
 }
 
 fn activity(status: Option<&Status>) -> (&'static str, String) {
@@ -580,18 +739,21 @@ mod tests {
         assert_eq!(latest.len(), 100);
         assert_eq!(latest[0]["key"], "103.0.0");
         assert_eq!(latest[99]["key"], "202.0.0");
-        assert_eq!(page["earlier"], "103.0.0");
+        assert_eq!((&page["start"], &page["previous"]), (&"1.0.0".into(), &"102.0.0".into()));
         let page: serde_json::Value =
             serde_json::from_slice(&encode_page(&items, cursor("103.0.0"), "first", 0, &|_| None)).unwrap();
         assert_eq!(page["items"][0]["key"], "3.0.0");
         assert_eq!(page["items"][99]["key"], "102.0.0");
-        assert_eq!(page["earlier"], "3.0.0");
+        assert_eq!(page["previous"], "2.0.0");
+        let page: serde_json::Value =
+            serde_json::from_slice(&encode_page(&items, cursor("3.0.0"), "first", 0, &|_| None)).unwrap();
+        assert_eq!((&page["start"], &page["previous"]), (&"1.0.0".into(), &serde_json::Value::Null));
     }
 
     #[test]
     fn a_page_names_the_calls_that_wait_before_it() {
         let mut items: Vec<_> = (1..=150).map(|n| Item::new((n, 0, 0), "Tool", "Bash".into())).collect();
-        items[4].pending = true;
+        items[4].state = State::Call;
         let page = encode_page(&items, None, "first", 0, &|_| None);
         let page: serde_json::Value = serde_json::from_slice(&page).unwrap();
         assert_eq!((&page["waiting"], &page["items"][0]["key"]), (&serde_json::json!(["5.0.0"]), &"51.0.0".into()));
@@ -603,7 +765,7 @@ mod tests {
         let body = encode_page(&items, None, "first", 0, &|_| None);
         assert!(body.len() <= MAX_RESPONSE);
         let page: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert!(!page["earlier"].is_null());
+        assert!(!page["previous"].is_null());
         assert!(!page["items"].as_array().unwrap().is_empty());
         assert!(page["items"].as_array().unwrap().len() < PAGE_ITEMS);
     }
@@ -660,6 +822,217 @@ mod tests {
         assert_eq!(clipped(&session, "git status"), "git status");
     }
 
+    /// A chat with one turn for each of `answers`.
+    fn talked(
+        folder: &crate::testing::Scratch,
+        answers: &[&str],
+    ) -> (claude_switch_agent::fake::FakeModel, Arc<Session>) {
+        use claude_switch_agent::fake::{self, FakeModel, Tokens};
+        use claude_switch_agent::{Config, Format, Secret};
+
+        let turns = answers.iter().map(|answer| fake::anthropic_turn(&[answer], &[], Tokens::default()));
+        let model = FakeModel::start(turns.collect());
+        let mut config =
+            Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("key-of-a-test"), "model");
+        config.claude_home = None;
+        config.cwd = folder.to_path_buf();
+        let session = Arc::new(Session::open("remote-talk", config, Default::default(), Arc::new(|| {})).unwrap());
+        for n in 1..=answers.len() {
+            say(&session, &format!("Question {n}"));
+        }
+        (model, session)
+    }
+
+    fn say(session: &Session, prompt: &str) {
+        use std::time::{Duration, Instant};
+
+        session.send(prompt);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !session.drain().iter().any(|event| matches!(event, claude_switch_agent::Event::Idle(_))) {
+            assert!(Instant::now() < deadline, "the turn did not end");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// `app.js` keeps what is not marked for as long as the chat is open, and what is marked only
+    /// while `waiting` names it with the same text.
+    #[test]
+    fn what_can_still_change_is_marked_with_what_it_says_now() {
+        let scratch = crate::testing::Scratch::created("remote-marks");
+        let (_model, session) = talked(&scratch, &["First.", "Second."]);
+        let marks = |live: &str| {
+            let notices = [(Some(1), "Placed"), (None, "Not placed")];
+            let tab = Tab {
+                parent: Some(Parent::new(&session, &[("m".into(), live.into(), false)], notices.into_iter())),
+                notice: Some("Busy".into()),
+                cards: vec![Item::new((0, 0, 0), "Permission", "Bash".into())],
+                ..Tab::sample(1)
+            };
+            let page: serde_json::Value = serde_json::from_slice(&tab.page(None, "test", &Kept::default())).unwrap();
+            let marks: Vec<_> = page["items"].as_array().unwrap().iter().map(|item| item["pending"].clone()).collect();
+            let waiting: Vec<_> = marks.iter().filter(|mark| !mark.is_null()).cloned().collect();
+            assert_eq!(page["waiting"], serde_json::Value::from(waiting));
+            // The final ones of the newest messages: a phone that slept may not know that they came.
+            let recent = page["recent"].as_array().unwrap();
+            let keys: Vec<_> = recent.iter().map(|mark| mark.as_str().unwrap().split(':').next().unwrap()).collect();
+            assert_eq!(keys, ["1.0.0", "3.0.0", "4.0.0"]);
+            marks
+        };
+        let half = marks("Half of");
+        // Two questions with their answers, of which the last can still grow. The first notice comes
+        // after the first question.
+        let marked: Vec<_> = half.iter().map(|mark| !mark.is_null()).collect();
+        assert_eq!(marked, [false, true, false, false, true, true, true, true, true]);
+        let whole = marks("Half of it");
+        let changed: Vec<_> = half.iter().zip(&whole).map(|(half, whole)| half != whole).collect();
+        assert_eq!(changed, [false, false, false, false, false, false, true, false, false]);
+    }
+
+    #[test]
+    fn a_chat_is_built_again_only_when_its_messages_its_keys_or_its_undo_change() {
+        let scratch = crate::testing::Scratch::created("remote-kept");
+        let (model, session) = talked(&scratch, &["It is fixture-secret-12345", "Second."]);
+        let kept = Kept::default();
+        let page = |live: &str| {
+            let parent = Some(Parent::new(&session, &[("m".into(), live.into(), false)], std::iter::empty()));
+            let tab = Tab { parent, ..Tab::sample(1) };
+            let page = tab.page(None, "test", &kept);
+            assert_eq!(page, tab.page(None, "test", &Kept::default()), "as one built anew");
+            (String::from_utf8(page).unwrap(), kept.0.lock().unwrap().clone().unwrap())
+        };
+        let (first, built) = page("Half");
+        assert!(first.contains("fixture-secret-12345"));
+        let (longer, again) = page("Half of it");
+        assert!(longer.contains("Half of it") && Arc::ptr_eq(&built, &again), "only the answer went on");
+
+        model.push(claude_switch_agent::fake::anthropic_turn(&["Third."], &[], Default::default()));
+        say(&session, "Question 3");
+        let (more, again) = page("Half of it");
+        assert!(more.contains("Third.") && !Arc::ptr_eq(&built, &again));
+
+        session.protect_key(&claude_switch_agent::Secret::new("fixture-secret-12345"));
+        let (masked, again) = page("Half of it");
+        assert!(!masked.contains("fixture") && again.items.iter().all(|item| !item.text.contains("fixture")));
+
+        let id = session.shown_text()[2].message_id.clone().unwrap();
+        session.stage_undo(&id, false).unwrap();
+        let (undone, _) = page("Half of it");
+        assert!(undone.contains("Question 1") && !undone.contains("Question 2") && !undone.contains("Half"));
+    }
+
+    /// The mark an answer had as the last message is among the final ones once more was said.
+    #[test]
+    fn a_final_answer_is_named_as_the_phone_has_it() {
+        let scratch = crate::testing::Scratch::created("remote-final");
+        let (model, session) = talked(&scratch, &["First."]);
+        let page = || {
+            let page = Tab::of(1, &session).page(None, "test", &Kept::default());
+            serde_json::from_slice::<serde_json::Value>(&page).unwrap()
+        };
+        let mark = page()["items"][1]["pending"].clone();
+        assert!(mark.is_string());
+        model.push(claude_switch_agent::fake::anthropic_turn(&["Second."], &[], Default::default()));
+        say(&session, "Question 2");
+        let page = page();
+        assert!(page["items"][1]["pending"].is_null() && page["recent"].as_array().unwrap().contains(&mark), "{page}");
+    }
+
+    fn unsaved(id: &str, anchor: &str, text: &str, thought: bool) -> Unsaved {
+        Unsaved { id: id.into(), anchor: anchor.into(), text: text.into(), thought }
+    }
+
+    /// The session keeps what a failed turn wrote before the window publishes its next copy.
+    #[test]
+    fn a_failed_answer_is_shown_once_while_the_windows_copy_has_it_too() {
+        let scratch = crate::testing::Scratch::created("remote-twice");
+        let (_model, session) = talked(&scratch, &["First."]);
+        let anchor = session.shown_text().last().unwrap().message_id.clone().unwrap();
+        let live = [("m".into(), "Let me see".into(), true), ("m".into(), "Half of it".into(), false)];
+        let parent = Parent::new(&session, &live, std::iter::empty());
+        let shown = || {
+            let items = parent.items().into_iter().skip(2);
+            items.map(|item| (item.key.0, item.label, item.text)).collect::<Vec<_>>()
+        };
+        let text = |at: usize, label, text: &str| (at, label, text.to_owned());
+        assert_eq!(shown(), [text(4, "Reasoning", "Let me see"), text(4, "Assistant", "Half of it")]);
+        // Only the reasoning of it: the answer is still the live one.
+        session.keep_unsaved(vec![unsaved("m", &anchor, "Let me see", true)], "It failed".into());
+        assert_eq!(shown(), [text(3, "Reasoning", "Let me see"), text(4, "Assistant", "Half of it")]);
+        session.keep_unsaved(vec![unsaved("m", &anchor, "Half of it", false)], "It failed".into());
+        assert_eq!(shown(), [text(3, "Reasoning", "Let me see"), text(3, "Assistant", "Half of it")]);
+    }
+
+    #[test]
+    fn a_chat_with_an_unsaved_answer_is_not_built_again_for_each_read() {
+        let scratch = crate::testing::Scratch::created("remote-unsaved");
+        let (model, session) = talked(&scratch, &["First.", "Second."]);
+        let ids: Vec<_> = session.shown_text().iter().map(|item| item.message_id.clone().unwrap()).collect();
+        let pieces = vec![
+            unsaved("half", &ids[1], "Half of it", false),
+            unsaved("gone", "undone", "Nowhere", false),
+            unsaved(&ids[3], &ids[2], "Stored since", false),
+        ];
+        session.keep_unsaved(pieces, "It failed".into());
+        let kept = Kept::default();
+        let read = || {
+            let page = Tab::of(1, &session).page(None, "test", &kept);
+            let page: serde_json::Value = serde_json::from_slice(&page).unwrap();
+            let texts = page["items"].as_array().unwrap().iter();
+            let texts: Vec<_> = texts.map(|item| item["tokens"].to_string()).collect();
+            (texts, kept.0.lock().unwrap().clone().unwrap())
+        };
+        let (texts, built) = read();
+        let at = |text: &str| texts.iter().position(|tokens| tokens.contains(text));
+        assert_eq!((at("First."), at("Half of it"), at("Question 2")), (Some(1), Some(2), Some(3)));
+        assert_eq!((texts.len(), at("Nowhere"), at("Stored since")), (5, None, None));
+        // What places the pieces is of the same moment as the messages it is kept with.
+        assert!(Arc::ptr_eq(&built, &read().1));
+        // Nor does such a read ask for the messages, which the agent may be writing.
+        std::thread::scope(|scope| {
+            let agent = session.hold_conversation();
+            let (done, end) = std::sync::mpsc::channel();
+            let (tab, kept) = (Tab::of(1, &session), &kept);
+            scope.spawn(move || done.send(tab.page(None, "test", kept).len()));
+            let page = end.recv_timeout(std::time::Duration::from_secs(5));
+            drop(agent);
+            assert!(page.expect("it waits for the agent") > 0);
+        });
+        model.push(claude_switch_agent::fake::anthropic_turn(&["Third."], &[], Default::default()));
+        say(&session, "Question 3");
+        let (texts, again) = read();
+        assert!(!Arc::ptr_eq(&built, &again) && texts.len() == 7 && texts[2].contains("Half of it"));
+    }
+
+    #[test]
+    fn a_read_that_panicked_leaves_the_chat_readable() {
+        let scratch = crate::testing::Scratch::created("remote-panic");
+        let (_model, session) = talked(&scratch, &["First."]);
+        let kept = Kept::default();
+        std::thread::scope(|scope| {
+            let read = scope.spawn(|| {
+                let _held = kept.0.lock();
+                std::panic::resume_unwind(Box::new("while a chat is read"));
+            });
+            assert!(read.join().is_err());
+        });
+        assert!(kept.0.is_poisoned());
+        let page = String::from_utf8(Tab::of(1, &session).page(None, "test", &kept)).unwrap();
+        assert!(page.contains("First."));
+    }
+
+    #[test]
+    fn the_list_names_the_folder_of_a_native_tab() {
+        use crate::{source::Source, state::AppState, tabs::NewTab, term::Term};
+
+        let mut app = AppState::new(Source::Demo, Some(false), Default::default());
+        let new = NewTab { label: "native".into(), color: [0; 3], session: None, account: None };
+        let id = app.tabs.open(new, Term::empty((8, 4)));
+        let tab = app.tabs.get_mut(id).unwrap();
+        tab.folder = Some("the-project".into());
+        assert!(tab.cwd.is_none());
+        assert_eq!(Tab::read(tab).folder, "the-project");
+    }
+
     #[test]
     fn a_prompt_with_only_pictures_says_so() {
         use claude_switch_agent::fake::{self, FakeModel, Tokens};
@@ -713,9 +1086,29 @@ mod tests {
         let parent = Parent::new(&session, &[], std::iter::empty());
         let items = parent.items();
         assert_eq!((items[1].label, items[1].text.as_str()), ("Assistant", "The key is "));
-        let page = Tab { parent: Some(parent), ..Tab::sample(1) }.page(None, "first");
+        let page = Tab { parent: Some(parent), ..Tab::sample(1) }.page(None, "first", &Kept::default());
         let page = String::from_utf8(page).unwrap();
         assert!(page.contains("Escaped it is") && !page.contains("fixture"), "{page}");
+
+        // What stands beside the messages can be cut inside the key too, with a mark or without.
+        let tab = Tab {
+            title: "fixture-sec… and more".into(),
+            folder: "/work/fixture-sec".into(),
+            model: "fixture-secre".into(),
+            activity: "Bash: echo fixture-secr… in the background".into(),
+            notice: Some("Not sent: fixture-secret [line cut]".into()),
+            parent: Some(Parent::new(&session, &[], std::iter::empty())),
+            ..Tab::sample(1)
+        };
+        let list = String::from_utf8(list(std::slice::from_ref(&tab), "run", 0)).unwrap();
+        assert!(list.contains("/work/") && list.contains("in the background"), "{list}");
+        assert!(!list.contains("fixture"), "{list}");
+        let page = String::from_utf8(tab.page(None, "first", &Kept::default())).unwrap();
+        assert!(page.contains("Not sent") && !page.contains("fixture"), "{page}");
+        // At this list's own cut not even a few letters of it are left.
+        let folder = format!("{}fixt", "x".repeat(1020));
+        let shown = Tab { folder, ..tab }.summary().folder;
+        assert!(shown.starts_with('x') && !shown.contains('f'), "{shown}");
 
         // The cut for a long text falls into the mark a tool left after a part of the key.
         let most = MAX_TEXT - CUT.len();
@@ -780,11 +1173,11 @@ mod tests {
         let parent = Some(Parent::new(&session, &live, std::iter::empty()));
         let tab = Tab { parent, ..Tab::sample(7) };
         assert_eq!(Arc::strong_count(&session), 1);
-        assert!(String::from_utf8(tab.page(None, "test")).unwrap().contains("still here"));
-        assert!(String::from_utf8(list(std::slice::from_ref(&tab), "run")).unwrap().contains("\"7\""));
+        assert!(String::from_utf8(tab.page(None, "test", &Kept::default())).unwrap().contains("still here"));
+        assert!(String::from_utf8(list(std::slice::from_ref(&tab), "run", 9)).unwrap().contains("\"7\""));
         drop(session);
-        assert!(tab.page(None, "test").is_empty());
-        assert_eq!(list(&[tab], "run"), br#"{"server":"run","tabs":[]}"#);
+        assert!(tab.page(None, "test", &Kept::default()).is_empty());
+        assert_eq!(list(&[tab], "run", 9), br#"{"server":"run","expires":9,"tabs":[]}"#);
     }
 
     #[test]
@@ -811,7 +1204,7 @@ mod tests {
         tab.parent =
             Some(Parent::new(&session, &[("m".into(), "hello fixture-sec".into(), false)], std::iter::empty()));
         assert_eq!(tab.parent.as_ref().unwrap().items()[0].text, "hello ");
-        let partial = String::from_utf8(tab.page(None, "test")).unwrap();
+        let partial = String::from_utf8(tab.page(None, "test", &Kept::default())).unwrap();
         assert!(partial.contains(r#""value":"hello""#), "{partial}");
         assert!(!partial.contains("fixture"));
         tab.parent = Some(Parent::new(
@@ -819,9 +1212,9 @@ mod tests {
             &[("m".into(), "hello fixture-secret-12345 world".into(), false)],
             std::iter::empty(),
         ));
-        let full = String::from_utf8(tab.page(None, "test")).unwrap();
+        let full = String::from_utf8(tab.page(None, "test", &Kept::default())).unwrap();
         assert!(full.contains("world"));
         assert!(!full.contains("fixture"));
-        assert!(!String::from_utf8(list(&[tab], "run")).unwrap().contains("fixture"));
+        assert!(!String::from_utf8(list(&[tab], "run", 9)).unwrap().contains("fixture"));
     }
 }

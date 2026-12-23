@@ -363,6 +363,12 @@ impl Undo {
         self.state.lock().unwrap().staged.as_ref().map(|staged| staged.message_id.clone())
     }
 
+    /// Until it is dropped, who asks for the undo waits, as while a large file is copied for it.
+    #[cfg(any(test, feature = "fake"))]
+    pub(crate) fn hold(&self) -> impl Drop + '_ {
+        self.state.lock().unwrap()
+    }
+
     #[cfg(test)]
     fn run_meanwhile(&self, path: &Path) {
         if let Some(run) = self.meanwhile.lock().unwrap().as_mut() {

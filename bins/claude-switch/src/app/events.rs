@@ -720,6 +720,8 @@ impl AppState {
 
 /// What stopped the exit's saves: the close does not go on.
 pub(crate) enum ExitStop {
+    /// What was entered in Settings › Remote was refused, and nobody has seen why.
+    Remote(String),
     NativeHistory(String),
     Handover(String),
     Window(claude_switch_core::Refusal),
@@ -786,6 +788,9 @@ impl AppState {
     /// first window's place when its channel can be claimed) the saved tabs. Each is tried once
     /// per close: after a failure the next close skips it, as its message says.
     pub(crate) fn exit_saves(&mut self) -> Result<(), ExitStop> {
+        if let Some(why) = self.remote.refused_at_exit.take() {
+            return Err(ExitStop::Remote(why));
+        }
         for tab in &self.tabs.list {
             self.flush_native_history(tab.id).map_err(ExitStop::NativeHistory)?;
         }
@@ -834,8 +839,9 @@ impl AppState {
         Ok(())
     }
 
-    fn finish_exit(&mut self, cx: &mut Cx<'_, Msg>) {
-        // Saves still under way on the writer thread land first, in their order.
+    /// Saves still under way on the writer thread land first, in their order. An address that is
+    /// being typed in Settings is not among them: it may be half of one.
+    pub(crate) fn land_saves(&mut self) {
         self.drain_config();
         crate::dialogs::finish_key_jobs(self);
         self.drain_marks();
@@ -843,12 +849,19 @@ impl AppState {
         if self.marks_flush_at.is_some() {
             self.save_marks();
         }
+    }
+
+    fn finish_exit(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.land_saves();
         self.capture_window(cx);
         if let Err(stop) = self.exit_saves() {
             self.quit = false;
             self.park_cancelled_codex_reviews(cx.now());
             let restarting = std::mem::take(&mut self.switch_update.restarting);
             match stop {
+                ExitStop::Remote(why) => {
+                    self.error(crate::dialogs::REMOTE_NOT_SAVED, format!("Close again to exit. {why}"));
+                }
                 ExitStop::NativeHistory(error) => self.error("The window was not closed", error),
                 ExitStop::Handover(error) => self.error("Could not keep the automatic handover", error),
                 ExitStop::Window(error) | ExitStop::Tabs(error) if restarting => {

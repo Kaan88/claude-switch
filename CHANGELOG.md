@@ -26,6 +26,15 @@
 - Write and Edit in native tabs no longer replace a file you save, or replace with a link, while they write it or right after. The agent is told that the file changed and must read it again. Write refuses a named pipe or device instead of waiting for it.
 - Stop in a native tab with commands in the background ends the turn at once, also while the disk is slow.
 - Settings › Remote can show your native tabs on your phone, read-only, through your own Cloudflare Access sign-in: the open tabs, and each chat live with its earlier messages. It is off by default, listens only on this PC, and answers only the email addresses you name there. Setup: [docs/REMOTE.md](docs/REMOTE.md).
+- Phone view: an answer that was still being written when the phone fell asleep no longer stays there half as if it were whole.
+- Phone view: the page clears itself when your sign-in ends, also offline or after the phone slept.
+- Settings › Remote uses and saves what you type in a field only once you press Enter, go to another field or press **Close**; Escape and quitting drop it. A port, name or address that cannot be right is refused with the reason. If the save fails, or another window changed the same field meanwhile, the saved value stays in use and Switch says what you typed, also when you quit meanwhile.
+- Phone view: every window follows the saved settings within about three seconds, or 30 where it is off, also while a change of its own waits or was refused. Turning it off in one window ends it in all, an address removed in one is out in all, and the phone goes on showing the same window's tabs when an address changes. A phone view that stopped by itself says why and starts again.
+- Phone view: titles, folders, models, activities and notices that were cut inside one of the tab's keys no longer show its beginning.
+- Phone view: other programs can no longer keep the phone out with silent connections to its port, and a phone reads on while Cloudflare's keys are fetched again. A long chat is no longer built anew for every read.
+- Phone view: messages of a chat that another window undid and wrote anew no longer stay on the page, what **Earlier** loaded stays while a long answer is written, and a failed answer is not shown twice for a moment.
+- Phone view: the list shows each tab's folder.
+- Changing a setting of the phone view no longer holds up the window while an agent copies a large file for Undo.
 - A native tab no longer starts an automatic summary on the size its chat had before the turn that just ended.
 - On Windows, a removed ChatGPT sign-in that Credential Manager shows again right afterwards is removed again, as API keys already were.
 - Saving or refreshing a ChatGPT sign-in in one Switch process and changing a key in another now take turns. Windows could show the older state of its key store for up to about a tenth of a second meanwhile, and a request made just then went out without its key or with the one before; on Linux one process could undo the other's change, and on macOS two could mix up the pieces of a sign-in.

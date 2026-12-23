@@ -1,4 +1,6 @@
 use super::*;
+use crate::remote::follow;
+use claude_switch_core::config::Remote;
 
 type ConfigResult = Result<Config, Box<(claude_switch_core::Refusal, (Config, bool))>>;
 
@@ -6,6 +8,8 @@ type ConfigResult = Result<Config, Box<(claude_switch_core::Refusal, (Config, bo
 /// [`AppState::follow_native_settings`]): the settings as handed over, and its result.
 pub(crate) struct ConfigJob {
     sent: Config,
+    /// Settings › Remote as it was saved when this began.
+    remote: Remote,
     ticket: crate::save_queue::Ticket<ConfigResult>,
 }
 
@@ -56,12 +60,13 @@ impl AppState {
         }
         let source = self.source.clone();
         let baseline = self.config_baseline.clone();
+        let remote = baseline.remote.clone();
         let sent = self.config.clone();
         let saving = sent.clone();
         let ticket = crate::save_queue::submit(self.wake_fn(), move || {
             source.save_config(&baseline, &saving).map_err(|error| Box::new((error, source.load_config())))
         });
-        self.config_job = Some(ConfigJob { sent, ticket });
+        self.config_job = Some(ConfigJob { sent, remote, ticket });
         if crate::save_queue::inline() {
             self.collect_config();
         }
@@ -97,7 +102,7 @@ impl AppState {
             }
             Ok(taken)
         });
-        self.config_job = Some(ConfigJob { sent, ticket });
+        self.config_job = Some(ConfigJob { remote: sent.remote.clone(), sent, ticket });
         if crate::save_queue::inline() {
             self.collect_config();
         }
@@ -112,7 +117,7 @@ impl AppState {
             crate::save_queue::Poll::Lost => None,
         };
         let job = self.config_job.take().expect("checked above");
-        self.config_applied(&job.sent, done);
+        self.config_applied(&job.sent, job.remote, done);
         true
     }
 
@@ -130,10 +135,19 @@ impl AppState {
         &self.config_baseline
     }
 
-    /// Settings › Remote as another window saved it.
-    pub(crate) fn adopt_saved_remote(&mut self, saved: claude_switch_core::config::Remote) {
-        self.config.remote = saved.clone();
-        self.config_baseline.remote = saved;
+    /// Settings › Remote as another window saved it. What was changed here and is not saved yet
+    /// stays, and only that counts as a change when the save under way ends.
+    pub(crate) fn adopt_saved_remote(&mut self, saved: Remote) {
+        let base = std::mem::replace(&mut self.config_baseline.remote, saved);
+        let saved = &self.config_baseline.remote;
+        match &mut self.config_job {
+            Some(job) => {
+                let sent = job.sent.remote.clone();
+                follow(&mut job.sent.remote, &base, saved);
+                follow(&mut self.config.remote, &sent, &job.sent.remote);
+            }
+            None => self.config.remote = saved.clone(),
+        }
     }
 
     /// Waits for a save of the settings still under way and applies it (the exit).
@@ -141,13 +155,19 @@ impl AppState {
         // A change made while one ran is saved after it: wait for that one too.
         while let Some(job) = self.config_job.take() {
             let done = job.ticket.wait();
-            self.config_applied(&job.sent, done);
+            self.config_applied(&job.sent, job.remote, done);
         }
     }
 
-    fn config_applied(&mut self, sent: &Config, done: Option<ConfigResult>) {
+    fn config_applied(&mut self, sent: &Config, remote: Remote, done: Option<ConfigResult>) {
         let showed_history = self.config.show_opencode_sessions;
-        let remote = self.config.remote.clone();
+        let entered = self.config.remote.clone();
+        // What was read of the file since `remote` is newer than what this job found there.
+        let known = self.config_baseline.remote.clone();
+        let newest = |found: &mut Remote| {
+            let found_then = std::mem::replace(found, known.clone());
+            follow(found, &remote, &found_then);
+        };
         let endpoints = self.config.native_agent.endpoints.clone();
         let done = match done {
             Some(done) => done,
@@ -156,8 +176,10 @@ impl AppState {
                 self.source.load_config(),
             ))),
         };
+        let (mut not_saved, mut save_again) = (None, false);
         match done {
-            Ok(saved) => {
+            Ok(mut saved) => {
+                newest(&mut saved.remote);
                 // Changed here meanwhile: what was saved is the new baseline, and the edits made
                 // since this save was sent go on top of it and are saved in turn. Saved again from
                 // the old baseline, the merge would read this save as another window's change: a
@@ -182,21 +204,23 @@ impl AppState {
                     self.sync_worker_accounts();
                 }
                 if let Some(error) = refused {
+                    not_saved = Some(error.to_string());
                     self.error("The settings were not saved", error.to_string());
                 }
-                if edited {
-                    self.save_config();
-                }
+                save_again = edited;
             }
             Err(failed) => {
-                let (error, (file, damaged)) = *failed;
+                let (error, (mut file, damaged)) = *failed;
+                newest(&mut file.remote);
+                not_saved = Some(error.to_string());
                 self.config_damaged = damaged;
                 // A change made while the save ran is kept, on top of the file's settings, and
                 // saved with the next change; the failed save's own change shows as not saved.
                 // Not saved again at once, so a disk that keeps refusing does not loop.
                 let edited = !damaged && self.config != *sent;
                 let (config, refused) = if edited {
-                    self.source.carry_config_edits(&file, &self.config_baseline, sent, &self.config)
+                    let last = Config { remote: remote.clone(), ..self.config_baseline.clone() };
+                    self.source.carry_config_edits(&file, &last, sent, &self.config)
                 } else {
                     (file.clone(), None)
                 };
@@ -215,23 +239,22 @@ impl AppState {
                     if let Some(error) = refused {
                         self.error("The settings were not saved", error.to_string());
                     }
-                    if edited {
-                        self.save_config();
-                    }
+                    save_again = edited;
                 } else {
+                    // Nothing entered there waits for a later change: it is saved, or it is said.
+                    self.config.remote = self.config_baseline.remote.clone();
                     self.error("The settings were not saved", error.to_string());
                 }
             }
         }
+        crate::dialogs::say_remote_not_saved(self, &remote, &known, &entered, not_saved);
+        if save_again {
+            self.save_config();
+        }
         // A save can bring in another window's endpoints: the native tabs' waits are judged again.
         crate::dialogs::refresh_native_endpoint_rows(self, &endpoints);
         self.native_endpoints_changed(&endpoints);
-        if self.config_damaged {
-            self.configure_remote();
-        } else if self.config.remote != remote {
-            self.remote_adopted(&remote, Instant::now());
-            crate::dialogs::refresh_remote_rows(self);
-        }
+        self.remote_saved();
         if self.config_job.is_none() {
             self.apply_pending_native_model_refreshes();
         }
@@ -355,4 +378,49 @@ fn a_settings_save_runs_on_the_writer_thread_and_a_change_made_meanwhile_follows
     assert_eq!((disk.show_archived, disk.embedded_terminal), (!archived, !embedded));
     assert_eq!((app.config.show_archived, app.config.embedded_terminal), (!archived, !embedded));
     crate::save_queue::set_threaded(false);
+}
+
+/// A reload of the native settings, or a save, that found Remote as it was, ends after a read that
+/// found it changed.
+#[test]
+fn what_a_job_found_in_the_file_does_not_replace_a_later_read_of_remote() {
+    use claude_switch_core::{Roots, config};
+    let scratch = crate::testing::Scratch::new("cs-config-older");
+    let folder = scratch.to_path_buf();
+    let roots = Roots { home: folder.clone(), appdata: folder };
+    let mut saved = config::load(&roots);
+    saved.remote.enabled = true;
+    saved.remote.hostname = "old.example.test".into();
+    config::save(&roots, &saved).unwrap();
+    for refused in [false, true] {
+        let mut app = AppState::new(Source::Real(roots.clone()), None, Default::default());
+        app.configure_remote();
+        let sent = app.config.clone();
+        let found = sent.clone();
+        // It has read the file and has not ended.
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        crate::save_queue::set_threaded(true);
+        let ticket = crate::save_queue::submit(
+            || {},
+            move || {
+                _ = ended.recv();
+                let refusal = claude_switch_core::Refusal::Invalid("Refused.".into());
+                if refused { Err(Box::new((refusal, (found, false)))) } else { Ok(found) }
+            },
+        );
+        crate::save_queue::set_threaded(false);
+        app.config_job = Some(ConfigJob { remote: sent.remote.clone(), sent, ticket });
+        let mut other = AppState::new(app.source.clone(), None, Default::default());
+        other.config.remote.enabled = false;
+        other.config.remote.hostname = "new.example.test".into();
+        other.save_config();
+        app.remote_tick(Instant::now() + std::time::Duration::from_secs(60));
+        assert!(app.remote.used().is_none(), "off");
+        end.send(()).unwrap();
+        app.drain_config();
+        assert!(app.remote.used().is_none(), "still off");
+        assert_eq!((&app.config.remote, &app.config_baseline.remote), (&other.config.remote, &other.config.remote));
+        other.config.remote = saved.remote.clone();
+        other.save_config();
+    }
 }

@@ -4,12 +4,15 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import vm from "node:vm";
 
 const here = name => readFileSync(new URL(name, import.meta.url), "utf8");
 const script = new vm.Script(here("./app.js"), { filename: "app.js" });
 const html = here("./index.html");
 const HEIGHT = 100;
+/** Half of the largest usize, from where `snapshot.rs` numbers notices; the kept pieces from a quarter. */
+const HALF = 2n ** 63n - 1n;
 
 class Element {
   constructor(tag) {
@@ -42,13 +45,35 @@ class Element {
     this.parentNode.nodes.splice(this.parentNode.nodes.indexOf(this), 1);
     this.parentNode = null;
   }
-  querySelectorAll(tag) {
-    return this.children.flatMap(node => [...(node.tag === tag ? [node] : []), ...node.querySelectorAll(tag)]);
-  }
   addEventListener(name, run) { (this.heard[name] ??= []).push(run); }
   fire(name, event = {}) { for (const run of this.heard[name] ?? []) run(event); }
   click() { assert(!this.hidden && !this.disabled, "a button that can be pressed"); this.fire("click"); }
   focus() {}
+}
+
+/** As `snapshot::encode_page`. */
+function pageOf({ items, most = 100 }, before) {
+  const end = before ? items.filter(item => order(item.key, before) < 0).length : items.length;
+  const start = Math.max(0, end - most);
+  return {
+    waiting: items.map(item => item.pending).filter(Boolean),
+    recent: items.map(item => item.recent).filter(Boolean),
+    start: items[0]?.key ?? null,
+    previous: items[start - 1]?.key ?? null,
+    items: items.slice(start, end).map(({ recent, ...item }) => item),
+  };
+}
+
+const parsed = new Map();
+function parts(key) {
+  if (!parsed.has(key)) parsed.set(key, key.split(".").map(BigInt));
+  return parsed.get(key);
+}
+
+function order(a, b) {
+  const [left, right] = [parts(a), parts(b)];
+  const at = left.findIndex((part, n) => part !== right[n]);
+  return at < 0 ? 0 : left[at] < right[at] ? -1 : 1;
 }
 
 /** The page in a phone, with a server whose tabs and messages a test changes. */
@@ -59,7 +84,8 @@ class Phone {
   streams = [];
   scrolls = [];
   reloads = 0;
-  server = { run: "run1", state: "up", tabs: new Map() };
+  /** `ends`: the sign-in, on the server's clock, which is `ahead` of the phone's. */
+  server = { run: "run1", state: "up", tabs: new Map(), ends: 1e12, ahead: 0 };
 
   /** With another phone: the same one after a reload of the page. */
   constructor(before) {
@@ -134,8 +160,12 @@ class Phone {
       EventSource,
       AbortController,
       fetch: (path, options) => this.answer(path, options),
-      Date: { now: () => this.now },
-      setTimeout: (run, wait) => { this.timers.push({ run, at: this.now + wait }); return this.timers.at(-1); },
+      Date: { now: () => this.now, parse: Date.parse },
+      setTimeout: (run, wait) => {
+        assert(wait < 2 ** 31, "a browser runs a timer at once that has to wait longer");
+        this.timers.push({ run, at: this.now + wait });
+        return this.timers.at(-1);
+      },
       clearTimeout: timer => { this.timers = this.timers.filter(one => one !== timer); },
     }));
   }
@@ -143,6 +173,7 @@ class Phone {
   /** What Cloudflare and Switch answer. */
   async answer(path, { headers = {}, redirect, signal } = {}) {
     const request = { path, at: this.now };
+    const date = new Date(this.now + this.server.ahead).toUTCString();
     this.requests.push(request);
     const reply = (status, body = "", tag = null) => {
       request.status = status;
@@ -150,7 +181,7 @@ class Phone {
         status,
         ok: status >= 200 && status < 300,
         type: "basic",
-        headers: { get: name => (name.toLowerCase() === "etag" ? tag : null) },
+        headers: { get: name => ({ etag: tag, date })[name.toLowerCase()] ?? null },
         json: async () => JSON.parse(body),
       };
     };
@@ -170,19 +201,11 @@ class Phone {
       const rows = Array.from(tabs, ([id, tab]) => ({
         id, title: tab.title, folder: "", model: "", state: "Running", activity: "",
       }));
-      body = JSON.stringify({ server: run, tabs: rows });
+      body = JSON.stringify({ server: run, expires: this.server.ends / 1000, tabs: rows });
     } else {
       const tab = tabs.get(id);
       if (!tab) return reply(404);
-      const end = before ? tab.items.findIndex(item => item.key === before) : tab.items.length;
-      const start = Math.max(0, end - 100);
-      body = JSON.stringify({
-        generation: `${run}:${tab.generation ?? 1}`,
-        mask: 0,
-        waiting: tab.items.filter(item => item.pending).map(item => item.key),
-        earlier: start ? tab.items[start].key : null,
-        items: tab.items.slice(start, end),
-      });
+      body = JSON.stringify({ generation: `${run}:${tab.generation ?? 1}`, mask: tab.mask ?? 0, ...pageOf(tab, before) });
     }
     if (before) await this.held;
     const tag = `"${createHash("sha1").update(body).digest("hex")}"`;
@@ -201,7 +224,7 @@ class Phone {
   /** Switch says that something changed. */
   update() { this.streams.at(-1).fire("update"); }
 
-  articles() { return this.byId.chat.hidden ? [] : this.byId.chat.querySelectorAll("article"); }
+  articles() { return this.byId.chat.hidden ? [] : this.byId.items.children; }
   shown() { return this.articles().map(node => Number(node.dataset.key.split(".")[0])); }
   rows() { return this.byId.tabs.hidden ? [] : this.byId.tabs.children.map(node => node.dataset.tab).filter(Boolean); }
   status() { return this.byId.status.textContent; }
@@ -317,7 +340,7 @@ test("a stream that went silent is opened again", async () => {
 test("the result of a call that left the newest page is read again", async () => {
   const phone = await reading(4);
   const { items } = phone.server.tabs.get("1");
-  items.push({ ...item(5, "Bash", "Tool"), pending: true });
+  items.push({ ...item(5, "Bash", "Tool"), pending: "5.0.0" });
   phone.say("1", 3);
   phone.update();
   await phone.pass(2000);
@@ -339,8 +362,8 @@ test("the result of a call that left the newest page is read again", async () =>
 test("notices beside each other all stay when the page moves on", async () => {
   const phone = await reading(5);
   // As `snapshot.rs` numbers them: from half of the largest usize.
-  for (const block of ["9223372036854775807", "9223372036854775808"]) {
-    phone.server.tabs.get("1").items.push({ ...item(5, block, "Notice"), key: `5.${block}.0` });
+  for (const block of [HALF, HALF + 1n]) {
+    phone.server.tabs.get("1").items.push(marked(`5.${block}.0`, "Notice", `Notice ${block}`, "changing"));
   }
   phone.update();
   await phone.pass(2000);
@@ -349,12 +372,13 @@ test("notices beside each other all stay when the page moves on", async () => {
   phone.update();
   await phone.pass(2000);
   assert.equal(phone.articles().length, 106);
+  assert(phone.byId.earlier.hidden);
 });
 
 test("a tool that finishes while Earlier is on its way is not shown as running", async () => {
   const phone = await reading(150);
   const { items } = phone.server.tabs.get("1");
-  items[4] = { ...item(5, "Bash", "Tool"), pending: true };
+  items[4] = { ...item(5, "Bash", "Tool"), pending: "5.0.0" };
   phone.update();
   await phone.pass(2000);
   let arrive;
@@ -568,4 +592,458 @@ test("a message sent as one plain text keeps its lines, one with blocks does not
   await phone.pass(2000);
   const lines = phone.articles().map(node => node.children[1].className === "lines");
   assert.deepEqual(lines, [true, false, true]);
+});
+
+/** The newest messages that a page tells of although they are final. */
+const RECENT = 3;
+
+/** A native chat whose items are numbered and marked as `snapshot.rs` does it. The window's own part
+    (streaming text, notices, cards) is the copy it published last, as there. */
+class Chat {
+  title = "Simulated";
+  generation = 1;
+  mask = 0;
+  stored = [];
+  kept = [];
+  now = { live: [], notices: [], status: null, cards: [] };
+  published = structuredClone(this.now);
+  /** These are few, so that short chats have what long ones have in the app. */
+  most = 6;
+
+  publish() { this.published = structuredClone(this.now); }
+  get end() { return this.stored.length; }
+  save(blocks, id) { this.stored.push({ id, blocks }); }
+
+  /** Another window went on with the chat, and this one reads it again. As `Store::replace` and
+      `View::refresh`: only messages added after those there are leave the numbers their meaning. */
+  replace(stored) {
+    if (!this.stored.every(({ id, blocks }, at) => isDeepStrictEqual({ id, blocks }, stored[at]))) this.generation += 1;
+    this.stored = stored;
+  }
+
+  /** The turn ended, and the conversation has nothing of what was written: the session keeps it. */
+  fail() {
+    const anchor = this.stored.at(-1).id;
+    this.kept.push(...this.now.live.map(piece => ({ ...piece, anchor })));
+    this.now.live = [];
+  }
+
+  get items() {
+    const { live, notices, status, cards } = this.published;
+    const items = [];
+    const add = (message, block, label, text, state) => {
+      const key = `${message}.${block}`;
+      // A long message goes on in further items.
+      (text.match(/.{1,12}/gs) ?? [""]).forEach((text, piece) => items.push(marked(`${key}.${piece}`, label, text, state)));
+    };
+    this.stored.forEach(({ blocks }, at) => blocks.forEach(({ label, text, waits }, block) => {
+      const grows = at + 1 === this.end && !["Tool", "You"].includes(label);
+      add(at + 1, block, label, text, waits ? "call" : grows ? "changing" : at + RECENT >= this.end ? "recent" : "");
+    }));
+    const places = new Map(this.stored.map((message, at) => [message.id, at + 1]));
+    const label = thought => thought ? "Reasoning" : "Assistant";
+    live.forEach(({ id, text, thought }, n) => {
+      const kept = this.kept.some(piece => piece.id === id && !piece.thought === !thought);
+      if (!places.has(id) && !kept) add(this.end + 1, n, label(thought), text, "changing");
+    });
+    this.kept.filter(piece => !places.has(piece.id)).forEach(({ anchor, text, thought }, n) => {
+      if (places.has(anchor)) add(places.get(anchor), HALF / 2n + BigInt(n), label(thought), text, "changing");
+    });
+    notices.slice(-3).forEach(({ at, text }, n) => add(at ?? this.end, HALF + BigInt(n), "Notice", text, "changing"));
+    items.sort((a, b) => order(a.key, b.key));
+    const last = items.length ? Number(items.at(-1).key.split(".")[0]) + 1 : 1;
+    if (status) add(last, 0, "Notice", status, "changing");
+    cards.forEach((text, n) => add(last, n + 1, "Permission", text, "changing"));
+    return items;
+  }
+}
+
+function marked(key, label, text, state) {
+  const row = { key, label, tokens: [{ kind: "text", value: text }] };
+  if (state === "call") row.pending = key;
+  const numbered = () => `${key}:${createHash("sha1").update(label + text).digest("hex").slice(0, 16)}`;
+  if (state === "changing") row.pending = numbered();
+  if (state === "recent") row.recent = numbered();
+  return row;
+}
+
+const written = (key, label, text, pending) => `${key} ${label}: ${text} (${pending ?? ""})`;
+
+/** What the phone shows, in the generation and with the keys hidden that it has them from. */
+function onPhone(phone, chat) {
+  const rows = phone.articles().map(node => {
+    const [label, text] = node.children.map(child => child.textContent);
+    return written(node.dataset.key, label, text, node.dataset.pending);
+  });
+  return { rows, of: `${chat.generation} ${chat.mask}` };
+}
+
+/** What the phone shows has to be the end of the chat as it is now, with nothing left out. Of what
+    it showed `before`, all that is still the same up to the newest page has to be there yet. */
+function assertShown(phone, chat, why, before) {
+  const want = chat.items.map(item => written(item.key, item.label, item.tokens[0].value, item.pending));
+  const { rows, of } = onPhone(phone, chat);
+  let least = Math.min(chat.most, want.length);
+  if (before?.of === of && want.length > least) {
+    const first = chat.items[want.length - least].key;
+    const older = before.rows.filter(row => order(row.split(" ")[0], first) < 0);
+    const same = (row, at) => row === want[at] || chat.items[at].recent && row.startsWith(want[at].slice(0, -1));
+    while (older.length && least < want.length && same(older.pop(), want.length - least - 1)) least += 1;
+  }
+  assert(rows.length >= least, `${why}: ${rows.length} of at least ${least}`);
+  assert.deepEqual(rows, want.slice(want.length - rows.length), why);
+  assert.equal(phone.byId.earlier.hidden, rows.length === want.length, why);
+  return { rows, of };
+}
+
+/** A phone with the simulated `chat` open. */
+async function simulated(chat) {
+  const phone = new Phone();
+  chat.publish();
+  phone.server.tabs.set("1", chat);
+  await phone.pass(2000);
+  phone.tap("1");
+  await phone.pass(2000);
+  return phone;
+}
+
+/** Presses Earlier until all is there. */
+async function loadAll(phone, chat, why) {
+  for (let n = 0; n < 200 && !phone.byId.earlier.hidden; n += 1) {
+    phone.byId.earlier.click();
+    await phone.settle();
+    assertShown(phone, chat, `${why}, Earlier`);
+  }
+  assert(phone.byId.earlier.hidden, `${why}: Earlier reaches the start`);
+}
+
+/** A simulated chat with `count` messages, each from the user or the model in turn. */
+function talked(count, most = 6) {
+  const chat = new Chat();
+  chat.most = most;
+  for (let n = 1; n <= count; n += 1) chat.save([{ label: n % 2 ? "You" : "Assistant", text: `Message ${n}` }], `m${n}`);
+  return chat;
+}
+
+test("a history that another window replaced leaves nothing of the old one", async () => {
+  const chat = talked(20);
+  const phone = await simulated(chat);
+  await loadAll(phone, chat, "before");
+  // Undone from message 9 on there, and gone on with to more messages than there were.
+  const other = Array.from({ length: 16 }, (_, n) => ({ id: `o${n}`, blocks: [{ label: "Assistant", text: `Other ${n}` }] }));
+  chat.replace([...chat.stored.slice(0, 8), ...other]);
+  phone.update();
+  await phone.pass(2000);
+  assertShown(phone, chat, "after");
+  await loadAll(phone, chat, "after");
+  assert(!phone.byId.items.textContent.includes("Message 9"));
+
+  // One that only went on there leaves all that was loaded.
+  const before = onPhone(phone, chat);
+  chat.replace([...chat.stored, { id: "more", blocks: [{ label: "Assistant", text: "More" }] }]);
+  phone.update();
+  await phone.pass(2000);
+  assertShown(phone, chat, "added to", before);
+  assert(phone.byId.earlier.hidden);
+});
+
+test("an answer that failed is shown once while the window still has it as streaming", async () => {
+  const chat = talked(20);
+  const phone = await simulated(chat);
+  await loadAll(phone, chat, "before");
+  chat.now.live = [{ id: "m21", text: "Let me see", thought: true }, { id: "m21", text: "Half of it" }];
+  chat.publish();
+  phone.update();
+  await phone.pass(2000);
+  // The session keeps it already, and the window has not published its next copy.
+  for (const step of [() => chat.fail(), () => chat.publish()]) {
+    step();
+    phone.update();
+    await phone.pass(2000);
+    assertShown(phone, chat, "failed");
+    for (const text of ["Let me see", "Half of it"]) {
+      assert.equal(phone.byId.items.textContent.split(text).length, 2, text);
+    }
+    assert.equal(phone.articles().length, 22);
+  }
+});
+
+test("what Earlier loaded stays while the newest page has only items that can still change", async () => {
+  for (const most of [6, 1]) {
+    const chat = talked(20, most);
+    const phone = await simulated(chat);
+    await loadAll(phone, chat, "before");
+    const update = async why => {
+      const before = onPhone(phone, chat);
+      phone.update();
+      await phone.pass(2000);
+      assertShown(phone, chat, why, before);
+      assert(phone.byId.earlier.hidden, why);
+    };
+    // One piece that fills the page and grows; it is cut at 12 letters.
+    chat.now.live = [{ id: "m21", text: "" }];
+    for (const more of ["I", " think", " so"]) {
+      chat.now.live[0].text += more;
+      chat.publish();
+      await update(`one piece, ${most} on a page`);
+    }
+    if (most === 1) continue;
+    // An answer of more pieces than the page has.
+    for (let n = 0; n < 12; n += 1) {
+      chat.now.live[0].text += ` word ${n} of`;
+      chat.publish();
+      await update("a long answer");
+    }
+    chat.save([{ label: "Assistant", text: chat.now.live[0].text }], "m21");
+    chat.now.live = [];
+    chat.publish();
+    await update("stored");
+  }
+});
+
+test("a very large prompt and the answer to it keep what Earlier loaded", async () => {
+  const chat = talked(20);
+  // More than a page of it: what is between is loaded with Earlier once.
+  chat.save([{ label: "You", text: "A long prompt. ".repeat(12) }], "m21");
+  const phone = await simulated(chat);
+  await loadAll(phone, chat, "before");
+  for (let n = 0; n < 6; n += 1) {
+    if (n) chat.now.live = [{ id: "m22", text: "word ".repeat(n) }];
+    if (n === 5) chat.save([{ label: "Assistant", text: "word ".repeat(n) }, { label: "Tool", text: "Bash", waits: true }], "m22");
+    const before = onPhone(phone, chat);
+    chat.publish();
+    phone.update();
+    await phone.pass(2000);
+    assertShown(phone, chat, `update ${n}`, before);
+    assert(phone.byId.earlier.hidden, `update ${n}`);
+  }
+});
+
+test("Earlier is there exactly while something lies before the first message", async () => {
+  const chat = talked(20);
+  chat.now.notices = [{ at: null, text: "Connected" }];
+  const phone = await simulated(chat);
+  await loadAll(phone, chat, "before");
+  // The notice gets its place before the first message, which the newest page does not have.
+  chat.now.notices[0].at = 0;
+  chat.publish();
+  phone.update();
+  await phone.pass(2000);
+  assertShown(phone, chat, "placed");
+  assert(!phone.byId.earlier.hidden);
+  await loadAll(phone, chat, "placed");
+  assert.equal(phone.articles()[0].dataset.kind, "Notice");
+  // And it goes: nothing is before the first message now.
+  chat.now.notices = [];
+  chat.publish();
+  phone.update();
+  await phone.pass(2000);
+  assertShown(phone, chat, "gone");
+  assert(phone.byId.earlier.hidden);
+  assert.equal(phone.articles().length, 20);
+});
+
+test("half of an answer does not stay as the whole of it after the phone slept", async () => {
+  const chat = new Chat();
+  chat.most = 100;
+  for (let n = 1; n <= 4; n += 1) chat.save([{ label: "Assistant", text: `Message ${n}` }], `m${n}`);
+  chat.now.live = [{ id: "m5", text: "The first" }];
+  chat.now.cards = ["Bash"];
+  const phone = await simulated(chat);
+  assert.deepEqual(phone.articles().map(node => node.dataset.key), ["1.0.0", "2.0.0", "3.0.0", "4.0.0", "5.0.0", "6.1.0"]);
+
+  phone.document.hidden = true;
+  phone.document.fire("visibilitychange");
+  chat.save([{ label: "Assistant", text: "The first and the last." }], "m5");
+  // The newest hundred begin with the message that has the card's key.
+  chat.save([{ label: "Reasoning", text: "Hm" }, { label: "Assistant", text: "Next" }], "m6");
+  for (let n = 7; n <= 105; n += 1) chat.save([{ label: "Assistant", text: `Message ${n}` }], `m${n}`);
+  chat.now = { live: [], notices: [], status: null, cards: [] };
+  chat.publish();
+  phone.document.hidden = false;
+  phone.document.fire("visibilitychange");
+  await phone.pass(2000);
+  assertShown(phone, chat);
+  phone.byId.earlier.click();
+  await phone.pass(100);
+  assertShown(phone, chat);
+  assert(phone.byId.earlier.hidden);
+});
+
+/** A chat that goes on by chance while the phone reads it, sleeps, wakes and loads what was before. */
+async function simulate(seed) {
+  let state = seed;
+  const chance = below => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return Math.floor((state / 2 ** 32) * below);
+  };
+  const chat = new Chat();
+  let count = 0;
+  const words = () => `w${count += 1} `.repeat(1 + chance(4));
+  const message = () => chat.save(Array.from({ length: 1 + chance(3) }, () => ({ label: "Assistant", text: words() })), `m${count += 1}`);
+  const { now } = chat;
+  const steps = [
+    () => {
+      if (now.live.length) now.live.at(-1).text += words().repeat(chance(6) === 0 ? 8 : 1);
+      else now.live.push({ id: `m${count += 1}`, text: words(), thought: chance(2) === 0 });
+    },
+    // The answer after its reasoning, or the next message.
+    () => {
+      const last = now.live.at(-1);
+      if (now.live.length < 3) now.live.push({ id: last?.thought ? last.id : `m${count += 1}`, text: words(), thought: false });
+    },
+    () => chat.save([{ label: "You", text: words().repeat(1 + chance(6)) }], `m${count += 1}`),
+    // The agent stores the answer; the window's copy of it goes with the next one it publishes.
+    () => {
+      if (!now.live.length) return;
+      const { id } = now.live[0];
+      const blocks = now.live.filter(piece => piece.id === id)
+        .map(({ text, thought }) => ({ label: thought ? "Reasoning" : "Assistant", text: text + (chance(2) ? words() : "") }));
+      if (chance(2)) blocks.push({ label: "Tool", text: "Bash", waits: true });
+      chat.save(blocks, id);
+      now.live = now.live.filter(piece => piece.id !== id);
+    },
+    () => {
+      const calls = chat.stored.flatMap(({ blocks }) => blocks).filter(block => block.waits);
+      if (calls.length) Object.assign(calls[chance(calls.length)], { waits: false, text: `Bash ${words()}` });
+    },
+    message,
+    () => { for (let n = chance(12); n > 0; n -= 1) message(); },
+    () => { const text = chat.stored.at(-1)?.blocks.at(-1); if (text?.label === "Assistant") text.text += words(); },
+    // Stopped: the window keeps what the conversation does not have, until it does.
+    () => { if (now.live.length && chat.end) chat.fail(); },
+    () => { if (chat.kept.length && chance(3) === 0) chat.save([{ label: "Assistant", text: words() }], chat.kept[0].id); },
+    () => now.notices.push({ at: null, text: words() }),
+    () => { for (const notice of now.notices) notice.at ??= chat.end; },
+    () => { now.notices.splice(chance(3), 9); now.notices.push({ at: null, text: words() }); },
+    () => { now.status = chance(2) ? words() : null; },
+    () => { if (chance(2)) now.cards.push(words()); else now.cards.shift(); },
+    () => { if (chance(8) === 0) chat.mask += 1; },
+    () => { if (chance(8) === 0) { chat.replace(chat.stored.slice(0, chance(chat.end + 1))); chat.kept = []; now.notices = []; } },
+    // Another window went on with the chat, maybe after an undo there.
+    () => {
+      if (chance(6)) return;
+      const stored = chance(2) ? [...chat.stored] : chat.stored.slice(0, chance(chat.end + 1));
+      for (let n = chance(12); n > 0; n -= 1) stored.push({ id: `m${count += 1}`, blocks: [{ label: "Assistant", text: words() }] });
+      chat.replace(stored);
+    },
+  ];
+  message();
+  const phone = await simulated(chat);
+  let before;
+  for (let round = 0; round < 25; round += 1) {
+    const asleep = chance(3) === 0;
+    if (asleep) {
+      phone.document.hidden = true;
+      phone.document.fire("visibilitychange");
+    }
+    for (let n = 1 + chance(5); n > 0; n -= 1) steps[chance(steps.length)]();
+    if (chance(4)) chat.publish();
+    if (asleep) {
+      phone.document.hidden = false;
+      phone.document.fire("visibilitychange");
+    } else {
+      phone.update();
+    }
+    // Sometimes Earlier is pressed while the newest page is on its way.
+    const early = chance(3) === 0 && !phone.byId.earlier.hidden && !phone.byId.earlier.disabled;
+    if (early) phone.byId.earlier.click();
+    await phone.pass(1100);
+    const why = `seed ${seed}, round ${round}`;
+    assertShown(phone, chat, why, before);
+    if (chance(3) === 0) await loadAll(phone, chat, why);
+    before = onPhone(phone, chat);
+  }
+}
+
+test("whatever a chat does, the phone shows its end as it is now", async () => {
+  // Others by hand: `FROM=1 SEEDS=5000 node --test app.test.mjs`.
+  const from = Number(process.env.FROM ?? 1);
+  for (let seed = from; seed < from + Number(process.env.SEEDS ?? 100); seed += 1) await simulate(seed);
+});
+
+/** The phone sleeps: nothing runs, and time goes on. */
+function sleep(phone, ms) {
+  phone.document.hidden = true;
+  phone.document.fire("visibilitychange");
+  phone.now += ms;
+}
+
+const MINUTE = 60_000;
+
+test("the page clears itself when the sign-in ends, also without a connection", async () => {
+  // The phone's clock is wrong, one way or the other.
+  for (const ahead of [0, 7 * MINUTE, -7 * MINUTE]) {
+    const phone = new Phone();
+    phone.server.ahead = 20 * MINUTE + ahead;
+    phone.server.ends = phone.server.ahead + 10 * MINUTE;
+    phone.open("1", 5);
+    await phone.pass(2000);
+    phone.tap("1");
+    await phone.pass(2000);
+    phone.server.state = "down";
+    await phone.pass(9 * MINUTE + 50_000);
+    assert.deepEqual(phone.shown(), range(1, 5), "it lasts until then");
+    await phone.pass(7000);
+    assert.deepEqual([phone.shown(), phone.rows()], [[], []]);
+    assert(!phone.byId.title.textContent.includes("Chat 1") && !phone.byId.signin.hidden);
+    assert.match(phone.status(), /sign-in has ended/);
+    const asked = phone.requests.length;
+    await phone.pass(10 * MINUTE);
+    assert.equal(phone.requests.length, asked);
+  }
+});
+
+test("a phone that slept past the end of the sign-in clears the page before anything else", async () => {
+  for (const wake of ["visibilitychange", "pageshow", "online"]) {
+    const phone = await reading(5);
+    phone.server.ends = 10 * MINUTE;
+    phone.update();
+    await phone.pass(2000);
+    sleep(phone, 11 * MINUTE);
+    phone.server.state = "down";
+    phone.document.hidden = false;
+    (wake === "visibilitychange" ? phone.document : phone.window).fire(wake);
+    assert.deepEqual([phone.shown(), phone.rows()], [[], []], wake);
+    assert.match(phone.status(), /sign-in has ended/);
+  }
+});
+
+test("a read or a stream that fails after the sign-in ended does not take its message away", async () => {
+  for (const state of ["stuck", "stuck half way"]) {
+    const phone = await reading(5);
+    phone.server.ends = 10 * MINUTE;
+    phone.update();
+    await phone.pass(2000);
+    await phone.pass(10 * MINUTE - 5000 - phone.now);
+    // This one is still on its way when the sign-in ends, and gives up later.
+    phone.server.state = state;
+    phone.update();
+    await phone.pass(7000);
+    const stream = phone.streams.at(-1);
+    for (let waited = 0; waited < 3 * MINUTE; waited += 5000) {
+      assert.match(phone.status(), /sign-in has ended/, `${state}, after ${waited} ms`);
+      if (waited === 150_000) stream.onerror();
+      await phone.pass(5000);
+    }
+    assert.deepEqual([phone.shown(), phone.rows()], [[], []]);
+  }
+});
+
+test("a new sign-in, or a very long one, is not cut short", async () => {
+  const phone = await reading(5);
+  phone.server.ends = 10 * MINUTE;
+  phone.update();
+  await phone.pass(2000);
+  phone.server.ends = 40 * 24 * 60 * MINUTE;
+  phone.update();
+  await phone.pass(20 * MINUTE);
+  assert.deepEqual(phone.shown(), range(1, 5));
+  // Longer than a timer can wait.
+  phone.server.state = "down";
+  sleep(phone, 39 * 24 * 60 * MINUTE);
+  phone.document.hidden = false;
+  phone.document.fire("visibilitychange");
+  await phone.pass(2000);
+  assert.deepEqual(phone.shown(), range(1, 5));
 });

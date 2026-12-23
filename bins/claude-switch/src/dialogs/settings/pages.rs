@@ -125,6 +125,11 @@ pub struct Settings {
     leaving: Option<(usize, Form)>,
     switch: PageTransition,
     pub(super) peek: peek::Peek,
+    /// Settings › Remote: what is typed in one of its fields and not entered yet. It ends with this
+    /// window.
+    pub(super) draft: Option<super::remote::Draft>,
+    /// That page's rows changed while a button was held on it.
+    pub(super) remote_stale: bool,
 }
 
 impl Settings {
@@ -149,6 +154,8 @@ impl Settings {
             leaving: None,
             switch: PageTransition::new("settings-page").with_timing(SWITCH, fluent::DECELERATE),
             peek: peek::Peek::default(),
+            draft: None,
+            remote_stale: false,
         }
     }
 
@@ -603,6 +610,17 @@ impl Settings {
     /// The text row with the keyboard, if one has it.
     pub(crate) fn focused_text_id(&self) -> Option<u32> {
         if self.rail_focus || self.peeking() { None } else { self.form.focused_text_id() }
+    }
+
+    /// Whether text row `id` is being edited. Holding Peek does not leave it.
+    pub(super) fn edits(&self, id: u32) -> bool {
+        !self.rail_focus && self.form.focused_text_id() == Some(id)
+    }
+
+    /// Whether a press on the page has not ended. New rows would drop it: the control under it
+    /// would do nothing.
+    pub(super) fn held(&self) -> bool {
+        self.form_held
     }
 
     /// The Menu key or Shift+F10 in a text row: its edit menu and where it stands (under the

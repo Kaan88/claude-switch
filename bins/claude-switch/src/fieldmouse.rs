@@ -378,7 +378,9 @@ impl AppState {
         let items = if let FieldId::Settings(_) = id {
             let Some(Dialog::Settings(form)) = &mut self.dialog else { return false };
             let Some(items) = form.text_menu(x, y) else { return false };
-            items.into_iter().map(relabel).collect()
+            let items = items.into_iter().map(relabel).collect();
+            dialogs::leave_remote_draft(self);
+            items
         } else {
             let mut mouse = std::mem::take(&mut self.field_mouse);
             let items = self.with_field(id, |field, hit| {
