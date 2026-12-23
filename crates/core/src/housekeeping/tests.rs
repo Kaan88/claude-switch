@@ -861,9 +861,10 @@ fn empty_and_non_empty_former_worktrees_are_preserved_read_only() {
 }
 
 mod removal {
-    use super::super::remove::{InUse, Removal, remove};
+    use super::super::remove::{InUse, Removal, add_open_native, leads_out, mount_in, remove};
     use super::*;
-    use crate::delete::FolderBin;
+    use crate::delete::{Bin, FolderBin};
+    use crate::marks::Marks;
 
     /// A folder with everything a test needs, and a bin that takes nothing from outside it.
     struct Place {
@@ -1014,6 +1015,12 @@ mod removal {
         place.stays(&item, "works in it");
         place.in_use.folders = Vec::new();
 
+        // The tree is clean while a bisect or a rebase waits, but its state is this worktree's own.
+        run(&done, &["bisect", "start"]);
+        assert_eq!(run(&done, &["status", "--porcelain"]), "");
+        place.stays(&item, "is not finished");
+        run(&done, &["bisect", "reset"]);
+
         run(&done, &["commit", "-q", "--allow-empty", "-m", "own work"]);
         place.stays(&item, "not merged");
         run(&main, &["merge", "-q", "--ff-only", "done"]);
@@ -1045,6 +1052,12 @@ mod removal {
         put(&inner.join("draft.txt"), "work of the inner worktree");
         place.stays(&item, "another Git checkout");
         run(&main, &["worktree", "remove", "--force", inner.to_str().unwrap()]);
+        // A repository without a checkout, which has no `.git`.
+        let bare = done.join("target/backup");
+        std::fs::create_dir_all(&bare).unwrap();
+        run(&bare, &["init", "-q", "--bare"]);
+        place.stays(&item, "another Git checkout");
+        std::fs::remove_dir_all(&bare).unwrap();
 
         // Its place was taken since the list was made.
         let aside = place.base.join("aside");
@@ -1082,6 +1095,92 @@ mod removal {
         place.in_use.folders = Vec::new();
         assert_eq!(place.remove(&item), Ok(()));
         assert!(main.join(".claude/worktrees/beside/.git").is_file());
+    }
+
+    #[test]
+    fn a_former_worktree_of_another_repository_stays() {
+        let place = Place::new("hk-rm-former-other");
+        let Some((main, done)) = pushed(&place) else { return };
+        std::fs::remove_dir_all(main.join(".git/worktrees/done")).unwrap();
+        std::fs::remove_file(done.join(".gitignore")).unwrap();
+        // Its marker names another repository since the list was made.
+        let other = place.base.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        run(&other, &["init", "-q"]);
+        put(&done.join(".git"), &format!("gitdir: {}\n", other.join(".git/worktrees/done").display()));
+        place.stays(&Removal::Former { repo: main, path: done }, "worktree again");
+    }
+
+    /// A bin in whose size check, the last long step before the move, someone writes a file.
+    struct Late<'a>(&'a FolderBin, PathBuf);
+
+    impl Bin for Late<'_> {
+        fn recycle(&self, path: &Path) -> std::io::Result<()> {
+            self.0.recycle(path)
+        }
+
+        fn check(&self, _paths: &[&Path]) -> std::io::Result<()> {
+            std::fs::write(&self.1, "written during the checks")
+        }
+    }
+
+    #[test]
+    fn a_file_written_while_a_worktree_is_checked_keeps_it() {
+        let place = Place::new("hk-rm-late");
+        let Some((main, done)) = pushed(&place) else { return };
+        let draft = done.join("draft.txt");
+        let bin = Late(&place.bin, draft.clone());
+        let item = Removal::Worktree { repo: main, path: done };
+        let said = remove(&item, &place.roots, &place.in_use, &bin).unwrap_err();
+        assert!(said.contains("1 changed or new file"), "{said}");
+        assert!(draft.is_file() && place.bin.moved().is_empty());
+    }
+
+    #[test]
+    fn a_mounted_drive_counts_as_a_way_out() {
+        let root = Path::new("/work/tree");
+        let own = root.join("data");
+        assert!(leads_out(root, &own, &own), "a volume mounted there resolves to itself");
+        assert!(leads_out(root, &own, Path::new("/elsewhere")));
+        assert!(!leads_out(root, &own, &root.join("other")));
+
+        let line = |at: &str| format!("36 35 98:0 /from {at} rw,noatime shared:1 - ext4 /dev/sda1 rw\n");
+        let table = |at: &str| line("/") + &line("/work") + &line("/work/tree-2") + &line(at);
+        assert_eq!(mount_in(&table("/proc"), root), None);
+        assert_eq!(mount_in(&table("/work/tree/my\\040disk"), root), Some(root.join("my disk")));
+        assert_eq!(mount_in(&table("/work/tree"), root), Some(root.to_owned()));
+    }
+
+    /// Another window's native session has no running-session record: its writer lock tells.
+    #[test]
+    fn a_native_session_open_elsewhere_keeps_its_folder() {
+        const ID: &str = "ses_open_elsewhere";
+        let mut place = Place::new("hk-rm-native");
+        let Some((main, done)) = pushed(&place) else { return };
+        let item = Removal::Worktree { repo: main, path: done.clone() };
+        let transcript = crate::config::native_history(&place.roots, &done, ID);
+        let said = serde_json::json!({"type":"user", "uuid":"u1", "parentUuid":null, "sessionId":ID, "cwd":done,
+            "timestamp":"2026-12-01T10:00:00.000Z", "message":{"role":"user", "content":"hello"}});
+        put(&transcript, &format!("{said}\n"));
+        let marks = Marks::default();
+
+        let lock = crate::native_lock::try_lock(&transcript).unwrap();
+        add_open_native(&place.roots, &marks, &mut place.in_use).unwrap();
+        assert!(place.in_use.sessions.contains(ID));
+        place.stays(&item, "works in it");
+
+        // Nothing written yet: its folder is not known, except to the window that has it open.
+        put(&transcript, "");
+        place.in_use = InUse::default();
+        assert!(add_open_native(&place.roots, &marks, &mut place.in_use).unwrap_err().contains("could not tell"));
+        place.in_use.sessions.insert(ID.to_owned());
+        add_open_native(&place.roots, &marks, &mut place.in_use).unwrap();
+
+        drop(lock);
+        place.in_use = InUse::default();
+        add_open_native(&place.roots, &marks, &mut place.in_use).unwrap();
+        assert!(place.in_use.sessions.is_empty() && place.in_use.folders.is_empty());
+        assert_eq!(place.remove(&item), Ok(()));
     }
 
     #[test]

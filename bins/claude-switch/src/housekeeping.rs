@@ -120,6 +120,12 @@ impl std::fmt::Debug for Asked {
     }
 }
 
+impl Work {
+    fn progress(&self) -> String {
+        format!("Moving {} of {} to the Recycle Bin…", self.total - self.waiting.len(), self.total)
+    }
+}
+
 pub struct Housekeeping {
     looking: bool,
     generation: u64,
@@ -170,6 +176,8 @@ impl AppState {
     pub fn ask_housekeeping(&mut self) {
         let mut d = Box::new(Housekeeping::new());
         self.housekeeping_look(&mut d);
+        // The page may have been closed while something still moves.
+        d.moving = self.housekeeping_work.as_ref().map(Work::progress);
         self.dialog = Some(Dialog::Housekeeping(d));
     }
 
@@ -216,7 +224,10 @@ impl AppState {
         if self.source.is_demo() {
             return self.toast(format!("Demo: {} item(s) were not removed", picks.len()), now);
         }
-        if self.housekeeping_work.is_some() || picks.is_empty() {
+        if self.housekeeping_work.is_some() {
+            return self.toast("Housekeeping is still moving something. Nothing more was started.".into(), now);
+        }
+        if picks.is_empty() {
             return;
         }
         self.housekeeping_work = Some(Work {
@@ -257,6 +268,7 @@ impl AppState {
                 in_use.folders.push(session.cwd);
             }
             in_use.folders.retain(|folder| !folder.as_os_str().is_empty());
+            remove::add_open_native(&roots, &marks, &mut in_use)?;
             remove::remove(&removal, &roots, &in_use, bin.as_ref())
         });
         match job {
@@ -267,7 +279,7 @@ impl AppState {
                 return self.finish_housekeeping_removal(now);
             }
         }
-        let text = format!("Moving {} of {} to the Recycle Bin…", work.total - work.waiting.len(), work.total);
+        let text = work.progress();
         if let Some(Dialog::Housekeeping(d)) = &mut self.dialog {
             d.moving = Some(text);
         }
@@ -404,8 +416,21 @@ impl AppState {
                     ..places
                 };
                 self.housekeeping_run(generation, move || {
+                    let listed = Marks::load_for_inventory(&roots);
+                    let mut places = places;
+                    let mut in_use = InUse {
+                        folders: std::mem::take(&mut places.busy),
+                        sessions: std::mem::take(&mut places.active),
+                        home: None,
+                    };
+                    let native = match &listed {
+                        Ok(marks) => remove::add_open_native(&roots, marks, &mut in_use),
+                        Err(_) => Ok(()),
+                    };
+                    (places.busy, places.active) = (in_use.folders, in_use.sessions);
                     let mut found = hk::scan(&places, &roots, &config, &known);
-                    let listed = match Marks::load_for_inventory(&roots) {
+                    found.problems.extend(native.err());
+                    let listed = match listed {
                         Ok(listed) => listed,
                         Err(e) => {
                             found.problems.push(format!("Could not read marks.json: {e}"));
@@ -907,7 +932,7 @@ impl Housekeeping {
         d.footer_disabled(p, footer, &buttons, &disabled);
     }
 
-    /// Asks once about `picks`, with their number and size; the page waits behind the question.
+    /// Asks once about `picks`, with their number, size and paths; the page waits behind the question.
     fn ask(self: Box<Self>, st: &mut AppState, picks: Vec<Pick>) {
         let size = size_text(picks.iter().map(|pick| pick.size).sum());
         let title = match picks.as_slice() {
@@ -920,17 +945,21 @@ impl Housekeeping {
             let of: Vec<&Pick> = picks.iter().filter(|pick| pick.kind == kind).collect();
             if !of.is_empty() {
                 let size = size_text(of.iter().map(|pick| pick.size).sum());
-                text.push_str(&format!("{}, {size}\n", Report::counted(kind, of.len())));
+                text.push_str(&format!("{}, {size}:\n", Report::counted(kind, of.len())));
+                for pick in of {
+                    text.push_str(&format!("{}\n", pick.removal.path().display()));
+                }
+                text.push('\n');
             }
         }
         if picks.iter().any(|pick| matches!(pick.removal, Removal::Worktree { .. })) {
             text.push_str(
-                "\nA worktree goes with the files Git ignores in it, such as .env files. \
-                 Its branch and commits stay in the repository.\n",
+                "A worktree goes with the files Git ignores in it, such as .env files. \
+                 Its branch and commits stay in the repository.\n\n",
             );
         }
         text.push_str(
-            "\nSwitch looks at each one again right before it moves, and leaves what is in use or has changes. \
+            "Switch looks at each one again right before it moves, and leaves what is in use or has changes. \
              The space is free once you empty the Recycle Bin.",
         );
         if st.source.is_demo() {

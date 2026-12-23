@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 
 use super::{Busy, Marker, check_path, former_contents, git, holds_home, is_target, key, listed_worktrees, own_marker};
 use crate::Roots;
-use crate::delete::{Bin, is_link};
+use crate::delete::Bin;
+use crate::marks::Marks;
 
 /// One thing a row stands for.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -44,6 +45,51 @@ pub struct InUse {
     /// The sessions (lower case) that run or are open, and those they were handed over from.
     pub sessions: HashSet<String>,
     pub home: Option<PathBuf>,
+}
+
+/// Adds the native sessions that are open anywhere: another window or the headless program has no
+/// running-session record, only the writer lock beside the transcript. An open one whose folder
+/// nothing tells (a chat without a message yet) is an error, unless `in_use` already names it.
+pub fn add_open_native(roots: &Roots, marks: &Marks, in_use: &mut InUse) -> Result<(), String> {
+    let unread = |e: io::Error| format!("The native sessions could not be read ({e}).");
+    let folders = match std::fs::read_dir(roots.config_file().with_file_name("native")) {
+        Ok(folders) => folders,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(unread(e)),
+    };
+    for folder in folders {
+        let folder = folder.map_err(unread)?;
+        if !folder.file_type().map_err(unread)?.is_dir() {
+            continue;
+        }
+        for file in std::fs::read_dir(folder.path()).map_err(unread)? {
+            let lock = file.map_err(unread)?.path();
+            let Some(id) = lock.file_stem().and_then(|name| name.to_str()) else { continue };
+            let transcript = lock.with_extension("jsonl");
+            if lock.extension().is_none_or(|e| e != "lock") || crate::native_lock::lock_owner(&transcript).is_none() {
+                continue;
+            }
+            let recorded = std::fs::File::open(&transcript)
+                .ok()
+                .and_then(|file| crate::native_history::read(file, || false).ok())
+                .and_then(|history| history.cwd);
+            let works_in: Vec<PathBuf> = marks
+                .folder(id)
+                .map(PathBuf::from)
+                .into_iter()
+                .chain(recorded)
+                .filter(|folder| !folder.as_os_str().is_empty())
+                .collect();
+            let id_key = id.to_ascii_lowercase();
+            if works_in.is_empty() && !in_use.sessions.contains(&id_key) {
+                return Err("A native session is open elsewhere, and Switch could not tell its folder.".into());
+            }
+            in_use.folders.extend(works_in);
+            in_use.sessions.extend(marks.handover_from(id).map(str::to_ascii_lowercase));
+            in_use.sessions.insert(id_key);
+        }
+    }
+    Ok(())
 }
 
 /// A session may be building in the project a build folder belongs to.
@@ -103,18 +149,19 @@ pub fn remove(item: &Removal, roots: &Roots, in_use: &InUse, bin: &dyn Bin) -> R
             }
             untracked(path)?;
             stands_alone(path, false)?;
-            recycle_folder(path, bin)
+            recycle_folder(path, bin, || Ok(()))
         }
         Removal::Worktree { repo, path } => {
             folder(path, in_use)?;
             worktree_is_spare(repo, path, &busy)?;
             stands_alone(path, true)?;
-            recycle_folder(path, bin)
+            // Reading a large worktree takes a while, in which a file may have been written.
+            recycle_folder(path, bin, || nothing_uncommitted(path))
         }
         Removal::Former { repo, path } => {
             folder(path, in_use)?;
             let listed = listed_worktrees(repo).map_err(|e| format!("Git could not list the worktrees ({e})."))?;
-            if !matches!(own_marker(path), Some(Marker::Loose { .. }))
+            if !matches!(own_marker(path), Some(Marker::Loose { main: Some(main), .. }) if key(&main) == key(repo))
                 || listed.iter().any(|l| key(&l.path) == key(path))
             {
                 return Err("It is a worktree again.".into());
@@ -123,7 +170,7 @@ pub fn remove(item: &Removal, roots: &Roots, in_use: &InUse, bin: &dyn Bin) -> R
             if busy.holds(path) {
                 return Err("A session or tab works in it.".into());
             }
-            recycle_folder(path, bin)
+            recycle_folder(path, bin, || former_contents(path).map_err(|e| format!("It {e}.")))
         }
     }
 }
@@ -146,24 +193,66 @@ fn untracked(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Nothing in `root` leads or belongs somewhere else: no link goes out of it and, with `checkouts`,
-/// no other checkout lies in it. Git says nothing of a worktree or repository in an ignored folder,
+/// Whether the link at `own` leads out of `root`, all three canonical. A drive mounted in a folder is
+/// a link too, but it resolves to its own path.
+pub(super) fn leads_out(root: &Path, own: &Path, to: &Path) -> bool {
+    to == own || !to.starts_with(root)
+}
+
+/// The first place at or below `root` where Linux has something mounted, bind mounts included
+/// (`/proc/self/mountinfo`: the fifth field, with spaces and the like as `\040`).
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn mount_in(mountinfo: &str, root: &Path) -> Option<PathBuf> {
+    let points = mountinfo.lines().filter_map(|line| line.split(' ').nth(4));
+    let plain = |point: &str| {
+        [("\\040", " "), ("\\011", "\t"), ("\\012", "\n"), ("\\134", "\\")]
+            .iter()
+            .fold(point.to_owned(), |text, (code, is)| text.replace(code, is))
+    };
+    points.map(|point| PathBuf::from(plain(point))).find(|point| point.starts_with(root))
+}
+
+#[cfg(unix)]
+fn device(meta: &std::fs::Metadata) -> u64 {
+    std::os::unix::fs::MetadataExt::dev(meta)
+}
+
+/// Nothing in `root` leads or belongs somewhere else: no link goes out of it, nothing is mounted in
+/// it and, with `checkouts`, no other checkout or repository lies in it. Git says nothing of a worktree or repository in an ignored folder,
 /// and that one may hold work of its own.
 fn stands_alone(root: &Path, checkouts: bool) -> Result<(), String> {
     let unread = |e: io::Error| format!("It could not be read whole ({e}).");
     let shown = |path: &Path| path.strip_prefix(root).unwrap_or(path).display().to_string();
     let real = std::fs::canonicalize(root).map_err(unread)?;
+    let mounted =
+        |path: &Path| format!("Another drive or folder is mounted in it, at \u{201c}{}\u{201d}.", shown(path));
+    #[cfg(target_os = "linux")]
+    if let Some(at) = std::fs::read_to_string("/proc/self/mountinfo").ok().and_then(|text| mount_in(&text, &real)) {
+        return Err(mounted(&root.join(at.strip_prefix(&real).unwrap_or(&at))));
+    }
+    #[cfg(unix)]
+    let drive = device(&std::fs::symlink_metadata(root).map_err(unread)?);
     let mut folders = vec![(root.to_owned(), checkouts)];
     while let Some((folder, checkouts)) = folders.pop() {
         for entry in std::fs::read_dir(&folder).map_err(unread)? {
             let path = entry.map_err(unread)?.path();
             let meta = std::fs::symlink_metadata(&path).map_err(unread)?;
-            if checkouts && folder != root && path.file_name().is_some_and(|name| name == ".git") {
+            #[cfg(unix)]
+            if device(&meta) != drive {
+                return Err(mounted(&path));
+            }
+            let named = |name: &str| path.file_name().is_some_and(|own| own == name);
+            // A repository without a checkout has these three in the folder itself.
+            let bare = || named("HEAD") && folder.join("objects").is_dir() && folder.join("refs").is_dir();
+            if checkouts && folder != root && (named(".git") || bare()) {
                 return Err(format!("It holds another Git checkout, \u{201c}{}\u{201d}.", shown(&folder)));
             }
-            if is_link(&meta) {
+            // Not every reparse point: a folder kept in a cloud drive is one, and has to be read.
+            if meta.file_type().is_symlink() {
+                let own = real.join(path.strip_prefix(root).unwrap_or(&path));
                 match std::fs::canonicalize(&path) {
-                    Ok(to) if to.starts_with(&real) => {}
+                    Ok(to) if !leads_out(&real, &own, &to) => {}
+                    Ok(to) if to == own => return Err(mounted(&path)),
                     Ok(_) => return Err(format!("\u{201c}{}\u{201d} in it is a link to another place.", shown(&path))),
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => return Err(unread(e)),
@@ -200,6 +289,14 @@ fn worktree_is_spare(repo: &Path, path: &Path, busy: &Busy) -> Result<(), String
         [top, of, at] if same(top, path) && same(of, Path::new(common.trim_end())) && *at == head => {}
         _ => return Err("Something else is in its place now.".into()),
     }
+    // A stopped rebase leaves the tree clean, with the branch and what `--autostash` took in here.
+    let own = git(path, &["rev-parse", "--path-format=absolute", "--git-dir"]).map_err(git_said)?;
+    let own = Path::new(own.trim_end());
+    let under_way =
+        ["rebase-merge", "rebase-apply", "sequencer", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG"];
+    if under_way.iter().any(|name| std::fs::symlink_metadata(own.join(name)).is_ok()) {
+        return Err("A rebase, merge, cherry-pick, revert or bisect in it is not finished.".into());
+    }
     // `git status` says nothing of files it was told not to look at.
     let flagged = git(path, &["ls-files", "-v", "-z"]).map_err(git_said)?;
     let unseen = flagged.split('\0').filter_map(|line| line.split_once(' ')).find(|(tag, file)| {
@@ -209,8 +306,12 @@ fn worktree_is_spare(repo: &Path, path: &Path, busy: &Busy) -> Result<(), String
     if let Some((_, file)) = unseen {
         return Err(format!("Git was told not to look at changes in \u{201c}{file}\u{201d}."));
     }
+    nothing_uncommitted(path)
+}
+
+fn nothing_uncommitted(path: &Path) -> Result<(), String> {
     let status = git(path, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"])
-        .map_err(git_said)?;
+        .map_err(|e| format!("Git could not check it ({e})."))?;
     match status.split('\0').filter(|line| !line.is_empty()).count() {
         0 => Ok(()),
         1 => Err("It has 1 changed or new file that is not committed.".into()),
@@ -218,10 +319,12 @@ fn worktree_is_spare(repo: &Path, path: &Path, busy: &Busy) -> Result<(), String
     }
 }
 
-fn recycle_folder(path: &Path, bin: &dyn Bin) -> Result<(), String> {
+/// Moves the folder, after `last` looked once more at what may have changed during the checks.
+fn recycle_folder(path: &Path, bin: &dyn Bin, last: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     bin.check(&[path]).map_err(|e| format!("The Recycle Bin cannot take it: {e}."))?;
     #[cfg(windows)]
     not_open(path)?;
+    last()?;
     bin.recycle(path).map_err(|e| format!("It could not be moved to the Recycle Bin ({e})."))?;
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),

@@ -543,6 +543,14 @@ impl AppState {
             );
             return false;
         }
+        // What waits would be dropped and what fails would not be told.
+        if self.housekeeping_work.is_some() {
+            self.error(
+                "Not closed yet",
+                "Housekeeping is still moving something to the Recycle Bin. Close again once it finishes.".into(),
+            );
+            return false;
+        }
         let n = self.tabs.running();
         let (native_live, native_active_tabs) = self.native_work_total(self.tabs.list.iter());
         let mut work = crate::tabs::OpenCodeWork::total(self.tabs.list.iter().filter(|t| t.native.is_none()));

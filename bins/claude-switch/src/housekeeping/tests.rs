@@ -543,6 +543,9 @@ fn a_selection_is_asked_about_once_and_goes_to_the_bin_and_cancel_keeps_the_page
     let (title, text) = t.question();
     assert_eq!(title, format!("Move {} items ({size}) to the Recycle Bin?", picks.len()));
     assert!(text.contains("2 worktrees") && text.contains("2 notes") && text.contains("1 build folder"), "{text}");
+    for pick in &picks {
+        assert!(text.lines().any(|line| Path::new(line) == pick.removal.path()), "{pick:?} is not named in\n{text}");
+    }
     t.key(KeyName::Enter, false);
     assert_eq!(t.ticked().len(), picks.len(), "Enter is Cancel, and the ticks are still there");
     assert!(t.bin.moved().is_empty());
@@ -582,6 +585,47 @@ fn a_session_that_starts_after_the_question_keeps_its_folder_and_its_note() {
     let names: Vec<String> =
         t.bin.moved().iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
     assert!(names.iter().any(|n| n.starts_with(CLOSED)) && !names.iter().any(|n| n.starts_with(OPENED)), "{names:?}");
+}
+
+/// A native session of another window has no running-session record, only its writer lock.
+#[test]
+fn a_native_session_opened_elsewhere_after_the_question_keeps_its_folder() {
+    const ID: &str = "ses_opened_elsewhere";
+    let mut t = Real::new("cs-hk-native");
+    t.key(KeyName::Char('a'), true);
+    t.press(REMOVE);
+    let done = t.root.join("done");
+    let transcript = claude_switch_core::config::native_history(&t.roots, &done, ID);
+    let said = serde_json::json!({"type":"user", "uuid":"u1", "parentUuid":null, "sessionId":ID, "cwd":done,
+        "timestamp":"2026-12-01T10:00:00.000Z", "message":{"role":"user", "content":"hello"}});
+    put(&transcript, &format!("{said}\n"));
+    let _lock = claude_switch_core::native_lock::try_lock(&transcript).unwrap();
+    crate::dialogs::click(&mut t.st, Instant::now(), crate::dialogs::OK, 0.0);
+    t.finish();
+    assert!(done.join("README").is_file());
+    assert!(t.page().kept.values().any(|why| why.contains("A session or tab works in it")));
+}
+
+#[test]
+fn a_page_opened_during_a_move_and_a_closing_window_wait_for_it() {
+    let mut t = Real::new("cs-hk-reopen");
+    t.key(KeyName::Char('a'), true);
+    let total = t.page().picks().len();
+    t.press(REMOVE);
+    crate::dialogs::click(&mut t.st, Instant::now(), crate::dialogs::OK, 0.0);
+    assert!(!t.st.ask_quit(), "the window stays until the moves are done");
+    assert!(t.st.info.is_some(), "and says so");
+    t.st.dialog = None;
+    t.st.ask_housekeeping();
+    assert!(t.page().moving.as_ref().is_some_and(|text| text.contains(&format!("of {total}"))));
+    // A second removal cannot start, so none can be lost.
+    t.key(KeyName::Char('a'), true);
+    t.key(KeyName::Delete, false);
+    assert!(t.page().picks().is_empty());
+    t.finish();
+    assert!(t.page().moving.is_none());
+    assert_eq!(t.bin.moved().len(), total - 1);
+    assert!(t.st.ask_quit());
 }
 
 #[test]

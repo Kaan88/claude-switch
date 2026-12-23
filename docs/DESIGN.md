@@ -4798,13 +4798,18 @@ move or the sentence that says why the row is only reported.
 - **Orphaned session marks** are only reported. They are entries in `marks.json`, take no space, and Switch
   prunes them after 90 days of observed absence.
 
-One question names the number and the size of what goes, per kind. A worker then takes one item at
+One question names the number, the size and every path of what goes, per kind. A worker then takes one item at
 a time. For each it reads the running sessions again and takes the open tabs, sessions waiting for an answer
 included, from the window as they are at that moment, and repeats every check above; a list of running sessions that
 cannot be read stops the move. On Windows it also renames the folder and back, which fails while any program has
 a file in it open or works in it. Then the folder goes to the Recycle Bin with the same call and size checks as a
-deleted session. What stays says why on its row. Closing the page does not stop the moves; closing
-the app lets the current item finish and leaves the rest.
+deleted session. What stays says why on its row. Closing the page does not stop the moves, and a page
+opened meanwhile shows them. The window does not close until they are done, and says so.
+
+Native sessions have no running-session record. One open in another window or in the headless program is found by
+the writer lock beside its transcript; one whose folder cannot be told stops the move. A worktree also stays while
+a rebase, merge, cherry-pick, revert or bisect in it is unfinished, with a bare repository in it, or with a drive
+or folder mounted in it. `git status` is asked a second time as the last step before the move.
 
 What is left: the Recycle Bin and Trash take paths and not handles, so something that starts in
 the moment between the last check and the move is not seen. The folder can then be restored from
