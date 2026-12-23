@@ -63,6 +63,22 @@ fn finish(ledger: &Arc<Shells>, b: &Background) {
     b.finish(Ending::Exit(0), &Arc::downgrade(ledger));
 }
 
+/// Waits until the end of the session's command is in its file. While another test holds the output
+/// cache the save is only queued; a handover and the next turn write what is queued first.
+fn end_saved(s: &Session, file: &std::path::Path) {
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        let flushed = s.flush_results();
+        let text = std::fs::read_to_string(file).unwrap();
+        let mut rows = text.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok());
+        if flushed.is_ok() && rows.any(|row| row["item"]["end"].is_array() && row["item"]["file"].is_string()) {
+            return;
+        }
+        assert!(Instant::now() < until, "the end was not saved: {flushed:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// The window's path for an undo the user confirmed: the message that follows the undo is sent
 /// with the confirmation, which makes the undo final and runs the turn. Gives whether that
 /// turn's request told of the fixture's end.
@@ -1434,6 +1450,7 @@ fn handover_reads_only_a_preview_and_links_the_original_archive() {
         b.collect(&[b'.'; 65536]);
     }
     finish(&source.inner.tools.context().shells, &b);
+    end_saved(&source, &dir.path().join("source.jsonl"));
     let archive = |id: &str| {
         let path = dir.path().join(format!("{id}.jsonl"));
         let name = std::fs::read_to_string(&path)
@@ -1605,6 +1622,7 @@ fn handover_after_eviction_keeps_the_preview_and_reports_the_gap() {
     source.stop();
     b.collect(&vec![b'x'; 40_000]);
     finish(&source.inner.tools.context().shells, &b);
+    end_saved(&source, &dir.path().join("source.jsonl"));
     let last = |id: &str| {
         std::fs::read_to_string(dir.path().join(format!("{id}.jsonl")))
             .unwrap()
