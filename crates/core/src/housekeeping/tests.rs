@@ -1464,6 +1464,14 @@ fn the_real_recycle_bin_takes_whole_what_may_go_and_nothing_else() {
     assert_eq!(go(&Removal::Build(plain.clone())), Ok(()));
     assert!(!plain.exists());
 
+    // Windows takes such a pair for one page saved from a browser.
+    let connected = base.join("report_files");
+    cargo_output(&connected);
+    rest(&connected);
+    put(&base.join("report.html"), "<html>");
+    assert_eq!(go(&Removal::Build(connected.clone())), Ok(()));
+    assert!(!connected.exists() && base.join("report.html").is_file());
+
     let open = build("open");
     let file = std::fs::File::open(open.join("debug/app")).unwrap();
     assert!(go(&Removal::Build(open.clone())).unwrap_err().contains("could not be moved"));

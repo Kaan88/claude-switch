@@ -256,6 +256,7 @@ fn recycle_bin_refuses_paths_past_too_long_instead_of_removing_for_good() {
     assert!(super::longest_path(&root) >= super::TOO_LONG);
     let bin = RecycleBin;
     assert!(bin.check(&[root.as_path()]).is_err(), "check must refuse paths >= TOO_LONG");
+    assert!(bin.check_recycle_only(&root).is_err() && bin.recycle_only(&root).is_err());
     assert!(bin.recycle(&root).is_err(), "recycle must never silently remove_for_good");
     assert!(file.is_file(), "nothing was removed");
     super::remove_for_good(&root).unwrap();

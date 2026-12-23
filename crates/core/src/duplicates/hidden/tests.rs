@@ -121,6 +121,20 @@ fn hide_preserves_changed_bytes_and_the_recovery_record() {
 
 #[cfg(windows)]
 #[test]
+fn nobody_changes_the_holder_while_its_copy_is_hidden() {
+    let f = Fixture::new();
+    let holder = &f.found.holder_key.file;
+    let tried = |_: &Path| {
+        assert!(fs::OpenOptions::new().append(true).open(holder).is_err(), "it could be written");
+        assert!(fs::rename(holder, holder.with_extension("aside")).is_err(), "it could be replaced");
+        fs::read(holder).unwrap();
+    };
+    hide_impl(&f.roots, &f.config, &f.found, f.now, || Ok(()), tried).unwrap();
+    fs::OpenOptions::new().append(true).open(holder).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
 fn refresh_shares_the_visible_file_and_rejects_a_digest_when_size_or_time_changes() {
     let f = Fixture::new();
     let record = f.hide();
