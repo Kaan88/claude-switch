@@ -606,10 +606,77 @@ pub fn opencode_mcp(files: &[std::path::PathBuf]) -> Vec<McpServer> {
     out
 }
 
-/// OpenCode Browse's tools that only read the page, the tabs or Browse's state: they run without
-/// asking (roadmap M4 A6). Navigating, clicking, typing, uploading and running scripts ask.
+/// OpenCode Browse's tools that read the page, the tabs or Browse's state: a call of them that only
+/// reads ([`browse_reads`]) runs without asking (roadmap M4 A6). Navigating, clicking, typing, uploading and running scripts ask.
 pub const BROWSE_READING: &[&str] =
     &["snapshot", "screenshot", "screenshot_diff", "tabs", "status", "wait_for", "console", "network"];
+
+/// Whether a call of `tool`, one of [`BROWSE_READING`], only reads: some of them also open and close
+/// tabs or save files, by their arguments. An action or argument that is not known here may do
+/// anything, so such a call asks.
+pub fn browse_reads(tool: &str, input: &serde_json::Map<String, Value>) -> bool {
+    let (actions, arguments): (&[&str], &[&str]) = match tool {
+        // Also `new`, which opens an address with the user's sign-ins, and `close`.
+        "tabs" => (&["list"], &["group"]),
+        "status" => (&[], &[]),
+        "snapshot" => (
+            &[],
+            &[
+                "tab",
+                "within",
+                "interactive",
+                "compact",
+                "find",
+                "context",
+                "diff",
+                "delta",
+                "depth",
+                "maxItems",
+                "frames",
+                "mode",
+                "timeout",
+            ],
+        ),
+        "wait_for" => (
+            &[],
+            &[
+                "tab", "ref", "selector", "text", "textGone", "exact", "url", "urlRegex", "state", "load", "ms",
+                "timeout",
+            ],
+        ),
+        // Not `path`, `diffPath` and `currentPath`, which write a file.
+        "screenshot" => (
+            &[],
+            &[
+                "tab",
+                "format",
+                "quality",
+                "fullPage",
+                "ref",
+                "selector",
+                "timeoutMs",
+                "clip",
+                "scale",
+                "labels",
+                "maxLabels",
+            ],
+        ),
+        "screenshot_diff" => {
+            (&[], &["tab", "baseline", "fullPage", "ref", "selector", "timeoutMs", "clip", "scale", "threshold"])
+        }
+        // These start and stop Browse's own record of a tab.
+        "console" => (&["start", "read", "stop"], &["tab", "errorsOnly", "filter", "since", "limit", "clear"]),
+        "network" => (
+            &["start", "status", "stop", "cancel"],
+            &["tab", "urlFilter", "resourceTypes", "methods", "bodies", "maxDurationMs"],
+        ),
+        _ => return false,
+    };
+    input.iter().all(|(name, value)| match name.as_str() {
+        "action" => value.as_str().is_some_and(|action| actions.contains(&action)),
+        name => arguments.contains(&name),
+    })
+}
 
 /// Whether `s` runs OpenCode Browse's MCP server (`browse mcp`).
 pub fn is_browse(s: &McpServer) -> bool {
@@ -1739,6 +1806,35 @@ mod mcp_tests {
         assert!(is_browse(&s) && s.enabled);
         assert_eq!(s.args, ["mcp", "--tools", "plain"]);
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn a_browse_call_reads_only_by_its_arguments() {
+        let reads = |tool: &str, input: Value| browse_reads(tool, input.as_object().unwrap());
+        for tool in BROWSE_READING {
+            assert!(reads(tool, json!({})), "{tool}");
+            assert!(!reads(tool, json!({"action": "unknown"})), "{tool}");
+            assert!(!reads(tool, json!({"somethingNew": true})), "{tool}");
+        }
+        assert!(reads("tabs", json!({"action": "list", "group": "work"})));
+        assert!(reads("snapshot", json!({"tab": 1, "find": "price", "diff": true})));
+        assert!(reads("wait_for", json!({"tab": 1, "url": "/done", "timeout": 5000})));
+        assert!(reads("screenshot", json!({"tab": 1, "format": "jpeg"})));
+        assert!(reads("console", json!({"tab": 1, "action": "read"})));
+        assert!(reads("network", json!({"tab": 1, "action": "stop"})));
+        for (tool, input) in [
+            ("tabs", json!({"action": "new", "url": "https://example.com/"})),
+            ("tabs", json!({"action": "close", "group": "work"})),
+            ("tabs", json!({"action": "restrict", "tab": 1})),
+            ("tabs", json!({"action": 1})),
+            ("tabs", json!({"url": "https://example.com/"})),
+            ("screenshot", json!({"tab": 1, "path": "a.png"})),
+            ("screenshot_diff", json!({"tab": 1, "baseline": "a.png", "diffPath": "b.png"})),
+            ("screenshot_diff", json!({"tab": 1, "baseline": "a.png", "currentPath": "a.png"})),
+            ("click", json!({})),
+        ] {
+            assert!(!reads(tool, input.clone()), "{tool} {input}");
+        }
     }
 
     #[test]

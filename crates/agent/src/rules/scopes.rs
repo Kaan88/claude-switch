@@ -603,6 +603,168 @@ fn a_command_that_pushes_or_runs_an_argument_is_exact_only() {
     }
 }
 
+/// PowerShell's commands that write, move or send are approved as they stand: one word would cover
+/// every file and address.
+#[test]
+fn a_powershell_command_that_writes_or_sends_is_exact_only() {
+    let t = Tree::new();
+    let shell = Shell::PowerShell;
+    let names = [
+        "Set-Content",
+        "Add-Content",
+        "Copy-Item",
+        "Move-Item",
+        "Rename-Item",
+        "Invoke-WebRequest",
+        "Invoke-RestMethod",
+        "sc",
+        "ac",
+        "cp",
+        "copy",
+        "cpi",
+        "mv",
+        "move",
+        "mi",
+        "ren",
+        "rni",
+        "iwr",
+        "irm",
+        "curl",
+        "wget",
+        "Out-File",
+        "Tee-Object",
+    ];
+    for name in names {
+        for command in [format!("{name} notes.txt text"), format!("{} notes.txt text", name.to_lowercase())] {
+            let offered =
+                Rules::default().would_save_with_kind(&t.chat(), shell, bash::NAME, &json!({"command": command}));
+            assert_eq!(offered, [(command.clone(), CommandMatch::Exact)]);
+            let mut saved = Rules::default();
+            assert!(saved.add_command_with_kind(&command, CommandMatch::Exact));
+            assert!(
+                t.allows(&saved, shell, &command) && !t.allows(&saved, shell, &format!("{name} ../other.txt text"))
+            );
+            // One saved for running outside the sandbox.
+            let out = json!({"command": command, "outside_sandbox": true});
+            assert!(Rules::default().would_save_outside(&t.chat(), shell, &out).is_empty(), "{command}");
+            let mut outside = Rules { auto: true, ..Rules::default() };
+            outside.outside_commands.push(vec![name.to_owned()]);
+            assert!(!outside.allows_with_env(&t.chat(), shell, bash::NAME, &out, &t.env), "{command}");
+        }
+        // A rule of one word from an earlier version: switched off and told, and it covers nothing.
+        let (old, off) = Rules::new_checked(&[name.to_owned()], &[], false);
+        assert_eq!(off, [name]);
+        assert!(!t.allows(&old, shell, &format!("{name} notes.txt text")));
+    }
+    // Those that only read keep their one word.
+    let reads = prefixes(&["Get-Content", "Get-ChildItem", "Select-String"]);
+    for yes in ["Get-Content a.txt", "get-childitem src", "Select-String -Pattern x a.txt"] {
+        assert!(t.allows(&reads, shell, yes), "{yes}");
+    }
+    // The same names are other programs in bash, where a word may be saved for outside the sandbox.
+    let out = json!({"command": "cp a b", "outside_sandbox": true});
+    assert_eq!(Rules::default().would_save_outside(&t.chat(), Shell::Bash, &out), ["cp"]);
+}
+
+/// The forms of git that throw work away are not covered by a prefix saved for a harmless form.
+#[test]
+fn a_git_command_that_throws_work_away_is_exact_only() {
+    let t = Tree::new();
+    std::fs::write(t.at("chat/Makefile"), "").unwrap();
+    std::fs::write(t.at("wt/notes"), "").unwrap();
+    let wt = t.named("wt");
+    let saved = ["git checkout", "git switch", "git restore", "git reset", "git clean", "git stash", "git status"];
+    let mut rules = prefixes(&saved);
+    let mut outside = Rules { auto: true, ..Rules::default() };
+    for rules in [&mut rules, &mut outside] {
+        rules.add_allowed_folder_with_env(&t.at("wt"), &t.env).unwrap();
+    }
+    for prefix in saved {
+        outside.outside_commands.push(prefix.split(' ').map(str::to_owned).collect());
+    }
+    for shell in SHELLS {
+        let ran_outside = |command: &str| {
+            let out = json!({"command": command, "outside_sandbox": true});
+            outside.allows_with_env(&t.chat(), shell, bash::NAME, &out, &t.env)
+        };
+        for yes in [
+            "git checkout main",
+            "git checkout feature/x-1.2",
+            "git checkout -b new",
+            "git checkout -b new origin/main",
+            "git checkout -q --detach v1.0",
+            "git checkout --track origin/x",
+            "git switch main",
+            "git switch -c new main",
+            "git reset HEAD a.rs",
+            "git reset --soft HEAD",
+            "git stash push",
+            "git stash pop",
+            "git stash list",
+        ] {
+            assert!(t.allows(&rules, shell, yes), "{shell:?}: {yes}");
+            assert!(ran_outside(yes), "outside, {shell:?}: {yes}");
+        }
+        assert!(t.allows(&rules, shell, &format!("git -C {wt} checkout Makefile")), "a branch, there");
+        // A `-` can't be told from an option in PowerShell.
+        assert_eq!(t.allows(&rules, shell, "git checkout -"), shell == Shell::Bash);
+        for no in [
+            "git checkout -- a.rs",
+            "git checkout .",
+            "git checkout ./src",
+            "git checkout src/",
+            "git checkout '*.rs'",
+            "git checkout ':/'",
+            "git checkout HEAD a.rs",
+            "git checkout HEAD -- a.rs",
+            "git checkout -f",
+            "git checkout --force main",
+            "git checkout --forc main",
+            "git checkout -B main origin/main",
+            "git checkout --ours a.rs",
+            "git checkout --pathspec-from-file=list",
+            // Files of this name are there, so it is no branch.
+            "git checkout Makefile",
+            "git checkout sub",
+            "git status; git checkout Makefile",
+            "git switch --discard-changes main",
+            "git switch -f main",
+            "git switch -C main origin/main",
+            "git restore a.rs",
+            "git restore --staged --worktree .",
+            "git reset --hard",
+            "git reset --hard origin/main",
+            "git reset --har",
+            "git reset --merge",
+            "git reset --keep HEAD",
+            "git clean -n",
+            "git clean -fdx",
+            "git stash drop",
+            "git stash clear",
+        ] {
+            assert!(!t.allows(&rules, shell, no), "{shell:?}: {no}");
+            assert!(!ran_outside(no), "outside, {shell:?}: {no}");
+            let input = json!({"command": no, "outside_sandbox": true});
+            assert!(Rules::default().would_save_outside(&t.chat(), shell, &input).is_empty(), "{shell:?}: {no}");
+            // What the card offers instead covers this command, and is no prefix.
+            let mut own = Rules::default();
+            for (pattern, kind) in Rules::default().would_save_with_kind(&t.chat(), shell, bash::NAME, &input) {
+                assert!(Rules::matches_exactly(&pattern, kind) || pattern == "git status", "{shell:?} {no}: {pattern}");
+                assert!(own.add_command_with_kind(&pattern, kind), "{pattern}");
+            }
+            // A command that can't be split into its parts, or that asks anyway, has no rule of its own.
+            let check = command_safety::check(shell, no);
+            assert!(check.dangerous || check.commands.is_none() || t.allows(&own, shell, no), "{shell:?}: {no}");
+        }
+        for no in [format!("git -C {wt} checkout notes"), format!("cd {wt}; git checkout notes")] {
+            assert!(!t.allows(&rules, shell, &no), "{shell:?}: {no}");
+            assert!(!ran_outside(&no), "outside, {shell:?}: {no}");
+            let offered = rules.would_save_with_kind(&t.chat(), shell, bash::NAME, &json!({"command": no}));
+            assert_eq!(offered, [(no, CommandMatch::Exact)]);
+        }
+    }
+}
+
 /// Rules built again from what was saved, as at a restart or when Settings change.
 #[test]
 fn a_saved_folder_that_leads_elsewhere_by_now_is_left_out() {

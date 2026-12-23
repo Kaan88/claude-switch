@@ -538,3 +538,58 @@ fn a_session_reads_the_global_file_and_tells_about_long_files_once() {
     assert!(s.take_instruction_notes().is_empty(), "not again after reopening");
     assert_eq!(s.shown().len(), 2, "the conversation is as it was");
 }
+
+/// A Windows-1254 subtitle: `ş`, `ğ` and `ı` are single bytes that UTF-8 does not have.
+const TURKISH: &[u8] = b"1\r\n00:00:01,000 --> 00:00:02,000\r\nna\xfe\xfd ba\xf0\r\n";
+
+#[test]
+fn read_says_that_a_file_is_not_utf_8() {
+    let t = Tree::new("read-1254");
+    t.file("film.srt", TURKISH);
+    let read = |file: &str, offset: u64| Read.call(&t.cx(), &input(json!({"file_path": file, "offset": offset})));
+    for offset in [1, 3] {
+        let out = read("film.srt", offset).unwrap();
+        assert!(out.contains("not UTF-8") && out.contains("not shown right"), "{out}");
+    }
+    // The bad letter is far below the lines shown, and one after a long line that is cut.
+    t.file("long.txt", [b"plain\n".repeat(3000), b"\xfe\n".to_vec()].concat());
+    assert!(read("long.txt", 1).unwrap().contains("not UTF-8"));
+    // Turkish letters of two bytes, one on each side of where the reader's buffer and a cut line end.
+    let whole = format!("x{}\n{}\n", "ş".repeat(9000), "ğı ".repeat(9000));
+    t.file("whole.txt", &whole);
+    t.file("bom.txt", [b"\xef\xbb\xbf", whole.as_bytes()].concat());
+    assert!(!read("whole.txt", 1).unwrap().contains("not UTF-8"));
+    assert!(!read("bom.txt", 1).unwrap().contains("not UTF-8"));
+    t.file("cut.txt", b"ends in half a letter \xc5");
+    assert!(read("cut.txt", 1).unwrap().contains("not UTF-8"));
+}
+
+#[test]
+fn read_names_utf_16_and_does_not_show_it() {
+    let t = Tree::new("read-utf16");
+    let bytes = |text: &str| -> Vec<u8> {
+        [0xfeff].into_iter().chain(text.encode_utf16()).flat_map(u16::to_le_bytes).collect()
+    };
+    // The second has no zero byte, by which a binary file is known.
+    for (name, text) in [("a.txt", "plain\r\n"), ("b.txt", "日本")] {
+        t.file(name, bytes(text));
+        let why = Read.call(&t.cx(), &input(json!({"file_path": name}))).unwrap_err();
+        assert!(why.contains("UTF-16"), "{name}: {why}");
+    }
+}
+
+#[test]
+fn grep_shows_matching_lines_that_are_not_utf_8() {
+    let t = Tree::new("grep-1254");
+    t.file("film.srt", b"needle one\nneedle \xfe two\nneedle three\n");
+    t.file("plain.txt", "needle ş\n");
+    let grep = |mode: &str, glob: &str| {
+        Grep.call(&t.cx(), &input(json!({"pattern": "needle", "output_mode": mode, "glob": glob}))).unwrap()
+    };
+    let out = grep("content", "*.srt");
+    assert!(out.contains(":1:needle one\n") && out.contains(":2:needle \u{fffd} two\n"), "{out}");
+    assert!(out.contains(":3:needle three\n") && out.contains("not UTF-8"), "{out}");
+    assert!(grep("count", "*.srt").contains("film.srt:3"));
+    assert!(grep("files_with_matches", "*.srt").contains("film.srt"));
+    assert!(!grep("content", "*.txt").contains("not UTF-8"));
+}

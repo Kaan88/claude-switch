@@ -177,6 +177,15 @@ skills, and the tools of the tab's MCP servers.
   private folder and what holds one are never offered. In an approved folder `.git`, `.claude` and
   the other protected names, `.env` files and private places still ask, and links are followed again
   just before the write. A saved folder that leads elsewhere by now, through a link, is left out.
+- **Links to files.** Write and Edit change the file a link leads to, and the link stays; Undo puts
+  that file back. What counts is where the file really is: a link to an ordinary file inside the
+  folder is written without a question where such a file is. One that leads out of the folder, to a
+  protected file or to nothing, or that has a protected name itself, asks. The answer holds for the
+  file the link led to when the card came.
+- **Text that is not UTF-8.** Read shows it with a note that some letters are not shown right, and
+  Grep marks such letters with a replacement sign and says so. Write and Edit refuse the file, and
+  tell the model to convert it or to write it in its own encoding with a command. A UTF-8 byte order
+  mark is kept. UTF-16 text is not read; the message names it.
 - **Scripts of several commands** joined by `;`, `&&` or `||` are covered when every command is. The
   card lists the prefix of each. A plain `cd` or `Set-Location` into the working folder or an
   approved folder needs no rule, and `git -C <that folder> commit` counts as `git commit`. A command
@@ -184,6 +193,12 @@ skills, and the tools of the tab's MCP servers.
   is not approved is saved as that exact script. Pushes, deletions, shells, interpreters, runners
   and commands that run a program named in an argument (`git rebase --exec`, `git bisect run`) are
   never covered by a prefix, and scripts that cannot be split into plain commands ask each time.
+  The same holds for PowerShell's commands that write, move or send (`Set-Content`, `Copy-Item`,
+  `Invoke-WebRequest` and the like, with their aliases) and for the forms of git that throw work
+  away: `git restore`, `git reset --hard`, `git clean`, `git stash drop` and `clear`, and
+  `git checkout` or `git switch` with files or with an option that forces. `git checkout main` and
+  `git reset --soft` still fall under their prefix. A one-word rule for such a PowerShell command
+  from an earlier version is switched off, which the window says once.
 - **Allow all tools in this folder** is a saved rule from before the modes. It still holds in every
   mode where it was saved, and the Mode button then says "all allowed"; the tab's menu shows it, to
   switch it off. In Sandbox mode it lets WebFetch, WebSearch and MCP tools run without asking, and
@@ -258,8 +273,9 @@ skills, and the tools of the tab's MCP servers.
   Seven-day retention starts once each command finishes.
 - **Undo** keeps a file if it was changed outside the tools between edits in the same turn.
 - **WebFetch** reads one page of text, up to 5 MiB, within 30 seconds, and gives the model at most
-  100,000 characters. It cannot sign in or run scripts. A redirect to another host is not followed:
-  the model is told the address and has to ask for it.
+  100,000 characters, and says when it cut the page. It cannot sign in or run scripts. A redirect to
+  another host, to another port or from `https` to `http` is not followed: the model is told the
+  address and has to ask for it.
 - **Pictures and PDFs.** Read and the conversation history follow the same picture rules.
   Custom endpoints may send pictures to model aliases the catalogue does not know.
   Catalogue providers require confirmed picture support. Text-only models see an omission
@@ -522,7 +538,9 @@ A call interrupted by the disconnect is never replayed. The original tool list s
 the session.
 
 **Chrome and Firefox in native tabs** turns on OpenCode Browse, when it is installed. Reading a
-page runs without asking; acting on one asks, except in Open mode.
+page and listing the tabs runs without asking. Acting on a page, opening or closing a tab and saving
+a screenshot to a file ask, except in Open mode. The arguments of the call decide, and one that
+Switch does not know asks.
 
 ## Web search
 

@@ -118,7 +118,8 @@ impl Read {
         // Taken before the content: a save while it is read must be read again.
         let stamp = super::Stamp::of(path);
         let read_error = |e| format!("Cannot read {}: {e}", shown(path));
-        let mut reader = BufReader::new(std::fs::File::open(path).map_err(read_error)?);
+        let file = std::fs::File::open(path).map_err(read_error)?;
+        let mut reader = BufReader::new(Utf8Seen { file, split: Vec::new(), bad: false });
         let prefix = reader.fill_buf().map_err(read_error)?;
         if !command_log && let Some(mime) = super::read_media::image_mime(prefix) {
             return super::read_media::image(reader, meta.len(), path, mime, cx.read_images);
@@ -126,6 +127,13 @@ impl Read {
         if !command_log && prefix.starts_with(b"%PDF-") {
             return super::read_media::pdf(reader, meta.len(), path, input.get("pages"), cx)
                 .map(|text| vec![ContentBlock::text(text)]);
+        }
+        if !command_log && (prefix.starts_with(b"\xFF\xFE") || prefix.starts_with(b"\xFE\xFF")) {
+            return Err(format!(
+                "{} looks like UTF-16 text, which Read does not show; it was not read. Convert it to UTF-8 with a \
+                 command, or read and write it with commands.",
+                shown(path)
+            ));
         }
         if prefix.contains(&0) {
             return Err(format!("{} looks like a binary file; it was not read.", shown(path)));
@@ -176,7 +184,38 @@ impl Read {
                 last + 1
             ));
         }
+        let seen = reader.get_ref();
+        if !command_log && (seen.bad || !seen.split.is_empty()) {
+            out.push_str(
+                "\n[This file is not UTF-8 text: some letters are not shown right here (as \u{FFFD} or missing). Write \
+                 and Edit do not change it. Convert it to UTF-8 with a command first and read it again, or write it in \
+                 its own encoding (such as Windows-1254) with a command.]\n",
+            );
+        }
         Ok(vec![ContentBlock::text(out)])
+    }
+}
+
+/// A file, and whether what was read of it so far is UTF-8.
+struct Utf8Seen {
+    file: std::fs::File,
+    /// The start of a letter whose other bytes come with the next read.
+    split: Vec<u8>,
+    bad: bool,
+}
+
+impl io::Read for Utf8Seen {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.file.read(buf)?;
+        if !self.bad && n > 0 {
+            self.split.extend_from_slice(&buf[..n]);
+            match std::str::from_utf8(&self.split).map_err(|e| (e.valid_up_to(), e.error_len())) {
+                Ok(_) => self.split.clear(),
+                Err((whole, None)) => drop(self.split.drain(..whole)),
+                Err(_) => self.bad = true,
+            }
+        }
+        Ok(n)
     }
 }
 

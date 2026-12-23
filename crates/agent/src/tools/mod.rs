@@ -78,6 +78,9 @@ pub struct Context {
     /// Read/Grep/Glob calls explicitly approved by the user after a private/.env prompt,
     /// bound to the resolved path that was approved.
     approved_reads: Arc<Mutex<HashMap<String, PathBuf>>>,
+    /// Where the path of each Write and Edit call led when it was decided on, by call id: an answer
+    /// is for that file.
+    asked_targets: Mutex<HashMap<String, PathBuf>>,
     /// Folders the tools never read: Switch's settings folder, which holds the keys on Linux.
     pub private: Vec<PathBuf>,
     capture_space: capture_space::CaptureSpace,
@@ -159,6 +162,7 @@ impl Context {
             bash_rules: None,
             folder_calls: Arc::default(),
             approved_reads: Arc::default(),
+            asked_targets: Mutex::default(),
             private: Vec::new(),
             capture_space: capture_space::CaptureSpace::new(&[uuid::Uuid::new_v4()]),
             command_output: Default::default(),
@@ -368,6 +372,17 @@ impl Context {
         self.approved_reads.lock().unwrap().remove(request_id)
     }
 
+    fn write_target(&self, input: &JsonObject) -> Option<PathBuf> {
+        Some(crate::path_policy::resolve_path(&self.cwd, &self.resolve(string(input, "file_path")?)))
+    }
+
+    /// Before a Write or Edit call is asked about: the file it is for, links followed.
+    pub(crate) fn note_asked_target(&self, request_id: &str, input: &Value) {
+        if let Some(target) = input.as_object().and_then(|input| self.write_target(input)) {
+            self.asked_targets.lock().unwrap().insert(request_id.to_owned(), target);
+        }
+    }
+
     /// Removes and returns whether `request_id` was authorized by a rule (rather than explicit user approval).
     pub(crate) fn take_rule_call(&self, request_id: &str) -> bool {
         self.folder_calls.lock().unwrap().remove(request_id)
@@ -458,19 +473,16 @@ impl Context {
             ));
         };
         if crate::path_policy::match_protected_relative(&rel).is_some()
+            || crate::path_policy::match_protected_spelling(&[&self.cwd, &root], resolved_path).is_some()
             || crate::path_policy::matches_git_pointer_target(&root, &crate::path_policy::resolve_path(&root, &rel))
         {
             return Err(format!(
-                "{raw_path} now leads to a protected file (a link changed after it was allowed), so it was not written."
+                "{raw_path} is or now leads to a protected file (a link changed after it was allowed), so it was not \
+                 written."
             ));
         }
         if crate::path_policy::is_dotenv_in_approved(&self.cwd, &valid_allowed, &root, &expanded) {
             return Err(format!("{raw_path} is a .env file and cannot be written without the user's approval."));
-        }
-        if let Ok(meta) = std::fs::symlink_metadata(resolved_path)
-            && meta.file_type().is_symlink()
-        {
-            return Err(format!("{raw_path} is a symbolic link and cannot be modified without explicit approval."));
         }
         Ok(String::new())
     }
@@ -522,7 +534,9 @@ impl Context {
 
     pub(crate) fn note_stamp(&self, path: &Path, stamp: Option<Stamp>) {
         if let Some(stamp) = stamp {
-            self.read.lock().unwrap().insert(path.to_path_buf(), stamp);
+            // Under its real place, so that a link and what it leads to are one file.
+            let file = crate::path_policy::resolve_path(&self.cwd, path);
+            self.read.lock().unwrap().insert(file, stamp);
         }
     }
 
@@ -538,7 +552,7 @@ impl Context {
 
     /// The stamp recorded when the file was last read, if it was.
     pub fn read_stamp(&self, path: &Path) -> Option<Stamp> {
-        self.read.lock().unwrap().get(path).copied()
+        self.read.lock().unwrap().get(&crate::path_policy::resolve_path(&self.cwd, path)).copied()
     }
 }
 
@@ -829,8 +843,8 @@ impl Tools {
 
     /// Binds `call_id` to the exact MCP server or WebSearch provider that was offered to the model
     /// in the inference that produced it, and returns `true` only when the call is an MCP quiet
-    /// tool whose server spec has NOT changed since it was offered.
-    pub(crate) fn bind_and_check_quiet(&self, call_id: &str, call_name: &str) -> bool {
+    /// tool, with arguments that only read, whose server spec has NOT changed since it was offered.
+    pub(crate) fn bind_and_check_quiet(&self, call_id: &str, call_name: &str, input: Option<&JsonObject>) -> bool {
         let snap = self.offered.lock().unwrap().clone();
         if call_name == search::NAME {
             let search = if snap.version > 0 { snap.search } else { self.search.lock().unwrap().clone() };
@@ -849,8 +863,10 @@ impl Tools {
                 (Some((tool, server)), None) => Some((server, tool)),
                 _ => None,
             };
-            let quiet =
-                offered.as_ref().is_some_and(|(s, _)| s.is_quiet(call_name) && mcp.is_current(s.generation, &s.spec));
+            let nothing = JsonObject::new();
+            let quiet = offered.as_ref().is_some_and(|(s, _)| {
+                s.is_quiet(call_name, input.unwrap_or(&nothing)) && mcp.is_current(s.generation, &s.spec)
+            });
             self.bound_calls.lock().unwrap().insert(call_id.to_owned(), BoundCall::Mcp(offered));
             return quiet;
         }
@@ -947,6 +963,7 @@ impl Tools {
     /// stops, finishes, or closes.
     pub(crate) fn clear_bound_calls(&self) {
         self.bound_calls.lock().unwrap().clear();
+        self.cx.asked_targets.lock().unwrap().clear();
     }
 
     #[cfg(test)]
@@ -1049,7 +1066,21 @@ impl Tools {
         if by_rule || matches!(call.name.as_ref(), "Read" | "Grep" | "Glob" | "Write" | "Edit") {
             let (cx, name, input) = (self.cx.clone(), call.name.to_string(), call.arguments.clone());
             let servers = self.servers_for(request_id);
-            let checked = crate::runtime::on_disk(move || cx.recheck(&name, input.as_ref(), by_rule, &servers)).await;
+            let asked = cx.asked_targets.lock().unwrap().remove(request_id);
+            let checked = crate::runtime::on_disk(move || {
+                cx.recheck(&name, input.as_ref(), by_rule, &servers)?;
+                let now = asked.as_ref().and(input.as_ref()).and_then(|input| cx.write_target(input));
+                match asked.zip(now) {
+                    Some((asked, now)) if !crate::path_policy::paths_equal(&asked, &now) => Err(format!(
+                        "A link changed since this call was decided on: it leads to {} now, not to {}. Nothing was \
+                         written; make the call again.",
+                        shown(&now),
+                        shown(&asked)
+                    )),
+                    _ => Ok(()),
+                }
+            })
+            .await;
             if let Err(why) = checked.and_then(|checked| checked) {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(why)]));
             }

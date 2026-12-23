@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 
-use super::write::{check_read, read_now, replace_read};
+use super::write::{check_read, not_utf8, read_now, real_file, replace_read};
 use super::{Context, Handler, Output, flag, shown, string};
 use crate::undo::{Place, There};
 
@@ -42,11 +42,12 @@ impl Handler for Edit {
 impl Edit {
     pub(super) fn call_checked(cx: &Context, input: &serde_json::Map<String, Value>, rule_authorized: bool) -> Output {
         let raw_path = string(input, "file_path").ok_or("file_path is required.")?;
-        let path = cx.resolve(raw_path);
+        let named = cx.resolve(raw_path);
         let old = string(input, "old_string").ok_or("old_string is required.")?;
         let new = string(input, "new_string").ok_or("new_string is required.")?;
         let all = flag(input, "replace_all").unwrap_or(false);
-        cx.check_write_boundary(rule_authorized, raw_path, &path)?;
+        cx.check_write_boundary(rule_authorized, raw_path, &named)?;
+        let path = real_file(&named)?;
         if old.is_empty() {
             return Err("old_string is empty. Use Write to make a new file.".into());
         }
@@ -64,16 +65,16 @@ impl Edit {
             Some(rest) => (true, rest),
             None => (false, &bytes[..]),
         };
-        let text = std::str::from_utf8(body).map_err(|_| format!("{} is not UTF-8 text.", shown(&path)))?;
+        let text = std::str::from_utf8(body).map_err(|_| not_utf8(&path))?;
         let (changed, count) = replace(text, old, new, all)?;
         let mut out = Vec::with_capacity(changed.len() + 3);
         if bom {
             out.extend_from_slice(b"\xEF\xBB\xBF");
         }
         out.extend_from_slice(changed.as_bytes());
-        cx.check_write_boundary(rule_authorized, raw_path, &path)?;
+        cx.check_write_boundary(rule_authorized, raw_path, &named)?;
         cx.before_change(&path)?;
-        replace_read(&path, &place, &now, &out, || cx.check_write_boundary(rule_authorized, raw_path, &path))?;
+        replace_read(&named, &path, &place, &now, &out, || cx.check_write_boundary(rule_authorized, raw_path, &named))?;
         cx.after_change(&path, &out);
         cx.note_written(&path, &out);
         Ok(if count == 1 {

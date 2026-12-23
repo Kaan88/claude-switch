@@ -1629,7 +1629,7 @@ impl Inner {
                 card.for_session = true;
                 card.native_scope = Some(NativeScope::WebSearch);
             }
-            "Write" | "Edit" if reason == Some("Writes outside the working folder.") => {
+            "Write" | "Edit" if reason.is_some_and(|why| why.starts_with("Writes outside the working folder")) => {
                 if let Some(folder) =
                     claude_switch_agent::rules::Rules::would_save_outside_folder(asking.cwd(), input, &rules.private)
                 {

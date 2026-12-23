@@ -2,7 +2,7 @@
 //! `.gitignore`.
 
 use grep_regex::RegexMatcherBuilder;
-use grep_searcher::sinks::UTF8;
+use grep_searcher::sinks::Bytes;
 use grep_searcher::{BinaryDetection, SearcherBuilder};
 use serde_json::{Value, json};
 
@@ -145,6 +145,7 @@ impl Grep {
             if approved { super::glob::walker_approved(cx, &root) } else { super::glob::walker_for(cx, &root) };
         let skip_dotenv = !approved && root.is_dir();
         let mut cut = false;
+        let mut damaged = false;
         for entry in walker.build() {
             if full(&entries, size) {
                 break;
@@ -177,10 +178,12 @@ impl Grep {
             let result = searcher.search_reader(
                 &matcher,
                 Reading { file, until, cut: &mut cut },
-                UTF8(|line_no, line| {
+                Bytes(|line_no, line| {
                     count += 1;
                     if mode == "content" {
-                        let line = line.trim_end_matches(['\n', '\r']);
+                        let text = String::from_utf8_lossy(line);
+                        damaged |= matches!(text, std::borrow::Cow::Owned(_));
+                        let line = text.trim_end_matches(['\n', '\r']);
                         lines.push(if numbers {
                             format!("{}:{line_no}:{line}", shown(path))
                         } else {
@@ -224,6 +227,12 @@ impl Grep {
         if limit.is_some_and(|l| entries.len() >= l) {
             out.push_str(&format!("\n[First {} entries shown (head_limit).]", entries.len()));
         }
-        whole(cap(out, MAX_OUTPUT))
+        let mut out = cap(out, MAX_OUTPUT);
+        if damaged {
+            out.push_str(
+                "\n[Some of these lines are not UTF-8 text: \u{FFFD} stands for a letter that is not shown right.]",
+            );
+        }
+        whole(out)
     }
 }

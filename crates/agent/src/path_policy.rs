@@ -351,7 +351,12 @@ pub fn is_dotenv_path(cwd: &Path, path: &Path) -> bool {
 /// Recognizes only `.env`, `.env.<name>`, and `<name>.env` filenames, excluding `.example`,
 /// `.sample`, and `.template` variants and code identifiers like `process.env.NODE_ENV`.
 pub fn is_dotenv_name(path: &Path) -> bool {
+    is_dotenv_name_on(cfg!(windows), path)
+}
+
+fn is_dotenv_name_on(windows: bool, path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    let name = if windows { windows_name(name) } else { name };
     let lower = name.to_ascii_lowercase();
     if lower.contains(' ') {
         return false;
@@ -413,6 +418,19 @@ pub fn match_protected_relative(rel: &Path) -> Option<&'static str> {
         i += 1;
     }
     None
+}
+
+/// [`match_protected_relative`] for `path` as it is spelled, with no link followed, inside one of
+/// `roots`: what a link named `.mcp.json` leads to is what the project's settings say.
+pub fn match_protected_spelling(roots: &[&Path], path: &Path) -> Option<&'static str> {
+    let path = normalize_lexical(path);
+    roots.iter().find_map(|root| match_protected_relative(&strip_prefix_platform(&path, &normalize_lexical(root))?))
+}
+
+/// The file a symbolic link leads to in the end, or would if it were there. `None`: `path` is none.
+pub fn link_target(path: &Path) -> Option<PathBuf> {
+    let link = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
+    link.then(|| resolve_path(Path::new(""), path))
 }
 
 /// Checks if `resolved` falls inside any `.git` pointer target (`gitdir` or `commondir`) of `cwd`.
@@ -897,6 +915,17 @@ fn is_valid_worktree_name(name: &OsStr) -> bool {
 }
 
 pub fn protected_name(name: &OsStr) -> Option<&'static str> {
+    protected_name_on(cfg!(windows), name)
+}
+
+/// The file that Windows opens for `name`: it drops dots and spaces at the end, and what follows a
+/// colon names a stream of the file.
+fn windows_name(name: &str) -> &str {
+    name.split(':').next().unwrap_or(name).trim_end_matches(['.', ' '])
+}
+
+fn protected_name_on(windows: bool, name: &OsStr) -> Option<&'static str> {
+    let name = name.to_str().filter(|_| windows).map_or(name, |name| OsStr::new(windows_name(name)));
     PROTECTED_NAMES.iter().copied().find(|entry| name.eq_ignore_ascii_case(entry))
 }
 
@@ -1301,4 +1330,51 @@ fn read_bounded_text(path: &Path) -> Option<String> {
     let mut buf = String::new();
     file.take(MAX_GIT_POINTER_BYTES).read_to_string(&mut buf).ok()?;
     Some(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Windows opens `.git` for `.git.`, `.git ` and `.git::$INDEX_ALLOCATION`. Before there is such a
+    /// file the system does not say so, and the name alone has to do.
+    #[test]
+    fn a_name_that_windows_reads_as_a_protected_one_is_protected() {
+        for (name, protected) in [
+            (".git.", ".git"),
+            (".git ", ".git"),
+            (".GIT. .", ".git"),
+            (".git::$INDEX_ALLOCATION", ".git"),
+            (".mcp.json.", ".mcp.json"),
+            (".mcp.json::$DATA", ".mcp.json"),
+            (".mcp.json:other", ".mcp.json"),
+            (".envrc ", ".envrc"),
+            (".vscode", ".vscode"),
+        ] {
+            assert_eq!(protected_name_on(true, OsStr::new(name)), Some(protected), "{name:?}");
+        }
+        for name in [".gitignore", ".git.x", " .git", "git.", "x:.git", ".", "..", " "] {
+            assert_eq!(protected_name_on(true, OsStr::new(name)), None, "{name:?}");
+        }
+        // Elsewhere these are names of their own.
+        for name in [".git.", ".git ", ".git:x"] {
+            assert_eq!(protected_name_on(false, OsStr::new(name)), None, "{name:?}");
+        }
+        for name in [".env.", ".env ", ".env::$DATA", ".env.local.", "prod.env ", ".env:x"] {
+            assert!(is_dotenv_name_on(true, Path::new(name)), "{name:?}");
+        }
+        for name in [".env.example.", ".env.example::$DATA", "a b.env", "env."] {
+            assert!(!is_dotenv_name_on(true, Path::new(name)), "{name:?}");
+        }
+        assert!(!is_dotenv_name_on(false, Path::new(".env ")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_protected_name_that_is_not_there_yet_is_seen_on_windows() {
+        for name in [".git./config", ".vscode /tasks.json", ".mcp.json::$DATA", "sub/.claude./settings.json"] {
+            assert!(match_protected_relative(Path::new(name)).is_some(), "{name}");
+        }
+        assert_eq!(match_protected_relative(Path::new(".claude/worktrees/a/src.rs")), None);
+    }
 }

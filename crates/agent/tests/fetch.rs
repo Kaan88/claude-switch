@@ -103,3 +103,25 @@ fn same_host_redirects_follow_but_cross_host_redirects_stop_and_ask_again() {
     );
     assert!(!target_hit.load(std::sync::atomic::Ordering::SeqCst), "must not contact the redirected host");
 }
+
+/// The same name on another port is another server, and `https` does not go back to `http`.
+#[test]
+fn a_redirect_to_another_port_is_not_followed() {
+    let other = serve(vec![("text/plain", "OTHER-SERVER")]);
+    let redirector = serve_raw(vec![format!(
+        "HTTP/1.1 302 Found\r\nLocation: {other}/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )]);
+    let reply = fetch(&format!("{redirector}/go")).unwrap();
+    assert!(!reply.contains("OTHER-SERVER") && reply.contains(&format!("{other}/x")), "{reply}");
+}
+
+#[test]
+fn a_page_that_is_cut_at_the_size_limit_says_so() {
+    // Mostly markup, so that the text itself is short.
+    let mut page = String::from("<html><body><p>start</p><!--");
+    page.push_str(&"x".repeat(5 * 1024 * 1024));
+    page.push_str("--><p>THE-END</p></body></html>");
+    let page: &'static str = page.leak();
+    let out = fetch(&serve(vec![("text/html", page)])).unwrap();
+    assert!(!out.contains("THE-END") && out.contains("5 MiB"), "{}", &out[out.len().saturating_sub(300)..]);
+}

@@ -547,3 +547,58 @@ fn a_saved_rule_runs_its_command_without_asking() {
     );
     assert_eq!(asks(&events), vec![("t2".to_owned(), "Bash".to_owned())]);
 }
+
+#[test]
+fn a_file_that_is_not_utf_8_is_not_replaced_from_what_read_showed() {
+    let t = Tree::new("write-1254");
+    let old = b"na\xfe\xfd ba\xf0\r\n";
+    let file = t.file("film.srt", old);
+    let cx = Context::new(t.0.clone());
+    Read.call(&cx, &input(json!({"file_path": "film.srt"}))).unwrap();
+    let write = input(json!({"file_path": "film.srt", "content": "na\u{fffd}\u{fffd} ba\u{fffd}\n"}));
+    let edit = input(json!({"file_path": "film.srt", "old_string": "na", "new_string": "ne"}));
+    for why in [Write.call(&cx, &write).unwrap_err(), Edit.call(&cx, &edit).unwrap_err()] {
+        assert!(why.contains("not UTF-8") && why.contains("onvert it") && why.contains("own encoding"), "{why}");
+    }
+    assert_eq!(std::fs::read(&file).unwrap(), old);
+    // Converted, it is a file like any other.
+    std::fs::write(&file, "naşı bağ\r\n").unwrap();
+    Read.call(&cx, &input(json!({"file_path": "film.srt"}))).unwrap();
+    Write.call(&cx, &input(json!({"file_path": "film.srt", "content": "başka\n"}))).unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), "başka\r\n".as_bytes());
+}
+
+/// An answer is for the file the link led to when the card came, not for another one it leads to by now.
+#[cfg(unix)]
+#[test]
+fn an_approved_write_through_a_link_holds_for_the_file_it_was_asked_for() {
+    use std::os::unix::fs::symlink;
+    let t = Tree::new("ask-link");
+    let (a, b) = (t.file("a.txt", "text\n"), t.file("b.txt", "text\n"));
+    let link = t.0.join("link.txt");
+    symlink(&a, &link).unwrap();
+    let read = |id, file: &str| Call(id, "Read", json!({"file_path": file}));
+    let edit = json!({"file_path": "link.txt", "old_string": "text", "new_string": "agent"});
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[read("r1", "a.txt"), read("r2", "b.txt")], Tokens::default()),
+        fake::anthropic_turn(&[], &[Call("e1", "Edit", edit.clone())], Tokens::default()),
+        fake::anthropic_turn(&[], &[Call("e2", "Edit", edit)], Tokens::default()),
+        fake::anthropic_turn(&["Changed."], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, &t.0);
+    s.send("change it");
+    settle(&s, &wake);
+    std::fs::remove_file(&link).unwrap();
+    symlink(&b, &link).unwrap();
+    s.answer("e1", Answer::Once);
+    let events = settle(&s, &wake);
+    let refused = |e: &Event| matches!(e, Event::ToolResult { output, is_error: true, .. } if output.contains("make the call again"));
+    assert!(events.iter().any(refused), "{events:?}");
+    let texts = || [&a, &b].map(|file| std::fs::read_to_string(file).unwrap());
+    assert_eq!(texts(), ["text\n", "text\n"]);
+    // Asked again, it is for the other file.
+    s.answer("e2", Answer::Once);
+    settle(&s, &wake);
+    assert_eq!(texts(), ["text\n", "agent\n"]);
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+}

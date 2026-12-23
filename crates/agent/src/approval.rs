@@ -133,7 +133,7 @@ impl Policy {
         let name = call.name.to_string();
         let reads = matches!(name.as_str(), "Read" | "Grep" | "Glob");
         // Binds the call to the server or search service the model was offered, before anything else.
-        let quiet = self.tools.bind_and_check_quiet(id, &name);
+        let quiet = self.tools.bind_and_check_quiet(id, &name, call.arguments.as_ref());
         let asks = ASKING.contains(&name.as_str()) || name.starts_with(crate::mcp::PREFIX);
         if !reads && !asks {
             return ApprovalDecision::Allow;
@@ -158,6 +158,7 @@ impl Policy {
             let (cwd, attended) = (self.cwd.clone(), self.unattended.is_none());
             let own = self.own.clone().filter(|_| attended);
             let (name, call, input) = (name.clone(), call.clone(), input.clone());
+            let (tools, call_id) = (self.tools.clone(), id.to_owned());
             crate::runtime::on_disk(move || {
                 let mut found = Found { own: None, allowed: true, reason: None, scope: None, remembered: false };
                 found.own = own.and_then(|cx| cx.refuses_own_folder(&name, call.arguments.as_ref()));
@@ -168,6 +169,9 @@ impl Policy {
                     found.reason = rules.ask_reason(&cwd, Shell::here(), &name, &input);
                     found.allowed = found.reason.is_none();
                     return found;
+                }
+                if matches!(name.as_str(), "Write" | "Edit") {
+                    tools.context().note_asked_target(&call_id, &input);
                 }
                 let command = name == bash::NAME;
                 let project_ready =

@@ -1530,12 +1530,14 @@ mod tests {
         }
     }
 
-    /// Write and Edit replace a link itself, never what it leads to.
+    /// Write and Edit change the file a link leads to, and Undo and Redo that same file. The link stays.
     #[test]
-    fn a_write_through_a_file_link_never_changes_its_target() {
-        for dangling in [false, true] {
+    fn a_write_through_a_file_link_changes_its_target() {
+        for (edit, dangling) in [(false, false), (true, false), (false, true)] {
             let dir = tempfile::tempdir().unwrap();
-            let (f, target) = (dir.path().join("f.txt"), dir.path().join("target.txt"));
+            let folder = dir.path().join("folder");
+            std::fs::create_dir(&folder).unwrap();
+            let (f, target) = (dir.path().join("f.txt"), folder.join("target.txt"));
             if !file_link(&f, &target) {
                 return;
             }
@@ -1544,14 +1546,43 @@ mod tests {
                 std::fs::write(&target, "text").unwrap();
                 cx.note_read(&f);
             }
-            let before = read(&target);
-            call(&cx, false, &f, "", "agent").unwrap();
-            assert_eq!((read(&f).as_deref(), read(&target)), (Some("agent"), before.clone()));
-            let staged = cx.undo.as_ref().unwrap().stage("A", &["A".into()], true).unwrap();
-            // A link that led nowhere was there, not "no file".
-            let (change, text) = if dangling { (FileChange::Kept, "agent") } else { (FileChange::Restored, "text") };
-            assert_eq!((staged.files[0].change, read(&f).as_deref()), (change, Some(text)));
-            assert_eq!(read(&target), before);
+            call(&cx, edit, &f, "text", "agent").unwrap();
+            assert!(is_link(&f), "edit: {edit}, dangling: {dangling}");
+            assert_eq!(read(&target).as_deref(), Some("agent"));
+            assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1, "nothing is left beside it");
+            // Known from the write, by either name.
+            call(&cx, true, &target, "agent", "agent 2").unwrap();
+            call(&cx, true, &f, "agent 2", "agent 3").unwrap();
+            let undo = cx.undo.as_ref().unwrap();
+            let staged = undo.stage("A", &["A".into()], true).unwrap();
+            let (change, text) =
+                if dangling { (FileChange::Removed, None) } else { (FileChange::Restored, Some("text")) };
+            assert_eq!(staged.files.iter().map(|f| f.change).collect::<Vec<_>>(), [change]);
+            assert_eq!((read(&target).as_deref(), is_link(&f)), (text, true));
+            assert!(undo.redo(true).unwrap().is_empty());
+            assert_eq!((read(&target).as_deref(), is_link(&f)), (Some("agent 3"), true));
+        }
+    }
+
+    #[test]
+    fn a_file_link_that_changes_while_a_tool_writes_is_not_followed() {
+        for edit in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (f, a, b) = (dir.path().join("f.txt"), dir.path().join("a.txt"), dir.path().join("b.txt"));
+            std::fs::write(&a, "text").unwrap();
+            std::fs::write(&b, "text").unwrap();
+            if !file_link(&f, &a) {
+                return;
+            }
+            let (at, to) = (f.clone(), b.clone());
+            let cx = tools_and(dir.path(), move || {
+                std::fs::remove_file(&at).unwrap();
+                assert!(file_link(&at, &to));
+            });
+            cx.note_read(&f);
+            let why = call(&cx, edit, &f, "text", "agent").unwrap_err();
+            assert!(why.contains("changed since it was read"), "{why}");
+            assert_eq!((read(&a).as_deref(), read(&b).as_deref()), (Some("text"), Some("text")), "edit: {edit}");
         }
     }
 
