@@ -209,8 +209,15 @@ impl Read {
     pub(crate) fn save_test_key(st: &mut AppState, name: &str, key: &str) {
         st.native_page.typed_keys.insert(name.to_owned(), key.to_owned());
         save_key(st, name);
-        key_jobs::finish(st);
-        assert!(!st.native_page.credentials.changing(name));
+        // As the open window does, for as long as it takes: other tests and other processes take
+        // their turns at the user's one key store. The limit only ends a save that hangs.
+        let deadline = Instant::now() + Duration::from_secs(300);
+        while st.native_page.credentials.changing(name) {
+            assert!(Instant::now() < deadline, "the key save did not end");
+            if !key_jobs::take(st) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
     }
 
     pub(crate) fn key_is_changing(&self, name: &str) -> bool {

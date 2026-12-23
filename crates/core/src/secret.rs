@@ -5,6 +5,7 @@
 
 use std::io;
 
+mod entry;
 mod native;
 pub use native::{
     bind_endpoints, finish_removals, queue_remove, read_at, read_unbound, removal_pending, remove_queued, save_at,
@@ -21,22 +22,18 @@ pub fn save(roots: &crate::Roots, endpoint: &str, key: &str) -> io::Result<()> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "The key is empty or has a line break."));
     }
     let _writing = writing(roots);
-    imp::save(roots, &target(endpoint), key)
+    entry::save(roots, &target(endpoint), key)
 }
 
 /// The saved key, or `None` when there is none.
 pub fn read(roots: &crate::Roots, endpoint: &str) -> io::Result<Option<String>> {
-    #[cfg(any(test, feature = "test-support"))]
-    if let Some(value) = testing::READS.lock().unwrap().get(endpoint) {
-        return value.clone().map(Some).ok_or_else(|| io::Error::other("Fixture read failed"));
-    }
-    imp::read(roots, &target(endpoint))
+    entry::read(roots, &target(endpoint))
 }
 
 /// Removes the saved key; nothing to remove is not an error.
 pub fn remove(roots: &crate::Roots, endpoint: &str) -> io::Result<()> {
     let _writing = writing(roots);
-    imp::remove(roots, &target(endpoint))
+    entry::remove(roots, &target(endpoint))
 }
 
 /// The most bytes kept in one entry: Windows takes at most 2560 in a credential.
@@ -47,9 +44,9 @@ const MAX_PIECES: usize = 16;
 static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// One change to the store at a time, in this process and among all of the user's: on Linux each
-/// change rewrites the whole file, a long value is several entries, and while two processes
-/// change Credential Manager at once, it shows everyone an older state for up to about a tenth of a
-/// second (measured on Windows 11), in which a saved key is missing or is the one before.
+/// change rewrites the whole file, a long value is several entries, and a write to Credential
+/// Manager beside another can be lost. Taking turns does not keep it from showing an older state
+/// for a moment: `entry` sees to that.
 struct Writing {
     _across: Option<across::Held>,
     _here: std::sync::MutexGuard<'static, ()>,
@@ -157,9 +154,9 @@ pub fn save_long(roots: &crate::Roots, name: &str, value: &str) -> io::Result<()
         _ => 1,
     };
     for (i, p) in pieces.iter().enumerate() {
-        imp::save(roots, &piece(name, Some(new_gen), i), std::str::from_utf8(p).unwrap_or_default())?;
+        entry::save(roots, &piece(name, Some(new_gen), i), std::str::from_utf8(p).unwrap_or_default())?;
     }
-    imp::save(roots, &count(name), &format!("{}@{new_gen}", pieces.len()))?;
+    entry::save(roots, &count(name), &format!("{}@{new_gen}", pieces.len()))?;
     // The old generation is no longer read; removing it is tidying, so a failure is not an error.
     let mut old: Vec<String> = (0..old_n).rev().map(|i| piece(name, old_gen, i)).collect();
     old.extend(left_over(roots, name, Some(new_gen), pieces.len()).unwrap_or_default());
@@ -172,7 +169,7 @@ pub fn save_long(roots: &crate::Roots, name: &str, value: &str) -> io::Result<()
 fn left_over(roots: &crate::Roots, name: &str, generation: Option<u8>, from: usize) -> io::Result<Vec<String>> {
     let mut found = Vec::new();
     for target in (from..MAX_PIECES).map(|i| piece(name, generation, i)) {
-        if imp::read(roots, &target)?.is_none() {
+        if entry::read(roots, &target)?.is_none() {
             break;
         }
         found.push(target);
@@ -183,7 +180,7 @@ fn left_over(roots: &crate::Roots, name: &str, generation: Option<u8>, from: usi
 
 /// How many pieces the current value has, and their generation.
 fn read_count(roots: &crate::Roots, name: &str) -> io::Result<(usize, Option<u8>)> {
-    let Some(text) = imp::read(roots, &count(name))? else { return Ok((0, None)) };
+    let Some(text) = entry::read(roots, &count(name))? else { return Ok((0, None)) };
     let text = text.trim();
     let (n, generation) = match text.split_once('@') {
         Some((n, g)) => (n, g.parse::<u8>().ok().filter(|g| *g <= 1)),
@@ -200,7 +197,7 @@ pub fn read_long(roots: &crate::Roots, name: &str) -> io::Result<Option<String>>
     }
     let mut out = String::new();
     for i in 0..n {
-        match imp::read(roots, &piece(name, generation, i))? {
+        match entry::read(roots, &piece(name, generation, i))? {
             Some(p) => out.push_str(&p),
             None => return Ok(None),
         }
@@ -445,6 +442,8 @@ pub mod testing {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use super::entry::fixture;
+
     /// The keys a test saves, under names of this guard's own.
     pub struct Keys {
         roots: crate::Roots,
@@ -452,9 +451,15 @@ pub mod testing {
         made: Mutex<BTreeSet<String>>,
     }
 
-    // Scoped to the guard's unique target, including reads by Settings workers.
-    pub(super) static READS: Mutex<std::collections::BTreeMap<String, Option<String>>> =
-        Mutex::new(std::collections::BTreeMap::new());
+    /// The store reads an entry wrongly for as long as this is kept ([`Keys::unreliable_reads`]).
+    #[must_use]
+    pub struct Unreliable(String);
+
+    impl Drop for Unreliable {
+        fn drop(&mut self) {
+            fixture::end(&self.0);
+        }
+    }
 
     static MADE: AtomicU64 = AtomicU64::new(0);
 
@@ -475,13 +480,13 @@ pub mod testing {
             name
         }
 
-        /// Keep returning the current record or a read error while a replacement is written.
-        pub fn during_unreliable_reads(&self, short: &str, stale: bool, save: impl FnOnce()) {
-            let name = self.endpoint(short);
-            let value = stale.then(|| self.read(short).unwrap().unwrap());
-            READS.lock().unwrap().insert(name.clone(), value);
-            save();
-            READS.lock().unwrap().remove(&name);
+        /// `stale`: the store goes on showing the present record for a moment after another was
+        /// saved, as Credential Manager does. Else every read of it fails. Holds for this guard's
+        /// name alone, also for reads by other threads.
+        pub fn unreliable_reads(&self, short: &str, stale: bool) -> Unreliable {
+            let target = super::target(&self.endpoint(short));
+            fixture::begin(&target, stale.then(|| self.read(short).unwrap().unwrap()));
+            Unreliable(target)
         }
 
         pub fn save_at(&self, short: &str, origin: Option<&str>, key: &str) -> io::Result<()> {
@@ -521,7 +526,6 @@ pub mod testing {
         fn drop(&mut self) {
             let made = std::mem::take(&mut *self.made.lock().unwrap_or_else(|e| e.into_inner()));
             for name in made {
-                READS.lock().unwrap().remove(&name);
                 // Whether or not a removal of it waited: the entry is gone.
                 let _ = super::queue_remove(&self.roots, &name);
                 let _ = super::remove_queued(&self.roots, &name);
@@ -669,7 +673,7 @@ mod tests {
         // another can be lost in Credential Manager.
         let plant = |target: &str, value: &str| {
             let _writing = super::writing(&roots);
-            super::imp::save(&roots, target, value).unwrap();
+            super::entry::save(&roots, target, value).unwrap();
         };
         let long: String = (0..5000).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
         super::save_long(&roots, &name, &long).unwrap();
@@ -678,7 +682,7 @@ mod tests {
         assert_eq!(super::read_long(&roots, &name).unwrap().as_deref(), Some("short"));
         for g in [None, Some(0), Some(1)] {
             for i in 1..4 {
-                assert_eq!(super::imp::read(&roots, &super::piece(&name, g, i)).unwrap(), None, "the old pieces go");
+                assert_eq!(super::entry::read(&roots, &super::piece(&name, g, i)).unwrap(), None, "the old pieces go");
             }
         }
         // A value kept before generations is still read, and replaced by a generation.
@@ -688,13 +692,13 @@ mod tests {
         assert_eq!(super::read_long(&roots, &name).unwrap().as_deref(), Some("legacy"));
         super::save_long(&roots, &name, "new").unwrap();
         assert_eq!(super::read_long(&roots, &name).unwrap().as_deref(), Some("new"));
-        assert_eq!(super::imp::read(&roots, &super::piece(&name, None, 0)).unwrap(), None);
+        assert_eq!(super::entry::read(&roots, &super::piece(&name, None, 0)).unwrap(), None);
         // A save that stopped after its pieces but before the count leaves the old value whole.
         plant(&super::piece(&name, Some(0), 0), "half");
         assert_eq!(super::read_long(&roots, &name).unwrap().as_deref(), Some("new"));
         super::remove_long(&roots, &name).unwrap();
         assert_eq!(super::read_long(&roots, &name).unwrap(), None);
-        assert_eq!(super::imp::read(&roots, &super::piece(&name, Some(0), 0)).unwrap(), None);
+        assert_eq!(super::entry::read(&roots, &super::piece(&name, Some(0), 0)).unwrap(), None);
         assert!(super::save_long(&roots, &name, "é").is_err());
         // A removal that stopped after the count and the last piece is finished by the next one.
         for _ in 0..2 {
@@ -707,7 +711,7 @@ mod tests {
             }
             super::remove_long(&roots, &name).unwrap();
             for i in 0..n {
-                assert_eq!(super::imp::read(&roots, &super::piece(&name, g, i)).unwrap(), None, "piece {i}");
+                assert_eq!(super::entry::read(&roots, &super::piece(&name, g, i)).unwrap(), None, "piece {i}");
             }
             // The next save is of the other generation.
             plant(&super::count(&name), "0@1");

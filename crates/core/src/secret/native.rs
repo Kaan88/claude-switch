@@ -147,10 +147,10 @@ pub(super) fn remove_entries(roots: &Roots, targets: &[String]) -> io::Result<()
         return Ok(());
     }
     remove_for_good(
-        || targets.iter().try_for_each(|target| super::imp::remove(roots, target)),
+        || targets.iter().try_for_each(|target| super::entry::remove(roots, target)),
         || {
             for target in targets {
-                if super::imp::read(roots, target)?.is_some() {
+                if super::entry::shown(roots, target)?.is_some() {
                     return Ok(true);
                 }
             }
@@ -163,7 +163,12 @@ pub(super) fn remove_entries(roots: &Roots, targets: &[String]) -> io::Result<()
 fn remove_pending(roots: &Roots, path: &Path, name: &str) -> io::Result<()> {
     if pending(path)?.contains(name) {
         // While its removal is pending the key is not used, so one that comes back does no harm.
-        remove_for_good(|| super::remove(roots, name), || Ok(super::read(roots, name)?.is_some()), STAYS_AWAY)?;
+        let target = super::target(name);
+        remove_for_good(
+            || super::remove(roots, name),
+            || Ok(super::entry::shown(roots, &target)?.is_some()),
+            STAYS_AWAY,
+        )?;
         let _held = in_turn(path)?;
         let mut names = pending(path)?;
         names.remove(name);

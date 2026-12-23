@@ -721,6 +721,7 @@ impl AppState {
 /// What stopped the exit's saves: the close does not go on.
 pub(crate) enum ExitStop {
     NativeHistory(String),
+    Key(String),
     Handover(String),
     Window(claude_switch_core::Refusal),
     Tabs(claude_switch_core::Refusal),
@@ -837,19 +838,21 @@ impl AppState {
     fn finish_exit(&mut self, cx: &mut Cx<'_, Msg>) {
         // Saves still under way on the writer thread land first, in their order.
         self.drain_config();
-        crate::dialogs::finish_key_jobs(self);
+        let keys = crate::dialogs::finish_key_jobs(self).map_err(ExitStop::Key);
         self.drain_marks();
         self.drain_config();
         if self.marks_flush_at.is_some() {
             self.save_marks();
         }
         self.capture_window(cx);
-        if let Err(stop) = self.exit_saves() {
+        if let Err(stop) = keys.and_then(|()| self.exit_saves()) {
             self.quit = false;
             self.park_cancelled_codex_reviews(cx.now());
             let restarting = std::mem::take(&mut self.switch_update.restarting);
             match stop {
-                ExitStop::NativeHistory(error) => self.error("The window was not closed", error),
+                ExitStop::NativeHistory(error) | ExitStop::Key(error) => {
+                    self.error("The window was not closed", error);
+                }
                 ExitStop::Handover(error) => self.error("Could not keep the automatic handover", error),
                 ExitStop::Window(error) | ExitStop::Tabs(error) if restarting => {
                     self.error("Could not save before restarting", error.to_string());
