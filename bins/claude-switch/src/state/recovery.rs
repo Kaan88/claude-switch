@@ -125,6 +125,17 @@ impl AppState {
         self.config_baseline.native_agent.endpoints.iter().any(|e| e.secret() == name)
     }
 
+    /// The settings as last read from the file or saved to it.
+    pub(crate) fn saved_config(&self) -> &Config {
+        &self.config_baseline
+    }
+
+    /// Settings › Remote as another window saved it.
+    pub(crate) fn adopt_saved_remote(&mut self, saved: claude_switch_core::config::Remote) {
+        self.config.remote = saved.clone();
+        self.config_baseline.remote = saved;
+    }
+
     /// Waits for a save of the settings still under way and applies it (the exit).
     pub fn drain_config(&mut self) {
         // A change made while one ran is saved after it: wait for that one too.
@@ -136,6 +147,7 @@ impl AppState {
 
     fn config_applied(&mut self, sent: &Config, done: Option<ConfigResult>) {
         let showed_history = self.config.show_opencode_sessions;
+        let remote = self.config.remote.clone();
         let endpoints = self.config.native_agent.endpoints.clone();
         let done = match done {
             Some(done) => done,
@@ -214,6 +226,12 @@ impl AppState {
         // A save can bring in another window's endpoints: the native tabs' waits are judged again.
         crate::dialogs::refresh_native_endpoint_rows(self, &endpoints);
         self.native_endpoints_changed(&endpoints);
+        if self.config_damaged {
+            self.configure_remote();
+        } else if self.config.remote != remote {
+            self.remote_adopted(&remote, Instant::now());
+            crate::dialogs::refresh_remote_rows(self);
+        }
         if self.config_job.is_none() {
             self.apply_pending_native_model_refreshes();
         }
@@ -234,6 +252,7 @@ impl AppState {
                 self.config = config;
                 self.cc_follow_base();
                 self.config_damaged = false;
+                self.configure_remote();
                 self.disable_usage();
                 self.info = None;
                 self.retheme();
@@ -296,8 +315,10 @@ fn ui_settings_publish_bridge_only_after_commit_and_after_reset() {
     std::fs::write(roots.config_file(), b"invalid").unwrap();
     app.save_config();
     assert!(app.config_damaged);
+    assert_eq!(app.remote.deadline(), None);
     app.reset_settings(Instant::now());
     assert!(!app.config_damaged);
+    assert!(app.remote.deadline().is_some(), "another window's Remote is looked for again");
     assert_eq!(bridge(), before);
 }
 

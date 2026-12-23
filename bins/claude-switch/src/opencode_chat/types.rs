@@ -1021,6 +1021,10 @@ impl SendTarget {
 /// The window's end of a chat. Nothing here blocks; dropping it detaches the tab and leaves the
 /// session running in OpenCode.
 pub trait Port: Send {
+    fn remote_parent(&self) -> Option<crate::remote::Parent> {
+        None
+    }
+
     /// Where a message sent now goes in a native tab: to the model picked and not changed to yet
     /// (`pending`), else to the one the tab is on.
     fn native_target(&self, _pending: bool) -> Option<SendTarget> {

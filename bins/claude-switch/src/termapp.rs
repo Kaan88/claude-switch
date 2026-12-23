@@ -522,6 +522,7 @@ impl AppState {
         self.see_shown();
         self.rebuild_view();
         self.sync_duplicates_dialog();
+        self.publish_remote();
     }
 
     /// The window is asked to close: true when it can at once; otherwise the question is open.

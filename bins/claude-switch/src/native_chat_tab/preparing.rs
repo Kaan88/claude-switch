@@ -91,6 +91,13 @@ impl Preparing {
 }
 
 impl Port for Preparing {
+    fn remote_parent(&self) -> Option<crate::remote::Parent> {
+        match &*self.state.lock().unwrap() {
+            State::Ready(port) => port.remote_parent(),
+            _ => None,
+        }
+    }
+
     fn native_target(&self, pending: bool) -> Option<SendTarget> {
         self.meter.target(pending)
     }

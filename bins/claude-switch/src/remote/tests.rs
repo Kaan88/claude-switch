@@ -1,0 +1,451 @@
+use std::net::Ipv4Addr;
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+use serde_json::{Value, json};
+
+use super::auth::{Access, unix_now};
+use super::*;
+
+const JWK_A: &[u8] = include_bytes!("fixtures/key-a.json");
+const JWK_B: &[u8] = include_bytes!("fixtures/key-b.json");
+const KEY_A: &str = include_str!("fixtures/key-a.test-private");
+const KEY_B: &str = include_str!("fixtures/key-b.test-private");
+
+fn settings(port: u16) -> Remote {
+    Remote {
+        port: port.to_string(),
+        hostname: "switch.example.test".into(),
+        team_domain: "team.cloudflareaccess.com".into(),
+        audience: "switch-app".into(),
+        emails: "Me@Example.test".into(),
+        ..Remote::default()
+    }
+}
+
+fn claims(endpoint: &Endpoint, exp: u64) -> Value {
+    json!({
+        "iss": endpoint.issuer, "aud": [endpoint.audience], "exp": exp, "nbf": unix_now() - 1,
+        "email": "me@example.test",
+    })
+}
+
+fn token(kid: &str, key: &str, claims: &Value) -> String {
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = Some(kid.into());
+    let key = STANDARD.decode(key.trim()).unwrap();
+    encode(&header, claims, &EncodingKey::from_rsa_der(&key)).unwrap()
+}
+
+#[test]
+fn default_is_off_and_never_binds_and_errors_leave_the_port_available() {
+    let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let mut service = Service::default();
+    let mut settings = settings(port);
+    assert!(!settings.enabled);
+    assert_eq!(Remote::default().port, "47615");
+    service.configure(&settings, true);
+    assert!(service.server.is_none());
+    let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+    settings.enabled = true;
+    service.configure(&settings, true);
+    assert!(service.error.is_some());
+    assert!(service.server.is_none());
+    drop(probe);
+    service.stop();
+    service.configure(&settings, true);
+    assert!(service.server.is_some());
+    assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err());
+    settings.enabled = false;
+    service.configure(&settings, true);
+    assert!(freed(port));
+
+    settings.enabled = true;
+    for port in ["0", "65536", "nope"] {
+        settings.port = port.into();
+        service.configure(&settings, true);
+        assert!(service.error.is_some());
+        assert!(service.server.is_none());
+    }
+}
+
+#[test]
+fn without_a_clear_list_of_readers_nothing_listens() {
+    for emails in ["", " , ;", "me", "@example.test", "me@", "me@example", "a@b@example.test", "me@example.test, you"] {
+        let mut settings = settings(47615);
+        settings.emails = emails.into();
+        assert!(Endpoint::read(&settings).unwrap_err().contains("email"), "{emails:?}");
+        settings.enabled = true;
+        let mut service = Service::default();
+        service.configure(&settings, true);
+        assert!(service.server.is_none() && service.error.is_some(), "{emails:?}");
+    }
+    let mut settings = settings(47615);
+    settings.emails = " me@example.test,you@example.test;third@example.test ".into();
+    assert_eq!(
+        Endpoint::read(&settings).unwrap().readers,
+        ["me@example.test", "you@example.test", "third@example.test"]
+    );
+}
+
+/// The Access policy lets these people in, with a token Cloudflare signed for this application.
+#[tokio::test]
+async fn only_the_named_addresses_may_read() {
+    let mut settings = settings(47615);
+    settings.emails = "Me@Example.test, second@example.test".into();
+    let endpoint = Endpoint::read(&settings).unwrap();
+    let access = Access::fixture(&endpoint, &[JWK_A]);
+    let exp = unix_now() + 120;
+    let with = |email: Value| {
+        let mut claims = claims(&endpoint, exp);
+        claims["email"] = email;
+        token("key-a", KEY_A, &claims)
+    };
+    for email in ["me@example.test", "ME@EXAMPLE.TEST", "second@example.test"] {
+        assert_eq!(access.check(&with(json!(email))).await, Ok(exp), "{email}");
+    }
+    for email in [
+        json!("other@example.test"),
+        json!("me@example.test.evil.test"),
+        json!("me@example.test, second@example.test"),
+        json!(" me@example.test"),
+        json!(""),
+        Value::Null,
+        json!(["me@example.test"]),
+        json!({"email": "me@example.test"}),
+    ] {
+        assert!(access.check(&with(email.clone())).await == Err(auth::Denied::Refused), "{email}");
+    }
+    // A service token names a client instead of a person.
+    let mut service = claims(&endpoint, exp);
+    service.as_object_mut().unwrap().remove("email");
+    service["common_name"] = json!("me@example.test");
+    assert!(access.check(&token("key-a", KEY_A, &service)).await == Err(auth::Denied::Refused));
+}
+
+#[tokio::test]
+async fn verifies_access_assertions_and_rotates_keys() {
+    let endpoint = Endpoint::read(&settings(47615)).unwrap();
+    let access = Access::fixture(&endpoint, &[JWK_A, JWK_B]);
+    let now = unix_now();
+    let good = claims(&endpoint, now + 120);
+    assert_eq!(access.check(&token("key-a", KEY_A, &good)).await, Ok(now + 120));
+    assert!(access.check(&token("key-a", KEY_B, &good)).await == Err(auth::Denied::Refused));
+    for (field, value) in [
+        ("iss", json!("https://other.cloudflareaccess.com")),
+        ("iss", json!([endpoint.issuer])),
+        ("aud", json!(["another-app"])),
+        ("exp", json!(now - 20)),
+        ("exp", json!(now)),
+        ("nbf", json!(now + 120)),
+        ("nbf", Value::Null),
+    ] {
+        let mut invalid = good.clone();
+        invalid[field] = value;
+        assert!(access.check(&token("key-a", KEY_A, &invalid)).await == Err(auth::Denied::Refused), "{field}");
+    }
+    // Signed in a moment ago, on a PC whose clock runs behind Cloudflare's.
+    let mut early = good.clone();
+    early["nbf"] = json!(now + 30);
+    assert_eq!(access.check(&token("key-a", KEY_A, &early)).await, Ok(now + 120));
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let none = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","kid":"key-a"}"#);
+    let body = URL_SAFE_NO_PAD.encode(good.to_string());
+    assert!(access.check(&format!("{none}.{body}.")).await == Err(auth::Denied::Refused));
+    let mut header = Header::new(Algorithm::HS256);
+    header.kid = Some("key-a".into());
+    let hs256 = encode(&header, &good, &EncodingKey::from_secret(b"synthetic test-only HS256 key").unwrap()).unwrap();
+    assert!(access.check(&hs256).await == Err(auth::Denied::Refused));
+    access.allow_refresh().await;
+    assert_eq!(access.check(&token("key-b", KEY_B, &good)).await, Ok(now + 120));
+    assert!(access.check(&token("key-a", KEY_A, &good)).await == Err(auth::Denied::Refused));
+}
+
+/// Nobody can say whose token it is while Cloudflare's keys cannot be fetched. The page would
+/// take a refusal for an ended sign-in and clear the chat.
+#[tokio::test]
+async fn missing_keys_are_a_passing_fault_and_still_let_nobody_in() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let endpoint = Endpoint::read(&settings(addr.port())).unwrap();
+    let (stop, shutdown) = oneshot::channel();
+    let input = Arc::new(ArrayQueue::new(1));
+    let access = Access::fixture(&endpoint, &[]);
+    let task =
+        tokio::spawn(http::serve(listener, endpoint.host.clone(), access, "test-server".into(), input, shutdown));
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let get = |bearer: String| {
+        client
+            .get(format!("http://{addr}/tabs"))
+            .header("Host", &endpoint.host)
+            .header("Cf-Access-Jwt-Assertion", bearer)
+            .send()
+    };
+    let bearer = token("key-a", KEY_A, &claims(&endpoint, unix_now() + 60));
+    // The second request comes before the keys are asked for again.
+    for _ in 0..2 {
+        let response = get(bearer.clone()).await.unwrap();
+        assert_eq!(response.status(), 503);
+        assert!(response.bytes().await.unwrap().is_empty());
+    }
+    assert_eq!(get("nonsense".into()).await.unwrap().status(), 403);
+    drop(stop);
+    task.await.unwrap();
+}
+
+/// Whether the port can be taken again. Something else in this test run can hold it for a moment, such
+/// as a program that is just being started; a server that kept it would hold it for good.
+fn freed(port: u16) -> bool {
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+#[tokio::test]
+async fn protects_http_routes_and_tears_down_the_stream_and_listener() {
+    use std::time::Duration;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    assert_eq!(addr.ip(), Ipv4Addr::LOCALHOST);
+    let endpoint = Endpoint::read(&settings(addr.port())).unwrap();
+    let access = Access::fixture(&endpoint, &[JWK_A]);
+    let (stop, shutdown) = oneshot::channel();
+    let task = tokio::spawn(http::serve(
+        listener,
+        endpoint.host.clone(),
+        access,
+        "test-server".into(),
+        Arc::new(ArrayQueue::new(1)),
+        shutdown,
+    ));
+    let bearer = token("key-a", KEY_A, &claims(&endpoint, unix_now() + 60));
+    let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(8)).build().unwrap();
+    for path in ["/", "/style.css", "/app.js", "/tabs", "/tabs/1", "/events", "/unknown"] {
+        let response = client.get(format!("http://{addr}{path}")).header("Host", &endpoint.host).send().await.unwrap();
+        assert_eq!(response.status(), 403, "{path}");
+        assert!(response.text().await.unwrap().starts_with("This sign-in cannot read this page."));
+    }
+    let response =
+        client.get(format!("http://{addr}/")).header("Cf-Access-Jwt-Assertion", &bearer).send().await.unwrap();
+    assert_eq!(response.status(), 403);
+    let response = client
+        .post(format!("http://{addr}/tabs"))
+        .header("Host", &endpoint.host)
+        .header("Cf-Access-Jwt-Assertion", &bearer)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 405);
+    assert_eq!(response.headers()["allow"], "GET");
+    let response = client
+        .get(format!("http://{addr}/"))
+        .header("Host", &endpoint.host)
+        .header("Cf-Access-Jwt-Assertion", &bearer)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(response.headers()["content-security-policy"].to_str().unwrap().contains("default-src 'none'"));
+    assert!(response.text().await.unwrap().contains("Claude Switch"));
+
+    let expires = unix_now() + 3;
+    let bearer = token("key-a", KEY_A, &claims(&endpoint, expires));
+    let mut stream = client
+        .get(format!("http://{addr}/events"))
+        .header("Host", &endpoint.host)
+        .header("Cf-Access-Jwt-Assertion", &bearer)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stream.status(), 200);
+    assert!(stream.chunk().await.unwrap().is_some());
+    assert!(stream.chunk().await.unwrap().is_none());
+    assert!(unix_now() >= expires);
+    drop(stop);
+    task.await.unwrap();
+    assert!(freed(addr.port()));
+}
+
+#[test]
+fn slow_and_restarted_readers_resync_replayable_readers_catch_up() {
+    let mut events = events::Events::new("new".into());
+    for _ in 0..32 {
+        events.changed();
+    }
+    let stale = events.cursor("new:1");
+    let (number, event) = events.next(stale).unwrap();
+    assert_eq!(number, 32);
+    assert!(event.contains("event: snapshot"));
+    assert!(events.next(events.cursor("old:32")).unwrap().1.contains("event: snapshot"));
+    assert!(events.next(Some(99)).unwrap().1.contains("event: snapshot"));
+    assert!(events.next(Some(32)).is_none());
+    let (number, event) = events.next(Some(30)).unwrap();
+    assert_eq!(number, 31);
+    assert!(event.contains("event: update"));
+}
+
+#[test]
+fn closing_the_other_tabs_takes_their_chats_off_the_phone() {
+    use crate::{source::Source, tabs::NewTab, term::Term};
+
+    let mut app = AppState::new(Source::Demo, Some(false), Default::default());
+    let mut open = |session: &str| {
+        let tab = NewTab { label: "native".into(), color: [0; 3], session: None, account: None };
+        let id = app.tabs.open(tab, Term::empty((8, 4)));
+        app.tabs.get_mut(id).unwrap().native = Some(crate::native_chat_tab::NativeTab {
+            scheduled: None,
+            session: session.into(),
+            endpoint: "Gateway".into(),
+            model: "model".into(),
+            mode: crate::native_chat_tab::NativeMode::Ask,
+            effort: None,
+            network: false,
+        });
+        id
+    };
+    let (keep, other) = (open("ses_keep"), open("ses_other"));
+    let input = Arc::new(ArrayQueue::new(1));
+    app.remote.server = Some(Server { input: Arc::clone(&input), shutdown: None, thread: None });
+    let sent = || input.pop().map(|tabs| tabs.iter().map(|tab| tab.id).collect::<Vec<_>>());
+    app.publish_remote();
+    assert_eq!(sent(), Some(vec![keep, other]));
+    app.drain_opencode_chats(Instant::now());
+    assert_eq!(sent(), None, "nothing changed");
+
+    // While a chat streams its copies keep a pace, and the last change still goes out.
+    let now = Instant::now();
+    app.publish_remote_soon(now);
+    assert!(sent().is_some());
+    app.publish_remote_soon(now + PUBLISH / 4);
+    app.publish_remote_soon(now + PUBLISH / 2);
+    assert_eq!((sent(), app.remote.deadline()), (None, Some(now + PUBLISH)));
+    app.remote_tick(now + PUBLISH);
+    assert!(sent().is_some() && app.remote.publish.is_none());
+
+    app.close_other_tabs(keep);
+    assert_eq!(sent(), Some(vec![keep]));
+}
+
+#[test]
+fn off_in_one_window_is_off_in_all_and_a_freed_port_is_taken() {
+    use claude_switch_core::{Roots, config};
+
+    let scratch = crate::testing::Scratch::new("cs-remote-windows");
+    let folder = scratch.to_path_buf();
+    let roots = Roots { home: folder.clone(), appdata: folder };
+    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
+    let mut config = config::load(&roots);
+    config.remote = Remote { enabled: true, ..settings(port) };
+    config::save(&roots, &config).unwrap();
+    let window = || {
+        let mut app = AppState::new(Source::Real(roots.clone()), None, Default::default());
+        app.configure_remote();
+        app
+    };
+    let mut now = Instant::now();
+    let mut after = |wait: Duration| {
+        now += wait;
+        now
+    };
+    let (mut first, mut second) = (window(), window());
+    assert!(first.remote.server.is_some() && first.remote.error.is_none());
+    assert!(second.remote.error.as_ref().unwrap().contains("in use"));
+    second.remote_tick(after(2 * CHECK));
+    assert!(second.remote.server.is_none(), "still in use");
+
+    // The first window closes: the second serves the phone.
+    first.remote.stop();
+    assert!(second.remote_tick(after(2 * CHECK)));
+    assert!(second.remote.server.is_some() && second.remote.error.is_none());
+
+    // Off in a window that does not serve ends it in the one that does.
+    let mut third = window();
+    third.config.remote.enabled = false;
+    third.save_config();
+    assert!(second.remote_tick(after(2 * CHECK)));
+    assert!(second.remote.server.is_none() && !second.config.remote.enabled);
+    assert!(freed(port));
+
+    // On again elsewhere: a window that had it off notices, and serves when nobody else does.
+    third.config.remote.enabled = true;
+    third.save_config();
+    assert!(!second.remote_tick(after(CHECK)), "looked for less often while it is off");
+    assert!(second.remote_tick(after(CHECK_OFF)));
+    assert!(second.remote.server.is_some() && second.config.remote.enabled);
+
+    // Half of a name typed in the other window is never used here.
+    let host = |app: &AppState| app.remote.requested.as_ref().unwrap().hostname.clone();
+    let before = host(&second);
+    for typed in ["n", "new.exam", "new.example.test"] {
+        third.config.remote.hostname = typed.into();
+        third.save_config();
+        second.remote_tick(after(CHECK));
+        assert_eq!((second.config.remote.hostname.as_str(), host(&second)), (typed, before.clone()));
+    }
+    second.remote_tick(after(CHECK));
+    assert_eq!(host(&second), "new.example.test");
+    assert!(second.remote.server.is_some());
+
+    // Nor when a save of something else here brings it in.
+    third.config.remote.hostname = "half".into();
+    third.save_config();
+    second.config.show_usage = !second.config.show_usage;
+    second.save_config();
+    second.drain_config();
+    assert_eq!((second.config.remote.hostname.as_str(), host(&second).as_str()), ("half", "new.example.test"));
+
+    // Nor when Remote is turned on before the texts are filled in.
+    third.config.remote.enabled = false;
+    third.save_config();
+    second.remote_tick(after(CHECK));
+    assert!(second.remote.server.is_none() && !second.config.remote.enabled);
+    third.config.remote.enabled = true;
+    third.config.remote.hostname = "whole.exam".into();
+    third.save_config();
+    second.remote_tick(after(CHECK_OFF));
+    assert!(second.remote.server.is_none() && second.config.remote.enabled);
+    third.config.remote.hostname = "whole.example.test".into();
+    third.save_config();
+    second.remote_tick(after(CHECK));
+    assert!(second.remote.server.is_none(), "it changed since the last read");
+    second.remote_tick(after(CHECK));
+    assert_eq!(host(&second), "whole.example.test");
+    assert!(second.remote.server.is_some());
+    second.remote.stop();
+
+    // A change made here while the file was read is not undone by it.
+    third.config.remote.enabled = true;
+    third.save_config();
+    third.configure_remote();
+    let read = crate::save_queue::submit(|| {}, move || Some(settings(port)));
+    third.remote.saved = Some((third.config.remote.clone(), read));
+    third.config.remote.emails = "second@example.test".into();
+    third.save_config();
+    assert!(!third.take_saved_remote(Instant::now()));
+    assert!(third.config.remote.enabled);
+    assert_eq!(third.config.remote.emails, "second@example.test");
+}
+
+/// They need Node. GitHub's machines have it; elsewhere a missing Node is said and is no failure.
+#[test]
+fn the_phone_page_passes_its_own_tests() {
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/src/remote/web/app.test.mjs");
+    match std::process::Command::new("node").args(["--test", file]).output() {
+        Ok(run) => assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stdout)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound && std::env::var_os("CI").is_none() => {
+            eprintln!("Node is not installed: the phone page was NOT tested.");
+        }
+        Err(error) => panic!("node: {error}"),
+    }
+}

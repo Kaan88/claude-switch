@@ -249,3 +249,19 @@ fn updating_search_applies_on_next_request_and_keeps_tool_list_identical_when_un
     assert!(!r4.contains("\"WebSearch\""), "{r4}");
     assert_eq!(r4, r0, "removing search restores the exact original tool list");
 }
+
+/// The key a search uses is kept out like the endpoint's: a provider's error may repeat it.
+#[test]
+fn a_session_hides_the_search_key() {
+    use claude_switch_agent::{Config, Format, Session};
+    let mut config = Config::new(Format::Anthropic, "http://127.0.0.1:9/v1", Secret::new("fixture-endpoint"), "model");
+    config.claude_home = None;
+    config.search = Some(SearchProvider {
+        name: "Brave".into(),
+        kind: SearchKind::Brave,
+        base_url: String::new(),
+        key: Some(Secret::new("fixture-search-key")),
+    });
+    let session = Session::open("search-key", config, Default::default(), std::sync::Arc::new(|| {})).unwrap();
+    assert!(!session.mask_text("Brave answered 401: bad fixture-search-key").contains("fixture-search-key"));
+}

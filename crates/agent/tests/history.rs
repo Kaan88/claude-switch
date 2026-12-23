@@ -534,6 +534,7 @@ fn a_picture_goes_to_the_model_and_round_trips_in_claude_codes_shape() {
     assert_eq!(json(&s.conversation()), json(&before));
     let shown = s.shown();
     assert_eq!(shown[0].pictures, vec![("image/png".to_owned(), "iVBORw0KGgo=".to_owned())]);
+    assert_eq!(s.shown_text()[0].pictures, vec![("image/png".to_owned(), String::new())]);
     // Switch's own reader sees the picture on the prompt.
     let reader = Reader::open(&file, 1 << 20).unwrap();
     let pictures = reader.items().find_map(|(_, i)| match &i.kind {

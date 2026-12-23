@@ -3,8 +3,9 @@
 
 use serde_json::{Value, json};
 
-use super::write::{check_read, write_atomic};
+use super::write::{check_read, read_now, replace_read};
 use super::{Context, Handler, Output, flag, shown, string};
+use crate::undo::{Place, There};
 
 pub struct Edit;
 
@@ -56,7 +57,9 @@ impl Edit {
             return Err(format!("File does not exist: {}", shown(&path)));
         }
         check_read(cx, &path)?;
-        let bytes = std::fs::read(&path).map_err(|e| format!("Cannot read {}: {e}", shown(&path)))?;
+        let place = Place::of(&path);
+        let now = read_now(cx, &path, &place)?;
+        let There::File(bytes) = &now else { return Err(format!("File does not exist: {}", shown(&path))) };
         let (bom, body) = match bytes.strip_prefix(b"\xEF\xBB\xBF") {
             Some(rest) => (true, rest),
             None => (false, &bytes[..]),
@@ -70,9 +73,9 @@ impl Edit {
         out.extend_from_slice(changed.as_bytes());
         cx.check_write_boundary(rule_authorized, raw_path, &path)?;
         cx.before_change(&path)?;
-        write_atomic(&path, &out)?;
-        cx.after_change(&path);
-        cx.note_read(&path);
+        replace_read(&path, &place, &now, &out, || cx.check_write_boundary(rule_authorized, raw_path, &path))?;
+        cx.after_change(&path, &out);
+        cx.note_written(&path, &out);
         Ok(if count == 1 {
             format!("Edited {}.", shown(&path))
         } else {

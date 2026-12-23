@@ -640,6 +640,7 @@ impl AppState {
         self.show_tab(keep);
         self.tabs.list.retain(|tab| tab.id == keep);
         self.rebuild_view();
+        self.publish_remote();
     }
 }
 

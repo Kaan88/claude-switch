@@ -307,6 +307,11 @@ pub trait ChatPane {
     }
     fn restore_anchor(&mut self, _anchor: &mut Option<crate::view::ChatAnchor>) {}
 
+    /// What the phone shows of this chat (`remote`).
+    fn remote_parent(&self) -> Option<crate::remote::Parent> {
+        None
+    }
+
     /// Latest server state after draining updates, including for background tabs.
     fn attention_status(&self) -> Option<&crate::opencode_chat::types::Status> {
         None
@@ -1365,6 +1370,7 @@ impl AppState {
         let mut shown_changed = false;
         let mut strip_changed = false;
         let mut save = false;
+        let mut publish = false;
         let mut advance = Vec::new();
         let mut pending_actions = Vec::new();
         for tab in &mut self.tabs.list {
@@ -1382,6 +1388,7 @@ impl AppState {
             }
             strip_changed |= d.strip;
             save |= d.save;
+            publish |= d.changed || d.strip || d.save || !d.actions.is_empty();
             if !d.actions.is_empty() {
                 pending_actions.push((tab.id, d.actions));
             }
@@ -1398,6 +1405,9 @@ impl AppState {
         }
         if save {
             self.autosave_soon(now);
+        }
+        if publish {
+            self.publish_remote_soon(now);
         }
         (shown_changed, strip_changed)
     }

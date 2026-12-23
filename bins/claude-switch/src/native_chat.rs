@@ -403,6 +403,10 @@ impl Meter {
     /// Takes the messages out of `switch_sends` that were sent for another target than the tab's
     /// now. They stay held; whether there were any.
     fn drop_other_sends(&self) -> bool {
+        // Asked on every drain, and the target holds a copy of the endpoint's model list.
+        if self.switch_sends.lock().unwrap().is_empty() {
+            return false;
+        }
         let now = self.target(true);
         let mut sends = self.switch_sends.lock().unwrap();
         let before = sends.len();
@@ -978,6 +982,16 @@ impl NativePort {
 }
 
 impl Port for NativePort {
+    fn remote_parent(&self) -> Option<crate::remote::Parent> {
+        let inner = self.inner.lock().unwrap();
+        let notices = inner.meter.notices.lock().unwrap();
+        Some(crate::remote::Parent::new(
+            &inner.session,
+            &inner.live,
+            notices.instructions.iter().flatten().chain(&notices.mcp).map(|notice| (notice.at, notice.text.as_str())),
+        ))
+    }
+
     fn native_target(&self, pending: bool) -> Option<SendTarget> {
         self.inner.lock().unwrap().meter.target(pending)
     }
@@ -3078,6 +3092,7 @@ impl Inner {
                 if files {
                     notice.push("Changes made by shell commands are not undone.".into());
                 }
+                notice.extend(self.session.undo_unsaved());
                 if !notice.is_empty() {
                     self.notice(&notice.join(" "));
                 }

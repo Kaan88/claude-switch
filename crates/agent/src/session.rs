@@ -1201,6 +1201,7 @@ impl Session {
                 }
             }
         }
+        let _ = self.inner.undo.save_again();
         Ok((state, taken))
     }
 
@@ -1314,6 +1315,10 @@ impl Session {
             Some(file) => file.shared(),
             None => Arc::new(std::sync::Mutex::new(crate::redact::Redactor::new(&config.api_key))),
         };
+        // A search provider's error may repeat it.
+        if let Some(key) = config.search.as_ref().and_then(|search| search.key.as_ref()) {
+            used.held().add(key);
+        }
         calls.credentials.join(&used);
         let silence = Silence::default();
         let events = Events {
@@ -1614,6 +1619,16 @@ impl Session {
         self.inner.undo.staged()
     }
 
+    /// What to tell the user when the end of the staged undo could not be saved.
+    pub fn undo_unsaved(&self) -> Option<String> {
+        self.inner.undo.unsaved().map(|why| {
+            format!(
+                "The end of the undo could not be saved ({why}). Switch tries again; if it closes before that works, \
+                 Redo does not bring back the files that the undo removed."
+            )
+        })
+    }
+
     pub fn undo_boundary(&self) -> Option<UndoBoundary> {
         self.staged().map(|staged| UndoBoundary { staged, version: self.version() })
     }
@@ -1711,15 +1726,28 @@ impl Session {
     /// The kept pieces that are still to show: those whose message is stored now, or whose
     /// anchor is gone, are taken out. With the notice that goes with them.
     pub fn unsaved(&self) -> (Vec<crate::unsaved::Unsaved>, Option<String>) {
+        self.read_unsaved(&mut self.inner.unsaved.lock().unwrap())
+    }
+
+    /// Read the visible pieces without removing obsolete entries from the desktop's buffer.
+    pub fn preview_unsaved(&self) -> (Vec<crate::unsaved::Unsaved>, Option<String>) {
+        let mut kept = self.inner.unsaved.lock().unwrap().clone();
+        self.read_unsaved(&mut kept)
+    }
+
+    pub fn staged_message_id(&self) -> Option<String> {
+        self.inner.undo.staged_message_id()
+    }
+
+    fn read_unsaved(&self, kept: &mut crate::unsaved::Kept) -> (Vec<crate::unsaved::Unsaved>, Option<String>) {
         let store = &self.inner.store;
-        let mut kept = self.inner.unsaved.lock().unwrap();
         let keys = self.inner.redactor();
         let mut pieces = kept.prune(&|id| store.holds(id)).to_vec();
         // Prune by the original id, but position a hidden message at the
         // preceding visible block, even after later turns have arrived.
         if !pieces.is_empty() {
             let history = store.snapshot();
-            let shown = crate::shown::shown(&history);
+            let shown = crate::shown::shown_with_pictures(&history, false);
             for piece in &mut pieces {
                 if let Some(at) = history.messages().iter().position(|m| m.id.as_ref() == Some(&piece.anchor))
                     && let Some(id) =
@@ -2104,6 +2132,10 @@ impl Session {
         }
         if self.has_active_children() {
             return Err("Wait for the subagents to finish.".into());
+        }
+        // The next session reads the staged undo from the disk.
+        if let Some(why) = self.undo_unsaved() {
+            return Err(why);
         }
         let (quiet, settling) = (*quiet, *settling);
         let shells = &self.inner.tools.context().shells;
@@ -2619,6 +2651,17 @@ impl Session {
         self.masked(text).into_owned()
     }
 
+    /// Mask a growing buffer, keeping a possible partial key out until more text arrives.
+    pub fn mask_stream_text(&self, text: &str) -> String {
+        self.redactor().stream_prefix(text)
+    }
+
+    /// Mask text that will not grow, such as what a stopped turn left. A long part of a key at
+    /// its end is kept out.
+    pub fn mask_ended_text(&self, text: &str) -> String {
+        self.redactor().ended_text(text)
+    }
+
     fn submit(&self, submission: Submission, confirmed: Option<&UndoBoundary>) -> Result<bool, ActionError> {
         self.submit_inner(submission, confirmed, false)
     }
@@ -3001,12 +3044,12 @@ impl Session {
     /// behind the turn come back as [`Event::Unsent`]. Work that runs then waits for the user's
     /// next saved message (`Shells::pause_running`); so does all automatic work (`Calls::stopped`).
     pub fn stop(&self) {
-        if self.inner.config.wake {
-            self.inner.tools.context().shells.pause_running();
-        }
+        let shells = &self.inner.tools.context().shells;
         self.inner.tools.clear_bound_calls();
-        let asking = {
+        let (asking, paused) = {
             let mut state = self.inner.state.lock().unwrap();
+            // Before the turn hears of Stop, and under the lock a new turn or a handover needs.
+            let paused = self.inner.config.wake.then(|| shells.pause_running());
             if state.running || state.writes_summary() {
                 state.settle();
             }
@@ -3028,7 +3071,7 @@ impl Session {
             if !unsent.is_empty() {
                 self.inner.events.queue(Event::Unsent(unsent));
             }
-            asking
+            (asking, paused)
         };
         // Stop children AFTER cancelling `state.cancel` and setting `calls.stopped` so a
         // racing `Subagents::start` cannot slip in between `stop_all()` and `cancel.cancel()`.
@@ -3042,6 +3085,10 @@ impl Session {
                 inner.close_asks().await;
                 inner.finish(End::Stopped, None);
             });
+        }
+        // Last: a slow disk may hold this up.
+        if let Some(paused) = paused {
+            shells.save_paused(&paused);
         }
     }
 
@@ -3187,6 +3234,14 @@ impl Session {
         self.inner.state.lock().unwrap().running
     }
 
+    /// Whether events wait for [`Self::drain`]. A turn's end is queued before the session looks at
+    /// rest, so what the window knows of a session at rest is current only once none wait.
+    pub fn has_events(&self) -> bool {
+        let mut q = self.inner.events.queue.lock().unwrap();
+        q.catch_up();
+        !q.events.is_empty()
+    }
+
     /// The events since the last call.
     pub fn drain(&self) -> Vec<Event> {
         self.drain_turns().into_iter().map(|p| p.0).collect()
@@ -3291,9 +3346,18 @@ impl Session {
 
     /// The conversation as the window shows it.
     pub fn shown(&self) -> Vec<crate::shown::Shown> {
+        self.shown_with_pictures(true)
+    }
+
+    /// The text of the displayed conversation. Its pictures are named, without copies of their data.
+    pub fn shown_text(&self) -> Vec<crate::shown::Shown> {
+        self.shown_with_pictures(false)
+    }
+
+    fn shown_with_pictures(&self, pictures: bool) -> Vec<crate::shown::Shown> {
         use crate::shown::ShownKind::*;
         let keys = self.inner.redactor();
-        let mut shown = crate::shown::shown(&self.conversation());
+        let mut shown = crate::shown::shown_with_pictures(&self.conversation(), pictures);
         for item in &mut shown {
             let mask = |t: &mut String| -> bool {
                 if let std::borrow::Cow::Owned(clean) = keys.text(t) {
@@ -3602,6 +3666,9 @@ impl Inner {
         drop(sealed);
         // Step 8: release the writer before a waiting reopen is woken.
         if let Some(file) = &self.file {
+            if file.writer_status().is_ok() {
+                self.undo.save_at_close();
+            }
             file.close_writer();
         }
     }

@@ -1042,6 +1042,9 @@ impl AppState {
                 || live.writing()
                 || !(live.meter.idle.load(Ordering::Relaxed) || live.meter.opened_for_switch.load(Ordering::Relaxed))
                 || !live.meter.session_at_rest()
+                // The new session is given the numbers the window knows: first what the last turn said.
+                || !live.meter.opened_for_switch.load(Ordering::Relaxed)
+                    && live.meter.session().is_some_and(|s| s.has_events())
                 || self.model_switch_blocked(*id, live)
             {
                 // If the pane or session became busy after the port deferred, release its
@@ -5465,6 +5468,11 @@ impl AppState {
             // `/compact` or the menu: at once, cold or not, since the user asked.
             if live.meter.compact.load(Ordering::Relaxed) {
                 compact.push((*id, None));
+                continue;
+            }
+            // A turn ended since the window last read the events: `tokens` and `full` are from
+            // before it. The wake that came with them checks again.
+            if live.meter.session().is_some_and(|s| s.has_events()) {
                 continue;
             }
             // An automatic summary would replace the failed turn before its retry.

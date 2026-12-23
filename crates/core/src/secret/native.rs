@@ -140,6 +140,26 @@ fn remove_for_good(
     Err(failed.unwrap_or_else(|| io::Error::other("The credential store still shows the removed key.")))
 }
 
+/// Removes the entries `targets` in their order, up to the first that fails, watched together: a
+/// long value is kept in several.
+pub(super) fn remove_entries(roots: &Roots, targets: &[String]) -> io::Result<()> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    remove_for_good(
+        || targets.iter().try_for_each(|target| super::imp::remove(roots, target)),
+        || {
+            for target in targets {
+                if super::imp::read(roots, target)?.is_some() {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        },
+        STAYS_AWAY,
+    )
+}
+
 fn remove_pending(roots: &Roots, path: &Path, name: &str) -> io::Result<()> {
     if pending(path)?.contains(name) {
         // While its removal is pending the key is not used, so one that comes back does no harm.
