@@ -44,6 +44,8 @@ pub struct Inbox {
     /// Lines of stdin that were read, and those of them that the main loop has taken.
     read: Arc<AtomicUsize>,
     taken: Cell<usize>,
+    /// Lines put back whose places are free already ([`Self::line_done`]).
+    freed: Cell<usize>,
     /// Messages that were taken and put back: the next ones.
     kept: RefCell<VecDeque<Msg>>,
 }
@@ -63,7 +65,7 @@ pub fn inbox() -> (Mailbox, Inbox) {
     let (awake, read) = (Arc::<AtomicBool>::default(), Arc::<AtomicUsize>::default());
     (
         Mailbox { msgs: tx, lines: line, awake: awake.clone(), read: read.clone() },
-        Inbox { msgs, lines, awake, read, taken: Cell::new(0), kept: RefCell::default() },
+        Inbox { msgs, lines, awake, read, taken: Cell::new(0), freed: Cell::new(0), kept: RefCell::default() },
     )
 }
 
@@ -108,14 +110,18 @@ impl Inbox {
         Ok(msg)
     }
 
-    /// The lines of stdin that were read by now, also one the reader still waits with: a line must
-    /// have been dealt with before. The other messages stay.
+    /// The lines of stdin that were read by now, also one the reader still waits with: each gives
+    /// its place free as it is taken here. What the reader brings after that, and the other
+    /// messages, stay.
     fn read_so_far(&self) -> Vec<String> {
         let all = self.read.load(Ordering::SeqCst);
         let (mut lines, mut others) = (Vec::new(), VecDeque::new());
         while self.taken.get() < all {
             match self.next(Some(Instant::now() + WIND_UP)) {
-                Ok(Msg::Line(line)) => lines.push(line),
+                Ok(Msg::Line(line)) => {
+                    self.line_done();
+                    lines.push(line);
+                }
                 Ok(other) => others.push_back(other),
                 Err(_) => break,
             }
@@ -130,13 +136,17 @@ impl Inbox {
     fn put_back(&self, lines: impl DoubleEndedIterator<Item = String>) {
         for line in lines.rev() {
             self.taken.set(self.taken.get() - 1);
+            self.freed.set(self.freed.get() + 1);
             self.kept.borrow_mut().push_front(Msg::Line(line));
         }
     }
 
     /// A line is dealt with: the reader may bring another.
     pub fn line_done(&self) {
-        let _ = self.lines.try_recv();
+        match self.freed.get() {
+            0 => _ = self.lines.try_recv(),
+            n => self.freed.set(n - 1),
+        }
     }
 }
 
@@ -371,19 +381,31 @@ impl<'a> Job<'a> {
     fn send(&mut self, prompt: claude_switch_agent::Prompt, sent: Sent) -> bool {
         self.waiting = None;
         let id = sent.uuid.clone().unwrap_or_else(|| format!("msg_{}", uuid::Uuid::new_v4()));
-        if self.sent.contains_key(&id) {
-            self.reject_duplicate(&id, "is still waiting", &sent);
+        if let Some(why) = self.duplicate(&id) {
+            self.reject_duplicate(&id, why);
+            self.dealt_with(&sent);
             return true;
         }
         match self.session.send_after_ends(id.clone(), prompt) {
             None => return false,
             Some(true) => _ = self.sent.insert(id, sent),
-            Some(false) => self.reject_duplicate(&id, "was already recorded", &sent),
+            Some(false) => {
+                self.reject_duplicate(&id, "was already recorded");
+                self.dealt_with(&sent);
+            }
         }
         true
     }
 
-    fn reject_duplicate(&mut self, id: &str, reason: &str, sent: &Sent) {
+    /// Why a prompt with this ID can never be accepted.
+    fn duplicate(&self, id: &str) -> Option<&'static str> {
+        if self.sent.contains_key(id) {
+            return Some("is still waiting");
+        }
+        self.session.has_submission(id).then_some("was already recorded")
+    }
+
+    fn reject_duplicate(&mut self, id: &str, reason: &str) {
         let stop = Stop::new(
             "duplicate_uuid",
             exit::USAGE,
@@ -393,7 +415,6 @@ impl<'a> Job<'a> {
             self.last = Some(stop.code);
         }
         self.emit_result(Turn::new(), Some(stop), None, Some(id));
-        self.dealt_with(sent);
     }
 
     fn event_out(&self, kind: &str, mut event: Value) {
@@ -586,13 +607,17 @@ impl<'a> Job<'a> {
 
     /// The lines already read when a turn failed go back, after the prompts that the session gave
     /// back: they were written before anybody could know of the failure, and none may overtake those.
+    /// One whose ID is used is refused here as [`Self::send`] would have: it cannot be sent again.
     fn give_back_read(&mut self) {
         let in_hand = self.in_hand.take().map(|m| m.uuid);
-        let mut uuids: Vec<_> = in_hand.into_iter().collect();
         let mut lines = self.inbox.read_so_far().into_iter();
+        if in_hand.is_some() {
+            // Only now: the reader brings no further line before those read so far are counted.
+            self.inbox.line_done();
+        }
+        let mut uuids: Vec<_> = in_hand.into_iter().collect();
         while let Some(line) = lines.next() {
             if line.trim().is_empty() {
-                self.inbox.line_done();
                 continue;
             }
             match input::message(&line) {
@@ -604,9 +629,14 @@ impl<'a> Job<'a> {
             }
         }
         for uuid in uuids {
-            let sent = Sent { uuid, line: true };
-            self.dealt_with(&sent);
-            self.turn().unsent.push(sent);
+            if let Some(id) = &uuid {
+                let waits = self.turn().unsent.iter().any(|s| s.uuid.as_ref() == Some(id));
+                if let Some(why) = if waits { Some("is still waiting") } else { self.duplicate(id) } {
+                    self.reject_duplicate(id, why);
+                    continue;
+                }
+            }
+            self.turn().unsent.push(Sent { uuid, line: true });
         }
     }
 
@@ -993,6 +1023,106 @@ mod tests {
                     assert!(job.in_hand.is_some());
                     assert!(matches!(job.inbox.next(Some(Instant::now())), Ok(Msg::Line(_))));
                 }
+            });
+        }
+    }
+
+    /// The reader waits for a place with the 33rd line, and nothing the session gave back makes
+    /// room: that line goes back too. What was still in the pipe comes after it, for the next turn.
+    #[test]
+    fn a_full_inbox_goes_back_with_the_line_the_reader_waits_with() {
+        for (lines, in_hand) in [(LINES + 1, false), (LINES + 1, true), (LINES + 8, false), (LINES + 8, true)] {
+            let (mail, inbox) = inbox();
+            let line = |i: usize| json!({"type": "user", "uuid": format!("u{i}"), "message": {"role": "user", "content": "go"}});
+            let reader = std::thread::spawn(move || (0..lines).for_each(|i| mail.line(line(i).to_string())));
+            let until = Instant::now() + Duration::from_secs(20);
+            while inbox.read.load(Ordering::SeqCst) < LINES + 1 {
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            with_inbox(&inbox, "http://127.0.0.1:1", |mut job, read| {
+                if in_hand {
+                    let Ok(Msg::Line(line)) = job.inbox.next(None) else { panic!("a line") };
+                    job.in_hand = Some(input::message(&line).unwrap());
+                }
+                job.turn().begun = true;
+                job.event(Event::Idle(End::Failed { kind: Failure::Other, message: "no".into() }));
+                let result = read().into_iter().find(|e| e["type"] == "result").unwrap();
+                let expected: Vec<_> = (0..LINES + 1).map(|i| format!("u{i}")).collect();
+                assert_eq!(result["unsent_user_message_uuids"], json!(expected));
+                assert_eq!(result["unsent_user_messages"], LINES + 1);
+                reader.join().unwrap();
+                // Each line that went back freed one place, not two.
+                assert_eq!(job.inbox.lines.try_iter().count(), lines - (LINES + 1));
+                for i in LINES + 1..lines {
+                    let Ok(Msg::Line(next)) = job.inbox.next(Some(Instant::now())) else { panic!("line {i}") };
+                    assert_eq!(next, line(i).to_string());
+                }
+                assert!(job.inbox.next(Some(Instant::now())).is_err());
+                (job.prompted, job.closed) = (true, true);
+                assert_eq!(job.rest(), Some(exit::FAILED), "no line was sent");
+            });
+        }
+    }
+
+    /// Lines put back after they were taken gave their places free then, and not a second time.
+    #[test]
+    fn a_line_put_back_does_not_free_a_place_again() {
+        let (mail, inbox) = inbox();
+        (0..3).for_each(|i| mail.line(i.to_string()));
+        let lines = inbox.read_so_far();
+        assert_eq!(lines, ["0", "1", "2"]);
+        inbox.put_back(lines.into_iter());
+        mail.line("3".into());
+        for i in 0..3 {
+            assert!(matches!(inbox.next(None), Ok(Msg::Line(line)) if line == i.to_string()));
+            inbox.line_done();
+        }
+        assert_eq!(inbox.lines.try_iter().count(), 1, "the last line keeps its place");
+    }
+
+    /// A caller sends again what came back: an ID that can never be accepted is refused instead,
+    /// before the result of the turn that failed.
+    #[test]
+    fn a_prompt_with_a_used_id_is_refused_and_does_not_go_back() {
+        use claude_switch_agent::fake::{self, FakeModel};
+
+        let line =
+            |id: &str| json!({"type": "user", "uuid": id, "message": {"role": "user", "content": "go"}}).to_string();
+        let model =
+            FakeModel::start((0..4).map(|_| fake::anthropic_turn(&["Good."], &[], Default::default())).collect());
+        // In hand, in the inbox: "old" is recorded, and "u1" came back from the session.
+        for (in_hand, waiting, refused, back) in [
+            ("old", &["u2"][..], &["old"][..], &["u1", "u2"][..]),
+            ("u2", &["old", "u3"], &["old"], &["u1", "u2", "u3"]),
+            ("u2", &["u3", "u3", "u4"], &["u3"], &["u1", "u2", "u3", "u4"]),
+            ("u1", &["u2", "u2", "old"], &["u1", "u2", "old"], &["u1", "u2"]),
+        ] {
+            let (mail, inbox) = inbox();
+            mail.line(line(in_hand));
+            waiting.iter().for_each(|id| mail.line(line(id)));
+            with_inbox(&inbox, &model.url, |mut job, read| {
+                assert!(job.send("old".into(), Sent { uuid: Some("old".into()), line: false }));
+                let until = Instant::now() + Duration::from_secs(20);
+                while job.last.is_none() {
+                    assert!(Instant::now() < until);
+                    job.events();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let Ok(Msg::Line(line)) = job.inbox.next(None) else { panic!("a line") };
+                job.in_hand = Some(input::message(&line).unwrap());
+                job.turn().unsent.push(Sent { uuid: Some("u1".into()), line: true });
+                job.event(Event::Idle(End::Failed { kind: Failure::Other, message: "no".into() }));
+                let results: Vec<_> = read().into_iter().filter(|e| e["type"] == "result").skip(1).collect();
+                let (failure, rejections) = results.split_last().unwrap();
+                let ids: Vec<_> = rejections.iter().map(|e| e["rejected_user_message_uuid"].clone()).collect();
+                assert_eq!(json!(ids), json!(refused));
+                assert!(rejections.iter().all(|e| e["error_kind"] == "duplicate_uuid"));
+                assert_ne!(failure["error_kind"], "duplicate_uuid");
+                assert_eq!(failure["unsent_user_message_uuids"], json!(back));
+                assert_eq!(failure["unsent_user_messages"], back.len());
+                assert_eq!(job.last, Some(exit::FAILED));
+                assert_eq!(job.inbox.lines.try_iter().count(), 0);
             });
         }
     }

@@ -353,25 +353,28 @@ fn local(before: &[Message], cut: usize, budget: usize, recall: bool, replay: us
         }
     }
     let mut out = String::new();
-    let mut left = budget;
+    let notice = |i: usize| crate::news::tells_of_work(&before[i]);
     // Retain short instructions even in the presence of one huge paste.
-    let mut sizes: Vec<_> = words.iter().map(|(_, s)| s.len()).collect();
-    sizes.sort_unstable();
-    let mut cap = budget;
-    for (i, size) in sizes.iter().enumerate() {
-        cap = left / (sizes.len() - i);
-        if *size > cap {
-            break;
+    let share = |budget: usize, notices: bool| {
+        let mut left = budget;
+        let mut sizes: Vec<_> = words.iter().filter(|(i, _)| notice(*i) == notices).map(|(_, s)| s.len()).collect();
+        sizes.sort_unstable();
+        let mut cap = budget;
+        for (i, size) in sizes.iter().enumerate() {
+            cap = left / (sizes.len() - i);
+            if *size > cap {
+                break;
+            }
+            left -= *size;
         }
-        left -= *size;
-    }
+        cap
+    };
+    // Notices of background work have a small allowance of their own: the user's words lose nothing to them.
+    let (words_cap, notices_cap) = (share(budget, false), share(budget / 4, true));
     for (i, text) in words {
         let index = i + 1;
-        let (from, whose) = if crate::news::tells_of_work(&before[i]) {
-            ("Background work", "Notice")
-        } else {
-            ("User message", "User")
-        };
+        let (from, whose, cap) =
+            if notice(i) { ("Background work", "Notice", notices_cap) } else { ("User message", "User", words_cap) };
         let _ = writeln!(out, "{from} {index}: {}", claude_switch_core::compact::excerpt(&redact.text(&text), cap));
         if text.len() > cap {
             let source = if recall { "SessionHistory" } else { "the session transcript" };
@@ -490,6 +493,33 @@ mod tests {
         assert!(extra.contains(&words));
         assert!(!extra.contains("worker output") && !extra.contains("shortened"));
         assert_eq!(replay_from(&before, &words), before.len());
+    }
+
+    #[test]
+    fn notices_of_a_program_leave_the_allowance_of_the_users_words_alone() {
+        let words = "keep this instruction ".repeat(700)[..15_000].to_owned();
+        let mut before = vec![Message::user().with_text(&words)];
+        let told = |i: usize| {
+            format!(
+                "<task-notification>\nThe background command bash_{i} (sh build.sh --part {i} --all) finished with exit \
+                 code {i}.\nBashOutput reads what a command wrote.\n</task-notification>\n\nGo on with the job. If it is \
+                 done, give your final report."
+            )
+        };
+        for i in 1..=7 {
+            let mut notice = Message::user().with_text(told(i));
+            crate::news::mark_told(&mut notice, &[format!("bash_{i}")]);
+            before.extend([notice, Message::assistant().with_text("seen")]);
+        }
+        let extra = local(&before, before.len(), 16_000, false, 0, &Redactor::default());
+        assert!(extra.contains(&format!("User message 1: {words}\n")));
+        for i in 1..=7 {
+            assert!(extra.contains(&format!("Background work {}: {}\n", i * 2, told(i))), "{i}");
+        }
+        assert!(!extra.contains("shortened"));
+        // They stay within their own allowance, also where no words of the user need the rest.
+        let extra = local(&before[1..], before.len() - 1, 1600, false, 0, &Redactor::default());
+        assert_eq!(extra.matches("Notice text shortened").count(), 7);
     }
 
     #[test]

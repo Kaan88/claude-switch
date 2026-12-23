@@ -36,6 +36,8 @@ picture is refused when the selected model does not support pictures. Other fiel
   not sent, nor are those the job had already read from stdin, also when no other waits. Only after the limit of
   model calls, or an internal fault that ended just that turn, are they sent. The failed turn's result counts
   what was not sent in `unsent_user_messages` and names it in `unsent_user_message_uuids`, and each can be sent again with the same UUID.
+  A line whose UUID was used before is refused with `duplicate_uuid` ahead of that result, and is not among them.
+  The job reads at most 33 lines ahead: what is still in the pipe when the turn fails begins the next turn.
 - After a turn the job waits for the next line. Once **stdin has closed** and the turn is over, it
   ends.
 - A line that is not a user message ends the job with an error (exit code 2), also in the middle of a
