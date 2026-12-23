@@ -129,6 +129,8 @@ pub struct Job<'a> {
     closed: bool,
     prompted: bool,
     last: Option<i32>,
+    /// The last turn failed, met a limit or was stopped: only a prompt goes on after it.
+    failed: bool,
 }
 
 struct Sent {
@@ -141,6 +143,8 @@ struct Sent {
 struct Turn {
     started: Instant,
     uuids: Vec<String>,
+    /// Prompts that waited behind the turn and came back.
+    unsent: Vec<Sent>,
     /// The answer since the last tool call.
     answer: Vec<String>,
     /// Model calls, failed ones too.
@@ -154,6 +158,7 @@ impl Turn {
         Turn {
             started: Instant::now(),
             uuids: Vec::new(),
+            unsent: Vec::new(),
             answer: Vec::new(),
             calls: 0,
             usage: Usage::default(),
@@ -185,6 +190,7 @@ impl<'a> Job<'a> {
             closed: false,
             prompted: false,
             last: None,
+            failed: false,
         }
     }
 
@@ -249,14 +255,19 @@ impl<'a> Job<'a> {
     }
 
     /// Between turns: tells the model of background commands that ended, waits for those that
-    /// run, and ends the job once stdin has closed.
+    /// run, and ends the job once stdin has closed. After a turn that did not end well the job
+    /// does not go on by itself: the model hears of the commands after the next prompt's turn.
     fn rest(&mut self) -> Option<i32> {
         if !self.prompted {
             return None;
         }
+        if self.failed && self.closed {
+            return Some(self.last.unwrap_or(exit::FAILED));
+        }
         let mut ended = Vec::new();
         for s in self.session.shells() {
             if let Some((how, _)) = &s.ended
+                && !self.failed
                 && self.told.insert(s.id.clone())
             {
                 let how = match how {
@@ -278,7 +289,8 @@ impl<'a> Job<'a> {
                  the job. If it is done, give your final report.",
                 ended.join("\n")
             );
-            self.send(text.into(), Sent { uuid: None, line: false });
+            // Not the user's words: the calls since the last prompt still count (`--max-turns`).
+            self.sent.insert(self.session.send_notice(text), Sent { uuid: None, line: false });
             return None;
         }
         if !self.running_shells.is_empty() {
@@ -406,6 +418,9 @@ impl<'a> Job<'a> {
                 for prompt in prompts {
                     if let Some(sent) = self.sent.remove(&prompt.id) {
                         self.dealt_with(&sent);
+                        if sent.line {
+                            self.turn().unsent.push(sent);
+                        }
                     }
                 }
             }
@@ -523,6 +538,7 @@ impl<'a> Job<'a> {
     fn result(&mut self, stop: Option<Stop>, subtype: Option<&str>) {
         let turn = self.turn.take().unwrap_or_else(Turn::new);
         self.last = Some(stop.as_ref().map_or(exit::OK, |s| s.code));
+        self.failed = stop.is_some();
         self.emit_result(turn, stop, subtype, None);
     }
 
@@ -549,6 +565,15 @@ impl<'a> Job<'a> {
         if let Some(s) = &stop {
             event["error_kind"] = json!(s.kind);
             self.out.say(&s.message);
+        }
+        if !turn.unsent.is_empty() {
+            let n = turn.unsent.len();
+            self.out.say(&match n {
+                1 => "1 waiting prompt was not sent.".to_owned(),
+                _ => format!("{n} waiting prompts were not sent."),
+            });
+            event["unsent_user_message_uuids"] =
+                turn.unsent.into_iter().filter_map(|s| s.uuid).collect::<Vec<_>>().into();
         }
         if let Some(id) = rejected_uuid {
             event["rejected_user_message_uuid"] = json!(id);

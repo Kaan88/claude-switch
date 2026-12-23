@@ -1072,11 +1072,12 @@ fn a_part_whose_reads_fell_beside_appends_is_still_written() {
         let (s, rx) = long(&model, &dir, policy);
         s.lose_part_reads_for_test(lost);
         s.send("work");
-        // The end of a turn waits for the part, so the counts are final.
         assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
+        s.part_ended_for_test();
         assert_eq!(written.load(Ordering::SeqCst), in_first_turn, "{lost} lost");
         s.send("next");
         assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
+        s.part_ended_for_test();
         assert_eq!(written.load(Ordering::SeqCst), 1, "{lost} lost");
     }
 }

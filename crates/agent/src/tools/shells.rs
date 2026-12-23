@@ -343,7 +343,7 @@ impl Buffer {
 
 /// The latest record for an ID wins. A start without an end belongs to a
 /// previous process on reopen. Conversation replacement leaves the output intact.
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Record {
     pub id: String,
     pub call: String,
@@ -368,6 +368,9 @@ pub(crate) struct Record {
     pub file: Option<String>,
     #[serde(skip)]
     pub archive: Option<Archive>,
+    /// The saved record could not be read: nothing but its id is known.
+    #[serde(skip)]
+    pub unread: bool,
 }
 
 /// How background work ended.
@@ -713,6 +716,7 @@ impl Background {
             preview: command_preview,
             file: out.archive.as_ref().filter(|_| end.is_some()).map(|_| uuid::Uuid::new_v4().to_string()),
             archive: out.archive.clone(),
+            unread: false,
             output,
             end,
             killed: self.killed.load(Ordering::Acquire),
@@ -1649,6 +1653,9 @@ impl Shells {
         for (index, record) in records.into_iter().enumerate() {
             if let Some(n) = record.id.split_once('_').and_then(|(_, n)| n.parse::<u64>().ok()) {
                 self.next.fetch_max(n, Ordering::Relaxed);
+            }
+            if record.unread {
+                continue;
             }
             let pos = *positions.entry(record.id.clone()).or_insert(latest.len());
             let entry = (record, index >= known);

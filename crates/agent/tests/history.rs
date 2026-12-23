@@ -695,3 +695,70 @@ fn every_turn_names_its_conversation_to_the_gateway_in_both_formats() {
         }
     }
 }
+
+/// One record of background work that cannot be read costs that record only.
+#[test]
+fn an_unreadable_work_record_does_not_keep_the_session_from_opening() {
+    use claude_switch_agent::tools::shells::Ending;
+
+    let dir = Dir::new("unreadable-work");
+    let file = dir.0.join("s.jsonl");
+    let start = |id: &str| {
+        let input = serde_json::json!({"command": "echo built", "run_in_background": true});
+        fake::anthropic_turn(&[], &[fake::Call(id, "Bash", input)], Tokens::default())
+    };
+    let says = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    // Whatever wakes the session is answered too.
+    let model = FakeModel::start_dynamic(move |request| {
+        let messages = request.json()["messages"].to_string();
+        match (messages.contains("run again"), messages.contains("\"c2\""), messages.contains("\"c1\"")) {
+            (true, false, _) => start("c2"),
+            (false, _, false) => start("c1"),
+            _ => says("Good."),
+        }
+    });
+    let ended = |s: &Session, wake: &mpsc::Receiver<()>, count: usize| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while s.is_running() || s.shells().iter().filter(|sh| sh.ended.is_some()).count() < count {
+            for event in s.drain() {
+                if let Event::Ask { id, .. } = event {
+                    s.answer(&id, claude_switch_agent::Answer::Once);
+                }
+            }
+            assert!(Instant::now() < deadline, "{:?}", s.shells());
+            let _ = wake.recv_timeout(Duration::from_millis(20));
+        }
+    };
+    let (s, wake) = session(&model, &file);
+    s.send("run");
+    ended(&s, &wake, 1);
+    let before = s.shells();
+    drop(s);
+
+    let saved = std::fs::read_to_string(&file).unwrap();
+    let work = saved.lines().rfind(|l| l.contains("\"op\":\"work\"")).unwrap();
+    let mut record: serde_json::Value = serde_json::from_str(work).unwrap();
+    let mut lines = String::new();
+    // A later state of work that is known, work of which nothing else is known, and no work at all.
+    record["item"]["end"] = "in a way of a later version".into();
+    lines += &format!("{record}\n");
+    record["item"]["id"] = "bash_7".into();
+    lines += &format!("{record}\n");
+    record["item"] = "nothing".into();
+    lines += &format!("{record}\n");
+    std::fs::write(&file, saved + &lines).unwrap();
+
+    let (s, wake) = session(&model, &file);
+    s.writer_status().unwrap();
+    assert_eq!(s.shells(), before, "only what is known of background work is shown");
+    assert!(matches!(before[0].ended, Some((Ending::Exit(0), _))), "{before:?}");
+    // The number of the unreadable one is taken: the model may have been told of it.
+    s.send("run again");
+    ended(&s, &wake, 2);
+    let ids: Vec<_> = s.shells().into_iter().map(|sh| sh.id).collect();
+    assert_eq!(ids, ["bash_1", "bash_8"]);
+    let asked: String = model.model_requests().iter().map(|r| r.json().to_string()).collect();
+    assert!(!asked.contains("bash_7") && !asked.contains("could not be recovered"), "{asked}");
+    // Nothing of the conversation is unread, so a summary may take its place.
+    s.compact("what was done", s.version()).unwrap();
+}

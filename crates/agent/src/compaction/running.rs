@@ -164,7 +164,11 @@ pub(crate) struct Progress {
     writing: AtomicBool,
     scanned: AtomicU64,
     closed: AtomicBool,
-    pending: crate::panics::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Ends the part that is written. It can go on after its turn, and into the next ones.
+    writer: crate::panics::Mutex<CancellationToken>,
+    /// A summary of the conversation is wanted: the background makes no further request, so that
+    /// the summary waits for one part at most and uses what is saved.
+    wanted: AtomicBool,
     /// The next reads of the transcript that fail as one beside an append does, for tests.
     #[cfg(any(test, feature = "fake"))]
     pub lost_reads: std::sync::atomic::AtomicUsize,
@@ -173,7 +177,7 @@ pub(crate) struct Progress {
 impl Progress {
     /// The transcript, read beside a turn that appends to it. A read during an append is refused,
     /// and one model call makes several within milliseconds, so the waits grow. They stay short:
-    /// the end of the turn waits for this.
+    /// closing the session waits for this.
     fn transcript(&self, file: &std::path::Path, stopped: impl Fn() -> bool) -> Option<Session> {
         for wait in [0, 10, 20, 40, 80, 160] {
             std::thread::sleep(std::time::Duration::from_millis(wait));
@@ -192,15 +196,27 @@ impl Progress {
         None
     }
 
-    pub async fn finish(&self, cancel: &CancellationToken) {
-        let task = self.pending.lock().unwrap().take();
-        if let Some(task) = task {
-            tokio::select! {_=task=>{},_=cancel.cancelled()=>{}}
-        }
+    /// Ends the part that is written, with its request.
+    pub fn stop(&self) {
+        self.writer.lock().unwrap().cancel();
     }
 
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        self.stop();
+    }
+
+    /// Waits until no part is written any more, so that the next session on the file finds its
+    /// parts free. A writer that does not end in time is left to its own end.
+    pub fn ended(&self, limit: std::time::Duration) {
+        let deadline = std::time::Instant::now() + limit;
+        while self.writing.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    pub fn summary_wanted(&self) {
+        self.wanted.store(true, Ordering::Release);
     }
 }
 
@@ -301,17 +317,22 @@ impl Running {
             return;
         }
         let before = self.progress.scanned.swap(size, Ordering::Relaxed);
-        let Ok((config, capture)) = self.writer_config() else {
+        let Ok((mut config, capture)) = self.writer_config() else {
             self.progress.writing.store(false, Ordering::Release);
             return;
         };
-        let (file, policy, cancel, progress) =
-            (self.file.clone(), self.policy.clone(), self.cancel.clone(), self.progress.clone());
+        // Stop ends it with the turn, and also once the turn is over (`Progress::stop`).
+        let cancel = self.cancel.child_token();
+        config.summary_cancel = Some(cancel.clone());
+        *self.progress.writer.lock().unwrap() = cancel.clone();
+        self.progress.wanted.store(false, Ordering::Release);
+        let (file, policy, progress) = (self.file.clone(), self.policy.clone(), self.progress.clone());
         let budget = self.budget.clone();
         let used = self.used.clone();
         let source =
             Snapshot::new(&config, conversation.clone(), Some(capture), self.redactor()).track(self.current.clone());
-        let task = tokio::task::spawn_blocking(move || {
+        // The turn does not wait for it.
+        tokio::task::spawn_blocking(move || {
             let _writing = Writing(progress.clone());
             let stopped = || cancel.is_cancelled() || progress.closed.load(Ordering::Acquire) || budget.suspended();
             let Some(session) = progress.transcript(&file, stopped) else {
@@ -322,18 +343,24 @@ impl Running {
             if let Ok(data) = Handover::read_for_compaction(session, "native".into(), stopped)
                 && !stopped()
             {
-                let data = Self::evidence(data, &config, used, true);
+                let wanted = progress.clone();
+                let data = Self::evidence(data, &config, used, true).before_request(move || {
+                    if wanted.wanted.load(Ordering::Acquire) { Err("A summary is written.".into()) } else { Ok(()) }
+                });
                 if policy.prepares_parts() && policy.write(data, source, Ok(&config), &stopped).is_err() && !stopped() {
                     // Never turn a failing background writer into a retry loop.
                     // Foreground compaction still has its normal retry.
                     // A reserved foreground call defers this part only
-                    // until a fresh turn budget, even without further growth.
-                    let deferred = budget.background_deferred.load(Ordering::Acquire);
+                    // until a fresh turn budget, even without further growth,
+                    // and a summary that took over only until it is written.
+                    let deferred =
+                        budget.background_deferred.load(Ordering::Acquire) || progress.wanted.load(Ordering::Acquire);
                     progress.scanned.store(if deferred { 0 } else { u64::MAX }, Ordering::Relaxed);
                 }
+                // No turn may be running any more: what the writer cost is counted now.
+                budget.wake();
             }
         });
-        *self.progress.pending.lock().unwrap() = Some(task);
     }
 
     async fn summarize(
@@ -342,6 +369,7 @@ impl Running {
         point: u64,
         allow_retry: bool,
     ) -> Result<OperationResult<Effect>> {
+        self.progress.summary_wanted();
         let attempts = if allow_retry { 2 } else { 1 };
         let parts_started = Arc::new(AtomicBool::new(false));
         for attempt in 0..attempts {

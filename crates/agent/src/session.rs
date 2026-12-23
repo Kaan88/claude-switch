@@ -886,6 +886,10 @@ impl Budget {
     pub(crate) fn warn(&self, text: String) {
         self.events.push([Event::Warning(text)]);
     }
+
+    pub(crate) fn wake(&self) {
+        self.events.wake();
+    }
 }
 
 impl Observer for Events {
@@ -1944,6 +1948,7 @@ impl Session {
 
     /// The conversation as this session has it, for a summary written from it.
     pub fn summary_snapshot(&self) -> Result<crate::compaction::Snapshot, String> {
+        self.inner.events.parts.summary_wanted();
         let (config, capture) = self.inner.summary_client()?;
         let inner = self.inner.clone();
         Ok(crate::compaction::Snapshot::new(&config, self.conversation(), Some(capture), self.redactor())
@@ -2043,6 +2048,12 @@ impl Session {
     #[cfg(any(test, feature = "fake"))]
     pub fn lose_part_reads_for_test(&self, n: usize) {
         self.inner.events.parts.lost_reads.store(n, Ordering::SeqCst);
+    }
+
+    /// Waits until no part summary is written in the background.
+    #[cfg(any(test, feature = "fake"))]
+    pub fn part_ended_for_test(&self) {
+        self.inner.events.parts.ended(std::time::Duration::from_secs(10));
     }
 
     /// The session's background shells, oldest first. A subagent sees only its own entries;
@@ -2177,8 +2188,11 @@ impl Session {
         state.closed = true;
         std::mem::take(&mut state.suggestion_cancel).cancel();
         self.inner.close_cancel.cancel();
+        self.inner.events.parts.close();
         drop(sealed);
         drop(state);
+        // The next session writes the parts of the same file.
+        self.inner.events.parts.ended(KILL_CLOSE_WAIT);
         if let Some(s) = &self.inner.subagents {
             s.close_all(true);
         }
@@ -2224,6 +2238,7 @@ impl Session {
         *sealed = true;
         state.closed = true;
         self.inner.close_cancel.cancel();
+        self.inner.events.parts.close();
         drop(sealed);
         drop(state);
         if let Some(s) = &self.inner.subagents {
@@ -2524,6 +2539,12 @@ impl Session {
         let id = format!("msg_{}", uuid::Uuid::new_v4());
         self.send_handover_with_id(id.clone(), prompt);
         id
+    }
+
+    /// What the program itself tells the model, not the user: it starts a turn and leaves the
+    /// count of model calls since the user wrote as it is.
+    pub fn send_notice(&self, notice: impl Into<Prompt>) -> String {
+        self.send_handover(notice.into())
     }
 
     /// Submit with a caller's id. Returns false if the prompt was already recorded.
@@ -3062,6 +3083,8 @@ impl Session {
             if self.inner.caller == Caller::Parent {
                 self.inner.calls.stopped.store(true, Ordering::Release);
             }
+            // Also a part whose turn is over.
+            self.inner.events.parts.stop();
             state.quiet = true;
             let unsent: Vec<_> = state.queue.drain(..).map(Submission::unsent).collect();
             let asking = !std::mem::take(&mut state.asking).is_empty() && !state.running;
@@ -3466,6 +3489,7 @@ impl Session {
             // Never call close_asks() here: ordinary close preserves unanswered parent permission
             // questions in history for reopen (only explicit Stop writes interrupted results).
             self.inner.close_cancel.cancel();
+            self.inner.events.parts.close();
             std::mem::take(&mut state.idle_summary).cancel();
             std::mem::take(&mut state.suggestion_cancel).cancel();
             if let Some(cancel) = &state.cancel {
@@ -3509,6 +3533,7 @@ impl Session {
             {
                 let _ = panics::caught_now(|| file.close_writer());
             }
+            inner.events.parts.ended(KILL_CLOSE_WAIT);
             drop(closing_path);
         };
         if background {
@@ -4116,10 +4141,14 @@ impl Inner {
                 // After Stop, an error or a limit only the user starts the next turn.
                 state.quiet |= stopped || end != End::Done;
                 // Messages the turn took and could not save: they come back, and the ones behind
-                // them too, so that none overtakes another.
+                // them too, so that none overtakes another. After Stop and after a failure the
+                // waiting ones come back as well: they would go into the same failure one by one.
+                // Neither a limit of calls, as the user's next message starts the count over, nor a
+                // fault inside Switch, which ended that one turn, is a failure they would meet too.
                 let mut unsent: Vec<_> = self.events.steering.lock().unwrap().drain(..).collect();
                 if !unsent.is_empty()
                     || cancel.is_cancelled()
+                    || matches!(&end, End::Failed { message, .. } if !message.starts_with(panics::TURN))
                     || state.selection_invalid
                     || self.store.has_unsaved_results()
                 {
@@ -4365,7 +4394,6 @@ impl Inner {
         self.events.silence.set(None);
         drop(emit);
         drop(machine);
-        self.events.parts.finish(&cancel).await;
         let _ = forward.await;
         let (result, reset) = match ran {
             Ok(ran) => ran,

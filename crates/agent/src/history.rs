@@ -2038,7 +2038,14 @@ fn read<R: Read + Seek>(
                 serde_json::from_value(record["counts"].clone()).unwrap_or([n.min(u32::MAX as u64) as u32, 0, 0, 0]);
         }
         if record["type"] == OWN_TYPE && record["op"] == "work" {
-            let mut item: Record = serde_json::from_value(record["item"].take()).map_err(io::Error::other)?;
+            // One that cannot be read says nothing of the work, and changes no message: only its
+            // id is kept, so that later work does not take it.
+            let id = record["item"]["id"].as_str().unwrap_or_default().to_owned();
+            let mut item: Record = serde_json::from_value(record["item"].take()).unwrap_or_else(|_| Record {
+                id,
+                unread: true,
+                ..Default::default()
+            });
             if let Some(name) = &item.file {
                 item.archive = crate::tools::shells::archive::Archive::open(path, name).ok();
             }

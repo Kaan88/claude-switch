@@ -590,6 +590,7 @@ pub(crate) fn legacy(c: &mut Conversation, records: &mut Vec<crate::tools::shell
                         preview: None,
                         file: None,
                         archive: None,
+                        unread: false,
                     });
                 }
                 _ => {}

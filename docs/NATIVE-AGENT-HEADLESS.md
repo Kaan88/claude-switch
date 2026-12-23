@@ -32,7 +32,8 @@ The job's folder is the folder it is started in. Then, on stdin:
 picture is refused when the selected model does not support pictures. Other fields are ignored.
 
 - A line that comes while a turn runs **steers** it: the model reads it between two steps. One that
-  comes too late for that starts the next turn.
+  comes too late for that starts the next turn. When the turn fails, the lines that wait behind it are
+  not sent: its result names them in `unsent_user_message_uuids`, and each can be sent again with the same UUID.
 - After a turn the job waits for the next line. Once **stdin has closed** and the turn is over, it
   ends.
 - A line that is not a user message ends the job with an error (exit code 2), also in the middle of a
@@ -62,7 +63,7 @@ A flag, or a value, that is not listed here is an error.
 | `--allowedTools RULE…` | See below. `--allowed-tools` too |
 | `--disallowedTools NAME…` | Tools not offered to the model, whole ones only. `--disallowed-tools` too |
 | `--mcp-config FILE` | `{"mcpServers": {"name": {"command", "args", "env"}}}`, stdio servers |
-| `--max-turns N` | Model calls per prompt, 1,000 by default including summaries and rejected calls |
+| `--max-turns N` | Model calls per prompt, 1,000 by default including summaries, rejected calls and the turns that the end of a background command starts |
 | `--timeout SECONDS` | The whole job; no limit without it |
 | `--background-wait SECONDS` | How long a finished turn waits for background commands, 1800 by default |
 | `-p`, `--print`, `--verbose`, `--strict-mcp-config`, `--input-format stream-json`, `--output-format stream-json` | Taken, and always so |
@@ -167,6 +168,8 @@ there when the job starts; the events are as they would be without it.
   has none there.
 - `permission_denials`: the declined calls, a subagent's with `parent_tool_use_id`.
 - `user_message_uuids`: the messages that went into this turn.
+- `unsent_user_message_uuids`, only when there are any: the messages that waited behind this turn and were not
+  sent because it failed or was stopped.
 - Reusing a UUID returns a separate error result with `is_error: true`, `error_kind: "duplicate_uuid"`,
   and the UUID in `rejected_user_message_uuid`. The error says whether that UUID was already recorded
   or is still waiting. A job whose only input is rejected exits with status 2. To retry, send a new UUID.
@@ -176,7 +179,11 @@ last line is always a result, also for a wrong command line, whenever the progra
 
 **Background commands:** a turn may end while a command it started still runs. The job then stays
 open, also when stdin has closed. When the command ends the model is told and goes on, which gives
-another result. A command that still runs after `--background-wait` is ended. The
+another result. That turn uses the calls left of the last prompt's `--max-turns`, so the job can end with
+`error_max_turns` there. A command that still runs after `--background-wait` is ended.
+After a turn that failed or met a limit the job does not go on by itself. With stdin closed it ends at once, with
+that turn's exit code, and its commands end with it. With stdin open it waits for the next prompt, and the
+model is told of the ended commands after that prompt's turn. The
 window's waking (`docs/NATIVE-AGENT.md`, "Background work") is off here: a command that reaches its
 time limit is ended, and an MCP call is given up after 10 minutes.
 
@@ -240,7 +247,7 @@ checks. A tool call cut off by a kill is not run again. Nothing is deleted by it
   takes no patterns.
 - A failed model call gives `is_error` with `subtype` `error_during_execution`, the text in `result`
   and `error_kind`; Claude Code says `success` there for some.
-- Own additions: `error_kind`, `mcp_status`, `error_timeout`, the exit codes.
+- Own additions: `error_kind`, `unsent_user_message_uuids`, `mcp_status`, `error_timeout`, the exit codes.
 - A subagent's messages are not shown, only its Task call and answer, so files it edited are not in
   any event.
 - `--mcp-config` takes a file, not JSON text, stdio servers only, and does not fill in `${VARIABLES}`.

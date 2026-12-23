@@ -769,6 +769,115 @@ fn a_background_command_that_never_ends_does_not_hold_the_job() {
     gone(&pids(&place));
 }
 
+/// A command that runs until the file `end` is in the job's folder, and what makes it end.
+fn held(place: &Place) -> (String, impl Fn() + use<>) {
+    let command = if cfg!(windows) {
+        std::fs::write(place.work.join("held.ps1"), "while (!(Test-Path end)) { Start-Sleep -Milliseconds 50 }\n")
+            .unwrap();
+        "powershell -NoProfile -ExecutionPolicy Bypass -File held.ps1"
+    } else {
+        std::fs::write(place.work.join("held.sh"), "while [ ! -e end ]; do sleep 0.05; done\n").unwrap();
+        "sh held.sh"
+    };
+    let end = place.work.join("end");
+    (command.into(), move || std::fs::write(&end, "").unwrap())
+}
+
+fn no_task(e: &Value) -> bool {
+    e["subtype"] == "background_tasks_changed" && e["tasks"] == json!([])
+}
+
+/// The end of a background command starts no turn after one that failed or met its limit; the
+/// next prompt does, and the model hears of the command after that.
+#[test]
+fn a_background_command_does_not_restart_a_job_that_did_not_end_well() {
+    for (name, limit, subtype) in
+        [("restart-limit", "1", "error_max_turns"), ("restart-failure", "9", "error_during_execution")]
+    {
+        let place = Place::new(name);
+        let (command, finish) = held(&place);
+        let start = || calls(&[Call("t1", "Bash", json!({"command": command, "run_in_background": true}))]);
+        let mut script = vec![start()];
+        if limit == "9" {
+            script.push(fake::error(true, 401, "authentication_error", "invalid key"));
+        }
+        script.extend([says("Next."), says("Report.")]);
+        let model = FakeModel::start(script);
+        let mut job = place.start(&model, &["--allowedTools", &format!("Bash({command}:*)"), "--max-turns", limit]);
+        job.prompt("u1", "go");
+        assert_eq!(job.result()["subtype"], subtype);
+        let before = model.model_requests().len();
+        finish();
+        job.until("the end of the command", no_task);
+        // The line is read after the command's end was dealt with.
+        job.prompt("u2", "go on");
+        let next = job.result();
+        assert_eq!((next["result"].as_str(), &next["user_message_uuids"]), (Some("Next."), &json!(["u2"])), "{name}");
+        let asked = model.model_requests()[before].json()["messages"].to_string();
+        assert!(asked.contains("go on") && !asked.contains("task-notification"), "{name}: {asked}");
+        job.close();
+        // One call each: under the limit of 1 the notice has none left, since it is not the user's.
+        let end = job.end();
+        let told = if limit == "1" { (Some(4), "error_max_turns") } else { (Some(0), "success") };
+        assert_eq!((end.code, end.last()["subtype"].as_str().unwrap()), told, "{name}");
+        let last = model.model_requests().last().unwrap().json().to_string();
+        assert_eq!(last.contains("finished with exit code 0"), limit == "9", "{name}");
+    }
+}
+
+/// With stdin closed nothing can follow a turn that failed: the job ends at once, and with it the
+/// command that still runs.
+#[test]
+fn a_failed_job_does_not_wait_for_its_background_command() {
+    let place = Place::new("failed-background");
+    let command = sleeper(&place);
+    let start = Call("t1", "Bash", json!({"command": command, "run_in_background": true}));
+    let (release, gate) = std::sync::mpsc::channel();
+    let model = FakeModel::start(vec![Reply::Gate(gate, Box::new(calls(&[start]))), says("Never asked.")]);
+    let rule = format!("Bash({command}:*)");
+    let mut job = place.start(&model, &["--allowedTools", &rule, "--max-turns", "1", "--background-wait", "8"]);
+    job.prompt("u1", "go");
+    job.close();
+    release.send(()).unwrap();
+    let end = job.end();
+    assert_eq!((end.code, end.last()["subtype"].as_str()), (Some(4), Some("error_max_turns")), "{}", end.last());
+    assert_eq!(model.model_requests().len(), 1);
+    // It may have been ended before it wrote its process ids.
+    if place.work.join("pid").exists() {
+        gone(&pids(&place));
+    }
+}
+
+/// Lines behind a turn that failed are not sent into the same failure. The result names them.
+#[test]
+fn prompts_behind_a_failed_turn_are_given_back() {
+    let place = Place::new("behind-failure");
+    let (release, gate) = std::sync::mpsc::channel();
+    let refused = fake::error(true, 401, "authentication_error", "invalid key");
+    let model = FakeModel::start(vec![Reply::Gate(gate, Box::new(refused)), says("Good.")]);
+    let mut job = place.start(&model, &[]);
+    job.prompt("u1", "first");
+    asked(&model, 1);
+    // A refused line shows that the ones before it were read.
+    for id in ["u2", "u3", "u3"] {
+        job.prompt(id, "next");
+    }
+    assert_duplicate(&job.result(), "u3", "still waiting");
+    release.send(()).unwrap();
+    let failed = job.result();
+    assert_eq!((&failed["is_error"], &failed["user_message_uuids"]), (&json!(true), &json!(["u1"])));
+    assert_eq!(failed["unsent_user_message_uuids"], json!(["u2", "u3"]));
+    // They were not recorded, so the same UUID can be sent again.
+    job.prompt("u2", "next");
+    let next = job.result();
+    assert_eq!((next["result"].as_str(), &next["user_message_uuids"]), (Some("Good."), &json!(["u2"])));
+    assert!(next.get("unsent_user_message_uuids").is_none());
+    job.close();
+    let end = job.end();
+    assert_eq!((end.code, model.model_requests().len()), (Some(0), 2));
+    assert!(end.stderr.contains("2 waiting prompts were not sent"), "{}", end.stderr);
+}
+
 #[test]
 fn the_limits_end_the_job() {
     let place = Place::new("limits");
