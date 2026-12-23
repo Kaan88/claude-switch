@@ -409,6 +409,7 @@ pub(crate) fn settings_event(st: &mut AppState, event: SettingsEvent) {
                 st.settings_category = Some(name);
                 st.dialog = Some(Dialog::Settings(settings));
                 if leaving_native {
+                    st.flush_native_window_edits();
                     st.apply_pending_native_model_refreshes();
                 }
             }
@@ -781,6 +782,8 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
     }
     match o {
         Outcome::Closed => {
+            // Before the refreshed lists: a window typed just now belongs to its model's row.
+            st.flush_native_window_edits();
             st.dialog = None;
             st.apply_pending_native_model_refreshes();
         }

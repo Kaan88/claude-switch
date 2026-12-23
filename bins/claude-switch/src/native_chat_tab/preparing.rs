@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex, atomic::Ordering};
 use mdshared_app::job::Job;
 
 use crate::native_chat::{Meter, ModelLookupEntry, NativePort, Wake};
-use crate::opencode_chat::types::{Command, LinkState, ModelInfo, ModelRef, Port, SideJob, Status, Unsent, Update};
+use crate::opencode_chat::types::{
+    Command, LinkState, ModelInfo, ModelRef, Port, SendTarget, SideJob, Status, Unsent, Update,
+};
 
 /// Opens the session; kept for Try again after the opening failed.
 type Open = Arc<dyn Fn() -> Result<NativePort, String> + Send + Sync>;
@@ -82,6 +84,7 @@ impl Preparing {
             models: shown,
             native_model_unlisted: unlisted,
             native_models_note: slot.note.clone(),
+            client_commands: Some(crate::native_chat::CLIENT_COMMANDS),
             ..Status::default()
         }))
     }
@@ -95,8 +98,8 @@ impl Port for Preparing {
         }
     }
 
-    fn native_endpoint(&self, pending: bool) -> Option<claude_switch_core::config::Endpoint> {
-        self.meter.submission_endpoint(pending)
+    fn native_target(&self, pending: bool) -> Option<SendTarget> {
+        self.meter.target(pending)
     }
 
     fn update_native_models(&self, models: Vec<ModelLookupEntry>, note: Option<String>) {

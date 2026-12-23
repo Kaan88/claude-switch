@@ -249,10 +249,6 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
   - A list of sites the sandbox may reach: branch `feat/net-allowlist`.
 - **The interface audit against Claude tabs** (owner, 2026-12-21: "also do audit items properly"): 78 findings. 17 are merged
   (#184: session lists, search, hiding, details, archive). The numbers below are the audit's.
-  - 25 are built on `native/composer`, not merged: prompt recall and Ctrl+R (6, 7), `/compact`, slash commands, their arguments,
-    pins and shortcuts (8, 20-23), Send turning into Stop under the pointer (18), attaching any file (19), starters, lists and
-    width (24-26), goals (43), paste cards (47, 48), copying (49), suggestions (51); and what happens to running work: closing
-    and restarting (1-3), background messages (4), model changes (27), cost (28), retry status (33), activity (37).
   - Transcript, 16 not started: what a permission card shows, with diffs (5); actions and times on answers in between (9);
     detailed timeline (10); subagent rows (11); running and finished times (30, 31); patches and tool details (32); waiting,
     denied and interrupted calls (34-36); Undo under a prompt (44); "copied" said too early (50); branch after an answer (53);
@@ -272,7 +268,7 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
   listens on 127.0.0.1 only and is reached through the owner's Cloudflare Access, whose token Switch checks on every route. Each
   stage is a branch of its own and usable alone:
   - R1 read only: the native tabs, live (written on `feat/remote-r1`, not reviewed).
-  - R2 steer: send, queue, Take back, Stop. After `native/composer`.
+  - R2 steer: send, queue, Take back, Stop.
   - R3 approve: questions, permission cards, modes, sandbox and network.
   - R4 controls: model, effort, slash commands, goals, rename, close, details.
   - R5 conversation: undo, redo, clear, handover, compaction.
@@ -304,6 +300,13 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
 
 ## Completed follow-ups
 
+- **Native composer, 25 findings of the interface audit** (`native/composer-main`, 2026-12-23): prompt recall and Ctrl+R (6, 7),
+  `/compact`, slash commands, their arguments, pins and shortcuts (8, 20-23), Send turning into Stop under the pointer (18),
+  attaching any file (19), starters, lists and width (24-26), goals (43), paste cards (47, 48), copying (49), suggestions (51);
+  and what happens to running work: closing and restarting (1-3), background messages (4), model changes (27), cost (28), retry
+  status (33), activity (37). Two reviews of 2026-12-22 found ten faults (a 413 lowered the model's window for good, a goal
+  waited for ever for its own server, three ways to lose a draft or pasted text, five smaller ones); all are fixed, each with a
+  test. Not checked: a real gateway that answers 413, and the new Undo in the running app.
 - **This list checked against the code** (2026-12-22, at 562bfffc). Finished entries were moved here, shortened. The section
   "Logged review findings" is closed: seven were already fixed, ten are faults a user can still meet and are now under
   "Open", and the other 69 were dropped (OpenCode tabs only, unlikely, cosmetic or missing tests). The full text is in

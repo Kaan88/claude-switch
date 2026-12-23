@@ -17,13 +17,54 @@ use crate::view::look;
 /// The greeting over the message box: the mark, the line, the facts, and the air under them.
 pub(super) const GREETING: f32 = 146.0;
 /// The starts under the box, with the air over them.
-pub(super) const STARTS: f32 = 48.0;
+pub(in crate::view) const STARTS: f32 = 48.0;
 /// The message box's placeholder in a new session.
 pub(super) const HINT: &str = "Describe a task, / for commands, @ for files";
 /// The commands offered when none is starred, where the local list has them.
 const DEFAULT_STARTS: [&str; 3] = ["init", "review", "resume"];
 /// The most starts shown.
-const MAX_STARTS: usize = 5;
+pub(in crate::view) const MAX_STARTS: usize = 5;
+
+/// Picks up to `MAX_STARTS - 1` starter command names: pinned commands first in their order,
+/// falling back to `defaults` when no pinned command is in the catalogue.
+pub(in crate::view) fn select_command_starts(
+    pins: &[String],
+    defaults: &[&str],
+    mut has: impl FnMut(&str) -> bool,
+) -> Vec<String> {
+    let mut out: Vec<String> = pins.iter().filter(|pin| has(pin)).cloned().collect();
+    if out.is_empty() {
+        out = defaults.iter().filter(|name| has(name)).map(|name| (*name).to_owned()).collect();
+    }
+    out.truncate(MAX_STARTS - 1);
+    out
+}
+
+/// Draws centred starter pills in `row`, omitting any that do not fit, and appends their hit rects.
+pub(in crate::view) fn draw_start_pills<T: Copy + PartialEq>(
+    p: &mut Painter,
+    pal: &Palette,
+    row: Rect,
+    starts: &[(String, T)],
+    hover: Option<T>,
+    hits: &mut Vec<(Rect, T)>,
+) {
+    let widths: Vec<f32> = starts.iter().map(|(label, _)| p.measure(Face::Ui, 12.5, label) + 26.0).collect();
+    let mut shown = widths.len();
+    let total = |n: usize| widths[..n].iter().sum::<f32>() + 8.0 * n.saturating_sub(1) as f32;
+    while shown > 0 && total(shown) > row.w {
+        shown -= 1;
+    }
+    let mut x = row.x + (row.w - total(shown)) / 2.0;
+    for ((label, item), w) in starts.iter().zip(&widths).take(shown) {
+        let r = Rect::new(x, row.bottom() - 30.0, *w, 30.0);
+        let hot = hover == Some(*item);
+        p.frame(r, 15.0, if hot { pal.hover } else { pal.page }, look::edge(pal));
+        p.text_center(Face::Ui, 12.5, r, label, if hot { pal.text } else { pal.muted });
+        hits.push((r, *item));
+        x += w + 8.0;
+    }
+}
 
 /// What a start does when clicked. Nothing is sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,14 +128,10 @@ impl Welcome {
         // The starred commands, in their order; without any, a few of the local list.
         let listed = |name: &str| chat.commands.catalog.iter().position(|cmd| cmd.name == name);
         let mut starts: Vec<(String, Start)> =
-            pins.iter().filter_map(|pin| Some((format!("/{pin}"), Start::Command(listed(pin)?)))).collect();
-        if starts.is_empty() {
-            starts = DEFAULT_STARTS
-                .iter()
-                .filter_map(|name| Some((format!("/{name}"), Start::Command(listed(name)?))))
+            select_command_starts(pins, &DEFAULT_STARTS, |name| listed(name).is_some())
+                .into_iter()
+                .filter_map(|name| Some((format!("/{name}"), Start::Command(listed(&name)?))))
                 .collect();
-        }
-        starts.truncate(MAX_STARTS - 1);
         starts.push(("Paste a picture".into(), Start::Paste));
         Self { name, facts, starts }
     }
@@ -132,22 +169,9 @@ impl Welcome {
         let w = p.measure(Face::Ui, 12.0, note).min(area.w);
         p.text(Face::Ui, 12.0, area.x + (area.w - w) / 2.0, y + 32.0, note, pal.muted, w + 1.0);
         // The starts, centred under the box; those that do not fit the row are left out.
-        let widths: Vec<f32> = self.starts.iter().map(|(label, _)| p.measure(Face::Ui, 12.5, label) + 26.0).collect();
-        let mut shown = widths.len();
-        let total = |n: usize| widths[..n].iter().sum::<f32>() + 8.0 * n.saturating_sub(1) as f32;
-        while shown > 0 && total(shown) > row.w {
-            shown -= 1;
-        }
-        let mut x = row.x + (row.w - total(shown)) / 2.0;
-        for ((label, start), w) in self.starts.iter().zip(&widths).take(shown) {
-            let r = Rect::new(x, row.bottom() - 30.0, *w, 30.0);
-            let target = Target::Chat(Control::Start(*start));
-            let hot = hover == Some(target);
-            p.frame(r, 15.0, if hot { pal.hover } else { pal.page }, look::edge(pal));
-            p.text_center(Face::Ui, 12.5, r, label, if hot { pal.text } else { pal.muted });
-            hits.push((r, target));
-            x += w + 8.0;
-        }
+        let items: Vec<(String, Target)> =
+            self.starts.iter().map(|(label, start)| (label.clone(), Target::Chat(Control::Start(*start)))).collect();
+        draw_start_pills(p, pal, row, &items, hover, hits);
         p.restore(clip);
     }
 }

@@ -732,6 +732,7 @@ fn a_resume_cuts_only_older_model_calls_and_keeps_the_stops_seen() {
         job: "j".into(),
         name: "server/tool".into(),
         worker_call: None,
+        worker_launch: false,
         status: McpStatus::Running,
         start_ms: Some(started + 60_000),
         end_ms: None,

@@ -178,6 +178,13 @@ pub enum Pending {
         line: String,
         from_editor: bool,
     },
+    /// Clear a native tab and start a fresh conversation in it.
+    NativeClear {
+        tab: u64,
+        session: String,
+        from_editor: bool,
+        snapshot: crate::native_chat_tab::composer::ClearSnapshot,
+    },
     /// Close the window, with terminal tabs that run.
     Quit,
     /// Start a JSON-mode tab's Claude Code in a folder Claude Code does not trust yet
@@ -1055,6 +1062,9 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
             (OK, Pending::ChatSlash { tab, session, line, from_editor }) => {
                 st.chat_confirm_slash(now, tab, session, &line, from_editor);
             }
+            (OK, Pending::NativeClear { tab, session, from_editor, snapshot }) => {
+                st.confirm_native_clear(tab, &session, from_editor, &snapshot);
+            }
             (OK, Pending::ManageShell { tab, generation, tool }) => st.confirm_shell_manager(tab, generation, tool),
             (OK, Pending::FolderGone(then)) => st.choose_folder_for(now, *then),
             (HOME_FOLDER, Pending::FolderGone(then)) => st.open_in_home_folder(now, *then),
@@ -1382,6 +1392,17 @@ fn accounts_changed(st: &mut AppState, now: Instant) {
     st.save_config();
     st.rebuild_accounts();
     st.refresh(now);
+}
+
+/// As [`key`], for a key that may be held. The Enter that opened the colour picker, or the goal
+/// dialog with the paused goal in it, must not go on to answer it.
+pub fn key_press(st: &mut AppState, now: Instant, k: &KeyName, mods: Mods, text: Option<&str>, repeat: bool) -> bool {
+    let held = match &st.dialog {
+        Some(Dialog::Settings(s)) if s.colour_open() => matches!(k, KeyName::Enter | KeyName::Escape),
+        Some(Dialog::Name { then: NameFor::Goal(_), .. }) => matches!(k, KeyName::Enter),
+        _ => false,
+    };
+    (repeat && held) || key(st, now, k, mods, text)
 }
 
 /// A key while a dialog is open. True when it was used.
