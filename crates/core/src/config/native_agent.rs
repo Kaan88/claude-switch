@@ -721,7 +721,8 @@ const MAX_MODELS: usize = 64;
 const MAX_RULES: usize = 1024;
 /// The effort levels the agent knows, as the gateway names them.
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
-const MAX_PATTERN: usize = 1024;
+/// In bytes: a longer rule is left out when the settings are read.
+pub const MAX_PATTERN: usize = 1024;
 /// The largest context window taken: ten million tokens.
 const MAX_WINDOW: u64 = 10_000_000;
 

@@ -23,14 +23,21 @@ pub struct Sum {
 }
 
 impl Sum {
-    fn of_bytes(bytes: &[u8]) -> Sum {
-        // FNV-1a: stable across builds, which the saved log needs.
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    // FNV-1a: stable across builds, which the saved log needs.
+    pub(crate) const EMPTY: Sum = Sum { len: 0, hash: 0xcbf2_9ce4_8422_2325 };
+
+    pub(crate) fn of_bytes(bytes: &[u8]) -> Sum {
+        Sum::EMPTY.and(bytes)
+    }
+
+    /// With `bytes` after what it is of.
+    pub(crate) fn and(self, bytes: &[u8]) -> Sum {
+        let mut hash = self.hash;
         for b in bytes {
             hash ^= u64::from(*b);
             hash = hash.wrapping_mul(0x0100_0000_01b3);
         }
-        Sum { len: bytes.len() as u64, hash }
+        Sum { len: self.len + bytes.len() as u64, hash }
     }
 
     fn to_json(s: Option<Sum>) -> Value {
@@ -786,15 +793,72 @@ fn prune_blobs(dir: &Path, state: &State) {
 }
 
 /// Where `path` leads now, to compare: its folder as the system resolves it, also one that is not
-/// made yet, and without regard to case on Windows and macOS, whose file systems mostly ignore it.
+/// made yet, and without regard to case on Windows and macOS, except in a folder that keeps two names
+/// apart which differ only in that.
 fn leads(path: &Path) -> String {
     let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return folded(path) };
-    folded(&crate::path_policy::resolve_path(Path::new(""), folder).join(name))
+    let folder = crate::path_policy::resolve_path(Path::new(""), folder);
+    let file = folder.join(name);
+    if ignores_case() && heeds_case(&folder) { file.to_string_lossy().into_owned() } else { folded(&file) }
 }
 
 fn folded(path: &Path) -> String {
     let path = path.to_string_lossy();
-    if cfg!(any(windows, target_os = "macos")) { path.to_lowercase() } else { path.into_owned() }
+    if ignores_case() { path.to_lowercase() } else { path.into_owned() }
+}
+
+#[cfg(test)]
+thread_local!(static IGNORES_CASE: std::cell::Cell<bool> = const { std::cell::Cell::new(cfg!(any(windows, target_os = "macos"))) });
+
+/// Whether this system's file systems mostly ignore case.
+fn ignores_case() -> bool {
+    #[cfg(test)]
+    return IGNORES_CASE.get();
+    #[cfg(not(test))]
+    return cfg!(any(windows, target_os = "macos"));
+}
+
+/// Whether names that differ only in case are two files in `folder`. One that is not made yet takes it
+/// from the folder it will be in.
+fn heeds_case(folder: &Path) -> bool {
+    let Some(folder) = folder.ancestors().find(|folder| folder.is_dir()) else { return false };
+    #[cfg(windows)]
+    {
+        use std::os::windows::{fs::OpenOptionsExt as _, io::AsRawHandle as _};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_CASE_SENSITIVE_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FileCaseSensitiveInfo,
+            GetFileInformationByHandleEx,
+        };
+        let opened = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(folder);
+        let Ok(opened) = opened else { return false };
+        let mut info = FILE_CASE_SENSITIVE_INFO { Flags: 0 };
+        // SAFETY: the handle is open for the call, which fills no more than the structure's size.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                opened.as_raw_handle(),
+                FileCaseSensitiveInfo,
+                (&raw mut info).cast(),
+                size_of::<FILE_CASE_SENSITIVE_INFO>() as u32,
+            )
+        };
+        // FILE_CS_FLAG_CASE_SENSITIVE_DIR.
+        ok != 0 && info.Flags & 1 != 0
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let Ok(folder) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else { return false };
+        // SAFETY: a string that ends in a zero byte.
+        unsafe { libc::pathconf(folder.as_ptr(), libc::_PC_CASE_SENSITIVE) == 1 }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = folder;
+        true
+    }
 }
 
 /// Which file a path names: where it leads, and, for a link, what the link says.
@@ -890,7 +954,7 @@ fn lines_changed(from: &[u8], to: &[u8]) -> (u32, u32) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn read(p: &Path) -> Option<String> {
@@ -1339,6 +1403,47 @@ mod tests {
         }
     }
 
+    /// `false`: the system does not make such a folder here.
+    fn made_to_heed_case(dir: &Path) -> bool {
+        #[cfg(windows)]
+        let _ = std::process::Command::new("fsutil.exe")
+            .args(["file", "setCaseSensitiveInfo"])
+            .arg(dir)
+            .arg("enable")
+            .output();
+        std::fs::write(dir.join("Case"), "").unwrap();
+        let heeds = !dir.join("case").exists();
+        if !heeds {
+            println!("skipped: this folder ignores case");
+        }
+        heeds
+    }
+
+    #[test]
+    fn two_files_whose_names_differ_only_in_case_are_put_back_each() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("cs");
+        std::fs::create_dir(&at).unwrap();
+        if !made_to_heed_case(&at) {
+            return;
+        }
+        // As on Windows and macOS, also where the test runs on another system.
+        IGNORES_CASE.set(true);
+        let (big, small) = (at.join("Notes.txt"), at.join("notes.txt"));
+        std::fs::write(&big, "big").unwrap();
+        std::fs::write(&small, "small").unwrap();
+        let undo = Undo::open(dir.path().join("u"));
+        agent(&undo, "A", &big, "new big");
+        agent(&undo, "A", &small, "new small");
+        let staged = undo.stage("A", &["A".into()], true).unwrap();
+        assert_eq!(staged.files.len(), 2);
+        assert_eq!((read(&big).as_deref(), read(&small).as_deref()), (Some("big"), Some("small")));
+        undo.redo(true).unwrap();
+        assert_eq!((read(&big).as_deref(), read(&small).as_deref()), (Some("new big"), Some("new small")));
+        // Elsewhere two spellings are one file.
+        IGNORES_CASE.set(cfg!(any(windows, target_os = "macos")));
+    }
+
     /// The chat's other window may have kept a file and not logged it yet.
     #[test]
     fn only_the_window_that_writes_the_chat_clears_unused_copies() {
@@ -1367,7 +1472,7 @@ mod tests {
     }
 
     /// A symbolic link to a file. `false`: this user has not the right that Windows asks for.
-    fn file_link(at: &Path, target: &Path) -> bool {
+    pub(crate) fn file_link(at: &Path, target: &Path) -> bool {
         #[cfg(windows)]
         let made = std::os::windows::fs::symlink_file(target, at);
         #[cfg(unix)]

@@ -95,10 +95,14 @@ fn fetch(url: url::Url) -> Output {
                     ));
                 }
                 if !same_fetch_server(&current, &next) {
-                    let what = if same_fetch_host(&current, &next) { "port or protocol" } else { "host" };
+                    let (what, asks) = if same_fetch_host(&current, &next) {
+                        ("port or protocol", "")
+                    } else {
+                        ("host", "; another host requires approval")
+                    };
                     return Ok(format!(
                         "{current} redirected to {next} on another {what}. Call WebFetch with {next} if you want to \
-                         fetch it; another host requires approval."
+                         fetch it{asks}."
                     ));
                 }
                 hops += 1;

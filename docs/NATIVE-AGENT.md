@@ -180,11 +180,24 @@ skills, and the tools of the tab's MCP servers.
 - **Links to files.** Write and Edit change the file a link leads to, and the link stays; Undo puts
   that file back. What counts is where the file really is: a link to an ordinary file inside the
   folder is written without a question where such a file is. One that leads out of the folder, to a
-  protected file or to nothing, or that has a protected name itself, asks. The answer holds for the
-  file the link led to when the card came.
+  protected file or to nothing, or that has a protected name itself, asks. A card for a link names the
+  file that will change. The answer holds for the file the link led to when the card came, also after
+  a restart or when another window takes over the chat; a card saved by an earlier version holds for
+  the file it shows when it comes back. A link through a folder that is not there is refused.
+- **Files with other names (hard links).** Write and Edit replace the file they are given, so the other
+  names keep the text it had, and the agent is told so. This is not refused: package stores such as
+  pnpm's fill a project's folders with hard links, and writing in place would change the store and
+  every other project. Undo puts the text back, but the file stays separate.
+- **Files that changed.** Before a write the file must hold exactly what Read saw, also when its size
+  and time are the same. A Read that failed, such as one past the end of the file, does not count.
+- **Line ends.** Edit finds a place whatever its line ends are, counts all of them, and each keeps its
+  own. Write keeps CRLF in a file that has only that. In a file that mixes both, a line that stays
+  keeps its own, and a new line takes that of the line before it.
 - **Text that is not UTF-8.** Read shows it with a note that some letters are not shown right, and
-  Grep marks such letters with a replacement sign and says so. Write and Edit refuse the file, and
-  tell the model to convert it or to write it in its own encoding with a command. A UTF-8 byte order
+  Grep marks such letters with a replacement sign and says so. Grep also names such files when it
+  finds nothing in them, since a pattern with a letter outside ASCII cannot match there. Write and
+  Edit refuse the file, and tell the model to convert it into a copy, because Undo does not cover
+  commands, or to write it in its own encoding, with an example for its shell. A UTF-8 byte order
   mark is kept. UTF-16 text is not read; the message names it.
 - **Scripts of several commands** joined by `;`, `&&` or `||` are covered when every command is. The
   card lists the prefix of each. A plain `cd` or `Set-Location` into the working folder or an
@@ -217,7 +230,8 @@ skills, and the tools of the tab's MCP servers.
 - **Auto mode approval.** When a Bash command needs approval in Sandbox mode, you can allow it once,
   allow it for this session, save a rule if the existing safety checks allow it, or reject it. In
   every mode that asks, a web host, web search and a folder outside the working one can be allowed
-  for this session too. Approval keeps the command, folder, sandbox and network access shown when it asked. The
+  for this session too, and so can a command whose rule would be longer than the 1,024 bytes the
+  settings keep, which has no **Always**. Approval keeps the command, folder, sandbox and network access shown when it asked. The
   headless agent declines calls that need approval. On Linux, a sandboxed command can change
   the permissions of files you own outside the project. Landlock still blocks writes to their
   contents.
@@ -271,7 +285,8 @@ skills, and the tools of the tab's MCP servers.
   Read, Grep and Glob can access a
   session's own command logs and its subagents' logs.
   Seven-day retention starts once each command finishes.
-- **Undo** keeps a file if it was changed outside the tools between edits in the same turn.
+- **Undo** keeps a file if it was changed outside the tools between edits in the same turn. In a folder
+  that tells `Notes.txt` from `notes.txt`, also on Windows and macOS, they are two files.
 - **WebFetch** reads one page of text, up to 5 MiB, within 30 seconds, and gives the model at most
   100,000 characters, and says when it cut the page. It cannot sign in or run scripts. A redirect to
   another host, to another port or from `https` to `http` is not followed: the model is told the

@@ -433,6 +433,13 @@ pub fn link_target(path: &Path) -> Option<PathBuf> {
     link.then(|| resolve_path(Path::new(""), path))
 }
 
+/// [`link_target`], when a file made there is one the link then leads to: a `..` behind a folder that is
+/// not there leads nowhere.
+pub fn link_target_for_write(path: &Path) -> Option<PathBuf> {
+    link_target(path)?;
+    resolve_with_hops(path, 0, true)
+}
+
 /// Checks if `resolved` falls inside any `.git` pointer target (`gitdir` or `commondir`) of `cwd`.
 pub fn matches_git_pointer_target(cwd: &Path, resolved: &Path) -> bool {
     let git_entry = cwd.join(".git");
@@ -933,18 +940,19 @@ fn protected_name_on(windows: bool, name: &OsStr) -> Option<&'static str> {
 /// limit) and collapsing `..` and `.`, stripping Windows `\\?\` verbatim prefixes.
 pub fn resolve_path(cwd: &Path, path: &Path) -> PathBuf {
     let full = if path.is_absolute() || cwd.as_os_str().is_empty() { path.to_path_buf() } else { cwd.join(path) };
-    resolve_with_hops(&full, 0)
+    resolve_with_hops(&full, 0, false).unwrap_or_else(|| normalize_lexical(&full))
 }
 
-fn resolve_with_hops(full: &Path, hops: usize) -> PathBuf {
+/// `None`, only when `strict`: too many links, or a `..` behind something that is not there.
+fn resolve_with_hops(full: &Path, hops: usize, strict: bool) -> Option<PathBuf> {
     if hops >= MAX_SYMLINK_HOPS {
-        return normalize_lexical(full);
+        return (!strict).then(|| normalize_lexical(full));
     }
     let parts: Vec<Component> = full.components().collect();
     let mut split = parts.len();
     let mut resolved = loop {
         if split == 0 {
-            return normalize_lexical(full);
+            return Some(normalize_lexical(full));
         }
         let prefix: PathBuf = parts[..split].iter().collect();
         match std::fs::canonicalize(&prefix) {
@@ -959,7 +967,7 @@ fn resolve_with_hops(full: &Path, hops: usize) -> PathBuf {
                     for part in &parts[split..] {
                         next.push(part.as_os_str());
                     }
-                    return resolve_with_hops(&next, hops + 1);
+                    return resolve_with_hops(&next, hops + 1, strict);
                 }
                 split -= 1;
             }
@@ -968,6 +976,7 @@ fn resolve_with_hops(full: &Path, hops: usize) -> PathBuf {
     for part in &parts[split..] {
         match part {
             Component::CurDir => {}
+            Component::ParentDir if strict => return None,
             Component::ParentDir => {
                 resolved.pop();
             }
@@ -975,7 +984,7 @@ fn resolve_with_hops(full: &Path, hops: usize) -> PathBuf {
             Component::RootDir | Component::Prefix(_) => {}
         }
     }
-    resolved
+    Some(resolved)
 }
 
 /// Lexically normalizes `.` and `..` without touching the filesystem, and strips Windows `\\?\`.
@@ -1062,7 +1071,31 @@ pub fn strip_prefix_platform(path: &Path, base: &Path) -> Option<PathBuf> {
 }
 
 fn component_eq(a: Component<'_>, b: Component<'_>) -> bool {
-    if cfg!(windows) { a.as_os_str().eq_ignore_ascii_case(b.as_os_str()) } else { a == b }
+    match (a, b) {
+        (Component::Normal(a), Component::Normal(b)) => name_eq_on(cfg!(windows), a, b),
+        _ if cfg!(windows) => a.as_os_str().eq_ignore_ascii_case(b.as_os_str()),
+        _ => a == b,
+    }
+}
+
+/// Whether two names are one file's in the same folder. On Windows without regard to case, as its file
+/// systems compare it: letter by letter, and with none of its own for `ı`, whose capital is an ASCII `I`.
+fn name_eq_on(windows: bool, a: &OsStr, b: &OsStr) -> bool {
+    if !windows {
+        return a == b;
+    }
+    let (Some(a), Some(b)) = (a.to_str(), b.to_str()) else { return a.eq_ignore_ascii_case(b) };
+    let capital = |c: char| {
+        let mut upper = c.to_uppercase();
+        match (upper.next(), upper.next()) {
+            (Some(upper), None) if upper.is_ascii() == c.is_ascii() => upper,
+            _ => c,
+        }
+    };
+    // A name of dots and spaces alone stays as it is.
+    let named = |name| Some(windows_name(name)).filter(|name| !name.is_empty()).unwrap_or(name);
+    let (a, b) = (named(a), named(b));
+    a.chars().map(capital).eq(b.chars().map(capital))
 }
 
 /// Result of expanding a shell path token with known home and environment variables.
@@ -1338,6 +1371,29 @@ mod tests {
 
     /// Windows opens `.git` for `.git.`, `.git ` and `.git::$INDEX_ALLOCATION`. Before there is such a
     /// file the system does not say so, and the name alone has to do.
+    #[test]
+    fn names_that_windows_reads_as_one_are_one() {
+        let eq = |windows, a: &str, b: &str| name_eq_on(windows, OsStr::new(a), OsStr::new(b));
+        for (a, b) in [
+            ("proj.", "proj"),
+            (".ssh. .", ".SSH"),
+            (".ssh::$INDEX_ALLOCATION", ".ssh"),
+            ("ÇİĞ", "çİğ"),
+            ("...", "..."),
+        ] {
+            assert!(eq(true, a, b) && eq(true, b, a), "{a:?} {b:?}");
+        }
+        for (a, b) in
+            [("proj", "proj2"), (" proj", "proj"), ("...", "."), ("ı", "i"), ("ı", "I"), ("İ", "i"), ("ß", "ss")]
+        {
+            assert!(!eq(true, a, b) && !eq(true, b, a), "{a:?} {b:?}");
+        }
+        // Elsewhere each is a name of its own.
+        for (a, b) in [("proj.", "proj"), ("Proj", "proj"), ("ç", "Ç")] {
+            assert!(!eq(false, a, b), "{a:?} {b:?}");
+        }
+    }
+
     #[test]
     fn a_name_that_windows_reads_as_a_protected_one_is_protected() {
         for (name, protected) in [

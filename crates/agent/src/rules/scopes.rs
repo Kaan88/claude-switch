@@ -694,6 +694,9 @@ fn a_git_command_that_throws_work_away_is_exact_only() {
             "git checkout -b new origin/main",
             "git checkout -q --detach v1.0",
             "git checkout --track origin/x",
+            // They take no file, whatever is there under the name.
+            "git checkout --detach sub",
+            "git checkout -d Makefile",
             "git switch main",
             "git switch -c new main",
             "git reset HEAD a.rs",
@@ -784,4 +787,66 @@ fn a_saved_folder_that_leads_elsewhere_by_now_is_left_out() {
     let _ = std::fs::remove_file(&saved);
     std::fs::rename(t.at("moved"), &saved).unwrap();
     assert_eq!(built(), (true, true, false));
+}
+
+/// A card says where a path through a linked folder leads, and nothing of links for any other path.
+#[test]
+fn a_card_names_the_file_behind_a_linked_folder() {
+    let t = Tree::new();
+    std::fs::create_dir_all(t.at("chat/real/deep")).unwrap();
+    link(&t.at("chat/real"), &t.at("chat/way"));
+    let card = |path: &str| {
+        Rules::default().card_reason(&t.chat(), Shell::here(), "Write", &json!({"file_path": path, "content": ""}))
+    };
+    let real = path_policy::strip_verbatim(t.at("chat/real").canonicalize().unwrap()).join("deep").join("a.txt");
+    assert!(card("way/deep/a.txt").is_some_and(|why| why.contains(&real.display().to_string())));
+    for plain in ["real/deep/a.txt", "a.txt", "new/a.txt", "real/../a.txt"] {
+        assert_eq!(card(plain), None, "{plain}");
+    }
+}
+
+/// A rule saved for `git restore` by an earlier version covers nothing: the user is told, as for the
+/// other rules that are switched off.
+#[test]
+fn a_saved_git_restore_is_reported_as_switched_off() {
+    let saved: Vec<String> = ["git restore", "git status", "git checkout", "git reset"].map(str::to_owned).to_vec();
+    assert_eq!(Rules::new_checked(&saved, &[], false).1, ["git restore"]);
+    assert!(!is_uncertain_rule_with_kind("git restore a.rs", CommandMatch::Exact));
+}
+
+#[test]
+fn a_file_put_back_after_a_command_elsewhere_is_offered_as_it_stands() {
+    let t = Tree::new();
+    std::fs::write(t.at("chat/Makefile"), "").unwrap();
+    let away = t.named("wt");
+    for (command, kind) in [("git checkout Makefile", CommandMatch::Exact), ("git checkout", CommandMatch::Prefix)] {
+        let run = if kind == CommandMatch::Exact { command } else { "git checkout main" };
+        let input = json!({"command": format!("git -C {away} status; {run}")});
+        let offered = Rules::default().would_save_with_kind(&t.chat(), Shell::Bash, bash::NAME, &input);
+        assert!(offered.contains(&(command.to_owned(), kind)), "{offered:?}");
+        assert!(kind == CommandMatch::Prefix || !offered.contains(&("git checkout".to_owned(), CommandMatch::Prefix)));
+    }
+}
+
+/// The settings leave a longer rule out when they are read, so it would be gone after a restart.
+#[test]
+fn a_command_too_long_for_the_settings_is_offered_for_the_session_only() {
+    let t = Tree::new();
+    let command = |len: usize| format!("my-tool {}", "a".repeat(len - "my-tool ".len()));
+    let input = |command: &str| json!({"command": command});
+    let rules = Rules::default();
+    let (fits, long) = (command(MAX_PATTERN), command(MAX_PATTERN + 1));
+    let save = |command: &str| rules.would_save_with_kind(&t.chat(), Shell::Bash, bash::NAME, &input(command));
+    let session = |command: &str| rules.would_keep_for_session(&t.chat(), Shell::Bash, &input(command));
+    assert_eq!((save(&fits), session(&fits)), (vec![(fits.clone(), CommandMatch::Exact)], None));
+    assert_eq!((save(&long), session(&long)), (vec![], Some(long.clone())));
+    // A long command of a program with a known start keeps its short rule.
+    assert_eq!(save(&format!("echo {long}")), [("echo".to_owned(), CommandMatch::Prefix)]);
+    // One that no rule may cover is not offered for the session either.
+    assert_eq!(session(&format!("rm -rf {long}")), None);
+    let several = format!("{long} && my-tool b");
+    let mut rules = Rules::default();
+    assert_eq!(rules.would_keep_for_session(&t.chat(), Shell::Bash, &input(&several)), Some(several.clone()));
+    rules.add_command_with_kind(&several, CommandMatch::Exact);
+    assert!(t.allows(&rules, Shell::Bash, &several) && !t.allows(&rules, Shell::Bash, "my-tool b"));
 }

@@ -593,3 +593,57 @@ fn grep_shows_matching_lines_that_are_not_utf_8() {
     assert!(grep("files_with_matches", "*.srt").contains("film.srt"));
     assert!(!grep("content", "*.txt").contains("not UTF-8"));
 }
+
+#[test]
+fn grep_stops_reading_once_its_limit_is_reached() {
+    let t = Tree::new("grep-limit");
+    let mut body = b"needle\n".repeat(3);
+    body.extend_from_slice(b"needle \xfe\n");
+    t.file("a.txt", body);
+    let grep = |limit: u64| {
+        let input = json!({"pattern": "needle", "output_mode": "content", "head_limit": limit});
+        Grep.call(&t.cx(), &self::input(input)).unwrap()
+    };
+    // Only lines that are shown are spoken of.
+    assert!(!grep(3).contains("stands for a letter"), "{}", grep(3));
+    assert!(grep(4).contains("stands for a letter"), "{}", grep(4));
+}
+
+#[test]
+fn grep_says_when_it_searched_files_that_are_not_utf_8() {
+    let t = Tree::new("grep-1254-none");
+    t.file("film.srt", b"na\xfe\xfd ba\xf0\n");
+    t.file("picture.bin", b"\x89PNG\0\xfe\n");
+    t.file("plain.txt", "ba\u{15f}ka\n");
+    let grep = |pattern: &str, glob: &str, mode: &str| {
+        Grep.call(&t.cx(), &input(json!({"pattern": pattern, "output_mode": mode, "glob": glob}))).unwrap()
+    };
+    for mode in ["content", "count", "files_with_matches"] {
+        let out = grep("ba\u{11f}", "*", mode);
+        assert!(out.starts_with("No matches found.") && out.contains("film.srt"), "{out}");
+        assert!(out.contains("not UTF-8") && out.contains("ASCII"), "{out}");
+        assert!(!out.contains("picture.bin") && !out.contains("plain.txt"), "{out}");
+    }
+    assert!(grep("ba", "*.srt", "content").contains("in ASCII letters"));
+    assert_eq!(grep("none", "*.txt", "content"), "No matches found.");
+}
+
+#[test]
+fn grep_finds_the_end_of_a_line_in_crlf_files() {
+    let t = Tree::new("grep-crlf");
+    t.file("dos.txt", "one end\r\nend two\r\n\r\nend\r\n");
+    t.file("unix.txt", "one end\nend two\n\nend\n");
+    for file in ["dos.txt", "unix.txt"] {
+        let grep = |pattern: &str| {
+            let input = json!({"pattern": pattern, "output_mode": "content", "path": file});
+            let out = Grep.call(&t.cx(), &self::input(input)).unwrap();
+            out.lines().map(|l| l.rsplit(':').nth(1).unwrap_or(l).to_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(grep("end$"), ["1", "4"], "{file}");
+        assert_eq!(grep("^end$"), ["4"], "{file}");
+        assert_eq!(grep("^$"), ["3"], "{file}");
+        assert_eq!(grep("^.{7}$"), ["1", "2"], "{file}");
+        assert_eq!(grep(r"end\s"), ["2"], "{file}");
+        assert_eq!(grep(r"end\r"), if file == "dos.txt" { &["1", "4"][..] } else { &["No matches found."] }, "{file}");
+    }
+}

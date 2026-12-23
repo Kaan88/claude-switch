@@ -103,17 +103,30 @@ pub struct Context {
     pub(crate) capture_root: Option<PathBuf>,
 }
 
-/// A file as it was when read: its size and modification time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A file as it was when read: its size and modification time, and what it held, since a save may
+/// leave both as they were.
+#[derive(Debug, Clone, Copy)]
 pub struct Stamp {
     len: u64,
     modified: Option<SystemTime>,
+    held: Option<crate::undo::Sum>,
 }
 
 impl Stamp {
+    /// Of a file whose content is not looked at.
     pub fn of(path: &Path) -> Option<Stamp> {
         let m = std::fs::metadata(path).ok()?;
-        Some(Stamp { len: m.len(), modified: m.modified().ok() })
+        Some(Stamp { len: m.len(), modified: m.modified().ok(), held: None })
+    }
+
+    /// Whether `now` has the same size and time.
+    pub(crate) fn like(&self, now: Option<Stamp>) -> bool {
+        now.is_some_and(|now| (self.len, self.modified) == (now.len, now.modified))
+    }
+
+    /// Whether these bytes are the ones that were read.
+    pub(crate) fn held(&self, bytes: &[u8]) -> bool {
+        self.held == Some(crate::undo::Sum::of_bytes(bytes))
     }
 }
 
@@ -372,6 +385,28 @@ impl Context {
         self.approved_reads.lock().unwrap().remove(request_id)
     }
 
+    /// The file a Write or Edit call that asks is for, to save with the question.
+    pub(crate) fn asked_target(&self, request_id: &str) -> Option<PathBuf> {
+        self.asked_targets.lock().unwrap().get(request_id).cloned()
+    }
+
+    /// For a question that comes back with its conversation: what its answer holds for. One saved by a
+    /// version that kept no target holds for the file its card shows now.
+    pub(crate) fn restore_asked_target(&self, ask: &crate::approval::Pending) {
+        use crate::approval::AskedTarget;
+        if !matches!(ask.name.as_str(), "Write" | "Edit") {
+            return;
+        }
+        match &ask.target {
+            AskedTarget::File(target) => {
+                self.asked_targets.lock().unwrap().insert(ask.id.clone(), target.clone());
+            }
+            AskedTarget::NotSaved => self.note_asked_target(&ask.id, &ask.input),
+            // No answer to it writes.
+            AskedTarget::Unknown => drop(self.asked_targets.lock().unwrap().remove(&ask.id)),
+        }
+    }
+
     fn write_target(&self, input: &JsonObject) -> Option<PathBuf> {
         Some(crate::path_policy::resolve_path(&self.cwd, &self.resolve(string(input, "file_path")?)))
     }
@@ -529,11 +564,15 @@ impl Context {
     }
 
     pub fn note_read(&self, path: &Path) {
-        self.note_stamp(path, Stamp::of(path));
+        let stamp = Stamp::of(path);
+        if let Ok(bytes) = std::fs::read(path) {
+            self.note_stamp(path, stamp, crate::undo::Sum::of_bytes(&bytes));
+        }
     }
 
-    pub(crate) fn note_stamp(&self, path: &Path, stamp: Option<Stamp>) {
-        if let Some(stamp) = stamp {
+    /// `stamp` was taken before `held` was read from the file.
+    pub(crate) fn note_stamp(&self, path: &Path, stamp: Option<Stamp>, held: crate::undo::Sum) {
+        if let Some(stamp) = stamp.map(|stamp| Stamp { held: Some(held), ..stamp }) {
             // Under its real place, so that a link and what it leads to are one file.
             let file = crate::path_policy::resolve_path(&self.cwd, path);
             self.read.lock().unwrap().insert(file, stamp);
@@ -546,7 +585,7 @@ impl Context {
         // The stamp first: a save after it changes the stamp, one before it the bytes.
         let stamp = Stamp::of(path);
         if std::fs::read(path).is_ok_and(|now| now == written) {
-            self.note_stamp(path, stamp);
+            self.note_stamp(path, stamp, crate::undo::Sum::of_bytes(written));
         }
     }
 
@@ -953,10 +992,12 @@ impl Tools {
         }
     }
 
-    /// Drops any retained MCP connection or search-provider reference for `call_id` when a call
+    /// Drops any retained MCP connection or search-provider reference, and the target of a Write or Edit,
+    /// for `call_id` when a call
     /// is rejected, denied unattended, or invalidated.
     pub(crate) fn release_bound_call(&self, call_id: &str) {
         self.bound_calls.lock().unwrap().remove(call_id);
+        self.cx.asked_targets.lock().unwrap().remove(call_id);
     }
 
     /// Drops all retained per-call MCP connection and search-provider references when a turn
@@ -1066,12 +1107,18 @@ impl Tools {
         if by_rule || matches!(call.name.as_ref(), "Read" | "Grep" | "Glob" | "Write" | "Edit") {
             let (cx, name, input) = (self.cx.clone(), call.name.to_string(), call.arguments.clone());
             let servers = self.servers_for(request_id);
-            let asked = cx.asked_targets.lock().unwrap().remove(request_id);
+            // Models may use an id again: the target is a write's only.
+            let asked = writes.then(|| cx.asked_targets.lock().unwrap().remove(request_id)).flatten();
             let checked = crate::runtime::on_disk(move || {
                 cx.recheck(&name, input.as_ref(), by_rule, &servers)?;
-                let now = asked.as_ref().and(input.as_ref()).and_then(|input| cx.write_target(input));
-                match asked.zip(now) {
-                    Some((asked, now)) if !crate::path_policy::paths_equal(&asked, &now) => Err(format!(
+                let now = input.as_ref().filter(|_| writes).and_then(|input| cx.write_target(input));
+                match (asked, now) {
+                    (None, Some(now)) => Err(format!(
+                        "It is not known which file this call was decided on, so {} was not changed. Make the call \
+                         again.",
+                        shown(&now)
+                    )),
+                    (Some(asked), Some(now)) if !crate::path_policy::paths_equal(&asked, &now) => Err(format!(
                         "A link changed since this call was decided on: it leads to {} now, not to {}. Nothing was \
                          written; make the call again.",
                         shown(&now),

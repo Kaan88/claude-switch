@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LockResult, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 use crate::panics::Held as _;
-use claude_switch_core::config::NativeCommandMatch as CommandMatch;
+use claude_switch_core::config::{MAX_NATIVE_PATTERN as MAX_PATTERN, NativeCommandMatch as CommandMatch};
 use globset::GlobMatcher;
 use serde_json::Value;
 
@@ -872,6 +872,10 @@ pub fn is_uncertain_rule_with_kind(pattern: &str, kind: CommandMatch) -> bool {
     if runs_anything_saved(&words) {
         return true;
     }
+    // `git restore`, saved by an earlier version: it covers nothing any more.
+    if words.len() == 2 && discards_work(&words) {
+        return true;
+    }
     words.len() == 1
         && (is_deletion(&words)
             || is_writer(&words)
@@ -1370,6 +1374,12 @@ impl Rules {
         self.ask_reason_with_env(cwd, shell, name, input, &EnvView::process())
     }
 
+    /// What the card of a call that asks says: [`Self::ask_reason`], and for a Write or Edit through a
+    /// link the file it will change, also where nothing else needs a word.
+    pub fn card_reason(&self, cwd: &Path, shell: Shell, name: &str, input: &Value) -> Option<String> {
+        naming_the_link(cwd, name, input, self.ask_reason(cwd, shell, name, input))
+    }
+
     /// Like [`Self::ask_reason`], with an explicit [`EnvView`] for deterministic tests.
     pub fn ask_reason_with_env(
         &self,
@@ -1811,6 +1821,8 @@ impl Rules {
 
     /// What "Always" would save for this call: command patterns with explicit [`CommandMatch`]
     /// (`Prefix` or `Exact`) or path globs. Empty when no rule may cover it.
+    ///
+    /// Empty as well for a rule longer than the settings keep: it would be gone after a restart.
     pub fn would_save_with_kind(
         &self,
         cwd: &Path,
@@ -1818,6 +1830,21 @@ impl Rules {
         name: &str,
         input: &Value,
     ) -> Vec<(String, CommandMatch)> {
+        let save = self.would_cover(cwd, shell, name, input);
+        if save.iter().any(|(pattern, _)| pattern.len() > MAX_PATTERN) { Vec::new() } else { save }
+    }
+
+    /// The command to allow for this session, as it stands, where only its length keeps
+    /// [`Self::would_save_with_kind`] from offering a rule.
+    pub fn would_keep_for_session(&self, cwd: &Path, shell: Shell, input: &Value) -> Option<String> {
+        let long = |(pattern, _): &(String, CommandMatch)| pattern.len() > MAX_PATTERN;
+        let script = input["command"].as_str()?.trim();
+        (self.would_cover(cwd, shell, bash::NAME, input).iter().any(long)
+            && !is_uncertain_rule_with_kind(script, CommandMatch::Exact))
+        .then(|| script.to_owned())
+    }
+
+    fn would_cover(&self, cwd: &Path, shell: Shell, name: &str, input: &Value) -> Vec<(String, CommandMatch)> {
         let env = EnvView::process();
         let plain = Rules { private: self.private.clone(), readable: self.readable.clone(), ..Rules::default() };
         if plain.ask_reason_with_env(cwd, shell, name, input, &env).is_some() {
@@ -1843,7 +1870,11 @@ impl Rules {
                         let saved = !is_uncertain_rule_with_kind(&script, CommandMatch::Exact);
                         return if saved { vec![(script, CommandMatch::Exact)] } else { Vec::new() };
                     }
-                    _ => commands.into_iter().map(|words| (words, false)).collect(),
+                    _ => {
+                        let here = [cwd.to_path_buf()];
+                        let file = |words: &[String]| checks_out_a_file(words, &here);
+                        commands.into_iter().map(|words| (file(&words), words)).map(|(f, words)| (words, f)).collect()
+                    }
                 };
                 let mut out: Vec<(String, CommandMatch)> = Vec::new();
                 for (words, file) in &commands {
@@ -1996,7 +2027,9 @@ fn checks_out_a_file(words: &[String], folders: &[PathBuf]) -> bool {
     }
     let mut names = rest.iter().filter(|w| !is_option(w));
     let (Some(name), None) = (names.next(), names.next()) else { return false };
-    !rest.iter().any(|w| w == "-b" || w == "--orphan")
+    // These take a commit or a branch, never a file.
+    let no_file = ["-b", "--orphan", "-d", "--detach", "-t", "--track"];
+    !rest.iter().any(|w| no_file.contains(&w.as_str()))
         && folders.iter().any(|folder| std::fs::symlink_metadata(folder.join(name)).is_ok())
 }
 
@@ -2285,6 +2318,28 @@ pub(crate) fn inside(cwd: &Path, path: &str) -> Option<String> {
     let rel = resolved.strip_prefix(&cwd).ok()?;
     let names: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
     (!names.is_empty()).then(|| names.join("/"))
+}
+
+/// `reason`, naming the file that a Write or Edit changes where its path is a link or goes through one.
+pub(crate) fn naming_the_link(cwd: &Path, name: &str, input: &Value, reason: Option<String>) -> Option<String> {
+    let Some(raw) = input["file_path"].as_str().filter(|_| matches!(name, "Write" | "Edit")) else { return reason };
+    let path = path_policy::resolve_tool_path(cwd, raw, &EnvView::process());
+    let target = path_policy::link_target(&path).or_else(|| {
+        // A link among the folders between the working folder and the file.
+        let cwd = path_policy::normalize_lexical(cwd);
+        let named = path_policy::normalize_lexical(&path);
+        path_policy::strip_prefix_platform(&named, &cwd)?
+            .ancestors()
+            .skip(1)
+            .any(|folder| path_policy::link_target(&cwd.join(folder)).is_some_and(|_| !folder.as_os_str().is_empty()))
+            .then(|| path_policy::resolve_path(&cwd, &path))
+    });
+    let Some(target) = target.map(|target| target.display().to_string()) else { return reason };
+    Some(match reason {
+        Some(why) if why.contains(&target) => why,
+        Some(why) => format!("{why} The path is a link: {target} is what changes."),
+        None => format!("The path is a link: {target} is what changes."),
+    })
 }
 
 fn script_mentions_path(script: &str, path: &str) -> bool {

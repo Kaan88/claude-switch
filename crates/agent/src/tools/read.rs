@@ -119,7 +119,7 @@ impl Read {
         let stamp = super::Stamp::of(path);
         let read_error = |e| format!("Cannot read {}: {e}", shown(path));
         let file = std::fs::File::open(path).map_err(read_error)?;
-        let mut reader = BufReader::new(Utf8Seen { file, split: Vec::new(), bad: false });
+        let mut reader = BufReader::new(Seen { file, utf8: Utf8::default(), held: crate::undo::Sum::EMPTY });
         let prefix = reader.fill_buf().map_err(read_error)?;
         if !command_log && let Some(mime) = super::read_media::image_mime(prefix) {
             return super::read_media::image(reader, meta.len(), path, mime, cx.read_images);
@@ -169,12 +169,12 @@ impl Read {
             out.push_str(&row);
             last = total;
         }
-        cx.note_stamp(path, stamp);
+        if total > 0 && offset > total {
+            return Err(format!("{} has {total} lines; offset {offset} is past the end.", shown(path)));
+        }
+        cx.note_stamp(path, stamp, reader.get_ref().held);
         if total == 0 {
             return Ok(vec![ContentBlock::text(format!("{} is empty.", shown(path)))]);
-        }
-        if offset > total {
-            return Err(format!("{} has {total} lines; offset {offset} is past the end.", shown(path)));
         }
         if last < total {
             let why = if cut_by_bytes { format!("{} KiB", MAX_BYTES / 1024) } else { format!("{limit} lines") };
@@ -184,37 +184,56 @@ impl Read {
                 last + 1
             ));
         }
-        let seen = reader.get_ref();
-        if !command_log && (seen.bad || !seen.split.is_empty()) {
-            out.push_str(
+        if !command_log && !reader.get_ref().utf8.is_text(true) {
+            out.push_str(&format!(
                 "\n[This file is not UTF-8 text: some letters are not shown right here (as \u{FFFD} or missing). Write \
-                 and Edit do not change it. Convert it to UTF-8 with a command first and read it again, or write it in \
-                 its own encoding (such as Windows-1254) with a command.]\n",
-            );
+                 and Edit do not change it. {}]\n",
+                super::write::own_encoding()
+            ));
         }
         Ok(vec![ContentBlock::text(out)])
     }
 }
 
-/// A file, and whether what was read of it so far is UTF-8.
-struct Utf8Seen {
-    file: std::fs::File,
-    /// The start of a letter whose other bytes come with the next read.
+/// Whether what was seen of a file so far is UTF-8.
+#[derive(Default)]
+pub(super) struct Utf8 {
+    /// The start of a letter whose other bytes come next.
     split: Vec<u8>,
     bad: bool,
 }
 
-impl io::Read for Utf8Seen {
+impl Utf8 {
+    pub(super) fn see(&mut self, bytes: &[u8]) {
+        if self.bad {
+            return;
+        }
+        self.split.extend_from_slice(bytes);
+        match std::str::from_utf8(&self.split).map_err(|e| (e.valid_up_to(), e.error_len())) {
+            Ok(_) => self.split.clear(),
+            Err((whole, None)) => drop(self.split.drain(..whole)),
+            Err(_) => self.bad = true,
+        }
+    }
+
+    /// `whole`: the file was seen to its end.
+    pub(super) fn is_text(&self, whole: bool) -> bool {
+        !self.bad && (!whole || self.split.is_empty())
+    }
+}
+
+/// A file, and what was read of it so far.
+struct Seen {
+    file: std::fs::File,
+    utf8: Utf8,
+    held: crate::undo::Sum,
+}
+
+impl io::Read for Seen {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.file.read(buf)?;
-        if !self.bad && n > 0 {
-            self.split.extend_from_slice(&buf[..n]);
-            match std::str::from_utf8(&self.split).map_err(|e| (e.valid_up_to(), e.error_len())) {
-                Ok(_) => self.split.clear(),
-                Err((whole, None)) => drop(self.split.drain(..whole)),
-                Err(_) => self.bad = true,
-            }
-        }
+        self.utf8.see(&buf[..n]);
+        self.held = self.held.and(&buf[..n]);
         Ok(n)
     }
 }

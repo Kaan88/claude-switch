@@ -19,6 +19,9 @@ use crate::tools::{ASKING, bash};
 /// Operation-note key storing exact `{server, tool, fingerprint}` records for pending MCP
 /// permission questions on their `ToolConfirmation` message.
 pub(crate) const MCP_ASKS_NOTE: &str = "mcp_asks";
+/// The note on a question's message that says which file each Write or Edit it asks about is for;
+/// `null` where the path cannot be written down.
+pub(crate) const WRITE_TARGETS_NOTE: &str = "write_targets";
 
 /// Exact MCP server and tool identity recorded with a pending MCP permission question so reopen
 /// binds only to that exact `(server, fingerprint)` and never guesses from the wire tool name.
@@ -69,7 +72,13 @@ impl Policy {
             return ApprovalDecision::Ask { prompt: None };
         };
         let reason = (unattended.0)(name, &input);
-        (self.declined)(Pending { id: id.to_owned(), name: name.to_owned(), input, mcp: None });
+        (self.declined)(Pending {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            input,
+            mcp: None,
+            target: AskedTarget::NotSaved,
+        });
         ApprovalDecision::Deny { reason }
     }
 
@@ -192,6 +201,9 @@ impl Policy {
                         && scope.as_ref().is_ok_and(|scope| session.covers(scope, &rules));
                     found.scope = Some(scope);
                 }
+                if !found.allowed {
+                    found.reason = crate::rules::naming_the_link(&cwd, &name, &input, found.reason);
+                }
                 found
             })
             .await
@@ -262,6 +274,16 @@ pub struct Pending {
     /// Exact MCP server/tool/fingerprint recorded when the question was asked (`None` for
     /// non-MCP tools or older session files written before this record existed).
     pub mcp: Option<RecordedMcp>,
+    /// The file a Write or Edit was asked about.
+    pub(crate) target: AskedTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AskedTarget {
+    File(std::path::PathBuf),
+    /// Saved by a version that did not keep it, or no Write or Edit.
+    NotSaved,
+    Unknown,
 }
 
 /// The calls waiting for an answer, in the order they were made. Only the current turn's, as the
@@ -289,6 +311,7 @@ pub fn pending(conversation: &Conversation) -> Vec<Pending> {
     let mut seen = HashSet::new();
     for m in messages.iter().filter(|m| !crate::history::inherited(m)) {
         let recorded_map = m.metadata.operation_note("native", MCP_ASKS_NOTE);
+        let targets = m.metadata.operation_note("native", WRITE_TARGETS_NOTE);
         for c in &m.content {
             if let MessageContent::ActionRequired(a) = c
                 && let ActionRequiredData::ToolConfirmation { id, tool_name, arguments, .. } = &a.data
@@ -305,6 +328,11 @@ pub fn pending(conversation: &Conversation) -> Vec<Pending> {
                     name: tool_name.clone(),
                     input: serde_json::Value::Object(arguments.clone()),
                     mcp,
+                    target: match targets.and_then(|v| v.get(id)) {
+                        None => AskedTarget::NotSaved,
+                        Some(serde_json::Value::String(path)) => AskedTarget::File(path.into()),
+                        Some(_) => AskedTarget::Unknown,
+                    },
                 });
             }
         }

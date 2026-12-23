@@ -113,6 +113,7 @@ fn a_redirect_to_another_port_is_not_followed() {
     )]);
     let reply = fetch(&format!("{redirector}/go")).unwrap();
     assert!(!reply.contains("OTHER-SERVER") && reply.contains(&format!("{other}/x")), "{reply}");
+    assert!(reply.contains("another port") && !reply.contains("approval"), "{reply}");
 }
 
 #[test]

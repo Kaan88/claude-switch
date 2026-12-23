@@ -1416,9 +1416,10 @@ impl Inner {
         self.meter.rules_changed.store(true, std::sync::atomic::Ordering::Release);
     }
 
-    /// Session-only grant for non-Bash permission cards (WebFetch domain, WebSearch): applies to
-    /// the live session rules immediately and records into `meter.session_only` so Settings syncs
-    /// keep it for the rest of this session without persisting it to disk.
+    /// Session-only grant for non-Bash permission cards (WebFetch domain, WebSearch) and a command too
+    /// long for the settings: applies to the live session rules immediately and records into
+    /// `meter.session_only` so Settings syncs keep it for the rest of this session without
+    /// persisting it to disk.
     fn for_session_non_bash(&self, ask: PermissionAsk) {
         *self.rules_before.lock().unwrap() = Some(self.session.rules().read().unwrap().clone());
         let mut rules = self.session.rules().write().unwrap();
@@ -1438,6 +1439,17 @@ impl Inner {
                 let Some(canonical) = rules.add_saved_folder(Path::new(&folder)) else { return };
                 let text = canonical.to_string_lossy().into_owned();
                 (NativeRuleKind::WriteFolder, vec![(text, NativeCommandMatch::Prefix)], None)
+            }
+            // Outside auto mode, a command too long for the settings: the rule is this session's.
+            _ if ask.action == "bash" => {
+                let call = self.ask_calls.get(&(ask.key.session.clone(), ask.key.id.clone()));
+                let Some(command) = call.and_then(|(_, input)| input["command"].as_str()).map(str::trim) else {
+                    return;
+                };
+                if !rules.add_command_with_kind(command, NativeCommandMatch::Exact) {
+                    return;
+                }
+                (NativeRuleKind::Command, vec![(command.to_owned(), NativeCommandMatch::Exact)], None)
             }
             _ => return,
         };
@@ -1603,6 +1615,11 @@ impl Inner {
                 card.covers.session = rules.auto.then_some(SessionCommand::Exact { outside: false });
                 offer.kinds = rules.would_save_with_kind(asking.cwd(), Shell::here(), name, input);
                 card.native_scope = (!offer.kinds.is_empty()).then_some(NativeScope::Shell);
+                // No rule the settings can keep: this session can.
+                if !rules.auto && rules.would_keep_for_session(asking.cwd(), Shell::here(), input).is_some() {
+                    card.for_session = true;
+                    card.covers.session = Some(SessionCommand::Exact { outside: false });
+                }
             }
             card.save = offer.kinds.iter().map(|(p, _)| p.clone()).collect();
             card.covers.exact =
@@ -1858,8 +1875,9 @@ impl Inner {
                     return;
                 };
                 // "No, and tell the agent what to do instead": the reason is the call's result.
-                let bash_for_session = decision == Decision::ForSession && card.action == "bash";
-                let non_bash_for_session = decision == Decision::ForSession && card.action != "bash";
+                let auto = self.session.rules().read().unwrap().auto;
+                let bash_for_session = decision == Decision::ForSession && card.action == "bash" && auto;
+                let non_bash_for_session = decision == Decision::ForSession && !bash_for_session;
                 let answer = match message.filter(|m| !m.trim().is_empty()) {
                     _ if bash_for_session => Answer::ForSession,
                     _ if decision != Decision::Reject => Answer::Once,
