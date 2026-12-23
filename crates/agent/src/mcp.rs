@@ -45,7 +45,8 @@ pub struct ServerSpec {
     pub command: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
-    /// Its tools that only read: they run without asking (Browse's reading tools).
+    /// Its tools that read: they run without asking (Browse's reading tools, when the arguments of
+    /// the call only read too).
     pub quiet: Vec<String>,
     /// How long a call may hold the turn before it moves to the background; `None`: [`PATIENCE`].
     pub patience: Option<Duration>,
@@ -197,11 +198,12 @@ impl OfferedServer {
         self.tools.iter().any(|t| t.name == rest).then_some(rest)
     }
 
-    pub(crate) fn is_quiet(&self, session_name: &str) -> bool {
+    pub(crate) fn is_quiet(&self, session_name: &str, input: &JsonObject) -> bool {
         let Some(tool) = self.tool_name(session_name) else {
             return false;
         };
-        self.spec.quiet.iter().any(|q| q == tool)
+        use claude_switch_core::config::{BROWSE_READING, browse_reads};
+        self.spec.quiet.iter().any(|q| q == tool) && (!BROWSE_READING.contains(&tool) || browse_reads(tool, input))
     }
 }
 

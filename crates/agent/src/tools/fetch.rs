@@ -49,6 +49,14 @@ impl Handler for WebFetch {
     }
 }
 
+/// Whether a redirect stays with the server it came from: the same host, scheme and port, or that
+/// host's usual port for `https` instead of the one for `http`.
+fn same_fetch_server(from: &url::Url, to: &url::Url) -> bool {
+    let place = |url: &url::Url| (url.scheme() == "https", url.port_or_known_default());
+    same_fetch_host(from, to)
+        && (place(from) == place(to) || (place(from) == (false, Some(80)) && place(to) == (true, Some(443))))
+}
+
 fn same_fetch_host(a: &url::Url, b: &url::Url) -> bool {
     match (a.host(), b.host()) {
         (Some(url::Host::Domain(da)), Some(url::Host::Domain(db))) => {
@@ -86,10 +94,15 @@ fn fetch(url: url::Url) -> Output {
                         "{current} redirected to a non-http(s) address ({next}); it was not followed."
                     ));
                 }
-                if !same_fetch_host(&current, &next) {
+                if !same_fetch_server(&current, &next) {
+                    let (what, asks) = if same_fetch_host(&current, &next) {
+                        ("port or protocol", "")
+                    } else {
+                        ("host", "; another host requires approval")
+                    };
                     return Ok(format!(
-                        "{current} redirected to {next} on another host. Call WebFetch with {next} if you want to \
-                         fetch it; another host requires approval."
+                        "{current} redirected to {next} on another {what}. Call WebFetch with {next} if you want to \
+                         fetch it{asks}."
                     ));
                 }
                 hops += 1;
@@ -115,10 +128,12 @@ fn fetch(url: url::Url) -> Output {
             return Err(format!("{current} is not text ({kind}); it was not read."));
         }
         let mut body = Vec::new();
+        let mut cut = false;
         while let Some(chunk) = response.chunk().await.map_err(|e| format!("{current} broke off: {e}"))? {
             body.extend_from_slice(&chunk);
             if body.len() > MAX_BYTES {
                 body.truncate(MAX_BYTES);
+                cut = true;
                 break;
             }
         }
@@ -130,6 +145,9 @@ fn fetch(url: url::Url) -> Output {
             text = text.chars().take(MAX_CHARS).collect();
             text.push_str(&format!("\n\n[Cut: {MAX_CHARS} of {full} characters shown.]"));
         }
+        if cut {
+            text.push_str(&format!("\n\n[Cut: only the first {} MiB of the page were read.]", MAX_BYTES / 1024 / 1024));
+        }
         let final_url = current;
         let mut head = format!("{final_url}");
         if final_url != url {
@@ -140,4 +158,26 @@ fn fetch(url: url::Url) -> Output {
         }
         Ok(format!("{head}\n\n{text}"))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_fetch_server;
+
+    #[test]
+    fn a_redirect_stays_with_the_server_or_goes_to_its_https() {
+        let same = |from: &str, to: &str| same_fetch_server(&from.parse().unwrap(), &to.parse().unwrap());
+        assert!(same("https://a.example/x", "https://A.example:443/y"));
+        assert!(same("http://a.example:8080/x", "http://a.example:8080/y"));
+        assert!(same("http://a.example/x", "https://a.example/x"));
+        for (from, to) in [
+            ("https://a.example/x", "http://a.example/x"),
+            ("https://a.example/x", "https://a.example:8443/x"),
+            ("http://a.example/x", "http://a.example:8080/x"),
+            ("http://a.example:8080/x", "https://a.example/x"),
+            ("https://a.example/x", "https://b.example/x"),
+        ] {
+            assert!(!same(from, to), "{from} {to}");
+        }
+    }
 }
