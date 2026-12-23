@@ -3082,7 +3082,7 @@ pub(super) fn state_infobar(status: &Status, native: bool) -> Option<InfoBar> {
                     .closable(false)
                     .side_actions(true)
                     .action_with(ACT_REDO, "Redo", ActionKind::Accent);
-                if status.native_handover_waiting {
+                if status.native_handover_waiting || status.native_handover_writing {
                     if status.panels.children.iter().any(|c| c.state.active()) {
                         bar = bar.action_with(
                             NATIVE + crate::native_chat::STOP_HANDOVER_CHILDREN,
@@ -3100,7 +3100,9 @@ pub(super) fn state_infobar(status: &Status, native: bool) -> Option<InfoBar> {
             }
             if status.native_handover_waiting {
                 let has_children = status.panels.children.iter().any(|c| c.state.active());
-                let detail = if has_children {
+                let detail = if !status.native_line.is_empty() {
+                    crate::native_chat::HANDOVER_WAITS_FOR_SENDS
+                } else if has_children {
                     crate::native_chat::HANDOVER_WAITS_FOR_CHILDREN
                 } else {
                     crate::native_chat::HANDOVER_WAITS_FOR_TURN
@@ -3119,6 +3121,21 @@ pub(super) fn state_infobar(status: &Status, native: bool) -> Option<InfoBar> {
                     "Cancel",
                     ActionKind::Secondary,
                 ));
+            }
+            if status.native_handover_writing {
+                let bar = InfoBar::new(Severity::Info, "Writing the handover", crate::native_chat::HANDOVER_WRITING)
+                    .closable(false)
+                    .side_actions(true)
+                    .action_with(NATIVE + crate::native_chat::CANCEL_HANDOVER, "Cancel", ActionKind::Secondary);
+                return Some(if status.native_switch_waiting {
+                    bar.action_with(
+                        NATIVE + crate::native_chat::CANCEL_SWITCH,
+                        "Keep this model",
+                        ActionKind::Secondary,
+                    )
+                } else {
+                    bar
+                });
             }
             if status.native_switch_waiting {
                 let detail = if status.notice.as_deref() == Some(crate::native_chat::WAITS_FOR_CHILDREN)
@@ -3254,12 +3271,11 @@ fn build_sessions_cascade(
         Some(Err(message)) => Some(*message),
         Some(Ok(rows)) if rows.is_empty() => Some("No sessions in this project"),
         Some(Ok(rows)) => {
-            let offset = claude_switch_core::clock::local_offset_minutes();
             for (i, row) in rows.iter().enumerate() {
                 let time = if row.updated == 0 {
                     "Time unknown".to_owned()
                 } else {
-                    crate::details::local_date_time(row.updated, offset)
+                    crate::details::local_date_time(row.updated)
                 };
                 let title = if started_with == Some(row.id.as_str()) {
                     format!("Started with · {}", row.title)

@@ -1,11 +1,14 @@
-//! What a native tab sends without a new press, and in which order: random runs of everything that
-//! sends, holds or stops a message, against the real port, session and queue.
+//! What a native tab sends without a new press, and in which order: random runs of messages with and
+//! without pictures, goals, Send now, Send again, Take back, Stop, model changes, handovers and
+//! restarts, against the real port, session and queue. Not in them: usage limits, a staged undo,
+//! permission questions, failed turns and subagents.
 //!
 //! - A message has one automatic sender at most, and goes in once.
 //! - Stop ends all of them; "Stop and send now" sends its batch and nothing else.
 //! - Otherwise messages and goals go in the order in which the user sent them, a message to the model
 //!   it was sent for.
 //! - A message that goes by itself says so, and one that says so does go.
+//! - A handover comes after every message sent before it.
 //!
 //! `CS_ORDER_SEED` runs one seed, `CS_ORDER_RUNS` that many from it on.
 use std::sync::mpsc;
@@ -54,6 +57,10 @@ struct Run {
     lookup: Option<mpsc::Sender<bool>>,
     sent: Vec<Sent>,
     saving: Vec<Saving>,
+    /// Pressed Take back, which the pane still saves.
+    taking: Vec<String>,
+    /// The user asked for a handover, which has not begun.
+    handover: bool,
     presses: usize,
     operation: u64,
     seen: usize,
@@ -109,6 +116,8 @@ impl Run {
             lookup: None,
             sent: Vec::new(),
             saving: Vec::new(),
+            taking: Vec::new(),
+            handover: false,
             presses: 0,
             operation: 0,
             seen: 0,
@@ -125,13 +134,15 @@ impl Run {
 
     fn fail(&self, why: &str) -> ! {
         panic!(
-            "seed {} (CS_ORDER_SEED={}): {why}\nsteps: {:#?}\nsent: {:#?}\noutgoing: {:?}\nline: {:?}",
+            "seed {} (CS_ORDER_SEED={}): {why}\nsteps: {:#?}\nsent: {:#?}\noutgoing: {:?}\nline: {:?}\nrun: {:?}, notice: {:?}",
             self.seed,
             self.seed,
             self.trace,
             self.sent,
             self.status.outgoing.iter().map(|o| (&o.id, &o.state)).collect::<Vec<_>>(),
             self.status.native_line,
+            self.status.run,
+            self.status.notice,
         )
     }
 
@@ -167,7 +178,9 @@ impl Run {
         self.port.submitting(&self.saving.iter().map(|s| s.id.clone()).collect::<Vec<_>>());
         for update in self.port.drain() {
             match update {
-                Update::Status(status) => self.status = *status,
+                Update::Status(status) => {
+                    self.status = *status;
+                }
                 Update::PutBack { id, .. } => {
                     if let Some(sent) = self.sent.iter_mut().find(|s| s.id == id) {
                         sent.done = true;
@@ -191,6 +204,7 @@ impl Run {
         }
         drop(inner);
         self.look_at_requests();
+        self.hand_over();
         let inner = self.port.inner.lock().unwrap();
         let sends = self.meter.switch_sends.lock().unwrap();
         let mut owned: Vec<_> = inner.line.iter().map(|w| &w.id).chain(sends.iter().map(|s| &s.id)).collect();
@@ -202,6 +216,28 @@ impl Run {
         if twice {
             self.fail("a message has two automatic senders");
         }
+    }
+
+    /// As the window does after every drain: a handover that waits begins once it may. Its summary is
+    /// taken as cancelled, so the session goes on.
+    fn hand_over(&mut self) {
+        use std::sync::atomic::Ordering;
+        if !self.handover || !self.meter.session_at_rest() || self.meter.sends_wait.load(Ordering::Acquire) {
+            return;
+        }
+        let here = self.meter.target(false).unwrap().model.id;
+        // One for another model goes after the change, which waits for the handover.
+        let left = self
+            .sent
+            .iter()
+            .find(|s| !s.done && !s.goal && s.pressed.as_ref().is_some_and(|(_, model)| *model == here))
+            .filter(|_| self.target() == here);
+        if let Some(left) = left {
+            self.fail(&format!("the handover overtakes {}", left.id));
+        }
+        self.handover = false;
+        self.meter.handover_waiting.store(false, Ordering::Release);
+        self.port.inner.lock().unwrap().session.handing_over(false);
     }
 
     /// Every message and goal that went in since the last look, in the order the model got them.
@@ -322,6 +358,10 @@ impl Run {
     }
 
     fn dispatch(&mut self) {
+        for id in std::mem::take(&mut self.taking) {
+            let operation = self.operation();
+            self.command(Command::TakeBack { operation, id });
+        }
         for saved in std::mem::take(&mut self.saving) {
             let operation = self.operation();
             if saved.stopped || saved.model != self.target() {
@@ -342,6 +382,11 @@ impl Run {
             saved.stopped = true;
         }
         let inner = self.port.inner.lock().unwrap();
+        // The window ends a handover that waits, too.
+        if std::mem::take(&mut self.handover) {
+            self.meter.handover_waiting.store(false, std::sync::atomic::Ordering::Release);
+            inner.session.handing_over(false);
+        }
         for sent in &mut self.sent {
             sent.cut = inner.status.outgoing.iter().any(|o| o.id == sent.id && o.state != SendState::Held);
             if !batch.contains(&sent.id) {
@@ -363,12 +408,21 @@ impl Run {
             }
         }
         self.command(Command::Model(ModelRef { provider: "Claude".into(), id: model.into(), variant: None }));
+        // What still waits here for the model that is left is held at the next look.
+        if self.meter.switch.lock().unwrap().is_some() {
+            let inner = self.port.inner.lock().unwrap();
+            for sent in self.sent.iter_mut().filter(|s| inner.line.iter().any(|w| w.id == s.id)) {
+                sent.pressed = None;
+            }
+        }
         self.picked = true;
     }
 
     /// The pane opened again: for the picked model as the window does it, or after a restart.
     fn reopen(&mut self, change: bool) {
         self.dispatch();
+        // The window ends with the app, and makes no change before a handover that waits.
+        self.handover = false;
         if !change {
             // The old session ends with the app: nothing of it goes on beside the new one.
             let session = self.port.inner.lock().unwrap().session.clone();
@@ -406,7 +460,7 @@ impl Run {
         let rows = |run: &Run, pick: &dyn Fn(&Outgoing) -> bool| -> Vec<String> {
             run.status.outgoing.iter().filter(|o| pick(o)).map(|o| o.id.clone()).collect()
         };
-        let said = match self.roll(20) {
+        let said = match self.roll(21) {
             0..=6 => {
                 let id = format!("m{step:03}z");
                 let picture = self.roll(3) == 0;
@@ -472,7 +526,7 @@ impl Run {
             16 => {
                 let change = self.meter.switch.lock().unwrap().is_some();
                 let restart = self.roll(3) == 0;
-                let done = self.rests() && change && !restart;
+                let done = self.rests() && change && !restart && !self.handover;
                 if done || restart {
                     self.reopen(done);
                 }
@@ -487,8 +541,9 @@ impl Run {
                 // A row's button is pressed as the row is shown now.
                 self.settle();
                 let queued = rows(self, &|o| o.state == SendState::Queued);
-                let held = rows(self, &|o| o.state == SendState::Held && !self.by_itself(&o.id));
-                let failed = rows(self, &|o| matches!(o.state, SendState::Failed(_)));
+                let free = |o: &Outgoing| !self.taking.contains(&o.id);
+                let held = rows(self, &|o| free(o) && o.state == SendState::Held && !self.by_itself(&o.id));
+                let failed = rows(self, &|o| free(o) && matches!(o.state, SendState::Failed(_)));
                 if self.status.run == RunState::Running && !queued.is_empty() {
                     let id = queued[self.roll(queued.len())].clone();
                     self.command(Command::SendNow { id });
@@ -499,25 +554,56 @@ impl Run {
                     self.press(&id, false);
                     self.command(Command::SendNow { id: id.clone() });
                     format!("Send now {id}")
-                } else if self.saving.is_empty() && !failed.is_empty() {
+                } else if !failed.is_empty() {
                     let id = failed[self.roll(failed.len())].clone();
-                    self.press(&id, false);
+                    // Refused while a message sent before it is still being saved.
+                    let refused = !self.saving.is_empty();
+                    if !refused {
+                        self.press(&id, false);
+                    }
                     let operation = self.operation();
                     self.command(Command::Resend { operation, id: id.clone() });
-                    format!("Send again {id}")
+                    format!("Send again {id}, refused: {refused}")
                 } else {
                     "nothing to send now".into()
                 }
             }
+            19 => {
+                use std::sync::atomic::Ordering;
+                let may = !self.handover && self.meter.switch_sends.lock().unwrap().is_empty();
+                if may {
+                    self.handover = true;
+                    self.meter.handover_waiting.store(true, Ordering::Release);
+                    let sends_wait = self.meter.sends_wait.load(Ordering::Acquire);
+                    self.port.inner.lock().unwrap().session.handing_over(!sends_wait);
+                }
+                format!("handover: {may}")
+            }
             _ => {
-                let all = rows(self, &|o| o.state != SendState::Sending);
+                let all = rows(self, &|o| o.state != SendState::Sending && !self.taking.contains(&o.id));
                 if all.is_empty() {
                     "nothing to take back".into()
                 } else {
                     let id = all[self.roll(all.len())].clone();
-                    let operation = self.operation();
-                    self.command(Command::TakeBack { operation, id: id.clone() });
-                    format!("Take back {id}")
+                    let later = self.roll(2) == 0;
+                    if later {
+                        self.port.hold_back(&id);
+                        self.taking.push(id.clone());
+                        // One the turn took in the meantime is on its way.
+                        let inner = self.port.inner.lock().unwrap();
+                        let goes = !inner
+                            .status
+                            .outgoing
+                            .iter()
+                            .any(|o| o.id == id && matches!(o.state, SendState::Held | SendState::Failed(_)));
+                        if let Some(sent) = self.sent.iter_mut().find(|s| s.id == id && !goes) {
+                            sent.pressed = None;
+                        }
+                    } else {
+                        let operation = self.operation();
+                        self.command(Command::TakeBack { operation, id: id.clone() });
+                    }
+                    format!("Take back {id}, saved later: {later}")
                 }
             }
         };

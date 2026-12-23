@@ -265,7 +265,7 @@ fn after(change: Change) -> (Option<&'static str>, Option<&'static str>, bool) {
 impl Fixture {
     /// The tab's summary, written to its end.
     fn summary(&mut self) -> Result<String, String> {
-        let (job, _basis) = self.st.native_summary_job(self.id, false, false)?.expect("a summary is started");
+        let ((job, _basis), _) = self.st.native_summary_job(self.id, false, false)?.expect("a summary is started");
         let deadline = Instant::now() + Duration::from_secs(40);
         while job.running() {
             assert!(Instant::now() < deadline, "the summary did not end");
@@ -3527,8 +3527,21 @@ fn cancel_native_handover_stops_in_flight_handover_summary() {
     f.st.start_native_handover(id);
     wait(&mut f, "handover summary in flight", |f| f.a.model_requests().len() >= 3 && f.st.native_lives[&id].writing());
 
-    // Cancel while the handover summary is actively writing.
+    f.st.drain_opencode_chats(Instant::now());
+    let shown = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+    assert!(shown.native_handover_writing && shown.native_writing, "the tab says so");
+
+    // Cancel while the handover summary is actively writing. Its worker holds the session: it ends
+    // although the model still has not answered.
+    let session = f.st.native_session(id).unwrap();
+    let holders = std::sync::Arc::strong_count(&session);
     f.st.cancel_native_handover(id);
+    let until = Instant::now() + Duration::from_secs(10);
+    while std::sync::Arc::strong_count(&session) >= holders {
+        assert!(Instant::now() < until, "the running request goes on after Cancel");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(session);
     assert!(!f.st.native_lives[&id].writing(), "cancel must drop in-flight handover job");
     assert!(!f.st.native_lives[&id].handover_waiting);
 

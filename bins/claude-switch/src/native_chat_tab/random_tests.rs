@@ -2008,7 +2008,10 @@ fn run_sequence_inner(
                 let invalid_now = st.native_meter(id).is_some_and(|m| m.is_selection_invalid());
                 let empty_idle =
                     st.native_session(id).is_some_and(|s| s.conversation().messages().is_empty() && !s.is_running());
-                let is_empty_or_refused = staged_undo || invalid_now || empty_idle;
+                // Messages for a pending model change go after it, and it waits for a handover.
+                let sends_for_change =
+                    st.native_lives.get(&id).is_some_and(|l| !l.meter.switch_sends.lock().unwrap().is_empty());
+                let is_empty_or_refused = staged_undo || invalid_now || empty_idle || sends_for_change;
                 st.toasts.clear();
                 st.info = None;
                 st.start_native_handover(id);
@@ -2026,7 +2029,7 @@ fn run_sequence_inner(
                         if !visible_reason {
                             fail(
                                 &format!(
-                                    "Rule 5: refused handover (staged_undo={staged_undo}, invalid={invalid_now}, empty={empty_idle}) showed no visible reason"
+                                    "Rule 5: refused handover (staged_undo={staged_undo}, invalid={invalid_now}, empty={empty_idle}, sends for a change={sends_for_change}) showed no visible reason"
                                 ),
                                 &trace,
                             );

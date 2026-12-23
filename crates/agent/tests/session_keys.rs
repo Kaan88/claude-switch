@@ -208,6 +208,34 @@ fn a_tab_opened_during_a_key_save_waits_and_then_keeps_the_key_out() {
     assert!(!std::fs::read_to_string(&file).unwrap().contains(key));
 }
 
+/// Stop while the key is still being read: the message comes back, and is not in the conversation.
+#[test]
+fn a_message_stopped_before_it_is_stored_comes_back() {
+    let dir = Dir::new("stopped-early");
+    let file = dir.0.join("s.jsonl");
+    let model = FakeModel::start(vec![said("Done.")]);
+    let (reading, asked) = mpsc::channel();
+    let (go, gate) = mpsc::channel::<()>();
+    let (reading, gate) = (Mutex::new(reading), Mutex::new(gate));
+    let load: KeyLoader = Arc::new(move || {
+        let _ = reading.lock().unwrap().send(());
+        let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(20));
+        Ok(Secret::new("k"))
+    });
+    let (wake, told) = woke();
+    let s = Session::open_tab("s".into(), config(&model.url, &dir.0), Some(&file), wake, Some(load)).unwrap();
+    s.send("Never mind");
+    asked.recv_timeout(Duration::from_secs(20)).unwrap();
+    s.stop();
+    drop(go);
+    let events = until_idle(&s, &told);
+    assert!(
+        events.iter().any(|e| matches!(e, Event::Unsent(back) if back.len() == 1 && back[0].text == "Never mind")),
+        "{events:?}"
+    );
+    assert!(s.conversation().messages().is_empty() && model.requests().is_empty());
+}
+
 /// A side question, a title and a subagent are requests of the same tab: each carries the key in
 /// use, the new one after a replacement, and no other. A subagent started after the replacement
 /// keeps the old key out of its own file too, as its parent does.

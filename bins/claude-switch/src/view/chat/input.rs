@@ -223,7 +223,7 @@ impl AppState {
         (hit.tab() == tab.id).then(|| super::side::Details::tip(&pane.model, hit)).flatten()
     }
 
-    fn detail_control(&mut self, hit: super::side::Hit) {
+    pub(super) fn detail_control(&mut self, hit: super::side::Hit) {
         let Some(tab) = self.tabs.shown_mut() else { return };
         let Some(pane) = &mut tab.pane else { return };
         // Chat's panel shows every section: a target says which it belongs to.
@@ -240,7 +240,8 @@ impl AppState {
             super::side::Activated::Stop(id) => self.ask_shell_manager(id),
             super::side::Activated::Workers(job) => {
                 self.workers.select_asked(&job, None);
-                if !self.tabs.activate(crate::tabs::WORKERS) {
+                self.show_tab(crate::tabs::WORKERS);
+                if !self.tabs.workers_shown() {
                     let off =
                         "Switch cannot find the worker bridge's job folder, so this job's output cannot be shown.";
                     self.toast(off.into(), std::time::Instant::now());

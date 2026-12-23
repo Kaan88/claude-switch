@@ -78,11 +78,11 @@ impl Drop for FixedNow {
 
 /// "just now", "5 min ago", "3 h ago", "2 days ago", then the date, in local time.
 pub fn ago(now_ms: u64, then_ms: u64) -> String {
-    ago_at(now_ms, then_ms, claude_switch_core::clock::local_offset_minutes())
+    ago_by(now_ms, then_ms, crate::local_clock::at)
 }
 
-/// [`ago`] with the date for a clock `offset` minutes east of UTC.
-pub fn ago_at(now_ms: u64, then_ms: u64, offset: i32) -> String {
+/// [`ago`] with the date by `clock`, which gives the local time of an instant.
+fn ago_by(now_ms: u64, then_ms: u64, clock: impl Fn(i64) -> mdshared_app::fmt::Civil) -> String {
     if then_ms == 0 {
         return "unknown".into();
     }
@@ -93,7 +93,7 @@ pub fn ago_at(now_ms: u64, then_ms: u64, offset: i32) -> String {
         3600..86_400 => format!("{} h ago", secs / 3600),
         86_400..172_800 => "yesterday".into(),
         172_800..1_209_600 => format!("{} days ago", secs / 86_400),
-        _ => mdshared_app::fmt::date((then_ms / 1000) as i64, offset),
+        _ => crate::local_clock::date(clock((then_ms / 1000) as i64)),
     }
 }
 
@@ -157,21 +157,20 @@ pub fn draw_with(
     }
     let old = p.clip(area);
     let now = now_ms();
-    let offset = claude_switch_core::clock::local_offset_minutes();
     let cursor = st.selected.as_ref().and_then(|id| st.entry_of(id)).or_else(|| st.history_cursor());
     let first_hit = st.hits.len();
     for i in st.sections.visible() {
         let r = st.sections.rect(area, i);
         match st.sections.entry(i) {
-            Some(Entry::Heading(g)) => heading(st, p, r, g, i, (now, offset)),
-            Some(Entry::Row { .. }) if row(st, anim, p, r, i, cursor == Some(i), (now, offset)) => moving.push(r),
+            Some(Entry::Heading(g)) => heading(st, p, r, g, i, now),
+            Some(Entry::Row { .. }) if row(st, anim, p, r, i, cursor == Some(i), now) => moving.push(r),
             _ => {}
         }
     }
     if let Some((i, r)) = st.sections.sticky(area)
         && let Some(Entry::Heading(g)) = st.sections.entry(i)
     {
-        heading(st, p, r, g, i, (now, offset));
+        heading(st, p, r, g, i, now);
     }
     for (r, _) in &mut st.hits[first_hit..] {
         let bottom = r.bottom().min(area.bottom());
@@ -360,7 +359,7 @@ pub(super) fn folder_heading_path<'a>(st: &'a AppState, vg: &crate::state::ViewG
     })
 }
 
-fn heading(st: &mut AppState, p: &mut Painter, r: Rect, g: usize, i: usize, (now, offset): (u64, i32)) {
+fn heading(st: &mut AppState, p: &mut Painter, r: Rect, g: usize, i: usize, now: u64) {
     let pal = *st.pal();
     p.fill(r, pal.pane);
     if st.hover == Some(Target::Entry(i)) {
@@ -369,7 +368,7 @@ fn heading(st: &mut AppState, p: &mut Painter, r: Rect, g: usize, i: usize, (now
     let open = if st.sections.is_collapsed(g) { 0.0 } else { 1.0 };
     glyph::draw_disclosure(p, r.x + 16.0, r.cy(), 12.0, open, pal.muted);
     let vg = &st.groups[g];
-    let summary = st.project_heading_summary(vg, now, offset);
+    let summary = st.project_heading_summary(vg, now);
     let max_name = if summary.is_some() { r.w * 0.27 } else { r.w * 0.55 };
     let name_w = p.text(Face::Semibold, 12.5, r.x + 28.0, r.cy(), &vg.name, pal.text, max_name);
     let count = vg.rows.len().to_string();
@@ -426,15 +425,7 @@ pub(crate) fn refresh_last_accounts(st: &mut AppState) {
     st.last_accounts = LastAccounts { stamp, known, by_id };
 }
 
-fn row(
-    st: &mut AppState,
-    anim: &mut Animator,
-    p: &mut Painter,
-    r: Rect,
-    i: usize,
-    selected: bool,
-    clock: (u64, i32),
-) -> bool {
+fn row(st: &mut AppState, anim: &mut Animator, p: &mut Painter, r: Rect, i: usize, selected: bool, now: u64) -> bool {
     let pal = *st.pal();
     if let Some((s, folder)) = st.history_at(i) {
         let area = Rect::new(r.x + 6., r.y + 1., r.w - 12., r.h - 2.);
@@ -444,7 +435,7 @@ fn row(
         let badge = Rect::new(x, area.cy() + 1., 67., 18.);
         p.frame(badge, 5., pal.on, pal.line);
         p.text_center(Face::Semibold, 11., badge, "OpenCode", pal.text);
-        let age = ago_at(clock.0, s.updated, clock.1);
+        let age = ago(now, s.updated);
         let ax = area.right() - 10. - p.measure(Face::Ui, 11.5, &age);
         p.text(Face::Ui, 11.5, ax, area.cy() - 10., &age, pal.muted, area.right() - ax);
         p.text(Face::Semibold, 13., x, area.cy() - 10., &s.title, pal.text, (ax - x - 8.).max(0.));
@@ -525,7 +516,7 @@ fn row(
         }
     }
     let star = Rect::new(right - 23.0, line1 - 10.0, 24.0, 22.0);
-    let when = ago_at(clock.0, s.last_active_ms, clock.1);
+    let when = ago(now, s.last_active_ms);
     let time_right = star.x - 5.0;
     let ww = p.text_right(Face::Ui, 11.5, time_right, line1, &when, pal.muted);
     let title_c = if s.archived || archived { pal.muted } else { pal.text };
@@ -816,11 +807,15 @@ mod tests {
         assert_eq!(ago(now, now - 3 * 3_600_000), "3 h ago");
         assert_eq!(ago(now, now - 30 * 3_600_000), "yesterday");
         assert_eq!(ago(now, now - 4 * 86_400_000), "4 days ago");
-        assert_eq!(ago_at(now, now - 40 * 86_400_000, 0), "1970-03-17");
+        let east = |minutes| move |secs| mdshared_app::fmt::Civil::from_unix(secs, minutes);
+        assert_eq!(ago_by(now, now - 40 * 86_400_000, east(0)), "1970-03-17");
         // Late in the evening in UTC is the next day east of it.
         let late = 1_764_191_400_000; // 2025-11-26 21:10 UTC
-        assert_eq!(ago_at(late + 40 * 86_400_000, late, 0), "2025-11-26");
-        assert_eq!(ago_at(late + 40 * 86_400_000, late, 180), "2025-11-27");
+        assert_eq!(ago_by(late + 40 * 86_400_000, late, east(0)), "2025-11-26");
+        assert_eq!(ago_by(late + 40 * 86_400_000, late, east(180)), "2025-11-27");
+        // The offset is the one of the day that is shown, not of today.
+        let summer = |secs| east(if secs < 1_764_191_400 + 86_400 { 60 } else { 180 })(secs);
+        assert_eq!(ago_by(late + 40 * 86_400_000, late, summer), "2025-11-26");
         assert_eq!(ago(now, 0), "unknown");
         assert_eq!(ago(0, 5), "just now");
     }

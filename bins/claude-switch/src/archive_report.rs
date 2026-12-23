@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use claude_switch_core::{Refusal, Roots, Session, archive, clock, compact, sessions, stats};
+use claude_switch_core::{Refusal, Roots, Session, archive, compact, sessions, stats};
 use mdshared_ui::gfx::{Face, Painter, Rect, Wrap};
 use mdshared_ui::overlay::{DIALOG_PAD, dialog_card};
 use mdshared_ui::platform;
@@ -39,8 +39,7 @@ impl AppState {
             Source::Real(roots) => Some(roots.clone()),
             Source::Demo => None,
         };
-        let offset = clock::local_offset_minutes();
-        let date = mdshared_app::fmt::date((now_ms() / 1000) as i64, offset);
+        let date = crate::local_clock::date(crate::local_clock::at((now_ms() / 1000) as i64));
         let preferred =
             source.as_ref().map_or_else(std::env::temp_dir, |roots| documents(&roots.home).join("Claude Switch"));
         let chosen_dir = if source.is_some() && std::fs::create_dir_all(&preferred).is_err() {
@@ -55,7 +54,7 @@ impl AppState {
                     path.set_extension("md");
                 }
                 let rows: Vec<_> = rows.into_iter().map(|(s, name)| report_row(source.as_ref(), s, name)).collect();
-                let text = archive::markdown(&rows, &date, |at| crate::details::local_date_time(at, offset));
+                let text = archive::markdown(&rows, &date, crate::details::local_date_time);
                 archive::save_report(&path, &text).map(|()| path)
             });
             if let Ok(p) = proxy.lock() {

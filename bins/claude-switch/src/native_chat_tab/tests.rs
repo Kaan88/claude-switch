@@ -2761,6 +2761,98 @@ fn goal_tab_with_two_models(name: &str) -> (AppState, u64, FakeModel) {
     (st, id, model)
 }
 
+/// The user's order: a goal, a message, the handover. The message waits for the goal, and the handover
+/// for both: a goal must be able to start while a handover waits.
+#[test]
+fn a_handover_goes_after_the_goal_and_the_message_sent_before_it() {
+    let all_in_one = r#"{"verdict":"met","changed":true,"reason":"done","goal":"finish it"}"#;
+    let say = || fake::anthropic_turn(&[all_in_one], &[], Tokens::default());
+    let (finish, gate) = std::sync::mpsc::channel();
+    let mut replies = vec![fake::Reply::Gate(gate, Box::new(say()))];
+    replies.extend((0..12).map(|_| say()));
+    let model = FakeModel::start(replies);
+    let (mut st, id, _) = tab_with_history("handover-after-goal", &model);
+    stage_send(&mut st, id, "First");
+    dispatch_send(&mut st, id);
+    wait(&mut st, "the turn runs", |_| model.model_requests().len() == 1);
+    let old = st.tabs.get(id).unwrap().native.clone().unwrap().session;
+    st.set_goal(Instant::now(), id, "work");
+    stage_send(&mut st, id, "After the goal");
+    dispatch_send(&mut st, id);
+    st.start_native_handover(id);
+    assert!(st.native_lives[&id].handover_waiting && st.native_lives[&id].handover.is_none());
+    finish.send(()).unwrap();
+    wait(&mut st, "the new session", |st| st.tabs.get(id).unwrap().native.as_ref().unwrap().session != old);
+    let requests: Vec<_> = model.model_requests().iter().map(|r| r.json().to_string()).collect();
+    let summary = requests.iter().position(|r| r.contains("Write a checkpoint")).expect("a summary");
+    let sent = requests.iter().position(|r| r.contains("After the goal")).expect("the message went in");
+    assert!(sent < summary, "{sent} {summary}");
+    assert!(requests[summary].contains("After the goal"), "and the summary knows it");
+    let unsent = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attach().unsent;
+    assert!(unsent.iter().all(|u| u.text.full != "After the goal"), "{unsent:?}");
+}
+
+/// Asked for in the tab, a handover ends with the user's Stop, also while its summary is written.
+#[test]
+fn stop_ends_a_requested_handover() {
+    let (_release, gate) = std::sync::mpsc::channel();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+        fake::Reply::Gate(gate, Box::new(fake::anthropic_turn(&[r#"{"goal":"work"}"#], &[], Tokens::default()))),
+    ]);
+    let (mut st, id, _, saved, _) = tab_with_a_turn("stop-ends-handover", &model, "work");
+    st.start_native_handover(id);
+    wait(&mut st, "the summary is asked for", |_| model.model_requests().len() == 2);
+    let request = st.native_lives[&id].handover_cancel.clone().unwrap();
+    st.native_lives[&id].meter.stop_asked.store(true, Ordering::Release);
+    st.take_native_handovers();
+    assert!(!st.native_writing(id) && request.is_cancelled());
+    assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().session, saved.session);
+}
+
+/// A draft that waits above the box, and what is in the box, both stay in every change of the tab.
+#[test]
+fn a_waiting_draft_and_the_box_both_survive_a_model_change_and_a_reopen() {
+    use crate::opencode_chat::types::Unsent;
+    let waiting = Unsent::draft(typed_picture_draft().prompt);
+    for typed in [None, Some("Typed since")] {
+        let model = FakeModel::start(Vec::new());
+        let (mut st, mut id, _) = tab_with_history("waiting-draft", &model);
+        let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
+        // The draft waits in the list and leaves the box as it is.
+        if let Some(typed) = typed {
+            let _ = pane.paste(Instant::now(), typed, None);
+        }
+        pane.hold_native_messages(vec![waiting.clone()]);
+        pane.drain(Instant::now());
+        assert_eq!(pane.draft().map(|d| d.prompt.full), typed.map(str::to_owned));
+        // Everything the user wrote, wherever it stands.
+        let kept = |st: &AppState, id: u64| {
+            let pane = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap();
+            let mut all: Vec<_> = pane.attach().unsent.into_iter().map(|u| u.text).collect();
+            all.extend(pane.draft().map(|d| d.prompt));
+            all.into_iter().map(|p| (p.full.clone(), p.pictures.len())).collect::<std::collections::BTreeSet<_>>()
+        };
+        let mut want = std::collections::BTreeSet::from([(waiting.text.full.clone(), 1)]);
+        want.extend(typed.map(|t| (t.to_owned(), 0)));
+        assert_eq!(kept(&st, id), want, "before, typed: {typed:?}");
+
+        let native = st.tabs.get(id).unwrap().native.clone().unwrap();
+        st.switch_native_model(id, ModelRef { provider: native.endpoint, id: native.model, variant: None }).unwrap();
+        st.drain_opencode_chats(Instant::now());
+        assert_eq!(kept(&st, id), want, "after a model change, typed: {typed:?}");
+
+        let restore = crate::resume_tabs::native_resume_snapshot(&st.tabs);
+        st.close_tab_now(id);
+        restore(&mut st);
+        id = st.tabs.list.iter().find(|t| t.native.is_some()).unwrap().id;
+        opened(&mut st, id);
+        assert_eq!(kept(&st, id), want, "after a reopen, typed: {typed:?}");
+        let boxed = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().draft().unwrap().prompt.full;
+        assert_eq!(boxed, typed.unwrap_or(&waiting.text.full), "an empty box takes the draft up");
+    }
+}
+
 fn pick_opus(st: &AppState, id: u64) {
     *st.native_lives[&id].meter.switch.lock().unwrap() =
         Some(ModelRef { provider: "Claude".into(), id: "opus".into(), variant: None });
@@ -3363,8 +3455,10 @@ fn an_automatic_summary_refused_for_good_waits_for_the_conversation_to_change() 
     });
 }
 
+/// The session's own stop, which is not the user's: that one ends a requested handover too
+/// (`stop_ends_a_requested_handover`).
 #[test]
-fn stop_blocks_automatic_summaries_and_a_requested_handover_goes_on() {
+fn a_stopped_session_writes_no_automatic_summary_but_a_requested_handover_goes_on() {
     for handover in [false, true] {
         let model = FakeModel::start(vec![
             fake::anthropic_turn(&["done"], &[], Tokens::default()),
@@ -3598,7 +3692,7 @@ fn a_changed_endpoint_blocks_the_thin_retry_and_bounds_writer_reselection() {
         pause();
     }
     session.drain();
-    let (job, _) = st.native_summary_job(id, true, false).unwrap().unwrap();
+    let ((job, _), _) = st.native_summary_job(id, true, false).unwrap().unwrap();
     while model.model_requests().len() < 2 {
         pause();
     }

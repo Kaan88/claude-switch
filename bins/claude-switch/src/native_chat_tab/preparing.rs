@@ -218,6 +218,12 @@ impl Port for Preparing {
         }
     }
 
+    fn hold_back(&self, id: &str) {
+        if let State::Ready(port) = &*self.state.lock().unwrap() {
+            port.hold_back(id);
+        }
+    }
+
     fn native_unsent(&self) -> Vec<Unsent> {
         match &*self.state.lock().unwrap() {
             State::Ready(port) => port.native_unsent(),

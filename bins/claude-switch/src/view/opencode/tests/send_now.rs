@@ -41,6 +41,10 @@ fn a_native_held_row_describes_sending_only_that_message() {
         send_now_button(&pane.send_now_gate(), &RunState::Idle, &SendState::Held),
         (true, "Start a new turn with this message."),
     );
+    // One that a staged undo holds up goes with Redo too.
+    pane.status.native_sends_redo = vec![pane.status.outgoing[0].id.clone()];
+    let rows = pane.measure_outgoing(&mut painter, 600.0);
+    assert_eq!(rows[0].note, "Goes in after Redo, or when you choose Send now.");
 }
 
 /// The composer's "not sent" stays while any message is held, and goes with the last one.
@@ -143,6 +147,72 @@ fn stop_holds_what_is_still_being_saved() {
         );
         assert_eq!(pane.composer.text(), "/compact");
     }
+}
+
+/// Send again has no saving to wait for: it would pass the message sent before it.
+#[test]
+fn send_again_waits_until_an_earlier_message_is_saved() {
+    let now = Instant::now();
+    let mut status = queued(RunState::Idle, false);
+    status.outgoing.truncate(1);
+    status.outgoing[0].state = SendState::Failed("No pictures".into());
+    let (mut pane, port) = pane_with(status, now);
+    pane.set_native();
+    port.set_native_endpoint(claude_switch_core::config::Endpoint { name: "gw".into(), ..Default::default() });
+    let _ = pane.paste("Being saved", None, now);
+    let enter =
+        mdshared_ui::host::KeyPress { name: Some(KeyName::Enter), mods: Mods::default(), text: None, repeat: false };
+    assert!(crate::opencode_chat_tab::ChatPane::key(&mut pane, now, &enter).checkpoint_send);
+    pane.tag_staged_ops(1);
+    draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+    let again = OutgoingHit::Resend("q1".into());
+    assert!(pane.outgoing_hit_rect(&again).is_none(), "shown, and takes no press");
+    pane.activate_outgoing(again.clone(), now);
+    assert!(port.take_commands().is_empty(), "nor by a key pressed on an older frame");
+    pane.dispatch_staged_ops(1);
+    assert!(matches!(&port.take_commands()[..], [Command::Send { .. }]));
+}
+
+/// Take back is saved first. Until then the message must not go by itself.
+#[test]
+fn take_back_holds_the_message_before_it_is_saved() {
+    let now = Instant::now();
+    let mut status = queued(RunState::Idle, false);
+    status.outgoing[0].state = SendState::Held;
+    status.native_line = vec![("q1".into(), "Goes in once the picture check is done.")];
+    let (mut pane, port) = pane_with(status, now);
+    pane.set_native();
+    pane.defer_checkpoint = true;
+    pane.activate_outgoing(OutgoingHit::TakeBack("q1".into()), now);
+    assert_eq!(port.inner.lock().unwrap().held_back, ["q1"]);
+    assert!(port.take_commands().is_empty(), "taken back once it is saved");
+}
+
+/// Work that goes on after the turn: the tab must not look idle, and a handover can be cancelled.
+#[test]
+fn a_summary_or_a_goals_check_shows_as_work() {
+    use crate::opencode_chat_tab::ChatPane;
+    let now = Instant::now();
+    let base = || Status { outgoing: Vec::new(), ..queued(RunState::Idle, false) };
+    let goal = |checking| crate::native_chat::goal::Line {
+        title: "Goal".into(),
+        detail: "work".into(),
+        active: true,
+        checking,
+        exhausted: false,
+    };
+    for (status, works) in [
+        (Status { native_goal: Some(goal(false)), ..base() }, false),
+        (Status { native_goal: Some(goal(true)), ..base() }, true),
+        (Status { native_writing: true, ..base() }, true),
+    ] {
+        let (mut pane, _) = pane_with(status, now);
+        pane.set_native();
+        assert_eq!(pane.background_running(), works);
+    }
+    let writing = Status { native_writing: true, native_handover_writing: true, ..base() };
+    let bar = crate::view::opencode::composer::state_infobar(&writing, true).expect("the handover's bar");
+    assert!(format!("{bar:?}").contains("Cancel"));
 }
 
 fn tip_rect(pane: &OpenCodePane, id: &str) -> Rect {

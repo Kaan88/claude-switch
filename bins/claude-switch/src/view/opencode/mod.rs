@@ -84,6 +84,8 @@ const HELD_TIP: &str = "Starts a new turn with the waiting messages, in order. O
                         next message.";
 const HELD_NOTE: &str = "Not sent: stopped before it went in. Your next message sends it first.";
 const NATIVE_HELD_NOTE: &str = "Waiting for you to choose Send now.";
+/// One that a staged undo holds up: Redo sends it, and Send now makes the undo final.
+const NATIVE_REDO_NOTE: &str = "Goes in after Redo, or when you choose Send now.";
 const NATIVE_HELD_TIP: &str = "Start a new turn with this message.";
 /// A held message that needs no Send now.
 const NATIVE_SWITCH_NOTE: &str = "Goes in once the model has changed.";
@@ -1701,6 +1703,8 @@ impl OpenCodePane {
                 SendState::Held => (
                     if self.status.sending_now {
                         HELD_SENDING_NOTE
+                    } else if self.status.native_sends_redo.contains(&item.id) {
+                        NATIVE_REDO_NOTE
                     } else if self.native {
                         NATIVE_HELD_NOTE
                     } else {
@@ -1769,6 +1773,10 @@ impl OpenCodePane {
                         let (enabled, tip) = send_now_button(&gate, &self.status.run, effective_state);
                         button.enabled = enabled;
                         button.tip = Some(tip);
+                    }
+                    if self.native && gate.on_its_way && matches!(button.hit, OutgoingHit::Resend(_)) {
+                        button.enabled = false;
+                        button.tip = Some(crate::opencode_chat::types::EARLIER_SAVING);
                     }
                     button
                 })
@@ -2644,7 +2652,9 @@ impl OpenCodePane {
             }
             OutgoingHit::Next => self.outgoing_first = (self.outgoing_first + 1) % (self.outgoing_last_start + 1),
             OutgoingHit::Resend(id) => {
-                if !self.has_pending_or_staged_take_back(&id)
+                // Not past a message that is still being saved.
+                if !(self.native && self.send_now_gate().on_its_way)
+                    && !self.has_pending_or_staged_take_back(&id)
                     && !self.staged_sends.iter().any(|s| s.record.id == id)
                     && let Some(item) = self
                         .status
@@ -2704,6 +2714,8 @@ impl OpenCodePane {
                     if !self.defer_checkpoint {
                         self.tag_staged_ops(0);
                         let _ = self.dispatch_staged_ops(0);
+                    } else if let Some(op) = self.pending_ops.last() {
+                        self.port.hold_back(&op.unsent().id);
                     }
                 }
             }
@@ -4510,7 +4522,9 @@ impl ChatPane for OpenCodePane {
             && (self.status.panels.shells.iter().any(|shell| shell.state.active())
                 || (self.native
                     && (self.status.panels.children.iter().any(|child| child.state.active())
-                        || self.status.panels.workers.iter().any(crate::opencode_chat::panels::WorkerRun::live))))
+                        || self.status.panels.workers.iter().any(crate::opencode_chat::panels::WorkerRun::live)
+                        || self.status.native_writing
+                        || self.status.native_goal.as_ref().is_some_and(|goal| goal.checking))))
     }
 
     fn awaiting_checkpoint(&self) -> bool {

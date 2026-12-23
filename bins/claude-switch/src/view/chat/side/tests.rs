@@ -398,6 +398,42 @@ fn an_opencode_jobs_row_offers_its_output_in_the_workers_tab() {
     assert_eq!(details.mcp_action(&other, Part::Workers), None, "only the bridge's jobs are in the Workers tab");
 }
 
+/// A press held on the tab must not act when its button comes up over the Workers tab.
+#[test]
+fn a_worker_link_leaves_the_tab_as_a_tab_switch_does() {
+    use crate::app::PressOwner;
+    let demo = crate::demo::Transcript::new_chat().unwrap();
+    for native in [false, true] {
+        let mut app = AppState::new(crate::source::Source::Demo, None, Default::default());
+        let mut pane = app.new_session_pane(Source::File(demo.path().into()), demo.cwd().into());
+        pane.chat.enabled = true;
+        pane.chat.side = Side::Agents;
+        pane.chat.layout.side = Rect::new(0.0, 0.0, 280.0, 640.0);
+        let mut task = mcp_task(4, "kjob", McpStatus::Running, None);
+        task.name = "workers/run".into();
+        let shown = Key::Mcp(task.id.clone());
+        pane.model.mcp_tasks = vec![task];
+        pane.chat.details.refresh_all(&pane.model, demo.cwd());
+        pane.chat.details.expanded.insert(shown);
+        let tab = app.tabs.open(
+            crate::tabs::NewTab { label: "Q".into(), color: [0; 3], session: None, account: None },
+            crate::term::Term::empty((70, 24)),
+        );
+        let hit = Hit::new(&pane.model, tab, Side::Agents, pane.model.agents.len(), Part::Workers);
+        app.tabs.get_mut(tab).unwrap().pane = Some(pane);
+        app.tabs.set_workers_tab(true);
+        app.mouse_presses.push((mdshared_ui::host::Button::Left, PressOwner::Chat(Some(tab))));
+        if native {
+            let job = crate::opencode_chat_tab::HostAction::ShowWorkerJob("job_4".into(), None);
+            app.apply_opencode_actions(tab, std::time::Instant::now(), vec![job]);
+        } else {
+            app.detail_control(hit);
+        }
+        assert!(app.tabs.workers_shown(), "native: {native}");
+        assert!(app.mouse_presses.is_empty(), "native: {native}");
+    }
+}
+
 #[test]
 fn mcp_tasks_are_cards_among_the_agents() {
     let demo = crate::demo::Transcript::new_chat().unwrap();

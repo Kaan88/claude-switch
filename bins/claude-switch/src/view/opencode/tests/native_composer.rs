@@ -1294,6 +1294,7 @@ fn native_goal_commands_in_composer_context_menu_and_command_palette() {
         title: "Goal · Running".into(),
         detail: "Ship composer".into(),
         active: true,
+        checking: false,
         exhausted: false,
     });
     port.push_status(status);

@@ -29,6 +29,7 @@ struct PortInner {
     updates: VecDeque<Update>,
     commands: Vec<Command>,
     reject_sends: bool,
+    held_back: Vec<String>,
     endpoint: Option<claude_switch_core::config::Endpoint>,
 }
 
@@ -75,6 +76,10 @@ impl Port for FakePort {
 
     fn drain(&self) -> Vec<Update> {
         self.inner.lock().unwrap().updates.drain(..).collect()
+    }
+
+    fn hold_back(&self, id: &str) {
+        self.inner.lock().unwrap().held_back.push(id.into());
     }
 
     fn native_target(&self, _pending: bool) -> Option<crate::opencode_chat::types::SendTarget> {

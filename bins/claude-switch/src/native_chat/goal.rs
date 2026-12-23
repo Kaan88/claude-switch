@@ -24,6 +24,8 @@ pub(crate) struct Line {
     pub title: String,
     pub detail: String,
     pub active: bool,
+    /// The reviewer reads the answer now.
+    pub checking: bool,
     pub exhausted: bool,
 }
 
@@ -344,7 +346,8 @@ impl Goal {
         } else {
             format!("Goal · {} of {}", self.round, self.limit)
         };
-        Line { title, detail: self.text.clone(), active: self.active, exhausted: self.exhausted() }
+        let checking = self.active && self.review.is_some();
+        Line { title, detail: self.text.clone(), active: self.active, checking, exhausted: self.exhausted() }
     }
 
     fn check(&mut self, session: &Session, wake: Wake) {

@@ -14,6 +14,17 @@ pub fn at(secs: i64) -> Civil {
     Civil::from_unix(secs, claude_switch_core::clock::local_offset_minutes())
 }
 
+/// The day of a clock's reading, "2026-11-24".
+pub fn date(c: Civil) -> String {
+    format!("{:04}-{:02}-{:02}", c.year, c.month, c.day)
+}
+
+/// The local day and minute of an instant, "2026-11-24 14:03".
+pub fn date_time(secs: i64) -> String {
+    let c = at(secs);
+    format!("{} {:02}:{:02}", date(c), c.hour, c.minute)
+}
+
 /// The local time of day of a transcript's timestamp, "14:03:09".
 pub fn time_of_day(timestamp: &str) -> Option<String> {
     time_of_day_by(timestamp, at)
@@ -112,7 +123,11 @@ fn a_messages_own_instant_is_told_by_the_unix_zones_rules_for_that_date() {
             let Civil { year, month, day, weekday, .. } = at(secs);
             let time = time_of_day(stamp).unwrap();
             assert_eq!(format!("{year:04}-{month:02}-{day:02} {time} {weekday}"), want, "{stamp}");
+            assert_eq!(date_time(secs), want[..16], "{stamp}");
         }
+        // The zone changes while the program runs. This process runs no other test.
+        unsafe { std::env::set_var("TZ", "XXX-7") };
+        assert_eq!(date_time(0), "1970-01-01 07:00");
         return;
     }
     // The rules are written out, so no zone database is needed. Weekdays count from Monday, 0.

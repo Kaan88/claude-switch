@@ -3040,6 +3040,12 @@ impl Session {
         self.inner.close_cancel.clone()
     }
 
+    /// What ends a handover's summary: closing, and the window, when the user cancels it. Not
+    /// [`Self::stop`]: the window hears of the user's Stop itself and cancels the handover then.
+    pub fn handover_cancel(&self) -> CancellationToken {
+        self.inner.close_cancel.child_token()
+    }
+
     /// Stops the running turn, or leaves the calls that wait for an answer unrun. Messages waiting
     /// behind the turn come back as [`Event::Unsent`]. Work that runs then waits for the user's
     /// next saved message (`Shells::pause_running`); so does all automatic work (`Calls::stopped`).
@@ -3818,6 +3824,12 @@ impl Inner {
                     return false;
                 }
             }
+        }
+        // Stopped before the message is in the conversation: it goes back to the user, who would
+        // otherwise find it there without an answer.
+        if !self.config.child && self.state.lock().unwrap().cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            self.finish(End::Stopped, Some(submission.unsent()));
+            return false;
         }
         let saved =
             self.store.submit(notice, submission.message(self.redactor().text(&submission.prompt.text).into_owned()));

@@ -1788,7 +1788,9 @@ fn nothing_goes_after_stop_whatever_the_picture_check_says_later() {
     settle(&mut pane);
     assert_eq!(model.model_requests().len(), 1, "nothing goes without a new press");
     assert_eq!(held(&pane), ["picture", "later"]);
-    assert_eq!((pane.status.native_line.len(), pane.status.notice.as_deref()), (0, None));
+    assert!(pane.status.native_line.is_empty());
+    // "First" is in the conversation without an answer, and there is no row that says so.
+    assert_eq!(pane.status.notice.as_deref(), Some(STOPPED_UNANSWERED));
 }
 
 #[test]
@@ -1971,6 +1973,54 @@ fn a_cancelled_model_change_revives_no_earlier_sending() {
     settle(&mut pane);
     assert!(model.model_requests().is_empty());
     assert_eq!(held(&pane), ["picture"]);
+}
+
+/// Cancelled by the bar, the change ends without a drain: the next message must not take what was
+/// sent for the other model along.
+#[test]
+fn a_message_for_a_cancelled_model_change_does_not_go_with_the_next_one() {
+    use claude_switch_core::config::{Endpoint, NativeFormat};
+    let endpoint = Endpoint {
+        name: "Claude".into(),
+        format: NativeFormat::Anthropic,
+        base_url: "http://a".into(),
+        ..Default::default()
+    };
+    let model = FakeModel::start(vec![answer("Done.")]);
+    let mut pane = open(&model, &tempfile_dir("cancelled-by-bar"));
+    let meter = pane.port.inner.lock().unwrap().meter.clone();
+    *meter.destinations.lock().unwrap() = vec![endpoint];
+    let here = pane.status.model.clone().unwrap();
+    assert!(pane.port.send(Command::Model(ModelRef { id: "opus".into(), ..here })));
+    pane.send(1, "other", "For the other model");
+    assert_eq!(meter.switch_sends.lock().unwrap().len(), 1);
+    // As `cancel_native_switch` does.
+    *meter.switch.lock().unwrap() = None;
+    meter.session().unwrap().switching(false);
+    pane.send(2, "here", "For this model");
+    pane.until("sent", |p| p.status.run == RunState::Idle && model.model_requests().len() == 1);
+    settle(&mut pane);
+    let requests = model.model_requests();
+    let said = requests.iter().map(|r| r.json()["messages"].to_string()).collect::<String>();
+    assert!(said.contains("For this model") && !said.contains("For the other model"), "{said}");
+    assert_eq!(held(&pane), ["other"]);
+}
+
+#[test]
+fn a_message_being_taken_back_is_not_sent_meanwhile() {
+    let model = FakeModel::start(vec![answer("Done.")]);
+    let mut pane = open(&model, &tempfile_dir("taking-back"));
+    let lookup = blocked_lookup(&pane.port);
+    assert!(pane.port.send(Command::Send { operation: 1, id: "picture".into(), text: with_picture("Look") }));
+    pane.drain();
+    pane.port.hold_back("picture");
+    lookup.send(true).unwrap();
+    settle(&mut pane);
+    assert!(model.model_requests().is_empty());
+    assert_eq!(held(&pane), ["picture"], "kept until the taking back is saved");
+    assert!(pane.port.send(Command::TakeBack { operation: 2, id: "picture".into() }));
+    pane.drain();
+    assert!(pane.status.outgoing.is_empty());
 }
 
 #[test]

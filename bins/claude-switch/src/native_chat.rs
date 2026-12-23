@@ -159,6 +159,10 @@ pub struct Meter {
     pub(crate) writing: std::sync::atomic::AtomicBool,
     /// A requested handover is waiting for active subagents to finish.
     pub(crate) handover_waiting: std::sync::atomic::AtomicBool,
+    /// The summary being written is a requested handover's.
+    pub(crate) handover_writing: std::sync::atomic::AtomicBool,
+    /// Messages wait in the line or are still being saved: a handover goes after them.
+    pub(crate) sends_wait: std::sync::atomic::AtomicBool,
     /// Submission IDs accepted by the send gate (used to settle a handover only when its own
     /// submission id is accepted; survives in-place ModelSwitch/McpRestart/FolderMove replacements).
     pub(crate) accepted_sends: Mutex<Vec<String>>,
@@ -259,6 +263,8 @@ impl Meter {
             jobs: _, // carried inside Session::reopen_file for ModelSwitch; waited for on FolderMove/Handover
             writing: _, // waited for on switches/handovers; dropped on Clear
             handover_waiting: _, // waited for on switches/handovers; dropped on Clear
+            handover_writing: _, // as `writing`
+            sends_wait: _, // recomputed on the new pane's first drain
             accepted_sends, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
             always, // carried defensively (keep_native_always drains beforehand; dropped on FolderMove)
             session_only, // carried on same-folder ModelSwitch/McpRestart; dropped on FolderMove/Handover/Clear
@@ -269,7 +275,7 @@ impl Meter {
             opened: _, // dropped: next holds the destination endpoint
             destinations, // carried when pending_switch is Some so Settings replacements invalidate it
             switch_key, // carried on non-Clear replacements with switch
-            switch_sends, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
+            switch_sends, // carried, on Handover only behind a summary that goes by itself; dropped on Clear
             stop_asked: _, // dropped: a handover that Stop ends is never replaced meanwhile
             allow_mcp, // carried on same-folder replacements; dropped on FolderMove
             mcp_waiting: _, // rebuilt for the destination folder on next
@@ -310,6 +316,16 @@ impl Meter {
             next.selection_invalid.store(invalid, Ordering::Release);
             slot.upgrade()
         };
+        // The summary goes first, on this endpoint, then the change is made and they follow. Without
+        // it they would go into an empty conversation: a change of endpoint holds the summary.
+        if matches!(kind, ReplaceKind::Handover)
+            && let Some(picked) = &pending_switch
+            && self.opened.as_ref().is_some_and(|on| on.model.provider == picked.provider)
+        {
+            let sends = std::mem::take(&mut *switch_sends.lock().unwrap());
+            *next.switch_sends.lock().unwrap() =
+                sends.into_iter().map(|sent| SwitchSend { behind: None, ..sent }).collect();
+        }
         if let Some(session) = next_session {
             if invalid {
                 session.selection_invalid(true);
@@ -549,6 +565,9 @@ pub const CLIENT_COMMANDS: &[&str] = &[
     "undo",
 ];
 pub const BTW: &str = "btw";
+/// Said after a Stop that came before the model answered at all.
+const STOPPED_UNANSWERED: &str = "Stopped before an answer. The message stays in the conversation.";
+const WENT_IN: &str = "That message already went in, so it can't be taken back.";
 
 /// What a native tab says when asked for something only OpenCode does.
 pub const NOT_HERE: &str = "The native agent does not do that yet.";
@@ -560,6 +579,10 @@ pub const WAITS_FOR_SUMMARY: &str = "The model changes once the summary finishes
 pub const WAITS_FOR_CHILDREN: &str = "The model changes once running subagents finish.";
 /// Said when a handover is requested while background subagents are still running.
 pub const HANDOVER_WAITS_FOR_CHILDREN: &str = "The handover starts once running subagents finish.";
+/// Said when a handover is requested while messages sent before it still wait to go in.
+pub const HANDOVER_WAITS_FOR_SENDS: &str = "The handover starts once the messages you sent before it have gone in.";
+/// Said while a requested handover's summary is being written.
+pub const HANDOVER_WRITING: &str = "The chat goes on in a new session once the summary is written.";
 /// Said when a handover is requested while the current turn or permission question is still open.
 pub const HANDOVER_WAITS_FOR_TURN: &str = "The handover starts once the current turn finishes.";
 /// Composer `NativeAction` id for cancelling a pending model switch waiting on a summary.
@@ -1090,6 +1113,11 @@ impl Port for NativePort {
                 inner.submitting.push((id.clone(), behind));
             }
         }
+        inner.note_waits();
+    }
+
+    fn hold_back(&self, id: &str) {
+        self.inner.lock().unwrap().hold_back(id);
     }
 
     fn native_unsent(&self) -> Vec<Unsent> {
@@ -1247,6 +1275,7 @@ impl Inner {
         }
         self.set_outgoing(&message.id, text, SendState::Held);
         self.line.push(message);
+        self.note_waits();
         // The window restarts no idle session under it.
         self.meter.idle.store(false, std::sync::atomic::Ordering::Relaxed);
         true
@@ -1261,6 +1290,11 @@ impl Inner {
             || self.session.staged().is_some()
         {
             return;
+        }
+        // A change that was cancelled leaves what was sent for its model held, also before the next
+        // drain has looked.
+        if self.meter.drop_other_sends() {
+            self.notice(TARGET_CHANGED);
         }
         let endpoint_changed = self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed);
         for sent in std::mem::take(&mut *self.meter.switch_sends.lock().unwrap()) {
@@ -1376,6 +1410,28 @@ impl Inner {
             self.status.native_line = line;
             self.status_changed = true;
         }
+    }
+
+    fn sends_wait(&self) -> bool {
+        !self.line.is_empty() || !self.submitting.is_empty()
+    }
+
+    fn note_waits(&self) {
+        self.meter.sends_wait.store(self.sends_wait(), std::sync::atomic::Ordering::Release);
+    }
+
+    /// The user pressed Take back, which the pane still saves: nothing sends the message any more.
+    /// If it cannot be saved the message stays, held.
+    fn hold_back(&mut self, id: &str) {
+        self.line.retain(|w| w.id != id);
+        self.meter.switch_sends.lock().unwrap().retain(|sent| sent.id != id);
+        if let Some(o) = self.status.outgoing.iter_mut().find(|o| o.id == id && o.state == SendState::Queued)
+            && self.session.take_back_submission(id)
+        {
+            o.state = SendState::Held;
+            self.status_changed = true;
+        }
+        self.note_waits();
     }
 
     /// Whether nothing the user sent before the goal, or before asking the program to go on, still
@@ -1986,7 +2042,12 @@ impl Inner {
             Command::TakeBack { operation, id } => {
                 self.ack(operation);
                 self.refresh_recorded();
-                let Some(i) = self.status.outgoing.iter().position(|o| o.id == id) else { return };
+                let Some(i) = self.status.outgoing.iter().position(|o| o.id == id) else {
+                    if self.session.has_submission(&id) {
+                        self.notice(WENT_IN);
+                    }
+                    return;
+                };
                 let o = &self.status.outgoing[i];
                 // A queued message is still in the session's queue until the step's results are
                 // in; one that already went in cannot come back.
@@ -1996,7 +2057,7 @@ impl Inner {
                     _ => true,
                 };
                 if !back {
-                    self.notice("That message already went in, so it can't be taken back.");
+                    self.notice(WENT_IN);
                     return;
                 }
                 self.meter.switch_sends.lock().unwrap().retain(|sent| sent.id != id);
@@ -2301,6 +2362,11 @@ impl Inner {
     }
 
     fn send_held(&mut self, id: &str) -> bool {
+        // It would overtake what the user sent before this press.
+        if !self.submitting.is_empty() {
+            self.notice(crate::opencode_chat::types::EARLIER_SAVING);
+            return false;
+        }
         let Some(o) = self.status.outgoing.iter().find(|o| o.id == id).cloned() else { return false };
         if matches!(o.state, SendState::Held | SendState::Uncertain | SendState::Failed(_)) {
             self.send_text(o.id, o.text, None)
@@ -2678,6 +2744,11 @@ impl Inner {
                     }
                     End::Stopped => {
                         self.pending_overflow_notice = None;
+                        // The model reads it with the next message: sent again, it would be there twice.
+                        if self.session.shown().last().is_some_and(|s| matches!(s.kind, ShownKind::Prompt(_))) {
+                            self.notice(STOPPED_UNANSWERED);
+                            self.failure_notice = self.status.notice.clone();
+                        }
                         None
                     }
                     End::TurnLimit => {
@@ -3143,12 +3214,24 @@ impl Inner {
             self.status_changed = true;
         }
         let handover_waiting = self.meter.handover_waiting.load(std::sync::atomic::Ordering::Acquire);
+        // A handover goes after what was sent before it. A goal those messages wait for must be able
+        // to start then: only once they are gone does the handover hold the session.
+        let sends_wait = self.sends_wait();
+        if handover_waiting {
+            self.session.handing_over(!sends_wait);
+        }
         if self.status.native_handover_waiting != handover_waiting {
             self.status.native_handover_waiting = handover_waiting;
             self.status_changed = true;
         }
+        let writing = self.meter.writing.load(std::sync::atomic::Ordering::Acquire);
+        let handover_writing = self.meter.handover_writing.load(std::sync::atomic::Ordering::Acquire);
+        if (self.status.native_writing, self.status.native_handover_writing) != (writing, handover_writing) {
+            (self.status.native_writing, self.status.native_handover_writing) = (writing, handover_writing);
+            self.status_changed = true;
+        }
         let suspended = switching
-            || handover_waiting
+            || (handover_waiting && !sends_wait)
             || self.meter.writing.load(std::sync::atomic::Ordering::Acquire)
             || self.session.is_suspended();
         self.advance_limit(idle && !suspended && self.nothing_before(None));
@@ -3163,6 +3246,7 @@ impl Inner {
         if !self.line.is_empty() {
             self.advance_line();
         }
+        self.note_waits();
         if !self.meter.prompt_suggestions.load(std::sync::atomic::Ordering::Relaxed) {
             self.meter.suggest_waits.store(false, std::sync::atomic::Ordering::Relaxed);
             if self.status.next_prompt.take().is_some() {
@@ -3199,12 +3283,11 @@ impl Inner {
         drop(since);
         // Once the change is done, one still here waits for the user: a staged undo is redone, or made
         // final by Send now.
-        let mut waiting: Vec<String> = Vec::new();
-        if self.meter.switch.lock().unwrap().is_some() {
-            waiting.extend(self.meter.switch_sends.lock().unwrap().iter().map(|sent| sent.id.clone()));
-        }
-        if self.status.native_sends_waiting != waiting {
-            self.status.native_sends_waiting = waiting;
+        let sends: Vec<String> = self.meter.switch_sends.lock().unwrap().iter().map(|sent| sent.id.clone()).collect();
+        let (waiting, redo) =
+            if self.meter.switch.lock().unwrap().is_some() { (sends, Vec::new()) } else { (Vec::new(), sends) };
+        if self.status.native_sends_waiting != waiting || self.status.native_sends_redo != redo {
+            (self.status.native_sends_waiting, self.status.native_sends_redo) = (waiting, redo);
             self.status_changed = true;
         }
         // The message these speak of was sent or taken back.

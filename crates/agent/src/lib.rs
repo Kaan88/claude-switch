@@ -56,3 +56,4 @@ pub use event::{End, Event, Failure, Usage};
 pub use session::{
     ANSWER_WITHIN, Answer, AnswerBy, KeyLoader, Prompt, Session, WAITS_FOR_USER, Wake, declined_with, was_unanswered,
 };
+pub use tokio_util::sync::CancellationToken;

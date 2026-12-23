@@ -1585,7 +1585,8 @@ impl AppState {
                 }
                 HostAction::ShowWorkerJob(job, dir) => {
                     self.workers.select_asked(&job, dir.as_deref());
-                    if !self.tabs.activate(crate::tabs::WORKERS) {
+                    self.show_tab(crate::tabs::WORKERS);
+                    if !self.tabs.workers_shown() {
                         let off = if self.config.helpers.workers_on() {
                             "The Workers tab shows once one of the workers bridge's job folders exists; none was found yet."
                         } else {
