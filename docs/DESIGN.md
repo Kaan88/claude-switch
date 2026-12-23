@@ -1987,8 +1987,8 @@ The switch uses Claude Code's trimmed, case-insensitive `1`, `true`, `yes`, or `
 already above 200K proves the session is long; a transcript model ID that omits `[1m]` does not
 lower the configured cap either.
 Without a configured window Switch uses 400K for models with a native 1M window (Fable, Sonnet 5+,
-Haiku 5.5+, Opus 4.7+), Claude Code's own default since 2.1.334; 1M for those with
-`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` set and for `[1m]` models; 200K otherwise or with
+Haiku 5.5+, Opus 4.7+), with or without `[1m]`, Claude Code's own default since 2.1.334; 1M for
+those with `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` set and for other `[1m]` models; 200K otherwise or with
 `CLAUDE_CODE_DISABLE_1M_CONTEXT`. A context already past the window raises only the scale shown, never the
 point or the hard limit, so a turn that runs on does not push them ahead of itself. Claude Code compacts about 33K before the end of the window (its docs:
 near 367K of 400K and 967K of 1M); the point is that, or 95 % of the window where that is less, so
@@ -2004,7 +2004,7 @@ the old tab in the same account, with the Settings default agent if that account
 it. An OpenCode writer needs that provider's consent already recorded; without it, or when it fails,
 Claude writes instead and the notice says why. Either way it happens once per session in a tab. An
 automatic handover whose summary could not be written by any writer, or whose chat went on
-meanwhile, is tried again by itself (see "How it lands" below). If it cannot open or continue at
+meanwhile, is tried again by itself (see "How it lands" below). If its transcript cannot be read, or it cannot open or continue at
 all, the notice says why and that tab is watched again, asking with the dialog from then on instead
 of trying by itself. Before an automatic summary that would continue in
 place is paid for, Switch checks what only that tab shows and would hold its `/clear` (review
@@ -2123,36 +2123,54 @@ woken every few minutes by its workers grew from 400K to 794K overnight. Now onl
 sections are paid for, and they are kept (`compact::Finished`, a `.summary` file in the handover
 folder, removed once the session is handed over, else after a week). Each try reads the transcript
 again and adds the rest anew: the prompts, files and tasks, what came in after the summary word for
-word (`compact::newest`; what a person, a report or the agent said is never cut, long tool results
-are), and before that as many recent messages as fit in 15,000 tokens and in one paste; the first of
-those too long for it is shortened, and says so. In tool calls, tool results and the list of shell
-commands a value that looks like a credential is withheld and marked (`compact/withheld.rs`: by the
-name before it, a few known key prefixes, a private key's frame). A secret without such a sign, or
-one written in a message, is not found. So a chat
+word (`compact::newest`; what a person, a report or the agent said is never cut), and before that
+as many recent messages as fit in 15,000 tokens and in one paste; the first of those too long for it
+is shortened, and says so. A tool result is copied, at most 6,000 bytes of it, only while the agent
+has not spoken since it came in, or when the call failed; any other is one line with its size, since
+the agent's next message says what it made of it and the transcript has the rest. In what is copied,
+and in the list of shell commands, a value that looks like a credential is withheld and marked
+(`compact/withheld.rs`: by the name before it, its place in a URL, a cookie, `curl -u` or `.netrc`,
+known key prefixes, a private key's frame). That is a precaution, not a guarantee: a secret without
+such a sign, or one written in a message, is not found.
+
+`transcript::handover::read` is the only reader of a transcript for a handover: the summary's
+evidence, the lists and the newest messages are all made from the entries it hands out in one pass.
+It follows the active branch as the Chat view does (`transcript/active.rs`), so a turn undone by a
+rewind is in no part of a handover. What Switch itself sent (a goal's reminder, the ask for a note)
+is left out; Claude Code's own records (`isMeta`, a skill's text, a command's output) are named as
+such, shortened, and do not count towards the size that makes a new summary due. A second copy of a
+report is left out only where the report itself is found. So a chat
 that went on costs nothing: it is tried again ten seconds later, at the end of its turn, for as long
 as it is past its point. The tab's mark says why it waits, and `handover-starts.log` has a
 `not continued` line with the reason (the same one at most every ten minutes).
 
 A new summary is written when there is none, when more than 60,000 characters came in since the
-last one, or when the conversation was replaced (Claude Code compacted it, or the transcript no
-longer begins as the summary read it). Pauses between them grow: 2, 4, 8, 16, 32 minutes, then an
+last one, or when the conversation is another one now (Claude Code compacted it, the transcript no
+longer begins as the summary read it, or a rewind undid work the summary covers). The agent's note
+goes with it if its turn is gone too. Pauses between them grow: 2, 4, 8, 16, 32 minutes, then an
 hour, so a chat that never lands asks for at most five summaries in its first hour and one an hour
 after that (a summary is several requests for a long chat; its finished parts are kept). The first is written ahead, from 90 % of
 the point on and while the turn runs, and counts among them. At the hard limit the last summary goes
 however much came in, and a turn that runs on is stopped although its note is already there. When
 the writer fails, the last summary goes with all that came in since; without one, and after three
-failures at the hard limit, the agent's own note goes over the same local facts. After a restart the
+failures at the hard limit, the same local facts and newest messages go without a summary, under the
+agent's note if there is one. A try that failed before anything was paid for waits as long as one
+that was. A transcript that cannot be read (a record over 48 MB), or any failure left after that at
+the hard limit, is not tried again: the notice says why, and Switch asks with the dialog. After a restart the
 kept summary, and the note it was made with when the chat is past its point, are read back by the
 polling worker, both only if the transcript still begins as the summary read it (a digest of all of
-that, taken while it was read) and was not compacted since.
+that, taken while it was read) and none of it was compacted or undone since; the note only if the user
+wrote nothing after it. If either file cannot be read just then, nothing is started until the third
+look.
 
 There is one note per handover: the newest complete one, with later short ones that only say what
 changed under it (`rollover::add_note`); older notes are left out of the messages kept.
 
 An automatic in-place handover also goes on in a minimized window, and after two minutes under a
-dialog or menu left open: nobody has to be there for it. That holds for the one Read of its saved
-file too, with every check of that Read as before, and for a minimized window also for the request
-for the agent's note. A finished summary whose tab closed or went
+dialog or menu left open: nobody has to be there for it. That holds for the Reads of its saved
+file too, with every check of them as before, and for a minimized window also for the request
+for the agent's note. A file of 150 KB takes Claude Code two Reads, and it asks for each (seen with
+2.1.355), so every Read of exactly that file is answered, once each, until the first turn ends. A finished summary whose tab closed or went
 on to another session, whose program ended, whose identity did not settle or where another handover
 is continuing is saved and named, and that tab asks next time. So is one whose in-place start fails
 (the tab's identity recheck, marks that cannot be written). Automatic in-place handovers stay in memory until the slash gate is ready, so those
@@ -2225,7 +2243,8 @@ rolls over with or without a marker, as before (otherwise a goal run would stall
 nudging there); and the forced point for a turn that never ends is the lower of 110 % of the
 threshold and the context window minus 40K, never below the threshold (with the 200K default,
 95 % of the window, the band has no room and collapses onto the threshold). With Claude Code's own
-point the window for that is the model's, as its compaction is off in these tabs.
+point the window for that is the model's, as its compaction is off in these tabs. After two
+handovers in half an hour the next one is asked about, so a running turn is not stopped for it.
 
 Where the band has no room (in practice a 200K window: Opus up to 4.6, Sonnet 4.x, Haiku before
 5.5, or a tab with `CLAUDE_CODE_DISABLE_1M_CONTEXT` or a small configured window) the agent mode
