@@ -182,7 +182,7 @@ pub(crate) const BOM: &[u8] = b"\xEF\xBB\xBF";
 pub(crate) const SETTINGS_FILE_LIMIT: usize = crate::util::APP_FILE_LIMIT;
 pub(crate) const PREFS_FILE_LIMIT: usize = 4 * crate::util::APP_FILE_LIMIT;
 
-const CREDENTIAL_KEYS: &[&str] = &[
+pub(crate) const CREDENTIAL_KEYS: &[&str] = &[
     "claudeAiOauth",
     "accessToken",
     "refreshToken",

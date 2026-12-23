@@ -154,6 +154,11 @@ fn sha256_prefix(file: &mut File, len: u64) -> Option<String> {
     Some(hex_lower(ctx.finish().as_ref()))
 }
 
+/// SHA-256 of the first `len` bytes of `file`, as [`SourceDigest::digest`] has it.
+pub(crate) fn prefix_digest(file: &Path, len: u64) -> std::io::Result<String> {
+    sha256_prefix(&mut File::open(file)?, len).ok_or_else(|| std::io::Error::other("the transcript got shorter"))
+}
+
 impl Coverage {
     /// Captures the covered boundary of `file` up to `covered_bytes` for handover to `successor`.
     pub fn capture(file: &Path, covered_bytes: u64, successor: &str, skill_tail: bool) -> Option<Self> {

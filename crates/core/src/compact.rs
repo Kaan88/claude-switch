@@ -12,6 +12,7 @@ mod focus;
 mod newest;
 mod parts;
 mod storage;
+mod withheld;
 pub use finished::Finished;
 pub use focus::{FOCUS_MAX, FocusKind, clean_focus};
 pub use newest::{NEWEST_READ, Newest, newest};
@@ -582,7 +583,7 @@ impl Handover {
         }
         out.push_str("\n## Last 15 shell commands\n\n");
         for command in &self.commands {
-            let _ = writeln!(out, "    {command}");
+            let _ = writeln!(out, "    {}", withheld::text(command));
         }
         out.push_str("\n## User prompts (verbatim)\n\n");
         for (time, prompt) in self.turns.iter().filter_map(|turn| turn.prompt.as_ref()) {
@@ -633,7 +634,7 @@ fn cut_prompt(text: &str) -> String {
         .map_or_else(|| text.into(), |(i, _)| format!("{}\n[prompt cut at 4000 characters]", &text[..i]))
 }
 
-fn without_reminders(mut text: &str) -> String {
+pub(crate) fn without_reminders(mut text: &str) -> String {
     let mut result = String::new();
     while let Some((before, after)) = text.split_once("<system-reminder") {
         result.push_str(before);

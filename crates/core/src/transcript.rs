@@ -37,7 +37,7 @@ pub use background::{
 mod decode;
 mod denial;
 pub use denial::{Denial, DenialKind};
-mod incoming;
+pub(crate) mod incoming;
 mod local;
 pub use local::escape_len;
 mod native_tasks;

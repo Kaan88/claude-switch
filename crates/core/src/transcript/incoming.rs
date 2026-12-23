@@ -57,6 +57,50 @@ pub(super) fn task_payload(kind: LineKind, value: &Value) -> Option<&str> {
     })
 }
 
+/// For a copy of the messages word for word (`compact::newest`): whether a record says nothing of
+/// its own, since the report it stands for is another record.
+pub(crate) fn mirror(value: &Value) -> bool {
+    let payload = || record_kind(value).and_then(|kind| task_payload(kind, value));
+    super::flag(value, "queueTranscriptOnly") || payload().is_some_and(points_to_report)
+}
+
+/// Whether a notification only says that an agent's report came as a message of its own.
+pub(crate) fn points_to_report(payload: &str) -> bool {
+    let inner = payload.trim_start().strip_prefix("<task-notification>");
+    let inner = inner.and_then(|p| p.rsplit_once("</task-notification>"));
+    inner.and_then(|(inner, _)| result(inner)).is_some_and(handback_reference)
+}
+
+/// The report of background work a record delivers, whole. It is taken out of the reminder it may
+/// stand in, which is no part of it; other reminders go.
+pub(crate) fn report(value: &Value) -> Option<String> {
+    const OPEN: &str = "<task-notification>";
+    const CLOSE: &str = "</task-notification>";
+    let kind = record_kind(value)?;
+    task_payload(kind, value)?;
+    let attached = kind == LineKind::Attachment;
+    let content = if attached { &value["attachment"]["prompt"] } else { &value["message"]["content"] };
+    let mut parts = Vec::new();
+    for text in texts(content) {
+        let from = text.find(OPEN).unwrap_or(text.len());
+        let to = text.rfind(CLOSE).map(|at| at + CLOSE.len()).filter(|to| *to > from).unwrap_or(text.len());
+        let around = crate::compact::without_reminders(&[&text[..from], &text[to..]].concat());
+        parts.push(text[from..to].to_owned());
+        parts.push(around.replace(BANNER, "").trim().to_owned());
+    }
+    parts.retain(|part| !part.is_empty());
+    Some(parts.join("\n"))
+}
+
+fn record_kind(value: &Value) -> Option<LineKind> {
+    match value["type"].as_str()? {
+        "user" => Some(LineKind::User),
+        "system" => Some(LineKind::System),
+        "attachment" => Some(LineKind::Attachment),
+        _ => None,
+    }
+}
+
 pub(super) fn task_notice(payload: &str) -> Option<(NoticeKind, String)> {
     let inner = payload.strip_prefix("<task-notification>")?.rsplit_once("</task-notification>")?.0;
     let result = result(inner);
