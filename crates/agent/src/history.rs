@@ -86,11 +86,14 @@ pub(crate) fn inherited(message: &Message) -> bool {
 }
 
 use crate::panics::{Held as _, Mutex};
+use crate::subagents::ChildRecord;
 use crate::tools::shells::Record;
 
 pub struct History {
     environment: Option<(String, Option<String>)>,
     pub(crate) work: Mutex<Vec<Record>>,
+    /// Which Task call started which subagent, as the file has it, for the session to take.
+    pub(crate) children: Mutex<Vec<ChildRecord>>,
     pub(crate) users: std::sync::atomic::AtomicU64,
     /// The model calls by kind since the user's last message (`session::Calls`), as the file's
     /// newest `native-budget` record has them.
@@ -124,6 +127,9 @@ pub struct History {
 /// The type of a record of extra cost. Not [`OWN_TYPE`]: older versions take an operation of that
 /// they do not know for damage, and skip any other type.
 const COST_TYPE: &str = "native-cost";
+
+/// The type of a record of a subagent (`ChildRecord`); its own for the same reason.
+const CHILD_TYPE: &str = "native-child";
 
 /// Extra cost not written yet ([`History::queue_cost`]).
 #[derive(Default)]
@@ -981,8 +987,18 @@ impl History {
         let mut users = 0;
         let mut calls = [0; 4];
         let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
-        let LoadedHistory { conversation, environment, parent, submissions, title, complete, uncounted, told, cost } =
-            read(&mut file, &mut work, &mut users, &mut calls, &mut digest, path, active)?;
+        let LoadedHistory {
+            conversation,
+            environment,
+            parent,
+            submissions,
+            title,
+            complete,
+            uncounted,
+            told,
+            cost,
+            children,
+        } = read(&mut file, &mut work, &mut users, &mut calls, &mut digest, path, active)?;
         // The time of what was read, only if it did not move while it was read.
         let modified = before.filter(|b| file.metadata().and_then(|m| m.modified()).ok() == Some(*b));
         let mut state = State {
@@ -1006,6 +1022,7 @@ impl History {
         let history = History {
             environment,
             work: Mutex::new(work),
+            children: Mutex::new(children),
             users: users.into(),
             calls: Mutex::new(calls),
             path: path.to_path_buf(),
@@ -1105,6 +1122,7 @@ impl History {
         self.users.store(history.users.into_inner(), std::sync::atomic::Ordering::Release);
         *self.calls.lock().unwrap() = history.calls.into_inner().unwrap();
         *self.work.lock().unwrap() = history.work.into_inner().unwrap();
+        *self.children.lock().unwrap() = history.children.into_inner().unwrap();
         *old = history.state.into_inner().unwrap();
         *self.title.lock().unwrap() = history.title.into_inner().unwrap();
         *self.told.lock().unwrap() = history.told.into_inner().unwrap();
@@ -1431,6 +1449,12 @@ impl History {
         let mut state = self.state.lock().unwrap();
         let record = json!({"type": "native-budget", "calls": counts.into_iter().map(u64::from).sum::<u64>(), "counts": counts, "parentUuid": state.parent});
         self.write(&mut state, record, false)
+    }
+
+    /// A subagent started, went on or ended.
+    pub(crate) fn child(&self, child: &ChildRecord) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        self.write(&mut state, json!({"type": CHILD_TYPE, "sessionId": self.session_id, "child": child}), false)
     }
 
     pub(crate) fn work(&self, item: &Record) -> io::Result<()> {
@@ -1898,6 +1922,14 @@ struct LoadedHistory {
     /// The notices about instruction files shown before, by their keys.
     told: Vec<String>,
     cost: RecordedCost,
+    children: Vec<ChildRecord>,
+}
+
+/// The conversation of a session file nobody writes any more (an ended subagent's), read without
+/// taking its writer.
+pub(crate) fn conversation(path: &Path) -> io::Result<Conversation> {
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    read(&mut File::open(path)?, &mut Vec::new(), &mut 0, &mut [0; 4], &mut digest, path, false).map(|h| h.conversation)
 }
 
 pub(crate) fn submission_id(message: &Message) -> Option<&str> {
@@ -1989,6 +2021,7 @@ fn read<R: Read + Seek>(
     let mut understood = true;
     let mut told: Vec<String> = Vec::new();
     let mut cost = RecordedCost::default();
+    let mut children: Vec<ChildRecord> = Vec::new();
     loop {
         line.clear();
         let start = offset;
@@ -2043,6 +2076,10 @@ fn read<R: Read + Seek>(
                 item.archive = crate::tools::shells::archive::Archive::open(path, name).ok();
             }
             work.push(item);
+            continue;
+        }
+        if record["type"] == CHILD_TYPE {
+            children.extend(serde_json::from_value::<ChildRecord>(record["child"].take()).ok());
             continue;
         }
         // The second form was written for a while before the first.
@@ -2147,6 +2184,7 @@ fn read<R: Read + Seek>(
             Some(Line::ForkPrefix) => {
                 // Older forks copied ledger entries before this marker.
                 work.clear();
+                children.clear();
                 *calls = [0; 4];
                 mark_fork_prefix(&mut conversation);
             }
@@ -2171,6 +2209,7 @@ fn read<R: Read + Seek>(
         uncounted,
         told,
         cost,
+        children,
     })
 }
 

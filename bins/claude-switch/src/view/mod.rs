@@ -1165,7 +1165,7 @@ impl AppState {
             self.share_markdown_panel(panel);
         }
         match action {
-            ui::Release::ViewChild(_) | ui::Release::Miss => false,
+            ui::Release::ViewChild(_) | ui::Release::RunningWork(_) | ui::Release::Miss => false,
             ui::Release::Handled => true,
             ui::Release::ClipboardError(error) => {
                 self.toast(error.into(), cx.now());

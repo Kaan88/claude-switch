@@ -60,7 +60,7 @@ impl Rows<'_> {
                     if commentary {
                         self.actions.on = false;
                     }
-                    self.item(id, item, line, None);
+                    self.item(id, item, line, m.files.get(&id));
                     self.actions.on = actions;
                     if commentary && let Some(row) = self.list.last_mut() {
                         self.end -= row.footer_room();
@@ -73,7 +73,7 @@ impl Rows<'_> {
                     let agent = children.iter().find(|c| Some(&c.id) == subagent.as_ref());
                     if agent.is_none() && *state == ToolState::Failed {
                         // No child to open. Preserve the launcher's error card and disclosure.
-                        self.item(id, item, line, None);
+                        self.item(id, item, line, m.files.get(&id));
                         continue;
                     }
                     let mut row = self.row(Id::Tool(id), Style::Tool);
@@ -112,7 +112,7 @@ impl Rows<'_> {
                     if show {
                         self.unread.in_run = true;
                         for (key, value) in run {
-                            self.item(key, value, Line { open: tools.contains(&key), ..line }, None);
+                            self.item(key, value, Line { open: tools.contains(&key), ..line }, m.files.get(&key));
                         }
                         self.unread.in_run = false;
                     }

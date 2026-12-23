@@ -670,6 +670,10 @@ struct Inner {
     viewing: Option<String>,
     /// The subagent and its conversation's version the items were built from.
     child_built: Option<(String, u64)>,
+    /// The conversation of a subagent from before the tab was opened, read from its file.
+    past_child: Option<mdshared_app::job::Job<Result<Vec<Shown>, String>>>,
+    /// The Task calls whose subagent can be opened, as the items have them.
+    subagent_calls: Vec<(String, String, String)>,
     /// How long the turn's model call waits for a busy gateway.
     busy: Option<Duration>,
     /// The notice a failed turn left: the next answer takes it away.
@@ -963,6 +967,8 @@ impl NativePort {
             mcp_waiting: Vec::new(),
             viewing: None,
             child_built: None,
+            past_child: None,
+            subagent_calls: Vec::new(),
             busy: None,
             failure_notice: None,
             custom: Vec::new(),
@@ -976,6 +982,8 @@ impl NativePort {
         inner.turn_diff();
         inner.mcp_panel();
         inner.shells();
+        // Those the session's file recorded.
+        inner.children();
         inner.load_commands();
         NativePort { inner: Mutex::new(inner), wake }
     }
@@ -1705,6 +1713,12 @@ impl Inner {
         if *self.status.panels.children != rows {
             self.status.panels.children = Arc::new(rows);
             self.status_changed = true;
+        }
+        // The rows of the calls open them.
+        let calls = self.session.subagent_calls();
+        if calls != self.subagent_calls {
+            self.subagent_calls = calls;
+            self.built = self.built.map(|_| u64::MAX);
         }
         self.say_busy();
         // Asks of children that no longer wait go; new ones come.
@@ -3294,16 +3308,34 @@ impl Inner {
         if !first && self.child_built.as_ref().is_some_and(|(_, v)| *v == version) {
             return None;
         }
-        self.child_built = Some((id, version));
         let mut items = BTreeMap::new();
         let mut message_ids = BTreeMap::new();
-        if let Some(child) = &child {
-            let running = child.is_running() || child.is_asking();
-            for s in child.shown() {
-                let id = ItemId { offset: s.message as u64, block: s.block };
-                message_ids.insert(id.offset, s.message_id.clone().unwrap_or_else(|| format!("native-{}", s.message)));
-                items.insert(id, item(&s, running));
+        let (shown, running) = match &child {
+            Some(child) => (Ok(child.shown()), child.is_running() || child.is_asking()),
+            None if first => {
+                let (session, child, wake) = (self.session.clone(), id.clone(), self.wake.clone());
+                let read = move |_: &_, _: &_| session.past_child(&child).unwrap_or_else(|| Ok(Vec::new()));
+                self.past_child = mdshared_app::job::Job::start(move || wake(), read).ok();
+                let failed = self.past_child.is_none().then(|| Err("it could not be read".to_owned()));
+                (failed.unwrap_or_else(|| Ok(Vec::new())), false)
             }
+            None => {
+                let read = self.past_child.take_if(|job| !job.running())?;
+                (read.take().unwrap_or_else(|| Err("it could not be read".into())), false)
+            }
+        };
+        // One read from its file never changes: asked for again only while it is being read.
+        let version = if self.past_child.is_some() && child.is_none() { 0 } else { version };
+        self.child_built = Some((id, version));
+        for s in shown.as_deref().unwrap_or_default() {
+            let id = ItemId { offset: s.message as u64, block: s.block };
+            message_ids.insert(id.offset, s.message_id.clone().unwrap_or_else(|| format!("native-{}", s.message)));
+            items.insert(id, item(s, running));
+        }
+        if let Err(why) = &shown {
+            let text = format!("The subagent's conversation could not be opened: {why}.");
+            let kind = ItemKind::Notice { kind: NoticeKind::ApiError, text };
+            items.insert(ItemId { offset: 0, block: 0 }, Item { timestamp: None, kind });
         }
         let message_ids = Arc::new(message_ids);
         self.running = running_steps(&items);
@@ -3732,7 +3764,8 @@ fn item(s: &Shown, running: bool) -> Item {
             };
             ItemKind::Tool {
                 id: id.clone(),
-                name: name.clone(),
+                // A call with a subagent to open is the pane's agent row, as Claude Code's Agent call.
+                name: if s.subagent.is_some() { "Agent".into() } else { name.clone() },
                 file_path: claude_switch_core::transcript::tool_path(name, input)
                     .filter(|p| p.len() <= 4096)
                     .map(str::to_owned),
@@ -3740,7 +3773,7 @@ fn item(s: &Shown, running: bool) -> Item {
                 state,
                 duration_ms: None,
                 pictures: Vec::new(),
-                subagent: None,
+                subagent: s.subagent.clone(),
                 card,
                 denial: result
                     .as_ref()

@@ -69,6 +69,11 @@ impl Markdown {
     }
 
     #[cfg(test)]
+    pub(super) fn loaded(&self) -> bool {
+        matches!(self.source, Some(Ok(_)))
+    }
+
+    #[cfg(test)]
     pub(super) fn rendered(&self) -> bool {
         self.layout.as_ref().is_some_and(|(_, _, _, layout)| layout.text().contains("North ridge"))
     }

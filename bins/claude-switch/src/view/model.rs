@@ -1,6 +1,7 @@
 //! Asynchronous session reader. The selected conversation uses stable item IDs
 //! until `generation` changes. Agents and tasks always describe the root.
 mod file_refs;
+mod memory_files;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -260,6 +261,9 @@ enum Command {
     Picture(u64, Key, Picture),
     Open(u64, Picture),
     Markdown(u64, u64, NamedFile),
+    /// New or changed items of a conversation held in memory (`memory_files`): the conversation
+    /// they are of (`Model::files_view`), and whether they are all of it.
+    Items(u64, bool, Vec<(ItemId, Item)>),
     ShellTail(u64, ItemId),
     /// The workflow runs whose agents are read (the ones expanded in the panel).
     Watch(BTreeSet<String>),
@@ -311,6 +315,8 @@ enum Event {
     Update(Box<Update>),
     Picture(u64, Key, io::Result<Arc<Image>>),
     Markdown(u64, u64, io::Result<Document>),
+    /// The files of a conversation held in memory whose links changed (`memory_files`).
+    Files(u64, Vec<(ItemId, Files)>),
     ShellTail(u64, ItemId, Option<Vec<String>>),
     Error(Option<String>),
     /// A poll failed: the carried monitors may never settle (other commands' errors say nothing
@@ -465,6 +471,9 @@ pub struct Model {
     /// OpenCode, whose finished subagents have a row of their own, shows nothing for them.
     pub(super) compact_task_notifications: bool,
     in_memory: bool,
+    /// The conversation in memory whose files are checked for links, counted afresh at each
+    /// `set_items`; `None` where none are (an OpenCode chat).
+    files_view: Option<u64>,
     pub(super) streaming: BTreeSet<ItemId>,
     // Keep invisible parts out of grouping and newest-answer selection. A
     // pending prefix may need to reappear when only the stream status changes.
@@ -617,6 +626,7 @@ impl Model {
             compact: None,
             compact_task_notifications: false,
             in_memory: false,
+            files_view: None,
             streaming: Default::default(),
             hidden_replies: Default::default(),
             tag_slots: Default::default(),
@@ -721,13 +731,7 @@ impl Model {
                         self.refresh_running_shells();
                         self.shell_tails.retain(|id, _| self.shells.iter().any(|s| s.tool == *id));
                     }
-                    for (id, files) in u.files {
-                        if files.is_empty() {
-                            self.files.remove(&id);
-                        } else {
-                            self.files.insert(id, files);
-                        }
-                    }
+                    self.take_files(u.files);
                     let regroup = u.reset || !u.items.is_empty();
                     for (id, item) in u.items {
                         let changed_pictures = self.items.get(&id).is_some_and(|old| refs(old) != refs(&item));
@@ -779,6 +783,11 @@ impl Model {
                     self.markdown = Some(result);
                 }
                 Event::Markdown(..) => continue,
+                Event::Files(view, files) if Some(view) == self.files_view => {
+                    self.take_files(files);
+                    self.revision += 1;
+                }
+                Event::Files(..) => continue,
                 Event::ShellTail(g, id, lines) if g == self.generation => {
                     self.tail_requested.remove(&id);
                     if self.shell_tails.get(&id) == Some(&lines) {
@@ -803,6 +812,47 @@ impl Model {
         }
         changed
     }
+    fn take_files(&mut self, changed: Vec<(ItemId, Files)>) {
+        for (id, files) in changed {
+            if files.is_empty() {
+                self.files.remove(&id);
+            } else {
+                self.files.insert(id, files);
+            }
+        }
+    }
+
+    /// Links the paths named in this conversation held in memory, as a transcript's are linked:
+    /// relative ones are of `cwd`, and `wake` is called when links changed or a file was read.
+    pub(super) fn link_files(&mut self, cwd: PathBuf, wake: super::Wake) {
+        if !self.in_memory {
+            return;
+        }
+        let (tx, commands) = mpsc::channel();
+        let (events, rx) = mpsc::channel();
+        self.polling = Arc::new(AtomicBool::new(false));
+        memory_files::start(cwd, commands, events, self.polling.clone(), wake);
+        (self.tx, self.rx, self.files_view) = (tx, rx, Some(0));
+        self.refer_all();
+    }
+
+    /// Another conversation, or this one afresh: its links are found again.
+    fn refer_all(&mut self) {
+        let Some(view) = &mut self.files_view else { return };
+        *view += 1;
+        self.files.clear();
+        let items = self.items.iter().map(|(&id, item)| (id, item.clone())).collect();
+        let _ = self.tx.send(Command::Items(*view, true, items));
+    }
+
+    /// One item is new or changed; without an item it is gone, and what it granted with it.
+    fn refer(&self, id: ItemId, item: Option<Item>) {
+        let Some(view) = self.files_view else { return };
+        let item = item
+            .unwrap_or(Item { timestamp: None, kind: ItemKind::Assistant { markdown: String::new(), thought: false } });
+        let _ = self.tx.send(Command::Items(view, false, vec![(id, item)]));
+    }
+
     /// What Chat says about an agent: see `agent_status`.
     pub fn agent_status(&self, agent: &Subagent) -> Status {
         Status::with_floor(agent, self.listed_state(agent), self.parent, self.request_floor)
@@ -1024,6 +1074,7 @@ impl Model {
             compact: None,
             compact_task_notifications: false,
             in_memory: true,
+            files_view: None,
             streaming: Default::default(),
             hidden_replies: Default::default(),
             tag_slots: Default::default(),
@@ -1051,6 +1102,7 @@ impl Model {
         self.hidden_replies.clear();
         self.tag_slots.clear();
         self.items = items.into_iter().filter_map(|(id, item)| self.visible_item(id, item)).collect();
+        self.refer_all();
         self.groups = group(&self.items);
         self.revision += 1;
     }
@@ -1107,6 +1159,7 @@ impl Model {
         }
         let Some((_, item)) = self.visible_item(id, item) else {
             if self.items.remove(&id).is_some() {
+                self.refer(id, None);
                 self.groups = group(&self.items);
                 self.revision += 1;
             }
@@ -1119,6 +1172,9 @@ impl Model {
             self.forget_pictures(id);
         }
         let same_slot = self.items.get(&id).is_some_and(|old| grouped(old) == grouped(&item));
+        if self.files_view.is_some() {
+            self.refer(id, Some(item.clone()));
+        }
         self.items.insert(id, item);
         if !same_slot {
             self.groups = group(&self.items);
@@ -1132,6 +1188,7 @@ impl Model {
         self.hidden_replies.remove(&id);
         self.tag_slots.remove(&id);
         let removed = self.items.remove(&id)?;
+        self.refer(id, None);
         if !refs(&removed).is_empty() {
             self.forget_pictures(id);
         }

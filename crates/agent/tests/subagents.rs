@@ -1447,3 +1447,189 @@ fn stop_does_not_leave_child_running_when_racing_task_start() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A session kept in a file, as a tab opens it.
+fn open_saved(model: &FakeModel, dir: &std::path::Path) -> (Session, mpsc::Receiver<()>) {
+    let (tx, rx) = mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    config.cwd = dir.to_path_buf();
+    config.system_prompt = "Parent prompt.".into();
+    config.context_window = Some(272_000);
+    config.claude_home = None;
+    config.wake = true;
+    (Session::open_file("parent", config, &dir.join("parent.jsonl"), wake).unwrap(), rx)
+}
+
+/// Each Task call shown, by its description, with the subagent it opens.
+fn task_rows(s: &Session) -> Vec<(String, Option<String>)> {
+    use claude_switch_agent::shown::ShownKind;
+    s.shown()
+        .into_iter()
+        .filter_map(|row| match row.kind {
+            ShownKind::Tool { name, input, .. } if name == "Task" => {
+                Some((input["description"].as_str().unwrap().to_owned(), row.subagent))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn scratch(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("cs-agent-sub-{name}-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn each_task_call_names_its_own_subagent_also_after_a_reopen() {
+    let task = |id, input| Call(id, "Task", input);
+    let answer = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let model = FakeModel::start(vec![
+        // Two of one step with the same words: only the record can tell them apart.
+        fake::anthropic_turn(
+            &[],
+            &[
+                task("t1", json!({"description": "Look", "prompt": "same words"})),
+                task("t2", json!({"description": "Look", "prompt": "same words"})),
+                task("t3", json!({"description": "No agent", "prompt": "x", "subagent_type": "nobody"})),
+                task("t4", json!({"description": "No child", "prompt": "x", "resume": "unknown"})),
+            ],
+            Tokens::default(),
+        ),
+        answer("child"),
+        answer("child"),
+        answer("both"),
+    ]);
+    let dir = scratch("links");
+    let (s, wake) = open_saved(&model, &dir);
+    s.send("first");
+    until(&s, &wake, "first idle", idle);
+    let of = |call: &str| s.children().into_iter().find(|c| c.call == call).map(|c| c.id);
+    let (one, two) = (of("t1").unwrap(), of("t2").unwrap());
+    assert_ne!(one, two);
+    // The provider uses a call id again, for a call that goes on with the second child.
+    model.push(fake::anthropic_turn(
+        &[],
+        &[task("t1", json!({"description": "Again", "prompt": "more", "resume": two.clone()}))],
+        Tokens::default(),
+    ));
+    model.push(answer("resumed answer"));
+    model.push(answer("done"));
+    s.send("second");
+    until(&s, &wake, "second idle", idle);
+    let expected = [
+        ("Look".to_owned(), Some(one.clone())),
+        ("Look".to_owned(), Some(two.clone())),
+        ("No agent".to_owned(), None),
+        ("No child".to_owned(), None),
+        ("Again".to_owned(), Some(two.clone())),
+    ];
+    assert_eq!(task_rows(&s), expected);
+    s.close();
+    drop(s);
+
+    let (again, _wake) = open_saved(&model, &dir);
+    assert_eq!(task_rows(&again), expected);
+    let children = again.children();
+    assert_eq!(children.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), [one.as_str(), two.as_str()]);
+    assert!(children.iter().all(|c| c.state == ChildState::Done && c.ended_ms.is_some()), "{children:?}");
+    assert!(!again.has_active_children());
+    let read = format!("{:?}", again.past_child(&two).unwrap().unwrap());
+    assert!(read.contains("same words") && read.contains("resumed answer"), "{read}");
+    assert!(again.past_child("unknown").is_none());
+    // Its file is gone: nothing to open, and the row stays.
+    drop(again);
+    std::fs::remove_file(dir.join("parent.agents").join(format!("{one}.jsonl"))).unwrap();
+    let (last, _wake) = open_saved(&model, &dir);
+    assert_eq!(task_rows(&last)[0], ("Look".to_owned(), None));
+    assert_eq!(last.children().len(), 1);
+    drop(last);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_task_names_its_subagent_while_it_runs_and_one_cut_off_reopens_as_stopped() {
+    let (_open_gate, gate) = mpsc::channel();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("t1", "Task", json!({"description": "Slow", "prompt": "wait"}))],
+            Tokens::default(),
+        ),
+        Reply::Gate(gate, Box::new(fake::anthropic_turn(&["late"], &[], Tokens::default()))),
+    ]);
+    let dir = scratch("cut-off");
+    let (s, wake) = open_saved(&model, &dir);
+    s.send("go");
+    until(&s, &wake, "the child runs", |_, s| s.children().iter().any(|c| c.state == ChildState::Running));
+    let id = s.children()[0].id.clone();
+    assert_eq!(task_rows(&s), [("Slow".to_owned(), Some(id.clone()))]);
+    until(&s, &wake, "the child asked its model", |_, _| model.model_requests().len() == 2);
+    // The file as a crash leaves it now, in another folder.
+    let copy = scratch("cut-off-copy");
+    std::fs::create_dir_all(copy.join("parent.agents")).unwrap();
+    std::fs::copy(dir.join("parent.jsonl"), copy.join("parent.jsonl")).unwrap();
+    let child = format!("{id}.jsonl");
+    std::fs::copy(dir.join("parent.agents").join(&child), copy.join("parent.agents").join(&child)).unwrap();
+    let (again, _wake) = open_saved(&model, &copy);
+    assert_eq!(task_rows(&again), [("Slow".to_owned(), Some(id))]);
+    assert_eq!(again.children()[0].state, ChildState::Stopped);
+    drop(again);
+    s.stop();
+    until(&s, &wake, "stopped", |_, s| !s.is_running() && !s.has_active_children());
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&copy);
+}
+
+#[test]
+fn an_undone_task_takes_its_subagent_along_also_from_the_reopened_session() {
+    let task = |id| {
+        fake::anthropic_turn(&[], &[Call(id, "Task", json!({"description": id, "prompt": "go"}))], Tokens::default())
+    };
+    let answer = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let model = FakeModel::start(vec![
+        task("kept"),
+        answer("child"),
+        answer("one"),
+        task("undone"),
+        answer("child"),
+        answer("two"),
+        answer("three"),
+    ]);
+    let dir = scratch("undone");
+    let (s, wake) = open_saved(&model, &dir);
+    s.send("first");
+    until(&s, &wake, "first idle", idle);
+    s.send("second");
+    until(&s, &wake, "second idle", idle);
+    // Undone in a session that only knows both children from the file.
+    s.close();
+    drop(s);
+    let (s, _wake) = open_saved(&model, &dir);
+    assert_eq!(s.children().len(), 2);
+    let mut prompts = s
+        .shown()
+        .into_iter()
+        .filter(|r| matches!(&r.kind, claude_switch_agent::shown::ShownKind::Prompt(t) if t == "second"));
+    let prompt = prompts.next_back().unwrap().message_id.unwrap();
+    s.stage_undo(&prompt, false).unwrap();
+    assert_eq!(s.children().iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), ["kept"]);
+    s.close();
+    drop(s);
+    let (s, wake) = open_saved(&model, &dir);
+    assert_eq!(s.children().len(), 1, "the undo is still staged, not final");
+    s.try_send("third", s.undo_boundary().as_ref()).unwrap();
+    until(&s, &wake, "third idle", idle);
+    s.close();
+    drop(s);
+    let (again, _wake) = open_saved(&model, &dir);
+    assert_eq!(again.children().iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), ["kept"]);
+    assert_eq!(task_rows(&again).len(), 1);
+    drop(again);
+    let _ = std::fs::remove_dir_all(&dir);
+}

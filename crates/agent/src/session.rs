@@ -1237,6 +1237,11 @@ impl Session {
                 &std::collections::HashSet::new(),
             );
         }
+        if let Some(s) = &self.inner.subagents {
+            let records = std::mem::take(&mut *file.children.lock().unwrap());
+            s.restore(records, &conversation, self.inner.undo.staged_message_id().as_deref(), true);
+            self.inner.events.push([Event::Children]);
+        }
         let title = file.title();
         self.inner.store.reload(
             conversation,
@@ -1448,6 +1453,16 @@ impl Session {
             let relayed = events.clone();
             s.set_notify(Arc::new(move || events.push([Event::Children])));
             s.set_relay(Arc::new(move |e| relayed.push([e])));
+            if let Some(file) = &file {
+                let records = std::mem::take(&mut *file.children.lock().unwrap());
+                if !records.is_empty() {
+                    s.restore(records, &store.snapshot(), undo.staged_message_id().as_deref(), writable);
+                }
+                let file = file.clone();
+                s.set_save(Box::new(move |record| {
+                    let _ = file.child(record);
+                }));
+            }
         }
         if own_mcp {
             let events = events.clone();
@@ -2276,6 +2291,19 @@ impl Session {
     /// A subagent's session, to show its conversation.
     pub fn child(&self, id: &str) -> Option<Arc<Session>> {
         self.inner.subagents.as_ref()?.session(id)
+    }
+
+    /// The conversation of a subagent from before the session was opened, to show it: its file is
+    /// read here. `None` for one of this session ([`Self::child`]) or an unknown one.
+    pub fn past_child(&self, id: &str) -> Option<Result<Vec<crate::shown::Shown>, String>> {
+        let conversation = self.inner.subagents.as_ref()?.past(id)?;
+        Some(conversation.map(|c| self.masked_shown(&c, true)).map_err(|e| e.to_string()))
+    }
+
+    /// The Task calls of the conversation whose subagent can be opened. The rows follow it
+    /// ([`crate::shown::Shown::subagent`]) without a change of [`Self::version`].
+    pub fn subagent_calls(&self) -> Vec<(String, String, String)> {
+        self.inner.subagents.as_ref().map(|s| s.openable()).unwrap_or_default()
     }
 
     /// The user's answer to a subagent's call.
@@ -3355,9 +3383,27 @@ impl Session {
     }
 
     fn shown_with_pictures(&self, pictures: bool) -> Vec<crate::shown::Shown> {
+        let conversation = self.conversation();
+        let mut shown = self.masked_shown(&conversation, pictures);
+        let calls = self.subagent_calls();
+        if calls.is_empty() {
+            return shown;
+        }
+        for item in &mut shown {
+            if let crate::shown::ShownKind::Tool { id, .. } = &item.kind
+                && let Some(launch) = crate::news::launch(&conversation.messages()[item.message])
+            {
+                item.subagent =
+                    calls.iter().find(|(l, c, _)| *l == launch && c == id).map(|(_, _, child)| child.clone());
+            }
+        }
+        shown
+    }
+
+    fn masked_shown(&self, conversation: &Conversation, pictures: bool) -> Vec<crate::shown::Shown> {
         use crate::shown::ShownKind::*;
         let keys = self.inner.redactor();
-        let mut shown = crate::shown::shown_with_pictures(&self.conversation(), pictures);
+        let mut shown = crate::shown::shown_with_pictures(conversation, pictures);
         for item in &mut shown {
             let mask = |t: &mut String| -> bool {
                 if let std::borrow::Cow::Owned(clean) = keys.text(t) {

@@ -381,6 +381,10 @@ impl Ui {
             Action::Stop(turn) => return Release::Stop(turn),
             Action::Shell(id) => return Release::Shell(id),
             Action::ShellList => return Release::ShellList,
+            Action::RunningWork => {
+                let at = self.hits.iter().find(|(_, a)| *a == Action::RunningWork).map(|(r, _)| *r);
+                return at.map_or(Release::Handled, Release::RunningWork);
+            }
             Action::Output(output) => self.open_output(output.to, m),
             Action::Group(id) => {
                 if !self.expanded.remove(&id) {

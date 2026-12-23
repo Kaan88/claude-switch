@@ -7,7 +7,9 @@
 //! step starts every Task call of that step, and each waits for its own child.
 //!
 //! A child's history is a file of its own beside the parent's (`<session>.agents/<child>.jsonl`),
-//! so the sessions list, which reads only the top of each folder, does not show it.
+//! so the sessions list, which reads only the top of each folder, does not show it. The parent's
+//! file records which Task call started which child ([`ChildRecord`]), so a reopened session still
+//! lists its children and opens them, to read.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -108,7 +110,8 @@ pub fn schema(models: &[String], efforts: &[&str], wake: bool) -> Value {
 }
 
 /// Where a child stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ChildState {
     /// Waiting for a place: as many run as the limit allows.
     Waiting,
@@ -126,6 +129,34 @@ pub struct ChildAsk {
     pub id: String,
     pub name: String,
     pub input: Value,
+}
+
+/// One Task call and the child it started or went on with, as the parent's file records it: once
+/// when it starts and again when it ends. The call is named by its message's own mark
+/// (`news::launch`) and its id, as providers use call ids again.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ChildRecord {
+    id: String,
+    launch: String,
+    call: String,
+    kind: String,
+    title: String,
+    model: String,
+    started_ms: i64,
+    /// How and when it ended; without them the session was closed while it ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    state: Option<ChildState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ended_ms: Option<i64>,
+    /// The place of the call's message in the conversation, for an undo.
+    #[serde(skip)]
+    position: usize,
+}
+
+impl ChildRecord {
+    fn is_of(&self, launch: &str, call: &str) -> bool {
+        self.launch == launch && self.call == call
+    }
 }
 
 /// One child as the Agents tab shows it.
@@ -192,6 +223,7 @@ impl Drop for Place<'_> {
 
 type Notify = Arc<dyn Fn() + Send + Sync>;
 type Relay = Arc<dyn Fn(Event) + Send + Sync>;
+type Save = Box<dyn Fn(&ChildRecord) + Send + Sync>;
 
 #[derive(Default)]
 struct Step {
@@ -217,6 +249,11 @@ pub struct Subagents {
     running: Mutex<usize>,
     place: tokio::sync::Notify,
     children: Mutex<Vec<Arc<Child>>>,
+    /// The Task calls with a child, oldest first. Locked after `children` where both are. A child
+    /// only named here is one from before the session was opened: it can be read, not resumed.
+    calls: Mutex<Vec<ChildRecord>>,
+    /// Writes a record to the parent's file.
+    save: OnceLock<Save>,
     notify: Mutex<Option<Notify>>,
     /// Told when a child's last card went: the parent's automatic work waited for it.
     settled: OnceLock<Notify>,
@@ -263,6 +300,8 @@ impl Subagents {
             running: Mutex::new(0),
             place: tokio::sync::Notify::new(),
             children: Mutex::default(),
+            calls: Mutex::default(),
+            save: OnceLock::new(),
             notify: Mutex::default(),
             settled: OnceLock::new(),
             relay: OnceLock::new(),
@@ -286,6 +325,111 @@ impl Subagents {
 
     pub(crate) fn set_notify(&self, notify: Notify) {
         *self.notify.lock().unwrap() = Some(notify);
+    }
+
+    pub(crate) fn set_save(&self, save: Save) {
+        let _ = self.save.set(save);
+    }
+
+    /// Takes the calls the parent's file recorded. A child whose Task call, or a later one that
+    /// went on with it, was undone is gone, as in the session that undid it. Where another window
+    /// has the writer (`writer` false) a child without an end may still run there: it is left out.
+    /// `undone` is the first message a staged undo hides: what follows counts as undone.
+    pub(crate) fn restore(
+        &self,
+        records: Vec<ChildRecord>,
+        conversation: &Conversation,
+        undone: Option<&str>,
+        writer: bool,
+    ) {
+        let mut places = std::collections::HashMap::new();
+        for (i, m) in conversation.messages().iter().enumerate() {
+            if undone.is_some() && m.id.as_deref() == undone {
+                break;
+            }
+            if !crate::history::inherited(m)
+                && let Some(launch) = crate::news::launch(m)
+            {
+                places.insert(launch, i);
+            }
+        }
+        let mut calls: Vec<ChildRecord> = Vec::new();
+        let mut gone = std::collections::HashSet::new();
+        for mut record in records {
+            match places.get(&record.launch) {
+                Some(&at) => record.position = at,
+                None => {
+                    gone.insert(record.id);
+                    continue;
+                }
+            }
+            match calls.iter_mut().find(|c| c.is_of(&record.launch, &record.call)) {
+                Some(old) => *old = record,
+                None => calls.push(record),
+            }
+        }
+        let children = self.children.lock().unwrap();
+        let mut current = self.calls.lock().unwrap();
+        calls.retain(|c| {
+            !gone.contains(&c.id)
+                && !children.iter().any(|live| live.id == c.id)
+                && (writer || c.state.is_some())
+                && self.file(&c.id).is_some_and(|f| f.is_file())
+        });
+        calls.extend(current.drain(..).filter(|c| children.iter().any(|live| live.id == c.id)));
+        *current = calls;
+    }
+
+    /// A child's own file. Its id came from the parent's: it is a name, never a path.
+    fn file(&self, id: &str) -> Option<PathBuf> {
+        let name = !id.is_empty() && !id.contains(['/', '\\', ':']);
+        self.dir.as_ref().filter(|_| name).map(|dir| dir.join(format!("{id}.jsonl")))
+    }
+
+    /// The Task calls whose child can be opened: the mark of the call's message, its id, the child.
+    /// One that ended before it had a conversation (an agent that does not exist) has none: the
+    /// call's own row says why.
+    pub(crate) fn openable(&self) -> Vec<(String, String, String)> {
+        let children = self.children.lock().unwrap();
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| {
+                children
+                    .iter()
+                    .find(|live| live.id == c.id)
+                    .is_none_or(|live| live.session.get().is_some() || live.run.lock().unwrap().result.is_none())
+            })
+            .map(|c| (c.launch.clone(), c.call.clone(), c.id.clone()))
+            .collect()
+    }
+
+    /// The conversation of a child from before the session was opened.
+    pub(crate) fn past(&self, id: &str) -> Option<std::io::Result<Conversation>> {
+        if self.find(id).is_some() || !self.calls.lock().unwrap().iter().any(|c| c.id == id) {
+            return None;
+        }
+        Some(crate::history::conversation(&self.file(id)?))
+    }
+
+    /// Records how the run of `child` ended, unless an undo took it away. Without a place in the
+    /// file (its writer is gone) only this session knows.
+    fn ended(&self, child: &Child, state: ChildState, at: i64) {
+        let record = {
+            let mut calls = self.calls.lock().unwrap();
+            let Some(launch) = &child.launch else { return };
+            let Some(record) = calls.iter_mut().find(|c| c.is_of(launch, &child.call)) else { return };
+            (record.state, record.ended_ms) = (Some(state), Some(at));
+            record.clone()
+        };
+        self.write(&record);
+    }
+
+    fn write(&self, record: &ChildRecord) {
+        if let Some(save) = self.save.get() {
+            save(record);
+        }
     }
 
     pub(crate) fn set_settled(&self, settled: Notify) {
@@ -342,26 +486,43 @@ impl Subagents {
     }
 
     pub fn list(&self) -> Vec<ChildInfo> {
-        self.children
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|c| {
-                let run = c.run.lock().unwrap();
-                ChildInfo {
-                    id: c.id.clone(),
-                    call: c.call.clone(),
-                    kind: c.kind.clone(),
-                    title: c.title.clone(),
-                    model: c.model.clone(),
-                    state: run.state,
-                    started_ms: c.started_ms,
-                    ended_ms: run.ended_ms,
-                    asks: run.asks.clone(),
-                    busy: run.busy,
-                }
-            })
-            .collect()
+        let children = self.children.lock().unwrap();
+        let mut list: Vec<ChildInfo> = Vec::new();
+        for c in self.calls.lock().unwrap().iter() {
+            if children.iter().any(|live| live.id == c.id) {
+                continue;
+            }
+            // The newest call of a child says where it stands.
+            list.retain(|old| old.id != c.id);
+            list.push(ChildInfo {
+                id: c.id.clone(),
+                call: c.call.clone(),
+                kind: c.kind.clone(),
+                title: c.title.clone(),
+                model: c.model.clone(),
+                state: c.state.unwrap_or(ChildState::Stopped),
+                started_ms: c.started_ms,
+                ended_ms: c.ended_ms,
+                asks: Vec::new(),
+                busy: None,
+            });
+        }
+        list.extend(children.iter().map(|c| {
+            let run = c.run.lock().unwrap();
+            ChildInfo {
+                id: c.id.clone(),
+                call: c.call.clone(),
+                kind: c.kind.clone(),
+                title: c.title.clone(),
+                model: c.model.clone(),
+                state: run.state,
+                started_ms: c.started_ms,
+                ended_ms: run.ended_ms,
+                asks: run.asks.clone(),
+                busy: run.busy,
+            }
+        }));
+        list
     }
 
     fn find(&self, id: &str) -> Option<Arc<Child>> {
@@ -423,6 +584,10 @@ impl Subagents {
             }
             false
         });
+        let mut calls = self.calls.lock().unwrap();
+        let gone: Vec<String> = calls.iter().filter(|c| c.position >= at).map(|c| c.id.clone()).collect();
+        calls.retain(|c| !gone.contains(&c.id));
+        drop(calls);
         self.place.notify_waiters();
         self.changed();
     }
@@ -603,10 +768,30 @@ impl Subagents {
             finished: tokio::sync::Notify::new(),
         });
         children.push(child.clone());
+        // One that cannot start has no conversation to open.
+        let record =
+            child.launch.clone().filter(|_| child.refused.is_none() && !child.prompt.is_empty()).map(|launch| {
+                ChildRecord {
+                    id: child.id.clone(),
+                    launch,
+                    call: child.call.clone(),
+                    kind: child.kind.clone(),
+                    title: child.title.clone(),
+                    model: child.model.clone(),
+                    started_ms: child.started_ms,
+                    state: None,
+                    ended_ms: None,
+                    position,
+                }
+            });
+        self.calls.lock().unwrap().extend(record.clone());
         drop(children);
         let this = self.clone();
         let started = child.clone();
         crate::runtime::get().spawn(async move {
+            if let Some(record) = &record {
+                this.write(record);
+            }
             let result = panics::caught(this.drive(&child)).await.unwrap_or_else(|fault| {
                 // Its turn may still run, with nobody left to read it.
                 if let Some(session) = child.session.get() {
@@ -627,13 +812,16 @@ impl Subagents {
             if let Some(work) = &child.background {
                 this.shells.answered(work, &result, child.stop.load(Ordering::SeqCst));
             }
-            let mut run = child.run.lock().unwrap();
-            run.state = match &result {
+            let state = match &result {
                 Ok(_) => ChildState::Done,
                 Err(_) if child.stop.load(Ordering::SeqCst) => ChildState::Stopped,
                 Err(_) => ChildState::Failed,
             };
-            run.ended_ms = Some(now_ms());
+            let ended = now_ms();
+            this.ended(&child, state, ended);
+            let mut run = child.run.lock().unwrap();
+            run.state = state;
+            run.ended_ms = Some(ended);
             run.asks.clear();
             run.busy = None;
             run.result = Some(result);
@@ -712,7 +900,7 @@ impl Subagents {
                 let woke = woke.clone();
                 Arc::new(move || woke.notify_one())
             };
-            let file = self.dir.as_ref().map(|dir| dir.join(format!("{}.jsonl", child.id)));
+            let file = self.file(&child.id);
             let session = Session::open_tab(child.id.clone(), config, file.as_deref(), wake, self.key_loader.clone())
                 .map_err(|e| format!("The subagent could not be started: {e}"))?;
             let _ = child.session.set(Arc::new(session));
