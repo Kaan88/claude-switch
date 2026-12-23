@@ -75,7 +75,7 @@ fn changes() -> MutexGuard<'static, Changes> {
 }
 
 /// Windows takes names that differ only by case for one entry.
-fn id(target: &str) -> String {
+pub(super) fn id(target: &str) -> String {
     if cfg!(windows) { target.to_lowercase() } else { target.to_owned() }
 }
 
@@ -116,9 +116,9 @@ impl Changes {
         if let Some(Shown { value, written }) = &found
             && written.is_none_or(|written| written > change.dated && written <= clock + SECOND)
         {
-            if change.now.as_ref() != Some(value) {
-                *change = Change { now: Some(value.clone()), dated: written.unwrap_or(change.dated), at: asked };
-            }
+            // The same value again counts from its new date, but is not kept for longer.
+            let at = if change.now.as_ref() == Some(value) { change.at } else { asked };
+            *change = Change { now: Some(value.clone()), dated: written.unwrap_or(change.dated), at };
             return found;
         }
         change.now.clone().map(|value| Shown { value, written: Some(change.dated) })
@@ -299,6 +299,20 @@ mod tests {
         let mut changes = Changes::new(LIMIT);
         changes.note("a", Some("two"), 200, start);
         assert_eq!(says(&mut changes, "a", dated("one", 200 + 86_400 * SECOND), soon, 300), some("two"));
+    }
+
+    /// Another process saved "two" and then "one" again, which this process had saved itself: what
+    /// was between them is old, and "one" is kept no longer for it.
+    #[test]
+    fn the_same_value_with_a_newer_date_makes_what_came_between_old() {
+        let start = Instant::now();
+        let soon = start + LIMIT / 2;
+        let mut changes = Changes::new(LIMIT);
+        changes.note("a", Some("one"), 100, start);
+        assert_eq!(says(&mut changes, "a", dated("one", 300), soon, 350), some("one"));
+        assert_eq!(says(&mut changes, "a", dated("two", 200), soon, 350), some("one"), "it fell back for a moment");
+        says(&mut changes, "b", None, start + LIMIT, 350);
+        assert!(changes.by_target.is_empty(), "kept for longer");
     }
 
     #[test]

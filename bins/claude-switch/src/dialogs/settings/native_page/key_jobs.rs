@@ -46,9 +46,9 @@ pub(super) struct Queue {
     job: Option<(Option<String>, Job<Update>)>,
     /// The running job saves a key.
     saving: bool,
-    /// Why typed keys were not saved, by their name in the store, until they are saved, removed
-    /// or a close has told of them. `None`: the key of a provider that could not be added, whose
-    /// form has everything again.
+    /// Why typed keys were not saved, by their name in the store, until they are saved, removed,
+    /// their field is emptied or a second close gives them up. `None`: the key in the form of a
+    /// provider that could not be added.
     refused: BTreeMap<Option<String>, String>,
     /// A close stopped for the keys not saved yet: the next one goes on without them.
     close_stopped: bool,
@@ -60,10 +60,28 @@ impl Queue {
             || self.pending.iter().any(|action| action.name() == Some(name))
     }
 
-    /// Whether a typed key has not reached the store yet. A removal is finished at the next start.
-    pub(super) fn saves(&self) -> bool {
-        (self.saving && self.job.is_some()) || self.pending.iter().any(|a| matches!(a, Action::Save { .. }))
+    /// The keys, by their name in the store, that have not reached it yet. A removal is finished
+    /// at the next start.
+    fn unsaved(&self) -> impl Iterator<Item = &str> {
+        let running = self.job.as_ref().filter(|_| self.saving).and_then(|(name, _)| name.as_deref());
+        let waiting = self.pending.iter().filter(|action| matches!(action, Action::Save { .. }));
+        running.into_iter().chain(waiting.filter_map(Action::name))
     }
+
+    pub(super) fn saves(&self) -> bool {
+        self.unsaved().next().is_some()
+    }
+
+    /// Whether a new provider with a key waits for the settings to take it. Its form then keeps
+    /// what was typed and takes nothing else: a second one could only be lost, or lose the first.
+    pub(super) fn adds(&self) -> bool {
+        self.pending.iter().any(|action| matches!(action, Action::Save { add: Some(_), .. }))
+    }
+}
+
+/// Another provider was picked in the form: one that could not be added is given up.
+pub(in super::super) fn form_changed(st: &mut AppState) {
+    st.native_page.credentials.refused.remove(&None);
 }
 
 fn run(roots: &Roots, action: Action) -> Update {
@@ -194,21 +212,22 @@ fn next(st: &mut AppState) {
             if st.config_job.is_some() {
                 return;
             }
-            // It did not: the error bar says why. The form gets back what was typed, the key too.
-            let Some(Action::Save { name, typed, add: Some(endpoint), .. }) =
-                st.native_page.credentials.pending.pop_front()
+            // It did not: the error bar says why. Its form still has all of it, the key too.
+            let Some(Action::Save { name, add: Some(endpoint), .. }) = st.native_page.credentials.pending.pop_front()
             else {
                 unreachable!("looked at above")
             };
             st.native_page.typed_keys.remove(&name);
-            let provider = endpoint.name.clone();
-            native_providers::type_again(st, endpoint, typed);
-            let why = format!("{provider} could not be added to the settings, so its key was not saved.");
+            let why = format!("{} could not be added to the settings.", endpoint.name);
             st.native_page.credentials.refused.insert(None, why);
             refresh(st);
             continue;
         }
         let action = st.native_page.credentials.pending.pop_front().unwrap();
+        if matches!(action, Action::Save { add: Some(_), .. }) {
+            native_providers::clear(st);
+            refresh(st);
+        }
         let roots = roots.clone();
         let name = action.name().map(str::to_owned);
         let saving = matches!(action, Action::Save { .. });
@@ -345,6 +364,7 @@ pub(crate) fn finish(st: &mut AppState) -> Result<(), String> {
 fn finish_within(st: &mut AppState, limit: std::time::Duration) -> Result<(), String> {
     while take_with(st, false) {}
     if st.native_page.credentials.close_stopped {
+        st.native_page.credentials.refused.clear();
         return Ok(());
     }
     let deadline = Instant::now() + limit;
@@ -353,26 +373,65 @@ fn finish_within(st: &mut AppState, limit: std::time::Duration) -> Result<(), St
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
-    let again = if st.switch_update.restarting { "restart again to go on" } else { "close again to exit" };
     let page = &mut st.native_page;
-    // One whose field was emptied since is given up.
-    let refused = std::mem::take(&mut page.credentials.refused).into_iter().find(|(name, _)| match name {
+    // One whose field was emptied since is given up. The others stay recorded: when one of them
+    // is saved after all, the rest is still unsaved.
+    page.credentials.refused.retain(|name, _| match name {
         Some(name) => page.typed_keys.get(name).is_some_and(|key| !key.trim().is_empty()),
         None => page.new.has_key(),
     });
-    let why = if let Some((_, why)) = refused {
-        format!("{why} Save the key again in Settings › Native agent, or {again} without it.")
-    } else if page.credentials.saves() {
-        format!(
-            "The system's key store is busy, so a key is still being saved. Wait for \"The key is saved.\", or {again} \
-             without it."
-        )
-    } else {
-        return Ok(());
-    };
-    page.credentials.close_stopped = true;
+    let Some(why) = unsaved_keys(st) else { return Ok(()) };
+    st.native_page.credentials.close_stopped = true;
     Err(why)
 }
+
+/// Which keys would be lost now, by their providers' names, and why.
+fn unsaved_keys(st: &AppState) -> Option<String> {
+    let queue = &st.native_page.credentials;
+    let refused: Vec<String> = queue.refused.keys().map(|name| provider_of(st, name.as_deref())).collect();
+    let saving: Vec<String> = queue.unsaved().map(|name| provider_of(st, Some(name))).collect();
+    let mut say = Vec::new();
+    // The store refuses several for one reason, as a rule.
+    for why in queue.refused.values().map(|why| format!("{}.", why.trim_end_matches('.'))) {
+        if !say.contains(&why) {
+            say.push(why);
+        }
+    }
+    let mut todo = Vec::new();
+    if !refused.is_empty() {
+        let key = if refused.len() == 1 { "key" } else { "keys" };
+        say.push(format!("Not saved: the {key} of {}.", refused.join(", ")));
+        todo.push(format!("Save the {key} again in Settings › Native agent"));
+    }
+    if !saving.is_empty() {
+        let (key, are) = if saving.len() == 1 { ("key", "is") } else { ("keys", "are") };
+        say.push(format!(
+            "The system's key store is busy: the {key} of {} {are} still being saved.",
+            saving.join(", ")
+        ));
+        let wait = if todo.is_empty() { "Wait" } else { "wait" };
+        todo.push(format!("{wait} for \"The key is saved.\""));
+    }
+    if todo.is_empty() {
+        return None;
+    }
+    let again = if st.switch_update.restarting { "restart again to go on" } else { "close again to exit" };
+    let them = if refused.len() + saving.len() == 1 { "it" } else { "them" };
+    Some(format!("{} {}, or {again} without {them}.", say.join(" "), todo.join(" and ")))
+}
+
+/// The endpoint or search provider a key is for, as Settings calls it; `None`: the one in the form.
+fn provider_of(st: &AppState, secret: Option<&str>) -> String {
+    let Some(secret) = secret else {
+        let name = st.native_page.new_name.trim();
+        return if name.is_empty() { "the new provider".into() } else { name.to_owned() };
+    };
+    let agent = &st.config.native_agent;
+    let endpoint = agent.endpoints.iter().find(|e| !e.chatgpt && e.secret() == secret).map(|e| &e.name);
+    let search = || agent.search.iter().find(|p| claude_switch_core::config::search_secret(&p.name) == secret);
+    endpoint.or_else(|| Some(&search()?.name)).cloned().unwrap_or_else(|| secret.to_owned())
+}
+
 pub(crate) fn startup(st: &mut AppState) {
     let Source::Real(roots) = &st.source else { return };
     if st.config_damaged {
@@ -401,12 +460,12 @@ pub(crate) fn startup(st: &mut AppState) {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(in super::super) mod tests {
     use super::*;
 
     thread_local! {
         /// No worker thread can be started.
-        pub(super) static NO_THREADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(in crate::dialogs::settings) static NO_THREADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     const LONG: std::time::Duration = std::time::Duration::from_secs(60);
@@ -420,20 +479,38 @@ pub(super) mod tests {
         }
     }
 
-    /// Saving the key typed for A, which ends with `result` once the sender says so or is gone.
-    fn saving(st: &mut AppState, result: io::Result<()>) -> std::sync::mpsc::Sender<()> {
+    /// The store is at work on something else until the sender is gone: what is asked meanwhile
+    /// waits.
+    pub(in crate::dialogs::settings) fn hold(st: &mut AppState) -> std::sync::mpsc::Sender<()> {
         let (release, gate) = std::sync::mpsc::channel::<()>();
         let job = Job::start(st.wake_fn(), move |_, _| {
             let _ = gate.recv();
-            Update::Changed { name: "A".into(), typed: Some("typed".into()), then: None, origin: None, result }
+            Update::Recovered(vec![])
+        });
+        st.native_page.credentials.saving = false;
+        st.native_page.credentials.job = Some((None, job.unwrap()));
+        release
+    }
+
+    /// Saving the key typed for A, which ends with `result` once the sender says so or is gone.
+    fn saving(st: &mut AppState, result: io::Result<()>) -> std::sync::mpsc::Sender<()> {
+        saving_for(st, "A", result)
+    }
+
+    fn saving_for(st: &mut AppState, name: &str, result: io::Result<()>) -> std::sync::mpsc::Sender<()> {
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let changed = name.to_owned();
+        let job = Job::start(st.wake_fn(), move |_, _| {
+            let _ = gate.recv();
+            Update::Changed { name: changed, typed: Some("typed".into()), then: None, origin: None, result }
         })
         .unwrap();
-        st.native_page.typed_keys.insert("A".into(), "typed".into());
+        st.native_page.typed_keys.insert(name.into(), "typed".into());
         let credentials = &mut st.native_page.credentials;
-        (credentials.job, credentials.saving) = (Some((Some("A".into()), job)), true);
+        (credentials.job, credentials.saving) = (Some((Some(name.into()), job)), true);
         // As a new save does.
         credentials.close_stopped = false;
-        credentials.refused.clear();
+        credentials.refused.remove(&Some(name.into()));
         release
     }
 
@@ -564,6 +641,60 @@ pub(super) mod tests {
         assert!(why.contains("Fixture has no threads.") && why.contains("Save the key again"), "{why}");
         assert_eq!(st.native_page.typed_keys.get("A").map(String::as_str), Some("typed"), "still in its field");
         finish_within(&mut st, LONG).expect("the second close exits");
+    }
+
+    /// The store takes no key: each is told of, by its provider's name, until it is saved, its
+    /// field is emptied or the second close gives it up.
+    #[test]
+    fn every_refused_key_is_told_of_until_it_is_saved_or_given_up() {
+        use claude_switch_core::config::{Provider, SearchProvider};
+        let scratch = crate::testing::Scratch::created("cs-keys-refused");
+        let mut st = AppState::new(Source::Demo, None, Default::default());
+        let provider = Provider { id: "groq".into(), key_name: Some("8f1c".into()), ..Default::default() };
+        for (name, provider) in [("Gateway", None), ("My Groq", Some(provider))] {
+            let base_url = "https://fixture.invalid".into();
+            let endpoint = Endpoint { name: name.into(), base_url, provider, ..Default::default() };
+            st.config.native_agent.endpoints.push(endpoint);
+        }
+        let brave = SearchProvider { name: "Brave".into(), kind: SearchKind::Brave, ..Default::default() };
+        st.config.native_agent.search.push(brave);
+        st.source = Source::Real(Roots { home: scratch.join("home"), appdata: scratch.join("appdata") });
+        NO_THREADS.set(true);
+        for name in ["Gateway", "provider/8f1c", "search/Brave"] {
+            st.native_page.typed_keys.insert(name.into(), "typed".into());
+            save(&mut st, name, None);
+        }
+        NO_THREADS.set(false);
+        // From here on nothing could reach the store.
+        st.source = Source::Demo;
+        let why = finish_within(&mut st, LONG).unwrap_err();
+        assert!(why.contains("Not saved: the keys of Gateway, My Groq, Brave."), "{why}");
+        assert!(!why.contains("8f1c") && !why.contains("typed"), "{why}");
+        assert_eq!(why.matches("Fixture has no threads.").count(), 1, "{why}");
+
+        // One is saved after all: the others are still unsaved.
+        drop(saving_for(&mut st, "search/Brave", Ok(())));
+        taken(&mut st);
+        let why = finish_within(&mut st, LONG).unwrap_err();
+        assert!(why.contains("Not saved: the keys of Gateway, My Groq."), "{why}");
+
+        // One is still being saved beside a refused one: both are named.
+        let release = saving_for(&mut st, "provider/8f1c", refusal());
+        let why = finish_within(&mut st, std::time::Duration::ZERO).unwrap_err();
+        assert!(why.contains("Not saved: the key of Gateway."), "{why}");
+        assert!(why.contains("the key of My Groq is still being saved.") && why.contains("without them"), "{why}");
+        drop(release);
+        taken(&mut st);
+
+        // A field emptied is given up; the second close gives up the rest. (Another save in
+        // between would let the next close stop again.)
+        st.native_page.typed_keys.insert("Gateway".into(), " ".into());
+        st.native_page.credentials.close_stopped = false;
+        let why = finish_within(&mut st, LONG).unwrap_err();
+        assert!(why.contains("Not saved: the key of My Groq.") && !why.contains("Gateway"), "{why}");
+        finish_within(&mut st, LONG).expect("the second close exits");
+        st.native_page.credentials.close_stopped = false;
+        finish_within(&mut st, LONG).expect("given up");
     }
 
     #[test]

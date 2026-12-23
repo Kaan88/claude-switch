@@ -16,6 +16,11 @@ pub fn target(endpoint: &str) -> String {
     format!("Claude Switch native agent/{endpoint}")
 }
 
+/// Whether two of those names are one entry of the store: Windows does not look at their case.
+pub fn same_entry(a: &str, b: &str) -> bool {
+    entry::id(a) == entry::id(b)
+}
+
 /// Saves `key` for `endpoint`, replacing any key saved before.
 pub fn save(roots: &crate::Roots, endpoint: &str, key: &str) -> io::Result<()> {
     if key.is_empty() || key.contains(['\n', '\r', '\0']) {
@@ -253,8 +258,22 @@ mod file {
         roots.config_file().with_file_name("native-agent-keys.json")
     }
 
-    fn load(roots: &crate::Roots) -> BTreeMap<String, String> {
-        crate::util::read_json(&file(roots)).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+    /// Only a missing file is an empty store: a change writes the whole file, over every key in
+    /// one that could not be read. (What does not parse may be a key, so it is not quoted.)
+    fn load(roots: &crate::Roots) -> io::Result<BTreeMap<String, String>> {
+        let path = file(roots);
+        let why = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(keys) => return Ok(keys),
+                Err(e) => format!("it is damaged at line {}", e.line()),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Err(e) => e.to_string(),
+        };
+        let path = path.display();
+        Err(io::Error::other(format!(
+            "The file with the saved keys could not be read: {why}. Repair {path} or move it away, then try again."
+        )))
     }
 
     fn store(roots: &crate::Roots, keys: &BTreeMap<String, String>) -> io::Result<()> {
@@ -263,17 +282,17 @@ mod file {
     }
 
     pub fn save(roots: &crate::Roots, target: &str, key: &str) -> io::Result<()> {
-        let mut keys = load(roots);
+        let mut keys = load(roots)?;
         keys.insert(target.to_owned(), key.to_owned());
         store(roots, &keys)
     }
 
     pub fn read(roots: &crate::Roots, target: &str) -> io::Result<Option<String>> {
-        Ok(load(roots).remove(target))
+        Ok(load(roots)?.remove(target))
     }
 
     pub fn remove(roots: &crate::Roots, target: &str) -> io::Result<()> {
-        let mut keys = load(roots);
+        let mut keys = load(roots)?;
         if keys.remove(target).is_some() {
             store(roots, &keys)?;
         }
@@ -606,6 +625,35 @@ mod tests {
         assert_eq!(super::read(&roots, "Claude").unwrap(), None);
         assert_eq!(super::read(&roots, "GPT").unwrap().as_deref(), Some("sk-two"));
         assert!(!std::fs::read_to_string(roots.config_file()).unwrap_or_default().contains("sk-"));
+    }
+
+    /// Damaged or unreadable, it still holds the other keys: a save or a removal leaves it alone
+    /// and says why, without quoting it.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_key_file_that_cannot_be_read_is_not_written_over() {
+        let t = crate::util::testing::TempDir::new("native-keys-damaged");
+        let roots = t.roots();
+        super::save(&roots, "Claude", "sk-one").unwrap();
+        let file = roots.config_file().with_file_name("native-agent-keys.json");
+        let whole = std::fs::read_to_string(&file).unwrap();
+        for damaged in [&whole[..whole.len() - 1], r#"["sk-one"]"#, r#""sk-one""#, ""] {
+            std::fs::write(&file, damaged).unwrap();
+            for result in [super::save(&roots, "GPT", "sk-two"), super::remove(&roots, "Claude")] {
+                let why = result.unwrap_err().to_string();
+                assert!(why.contains("native-agent-keys.json") && !why.contains("sk-"), "{why}");
+            }
+            assert!(super::read(&roots, "Claude").is_err(), "nor is there no key");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), damaged);
+        }
+        // Not even readable: a folder in its place.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(super::save(&roots, "GPT", "sk-two").unwrap_err().to_string().contains("could not be read"));
+        std::fs::remove_dir(&file).unwrap();
+        // Moved away: a new store.
+        super::save(&roots, "GPT", "sk-two").unwrap();
+        assert_eq!(super::read(&roots, "GPT").unwrap().as_deref(), Some("sk-two"));
     }
 
     /// The runner has Credential Manager: a real save, read and remove under a test's name.

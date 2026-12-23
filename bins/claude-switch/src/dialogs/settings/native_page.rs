@@ -225,6 +225,11 @@ impl Read {
         self.credentials.saves()
     }
 
+    /// A new provider's form waits for the settings to take it.
+    pub(super) fn adds_provider(&self) -> bool {
+        self.credentials.adds()
+    }
+
     pub(crate) fn key_is_changing(&self, name: &str) -> bool {
         self.credentials.changing(name)
     }
@@ -617,9 +622,10 @@ fn search_change(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
                     st.sync_native_search();
                 }
                 (S_REMOVE, None) => {
-                    if !remove_key(st, &secret) {
+                    if !remove_own_key(st, &secret, p.kind != SearchKind::SearXng) {
                         return false;
                     }
+                    st.native_page.typed_keys.remove(&secret);
                     let agent = &mut st.config.native_agent;
                     agent.search.remove(i);
                     if agent.search_default.as_deref() == Some(p.name.as_str()) {
@@ -914,7 +920,7 @@ fn add_chatgpt(st: &mut AppState) {
     }
     let name = (1..)
         .map(|n| if n == 1 { "ChatGPT".to_owned() } else { format!("ChatGPT {n}") })
-        .find(|n| !endpoints.iter().any(|e| e.name == *n))
+        .find(|n| !endpoints.iter().any(|e| same_name(&e.name, n)))
         .unwrap_or_default();
     let i = st.config.native_agent.add_endpoint(Endpoint {
         name: name.clone(),
@@ -1191,6 +1197,7 @@ pub(super) fn load(st: &mut AppState) {
 pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
     let endpoints = st.config.native_agent.endpoints.clone();
     match (id, value) {
+        (NEW_NAME..native_providers::ADD_ROWS_END, _) if st.native_page.credentials.adds() => return,
         (NEW_NAME, Some(Value::Text(t))) => {
             st.native_page.new_name = t;
             return;
@@ -1378,10 +1385,11 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
         (READ_MODELS, None) => start(st, i, true),
         (TEST, None) => start(st, i, false),
         (REMOVE, None) => {
-            if st.config.native_agent.endpoints[i].chatgpt {
+            let chatgpt = st.config.native_agent.endpoints[i].chatgpt;
+            if chatgpt {
                 sign_out(st, &name);
             }
-            if !remove_key(st, &secret) {
+            if !remove_own_key(st, &secret, !chatgpt) {
                 return false;
             }
             st.config.native_agent.endpoints.remove(i);
@@ -1455,6 +1463,9 @@ pub(super) fn name_problem(st: &AppState, name: &str) -> Option<&'static str> {
         Some("Sixteen endpoints is the most.")
     } else if name.chars().any(char::is_control) || name.len() > 64 {
         Some("The name is too long or has a control character.")
+    } else if ["provider/", "search/", "chatgpt/"].iter().any(|kept| name.to_lowercase().starts_with(kept)) {
+        // The store has the keys of those under such names.
+        Some("The name cannot begin with provider/, search/ or chatgpt/.")
     } else {
         None
     }
@@ -1546,6 +1557,19 @@ pub(super) fn save_key(st: &mut AppState, name: &str) {
 
 pub(super) fn remove_key(st: &mut AppState, name: &str) -> bool {
     key_jobs::remove(st, name, None)
+}
+
+/// Removes the key of an endpoint or search provider that goes, where it has one (`keyed`) that no
+/// other uses: names given before [`same_name`] was asked may share an entry of the store.
+fn remove_own_key(st: &mut AppState, name: &str, keyed: bool) -> bool {
+    let agent = &st.config.native_agent;
+    let endpoints = agent.endpoints.iter().filter(|e| !e.chatgpt).map(Endpoint::secret);
+    let search = agent.search.iter().filter(|p| p.kind != SearchKind::SearXng);
+    let used = endpoints
+        .chain(search.map(|p| claude_switch_core::config::search_secret(&p.name)))
+        .filter(|other| claude_switch_core::secret::same_entry(other, name))
+        .count();
+    !keyed || used > 1 || remove_key(st, name)
 }
 
 /// Reads the models (`models`) or tests the endpoint on a worker thread.
@@ -2317,6 +2341,77 @@ mod tests {
         apply(&mut st, ADD_CHATGPT, None);
         assert_eq!(st.config.native_agent.endpoints[1].name, "ChatGPT 2");
         apply(&mut st, id(0, REMOVE), None);
+        assert_eq!(st.config.native_agent.endpoints.len(), 1);
+    }
+
+    #[test]
+    fn the_name_given_to_a_chatgpt_endpoint_is_not_taken_in_other_case() {
+        let mut st = demo();
+        add_one(&mut st, "chatgpt", "http://gw", 0);
+        apply(&mut st, ADD_CHATGPT, None);
+        assert_eq!(st.config.native_agent.endpoints[1].name, "ChatGPT 2");
+    }
+
+    /// Windows keeps one key for names that differ only by case, and earlier versions gave such
+    /// names. A removal is written down before anything else, so that file tells which keys would
+    /// go. The store is not asked for them, and every name is the guard's own: signing out does
+    /// reach the store.
+    #[test]
+    fn removing_an_endpoint_leaves_a_key_another_one_uses() {
+        use claude_switch_core::{config::search_secret, secret::removal_pending};
+        let scratch = crate::testing::Scratch::created("cs-shared-key");
+        let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+        let keys = claude_switch_core::secret::testing::Keys::new(&roots);
+        let own = |short: &str| keys.endpoint(short);
+        let mut st = demo();
+        let brave = search_secret(&own("Brave"));
+        for (name, chatgpt) in [
+            (own("plan"), false),
+            (own("Plan"), true),
+            (own("Gate"), false),
+            (own("gate"), false),
+            (brave.clone(), false),
+        ] {
+            let base_url = "http://gw".into();
+            st.config.native_agent.endpoints.push(Endpoint { name, base_url, chatgpt, ..Endpoint::default() });
+        }
+        for (name, kind) in [("Brave", SearchKind::Brave), ("Exa", SearchKind::Exa), ("exa", SearchKind::SearXng)] {
+            st.config.native_agent.search.push(SearchProvider { name: own(name), kind, ..Default::default() });
+        }
+        st.source = Source::Real(roots.clone());
+        let hold = key_jobs::tests::hold(&mut st);
+        // Whether its key goes with the endpoint.
+        let remove = |st: &mut AppState, name: &str| {
+            sync_endpoint_rows(st);
+            let slot = st.native_page.endpoint_slots[name];
+            apply(st, id(slot, REMOVE), None);
+            assert!(!st.config.native_agent.endpoints.iter().any(|e| e.name == name), "{name} is still there");
+            removal_pending(&roots, name)
+        };
+        assert!(!remove(&mut st, &own("Plan")), "it has no key; the entry is the other one's");
+        assert_eq!(remove(&mut st, &own("Gate")), !cfg!(windows), "the other one still uses it");
+        assert!(!remove(&mut st, &brave), "the search provider still uses it");
+        assert!(remove(&mut st, &own("plan")) && remove(&mut st, &own("gate")), "the last one takes its key along");
+        apply(&mut st, SEARCH_FIRST + 2 * SEARCH_STRIDE + S_REMOVE, None);
+        assert_eq!(st.config.native_agent.search.len(), 2);
+        assert!(!removal_pending(&roots, &search_secret(&own("exa"))), "SearXNG has no key");
+        apply(&mut st, SEARCH_FIRST + SEARCH_STRIDE + S_REMOVE, None);
+        assert!(removal_pending(&roots, &search_secret(&own("Exa"))));
+        // What waits is not carried out.
+        st.source = Source::Demo;
+        drop(hold);
+    }
+
+    /// The store has the search providers' keys under `search/…`, and so on.
+    #[test]
+    fn an_endpoint_cannot_have_the_name_of_another_kind_of_key() {
+        let mut st = demo();
+        for name in ["search/Brave", "Provider/x", "chatgpt/ChatGPT#n"] {
+            add_one(&mut st, name, "http://gw", 0);
+            assert!(st.config.native_agent.endpoints.is_empty() && st.info.take().is_some(), "{name}");
+        }
+        add_one(&mut st, "research/Brave", "http://gw", 0);
         assert_eq!(st.config.native_agent.endpoints.len(), 1);
     }
 
