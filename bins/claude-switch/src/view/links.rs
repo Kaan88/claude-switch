@@ -7,7 +7,11 @@ use std::path::{Component, Path, PathBuf};
 
 use claude_switch_core::grouping::open_local_file;
 
+mod opening;
 mod shell_logs;
+#[cfg(test)]
+pub(super) use opening::held;
+pub(super) use opening::{Click, read_in_time};
 pub(super) use shell_logs::ShellLogs;
 
 pub type Files = BTreeMap<String, NamedFile>;
@@ -64,19 +68,25 @@ impl NamedFile {
         !self.view_only && !self.folder && !self.reveal_only && has_document_type(&self.path)
     }
 
+    #[cfg(test)]
     pub fn available(&self) -> bool {
         if self.folder {
             return local_folder(&self.path).is_some();
         }
-        open_local_file(&self.path, false).is_some()
+        local_file(&self.path, false).is_some()
     }
 
+    /// Outside `cwd` and to be opened or read only while a write or edit of the conversation
+    /// allows it.
+    pub fn needs_grant(&self, cwd: &Path) -> bool {
+        !self.folder && !self.reveal_only && !self.view_only && !inside(&self.path, cwd)
+    }
     pub fn read_markdown(&self) -> std::io::Result<String> {
         use std::io::{Error, ErrorKind};
         if !self.markdown() {
             return Err(ErrorKind::InvalidInput.into());
         }
-        let file = open_local_file(&self.path, true)
+        let file = local_file(&self.path, true)
             .ok_or_else(|| Error::other("The named file is no longer available as a local file."))?;
         let mut bytes = Vec::new();
         file.take(MAX_MARKDOWN + 1).read_to_end(&mut bytes)?;
@@ -87,36 +97,6 @@ impl NamedFile {
         std::str::from_utf8(bytes)
             .map(str::to_owned)
             .map_err(|_| Error::other("This file is not UTF-8. Use Open in editor."))
-    }
-
-    /// Opens the file in its app, or `reveal`s it in Explorer. A folder opens in Explorer (with
-    /// `reveal`, Explorer shows it in the folder that holds it), as a file link does. A file that
-    /// is not opened by its type (an archive, a program) or that is only shown is revealed.
-    pub fn open(&self, reveal: bool) -> bool {
-        let Some(path) = self.external_path() else { return false };
-        if self.folder {
-            let Some(folder) = local_folder(path) else {
-                crate::shell_open::global()
-                    .report("Could not open the folder", "It is no longer a folder on this PC.".into());
-                return false;
-            };
-            let opened = if reveal { crate::run::reveal(&folder) } else { crate::run::open_folder(&folder) };
-            if let Err(e) = &opened {
-                // Shown with the shell's own failures (the report wakes the window).
-                crate::shell_open::global().report("Could not open the folder", e.to_string());
-            }
-            return opened.is_ok();
-        }
-        let Some(_checked) = open_local_file(path, false) else { return false };
-        if reveal || !self.opens_in_its_app() {
-            crate::run::reveal(path).is_ok()
-        } else {
-            let opened = crate::shell_open::open_file("Could not open the file", path, DOCUMENT_TYPES, None);
-            if let Err(e) = &opened {
-                crate::shell_open::global().report("Could not open the file", e.to_string());
-            }
-            opened.is_ok()
-        }
     }
 
     /// A click opens it in its app rather than showing it in its folder.
@@ -133,10 +113,6 @@ impl NamedFile {
     #[cfg(test)]
     pub fn shown_only(path: PathBuf) -> Self {
         NamedFile { path, view_only: false, other: None, folder: false, reveal_only: true }
-    }
-
-    fn external_path(&self) -> Option<&Path> {
-        (!self.view_only).then_some(self.path())
     }
 }
 
@@ -191,7 +167,7 @@ fn resolve_in(
     let normalized = transcript_path(s, cwd)?;
     // A folder anywhere on a local fixed volume: opening it in Explorer starts nothing.
     if folder_shaped(s)
-        && open_local_file(&normalized, false).is_none()
+        && local_file(&normalized, false).is_none()
         && (Path::new(verbatim_free(s)).is_absolute() || inside(&normalized, cwd))
         && let Some(path) = local_folder(&normalized)
     {
@@ -203,7 +179,7 @@ fn resolve_in(
         // as a folder link there would be. Never through a parent hop.
         let hops = s.split(['/', '\\']).any(|part| part == "..");
         let shown = reveals && absolute_shaped(s) && !hops;
-        return (shown && open_local_file(&normalized, false).is_some()).then_some(NamedFile {
+        return (shown && local_file(&normalized, false).is_some()).then_some(NamedFile {
             path: normalized,
             view_only: false,
             other: None,
@@ -211,7 +187,7 @@ fn resolve_in(
             reveal_only: true,
         });
     }
-    let here = open_local_file(&normalized, false).map(|_| normalized.clone());
+    let here = local_file(&normalized, false).map(|_| normalized.clone());
     let bare = !s.contains(['/', '\\']) && !Path::new(s).is_absolute();
     let elsewhere = bare
         .then(|| {
@@ -219,7 +195,7 @@ fn resolve_in(
                 **p != normalized
                     && touched.contains(*p)
                     && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| same_name(n, s))
-                    && open_local_file(p, false).is_some()
+                    && local_file(p, false).is_some()
             })
         })
         .flatten();
@@ -234,8 +210,18 @@ fn resolve_in(
     }
 }
 
+/// `path` opened as a file on a local fixed volume (`grouping::open_local_file`). It asks the disk:
+/// never on the window's thread.
+pub(super) fn local_file(path: &Path, read: bool) -> Option<std::fs::File> {
+    #[cfg(test)]
+    held::wait(path);
+    open_local_file(path, read)
+}
+
 /// `path` as an existing folder on a local fixed volume, never through a reparse point.
 fn local_folder(path: &Path) -> Option<PathBuf> {
+    #[cfg(test)]
+    held::wait(path);
     claude_switch_core::grouping::local::Volume::at(path)?.folder(path)
 }
 

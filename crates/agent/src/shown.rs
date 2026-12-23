@@ -22,6 +22,9 @@ pub struct Shown {
     pub pictures: Vec<(String, String)>,
     /// Byte ranges in a prompt's text that came from pasted-text cards.
     pub pastes: Vec<std::ops::Range<usize>>,
+    /// The subagent a Task call started or went on with, as the session recorded it
+    /// (`crate::subagents::ChildRecord`), while there is one to open.
+    pub subagent: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -87,6 +90,7 @@ pub(crate) fn shown_with_pictures(conversation: &Conversation, include_pictures:
                 kind: ShownKind::Compacted(message.as_concat_text()),
                 pictures: Vec::new(),
                 pastes: Vec::new(),
+                subagent: None,
             });
             continue;
         }
@@ -103,6 +107,7 @@ pub(crate) fn shown_with_pictures(conversation: &Conversation, include_pictures:
                 kind: ShownKind::Background(text),
                 pictures: Vec::new(),
                 pastes: Vec::new(),
+                subagent: None,
                 inherited: crate::history::inherited(message),
             }));
             continue;
@@ -138,6 +143,7 @@ pub(crate) fn shown_with_pictures(conversation: &Conversation, include_pictures:
                     kind,
                     pictures,
                     pastes,
+                    subagent: None,
                 });
             }
         }
@@ -169,6 +175,7 @@ pub(crate) fn shown_with_pictures(conversation: &Conversation, include_pictures:
                 kind,
                 pictures: Vec::new(),
                 pastes: Vec::new(),
+                subagent: None,
             });
         }
     }

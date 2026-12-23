@@ -2462,6 +2462,7 @@ fn a_workers_run_call_shows_its_job_and_a_failed_or_other_call_does_not() {
         },
         pictures: Vec::new(),
         pastes: Vec::new(),
+        subagent: None,
     };
     let shown = vec![
         tool(1, "c1", "mcp__cliworkers__run", Some(("started job_gew_1-lint-all on worker codex (gpt).", false))),

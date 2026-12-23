@@ -129,6 +129,7 @@ const WORDS: &[&str] = &[
     "elapsedMs",
     "elicitation",
     "elicitationResponse",
+    "ended_ms",
     "error_during_execution",
     "error_kind",
     "error_max_turns",
@@ -163,6 +164,7 @@ const WORDS: &[&str] = &[
     "mimeType",
     "native-agent",
     "native-budget",
+    "native-child",
     "native-cost",
     "native_cost_nanos",
     "native_cost_tracked",
@@ -191,6 +193,7 @@ const WORDS: &[&str] = &[
     "session_id",
     "sessionId",
     "signature",
+    "started_ms",
     "stdout_closed",
     "structuredContent",
     "subagent_type",
@@ -498,7 +501,7 @@ mod tests {
 
     #[test]
     fn a_key_that_is_a_word_of_the_records_is_not_one() {
-        for word in ["assistant", "tool_use", "session_", "replacesAt"] {
+        for word in ["assistant", "tool_use", "session_", "replacesAt", "native-child", "started_ms", "ended_ms"] {
             assert!(!Redactor::can_hide(&Secret::new(word)), "{word}");
             let mut v = json!({"type": "assistant", "tool_use_id": "x", "session_id": "y"});
             let before = v.clone();

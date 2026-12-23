@@ -58,6 +58,8 @@ use self::revert::{RevertAction, RevertCard};
 
 /// Conversation context menu ID for staging a revert at the right-clicked user prompt.
 const MENU_UNDO: u32 = 100;
+/// The first entry of the list of running agents and workers (`OpenCodePane::work_choices`).
+const MENU_WORK: u32 = 1000;
 const MENU_FORK: u32 = 101;
 
 /// Height of the quiet one-line `Status.notice` strip under the composer box.
@@ -263,6 +265,13 @@ struct Submitted {
     record: Unsent,
 }
 
+/// One entry of the list of running agents and workers.
+#[derive(Clone, PartialEq)]
+enum RunningWork {
+    Child(String),
+    Worker(String),
+}
+
 pub struct OpenCodePane {
     port: Box<dyn Port>,
     /// The pane of a native agent tab (`set_native`).
@@ -320,6 +329,10 @@ pub struct OpenCodePane {
     welcome_pressed: Option<usize>,
     conv_menu: Option<Menu<u32>>,
     conv_fork_prompt: Option<String>,
+    /// What the entries of `conv_menu` open while it lists the running agents and workers.
+    work_choices: Vec<RunningWork>,
+    /// The count that opened that list.
+    work_from: Rect,
     find_input: FieldInput,
     side_question: btw::SideQuestion,
     find_hits: Vec<(Rect, FindControl)>,
@@ -433,6 +446,8 @@ impl OpenCodePane {
             welcome_pressed: None,
             conv_menu: None,
             conv_fork_prompt: None,
+            work_choices: Vec::new(),
+            work_from: Rect::default(),
             find_input: FieldInput::new().labels(EditLabels::ENGLISH).undo_rows(true),
             side_question: btw::SideQuestion::default(),
             find_hits: Vec::new(),
@@ -486,6 +501,11 @@ impl OpenCodePane {
 
     pub(crate) fn enable_files(&mut self, private: Vec<PathBuf>) {
         self.composer.enable_files(self.folder.clone(), private);
+        if self.native
+            && let Some(wake) = self.model.picture_wake.clone()
+        {
+            self.model.link_files(self.folder.clone(), wake);
+        }
     }
 
     /// Drains updates from the port into the in-memory model and status.
@@ -502,6 +522,7 @@ impl OpenCodePane {
         self.side_question.apply_usage(&mut self.status.panels.context);
         if self.workers.collect(Instant::now()) && self.workers.fill(&mut self.status.panels.workers) {
             self.panel.observe_order(&self.status.panels);
+            self.refresh_work_list();
             changed = true;
         }
         if self.composer.limit_notice() == Some(crate::native_chat::CHANGE_AFTER_HANDOVER)
@@ -633,6 +654,7 @@ impl OpenCodePane {
                     self.workers.want(&self.status.panels.workers, Instant::now());
                     self.workers.fill(&mut self.status.panels.workers);
                     self.panel.observe_order(&self.status.panels);
+                    self.refresh_work_list();
                     changed = true;
                 }
                 Update::PutBack { id, text } => {
@@ -1045,6 +1067,7 @@ impl OpenCodePane {
         if self.ui.overlay_open()
             || self.revert_owns_keys()
             || self.panel.overlay_open()
+            || self.work_list_open()
             || self.outgoing_focus.is_some()
         {
             ImeSurface::Overlay
@@ -1113,7 +1136,14 @@ impl OpenCodePane {
             self.ui.suspend_motion();
             self.working_deadline = None;
             self.tip.hide();
+            if self.work_list_open() {
+                self.close_work_list();
+            }
             return self.lost_press() | self.revert.close() | changed;
+        }
+        if changed && self.native {
+            // A file named here can have come or gone meanwhile.
+            self.model.poll();
         }
         changed
     }
@@ -1617,11 +1647,24 @@ impl OpenCodePane {
     fn sync_working(&mut self, now: Instant) {
         let asking = !self.status.asks.is_empty();
         self.ui.hide_working(asking);
+        let panels = &self.status.panels;
+        let mut idle_work = None;
+        if self.native && self.model.agent.is_none() {
+            let agents = panels.children.iter().filter(|c| c.state.active()).count();
+            let workers = panels.workers.iter().filter(|w| w.live()).count();
+            self.ui.set_running_work(agents, workers);
+            if agents == 0 && workers > 0 && self.status.run == RunState::Idle && !self.status.compaction.is_active() {
+                // The answer is complete, and the count needs its line.
+                idle_work = Some(if workers == 1 { "A worker is running" } else { "Workers are running" });
+            }
+        }
         if self.model.agent.is_some()
+            || idle_work.is_some()
             || self.status.panels.children.iter().any(|c| c.state.active()) && self.status.run == RunState::Idle
         {
             let waiting = self.model.agent.is_none();
-            self.ui.set_working(waiting.then(|| Footer { label: "Waiting for subagents".into(), stop: None }));
+            let label = idle_work.unwrap_or("Waiting for subagents");
+            self.ui.set_working(waiting.then(|| Footer { label: label.into(), stop: None }));
             self.clear_working_detail();
             self.working_deadline = None;
             return;
@@ -2515,6 +2558,125 @@ impl OpenCodePane {
         }
     }
 
+    /// The entry of the conversation's open menu the user chose.
+    fn conv_menu_chosen(&mut self, id: u32, now: Instant) -> Option<PaneEvent> {
+        let work = std::mem::take(&mut self.work_choices);
+        if let Some(chosen) = id.checked_sub(MENU_WORK).and_then(|i| work.into_iter().nth(i as usize)) {
+            return self.open_running_work(chosen).or(Some(PaneEvent::Redraw));
+        }
+        if id == MENU_UNDO {
+            if let Some(item_id) = self.ui.menu_item() {
+                self.open_revert_for_item(item_id, now);
+            }
+            return Some(PaneEvent::Redraw);
+        }
+        if id == MENU_FORK {
+            return self.fork_from_menu().or(Some(PaneEvent::Redraw));
+        }
+        if id == crate::view::ui::QUOTE {
+            return self.quote_reply(now);
+        }
+        Some(self.ui.menu_text(id).map_or(PaneEvent::Redraw, PaneEvent::Copy))
+    }
+
+    /// The list of running agents and workers is open: it has the keys, the text and the pastes.
+    fn work_list_open(&self) -> bool {
+        self.conv_menu.is_some() && !self.work_choices.is_empty()
+    }
+
+    fn close_work_list(&mut self) {
+        self.work_choices.clear();
+        self.conv_menu = None;
+    }
+
+    /// Lists the running agents and workers at `at`, newest first, to choose one to open.
+    fn list_running_work(&mut self, at: Rect) {
+        self.close_work_list();
+        self.work_from = at;
+        self.fill_work_list();
+    }
+
+    /// Brings the open list up to date. What ended meanwhile stays in its place, to choose no
+    /// more, so that no entry moves under the pointer because another one went.
+    fn refresh_work_list(&mut self) {
+        if self.work_list_open() {
+            self.fill_work_list();
+        }
+    }
+
+    fn fill_work_list(&mut self) {
+        use crate::opencode_chat::panels::ChildState;
+        let listed = |work: &RunningWork| self.work_choices.contains(work);
+        let panels = &self.status.panels;
+        let children = panels.children.iter().filter_map(|c| {
+            let work = RunningWork::Child(c.id.clone());
+            let state = match c.state {
+                ChildState::Waiting => "Waiting",
+                state if state.active() => "Running",
+                _ if listed(&work) => "Ended",
+                _ => return None,
+            };
+            let name = [c.name.as_str(), c.title.as_str()];
+            let name = name.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+            Some((c.started, name, state, work))
+        });
+        let workers = panels.workers.iter().filter_map(|w| {
+            let work = RunningWork::Worker(w.job.clone());
+            let queued = w.state.as_ref().is_some_and(|s| s.state == claude_switch_core::bridge::State::Queued);
+            let state = match w.live() {
+                true if queued => "Queued",
+                true => "Running",
+                false if listed(&work) => "Ended",
+                false => return None,
+            };
+            let started = w.started.or_else(|| w.started_ms()).unwrap_or(0);
+            Some((started, format!("Worker · {}", w.name()), state, work))
+        });
+        let mut work: Vec<_> = children.chain(workers).collect();
+        if work.iter().all(|(_, _, state, _)| *state == "Ended") {
+            return self.close_work_list();
+        }
+        work.sort_by_key(|(started, ..)| std::cmp::Reverse(*started));
+        let items = work.iter().zip(MENU_WORK..).map(|((_, name, state, _), id)| {
+            mdshared_ui::menu::Item::new(id, single_line_preview(name, 80)).hint(*state).enabled(*state != "Ended")
+        });
+        let items: Vec<_> = items.collect();
+        let work: Vec<_> = work.into_iter().map(|(.., work)| work).collect();
+        // Everything the same, or the entry that was marked still is.
+        if let Some(menu) = &mut self.conv_menu
+            && self.work_choices == work
+        {
+            menu.items = items;
+            return;
+        }
+        let marked = self.conv_menu.as_ref().and_then(|m| self.work_choices.get(m.hover?).cloned());
+        let at = self.work_from;
+        let mut menu = Menu::new(items, at.x, at.bottom(), false).around(at);
+        menu.set_high_contrast(self.high_contrast);
+        if let Some(i) = marked.and_then(|marked| work.iter().position(|w| *w == marked)) {
+            menu.highlight(i);
+        }
+        self.conv_menu = Some(menu);
+        self.work_choices = work;
+    }
+
+    /// Opens a subagent's conversation, or shows a worker's job, as its card in the panel does.
+    /// It may be gone since the list was made.
+    fn open_running_work(&mut self, work: RunningWork) -> Option<PaneEvent> {
+        let panels = &self.status.panels;
+        let event = match work {
+            RunningWork::Child(id) => {
+                panels.children.iter().any(|c| c.id == id).then(|| PanelEvent::Command(Command::ViewChild(Some(id))))
+            }
+            RunningWork::Worker(job) => panels
+                .workers
+                .iter()
+                .find(|w| w.job == job)
+                .map(|w| PanelEvent::WorkerJob(job, w.state.as_ref().map(|s| s.dir.clone()))),
+        };
+        self.handle_panel_event(event?)
+    }
+
     fn confirm_send(&mut self, text: PromptText, outgoing: Option<String>, now: Instant) -> bool {
         let Some(rev) = self.status.revert.clone() else { return false };
         if self.status.revert_busy.is_some() {
@@ -2533,6 +2695,9 @@ impl OpenCodePane {
             RevertAction::Stage { message_id, files } => {
                 if !self.port.send(Command::RevertStage { message_id, files }) {
                     self.composer.set_notice("Could not start undo right now — try again.");
+                } else if self.native {
+                    // What it takes back must not be clicked in the meantime.
+                    self.drain();
                 }
                 Some(PaneEvent::Redraw)
             }
@@ -3038,23 +3203,10 @@ impl OpenCodePane {
             if button == Button::Left && menu.contains(x, y) {
                 menu.pointer(x, y);
                 if let Some(id) = menu.chosen() {
-                    if id == MENU_UNDO {
-                        if let Some(item_id) = self.ui.menu_item() {
-                            self.open_revert_for_item(item_id, now);
-                        }
-                        return Some(PaneEvent::Redraw);
-                    }
-                    if id == MENU_FORK {
-                        return self.fork_from_menu().or(Some(PaneEvent::Redraw));
-                    }
-                    if id == crate::view::ui::QUOTE {
-                        return self.quote_reply(now);
-                    }
-                    if let Some(text) = self.ui.menu_text(id) {
-                        return Some(PaneEvent::Copy(text));
-                    }
+                    return self.conv_menu_chosen(id, now);
                 }
             }
+            self.work_choices.clear();
             return Some(PaneEvent::Redraw);
         }
 
@@ -3189,6 +3341,7 @@ impl OpenCodePane {
                 let quote = self.takes_quote();
                 if let Some(mut items) = self.ui.context_menu(x, y, quote) {
                     self.conv_fork_prompt = None;
+                    self.work_choices.clear();
                     let current_prompt =
                         self.ui.menu_item().and_then(|id| self.model.items.get(&id)).and_then(|item| {
                             match &item.kind {
@@ -3320,6 +3473,10 @@ impl OpenCodePane {
                     Some(PaneEvent::Redraw)
                 }
                 ui::Release::ViewChild(id) => self.handle_panel_event(PanelEvent::Command(Command::ViewChild(id))),
+                ui::Release::RunningWork(at) => {
+                    self.list_running_work(at);
+                    Some(PaneEvent::Redraw)
+                }
                 ui::Release::Miss => None,
                 _ => Some(PaneEvent::Redraw),
             };
@@ -3441,7 +3598,10 @@ impl OpenCodePane {
         if let Some(mut menu) = self.conv_menu.take() {
             if let Some(name) = name {
                 match name {
-                    KeyName::Escape => return Some(PaneEvent::Redraw),
+                    KeyName::Escape => {
+                        self.work_choices.clear();
+                        return Some(PaneEvent::Redraw);
+                    }
                     KeyName::Up => {
                         menu.step(false);
                         self.conv_menu = Some(menu);
@@ -3454,21 +3614,7 @@ impl OpenCodePane {
                     }
                     KeyName::Enter | KeyName::Space => {
                         if let Some(id) = menu.chosen() {
-                            if id == MENU_UNDO {
-                                if let Some(item_id) = self.ui.menu_item() {
-                                    self.open_revert_for_item(item_id, now);
-                                }
-                                return Some(PaneEvent::Redraw);
-                            }
-                            if id == MENU_FORK {
-                                return self.fork_from_menu().or(Some(PaneEvent::Redraw));
-                            }
-                            if id == crate::view::ui::QUOTE {
-                                return self.quote_reply(now);
-                            }
-                            if let Some(text) = self.ui.menu_text(id) {
-                                return Some(PaneEvent::Copy(text));
-                            }
+                            return self.conv_menu_chosen(id, now);
                         }
                         return Some(PaneEvent::Redraw);
                     }
@@ -3645,7 +3791,7 @@ impl OpenCodePane {
         if self.outgoing_focus.is_some() {
             return None;
         }
-        if self.revert_owns_keys() {
+        if self.revert_owns_keys() || self.work_list_open() {
             return Some(PaneEvent::Redraw);
         }
         if self.find_focused() {
@@ -3674,6 +3820,7 @@ impl OpenCodePane {
         if text.is_empty()
             || self.ui.overlay_open()
             || self.panel.overlay_open()
+            || self.work_list_open()
             || self.revert_owns_keys()
             || self.outgoing_focus.is_some()
         {
@@ -3704,6 +3851,7 @@ impl OpenCodePane {
         if text.is_empty()
             || self.ui.overlay_open()
             || self.panel.overlay_open()
+            || self.work_list_open()
             || self.revert_owns_keys()
             || self.outgoing_focus.is_some()
         {
@@ -3738,6 +3886,7 @@ impl OpenCodePane {
         self.release_covered_ask();
         if self.ui.overlay_open()
             || self.panel.overlay_open()
+            || self.work_list_open()
             || self.revert_owns_keys()
             || self.outgoing_focus.is_some()
         {
@@ -4309,6 +4458,7 @@ impl ChatPane for OpenCodePane {
         if self.model.agent.is_none()
             && !self.ui.overlay_open()
             && !self.panel.overlay_open()
+            && !self.work_list_open()
             && !self.revert_owns_keys()
         {
             self.composer.attach_files(files);
@@ -4319,6 +4469,7 @@ impl ChatPane for OpenCodePane {
         if self.model.agent.is_none()
             && !self.ui.overlay_open()
             && !self.panel.overlay_open()
+            && !self.work_list_open()
             && !self.revert_owns_keys()
             && self.outgoing_focus.is_none()
             && !self.find_focused()
@@ -4560,6 +4711,8 @@ impl ChatPane for OpenCodePane {
 impl OpenCodePane {
     pub(crate) fn set_workers_for_test(&mut self, workers: Vec<crate::opencode_chat::panels::WorkerRun>) {
         self.status.panels.workers = workers;
+        self.panel.observe_order(&self.status.panels);
+        self.refresh_work_list();
     }
 
     pub(crate) fn working_label_for_test(&mut self, now: Instant) -> Option<String> {

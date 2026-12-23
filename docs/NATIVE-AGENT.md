@@ -242,6 +242,16 @@ skills, and the tools of the tab's MCP servers.
 - **Panels.** Agents combines subagents and worker jobs, and Shells has the background commands.
   Both put active entries first and sort by recency. New entries above the visible cards
   keep the reader's place.
+- **Links and running work.** Paths in answers, sent messages and tool rows are links by the rules
+  of Claude Code chats (`docs/DESIGN.md`), relative ones from the tab's folder. A thread of the
+  conversation's own checks the disk (`view/model/memory_files.rs`). A file outside the folder opens
+  only while a Write or Edit of the chat allows it: an undo takes that back at once. As in Claude
+  Code chats, a click never waits for the disk: the file opens once its drive answered, unless you
+  clicked another one meanwhile, and Switch says so when no answer comes within 10 seconds. A Task
+  row opens its subagent. The working line's count of running subagents and workers opens a list
+  of them: a subagent opens in the tab, a worker's job in the Workers tab. The line stays for a
+  worker that outlives the answer. What ends while the list is open stays in it, dimmed. Escape,
+  a click elsewhere or leaving the window closes the list.
 - **CLI sign-in:** Commands run without provider key variables. If a CLI uses one of those variables
   to sign in, set up that CLI's own sign-in or credential mechanism before using it from a native tab.
 - **Sandbox mode** (auto mode) runs commands in a sandbox on supported Linux and macOS systems, picked per
@@ -313,7 +323,7 @@ asks for permission. Search and read return only model-visible text with the end
 The agent need not wait for a long command, a long call of an MCP server or a worker's job. It goes
 on, or ends its turn, and is told when the work ends.
 
-- **Subagents** wait by default. Task returns a subagent ID. Pass it as `resume` in the same open session for another turn with the original model, tools and history. With `run_in_background` the answer comes as a notification, also when a slow call of the same step delays its saving. Permission questions still come to you. Stop ends these children too.
+- **Subagents** wait by default. Task returns a subagent ID. Pass it as `resume` in the same open session for another turn with the original model, tools and history. With `run_in_background` the answer comes as a notification, also when a slow call of the same step delays its saving. Permission questions still come to you. Stop ends these children too. The session file records which Task call started or resumed which subagent (`native-child` records, by the message's mark and the call ID), so a reopened chat lists its subagents and opens them to read. They cannot be resumed there. One without a recorded end was cut off and counts as stopped, and an end in a word this version does not know counts as stopped too. A record that could not be saved is written with the next message, and the tab says so. Undo takes the subagents of the undone turns away and Redo brings them back, to read.
 - **Commands:** started in the background, or moved there when they reach their time limit (2
   minutes unless the call says otherwise, 10 at most). A moved command is ended after 4 hours; one
   started in the background may be a server and has no limit.

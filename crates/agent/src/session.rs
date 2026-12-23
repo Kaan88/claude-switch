@@ -1262,6 +1262,11 @@ impl Session {
                 &std::collections::HashSet::new(),
             );
         }
+        if let Some(s) = &self.inner.subagents {
+            let records = std::mem::take(&mut *file.children.lock().unwrap());
+            s.restore(records, &conversation, self.inner.undo.staged_message_id().as_deref());
+            self.inner.events.push([Event::Children]);
+        }
         let title = file.title();
         self.inner.store.reload(
             conversation,
@@ -1482,9 +1487,22 @@ impl Session {
         }
         if let Some(s) = &subagents {
             let events = events.clone();
-            let relayed = events.clone();
+            let (relayed, woken) = (events.clone(), events.clone());
             s.set_notify(Arc::new(move || events.push([Event::Children])));
             s.set_relay(Arc::new(move |e| relayed.push([e])));
+            if let Some(file) = &file {
+                let records = std::mem::take(&mut *file.children.lock().unwrap());
+                if !records.is_empty() {
+                    s.restore(records, &store.snapshot(), undo.staged_message_id().as_deref());
+                }
+                let file = file.clone();
+                s.set_save(Box::new(move |record| {
+                    if !file.child(record) {
+                        // The window says so ([`Session::children_unsaved`]).
+                        woken.wake();
+                    }
+                }));
+            }
         }
         if own_mcp {
             let events = events.clone();
@@ -1701,7 +1719,7 @@ impl Session {
         // they started (including after a model switch or MCP restart).
         if let Some(at) = at {
             if let Some(children) = &self.inner.subagents {
-                children.discard_from(at);
+                children.discard_from(at, false);
             }
             self.inner.tools.context().shells.kill_undone_child_shells(&messages[at..]);
         }
@@ -1724,6 +1742,11 @@ impl Session {
         }
         confirmed(self.staged().as_ref())?;
         let left = self.inner.undo.redo(restore_files);
+        if left.is_ok()
+            && let Some(children) = &self.inner.subagents
+        {
+            children.bring_back();
+        }
         self.inner.tools.context().shells.clear_undone_launches();
         // News waited while the undo was staged.
         self.inner.wake_soon();
@@ -2341,6 +2364,19 @@ impl Session {
         self.inner.subagents.as_ref()?.session(id)
     }
 
+    /// The conversation of a subagent from before the session was opened, to show it: its file is
+    /// read here. `None` for one of this session ([`Self::child`]) or an unknown one.
+    pub fn past_child(&self, id: &str) -> Option<Result<Vec<crate::shown::Shown>, String>> {
+        let conversation = self.inner.subagents.as_ref()?.past(id)?;
+        Some(conversation.map(|c| self.masked_shown(&c, true)).map_err(|e| e.to_string()))
+    }
+
+    /// The Task calls of the conversation whose subagent can be opened. The rows follow it
+    /// ([`crate::shown::Shown::subagent`]) without a change of [`Self::version`].
+    pub fn subagent_calls(&self) -> Vec<(String, String, String)> {
+        self.inner.subagents.as_ref().map(|s| s.openable()).unwrap_or_default()
+    }
+
     /// The user's answer to a subagent's call.
     pub fn answer_child(&self, child: &str, call: &str, answer: Answer) {
         if let Some(s) = &self.inner.subagents {
@@ -2411,6 +2447,12 @@ impl Session {
                 }
             });
         }
+    }
+
+    /// Whether the session's file could not take a record of its subagents yet. It is tried again
+    /// with the next message; until then a reopened chat would not know of that subagent.
+    pub fn children_unsaved(&self) -> bool {
+        self.inner.file.as_ref().is_some_and(|f| f.children_unsaved())
     }
 
     pub fn take_lost_cost(&self) -> bool {
@@ -3473,9 +3515,27 @@ impl Session {
     }
 
     fn shown_with_pictures(&self, pictures: bool) -> Vec<crate::shown::Shown> {
+        let conversation = self.conversation();
+        let mut shown = self.masked_shown(&conversation, pictures);
+        let calls = self.subagent_calls();
+        if calls.is_empty() {
+            return shown;
+        }
+        for item in &mut shown {
+            if let crate::shown::ShownKind::Tool { id, .. } = &item.kind
+                && let Some(launch) = crate::news::launch(&conversation.messages()[item.message])
+            {
+                item.subagent =
+                    calls.iter().find(|(l, c, _)| *l == launch && c == id).map(|(_, _, child)| child.clone());
+            }
+        }
+        shown
+    }
+
+    fn masked_shown(&self, conversation: &Conversation, pictures: bool) -> Vec<crate::shown::Shown> {
         use crate::shown::ShownKind::*;
         let keys = self.inner.redactor();
-        let mut shown = crate::shown::shown_with_pictures(&self.conversation(), pictures);
+        let mut shown = crate::shown::shown_with_pictures(conversation, pictures);
         for item in &mut shown {
             let mask = |t: &mut String| -> bool {
                 if let std::borrow::Cow::Owned(clean) = keys.text(t) {
@@ -3823,7 +3883,7 @@ impl Inner {
                 claude_switch_core::compact::forget_parts_since(file.path(), since);
             }
             if let Some(children) = &self.subagents {
-                children.discard_from(at);
+                children.discard_from(at, true);
             }
         }
         // What the undone turns told of background work went with them: it is told again with the

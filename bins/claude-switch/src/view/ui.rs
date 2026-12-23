@@ -74,6 +74,7 @@ enum Action {
     Stop(Turn),
     Shell(ItemId),
     ShellList,
+    RunningWork,
     Output(Output),
     Agent(String),
     Back,
@@ -226,6 +227,8 @@ pub struct Ui {
     progress: bool,
     /// Where the last frame drew that progress.
     progress_rect: Option<Rect>,
+    /// How many subagents and worker jobs run, for the working line's button (a native tab).
+    running_work: (usize, usize),
     /// What Chat says in place of an empty conversation: a quiet line, or nothing (a new
     /// session's greeting is the host's).
     empty_line: Option<&'static str>,
@@ -246,7 +249,7 @@ pub struct Ui {
     relayout: bool,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub(super) enum Release {
     ViewChild(Option<String>),
     Miss,
@@ -255,6 +258,8 @@ pub(super) enum Release {
     Stop(Turn),
     Shell(ItemId),
     ShellList,
+    /// The count of running agents and workers was clicked: where it stands.
+    RunningWork(Rect),
     /// Rewind to the prompt, as the right-click menu's "Rewind to here…".
     Rewind(ItemId),
     /// A new session from a copy of the conversation cut at the message.
@@ -455,6 +460,22 @@ impl Ui {
         self.hits.iter().rev().find_map(|(r, a)| matches!(a, Action::CopyCode(_)).then_some(*r))
     }
 
+    /// The rows that open a subagent, in the order drawn, with whose they are.
+    #[cfg(test)]
+    pub(super) fn test_agent_rects(&self) -> Vec<(Rect, String)> {
+        let agent = |(r, a): &(Rect, Action)| match a {
+            Action::Agent(id) => Some((*r, id.clone())),
+            _ => None,
+        };
+        self.hits.iter().filter_map(agent).collect()
+    }
+
+    /// The text the viewer shows, once it was read.
+    #[cfg(test)]
+    pub(super) fn test_viewer(&self) -> Option<bool> {
+        self.markdown.as_ref().map(markdown::Markdown::loaded)
+    }
+
     #[cfg(test)]
     pub(super) fn test_activity_rect(&self) -> Option<Rect> {
         self.hits.iter().find_map(|(r, a)| matches!(a, Action::Group(_)).then_some(*r))
@@ -607,6 +628,16 @@ impl Ui {
     /// Where the last frame drew the task list's progress, for the host to take its click.
     pub(super) fn progress_rect(&self) -> Option<Rect> {
         self.progress_rect
+    }
+
+    /// The working line ends with how many `agents` and `workers` run, a button that lists them.
+    pub(super) fn set_running_work(&mut self, agents: usize, workers: usize) {
+        self.running_work = (agents, workers);
+    }
+
+    #[cfg(test)]
+    pub(super) fn running_work_rect(&self) -> Option<Rect> {
+        self.hits.iter().find_map(|(r, action)| (*action == Action::RunningWork).then_some(*r))
     }
 
     /// Where the last frame drew "Run in background", for the host to take its click.
@@ -1099,6 +1130,29 @@ impl Ui {
             p.text(Face::Ui, 12.0, r.x + 24.0, cy, &label, if hot { pal.text } else { pal.muted }, w);
             self.progress_rect = intersection(r, body);
             room -= w + 12.0;
+        }
+        let (agents, workers) = self.running_work;
+        if agents + workers > 0 {
+            let part = |n: usize, word: &str| match n {
+                0 => None,
+                1 => Some(format!("1 {word}")),
+                n => Some(format!("{n} {word}s")),
+            };
+            let label = if body.w >= 320.0 {
+                [part(agents, "agent"), part(workers, "worker")].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+            } else {
+                (agents + workers).to_string()
+            };
+            let w = p.measure(Face::Ui, 12.0, &label) + 34.0;
+            let r = Rect::new(body.x + room - w, cy - 12.0, w, 24.0);
+            if let Some(hit) = intersection(r, body).filter(|_| room > w + 40.0) {
+                let hot = hit.contains(self.mouse.0, self.mouse.1);
+                p.frame(r, 12.0, if hot { pal.hover } else { pal.page }, super::look::edge(pal));
+                p.icon(rows::Kind::Agent.icon(), 12.0, r.x + 14.0, cy, pal.muted);
+                p.text(Face::Ui, 12.0, r.x + 24.0, cy, &label, if hot { pal.text } else { pal.muted }, w);
+                self.hits.push((hit, Action::RunningWork));
+                room -= w + 12.0;
+            }
         }
         self.working_visible = !self.working_covered
             && !self.overlay_open()

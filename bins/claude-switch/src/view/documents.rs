@@ -1,10 +1,9 @@
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::Arc;
 
-use claude_switch_core::grouping::open_local_file;
 use mdshared_text::image::Image;
 
-use super::links::{MAX_MARKDOWN, NamedFile};
+use super::links::{MAX_MARKDOWN, NamedFile, local_file};
 
 pub(super) enum Document {
     Markdown(String),
@@ -20,8 +19,7 @@ pub(super) fn read(file: &NamedFile) -> io::Result<Document> {
     if file.markdown() {
         return file.read_markdown().map(Document::Markdown);
     }
-    let mut handle =
-        open_local_file(file.path(), true).ok_or_else(|| io::Error::other("The named file is unavailable."))?;
+    let mut handle = local_file(file.path(), true).ok_or_else(|| io::Error::other("The named file is unavailable."))?;
     let mut bytes = Vec::new();
     if file.picture() {
         const MAX_IMAGE: u64 = 16 * 1024 * 1024;
@@ -52,7 +50,7 @@ pub(super) fn read(file: &NamedFile) -> io::Result<Document> {
 
 pub(super) fn tail(file: &NamedFile) -> io::Result<Vec<String>> {
     const CAP: u64 = 16 * 1024;
-    let mut f = open_local_file(file.path(), true).ok_or_else(|| io::Error::other("Output file unavailable"))?;
+    let mut f = local_file(file.path(), true).ok_or_else(|| io::Error::other("Output file unavailable"))?;
     let end = f.metadata()?.len();
     let start = end.saturating_sub(CAP);
     f.seek(SeekFrom::Start(start))?;

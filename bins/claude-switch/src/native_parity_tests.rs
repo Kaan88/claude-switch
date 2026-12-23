@@ -1692,6 +1692,75 @@ fn b8_move_open_native_tab_refuses_while_ordinary_background_shell_runs() {
     st.close_tab_now(tab_id);
 }
 
+/// A subagent cut off by a crash has a start and no end in the file: it does not run, so it does
+/// not keep the tab in its folder.
+#[test]
+fn a_subagent_cut_off_by_a_crash_does_not_block_another_folder() {
+    use claude_switch_agent::fake::{self, Call, FakeModel, Tokens};
+    use claude_switch_agent::subagents::ChildState;
+    use claude_switch_agent::{Config, Format, Secret, Session};
+    use std::sync::atomic::Ordering;
+    let (scratch, roots, mut st) = real_app("cs-cut-off-folder");
+    let (dir_a, dir_b) = (scratch.join("dir-a"), scratch.join("dir-b"));
+    for dir in [&dir_a, &dir_b] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let ep = config::Endpoint {
+        name: "GW".into(),
+        base_url: "http://127.0.0.1:9".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "claude-sonnet-4-6".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    let id = "ses_cut_off";
+    let file = config::native_history(&roots, &dir_a, id);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let fake = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("t1", "Task", serde_json::json!({"description": "Look", "prompt": "go"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["child"], &[], Tokens::default()),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let mut cfg =
+        Config::new(Format::Anthropic, format!("{}/v1", fake.url), Secret::new("test-key"), "claude-sonnet-4-6");
+    cfg.cwd = dir_a.clone();
+    cfg.claude_home = None;
+    cfg.endpoint_name = Some(ep.name.clone());
+    cfg.endpoint_id = Some(ep.identity_fingerprint());
+    let session = Session::open_file(id, cfg, &file, Arc::new(|| {})).unwrap();
+    session.send("Go");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !session.drain().iter().any(|e| matches!(e, claude_switch_agent::Event::Idle(_))) {
+        assert!(Instant::now() < deadline, "the turn timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    session.flush_results().unwrap();
+    drop(session);
+    // As the crash leaves it: the record of the end is not there.
+    let text = std::fs::read_to_string(&file).unwrap();
+    let ended = |line: &&str| line.contains("\"native-child\"") && line.contains("\"state\":");
+    assert_eq!(text.lines().filter(ended).count(), 1);
+    let kept: String = text.lines().filter(|l| !ended(l)).map(|l| format!("{l}\n")).collect();
+    std::fs::write(&file, kept).unwrap();
+
+    st.config.native_agent.endpoints.push(ep);
+    rescan(&mut st);
+    let tab_id = st.open_native_session_sync(&dir_a, id.into(), Some("claude-sonnet-4-6".into())).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !st.native_meter(tab_id).is_some_and(|m| m.idle.load(Ordering::Relaxed)) && Instant::now() < deadline {
+        st.drain_opencode_chats(Instant::now());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let children = st.native_session(tab_id).unwrap().children();
+    assert!(children.len() == 1 && children[0].state == ChildState::Stopped && children[0].ended_ms.is_none());
+    st.move_open_native_tab(Instant::now(), tab_id, &dir_b);
+    assert_eq!(st.tabs.get(tab_id).unwrap().folder.as_deref(), Some(dir_b.as_path()));
+    st.close_tab_now(tab_id);
+}
+
 #[test]
 fn b9_moving_native_tab_clears_folder_edits_auto_and_network_grants() {
     use std::sync::atomic::Ordering;

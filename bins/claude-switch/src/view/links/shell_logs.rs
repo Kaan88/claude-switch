@@ -61,7 +61,7 @@ mod tests {
             let file = named(&path).expect("CLI task path under the approved root");
             assert!(file.available());
             assert!(!file.supports_default_app());
-            assert!(file.external_path().is_none());
+            assert!(file.view_only, "never opened outside the viewer");
         }
         for bad in [
             PathBuf::from("tasks/b23.output"),
