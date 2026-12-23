@@ -1827,7 +1827,7 @@ impl Composer {
             }
             return ComposerAction::Redraw;
         }
-        if self.slash.is_open() && self.slash.contains(x, y) {
+        if !self.editor.menu_open() && self.slash.is_open() && self.slash.contains(x, y) {
             let was_toolbar = self.slash.is_toolbar();
             let so = self.slash.wheel((x, y), dy, self.editor.text(), status, self.native, &self.native_prefs.pins);
             return self.apply_slash_outcome(so, status, 0, was_toolbar);

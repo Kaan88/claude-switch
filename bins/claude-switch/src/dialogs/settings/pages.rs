@@ -364,6 +364,10 @@ impl Settings {
             return SettingsEvent::Form(Outcome::None);
         }
         if *key == KeyName::Space && !(mods.ctrl || mods.alt || mods.shift) && self.space_peeks() {
+            // A peek would swallow the release that ends a drag.
+            if self.form_held {
+                return SettingsEvent::Form(Outcome::None);
+            }
             self.peek.by = Some(peek::By::Space);
             return SettingsEvent::Form(Outcome::Redraw);
         }
@@ -1198,6 +1202,17 @@ mod tests {
         // A number does nothing with Space: it peeks.
         s.form.focus_row(super::super::SET_CORNERS);
         assert!(matches!(space(&mut s, mods), SettingsEvent::Form(Outcome::Redraw)));
+        assert!(s.peeking());
+        assert!(s.cancel_peek());
+        // With the mouse held on the form it does not: the peek would swallow the release.
+        let body = s.form.body_rect();
+        s.press(body.right() - 5.0, body.y + 10.0, mods, 1);
+        s.form.focus_row(super::super::SET_CORNERS);
+        space(&mut s, mods);
+        assert!(!s.peeking());
+        s.release(body.right() - 5.0, body.y + 10.0);
+        s.form.focus_row(super::super::SET_CORNERS);
+        space(&mut s, mods);
         assert!(s.peeking());
         assert!(s.cancel_peek());
         // The Close button keeps it.

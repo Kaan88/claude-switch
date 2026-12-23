@@ -3262,9 +3262,11 @@ impl OpenCodePane {
         if self.ui.overlay_open() {
             return Some(PaneEvent::Redraw);
         }
-        if let Some(ev) = self.panel.wheel(x, y, dy) {
+        if self.panel.overlay_open() {
+            let ev = self.panel.wheel(x, y, dy).unwrap_or(PanelEvent::Redraw);
             return self.handle_panel_event(ev);
         }
+        // Open menus and pickers may lie over the side panel, so it comes after them.
         if let Some(menu) = &mut self.conv_menu {
             return menu.scroll_by(-dy).then_some(PaneEvent::Redraw);
         }
@@ -3279,6 +3281,9 @@ impl OpenCodePane {
         let comp = self.composer.wheel(x, y, dx, dy, &self.status, &self.model);
         if comp.taken() {
             return self.handle_composer_action(comp, now);
+        }
+        if let Some(ev) = self.panel.wheel(x, y, dy) {
+            return self.handle_panel_event(ev);
         }
         if !self.asks_covered() && self.layout.asks.h > 0.0 && self.layout.asks.contains(x, y) {
             let ev = self.asks.wheel(x, y, dy);
