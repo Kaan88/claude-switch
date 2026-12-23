@@ -1405,13 +1405,22 @@ impl Inner {
         }
     }
 
+    /// The line's messages were for the model the tab is leaving: they stay, held.
+    fn leave_target(&mut self) {
+        if self.line.is_empty() {
+            return;
+        }
+        self.line.clear();
+        self.end_picture_check();
+        self.note_waits();
+        self.notice(TARGET_CHANGED);
+    }
+
     /// Sends the line's messages from the front until one has to wait, and says for each that
     /// waits what it waits for.
     fn advance_line(&mut self) {
-        if self.changing_target() && !self.line.is_empty() {
-            // They were for the model the tab is leaving.
-            self.line.clear();
-            self.notice(TARGET_CHANGED);
+        if self.changing_target() {
+            self.leave_target();
         }
         let mut waits = None;
         while let Some(head) = self.line.first().cloned() {
@@ -2365,6 +2374,8 @@ impl Inner {
                     } else if self.session.has_active_children() {
                         self.notice(WAITS_FOR_CHILDREN);
                     }
+                    // Now, not at the next drain: another pick may undo this one before.
+                    self.leave_target();
                 } else {
                     self.meter.switch_key.lock().unwrap().take();
 
@@ -2702,7 +2713,12 @@ impl Inner {
                 // They come in the order they were sent, which need not be that of their rows. What the
                 // line has beside them was sent later.
                 self.line.sort_by_key(|w| prompts.iter().position(|p| p.id == w.id).unwrap_or(usize::MAX));
-                // The queued messages the stopped turn did not take: held for the user.
+                // Given back without a Stop, by a turn that failed: what was sent after them does not
+                // pass them. After Stop the line holds only what the user sent, or chose, since.
+                if !self.stopping && prompts.iter().any(|p| !self.line.iter().any(|w| w.id == p.id)) {
+                    self.line.clear();
+                }
+                // The queued messages the turn did not take: held for the user.
                 let mut summary = false;
                 for prompt in prompts {
                     if let Some(outgoing) = self.status.outgoing.iter_mut().find(|o| o.id == prompt.id) {

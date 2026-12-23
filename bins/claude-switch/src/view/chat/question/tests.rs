@@ -2972,6 +2972,30 @@ fn text_typed_for_a_question_on_the_screen_stays_only_for_the_very_same_choices(
     }
 }
 
+/// A description can start with the character that marks the highlighted row.
+#[test]
+fn text_typed_for_a_question_stays_when_a_description_starts_with_a_selection_mark() {
+    for (shown, told, same) in [
+        ("> 500 ms latency", "> 500 ms latency", true),
+        ("❯ 500 ms latency", "❯ 500 ms latency", true),
+        ("Slow:\r\n     > 500 ms latency", "Slow: > 500 ms latency", true),
+        ("> 500 ms latency", "500 ms latency", false),
+    ] {
+        let mut asked = question(false);
+        asked.options[0].description = told.into();
+        let mut f = Fixture::new(vec![asked]);
+        f.tab().pane.as_mut().unwrap().model.chat.pending = None;
+        f.screen(&menu(0, None).replace("I write it", shown), Instant::now());
+        f.sync();
+        assert!(f.chat().question.menu.is_some(), "{shown:?}");
+        f.chat().question.field.set_text("Both of us");
+        f.tab().pane.as_mut().unwrap().model.chat.pending = Some(AT);
+        f.sync();
+        assert!(f.chat().question.item.is_some());
+        assert_eq!(f.chat().question.field.text(), if same { "Both of us" } else { "" }, "{shown:?} for {told:?}");
+    }
+}
+
 #[test]
 fn enter_held_on_open_terminal_answers_nothing_there() {
     let mut f = Fixture::new(vec![question(false)]);
