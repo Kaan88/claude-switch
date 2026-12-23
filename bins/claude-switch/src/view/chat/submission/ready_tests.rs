@@ -1027,6 +1027,100 @@ fn a_put_back_message_stays_on_the_cli_input_while_the_message_box_holds_a_draft
     assert_eq!(chat.error, Some(TAKEBACK_HELD));
 }
 
+/// The live input holding `text` as Claude Code draws it, the cursor behind it.
+fn holding(text: &str) -> String {
+    format!("cursor 1 {}\n{RULE}\n❯ {text}\n{RULE}", 2 + mdshared_term::str_width(text))
+}
+
+/// `first`, then `second` into its running turn (whose echo is `second_drawn`), then Stop before any
+/// answer: Claude Code puts the first back on its input and draws it as `drawn`.
+fn put_back(first: &str, second: &str, second_drawn: &str, drawn: &str) -> Live {
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(SECOND);
+    f.send(first);
+    assert_eq!(f.writes(), message(first));
+    f.turn();
+    f.show(WORKING_TOOL);
+    f.pass(SECOND);
+    f.send(second);
+    assert_eq!(f.writes(), paste(second), "no Enter before the input shows it");
+    f.show(&holding(second_drawn));
+    f.pass(SECOND / 10);
+    assert_eq!(f.writes(), [b"\r".to_vec()], "{second_drawn} is the echo of {second}");
+    assert_eq!(f.chat().staging.sent.len(), 2);
+    f.show(WORKING_TOOL);
+    f.pass(SECOND);
+    let now = f.now;
+    AppState::chat_stop(f.tab(), now);
+    assert_eq!(f.writes(), [b"\x1b".to_vec()]);
+    f.show(&holding(drawn));
+    f.pass(SECOND);
+    f
+}
+
+#[test]
+fn a_put_back_message_that_two_sent_ones_look_like_is_left_on_the_input() {
+    // Claude Code 2.1.355 draws only the first part of a joined emoji: which of the two it is
+    // cannot be read from the screen. Nor when one of them is that first part alone: that it reads
+    // exactly as drawn proves nothing.
+    let (coder, chemist) = ("Review \u{1f469}\u{200d}\u{1f4bb} now", "Review \u{1f469}\u{200d}\u{1f52c} now");
+    let drawn = "Review \u{1f469} now";
+    for (first, second) in [(coder, chemist), (chemist, coder), (coder, drawn), (drawn, coder)] {
+        let mut f = put_back(first, second, drawn, drawn);
+        for _ in 0..3 {
+            f.pass(SECOND);
+        }
+        assert!(f.writes().is_empty(), "nothing is cleared: {first}, {second}");
+        let chat = f.chat();
+        assert_eq!((chat.editor.text.as_str(), chat.error), ("", Some(TAKEBACK_ALIKE)));
+        assert!(chat.staging.takeback.is_none() && chat.staging.sent.is_empty() && !chat.locked());
+    }
+}
+
+#[test]
+fn a_put_back_message_is_told_from_one_that_differs_by_a_blank() {
+    // The same text sent twice is one message as well as the other.
+    let pairs = [("\u{2713} done", "\u{2713}done"), ("\u{2713}done", "\u{2713} done"), ("go on", "go on")];
+    for (first, second) in pairs {
+        let mut f = put_back(first, second, second, first);
+        assert!(f.chat().staging.takeback.is_some(), "{first}");
+        f.pass(SECOND / 10);
+        assert_eq!(f.writes(), [b"\x15".to_vec()]);
+        f.show(PLAIN_EMPTIED);
+        f.pass(SECOND);
+        let chat = f.chat();
+        assert_eq!((chat.editor.text.as_str(), chat.error), (first, Some(TAKEN_BACK)));
+    }
+}
+
+/// The whole way of a message Claude Code draws otherwise than it was typed: the paste, no Enter
+/// for another text, Enter for its own.
+#[test]
+fn enter_follows_the_echo_of_a_message_as_claude_code_draws_it() {
+    for (typed, drawn, other) in [
+        ("cafe\u{301} is open", "caf\u{e9} is open", "cafe is open"),
+        ("good work \u{1f44d}\u{1f3fd} thanks", "good work \u{1f44d} thanks", "good work \u{1f44e} thanks"),
+        ("Review \u{1f469}\u{200d}\u{1f4bb} now", "Review \u{1f469} now", "Review \u{1f468} now"),
+        ("\u{261d}\u{1f3fd} first", "\u{261d}  first", "\u{261d}  second"),
+        ("\u{a9}\u{fe0f} 2026", "\u{a9}\u{fe0f} 2026", "\u{ae}\u{fe0f} 2026"),
+        ("\u{2713} done", "\u{2713} done", "\u{2713}done"),
+    ] {
+        let mut f = Live::new();
+        f.turn();
+        f.show(WORKING_TOOL);
+        f.pass(SECOND);
+        f.send(typed);
+        assert_eq!(f.writes(), paste(typed));
+        f.show(&holding(other));
+        f.pass(SECOND / 10);
+        assert!(f.writes().is_empty(), "{other} is not {typed}");
+        f.show(&holding(drawn));
+        f.pass(SECOND / 10);
+        assert_eq!(f.writes(), [b"\r".to_vec()], "{drawn} is {typed}");
+    }
+}
+
 /// A take-back up to its first Ctrl+U, which the screen has not answered yet.
 fn one_ctrl_u() -> Live {
     let mut f = Live::new();
@@ -1422,6 +1516,28 @@ fn a_command_taken_by_the_cli_lets_the_next_message_go() {
     let chat = f.chat();
     assert_eq!(chat.staging.result, Some(CommandResult::Taken));
     assert!(chat.staging.owned.is_none() && chat.error.is_none());
+}
+
+/// A command's words are compared as Claude Code draws them, like a message's.
+#[test]
+fn a_command_with_an_accent_or_a_joined_emoji_gets_its_enter() {
+    for (typed, drawn, other) in [
+        ("/compact keep the cafe\u{301} notes", "/compact keep the caf\u{e9} notes", "/compact keep the cafe notes"),
+        ("/compact \u{1f44d}\u{1f3fd} only", "/compact \u{1f44d} only", "/compact \u{1f44e} only"),
+    ] {
+        let mut f = Live::new();
+        f.show(PLAIN_IDLE);
+        f.pass(SECOND);
+        let now = f.now;
+        AppState::submit_slash(f.tab(), now, typed, false);
+        assert_eq!(f.writes(), [typed.as_bytes().to_vec()]);
+        f.show(&holding(other));
+        f.pass(SECOND / 10);
+        assert!(f.writes().is_empty(), "{other} is not {typed}");
+        f.show(&holding(drawn));
+        f.pass(SECOND / 10);
+        assert_eq!(f.writes(), [b"\r".to_vec()], "{drawn} is {typed}");
+    }
 }
 
 #[test]
