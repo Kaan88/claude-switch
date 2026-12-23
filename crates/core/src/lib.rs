@@ -440,6 +440,8 @@ pub struct Config {
     /// OpenCode and claude-workers, opt-in (`helpers`); Claude Code alone by default.
     pub helpers: helpers::Helpers,
     /// Open new OpenCode tabs in Switch's own chat instead of a terminal (`openCodeChat`).
+    /// This and the next are the choices for OpenCode tabs of earlier versions. Nothing reads them;
+    /// they are saved as they were for a user who goes back to such a version.
     pub opencode_chat: bool,
     pub show_opencode_sessions: bool,
     /// Claude Code updates at the start, and where they are looked up (`config::UpdatePrefs`).

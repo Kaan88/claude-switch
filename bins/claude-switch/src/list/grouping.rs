@@ -237,7 +237,6 @@ impl AppState {
         if !by_id.is_empty() {
             groups.insert(0, ViewGroup { name: "Session id".into(), key: "session-id".into(), rows: by_id });
         }
-        self.merge_history(&mut groups, &parsed, &calendar, &ranked);
         groups
     }
 
@@ -248,11 +247,7 @@ impl AppState {
     pub(crate) fn project_heading_summary(&self, group: &ViewGroup, now: u64, offset: i32) -> Option<String> {
         let counts = self.grouping.project_summary.get(&group.key)?;
         let i = *group.rows.first()?;
-        let newest = if let Some(s) = self.sessions.get(i) {
-            s.last_active_ms
-        } else {
-            self.oc_history.rows.get(i - self.sessions.len())?.0.updated
-        };
+        let newest = self.sessions.get(i)?.last_active_ms;
         Some(format!("{} · {counts}", crate::list::ago_at(now, newest, offset)))
     }
 

@@ -93,7 +93,6 @@ impl AppState {
             self.toasts.deadline(),
             self.tabs.list.iter().filter_map(|t| t.pane.as_ref()?.chat.layout_notice.map(|(_, until)| until)).min(),
             self.opencode_chat_deadline(),
-            self.oc_history.deadline(),
             self.undo_hide.as_ref().map(|u| u.until),
             self.marks_flush_at,
             self.memory_look,
@@ -168,11 +167,9 @@ impl AppState {
             Target::TabClose(id) => self.ask_close_tab(id),
             Target::Worker(_) | Target::WorkerCancel | Target::WorkerCopy => self.workers_activate(t),
             Target::RestoreTabs => self.begin_tab_restore(now),
-            Target::RestoreOpenCode { chat } => self.restore_with_opencode(now, chat),
             Target::DismissTabs => self.dismiss_tab_restore(),
             Target::IdleHandoverAccept => self.accept_idle_offer(now),
             Target::IdleHandoverDismiss => self.dismiss_idle_offer(now),
-            Target::FlipOpenCode(id) => self.flip_opencode(id),
             Target::SessionToggle => self.toggle_session_view(),
             Target::ChatMode(enabled) => self.set_chat_layout(enabled),
             Target::Chat(control) => self.chat_control(cx, control),
@@ -224,10 +221,6 @@ impl AppState {
                 self.config.sessions_mode = mode;
                 self.save_config();
                 self.rebuild_after_mode_change();
-            }
-            Target::OpenCodeSessions => {
-                self.set_opencode_sessions(!self.config.show_opencode_sessions);
-                self.save_config();
             }
             Target::ListGrouping => {
                 use claude_switch_core::grouping::Mode;
@@ -653,7 +646,6 @@ impl AppState {
         now: std::time::Instant,
     ) -> Option<PalOutcome> {
         let p = self.palette.as_mut()?;
-        self.oc_history.palette_pressed();
         Some(crate::fieldmouse::with_gfx(|gfx| p.pointer_press(at, mods, clicks.min(3) as u8, now, gfx)))
     }
 

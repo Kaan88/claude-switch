@@ -361,7 +361,6 @@ impl AppState {
         let tab = self.tabs.get(id);
         tab.and_then(|t| t.folder.clone())
             .or_else(|| self.tab_folder(id))
-            .or_else(|| tab.and_then(|t| t.opencode.clone()))
             // Bounded: a folder on a share that does not answer must not hold the window.
             .filter(|c| self.source.is_demo() || saved::folder_answers(c, saved::FOLDER_PROBE) == Some(true))
             .unwrap_or_else(|| self.source.home())
@@ -371,17 +370,14 @@ impl AppState {
     /// Chat's layout.
     pub fn can_split(&self, id: u64) -> bool {
         self.tabs.get(id).is_some_and(|t| {
-            t.opencode_lookup.is_none()
-                && !t.is_opencode_chat()
-                && t.panes.count() < MAX_PANES
-                && !t.pane.as_ref().is_some_and(|p| p.chat.enabled)
+            !t.is_opencode_chat() && t.panes.count() < MAX_PANES && !t.pane.as_ref().is_some_and(|p| p.chat.enabled)
         })
     }
 
     /// Splits the focused pane of tab `id` and starts a shell in the new one.
     pub fn split_pane(&mut self, now: Instant, id: u64, axis: Axis) {
         if !self.can_split(id) {
-            if self.tabs.get(id).is_some_and(|t| t.is_opencode_chat() || t.opencode_lookup.is_some()) {
+            if self.tabs.get(id).is_some_and(crate::tabs::Tab::is_opencode_chat) {
                 return;
             }
             let full = self.tabs.get(id).is_some_and(|t| t.panes.count() >= MAX_PANES);
@@ -445,7 +441,7 @@ impl AppState {
             let work = tab.opencode_work();
             if work.any() {
                 text.push(' ');
-                text.push_str(&work.close_warning());
+                text.push_str(&work.native_close_warning());
             }
             self.dialog = Some(Dialog::Confirm {
                 title: "Close the whole tab?".into(),

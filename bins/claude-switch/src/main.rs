@@ -62,8 +62,6 @@ mod native_chat_tab;
 mod native_parity_tests;
 mod opencode_chat;
 mod opencode_chat_tab;
-mod opencode_status;
-mod opencode_tab;
 mod panes;
 mod pieces;
 mod recent_folders;
@@ -268,7 +266,7 @@ fn main() {
     state.compact.demo = demo_compact.filter(|_| demo);
     state.compact.demo_long = demo && demo_compact_long;
     if demo && demo_workers {
-        state.opencode_settings(true);
+        state.dialog = Some(dialogs::settings(&mut state, Some(dialogs::OPENCODE)));
     }
     if demo && demo_jobs {
         state.start_demo_workers();
@@ -312,8 +310,6 @@ fn main() {
     // rule): wait for that, bounded, so none is left running unseen (docs/JSON-MODE.md, "Ending").
     claude_switch_stream::child::ending::wait(stream_tab::QUIT_WAIT);
     claude_switch_agent::tools::shells::wait_closing(stream_tab::QUIT_WAIT);
-    // The OpenCode server this window started, when the quit armed it; bounded.
-    let _ = opencode_chat::link::exit::stop_on_exit();
     if let Err(e) = result {
         eprintln!("claude-switch: {e}");
         std::process::exit(1);

@@ -5,7 +5,6 @@ pub mod field_chips;
 pub mod grouping;
 pub mod model;
 pub mod native;
-pub mod opencode;
 pub mod search;
 
 use claude_switch_core::grouping::Mode;
@@ -158,7 +157,7 @@ pub fn draw_with(
     let old = p.clip(area);
     let now = now_ms();
     let offset = claude_switch_core::clock::local_offset_minutes();
-    let cursor = st.selected.as_ref().and_then(|id| st.entry_of(id)).or_else(|| st.history_cursor());
+    let cursor = st.selected.as_ref().and_then(|id| st.entry_of(id));
     let first_hit = st.hits.len();
     for i in st.sections.visible() {
         let r = st.sections.rect(area, i);
@@ -297,27 +296,6 @@ fn controls(st: &mut AppState, p: &mut Painter, r: Rect) {
         st.hits.push((rect, target));
         x += (width + gap) * scale;
     }
-    use mdshared_ui::toggle::{self, Toggle};
-    let t = Target::OpenCodeSessions;
-    let left = grouping.right() + 6.0;
-    let line = Rect::new(left, grouping.y, (menu.x - left - 6.0).max(toggle::TOGGLE_W), grouping.h);
-    let switch = Rect::new(line.x, line.cy() - toggle::TOGGLE_H / 2., toggle::TOGGLE_W, toggle::TOGGLE_H);
-    toggle::draw_toggle(
-        p,
-        &pal,
-        switch,
-        &Toggle::new(st.config.show_opencode_sessions),
-        toggle::Look { hovered: st.hover == Some(t), ..Default::default() },
-    );
-    let x = switch.right() + 6.0;
-    let room = (line.right() - x).max(0.0);
-    let label = if p.measure(Face::Ui, 12., opencode::LABEL) <= room { opencode::LABEL } else { "OpenCode" };
-    let y = if st.oc_history.failed { line.cy() - 6.5 } else { line.cy() };
-    p.text(Face::Ui, 12., x, y, label, pal.text, room);
-    if st.oc_history.failed {
-        p.text(Face::Ui, 11., x, line.cy() + 6.5, "Unavailable", pal.muted, room);
-    }
-    st.hits.push((line, t));
     if st.field_chips_shown() {
         field_chips::draw(st, p, r, r.y + CONTROLS_H - 1.0);
     }
@@ -354,10 +332,7 @@ pub fn draw_undo(st: &mut AppState, p: &mut Painter, window: Rect) {
 
 pub(super) fn folder_heading_path<'a>(st: &'a AppState, vg: &crate::state::ViewGroup) -> Option<&'a std::path::Path> {
     vg.key.strip_prefix("folder:")?;
-    vg.rows.iter().find_map(|&i| st.sessions.get(i).map(|s| s.cwd.as_path())).or_else(|| {
-        let i = vg.rows.first()?.checked_sub(st.sessions.len())?;
-        Some(st.oc_history.rows.get(i)?.1.as_path())
-    })
+    vg.rows.iter().find_map(|&i| st.sessions.get(i).map(|s| s.cwd.as_path()))
 }
 
 fn heading(st: &mut AppState, p: &mut Painter, r: Rect, g: usize, i: usize, (now, offset): (u64, i32)) {
@@ -436,30 +411,6 @@ fn row(
     clock: (u64, i32),
 ) -> bool {
     let pal = *st.pal();
-    if let Some((s, folder)) = st.history_at(i) {
-        let area = Rect::new(r.x + 6., r.y + 1., r.w - 12., r.h - 2.);
-        let target = Target::Entry(i);
-        draw_row_fill(p, &pal, area, st.hover == Some(target), st.pressed == Some(target), selected);
-        let x = area.x + 12.;
-        let badge = Rect::new(x, area.cy() + 1., 67., 18.);
-        p.frame(badge, 5., pal.on, pal.line);
-        p.text_center(Face::Semibold, 11., badge, "OpenCode", pal.text);
-        let age = ago_at(clock.0, s.updated, clock.1);
-        let ax = area.right() - 10. - p.measure(Face::Ui, 11.5, &age);
-        p.text(Face::Ui, 11.5, ax, area.cy() - 10., &age, pal.muted, area.right() - ax);
-        p.text(Face::Semibold, 13., x, area.cy() - 10., &s.title, pal.text, (ax - x - 8.).max(0.));
-        p.text(
-            Face::Ui,
-            12.,
-            badge.right() + 7.,
-            badge.cy(),
-            &claude_switch_core::sessions::folder_name(folder),
-            pal.muted,
-            area.right() - badge.right() - 16.,
-        );
-        st.hits.push((r, target));
-        return false;
-    }
     let Some(si) = st.session_at(i) else { return false };
     let s = &st.sessions[si];
     let rr = Rect::new(r.x + 6.0, r.y + 1.0, r.w - 12.0, r.h - 2.0);
@@ -676,7 +627,7 @@ pub fn key(st: &mut AppState, k: &mdshared_ui::keys::KeyName) -> bool {
         KeyName::End => Nav::End,
         _ => return false,
     };
-    let cursor = st.selected.clone().and_then(|id| st.entry_of(&id)).or_else(|| st.history_cursor());
+    let cursor = st.selected.clone().and_then(|id| st.entry_of(&id));
     if let Some(e) = st.sections.nav(cursor, nav) {
         click(st, e);
         st.sections.scroll = st.sections.reveal(e);
@@ -684,19 +635,10 @@ pub fn key(st: &mut AppState, k: &mdshared_ui::keys::KeyName) -> bool {
     true
 }
 
-#[derive(PartialEq, Eq)]
-pub(crate) enum RowPress {
-    Claude(String),
-    OpenCode(opencode::Choice),
-}
-
 // The host counts clicks by position. A background refresh can put a
 // different session under that same position between the two presses.
 pub(crate) fn press_entry(st: &mut AppState, entry: usize, clicks: u32, shift: bool) -> Option<u32> {
-    let row = st
-        .session_at(entry)
-        .map(|i| RowPress::Claude(st.sessions[i].id.clone()))
-        .or_else(|| st.history_at(entry).map(|r| RowPress::OpenCode(st.oc_history.choice(r))));
+    let row = st.session_at(entry).map(|i| st.sessions[i].id.clone());
     if clicks == 2 && st.list_press.take() != row {
         return None;
     }
@@ -708,16 +650,10 @@ pub(crate) fn press_entry(st: &mut AppState, entry: usize, clicks: u32, shift: b
     if clicks != 2 {
         return None;
     }
-    match row? {
-        RowPress::Claude(id) => {
-            if st.by_id.get(&id).and_then(|&i| st.sessions.get(i)).is_some_and(claude_switch_core::Session::is_native) {
-                Some(crate::actions::OPEN_LAST)
-            } else {
-                Some(crate::actions::row_double_click(shift))
-            }
-        }
-        RowPress::OpenCode(_) => Some(crate::actions::OPEN_LAST),
-    }
+    let native = |id: &String| {
+        st.by_id.get(id).and_then(|&i| st.sessions.get(i)).is_some_and(claude_switch_core::Session::is_native)
+    };
+    Some(if native(&row?) { crate::actions::OPEN_LAST } else { crate::actions::row_double_click(shift) })
 }
 
 /// A click on an entry: a heading folds its folder, a row is selected.
@@ -733,9 +669,7 @@ pub fn click(st: &mut AppState, entry: usize) {
             }
         }
         Some(Entry::Row { .. }) => {
-            if !st.select_history(entry)
-                && let Some(si) = st.session_at(entry)
-            {
+            if let Some(si) = st.session_at(entry) {
                 let id = st.sessions[si].id.clone();
                 st.select(&id);
             }

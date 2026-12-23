@@ -74,7 +74,7 @@ pub(super) fn set_account(st: &mut AppState, index: usize) {
 /// A program the app started for `account` runs in one of its tabs (it may not have written its
 /// session record yet).
 fn tab_running(st: &AppState, account: &Account) -> bool {
-    st.tabs.list.iter().any(|t| t.opencode.is_none() && t.account.as_deref() == Some(&account.slug) && t.term.running())
+    st.tabs.list.iter().any(|t| t.account.as_deref() == Some(&account.slug) && t.term.running())
 }
 
 /// Both files, and whether the chosen account may run Claude Code. Off the window thread.

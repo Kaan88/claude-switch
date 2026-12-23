@@ -95,8 +95,7 @@ impl AppState {
 
     /// No popup, menu, palette or dialog is over the window.
     pub fn nothing_over(&self) -> bool {
-        !self.oc_history.pending()
-            && self.dialog.is_none()
+        self.dialog.is_none()
             && self.palette.is_none()
             && self.menu.is_none()
             && !self.accounts_dd.is_open()
@@ -420,29 +419,6 @@ impl AppState {
             }
             return;
         }
-        let work = tab.opencode_work();
-        if tab.is_opencode_chat() || work.any() {
-            if work.any() || tab.any_running() {
-                let mut parts = Vec::new();
-                if work.any() {
-                    parts.push(work.close_warning());
-                }
-                if tab.any_running() {
-                    parts.push("The terminal and its split shells will close.".into());
-                } else {
-                    parts.push("The session keeps running in OpenCode.".to_owned());
-                }
-                self.dialog = Some(Dialog::Confirm {
-                    title: "Close this tab?".into(),
-                    text: parts.join(" "),
-                    ok: "Close".into(),
-                    then: Pending::CloseTab(id),
-                });
-            } else {
-                self.close_tab_now(id);
-            }
-            return;
-        }
         let untaken = tab.stream.as_ref().map_or(0, |st| st.session.untaken().len());
         if tab.any_running() || untaken > 0 {
             let ends = tab.any_running().then(|| "The session ends.".to_owned());
@@ -545,16 +521,14 @@ impl AppState {
         }
         let n = self.tabs.running();
         let (native_live, native_active_tabs) = self.native_work_total(self.tabs.list.iter());
-        let mut work = crate::tabs::OpenCodeWork::total(self.tabs.list.iter().filter(|t| t.native.is_none()));
-        let mut native_work = crate::tabs::OpenCodeWork::total(self.tabs.list.iter().filter(|t| t.native.is_some()));
+        let mut native_work = crate::tabs::OpenCodeWork::total(self.tabs.list.iter());
         let saved = self.win_file.restore_tabs != crate::winfile::RestoreTabs::Never;
         if saved {
             // Still-loading pictures are absent from the saved tab row.
-            work.drafts = work.unsaved_drafts;
             native_work.drafts = native_work.unsaved_drafts;
         }
         let handovers = self.handover_close_note();
-        if n == 0 && !work.any() && !native_live.any() && !native_work.any() && handovers.is_none() {
+        if n == 0 && !native_live.any() && !native_work.any() && handovers.is_none() {
             return true;
         }
         // The confirmation replaces the dialog: an open review waits in the strip if you stay.
@@ -567,23 +541,6 @@ impl AppState {
         }
         if native_live.any() {
             parts.push(native_live.quit_warning(native_active_tabs));
-        }
-        match (work.unsent, saved) {
-            (0, _) => {}
-            (1, true) => parts.push("This message may not have reached OpenCode. It is kept in the saved tab.".into()),
-            (1, false) => parts.push("This message may not have reached OpenCode.".into()),
-            (m, true) => {
-                parts.push(format!("{m} messages may not have reached OpenCode. They are kept in the saved tabs."));
-            }
-            (m, false) => parts.push(format!("{m} messages may not have reached OpenCode.")),
-        }
-        if work.answers {
-            parts.push("Closing the window discards unfinished OpenCode answers or rejection reasons.".into());
-        }
-        match work.drafts {
-            0 => {}
-            1 => parts.push("An OpenCode chat tab holds an unsent draft. Closing the window discards it.".into()),
-            m => parts.push(format!("{m} OpenCode chat tabs hold unsent drafts. Closing the window discards them.")),
         }
         parts.extend(native_work.native_quit_warning(saved));
         if let Some(note) = handovers {
@@ -623,8 +580,6 @@ impl AppState {
                 let bell =
                     tab.attention.terminal(&mut tab.term.screen, r.output && rows, focused && shown == Some(tab.id));
                 pane.chat.output_rows(Instant::now(), r.output, rows, bell, &tab.term.screen);
-            } else if tab.opencode.is_some() && !tab.is_opencode_chat() && tab.term.screen.take_bell() {
-                tab.attention.signal(focused && shown == Some(tab.id));
             }
             w.strip |= r.ended;
             w.list |= r.ended;
@@ -690,20 +645,6 @@ impl AppState {
         let id = tab.id;
         let pane = tab.focused_pane();
         let term = tab.focused_term();
-        if matches!(
-            tab.opencode_lookup,
-            Some(
-                crate::resume_tabs::TerminalLookup::Retry
-                    | crate::resume_tabs::TerminalLookup::Confirm
-                    | crate::resume_tabs::TerminalLookup::Chat
-            )
-        ) && k.name == Some(KeyName::Enter)
-        {
-            if !k.repeat && k.mods == Default::default() {
-                self.retry_opencode_lookup(id);
-            }
-            return;
-        }
         let ended = term.ended.is_some();
         if ended && k.name == Some(KeyName::Enter) {
             if pane == crate::panes::MAIN {
@@ -782,9 +723,6 @@ impl AppState {
     }
 
     pub fn paste(&mut self) {
-        if self.oc_history.pending() {
-            return;
-        }
         if self.opencode_chat_paste(Instant::now()) {
             return;
         }

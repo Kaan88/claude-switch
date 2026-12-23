@@ -397,29 +397,6 @@ fn bug5_continue_in_folder_on_open_native_tab_stays_native() {
 }
 
 #[test]
-fn bug21_native_close_warning_and_strings_never_mention_opencode() {
-    let work = crate::tabs::OpenCodeWork {
-        native_tabs: 1,
-        opencode_tabs: 0,
-        unsent: 1,
-        answers: true,
-        drafts: 1,
-        ..Default::default()
-    };
-    let warning = work.close_warning();
-    assert!(
-        !warning.to_ascii_lowercase().contains("opencode"),
-        "native close warning must not mention OpenCode: {warning}"
-    );
-    assert!(warning.contains("native agent"));
-
-    // Mixed native + OpenCode tabs still work cleanly.
-    let mixed = crate::tabs::OpenCodeWork { native_tabs: 1, opencode_tabs: 1, drafts: 2, ..Default::default() };
-    let mixed_warn = mixed.close_warning();
-    assert!(mixed_warn.contains("unsent drafts"));
-}
-
-#[test]
 fn bug8_open_in_button_only_opens_menu_when_native_endpoints_exist() {
     use crate::compact_dialog::{CHATGPT, CODEX, DESKTOP, NATIVE, OPEN_IN};
     use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel};
@@ -4256,7 +4233,7 @@ fn r4_item5_unrelated_prompt_does_not_settle_handover_and_acceptance_survives_re
     let src_tab = st.open_native_session_sync(&project, src_id.into(), Some("model-a".into())).unwrap();
     st.set_native_goal(src_tab, "Ship review 4 cleanly");
     let src_session = st.sessions[st.by_id[src_id]].clone();
-    let saved_doc = crate::compact_open::keep(&roots, src_id, "## Goal\n\nShip review 4.", None).unwrap();
+    let saved_doc = crate::compact_open::keep_unopened(&roots, src_id, "## Goal\n\nShip review 4.", None).unwrap();
 
     let dst_tab = st
         .continue_in_native_target(
@@ -4882,10 +4859,8 @@ fn r6_point1_opening_placeholder_saves_only_one_native_row_across_all_three_save
     // Identity checks while still opening: native work, NOT OpenCode!
     {
         let tab = st.tabs.get(tab_id).unwrap();
-        let work = tab.opencode_work();
-        assert_eq!(work.native_tabs, 1, "opening native tab must count as native work");
-        assert_eq!(work.opencode_tabs, 0, "opening native tab must NOT count as OpenCode work");
-        assert!(!tab.owns_opencode_chat(id), "opening native tab must NOT claim OpenCode session ownership");
+        assert!(tab.native.is_some(), "an opening native tab is a native tab");
+        assert_eq!(tab.opencode_work().drafts, 1);
     }
 
     let check_single_native_row = |label: &str, json_text: &str, check_active: bool| {

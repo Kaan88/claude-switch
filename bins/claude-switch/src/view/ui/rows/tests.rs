@@ -1079,8 +1079,9 @@ fn compact_titles(items: Vec<Item>) -> Vec<String> {
 }
 #[test]
 fn compact_recorded_error_and_interrupt_remain_visible() {
-    let mut items = crate::opencode_chat::session::tests::recorded_error_items();
-    items.push(item(ItemKind::Notice { kind: NoticeKind::Interrupted, text: "Stopped".into() }));
+    let items = [(NoticeKind::ApiError, "Rate limit reached"), (NoticeKind::Interrupted, "Stopped")]
+        .map(|(kind, text)| item(ItemKind::Notice { kind, text: text.into() }))
+        .to_vec();
     let titles = compact_titles(items);
     for name in ["API error", "Interrupted"] {
         assert!(titles.iter().any(|s| s == name), "{titles:?}");
@@ -1101,15 +1102,4 @@ fn compact_counts_distinct_edits_and_live_commands() {
         ]),
         ["Edited mod.rs · Ran 1 command · Running 1 command"]
     );
-}
-
-#[test]
-fn compact_large_code_mode_edits_keep_distinct_paths() {
-    for (last, expected) in [("a.rs", "Edited a.rs"), ("b.rs", "Edited a.rs, b.rs")] {
-        let mut paths = vec!["a.rs"; 10];
-        paths.extend([last, last]);
-        let items = crate::opencode_chat::session::tests::projected_writes(&paths);
-        assert!(items.iter().any(|item| matches!(&item.kind,ItemKind::Tool{id,..} if id.ends_with(":more"))));
-        assert_eq!(compact_titles(items), [expected]);
-    }
 }

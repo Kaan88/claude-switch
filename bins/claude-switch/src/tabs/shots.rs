@@ -12,12 +12,12 @@ const VIOLET: Rgb = [172, 108, 229];
 fn samples() -> Tabs {
     let mut tabs = Tabs::default();
     for (label, color, working, waiting) in [
-        ("OpenCode · parser", None, true, false),
-        ("OpenCode · docs", None, false, false),
+        ("Native · parser", None, true, false),
+        ("Native · docs", None, false, false),
         ("Claude · Switch", Some(BLUE), true, false),
         ("Claude · Toolkit", Some(VIOLET), false, false),
         ("Claude · Review", Some(BLUE), false, true),
-        ("OpenCode · tests", None, true, true),
+        ("Native · tests", None, true, true),
     ] {
         tabs.open(
             NewTab {
@@ -31,9 +31,8 @@ fn samples() -> Tabs {
         let tab = tabs.shown_mut().unwrap();
         tab.attention.marked = waiting;
         if color.is_none() {
-            tab.opencode = Some(".".into());
-            let mut pane = crate::opencode_chat_tab::StubPane::new(Default::default(), None, true);
-            pane.running = working;
+            tab.native = Some(crate::opencode_chat_tab::stub::native("ses_shot"));
+            let pane = crate::opencode_chat_tab::stub::StubPane { running: working, ..Default::default() };
             tab.opencode_chat = Some(Box::new(pane));
         } else {
             tab.attention.working = working;
@@ -43,7 +42,7 @@ fn samples() -> Tabs {
     tabs
 }
 
-/// A turn, background work only and idle, for Claude and OpenCode. The Claude tab with background
+/// A turn, background work only and idle, for Claude and native tabs. The Claude tab with background
 /// work has a pane whose records hold a running shell (`goal::background_hold`).
 fn background_samples() -> Tabs {
     let mut tabs = Tabs::default();
@@ -54,9 +53,9 @@ fn background_samples() -> Tabs {
         ("Claude · turn", Some(BLUE), true, false),
         ("Claude · jobs", Some(BLUE), false, true),
         ("Claude · idle", Some(BLUE), false, false),
-        ("OpenCode · turn", None, true, false),
-        ("OpenCode · jobs", None, false, true),
-        ("OpenCode · idle", None, false, false),
+        ("Native · turn", None, true, false),
+        ("Native · jobs", None, false, true),
+        ("Native · idle", None, false, false),
     ] {
         tabs.open(
             NewTab {
@@ -69,10 +68,9 @@ fn background_samples() -> Tabs {
         );
         let tab = tabs.shown_mut().unwrap();
         if color.is_none() {
-            tab.opencode = Some(".".into());
-            let mut chat = crate::opencode_chat_tab::StubPane::new(Default::default(), None, true);
-            chat.running = turn;
-            chat.background = jobs;
+            tab.native = Some(crate::opencode_chat_tab::stub::native("ses_shot"));
+            let chat =
+                crate::opencode_chat_tab::stub::StubPane { running: turn, background: jobs, ..Default::default() };
             tab.opencode_chat = Some(Box::new(chat));
         } else {
             tab.attention.working = turn;
@@ -156,10 +154,9 @@ fn tab_activity_goal_clears_waiting_badge_at_every_width() {
     }
 }
 
-// Every frame of the star keeps its ink centred on the mark, and the idle
-// OpenCode ball covers exactly the working ball's pixels, at any scale and position.
+// Every frame of the star keeps its ink centred on the mark, at any scale and position.
 #[test]
-fn tab_activity_star_stays_centred_and_idle_ball_matches() {
+fn tab_activity_star_stays_centred() {
     use activity::{Mark, ink_centroid};
     let mut gfx = Gfx::new();
     for scale in [1., 1.25, 1.5, 1.75, 2.] {
@@ -183,8 +180,7 @@ fn tab_activity_star_stays_centred_and_idle_ball_matches() {
                     let mut p = Painter::new(&mut bmp, &mut gfx, scale);
                     p.fill(Rect::new(0., 0., 40., 40.), under);
                     mark.paint(&mut p, pal, activity::Phase::at(phase.unwrap_or(0.)));
-                    let area = p.dev_rect(mark.area());
-                    (bmp, area)
+                    bmp
                 };
                 let diff = |px: &[u8]| (0..3).map(|i| px[2 - i].abs_diff(under[i])).max().unwrap();
                 // A grey star: ClearType fringes of a coloured one weigh one side more.
@@ -192,7 +188,7 @@ fn tab_activity_star_stays_centred_and_idle_ball_matches() {
                     .flat_map(|k| [(Some(k as f32 / 30.), false), (Some(k as f32 / 30.), true)])
                     .chain([(None, false)])
                 {
-                    let (bmp, _) = draw(Icon::Claude([128; 3]), phase, background, under);
+                    let bmp = draw(Icon::Claude([128; 3]), phase, background, under);
                     let (cx, cy) = ink_centroid(&bmp, diff);
                     let at = format!("{phase:?} {background} {scale} {x} {cx} {cy}");
                     // Whole-pixel snapping leaves at most half a pixel by ink_centre's own
@@ -201,26 +197,6 @@ fn tab_activity_star_stays_centred_and_idle_ball_matches() {
                     // DirectWrite, 0.043 with Linux's renderer): the star is drawn identically.
                     assert!((cx - x * scale).abs() <= 0.56 && (cy - 20. * scale).abs() <= 0.56, "{at}");
                 }
-                // Which pixels the ball covers, and how bright it gets. The grey ball
-                // never matches magenta, and its green channel is its own light.
-                let mut ball = |phase: Option<f32>, background: bool| {
-                    let (bmp, area) = draw(Icon::OpenCode, phase, background, [255, 0, 255]);
-                    let px = bmp.pixels.as_chunks::<4>().0;
-                    let mask: Vec<bool> = px.iter().map(|px| px[..3] != [255, 0, 255]).collect();
-                    let brightest = px.iter().map(|px| px[1]).max().unwrap();
-                    (mask, brightest, area, bmp.width as usize)
-                };
-                let (idle, idle_max, area, w) = ball(None, false);
-                let (working, working_max, _, _) = ball(Some(0.), false);
-                let (jobs, jobs_max, _, _) = ball(Some(0.), true);
-                assert!(idle == working && jobs == working, "{scale} {x}");
-                assert!(idle_max < jobs_max && jobs_max < working_max, "{scale} {x}: background work lights it less");
-                assert!(idle.iter().any(|&m| m), "{scale} {x}");
-                for (i, _) in idle.iter().enumerate().filter(|(_, m)| **m) {
-                    let (i, j) = ((i % w) as i32, (i / w) as i32);
-                    assert!(i >= area.0 && j >= area.1 && i < area.2 && j < area.3, "{scale} {x}");
-                }
-                assert!(idle_max + 40 < working_max, "{scale} {x}: idle is unlit");
             }
         }
     }
@@ -250,10 +226,9 @@ fn tab_activity_mapping() {
     assert_eq!(Icon::of(WORKERS, None), Icon::Terminal);
     assert_eq!(Icon::of(SESSIONS, None), Icon::Sessions);
     let tab = &mut tabs.list[0];
-    assert_eq!(Icon::of(tab.id, Some(tab)), Icon::OpenCode);
+    assert_eq!(Icon::of(tab.id, Some(tab)), Icon::Native);
     assert!(tab.working(false));
     tab.opencode_chat = None;
-    tab.opencode_companion = Some("launch hint".into());
     assert!(!tab.working(false));
     tab.codex = true;
     assert_eq!(Icon::of(tab.id, Some(tab)), Icon::Terminal);
@@ -452,9 +427,7 @@ fn tab_activity_background_work_keeps_the_mark_turning_until_it_ends() {
     tabs.list[1].pane.as_mut().unwrap().set_background_shell("dev server", false);
     assert_eq!(tabs.list[1].busy(false), None);
     assert_eq!(tabs.list[1].busy(true), None);
-    let mut chat = crate::opencode_chat_tab::StubPane::new(Default::default(), None, true);
-    chat.background = false;
-    tabs.list[4].opencode_chat = Some(Box::new(chat));
+    tabs.list[4].opencode_chat = Some(Box::new(crate::opencode_chat_tab::stub::StubPane::default()));
     assert_eq!(tabs.list[4].busy(false), None);
     render(&mut tabs, &mut gfx, &DARK, 1180., 1., &mut anim);
     assert_eq!(tabs.activity.marks.len(), 2);
@@ -581,7 +554,8 @@ fn tab_activity_background_marks_alone_step_slower() {
     render(&mut tabs, &mut gfx, &DARK, 1180., 1., &mut anim);
     assert_eq!(tabs.activity.deadline(now, true), Some(now + Duration::from_millis(50)));
     tabs.activity.deadline(now, false);
-    for i in [0, 3] {
+    // A native tab's mark keeps its own pace, so only the Claude tab with background work stays.
+    for i in [0, 3, 4] {
         tabs.list[i].attention.working = false;
         tabs.list[i].opencode_chat = None;
     }
@@ -658,7 +632,7 @@ fn tab_activity_cpu() {
         now,
         Some(Over {
             key: Target::Tab(st.tabs.list[0].id),
-            text: "OpenCode · parser (working)".into(),
+            text: "Native · parser (working)".into(),
             anchor: Rect::new(130., 0., 150., 40.),
         }),
     );

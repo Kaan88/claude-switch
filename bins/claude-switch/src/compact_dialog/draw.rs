@@ -302,7 +302,6 @@ impl Compact {
             footer,
             &[
                 (if self.in_place { "Continue here" } else { "Open in CLI" }, true, OK),
-                ("In OpenCode", false, OPENCODE),
                 ("Cancel", false, CANCEL),
                 ("Back", false, BACK),
             ],
@@ -334,10 +333,10 @@ impl Compact {
     }
 
     /// Claude sources only: "Delete the original session afterwards" (Claude CLI only; native
-    /// agent, Desktop, OpenCode, Codex, and ChatGPT handovers keep the original).
+    /// agent, Desktop, Codex, and ChatGPT handovers keep the original).
     fn draw_delete_box(&self, d: &mut Draw<'_>, p: &mut Painter, row: Rect) {
         let full = format!(
-            "{} (Recycle Bin: Claude CLI only; native agent, Desktop, OpenCode, Codex, ChatGPT keep the original)  ·  Alt+D",
+            "{} (Recycle Bin: Claude CLI only; native agent, Desktop, Codex, ChatGPT keep the original)  ·  Alt+D",
             crate::delete::CHECKBOX
         );
         let short = format!("{} (Claude CLI only)  ·  Alt+D", crate::delete::CHECKBOX);

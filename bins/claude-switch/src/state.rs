@@ -165,7 +165,6 @@ pub enum Target {
     Pin(usize),
     ListMode(claude_switch_core::grouping::Mode),
     ListGrouping,
-    OpenCodeSessions,
     ThreadToggle(usize),
     Related(usize),
     ListFilter(Filter),
@@ -211,13 +210,9 @@ pub enum Target {
     /// A divider between panes of the tab shown, by its number.
     PaneDivider(usize),
     SessionToggle,
-    FlipOpenCode(u64),
     ChatMode(bool),
     Chat(crate::view::chat::Control),
     RestoreTabs,
-    RestoreOpenCode {
-        chat: bool,
-    },
     DismissTabs,
     /// Accept or dismiss the cold-cache handover offer bar shown in an idle tab.
     IdleHandoverAccept,
@@ -258,8 +253,7 @@ pub struct ViewGroup {
     pub name: String,
     /// The folder, lower case, as the key of its collapsed state.
     pub key: String,
-    /// View indices. Values below sessions.len() are Claude rows. Higher
-    /// indices address OpenCode history only. Use session_at or history_at.
+    /// Indices into the sessions.
     pub rows: Vec<usize>,
 }
 
@@ -451,19 +445,13 @@ pub struct AppState {
     pub(crate) native_worktrees: crate::native_chat_tab::worktree::Jobs,
     pub confirm_scroll: f32,
     pub compact: crate::compact_dialog::Cache,
-    pub opencode: crate::opencode_status::OpenCodeState,
     /// Last laid-out content area of an active OpenCode chat tab.
     pub opencode_chat_area: Rect,
-    /// True once the user confirmed the server-restart warning before `opencode --session`.
-    pub opencode_terminal_warned: bool,
-    /// Optional pane constructor for tests or custom embeddings (`opencode_chat_tab`).
-    pub(crate) opencode_pane_factory: Option<crate::opencode_chat_tab::PaneFactory>,
     pub menu: Option<(MenuKind, Menu<u32>)>,
     /// Tooltips for rows of the popup menu of this kind, by item id (disabled rows included).
     pub menu_tips: Option<(MenuKind, Vec<(u32, String)>)>,
     pub context_folder: Option<String>,
     pub palette: Option<Palette>,
-    pub oc_history: crate::list::opencode::History,
     pub palette_sessions: HashMap<u32, String>,
     pub keymap: Keymap,
     pub tip: Tooltip<Target>,
@@ -472,7 +460,7 @@ pub struct AppState {
     pub hover: Option<Target>,
     pub mouse_presses: Vec<(mdshared_ui::host::Button, crate::app::PressOwner)>,
     pub pressed: Option<Target>,
-    pub(crate) list_press: Option<crate::list::RowPress>,
+    pub(crate) list_press: Option<String>,
     /// A Chat press belongs to this tab and, on a card, to the painted revision and page.
     pub chat_press_subject: Option<(u64, Option<(u64, usize)>)>,
     pub mouse: (f32, f32),
@@ -687,15 +675,11 @@ impl AppState {
             native_worktrees: Default::default(),
             confirm_scroll: 0.0,
             compact: Default::default(),
-            opencode: Default::default(),
             opencode_chat_area: Rect::default(),
-            opencode_terminal_warned: false,
-            opencode_pane_factory: None,
             menu: None,
             menu_tips: None,
             context_folder: None,
             palette: None,
-            oc_history: Default::default(),
             palette_sessions: HashMap::new(),
             keymap: Keymap::new(crate::actions::COMMANDS),
             tip: Tooltip::new(),
@@ -850,7 +834,6 @@ impl AppState {
         if self.scan_job.is_some() {
             self.last_scan = Some(now);
             self.full_scan_ms = Some(claude_switch_core::usage::now_ms() as i64);
-            self.load_opencode_history();
         }
     }
 
@@ -925,7 +908,6 @@ impl AppState {
         if let Some(reader) = &mut self.details_reader {
             changed |= crate::keytrace::time("details_collect", || reader.collect());
         }
-        changed |= self.collect_opencode_history();
         changed |= self.take_conversation_search();
         changed |= self.take_related();
         changed |= self.take_folder_check();
@@ -997,9 +979,6 @@ impl AppState {
         self.reload_new_session();
         let keep = self.selected.clone();
         self.last_account = None;
-        if self.history_cursor().is_some() {
-            return;
-        }
         match keep {
             Some(id)
                 if self.by_id.contains_key(&id)
@@ -1043,9 +1022,6 @@ impl AppState {
     }
 
     pub fn select_first(&mut self) {
-        self.oc_history.selected = None;
-        // Automatic selection belongs to the transcript list. Only explicit
-        // pointer or keyboard navigation can select an OpenCode row.
         let first = self.sections.nav(None, mdshared_ui::rows::Nav::Home);
         match first.and_then(|e| {
             (e..self.sections.len())
@@ -1067,7 +1043,6 @@ impl AppState {
 
     /// Selects a session and starts reading its preview.
     pub fn select(&mut self, id: &str) {
-        self.oc_history.selected = None;
         if self.selected.as_deref() == Some(id) {
             return;
         }

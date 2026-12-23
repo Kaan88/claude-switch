@@ -86,8 +86,7 @@ impl AppState {
         let has_staged_undo = status.is_some_and(|s| s.revert.is_some());
         let has_pending_pictures = pane.is_some_and(|p| p.unsaved_pictures());
         let has_draft = pane.is_some_and(|p| p.has_clear_residual_draft(from_editor));
-        let has_unfinished_answers = tab.parked_answers.as_ref().is_some_and(|a| a.has_drafts())
-            || pane.and_then(|p| p.answers()).is_some_and(|a| a.has_drafts());
+        let has_unfinished_answers = pane.and_then(|p| p.answers()).is_some_and(|a| a.has_drafts());
         let draft_fingerprint = pane.map_or((0, 0, 0), |p| p.clear_draft_fingerprint());
         ClearSnapshot {
             work,

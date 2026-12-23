@@ -166,3 +166,7 @@ impl AppState {
         self.autosave_soon(now);
     }
 }
+
+#[cfg(test)]
+#[path = "resume_tabs_retired_tests.rs"]
+mod tests;

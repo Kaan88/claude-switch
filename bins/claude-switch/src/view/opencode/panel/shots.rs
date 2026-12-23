@@ -1,5 +1,5 @@
-//! Offscreen screenshots for OpenCode's side panel, Diff View overlay, and Magic Context Status
-//! Popup in both Light and Dark themes (2x scale). Run by hand:
+//! Offscreen screenshots of the side panel and the Diff View overlay in both Light and Dark themes
+//! (2x scale). Run by hand:
 //!
 //! ```text
 //! OC_PANELS_SHOTS=<dir> cargo test -p claude-switch --locked -- --ignored opencode_panels_shots
@@ -16,12 +16,9 @@ use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::theme::{DARK, LIGHT};
 
 use super::{Button, PanelEvent, PanelHit, Section, Side};
-use crate::opencode_chat::magic_context::{
-    DreamerProgress, RecompProgress, SidebarSnapshot, StatusDetail, TailHygiene, UnavailableReason, WindowGeometry,
-};
 use crate::opencode_chat::panels::{
-    ContextUsage, DiffLoadState, FileDiffItem, FileDiffStatus, MagicContextDetailState, MagicContextSidebarState,
-    McpLoadState, McpServer, McpStatus, PanelSnapshot, TodoItem, TodoStatus, TokenBreakdown,
+    ContextUsage, DiffLoadState, FileDiffItem, FileDiffStatus, McpLoadState, McpServer, McpStatus, PanelSnapshot,
+    TodoItem, TodoStatus, TokenBreakdown,
 };
 use crate::opencode_chat::types::{AgentInfo, Command, LinkState, ModelInfo, ModelRef, Port, RunState, Status, Update};
 use crate::view::opencode::OpenCodePane;
@@ -61,117 +58,6 @@ fn output_dir() -> PathBuf {
     std::env::temp_dir().join("claude-switch-opencode-panels-shots")
 }
 
-fn sample_sidebar_snapshot() -> SidebarSnapshot {
-    SidebarSnapshot {
-        usage_pct_tenths: 476,
-        native_usage_pct_tenths: None,
-        input_tokens: 95_200,
-        context_limit: 200_000,
-        execute_threshold_tenths: 650,
-        execute_threshold_clamped: false,
-        compaction_enabled: Some(true),
-        system_prompt_tokens: 12_400,
-        docs_tokens: 6_100,
-        compartment_tokens: 14_800,
-        fact_tokens: 2_300,
-        memory_tokens: 5_400,
-        profile_tokens: 1_200,
-        conversation_tokens: 28_500,
-        tool_call_tokens: 19_200,
-        tool_definition_tokens: 5_300,
-        compartment_count: 3,
-        archived_compartment_count: 0,
-        memory_count: 18,
-        memory_block_count: 6,
-        pending_ops_count: 2,
-        historian_running: false,
-        compartment_in_progress: false,
-        session_note_count: 4,
-        ready_smart_note_count: 1,
-        total_input_tokens: Some(420_000),
-        tail_hygiene: Some(TailHygiene {
-            u_tokens: 9_400,
-            t_tokens: 38_000,
-            severity_bps: 2470,
-            evaluable: true,
-            reclaimable_tool_outputs: Some(3),
-        }),
-        recomp_progress: Some(RecompProgress {
-            kind: "recomp".into(),
-            phase: "recomp".into(),
-            processed_messages: 14,
-            total_messages: 20,
-            pass_count: 1,
-            compartments_created: 3,
-            message: None,
-            note: Some("Summarizing turn 14…".into()),
-        }),
-        dreamer_progress: Some(DreamerProgress { task: "consolidate".into(), processed: 4, total: 10 }),
-        dreamer_backlog: Vec::new(),
-        last_dreamer_run_at: None,
-        last_transform_error: None,
-        project_binding_warning: None,
-        fork_history_gap: false,
-        host_limitations: Vec::new(),
-    }
-}
-
-fn sample_status_detail() -> StatusDetail {
-    let sidebar = sample_sidebar_snapshot();
-    StatusDetail {
-        plugin_version: Some("0.49.143".into()),
-        sidebar,
-        active_tags: 31,
-        dropped_tags: 53,
-        total_tags: 84,
-        tag_counts_authoritative: true,
-        active_bytes: 184_320,
-        last_nudge_tokens: 48_000,
-        protected_tag_count: 5,
-        is_subagent: false,
-        pending_ops: Vec::new(),
-        window_geometry: Some(WindowGeometry {
-            usable_soft: 180_000,
-            usable_hard: 192_000,
-            geometry: "shared_upfront".into(),
-            window: 200_000,
-            reserve: 20_000,
-            reserve_source: "output_catalog".into(),
-            window_source: "catalog".into(),
-        }),
-        cache_ttl: "5m".into(),
-        cache_ttl_source: Some("config".into()),
-        cache_ttl_model_key: Some("anthropic/claude-sonnet-4".into()),
-        cache_ttl_ms: Some(300_000),
-        cache_remaining_ms: 192_000,
-        cache_expired: false,
-        cache_never_expires: false,
-        last_response_time: 1_797_373_800_000,
-        history_block_tokens: 14_800,
-        compression_budget: Some(50_000),
-        compression_usage: Some("29.6%".into()),
-        execute_threshold_mode: Some("percentage".into()),
-        execute_threshold_tokens: None,
-        compaction_marker: None,
-        active_profile: Some("balanced".into()),
-        config_generation: Some(4),
-        config_adopted_at: Some(1_797_370_000_000),
-        config_reload_failure: None,
-        dreamer_unsupported_tasks: Vec::new(),
-        dreamer_skipped: Vec::new(),
-        dreamer_failures: Vec::new(),
-        dreamer_tick_failure: None,
-        hidden_model_skips: Vec::new(),
-        hidden_variant_warnings: Vec::new(),
-        checkpoint_instructions: Some((2, 1_450)),
-        embedding: Some(("ready".into(), 142, 142)),
-        memory_histogram_total: Some(18),
-        memory_histogram_unclassified: Some(2),
-        warnings: vec!["Cache expires in ~3m if idle.".into()],
-        ignored_fields: Vec::new(),
-    }
-}
-
 fn sample_diff_files() -> Vec<FileDiffItem> {
     vec![
         FileDiffItem {
@@ -201,10 +87,10 @@ fn sample_diff_files() -> Vec<FileDiffItem> {
             more: false,
         },
         FileDiffItem {
-            file: "bins/claude-switch/src/opencode_chat/magic_context.rs".into(),
+            file: "bins/claude-switch/src/project_hash.rs".into(),
             patch: "\
 @@ -1,0 +1,6 @@
-+//! Standalone Magic Context plugin RPC adapter (loopback only).
++//! A folder's short name in file names.
 +pub fn project_hash(directory: &Path) -> String {
 +    sha256_prefix_16(&canonical_project_directory(directory))
 +}
@@ -232,7 +118,7 @@ fn sample_diff_files() -> Vec<FileDiffItem> {
     ]
 }
 
-fn sample_panels(magic_unavailable: bool) -> PanelSnapshot {
+fn sample_panels() -> PanelSnapshot {
     PanelSnapshot {
         shells: vec![],
         workers: vec![],
@@ -277,10 +163,7 @@ fn sample_panels(magic_unavailable: bool) -> PanelSnapshot {
         ]),
         todos: vec![
             TodoItem { content: "Compute context tokens & descendant cost".into(), status: TodoStatus::Completed },
-            TodoItem {
-                content: "Render Magic Context stacked bar and status popup".into(),
-                status: TodoStatus::InProgress,
-            },
+            TodoItem { content: "Render the context section and its bar".into(), status: TodoStatus::InProgress },
             TodoItem {
                 content: "Wire latest-turn diff overlay with Switch patch colours".into(),
                 status: TodoStatus::Pending,
@@ -288,23 +171,10 @@ fn sample_panels(magic_unavailable: bool) -> PanelSnapshot {
             TodoItem { content: "Legacy LSP poll (unsupported in v2)".into(), status: TodoStatus::Cancelled },
         ],
         diff: DiffLoadState::Ready(sample_diff_files()),
-        magic_sidebar: if magic_unavailable {
-            MagicContextSidebarState::Unavailable(UnavailableReason::NotTracked { paused: true })
-        } else {
-            MagicContextSidebarState::Ready(Box::new(sample_sidebar_snapshot()))
-        },
-        magic_detail: if magic_unavailable {
-            MagicContextDetailState::Unavailable {
-                reason: UnavailableReason::NotTracked { paused: true },
-                server_version: Some("0.49.143".into()),
-            }
-        } else {
-            MagicContextDetailState::Ready(Box::new(sample_status_detail()))
-        },
     }
 }
 
-fn sample_pane(magic_unavailable: bool) -> OpenCodePane {
+fn sample_pane() -> OpenCodePane {
     let status = Status {
         link: LinkState::Ready { version: "2.5.1".into() },
         run: RunState::Idle,
@@ -323,7 +193,7 @@ fn sample_pane(magic_unavailable: bool) -> OpenCodePane {
             default_variant: None,
         }],
         loaded: true,
-        panels: sample_panels(magic_unavailable),
+        panels: sample_panels(),
         ..Status::default()
     };
     let items = vec![
@@ -332,7 +202,7 @@ fn sample_pane(magic_unavailable: bool) -> OpenCodePane {
             Item {
                 timestamp: Some("2026-12-16T04:20:00Z".into()),
                 kind: ItemKind::Prompt {
-                    text: "Add the OpenCode side panel with context usage, MCP status, to-dos, turn diffs, and Magic Context.".into(),
+                    text: "Add the OpenCode side panel with context usage, MCP status, to-dos, and turn diffs.".into(),
                     uuid: None,
                     pastes: Vec::new(),
                     pictures: Vec::new(),
@@ -346,7 +216,7 @@ fn sample_pane(magic_unavailable: bool) -> OpenCodePane {
             Item {
                 timestamp: Some("2026-12-16T04:20:15Z".into()),
                 kind: ItemKind::Assistant {
-                    markdown: "Done — the right-hand side rail now tracks context tokens and descendant cost, MCP server status, `todowrite` items, latest-turn changed files with an inline diff overlay, and Magic Context's stacked breakdown bar plus status detail popup.".into(),
+                    markdown: "Done — the right-hand side rail now tracks context tokens and descendant cost, MCP server status, `todowrite` items, latest-turn changed files with an inline diff overlay.".into(),
                     thought: false,
                 },
             },
@@ -365,19 +235,15 @@ fn chat_motion_panel_overlays_stop_working_frames() {
     let mut bmp = Bitmap::new(900, 640);
     let mut gfx = Gfx::new();
     let start = Instant::now();
-    for diff in [true, false] {
-        let mut pane = sample_pane(false);
+    {
+        let mut pane = sample_pane();
         pane.status.run = RunState::Running;
         let mut host = mdshared_ui::anim::Animator::new();
         for covered in [false, true] {
             let mut now = start;
             if covered {
                 now += std::time::Duration::from_millis(20);
-                if diff {
-                    pane.open_diff_overlay(0);
-                } else {
-                    pane.open_magic_popup();
-                }
+                pane.open_diff_overlay(0);
             }
             host.begin_frame(now);
             crate::view::ui::motion::chat_frame(&mut host, true, true, |motion| {
@@ -393,7 +259,7 @@ fn chat_motion_panel_overlays_stop_working_frames() {
 
 #[test]
 fn chat_motion_usage_popup_pauses_working_without_taking_focus() {
-    let mut pane = sample_pane(false);
+    let mut pane = sample_pane();
     pane.status.run = RunState::Running;
     let mut bmp = Bitmap::new(900, 640);
     let mut gfx = Gfx::new();
@@ -428,12 +294,20 @@ fn render_size(pane: &mut OpenCodePane, dark: bool, width: f32, height: f32, sca
     bmp
 }
 
+/// More servers and subagents than the panel has room for, so both of its regions scroll.
 fn busy_panel() -> OpenCodePane {
     use crate::opencode_chat::panels::{Child, ChildState};
-    let mut pane = sample_pane(false);
+    let mut pane = sample_pane();
     pane.drain();
     pane.set_panel_open(true);
     pane.panel.side = Some(Side::Agents);
+    if let McpLoadState::Ready(servers) = &mut pane.status.panels.mcp {
+        servers.extend((0..16).map(|i| McpServer {
+            name: format!("server_{i}"),
+            title: None,
+            status: McpStatus::Connected,
+        }));
+    }
 
     pane.status.panels.children = Arc::new(
         (0..20)
@@ -507,7 +381,7 @@ fn sample_workers(dir: &Path) -> Vec<crate::opencode_chat::panels::WorkerRun> {
 }
 
 fn worker_pane() -> OpenCodePane {
-    let mut pane = sample_pane(false);
+    let mut pane = sample_pane();
     pane.drain();
     pane.set_panel_open(true);
     pane.status.panels.workers = sample_workers(Path::new(r"C:\Users\demo\.config\opencode\worker-bridge\state"));
@@ -560,9 +434,6 @@ fn opencode_worker_jobs_shots() {
         // Two frames: the first sets the working line, the second draws it.
         render_pane(&mut pane, dark);
         render_pane(&mut pane, dark).write_png(&dir.join(format!("opencode-worker-jobs-{theme}.png"))).unwrap();
-        // Without Magic Context, all three cards: running, done, not found.
-        pane.status.panels.magic_sidebar = MagicContextSidebarState::Hidden;
-        render_pane(&mut pane, dark).write_png(&dir.join(format!("opencode-worker-cards-{theme}.png"))).unwrap();
     }
     eprintln!("Wrote OpenCode worker job screenshots to: {}", dir.display());
 }
@@ -577,8 +448,6 @@ fn details_and_tabs_stay_above_scrolling_cards() {
     let fixed = |pane: &OpenCodePane| {
         [
             PanelHit::Fold(Section::Context),
-            PanelHit::Fold(Section::MagicContext),
-            PanelHit::MagicDetails,
             PanelHit::Fold(Section::Mcp),
             PanelHit::Tab(Side::Agents),
             PanelHit::CardsScroll,
@@ -593,7 +462,7 @@ fn details_and_tabs_stay_above_scrolling_cards() {
     render_at(&mut pane, true, 1120., 1.5);
     assert_eq!(fixed(&pane), before);
     let clipped = pane.panel.child_rect().unwrap();
-    assert_eq!(clipped.y, before[5]);
+    assert_eq!(clipped.y, before[3]);
     assert_eq!(clipped.h, first.h - 40.);
 }
 
@@ -731,9 +600,8 @@ fn full_panel_routes_wheels_and_clicks_to_visible_content() {
 }
 
 #[test]
-fn magic_arrival_and_resizing_keep_the_same_partial_card() {
+fn resizing_keeps_the_same_partial_card() {
     let mut pane = busy_panel();
-    let magic = std::mem::replace(&mut pane.status.panels.magic_sidebar, MagicContextSidebarState::Hidden);
     render_at(&mut pane, true, H, 1.);
     let card = pane.panel.child_rect().unwrap();
     pane.wheel(card.cx(), card.cy(), 0., -370., Instant::now());
@@ -744,8 +612,6 @@ fn magic_arrival_and_resizing_keep_the_same_partial_card() {
         assert_eq!(first.y, pane.panel.cards.viewport.y);
         assert_eq!(pane.panel.hit(first.cx(), first.cy()), Some(&PanelHit::Child("child_3".into())));
     };
-    check(&mut pane, H);
-    pane.status.panels.magic_sidebar = magic;
     check(&mut pane, H);
     assert_eq!(pane.panel.details.offset, 0.);
     check(&mut pane, 190.);
@@ -801,13 +667,10 @@ fn opencode_details_shots() {
     let dir = output_dir();
     std::fs::create_dir_all(&dir).unwrap();
     for (percent, scale) in [(100, 1.), (150, 1.5)] {
-        for (label, height) in [("full-820", H), ("tall", 1120.), ("short", 190.), ("tasks", H), ("no-magic", H)] {
+        for (label, height) in [("full-820", H), ("tall", 1120.), ("short", 190.), ("tasks", H)] {
             let mut pane = busy_panel();
             if label == "tasks" {
                 pane.panel.side = Some(Side::Tasks);
-            }
-            if label == "no-magic" {
-                pane.status.panels.magic_sidebar = MagicContextSidebarState::Hidden;
             }
             render_at(&mut pane, true, height, scale).write_png(&dir.join(format!("{label}-{percent}.png"))).unwrap();
         }
@@ -815,39 +678,27 @@ fn opencode_details_shots() {
 }
 
 #[test]
-#[ignore = "writes offscreen light/dark screenshots of OpenCode side panel, diff view, and Magic Context popup"]
+#[ignore = "writes offscreen light/dark screenshots of OpenCode side panel and diff view"]
 fn opencode_panels_shots() {
     let dir = output_dir();
     std::fs::create_dir_all(&dir).unwrap();
 
     for (theme, dark) in [("dark", true), ("light", false)] {
-        // 1. Full pane with side panel open (Context, Magic Context stacked bar, To-dos, Changed files, MCP).
-        let mut pane = sample_pane(false);
+        // 1. Full pane with side panel open (Context, To-dos, Changed files, MCP).
+        let mut pane = sample_pane();
         pane.set_panel_open(true);
         let bmp = render_pane(&mut pane, dark);
         bmp.write_png(&dir.join(format!("opencode-side-panel-{theme}.png"))).unwrap();
 
         // 2. Diff View overlay open from Changed files.
-        let mut diff_pane = sample_pane(false);
+        let mut diff_pane = sample_pane();
         diff_pane.set_panel_open(true);
         diff_pane.open_diff_overlay(0);
         let bmp = render_pane(&mut diff_pane, dark);
         bmp.write_png(&dir.join(format!("opencode-diff-overlay-{theme}.png"))).unwrap();
 
-        // 3. Magic Context Status Detail popup open.
-        let mut mc_pane = sample_pane(false);
-        mc_pane.set_panel_open(true);
-        mc_pane.open_magic_popup();
-        let bmp = render_pane(&mut mc_pane, dark);
-        bmp.write_png(&dir.join(format!("opencode-magic-context-popup-{theme}.png"))).unwrap();
-
-        // 4. Magic Context Unavailable state + collapsed panel toggle chip.
-        let mut unavail_pane = sample_pane(true);
-        unavail_pane.set_panel_open(true);
-        let bmp = render_pane(&mut unavail_pane, dark);
-        bmp.write_png(&dir.join(format!("opencode-magic-unavailable-{theme}.png"))).unwrap();
-
-        let mut collapsed_pane = sample_pane(false);
+        // 3. Collapsed panel toggle chip.
+        let mut collapsed_pane = sample_pane();
         collapsed_pane.set_panel_open(false);
         let bmp = render_pane(&mut collapsed_pane, dark);
         bmp.write_png(&dir.join(format!("opencode-panel-collapsed-{theme}.png"))).unwrap();
@@ -862,7 +713,7 @@ fn opencode_compact_shots() {
     let dir = output_dir();
     std::fs::create_dir_all(&dir).unwrap();
     for scale in [1.0, 1.5] {
-        let mut pane = sample_pane(false);
+        let mut pane = sample_pane();
         pane.set_panel_open(true);
         let mut items = vec![];
         let mut add = |kind| {
@@ -1019,7 +870,6 @@ fn opencode_compact_shots() {
 fn mixed_panel(side: Side) -> OpenCodePane {
     use crate::opencode_chat::panels::{Child, ChildState, Shell};
     let mut pane = worker_pane();
-    pane.status.panels.magic_sidebar = MagicContextSidebarState::Hidden;
     pane.panel.side = Some(side);
     let at = 1_797_373_800_000;
     pane.status.panels.children = Arc::new(
@@ -1119,7 +969,7 @@ fn native_with_file_picker() -> (tempfile::TempDir, OpenCodePane) {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, "").unwrap();
     }
-    let mut pane = sample_pane(false);
+    let mut pane = sample_pane();
     pane.drain();
     pane.set_panel_open(false);
     pane.folder = root.path().to_owned();
@@ -1190,7 +1040,7 @@ fn native_btw_shots() {
     std::fs::create_dir_all(&dir).unwrap();
     for (theme, dark) in [("dark", true), ("light", false)] {
         for (size, width) in [("wide", W), ("narrow", 520.)] {
-            let mut pane = sample_pane(false);
+            let mut pane = sample_pane();
             pane.drain();
             pane.set_native();
             pane.set_panel_open(false);
@@ -1227,7 +1077,7 @@ fn closing_a_pane_cancels_the_side_job_and_replacing_it_preserves_the_answer() {
     use crate::opencode_chat::types::SideJob;
     use crate::opencode_chat_tab::ChatPane;
 
-    let mut old = sample_pane(false);
+    let mut old = sample_pane();
     let cancel = claude_switch_agent::SideCancel::default();
     let job = mdshared_app::job::Job::start(
         || {},
@@ -1241,7 +1091,7 @@ fn closing_a_pane_cancels_the_side_job_and_replacing_it_preserves_the_answer() {
     )
     .unwrap();
     old.side_question.start(SideJob::new(job, cancel.clone()));
-    let mut replacement = sample_pane(false);
+    let mut replacement = sample_pane();
     replacement.restore_side_question(old.take_side_question().unwrap());
     drop(old);
     assert!(!cancel.is_cancelled());
@@ -1300,7 +1150,7 @@ fn a_side_question_leaves_the_composer_outbox_empty() {
     }
 
     let asked = Arc::new(Mutex::new(Vec::new()));
-    let mut pane = sample_pane(false);
+    let mut pane = sample_pane();
     pane.drain();
     pane.port = Box::new(BtwPort(asked.clone()));
     pane.set_native();
@@ -1320,7 +1170,7 @@ fn a_side_question_leaves_the_composer_outbox_empty() {
 }
 
 fn selected_diff(wide: f32, dark: bool) -> OpenCodePane {
-    let mut pane = sample_pane(false);
+    let mut pane = sample_pane();
     pane.drain();
     pane.set_native();
     pane.panel.diff_overlay.open(0);
@@ -1380,7 +1230,7 @@ fn native_diff_comment_shots() {
 }
 
 fn fork_prompt_menu(dark: bool, width: f32) -> OpenCodePane {
-    let mut pane = sample_pane(false);
+    let mut pane = sample_pane();
     pane.drain();
     pane.set_native();
     pane.set_panel_open(false);

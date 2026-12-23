@@ -212,7 +212,6 @@ impl AppState {
         }
         let no_query = crate::list::search::is_blank(self.search.text());
         if self.conversation_search.on && (self.filter != Filter::Archived || !no_query) {
-            self.oc_history.selected = None;
             self.project_conversation_search();
             return;
         }
@@ -226,9 +225,6 @@ impl AppState {
             self.row_locations.extend(g.rows.iter().enumerate().map(|(r, &i)| (i, (k, r))));
         }
         self.groups = groups;
-        if self.history_cursor().is_none() {
-            self.oc_history.selected = None;
-        }
         self.sections.scroll = self.sections.clamp_scroll(scroll);
     }
 
