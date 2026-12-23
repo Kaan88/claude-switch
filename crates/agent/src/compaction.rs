@@ -369,8 +369,11 @@ fn local(before: &[Message], cut: usize, budget: usize, recall: bool, replay: us
         }
         cap
     };
-    // Notices of background work have a small allowance of their own: the user's words lose nothing to them.
-    let (words_cap, notices_cap) = (share(budget, false), share(budget / 4, true));
+    // Notices of background work take nothing from the user's words: they get what those leave free, and
+    // never less than a quarter.
+    let words_cap = share(budget, false);
+    let taken: usize = words.iter().filter(|(i, _)| !notice(*i)).map(|(_, s)| s.len().min(words_cap)).sum();
+    let notices_cap = share((budget / 4).max(budget.saturating_sub(taken)), true);
     for (i, text) in words {
         let index = i + 1;
         let (from, whose, cap) =
@@ -517,9 +520,27 @@ mod tests {
             assert!(extra.contains(&format!("Background work {}: {}\n", i * 2, told(i))), "{i}");
         }
         assert!(!extra.contains("shortened"));
-        // They stay within their own allowance, also where no words of the user need the rest.
-        let extra = local(&before[1..], before.len() - 1, 1600, false, 0, &Redactor::default());
+        // They stay within the whole allowance, also where no words of the user need any of it.
+        let extra = local(&before[1..], before.len() - 1, 800, false, 0, &Redactor::default());
         assert_eq!(extra.matches("Notice text shortened").count(), 7);
+    }
+
+    #[test]
+    fn a_long_notice_gets_what_the_users_words_leave_free() {
+        let ended: Vec<_> = (1..=3)
+            .map(|i| {
+                format!("The background command bash_{i} ({}) finished with exit code {i}.", "make step; ".repeat(195))
+            })
+            .collect();
+        let told = format!("<task-notification>\n{}\n</task-notification>\n\nGo on with the job.", ended.join("\n"));
+        assert!((6_000..7_000).contains(&told.len()), "{}", told.len());
+        let mut notice = Message::user().with_text(&told);
+        crate::news::mark_told(&mut notice, &["bash_1", "bash_2", "bash_3"].map(String::from));
+        let before = [Message::user().with_text("Build it."), notice, Message::assistant().with_text("seen")];
+        let extra = local(&before, before.len(), 16_000, false, 0, &Redactor::default());
+        assert!(extra.contains("User message 1: Build it.\n"));
+        assert!(extra.contains(&format!("Background work 2: {told}\n")));
+        assert!(!extra.contains("shortened"));
     }
 
     #[test]
