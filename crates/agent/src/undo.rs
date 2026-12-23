@@ -595,6 +595,25 @@ impl Undo {
         self.save_owed(&mut self.state.lock().unwrap())
     }
 
+    /// The same for a chat that closes. It does not wait long for a file that a stopped turn still
+    /// reads, perhaps on a drive that does not answer: no save is owed then, since the prompt that
+    /// started the turn made the undo final.
+    pub(crate) fn save_at_close(&self) {
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        loop {
+            match self.state.try_lock() {
+                Ok(mut state) => {
+                    let _ = self.save_owed(&mut state);
+                    return;
+                }
+                Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => return,
+            }
+        }
+    }
+
     /// Why the end of the staged undo is not saved, if it is not.
     pub(crate) fn unsaved(&self) -> Option<String> {
         self.state.lock().unwrap().owed.as_ref().map(|owed| owed.why.clone())
@@ -1403,6 +1422,25 @@ mod tests {
             }
             assert_eq!(read(&b.join("f.txt")).as_deref(), Some(same), "redo: {redo}");
         }
+    }
+
+    /// A turn may still read a file on a drive that does not answer when its chat closes.
+    #[test]
+    fn a_closing_chat_does_not_wait_for_a_file_that_is_still_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let undo = Undo::open(dir.path().join("undo"));
+        let read = undo.state.lock().unwrap();
+        std::thread::scope(|scope| {
+            let (done, closed) = std::sync::mpsc::channel();
+            let undo = &undo;
+            scope.spawn(move || {
+                undo.save_at_close();
+                done.send(()).unwrap();
+            });
+            let closed = closed.recv_timeout(std::time::Duration::from_secs(10));
+            drop(read);
+            closed.expect("the close waited for the file");
+        });
     }
 
     #[test]

@@ -3256,7 +3256,7 @@ impl Inner {
         // Step 8: release the writer before a waiting reopen is woken.
         if let Some(file) = &self.file {
             if file.writer_status().is_ok() {
-                let _ = self.undo.save_again();
+                self.undo.save_at_close();
             }
             file.close_writer();
         }
