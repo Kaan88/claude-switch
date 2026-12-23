@@ -1113,7 +1113,8 @@ fn stop_ends_the_turn_and_a_queued_message_is_held() {
     meter.tokens.store(250_000, std::sync::atomic::Ordering::Relaxed);
     meter.compact.store(true, std::sync::atomic::Ordering::Relaxed);
     pane.send(1, "msg-1", "Take your time");
-    pane.drain();
+    // Stopped before it is in the conversation, the first message would come back too.
+    pane.until("the first message went in", |p| p.status.outgoing.is_empty());
     assert_eq!(pane.status.run, RunState::Running);
     pane.send(2, "msg-2", "And then this");
     pane.drain();
