@@ -2131,7 +2131,7 @@ fn read<R: Read + Seek>(
             continue;
         }
         if record["type"] == CHILD_TYPE {
-            children.extend(serde_json::from_value::<ChildRecord>(record["child"].take()).ok());
+            children.extend(<ChildRecord as serde::Deserialize>::deserialize(&record["child"]).ok());
             continue;
         }
         // The second form was written for a while before the first.
