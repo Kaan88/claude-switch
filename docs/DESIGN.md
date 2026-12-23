@@ -1989,8 +1989,8 @@ lower the configured cap either.
 Without a configured window Switch uses 400K for models with a native 1M window (Fable, Sonnet 5+,
 Haiku 5.5+, Opus 4.7+), Claude Code's own default since 2.1.334; 1M for those with
 `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` set and for `[1m]` models; 200K otherwise or with
-`CLAUDE_CODE_DISABLE_1M_CONTEXT`. A context already past the window raises it, so a long chat is due
-rather than left until 1M. Claude Code compacts about 33K before the end of the window (its docs:
+`CLAUDE_CODE_DISABLE_1M_CONTEXT`. A context already past the window raises only the scale shown, never the
+point or the hard limit, so a turn that runs on does not push them ahead of itself. Claude Code compacts about 33K before the end of the window (its docs:
 near 367K of 400K and 967K of 1M); the point is that, or 95 % of the window where that is less, so
 that the next turn cannot overflow while compaction is off. The percentage override only lowers it.
 A per-session `/autocompact` or `--autocompact` is not visible to Switch.
@@ -2124,7 +2124,11 @@ sections are paid for, and they are kept (`compact::Finished`, a `.summary` file
 folder, removed once the session is handed over, else after a week). Each try reads the transcript
 again and adds the rest anew: the prompts, files and tasks, what came in after the summary word for
 word (`compact::newest`; what a person, a report or the agent said is never cut, long tool results
-are), and before that as many recent messages as fit in 15,000 tokens and in one paste. So a chat
+are), and before that as many recent messages as fit in 15,000 tokens and in one paste; the first of
+those too long for it is shortened, and says so. In tool calls, tool results and the list of shell
+commands a value that looks like a credential is withheld and marked (`compact/withheld.rs`: by the
+name before it, a few known key prefixes, a private key's frame). A secret without such a sign, or
+one written in a message, is not found. So a chat
 that went on costs nothing: it is tried again ten seconds later, at the end of its turn, for as long
 as it is past its point. The tab's mark says why it waits, and `handover-starts.log` has a
 `not continued` line with the reason (the same one at most every ten minutes).
@@ -2138,13 +2142,17 @@ the point on and while the turn runs, and counts among them. At the hard limit t
 however much came in, and a turn that runs on is stopped although its note is already there. When
 the writer fails, the last summary goes with all that came in since; without one, and after three
 failures at the hard limit, the agent's own note goes over the same local facts. After a restart the
-kept summary, and the note it was made with when the chat is past its point, are read back.
+kept summary, and the note it was made with when the chat is past its point, are read back by the
+polling worker, both only if the transcript still begins as the summary read it (a digest of all of
+that, taken while it was read) and was not compacted since.
 
 There is one note per handover: the newest complete one, with later short ones that only say what
 changed under it (`rollover::add_note`); older notes are left out of the messages kept.
 
 An automatic in-place handover also goes on in a minimized window, and after two minutes under a
-dialog or menu left open: nobody has to be there for it. A finished summary whose tab closed or went
+dialog or menu left open: nobody has to be there for it. That holds for the one Read of its saved
+file too, with every check of that Read as before, and for a minimized window also for the request
+for the agent's note. A finished summary whose tab closed or went
 on to another session, whose program ended, whose identity did not settle or where another handover
 is continuing is saved and named, and that tab asks next time. So is one whose in-place start fails
 (the tab's identity recheck, marks that cannot be written). Automatic in-place handovers stay in memory until the slash gate is ready, so those
