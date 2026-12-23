@@ -480,6 +480,7 @@ impl AppState {
         use crate::keytrace::time;
         time("take_launch_profiles", || self.take_launch_profiles(cx.now()));
         time("restore", || self.restore_tabs_if_always(cx.now()));
+        time("tell_retired_tabs", || self.tell_retired_tabs());
         // A New session asked for during Claude Code's update check, once nothing is over the window.
         self.cc_after_event(cx.now());
         self.release_held_handovers(cx);
@@ -599,6 +600,7 @@ impl AppState {
                 time("handover_attention", || self.handover_attention(cx));
                 let changed = changed
                     | time("restore_tabs_if_always", || self.restore_tabs_if_always(cx.now()))
+                    | time("tell_retired_tabs", || self.tell_retired_tabs())
                     | time("wake_wanted", || self.wake_wanted(cx.now()));
                 let changed = changed | time("offer_unopened_handovers", || self.offer_unopened_handovers(cx.now()));
                 time("attention_tick", || self.attention_tick(cx));

@@ -52,6 +52,8 @@ mod pictures;
 pub(crate) mod process;
 #[path = "resume_tabs_restart.rs"]
 pub(crate) mod restart;
+#[path = "resume_tabs_retired.rs"]
+mod retired;
 #[path = "resume_tabs_side.rs"]
 mod side;
 pub use autosave::{Autosave, REREAD, TAKE_OVER};
@@ -508,6 +510,9 @@ pub struct Restore {
     kept: Vec<Entry>,
     /// Expired drafts and failed saved tabs. Only an explicit recovery request opens them.
     deferred: VecDeque<Entry>,
+    /// OpenCode tabs saved by an earlier version, kept until the user answers their notice.
+    retired: Vec<Entry>,
+    retired_told: bool,
     /// Exact orphan rows already handled while the main snapshot was unreadable.
     answered_unread: HashSet<String>,
     failures: Vec<String>,
@@ -2061,8 +2066,9 @@ impl AppState {
                     .restore
                     .without_paused(decode_with(text, &self.restore.pictures).into())
                     .into_iter()
-                    .filter(|row| row.offered == offer::UPDATE_RETRY)
+                    .filter(|row| row.offered == offer::UPDATE_RETRY || row.retired())
                     .collect();
+                let retry = self.restore.retire(retry);
                 self.restore.deferred = autosave::union(retry, std::mem::take(&mut self.restore.deferred)).into();
             }
             file.iter().flat_map(|file| side::orphans(file)).for_each(|(_, left)| left.remove());
@@ -2133,6 +2139,7 @@ impl AppState {
         }
         let pending = std::mem::take(&mut self.restore.pending);
         let pending = self.restore.without_paused(pending.into());
+        let pending = self.restore.retire(pending);
         self.restore.pending = offer::partition(pending, &mut self.restore.deferred).into();
     }
 
