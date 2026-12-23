@@ -420,6 +420,9 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
   A model picked while the tab opens is applied when the session is ready, including after
   **Try again**. The choice takes effect before a new tab sends its handover. A message already
   staged for sending finishes saving and sending before the model changes.
+  A message goes to the endpoint, model and effort chosen when you sent it. If another one is
+  chosen before it leaves, or the change is refused, it stays unsent in the tab and the tab says
+  so. **Send now** sends it to the model chosen by then.
   Approvals and questions from a reopened session appear first so you can answer them.
 - `/sessions` lists the folder's native sessions. They also show in the Sessions list and Ctrl+K.
 - `/undo` and `/redo` put back the files Write and Edit changed, from copies kept per turn.

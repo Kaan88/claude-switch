@@ -2798,6 +2798,69 @@ fn native_goal_review_uses_the_reviewers_price_once() {
     assert_eq!(cost, p.status.panels.context.total_cost_nanos);
 }
 
+fn pane_on_file(model: &FakeModel, dir: &std::path::Path) -> Pane {
+    let (tx, woke) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("k"), "sonnet");
+    config.cwd = dir.to_path_buf();
+    config.claude_home = None;
+    config.system_prompt = "Test.".into();
+    let session = Session::open_file("native-1", config, &dir.join("native-1.jsonl"), wake.clone()).unwrap();
+    let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    let port = NativePort::new(session, model_ref, Some(200_000), Default::default(), wake);
+    let mut pane =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    pane.drain();
+    pane
+}
+
+/// The tab closes when the reviewer has answered and before the pane looked: the cost is in the
+/// history, and a pane that starts then shows it once.
+#[test]
+fn a_reviews_cost_survives_a_close_before_the_pane_looks() {
+    let dir = tempfile_dir("review-cost-close");
+    let tokens = Tokens { input: 10_000, output: 1000, ..Default::default() };
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["met"], &[], tokens)]);
+    let pane = pane_on_file(&model, &dir);
+    let session = pane.port.inner.lock().unwrap().session.clone();
+    let mut reviewer = session.reviewer();
+    reviewer.model = "claude-sonnet-4-5".into();
+    session.begin_review().unwrap().unwrap().complete(&reviewer, "Review.", "{}").unwrap();
+    session.close();
+    drop((session, pane));
+    let mut pane = pane_on_file(&model, &dir);
+    let cost = pane.status.panels.context.total_cost_nanos;
+    assert!(cost > 0);
+    pane.drain();
+    assert_eq!(pane.status.panels.context.total_cost_nanos, cost);
+}
+
+/// A slow disk keeps the history in use while it takes a record. The window goes on meanwhile.
+#[test]
+fn a_quiet_pane_is_drained_while_the_history_is_in_use() {
+    let dir = tempfile_dir("drain-busy-history");
+    let model = FakeModel::start(vec![]);
+    let mut pane = pane_on_file(&model, &dir);
+    let session = pane.port.inner.lock().unwrap().session.clone();
+    let (held, is_held) = mpsc::channel();
+    let (release, gate) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let history = session.history_file().unwrap();
+        let _in_use = history.in_use_for_test();
+        held.send(()).unwrap();
+        let _ = gate.recv_timeout(Duration::from_secs(10));
+    });
+    is_held.recv().unwrap();
+    let from = Instant::now();
+    pane.drain();
+    let took = from.elapsed();
+    drop(release);
+    assert!(took < Duration::from_secs(5), "the drain waited for the history: {took:?}");
+}
+
 #[test]
 fn a_summary_cannot_land_after_the_last_call() {
     let model = FakeModel::start(vec![]);

@@ -125,6 +125,8 @@ enum Fault {
     StopBeforeListed,
     /// As `CloseBeforeListed`, and the command that was refused a place in the list runs on.
     Rule2UnlistedRunsOn,
+    /// Not a fault, the run must pass: every model change goes to B, whose key is refused.
+    RefusedSwitch,
 }
 
 impl Fault {
@@ -139,6 +141,9 @@ impl Fault {
         )
     }
 }
+
+/// What the key store says of a key that was saved for another address.
+const KEY_REFUSED: &str = "Enter the API key again for this address.";
 
 /// The file that makes `bg_shell_command` say that it is up and wait before it writes `started_`.
 const HOLD: &str = "hold";
@@ -1123,6 +1128,38 @@ fn count_bg_notices_in_session(session: &Session, marker: &str) -> usize {
     count
 }
 
+/// The key store may still give the record from before a save, on a busy computer. The key is then
+/// refused when the model changes, and the tab stays where it was, or with the first message after
+/// it. Either way what was sent for that endpoint stays held. It keeps that endpoint as the only
+/// one allowed (Rule 1).
+fn follow_refused_switch(
+    st: &mut AppState,
+    id: u64,
+    prompts: &mut [TrackedPrompt],
+    chosen_endpoint: &mut String,
+    chosen_url: &mut String,
+) {
+    let status = st.tabs.get(id).and_then(|t| t.opencode_chat.as_ref()).and_then(|p| p.attention_status());
+    let refused_change = st.info.as_ref().is_some_and(|info| info.title() == "The model was not changed");
+    let refused_message = status.as_ref().is_some_and(|s| s.notice.as_deref() == Some(KEY_REFUSED));
+    if !refused_change && !refused_message {
+        return;
+    }
+    for held in status.iter().flat_map(|s| &s.outgoing).filter(|o| o.state == SendState::Held) {
+        for p in prompts.iter_mut() {
+            if p.fate == PromptFate::Active && held.text.full.contains(&format!("[P:{}]", p.tag)) {
+                p.fate = PromptFate::HeldByRepick;
+            }
+        }
+    }
+    if refused_change {
+        st.info = None;
+        let on = st.native_lives[&id].endpoint.as_ref().unwrap();
+        chosen_endpoint.clone_from(&on.name);
+        chosen_url.clone_from(&on.base_url);
+    }
+}
+
 fn run_sequence_inner(
     pool: &WorkerPool,
     base_seed: u64,
@@ -1730,6 +1767,7 @@ fn run_sequence_inner(
                             prompt_counter += 1;
                             let ftag = format!("s{seq_idx}_{prompt_counter}");
                             let followup = format!("[P:{ftag}] [DUP_CALL:{ftag}]");
+                            follow_refused_switch(&mut st, id, &mut prompts, &mut chosen_endpoint, &mut chosen_url);
                             if try_stage_and_dispatch(&mut st, id, &followup) {
                                 let ep_changed = st
                                     .native_meter(id)
@@ -1851,7 +1889,12 @@ fn run_sequence_inner(
             }
             EventKind::ModelSwitch => {
                 let targets = [(&pool.a_name, "sonnet"), (&pool.b_name, "sonnet"), (&pool.c_name, "opus")];
-                let (ep_name, model_id) = targets[rng.range(0, targets.len())];
+                let mut target = targets[rng.range(0, targets.len())];
+                if fault == Some(Fault::RefusedSwitch) {
+                    target = targets[1];
+                    super::keys::NEXT_LOADER.set(Some(Box::new(|| Err(KEY_REFUSED.into()))));
+                }
+                let (ep_name, model_id) = target;
                 let target_url = url_for_name(ep_name, &b_url);
                 let switching_away = ep_name != &chosen_endpoint;
                 if switching_away && let Some(session) = st.native_session(id) {
@@ -2574,6 +2617,8 @@ fn run_sequence_inner(
             &trace,
         );
         check_step_invariants(&mut st, id, &prompts, &shells, &trace);
+        // After the last look at the tab: each look may carry the model change out.
+        follow_refused_switch(&mut st, id, &mut prompts, &mut chosen_endpoint, &mut chosen_url);
     }
 
     // === END-OF-SEQUENCE SETTLE & FINAL INVARIANT VERIFICATION ===
@@ -2650,6 +2695,8 @@ fn run_sequence_inner(
             }
         }
         check_step_invariants(&mut st, id, &prompts, &shells, &trace);
+        // After the last look at the tab: each look may carry the model change out.
+        follow_refused_switch(&mut st, id, &mut prompts, &mut chosen_endpoint, &mut chosen_url);
         let outgoing_at_rest = st
             .tabs
             .get(id)
@@ -3065,6 +3112,23 @@ fn a_command_stopped_before_it_is_listed_ends_and_owes_no_notice() {
     .enumerate()
     {
         run_sequence_inner(&pool, 0xFACE_0002, idx, Some(vec![start, event, EventKind::Send]), Some(fault));
+    }
+}
+
+/// A model change that is refused leaves the tab where it was. What was sent for the other model
+/// stays held, and what is sent afterwards goes to the endpoint the tab is on.
+#[test]
+fn a_refused_model_change_keeps_the_tabs_endpoint_and_holds_what_was_sent_for_the_other() {
+    use EventKind::{ModelSwitch, PermissionAsk, PermissionOrFormAnswer, Send};
+    let pool = WorkerPool::new(902);
+    let runs = [
+        vec![Send, ModelSwitch, Send, Send, Send],
+        vec![PermissionAsk, ModelSwitch, Send, PermissionOrFormAnswer, Send, Send],
+        vec![Send, ModelSwitch, ModelSwitch, Send, ModelSwitch, Send, Send],
+    ];
+    for (idx, events) in runs.into_iter().enumerate() {
+        run_sequence_inner(&pool, 0xFACE_0003, idx, Some(events), Some(Fault::RefusedSwitch));
+        super::keys::NEXT_LOADER.take();
     }
 }
 

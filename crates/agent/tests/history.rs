@@ -210,6 +210,68 @@ fn changing_models_transfers_the_file_writer() {
     assert!(!std::fs::read_to_string(&file).unwrap().contains("must stay closed"));
 }
 
+/// What a goal's reviewer cost is in the file once it answered, whoever has the file then: the
+/// session that asked, or the one that replaced it. A window shows it once.
+#[test]
+fn a_reviews_cost_is_recorded_once_when_the_reviewer_answers() {
+    const ID: &str = "claude-sonnet-4-5";
+    let review = || {
+        let tokens = Tokens { input: 10_000, output: 1000, ..Tokens::default() };
+        fake::anthropic_turn(&["met"], &[], tokens)
+    };
+    let config = |model: &FakeModel, id: &str| Config::new(Format::Anthropic, &model.url, Secret::new("k"), id);
+    let quiet = || -> claude_switch_agent::Wake { Arc::new(|| {}) };
+    // What a window shows that starts now.
+    let shown = |s: &Session| s.opening_cost().0 + s.take_review_cost_nanos();
+    let mut price = None;
+    for case in ["close", "replaced after", "replaced during", "replaced twice during", "failed change during"] {
+        let dir = Dir::new(&format!("review-cost-{}", case.replace(' ', "-")));
+        let file = dir.0.join("s.jsonl");
+        let (release, gate) = mpsc::channel();
+        let during = case.ends_with("during");
+        let reply = if during { fake::Reply::Gate(gate, Box::new(review())) } else { review() };
+        let model = FakeModel::start(vec![reply]);
+        let mut s = Session::open_file("sess-1", config(&model, ID), &file, quiet()).unwrap();
+        let permit = s.begin_review().unwrap().unwrap();
+        let reviewer = s.reviewer();
+        let asked = std::thread::spawn(move || permit.complete(&reviewer, "Review.", "{}").unwrap());
+        let change = |s: &Session, id: &str| s.reopen_file(config(&model, id), quiet(), None).unwrap();
+        if during {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while model.model_requests().is_empty() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if case == "failed change during" {
+                s.history_file().unwrap().fail_reopen_for_test(true);
+                assert!(s.reopen_file(config(&model, "sonnet"), quiet(), None).is_err());
+                s.history_file().unwrap().fail_reopen_for_test(false);
+            } else {
+                s = change(&s, "sonnet");
+            }
+            if case == "replaced twice during" {
+                s = change(&s, "opus");
+            }
+            release.send(()).unwrap();
+        }
+        asked.join().unwrap();
+        if case == "replaced after" {
+            s = change(&s, "sonnet");
+        }
+        let now = shown(&s);
+        assert!(now > 0, "{case}: nothing is shown");
+        assert_eq!(now, *price.get_or_insert(now), "{case}: shown once");
+        assert_eq!(s.take_review_cost_nanos(), 0, "{case}");
+        // Closed at once. Nothing but the session had to look at it.
+        s.close();
+        drop(s);
+        let s = Session::open_file("sess-1", config(&model, ID), &file, quiet()).unwrap();
+        assert_eq!(shown(&s), now, "{case}: after closing");
+        let records = std::fs::read_to_string(&file).unwrap().matches("\"native-cost\"").count();
+        assert_eq!(records, 1, "{case}");
+    }
+}
+
 #[test]
 fn switchs_transcript_reader_sees_prompts_answers_and_tool_cards() {
     let dir = Dir::new("reader");

@@ -1133,16 +1133,19 @@ impl Session {
                     crate::redact::Redactor::new(&config.api_key),
                     |history, conversation| {
                         history.set_catalogue(&catalogue);
-                        Self::with_store(
+                        let next = Arc::new(history);
+                        let session = Self::with_store(
                             id.clone(),
                             config,
                             conversation,
-                            Some(Arc::new(history)),
+                            Some(next.clone()),
                             wake,
                             key_loader.is_some(),
                             key_loader,
                             skip_live,
-                        )
+                        )?;
+                        file.replaced_by(next);
+                        Ok(session)
                     },
                 )
                 .map_err(|e| e.to_string())
@@ -1163,6 +1166,11 @@ impl Session {
     /// The reason this open session is read-only, if any.
     pub fn writer_status(&self) -> Result<(), String> {
         self.inner.file.as_ref().map_or(Ok(()), |file| file.writer_status().map_err(|e| e.to_string()))
+    }
+
+    /// Whether [`Self::writer_status`] has a reason, without waiting for a write under way.
+    pub fn is_read_only(&self) -> bool {
+        self.inner.file.as_ref().is_some_and(|file| file.is_read_only())
     }
 
     /// Preflight for a prompt the window still holds, before handing it to the agent.
@@ -2288,6 +2296,12 @@ impl Session {
     /// Cumulative cost persisted in this session's journal (for restoring on reopen).
     pub fn recorded_cost(&self) -> (u64, Option<bool>) {
         self.inner.file.as_ref().map_or((0, None), |f| f.recorded_cost(self.catalogue()))
+    }
+
+    /// [`Self::recorded_cost`] for a window that starts to show it: what [`Self::take_review_cost_nanos`]
+    /// gives after this is not in it.
+    pub fn opening_cost(&self) -> (u64, Option<bool>) {
+        self.inner.file.as_ref().map_or((0, None), |f| f.opening_cost(self.catalogue()))
     }
 
     /// Adds extra estimated cost (writer, goal reviewer, subagent, side question, suggestions) to

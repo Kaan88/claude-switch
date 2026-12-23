@@ -102,6 +102,10 @@ pub struct History {
     catalogue: Mutex<String>,
     cost: Mutex<RecordedCost>,
     costs: Mutex<CostQueue>,
+    /// Who has the writer since a model change ([`Self::replaced_by`]).
+    successor: std::sync::OnceLock<Arc<History>>,
+    /// Whether the writer is this instance's, to ask without waiting for a write under way.
+    writable: std::sync::atomic::AtomicBool,
     endpoint_name: Option<String>,
     endpoint_id: Option<String>,
     state: Mutex<State>,
@@ -125,6 +129,8 @@ const COST_TYPE: &str = "native-cost";
 #[derive(Default)]
 struct CostQueue {
     nanos: u64,
+    /// How much of `nanos` no window shows yet ([`RecordedCost::unshown`]).
+    unshown: u64,
     /// A worker writes it.
     writing: bool,
     /// Some could not be written.
@@ -134,11 +140,26 @@ struct CostQueue {
 #[derive(Default, Clone)]
 struct RecordedCost {
     nanos: u64,
+    /// Recorded without the window, which adds it to what it shows ([`History::take_unshown_cost`]).
+    unshown: u64,
     estimated: bool,
     /// True once any legacy assistant usage record has been seen (even if unpriced).
     had_legacy: bool,
     /// Assistant usage records written before `native_cost_tracked` was stored.
     legacy: Vec<(String, crate::Usage)>,
+}
+
+impl RecordedCost {
+    fn total(&self) -> (u64, Option<bool>) {
+        let estimated = if self.estimated {
+            Some(true)
+        } else if self.had_legacy {
+            Some(false)
+        } else {
+            None
+        };
+        (self.nanos, estimated)
+    }
 }
 
 struct State {
@@ -846,6 +867,12 @@ impl History {
         }
     }
 
+    /// The file is in use until the guard is dropped, as while a slow disk takes a record.
+    #[cfg(any(test, feature = "fake"))]
+    pub fn in_use_for_test(&self) -> impl Sized + '_ {
+        self.state.lock().unwrap()
+    }
+
     #[cfg(any(test, feature = "fake"))]
     pub fn fail_reopen_for_test(&self, fail: bool) {
         *self.broken.lock().unwrap() = fail.then(|| "reopen".into());
@@ -988,6 +1015,8 @@ impl History {
             catalogue: Mutex::new(String::new()),
             cost: Mutex::new(cost),
             costs: Default::default(),
+            successor: Default::default(),
+            writable: active.into(),
             endpoint_name: None,
             endpoint_id: None,
             state: Mutex::new(state),
@@ -1002,6 +1031,17 @@ impl History {
 
     pub(crate) fn writer_status(&self) -> io::Result<()> {
         self.state.lock().unwrap().writer.check()
+    }
+
+    /// Whether [`Self::writer_status`] is an error, as far as the last change of the writer says.
+    /// Never waits.
+    pub(crate) fn is_read_only(&self) -> bool {
+        !self.writable.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn closed(&self, state: &mut State) {
+        state.writer = Writer::Closed;
+        self.writable.store(false, std::sync::atomic::Ordering::Release);
     }
 
     pub fn has_submission(&self, id: &str) -> bool {
@@ -1068,7 +1108,12 @@ impl History {
         *old = history.state.into_inner().unwrap();
         *self.title.lock().unwrap() = history.title.into_inner().unwrap();
         *self.told.lock().unwrap() = history.told.into_inner().unwrap();
-        *self.cost.lock().unwrap() = history.cost.into_inner().unwrap();
+        {
+            let mut cost = self.cost.lock().unwrap();
+            let unshown = cost.unshown;
+            *cost = RecordedCost { unshown, ..history.cost.into_inner().unwrap() };
+        }
+        self.writable.store(true, std::sync::atomic::Ordering::Release);
         Ok(Some(conversation))
     }
 
@@ -1100,14 +1145,23 @@ impl History {
         self.redactor.held().also(&redactor);
         let history = history.keeping_out(self.redactor.clone()).with_endpoint(endpoint_name, endpoint_id);
         let new = replace(history, conversation)?;
-        old.writer = Writer::Closed;
+        self.closed(&mut old);
         Ok(new)
+    }
+
+    /// `next` took the writer over in [`Self::replace_writer`]. What this instance is told of a cost
+    /// after that goes to `next`.
+    pub(crate) fn replaced_by(&self, next: Arc<History>) {
+        let _ = self.successor.set(next);
     }
 
     pub(crate) fn close_writer(&self) {
         let mut state = self.state.lock().unwrap();
-        self.write_costs(&mut state);
-        state.writer = Writer::Closed;
+        // After a model change what is queued here goes on to the next writer by whoever queued it.
+        if self.successor.get().is_none() {
+            self.write_costs(&mut state);
+        }
+        self.closed(&mut state);
     }
 
     pub(crate) fn set_catalogue(&self, catalogue: &str) {
@@ -1130,7 +1184,7 @@ impl History {
         let history = self.clone();
         crate::runtime::get().spawn_blocking(move || {
             loop {
-                history.write_costs(&mut history.state.lock().unwrap());
+                history.settle_costs();
                 let mut costs = history.costs.lock().unwrap();
                 if costs.nanos == 0 {
                     costs.writing = false;
@@ -1145,17 +1199,58 @@ impl History {
         });
     }
 
+    /// Records a cost at once, on the caller's thread, that no window was told of: the one that
+    /// shows this session takes it ([`Self::take_unshown_cost`]).
+    pub(crate) fn charge(&self, nanos: u64) {
+        {
+            // Queued first: a close that has the file now writes it.
+            let mut costs = self.costs.lock().unwrap();
+            costs.nanos = costs.nanos.saturating_add(nanos);
+            costs.unshown = costs.unshown.saturating_add(nanos);
+        }
+        self.settle_costs();
+    }
+
+    /// Writes what is queued, here or where the writer went.
+    fn settle_costs(&self) {
+        let mut state = self.state.lock().unwrap();
+        if let (Writer::Closed, Some(next)) = (&state.writer, self.successor.get()) {
+            drop(state);
+            let (nanos, unshown) = self.take_queued();
+            {
+                let mut costs = next.costs.lock().unwrap();
+                costs.nanos = costs.nanos.saturating_add(nanos);
+                costs.unshown = costs.unshown.saturating_add(unshown);
+            }
+            return next.settle_costs();
+        }
+        self.write_costs(&mut state);
+    }
+
+    fn take_queued(&self) -> (u64, u64) {
+        let mut costs = self.costs.lock().unwrap();
+        (std::mem::take(&mut costs.nanos), std::mem::take(&mut costs.unshown))
+    }
+
+    /// What was recorded without the window and not taken yet.
+    pub(crate) fn take_unshown_cost(&self) -> u64 {
+        std::mem::take(&mut self.cost.lock().unwrap().unshown)
+    }
+
     fn write_costs(&self, state: &mut State) {
-        let nanos = std::mem::take(&mut self.costs.lock().unwrap().nanos);
+        let (nanos, unshown) = self.take_queued();
         if nanos == 0 {
             return;
         }
         let record = json!({"type": COST_TYPE, "nanos": nanos, "sessionId": self.session_id, "timestamp": now()});
-        if self.write(state, record, false).is_err() {
+        let written = self.write(state, record, false).is_ok();
+        // Under one lock with the total, so that a window that starts now has it once.
+        let mut cost = self.cost.lock().unwrap();
+        cost.unshown = cost.unshown.saturating_add(unshown);
+        if !written {
             self.costs.lock().unwrap().lost = true;
             return;
         }
-        let mut cost = self.cost.lock().unwrap();
         cost.nanos = cost.nanos.saturating_add(nanos);
         cost.estimated = true;
     }
@@ -1187,16 +1282,15 @@ impl History {
     /// materialized off the UI thread during session open).
     pub fn recorded_cost(&self, fallback_catalogue: &str) -> (u64, Option<bool>) {
         self.materialize_legacy_cost(fallback_catalogue);
-        let cost = self.cost.lock().unwrap();
-        let any_usage = cost.estimated || cost.had_legacy;
-        let estimated = if cost.estimated {
-            Some(true)
-        } else if any_usage {
-            Some(false)
-        } else {
-            None
-        };
-        (cost.nanos, estimated)
+        self.cost.lock().unwrap().total()
+    }
+
+    /// [`Self::recorded_cost`] for a window that starts to show it: all of it is shown then.
+    pub(crate) fn opening_cost(&self, fallback_catalogue: &str) -> (u64, Option<bool>) {
+        self.materialize_legacy_cost(fallback_catalogue);
+        let mut cost = self.cost.lock().unwrap();
+        cost.unshown = 0;
+        cost.total()
     }
 
     pub(crate) fn with_endpoint(mut self, name: Option<String>, id: Option<String>) -> Self {
@@ -2759,10 +2853,10 @@ mod admission_tests {
         history.close_writer();
         drop(history);
         let text = std::fs::read_to_string(&path).unwrap();
-        let line = text.lines().find(|l| l.contains("500")).unwrap();
-        let record: Value = serde_json::from_str(line).unwrap();
+        let record =
+            text.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).find(|r| r["nanos"] == 500).unwrap();
         let kind = record["type"].as_str().unwrap();
-        assert!(![OWN_TYPE, "user", "assistant"].contains(&kind), "{line}");
+        assert!(![OWN_TYPE, "user", "assistant"].contains(&kind), "{record}");
         let same = crate::Secret::new(kind);
         assert!(!crate::redact::Redactor::can_hide(&same), "a key equal to the type would blank it");
 
@@ -2803,7 +2897,13 @@ mod admission_tests {
         let third = History::open(&path, "ses_cost", &dir, "model-2", Default::default()).unwrap().0;
         assert_eq!(third.recorded_cost(""), (523, Some(true)));
 
-        // A closed writer takes no more: whoever asked is told.
+        // A closed writer takes no more: whoever asked is told. The worker of the cost before must be
+        // through, or it takes this one along and tells its own caller.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while second.costs.lock().unwrap().writing {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let (told, lost) = std::sync::mpsc::channel();
         second.queue_cost(9, move || told.send(()).unwrap());
         lost.recv_timeout(Duration::from_secs(20)).unwrap();

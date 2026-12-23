@@ -37,6 +37,7 @@ pub(crate) struct Calls {
     limit: u32,
     history: Option<Weak<History>>,
     reviewing: Arc<AtomicBool>,
+    /// Of a session kept in memory. One with a file has it there ([`History::charge`]).
     review_cost: Arc<Mutex<u64>>,
     pub(super) stopped: AtomicBool,
     #[cfg(any(test, feature = "fake"))]
@@ -169,8 +170,15 @@ impl Review {
         })?;
         let text = inner.redactor().text(&text).into_owned();
         if let Some(usd) = crate::probe::estimate_cost(own.catalogue(), &config.model, &usage) {
-            let mut pending = self.0.review_cost.lock().unwrap();
-            *pending = pending.saturating_add((usd * 1e9).round() as u64);
+            let nanos = (usd * 1e9).round() as u64;
+            // Here and not where a window looks: the tab may close before it does.
+            match &inner.file {
+                Some(file) => file.charge(nanos),
+                None => {
+                    let mut pending = self.0.review_cost.lock().unwrap();
+                    *pending = pending.saturating_add(nanos);
+                }
+            }
         }
         Ok(text)
     }
@@ -263,8 +271,12 @@ impl Session {
         Some(config)
     }
 
+    /// What reviews cost that no window shows yet. A session with a file has it recorded already.
     pub fn take_review_cost_nanos(&self) -> u64 {
-        std::mem::take(&mut *self.inner.calls.review_cost.lock().unwrap())
+        match &self.inner.file {
+            Some(file) => file.take_unshown_cost(),
+            None => std::mem::take(&mut *self.inner.calls.review_cost.lock().unwrap()),
+        }
     }
 
     pub fn budget_exhausted(&self) -> bool {

@@ -912,7 +912,7 @@ impl NativePort {
         }
         status.client_commands = Some(CLIENT_COMMANDS);
         status.panels.context.limit = context_window;
-        let (recorded_cost_nanos, recorded_estimated) = session.recorded_cost();
+        let (recorded_cost_nanos, recorded_estimated) = session.opening_cost();
         if recorded_cost_nanos > 0 || recorded_estimated.is_some() {
             status.panels.context.total_cost_nanos = recorded_cost_nanos;
             status.panels.context.root_cost_nanos = recorded_cost_nanos;
@@ -2861,7 +2861,7 @@ impl Inner {
             self.status_changed = true;
         }
         // Another action may have refreshed a reader after taking over the file.
-        let read_only = self.session.writer_status().is_err();
+        let read_only = self.session.is_read_only();
         if self.was_read_only && !read_only {
             self.drop_recorded();
         }
@@ -2885,7 +2885,6 @@ impl Inner {
             if context.estimated.is_none() {
                 context.estimated = Some(true);
             }
-            self.record_extra_cost(extra);
             self.status_changed = true;
         }
         let window_override = self.meter.window_override.lock().unwrap().take();
