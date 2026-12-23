@@ -215,6 +215,10 @@ pub fn read_long(roots: &crate::Roots, name: &str) -> io::Result<Option<String>>
         if whole.is_some() || std::time::Instant::now() >= until {
             return Ok(whole);
         }
+        #[cfg(test)]
+        if let Some(meanwhile) = tests::BEFORE_ANOTHER_LOOK.take() {
+            meanwhile();
+        }
         std::thread::sleep(std::time::Duration::from_millis(15));
     }
 }
@@ -579,6 +583,12 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
+    thread_local! {
+        /// What another process does before a long value is looked at again.
+        pub(super) static BEFORE_ANOTHER_LOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn a_key_is_saved_read_and_removed_in_a_file_only_its_owner_reads() {
@@ -774,6 +784,55 @@ mod tests {
         }
     }
 
+    /// Another process is half way through a save: its value is read whole once it is done, and
+    /// never a part of each.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_long_value_that_is_being_replaced_is_looked_at_again() {
+        let t = crate::util::testing::TempDir::new("native-long-half");
+        let roots = t.roots();
+        let keys = super::testing::Keys::new(&roots);
+        let name = keys.endpoint("long");
+        let (one, two) = ("1".repeat(4500), "2".repeat(4500));
+        keys.save_long("long", &one).unwrap();
+        let (n, g) = super::read_count(&roots, &name).unwrap();
+        assert_eq!(n, 3);
+        let plant = {
+            let (roots, name, two) = (roots.clone(), name.clone(), two.clone());
+            move |pieces: std::ops::Range<usize>| {
+                let _writing = super::writing(&roots);
+                for i in pieces {
+                    let part = &two[i * super::PIECE..two.len().min((i + 1) * super::PIECE)];
+                    super::entry::save(&roots, &super::piece(&name, g, i), part).unwrap();
+                }
+                super::entry::save(&roots, &super::count(&name), &format!("3@{}", g.unwrap())).unwrap();
+            }
+        };
+        let remove = |i: usize| {
+            let _writing = super::writing(&roots);
+            super::native::remove_entries(&roots, &[super::piece(&name, g, i)]).unwrap();
+        };
+        // A piece is missing for the moment.
+        remove(1);
+        BEFORE_ANOTHER_LOOK.set(Some(Box::new({
+            let plant = plant.clone();
+            move || plant(0..3)
+        })));
+        assert!(super::read_long(&roots, &name).unwrap().as_deref() == Some(two.as_str()));
+        // Or the first piece is the next value's already, which only Windows' dates tell.
+        #[cfg(windows)]
+        {
+            let _writing = super::writing(&roots);
+            super::entry::save(&roots, &super::piece(&name, g, 0), &one[..super::PIECE]).unwrap();
+            drop(_writing);
+            BEFORE_ANOTHER_LOOK.set(Some(Box::new(move || plant(0..3))));
+            assert!(super::read_long(&roots, &name).unwrap().as_deref() == Some(two.as_str()));
+        }
+        // It stays like that: there is no value, rather than half of one.
+        remove(2);
+        assert!(super::read_long(&roots, &name).unwrap().is_none());
+    }
+
     /// Two windows renew one ChatGPT sign-in, one after the other and both at once: each always
     /// reads one of the saved values whole, and soon the last one, also from the other process.
     /// (Its count alternates between two values, so the other's is one this process had itself.)
@@ -806,9 +865,11 @@ mod tests {
             let name = name.into_string().unwrap();
             println!("\nREADY");
             for ask in std::io::stdin().lines().map(Result::unwrap) {
-                if ask != "which" {
-                    super::save_long(&roots, &name, &sign_in(&ask)).unwrap();
+                if let Some(tag) = ask.strip_prefix("save and read ") {
+                    super::save_long(&roots, &name, &sign_in(tag)).unwrap();
                     whole_for_a_while(&roots, &name);
+                } else if let Some(tag) = ask.strip_prefix("save ") {
+                    super::save_long(&roots, &name, &sign_in(tag)).unwrap();
                 }
                 println!("\nHAS {}", whole(&roots, &name));
             }
@@ -838,7 +899,7 @@ mod tests {
             let (ours, theirs) = (format!("a{round}"), format!("b{round}"));
             keys.save_long("sign-in", &sign_in(&ours)).unwrap();
             assert_eq!(whole(&roots, &name), ours);
-            ask(&theirs);
+            ask(&format!("save {theirs}"));
             assert_eq!(has(), theirs);
             // Seen at once, not only when this process's own save is long past.
             let until = Instant::now() + Duration::from_millis(500);
@@ -847,7 +908,7 @@ mod tests {
             }
         }
         for round in 0..6 {
-            ask(&format!("d{round}"));
+            ask(&format!("save and read d{round}"));
             keys.save_long("sign-in", &sign_in(&format!("c{round}"))).unwrap();
             whole_for_a_while(&roots, &name);
             has();
