@@ -233,7 +233,8 @@ impl StagedOpKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StagedOp {
-    destination: Option<Box<claude_switch_core::config::Endpoint>>,
+    /// Where the message goes, fixed when it was sent.
+    destination: Option<Box<crate::opencode_chat::types::SendTarget>>,
     checkpoint_gen: Option<u64>,
     kind: StagedOpKind,
 }
@@ -750,6 +751,18 @@ impl OpenCodePane {
         }
     }
 
+    /// Whether what was staged for `bound` may still go there. A handover's first message was
+    /// written for the model the tab is on: it goes there before a pick on the same endpoint takes
+    /// effect, and never to a pick.
+    fn target_stands(&self, kind: &StagedOpKind, bound: Option<&crate::opencode_chat::types::SendTarget>) -> bool {
+        let (Some(bound), Some(picked)) = (bound, self.port.native_target(true)) else { return false };
+        if matches!(kind, StagedOpKind::Handover { .. }) {
+            return bound.endpoint.fits(&picked.endpoint)
+                && self.port.native_target(false).is_some_and(|on| bound.same(&on));
+        }
+        bound.same(&picked)
+    }
+
     /// Dispatches staged Send/TakeBack operations whose checkpoint generation `<= up_to_gen`.
     /// On `Port::send` refusal, restores a staged Send back into the composer and shows a notice.
     pub fn dispatch_staged_ops(&mut self, up_to_gen: u64) -> bool {
@@ -777,13 +790,10 @@ impl OpenCodePane {
                 StagedOpKind::Compact { .. } => {
                     Command::Compact { operation, id, raw: restore_draft.then(|| record.text.full.clone()) }
                 }
-                // Only dispatch on the endpoint chosen at submission. A later
-                // model pick cannot redirect an already checkpointed prompt.
-                _ if self.native
-                    && !op.destination.as_ref().is_some_and(|bound| {
-                        self.port.native_endpoint(true).is_some_and(|selected| bound.fits(&selected))
-                    }) =>
-                {
+                // Only dispatch to the endpoint, model and effort chosen at submission. A later
+                // pick cannot redirect an already checkpointed prompt.
+                ref kind if self.native && !self.target_stands(kind, op.destination.as_deref()) => {
+                    self.composer.set_notice(crate::native_chat::TARGET_CHANGED);
                     Command::Adopt { operation, unsent: vec![record.clone()] }
                 }
                 StagedOpKind::Handover { .. } => Command::Handover { operation, id, text: record.text.clone() },
@@ -2383,7 +2393,7 @@ impl OpenCodePane {
         // An automatic summary was verified for the writing endpoint. A
         // pending picker choice cannot claim it as a new user submission.
         let pending = !matches!(kind, StagedOpKind::Handover { separate: true, .. });
-        let destination = self.port.native_endpoint(pending).map(Box::new);
+        let destination = self.port.native_target(pending).map(Box::new);
         self.pending_ops.push(StagedOp { destination, checkpoint_gen: None, kind });
         if !self.defer_checkpoint {
             self.tag_staged_ops(0);

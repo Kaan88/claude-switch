@@ -1383,7 +1383,7 @@ fn native_pasted_text_cards_survive_sending_and_reopen() {
             }],
             ..Default::default()
         };
-        let meter = Arc::new(Meter::for_endpoint(&ep, std::slice::from_ref(&ep)));
+        let meter = Arc::new(Meter::for_endpoint(&ep, model_ref.clone(), std::slice::from_ref(&ep)));
         meter.prompt_suggestions.store(false, std::sync::atomic::Ordering::Relaxed);
         let port = NativePort::new(session, model_ref, Some(200_000), meter, wake);
         let mut pane = OpenCodePane::new(Box::new(port), scratch.to_path_buf(), String::new());

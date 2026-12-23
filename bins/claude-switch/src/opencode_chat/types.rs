@@ -1002,10 +1002,28 @@ impl Drop for SideJob {
     }
 }
 
+/// Where a message of a native tab goes. Fixed when the user sends it and compared once more right
+/// before it is delivered: a message whose target is no longer the tab's stays held.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SendTarget {
+    pub endpoint: claude_switch_core::config::Endpoint,
+    /// With its effort, as the variant.
+    pub model: ModelRef,
+}
+
+impl SendTarget {
+    /// The same service, model and effort. The endpoint's list of models may have changed.
+    pub fn same(&self, other: &SendTarget) -> bool {
+        self.endpoint.fits(&other.endpoint) && self.model == other.model
+    }
+}
+
 /// The window's end of a chat. Nothing here blocks; dropping it detaches the tab and leaves the
 /// session running in OpenCode.
 pub trait Port: Send {
-    fn native_endpoint(&self, _pending: bool) -> Option<claude_switch_core::config::Endpoint> {
+    /// Where a message sent now goes in a native tab: to the model picked and not changed to yet
+    /// (`pending`), else to the one the tab is on.
+    fn native_target(&self, _pending: bool) -> Option<SendTarget> {
         None
     }
 

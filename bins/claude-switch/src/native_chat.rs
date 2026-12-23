@@ -24,8 +24,8 @@ use crate::opencode_chat::panels::{
 use crate::opencode_chat::types::{
     Activity, Ask, AskDeadline, AskKey, Choice, Command, CommandInfo, Covers, Decision, Field, FieldKind, FormAsk,
     LinkState, ModelInfo, ModelRef, NativeScope, Outgoing, PermissionAsk, Port, PromptText, RevertBusy, RevertFile,
-    RevertInfo, RunState, SendState, SessionCheck, SessionCommand, SessionList, SessionSummary, SessionTarget, Status,
-    Step, StepKind, Unsent, Update,
+    RevertInfo, RunState, SendState, SendTarget, SessionCheck, SessionCommand, SessionList, SessionSummary,
+    SessionTarget, Status, Step, StepKind, Unsent, Update,
 };
 use claude_switch_agent::commands::CustomCommand;
 use claude_switch_agent::subagents::ChildState as SubState;
@@ -65,8 +65,7 @@ pub enum CompactionOutcome {
 /// leaves it held for the user.
 pub(crate) struct SwitchSend {
     id: String,
-    endpoint: claude_switch_core::config::Endpoint,
-    model: ModelRef,
+    target: SendTarget,
 }
 
 impl SwitchSend {
@@ -77,6 +76,12 @@ impl SwitchSend {
 
 pub const ENDPOINT_CHANGED: &str =
     "This tab's endpoint changed. Choose a model again or restore the endpoint in Settings.";
+
+/// Said when a message is kept because another model, effort or endpoint is chosen by now.
+pub const TARGET_CHANGED: &str =
+    "The model changed after you sent the message, so it was not sent. Choose Send now to send it to the new one.";
+
+const HANDOVER_HELD: &str = "The model is changing, so the handover was not sent. Choose Send now once it has changed.";
 
 const CHECKING_PICTURES: &str = "Checking whether this model can take pictures.";
 const PICTURES_UNKNOWN: &str =
@@ -144,7 +149,8 @@ pub struct Meter {
     pub switch: Mutex<Option<ModelRef>>,
     /// A removed or replaced pick holds submissions until an explicit new choice.
     pub(crate) selection_invalid: std::sync::atomic::AtomicBool,
-    opened: Option<claude_switch_core::config::Endpoint>,
+    /// What the session runs on, for as long as it is open.
+    opened: Option<SendTarget>,
     pub(crate) destinations: Mutex<Vec<claude_switch_core::config::Endpoint>>,
     pub(crate) switch_key: Mutex<Option<crate::native_chat_tab::SwitchKey>>,
     /// Only explicit submissions for the pending destination travel with it, bound to the
@@ -194,9 +200,11 @@ pub(crate) enum ReplaceKind {
 impl Meter {
     pub(crate) fn for_endpoint(
         opened: &claude_switch_core::config::Endpoint,
+        model: ModelRef,
         choices: &[claude_switch_core::config::Endpoint],
     ) -> Self {
-        Self { opened: Some(opened.clone()), destinations: Mutex::new(choices.to_vec()), ..Self::default() }
+        let opened = SendTarget { endpoint: opened.clone(), model };
+        Self { opened: Some(opened), destinations: Mutex::new(choices.to_vec()), ..Self::default() }
     }
 
     /// Transfers every piece of `self` to `next` on a live tab replacement.
@@ -297,17 +305,13 @@ impl Meter {
             session_only.lock().unwrap().clear();
         }
 
-        let allowed_sends = next.submission_endpoint(true);
         match kind {
             ReplaceKind::ModelSwitch { reviewer } => {
                 if let Some(mut g) = goal.lock().unwrap().take() {
                     g.switched(reviewer.map(|c| *c));
                     *next.goal.lock().unwrap() = Some(g);
                 }
-                *next.switch_sends.lock().unwrap() = std::mem::take(&mut *switch_sends.lock().unwrap())
-                    .into_iter()
-                    .filter(|sent| allowed_sends.as_ref().is_some_and(|ep| sent.endpoint.fits(ep)))
-                    .collect();
+                *next.switch_sends.lock().unwrap() = std::mem::take(&mut *switch_sends.lock().unwrap());
                 next.accepted_sends.lock().unwrap().append(&mut *accepted_sends.lock().unwrap());
                 next.title_waits.store(title_waits.swap(false, Ordering::AcqRel), Ordering::Release);
                 next.suggest_waits.store(suggest_waits.swap(false, Ordering::AcqRel), Ordering::Release);
@@ -325,10 +329,7 @@ impl Meter {
                     g.switched(None);
                     *next.goal.lock().unwrap() = Some(g);
                 }
-                *next.switch_sends.lock().unwrap() = std::mem::take(&mut *switch_sends.lock().unwrap())
-                    .into_iter()
-                    .filter(|sent| allowed_sends.as_ref().is_some_and(|ep| sent.endpoint.fits(ep)))
-                    .collect();
+                *next.switch_sends.lock().unwrap() = std::mem::take(&mut *switch_sends.lock().unwrap());
                 next.accepted_sends.lock().unwrap().append(&mut *accepted_sends.lock().unwrap());
                 next.title_waits.store(title_waits.swap(false, Ordering::AcqRel), Ordering::Release);
                 next.suggest_waits.store(suggest_waits.swap(false, Ordering::AcqRel), Ordering::Release);
@@ -386,20 +387,27 @@ impl Meter {
         }
     }
 
-    /// The endpoint a message sent now is for, with the model and effort picked there.
-    fn submission_target(&self, pending: bool) -> Option<(claude_switch_core::config::Endpoint, Option<ModelRef>)> {
-        let picked = self.switch.lock().unwrap().clone();
-        Some((self.submission_endpoint(pending)?, picked))
-    }
-
-    pub(crate) fn submission_endpoint(&self, pending: bool) -> Option<claude_switch_core::config::Endpoint> {
+    /// Where a message sent now goes ([`Port::native_target`]). `None` while no valid model is
+    /// chosen.
+    pub(crate) fn target(&self, pending: bool) -> Option<SendTarget> {
         if self.is_selection_invalid() {
             return None;
         }
-        if pending && let Some(choice) = self.switch.lock().unwrap().as_ref() {
-            return self.destinations.lock().unwrap().iter().find(|e| e.name == choice.provider).cloned();
+        if pending && let Some(model) = self.switch.lock().unwrap().clone() {
+            let endpoint = self.destinations.lock().unwrap().iter().find(|e| e.name == model.provider).cloned()?;
+            return Some(SendTarget { endpoint, model });
         }
         self.opened.clone()
+    }
+
+    /// Takes the messages out of `switch_sends` that were sent for another target than the tab's
+    /// now. They stay held; whether there were any.
+    fn drop_other_sends(&self) -> bool {
+        let now = self.target(true);
+        let mut sends = self.switch_sends.lock().unwrap();
+        let before = sends.len();
+        sends.retain(|sent| now.as_ref().is_some_and(|now| sent.target.same(now)));
+        sends.len() != before
     }
 
     pub(crate) fn session(&self) -> Option<Arc<Session>> {
@@ -970,8 +978,8 @@ impl NativePort {
 }
 
 impl Port for NativePort {
-    fn native_endpoint(&self, pending: bool) -> Option<claude_switch_core::config::Endpoint> {
-        self.inner.lock().unwrap().meter.submission_endpoint(pending)
+    fn native_target(&self, pending: bool) -> Option<SendTarget> {
+        self.inner.lock().unwrap().meter.target(pending)
     }
 
     fn update_native_models(&self, models: Vec<ModelLookupEntry>, note: Option<String>) {
@@ -1101,26 +1109,39 @@ impl Inner {
         })
     }
 
-    fn send_text(&mut self, id: String, text: PromptText, expected: Option<&RevertInfo>) -> bool {
-        use claude_switch_agent::session::ActionError;
+    /// Another endpoint, model or effort is picked and the tab is not on it yet, or the pick is
+    /// gone: a message sent now waits, and one sent before stays held.
+    fn changing_target(&self) -> bool {
+        self.session.is_selection_invalid() || self.meter.switch.lock().unwrap().is_some()
+    }
 
+    fn send_text(&mut self, id: String, text: PromptText, expected: Option<&RevertInfo>) -> bool {
         self.meter.limit.lock().unwrap().clear();
-        if self.changing_endpoint() {
+        if self.changing_target() {
             let generated = text.handover;
             self.set_outgoing(&id, text, SendState::Held);
-            if generated || self.session.is_selection_invalid() {
+            if self.session.is_selection_invalid() {
                 return true;
             }
-            if let Some((endpoint, picked)) = self.meter.submission_target(true)
-                && let Some(model) = picked.or_else(|| self.status.model.clone())
-            {
+            if generated {
+                self.notice(HANDOVER_HELD);
+                return true;
+            }
+            if let Some(target) = self.meter.target(true) {
                 let mut sends = self.meter.switch_sends.lock().unwrap();
-                if !sends.iter().any(|sent| sent.id == id) {
-                    sends.push(SwitchSend { id, endpoint, model });
-                }
+                sends.retain(|sent| sent.id != id);
+                sends.push(SwitchSend { id, target });
             }
             return true;
         }
+        self.deliver(id, text, expected)
+    }
+
+    /// Gives the message to the session, whose endpoint, model and effort never change. Only for a
+    /// message whose target was found to be this session's right before.
+    fn deliver(&mut self, id: String, text: PromptText, expected: Option<&RevertInfo>) -> bool {
+        use claude_switch_agent::session::ActionError;
+
         if !text.pictures.is_empty() {
             if self.waiting_for_pictures.iter().any(|(waiting, _)| waiting == &id) {
                 return true;
@@ -1253,7 +1274,8 @@ impl Inner {
         }
         // Delivered with the undo the user confirmed for it, checked again as any confirmed send.
         for (id, expected) in std::mem::take(&mut self.waiting_for_pictures) {
-            if self.changing_endpoint() {
+            if self.changing_target() {
+                self.notice(TARGET_CHANGED);
                 continue;
             }
             let Some(outgoing) = self.status.outgoing.iter().find(|o| o.id == id).cloned() else { continue };
@@ -1746,7 +1768,14 @@ impl Inner {
                 }
                 let mut text = text;
                 text.handover |= handover;
-                self.send_text(id, text, None);
+                // The pane found it bound to this session's model: a pick on the same endpoint
+                // waits until it is through.
+                if handover && !self.changing_endpoint() {
+                    self.meter.limit.lock().unwrap().clear();
+                    self.deliver(id, text, None);
+                } else {
+                    self.send_text(id, text, None);
+                }
             }
             Command::Resend { operation, id } => {
                 self.ack(operation);
@@ -1979,24 +2008,18 @@ impl Inner {
                 const WAIT: &str = "The model changes once this turn is over.";
                 let shown = self.status.model.as_ref() == Some(&m);
                 let rebinding = self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed);
-                let picked_endpoint =
-                    self.meter.destinations.lock().unwrap().iter().find(|e| e.name == m.provider).cloned();
-                let (queued, cancelled_switch) = {
+                let queued = {
                     let mut pending = self.meter.switch.lock().unwrap();
                     if pending.as_ref().is_some_and(|old| old.provider != m.provider) {
                         self.meter.switch_key.lock().unwrap().take();
                     }
-                    self.meter
-                        .switch_sends
-                        .lock()
-                        .unwrap()
-                        .retain(|s| s.model == m && picked_endpoint.as_ref().is_some_and(|ep| s.endpoint.fits(ep)));
+
                     if shown && (pending.is_some() || !rebinding) {
-                        let had_pending = pending.take().is_some();
-                        (false, had_pending)
+                        pending.take();
+                        false
                     } else {
                         *pending = Some(m);
-                        (true, false)
+                        true
                     }
                 };
                 if queued {
@@ -2013,9 +2036,7 @@ impl Inner {
                     }
                 } else {
                     self.meter.switch_key.lock().unwrap().take();
-                    if cancelled_switch {
-                        self.meter.switch_sends.lock().unwrap().clear();
-                    }
+
                     self.meter.selection_invalid.store(false, std::sync::atomic::Ordering::Release);
                     self.session.switching(false);
                     self.session.selection_invalid(false);
@@ -2023,6 +2044,9 @@ impl Inner {
                         self.status.notice = None;
                         self.status_changed = true;
                     }
+                }
+                if self.meter.drop_other_sends() {
+                    self.notice(TARGET_CHANGED);
                 }
             }
             Command::Earlier => {
@@ -2487,7 +2511,8 @@ impl Inner {
                 }
                 self.status_changed = true;
                 for id in std::mem::take(&mut self.send_after_stop) {
-                    if self.changing_endpoint() {
+                    if self.changing_target() {
+                        self.notice(TARGET_CHANGED);
                         break;
                     }
                     if self.status.outgoing.iter().any(|o| o.id == id && o.state == SendState::Held)
@@ -2774,6 +2799,9 @@ impl Inner {
                 }
             }
         }
+        if self.meter.drop_other_sends() {
+            self.notice(TARGET_CHANGED);
+        }
         // Only a successful writer transfer gives a new pane these IDs.
         // Wait while an undo is staged so a switch completion neither collides with
         // UndoRequired nor strands the held prompt if the user chooses Redo.
@@ -2784,7 +2812,7 @@ impl Inner {
             let endpoint_changed = self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed);
             let sends = std::mem::take(&mut *self.meter.switch_sends.lock().unwrap());
             for sent in sends {
-                if !endpoint_changed && self.meter.opened.as_ref().is_some_and(|opened| sent.endpoint.fits(opened)) {
+                if !endpoint_changed {
                     self.send_held(&sent.id);
                 }
             }

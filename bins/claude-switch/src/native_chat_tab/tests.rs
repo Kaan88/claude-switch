@@ -1423,8 +1423,8 @@ fn held_open_with(fake: FakeModel, fail_first: bool, handover: bool, restore: Op
 
     struct SharedPort(Arc<preparing::Preparing>);
     impl Port for SharedPort {
-        fn native_endpoint(&self, pending: bool) -> Option<Endpoint> {
-            self.0.native_endpoint(pending)
+        fn native_target(&self, pending: bool) -> Option<crate::opencode_chat::types::SendTarget> {
+            self.0.native_target(pending)
         }
 
         fn send(&self, command: Command) -> bool {
@@ -1478,7 +1478,8 @@ fn held_open_with(fake: FakeModel, fail_first: bool, handover: bool, restore: Op
     };
     let model = ModelRef { provider: native.endpoint.clone(), id: native.model.clone(), variant: None };
     let pick = ModelRef { id: "opus".into(), ..model.clone() };
-    let meter = Arc::new(crate::native_chat::Meter::for_endpoint(&endpoint, &st.config.native_agent.endpoints));
+    let meter =
+        Arc::new(crate::native_chat::Meter::for_endpoint(&endpoint, model.clone(), &st.config.native_agent.endpoints));
     let (release, hold) = mpsc::channel();
     let hold = Mutex::new(hold);
     let (wake, woken) = mpsc::channel();
@@ -1932,7 +1933,8 @@ fn a_model_picked_while_a_handover_tab_opens_takes_its_first_message_with_its_ow
         network: false,
     };
     let model = ModelRef { provider: a_name.clone(), id: "sonnet".into(), variant: None };
-    let meter = Arc::new(crate::native_chat::Meter::for_endpoint(&on_a, &st.config.native_agent.endpoints));
+    let meter =
+        Arc::new(crate::native_chat::Meter::for_endpoint(&on_a, model.clone(), &st.config.native_agent.endpoints));
     let (wake, woken) = std::sync::mpsc::channel();
     let wake: crate::native_chat::Wake = Arc::new(move || {
         let _ = wake.send(());
@@ -1973,8 +1975,8 @@ fn a_model_picked_while_a_handover_tab_opens_takes_its_first_message_with_its_ow
     );
     struct SharedPort(Arc<preparing::Preparing>);
     impl Port for SharedPort {
-        fn native_endpoint(&self, pending: bool) -> Option<Endpoint> {
-            self.0.native_endpoint(pending)
+        fn native_target(&self, pending: bool) -> Option<crate::opencode_chat::types::SendTarget> {
+            self.0.native_target(pending)
         }
 
         fn send(&self, command: Command) -> bool {

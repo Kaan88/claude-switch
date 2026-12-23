@@ -38,8 +38,9 @@ impl TestPort {
 }
 
 impl Port for TestPort {
-    fn native_endpoint(&self, _pending: bool) -> Option<claude_switch_core::config::Endpoint> {
-        Some(Default::default())
+    fn native_target(&self, _pending: bool) -> Option<crate::opencode_chat::types::SendTarget> {
+        let model = crate::opencode_chat::types::ModelRef { provider: String::new(), id: "m".into(), variant: None };
+        Some(crate::opencode_chat::types::SendTarget { endpoint: Default::default(), model })
     }
 
     fn send(&self, command: Command) -> bool {

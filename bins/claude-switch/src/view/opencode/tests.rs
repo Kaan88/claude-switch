@@ -77,8 +77,10 @@ impl Port for FakePort {
         self.inner.lock().unwrap().updates.drain(..).collect()
     }
 
-    fn native_endpoint(&self, _pending: bool) -> Option<claude_switch_core::config::Endpoint> {
-        self.inner.lock().unwrap().endpoint.clone()
+    fn native_target(&self, _pending: bool) -> Option<crate::opencode_chat::types::SendTarget> {
+        let endpoint = self.inner.lock().unwrap().endpoint.clone()?;
+        let model = ModelRef { provider: endpoint.name.clone(), id: "m".into(), variant: None };
+        Some(crate::opencode_chat::types::SendTarget { endpoint, model })
     }
 }
 

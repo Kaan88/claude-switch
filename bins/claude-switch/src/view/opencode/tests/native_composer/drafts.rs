@@ -157,7 +157,9 @@ fn a_file_dropped_before_up_reaches_the_draft_that_was_set_aside() {
 /// drop it. However the old prompt is left, both drafts are still there.
 #[test]
 fn redo_while_an_old_prompt_is_shown_does_not_lose_the_newer_draft() {
-    for (redo_by_menu, leave) in [(false, "escape"), (true, "escape"), (false, "down"), (false, "undo"), (false, "back")] {
+    for (redo_by_menu, leave) in
+        [(false, "escape"), (true, "escape"), (false, "down"), (false, "undo"), (false, "back")]
+    {
         let (mut pane, port) = first_draft_set_aside();
         pane.text("draft two ", Instant::now());
         let _ = pane.paste(LINES, None, Instant::now());
@@ -513,7 +515,11 @@ fn drafts_run(seed: u64, dir: &std::path::Path) {
         let what = format!("seed {seed}, step {step}, operations {trace:?}");
         assert_eq!(found(&names, pane.composer.in_the_box()), model.shown(), "the box: {what}");
         let (hidden, others) = pane.composer.set_aside();
-        assert_eq!(hidden.map(|d| found(&names, d)), model.old.as_ref().map(|_| model.draft.shown()), "behind the old prompt: {what}");
+        assert_eq!(
+            hidden.map(|d| found(&names, d)),
+            model.old.as_ref().map(|_| model.draft.shown()),
+            "behind the old prompt: {what}"
+        );
         let (mut others, mut wanted): (Vec<_>, Vec<_>) = (
             others.into_iter().map(|d| found(&names, d)).collect(),
             model.before.iter().chain(&model.after).map(model::Draft::shown).collect(),
@@ -527,7 +533,8 @@ fn drafts_run(seed: u64, dir: &std::path::Path) {
     settle(&mut pane);
     let saved = ChatPane::draft(&pane).map(|d| d.prompt.full).unwrap_or_default();
     assert!(model.draft.shown().iter().all(|n| n.starts_with('p') || saved.contains(n.as_str())), "seed {seed}");
-    let mut wanted: Vec<Names> = model.before.iter().chain(&model.after).chain([&model.draft]).map(|d| d.shown()).collect();
+    let mut wanted: Vec<Names> =
+        model.before.iter().chain(&model.after).chain([&model.draft]).map(|d| d.shown()).collect();
     let mut see = |pane: &OpenCodePane| {
         let now = found(&names, pane.composer.in_the_box());
         wanted.retain(|w| *w != now);

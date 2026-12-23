@@ -1059,7 +1059,6 @@ impl AppState {
             if let Err(why) = self.switch_native_model(id, m) {
                 if let Some(live) = self.native_lives.get(&id) {
                     live.meter.switch_key.lock().unwrap().take();
-                    live.meter.switch_sends.lock().unwrap().clear();
                 }
                 if let Some(session) = self.native_session(id) {
                     session.switching(false);
@@ -1370,7 +1369,6 @@ impl AppState {
             let mut switch = live.meter.switch.lock().unwrap();
             *switch = None;
             live.meter.switch_key.lock().unwrap().take();
-            live.meter.switch_sends.lock().unwrap().clear();
             live.meter.session()
         };
         if let Some(session) = session {
@@ -3155,7 +3153,10 @@ impl AppState {
             config.mcp_servers = Self::mcp_specs_from(&native_agent_cfg.mcp, run);
             config.search = search_provider(&source, &native_agent_cfg);
 
-            let meter = Arc::new(crate::native_chat::Meter::for_endpoint(&endpoint, &native_agent_cfg.endpoints));
+            let opened =
+                ModelRef { provider: endpoint.name.clone(), id: nat.model.clone(), variant: nat.effort.clone() };
+            let meter =
+                Arc::new(crate::native_chat::Meter::for_endpoint(&endpoint, opened, &native_agent_cfg.endpoints));
             meter.prompt_suggestions.store(prompt_suggestions_pref, std::sync::atomic::Ordering::Relaxed);
             let mut writer = Self::native_writer(&roots, true, meter.clone());
             if let Some(var) = endpoint.key_env.clone() {
@@ -4228,7 +4229,10 @@ impl AppState {
         config.mcp_servers = mcp_servers;
         config.search = search_provider(&self.source, &self.config.native_agent);
         let wake = self.opencode_chat_wake();
-        let meter = Arc::new(crate::native_chat::Meter::for_endpoint(&endpoint, &self.config.native_agent.endpoints));
+        let opened =
+            ModelRef { provider: endpoint.name.clone(), id: native.model.clone(), variant: native.effort.clone() };
+        let choices = &self.config.native_agent.endpoints;
+        let meter = Arc::new(crate::native_chat::Meter::for_endpoint(&endpoint, opened, choices));
         meter.prompt_suggestions.store(self.config.chat.prompt_suggestions, std::sync::atomic::Ordering::Relaxed);
         let session_wake: claude_switch_agent::Wake = wake.clone();
         // Summaries between model calls come from the tab's writer in Settings, read when due.

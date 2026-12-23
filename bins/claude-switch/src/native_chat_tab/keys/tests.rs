@@ -923,7 +923,7 @@ fn replacing_a_pending_pick_holds_new_prompts_until_an_explicit_choice() {
     release.send(()).unwrap();
     f.turn_ends(id);
     pick(&mut f, a);
-    assert!(meter.submission_endpoint(true).is_some());
+    assert!(meter.target(true).is_some());
     f.st.drain_opencode_chats(Instant::now());
     let status = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
     assert_eq!(status.outgoing.len(), 1);
@@ -968,7 +968,7 @@ fn replacing_a_pending_pick_holds_a_goal_until_an_explicit_choice() {
     f.st.save_config();
     f.st.check_native_points(Instant::now());
     assert!(meter.switch.lock().unwrap().is_none());
-    assert!(meter.submission_endpoint(true).is_none());
+    assert!(meter.target(true).is_none());
 
     release.send(()).unwrap();
     f.turn_ends(id);
@@ -2641,6 +2641,173 @@ fn another_model_or_effort_picked_on_the_same_endpoint_leaves_the_message_held()
         assert_eq!(status.outgoing[0].state, SendState::Held, "{case}");
         assert!(!f.b.model_requests().iter().any(|r| r.json().to_string().contains("For the first pick")), "{case}");
     }
+}
+
+/// The endpoint, model and effort a message goes to are those at the moment it is sent. Whatever is
+/// picked before the checkpoint is saved, it goes there or stays held, and says so.
+#[test]
+fn a_message_goes_only_to_the_model_and_effort_it_was_sent_for() {
+    use super::super::tests::{dispatch_send, stage_send};
+    use crate::opencode_chat::types::SendState;
+    type Pick = Option<(bool, &'static str, Option<&'static str>)>;
+    let sonnet_b: Pick = Some((true, "sonnet", None));
+    let cases: [(&str, Pick, Pick, bool); 8] = [
+        ("b-model", sonnet_b, Some((true, "other", None)), false),
+        ("b-effort", sonnet_b, Some((true, "sonnet", Some("high"))), false),
+        ("b-to-a", sonnet_b, Some((false, "other", None)), false),
+        ("b-same", sonnet_b, sonnet_b, true),
+        ("a-model", None, Some((false, "other", None)), false),
+        ("a-effort", None, Some((false, "sonnet", Some("high"))), false),
+        ("a-pending", Some((false, "other", None)), Some((false, "sonnet", Some("high"))), false),
+        ("a-pending-same", Some((false, "other", None)), None, true),
+    ];
+    const TEXT: &str = "For the model shown when it was sent";
+    for (case, first, second, arrives) in cases {
+        let (finish, gate) = std::sync::mpsc::channel();
+        let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+        let busy = fake::Reply::Gate(gate, Box::new(say("First done.")));
+        let mut replies = vec![busy];
+        replies.extend((0..8).map(|_| say(".")));
+        let mut f = fixture_with(&format!("target-{case}"), replies, script("."), &|_, _| {});
+        let id = f.id;
+        let pick = |f: &mut Fixture, to: Pick| {
+            let Some((on_b, model, variant)) = to else { return };
+            let provider = if on_b { f.b_name.clone() } else { f.a_name.clone() };
+            let m = ModelRef { provider, id: model.into(), variant: variant.map(str::to_owned) };
+            f.st.tabs.get_mut(f.id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(m);
+        };
+        f.say(id, "First");
+        wait(&mut f, "the turn runs", |f| f.asked() == 1);
+        pick(&mut f, first);
+        stage_send(&mut f.st, id, TEXT);
+        pick(&mut f, second);
+        dispatch_send(&mut f.st, id);
+        finish.send(()).unwrap();
+        let (on_b, model, variant) = second.or(first).unwrap();
+        let endpoint = if on_b { f.b_name.clone() } else { f.a_name.clone() };
+        wait(&mut f, "the tab is on the last pick", |f| {
+            let native = f.st.tabs.get(id).unwrap().native.clone().unwrap();
+            (native.endpoint.as_str(), native.model.as_str(), native.effort.as_deref())
+                == (endpoint.as_str(), model, variant)
+                && f.ready(id)
+        });
+        if arrives {
+            let asked = |f: &Fixture| {
+                let server = if on_b { &f.b } else { &f.a };
+                server.model_requests().iter().any(|r| r.json().to_string().contains(TEXT))
+            };
+            wait(&mut f, "the message arrived", |f| asked(f));
+        }
+        f.turn_ends(id);
+        for r in f.a.model_requests().iter().chain(&f.b.model_requests()) {
+            let body = r.json();
+            assert!(
+                !body.to_string().contains(TEXT) || (arrives && body["model"] == model),
+                "{case}: it went to {}",
+                body["model"]
+            );
+        }
+        let status = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+        let held: Vec<_> = status.outgoing.iter().filter(|o| o.state == SendState::Held).collect();
+        assert_eq!(held.len(), usize::from(!arrives), "{case}: {:?}", status.outgoing);
+    }
+}
+
+/// A pick on the same endpoint waits for a subagent. A message sent then is for that pick, and does
+/// not go to the model the tab is still on.
+#[test]
+fn a_message_sent_while_a_pick_waits_for_a_subagent_goes_to_the_picked_model() {
+    use super::super::tests::{dispatch_send, stage_send};
+    const TEXT: &str = "For the picked model";
+    let (release_child, child_gate) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Mutex::new(Some(child_gate));
+    let a = FakeModel::start_dynamic(move |request| {
+        let body = request.json();
+        let messages = body["messages"].to_string();
+        let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+        if body["messages"][0].to_string().contains("CHILD WORK") {
+            return match gate.lock().unwrap().take() {
+                Some(gate) => fake::Reply::Gate(gate, Box::new(say("Child done."))),
+                None => say("Child done."),
+            };
+        }
+        if messages.contains("Start a helper") && !messages.contains("tool_result") {
+            let input = serde_json::json!({
+                "description": "helper", "prompt": "CHILD WORK", "run_in_background": true
+            });
+            return fake::anthropic_turn(&[], &[Call("t1", "Task", input)], Tokens::default());
+        }
+        say("Noted.")
+    });
+    let mut f = fixture("child-same-endpoint", ".", ".");
+    f.a = a;
+    f.st.config.native_agent.endpoints[0].base_url.clone_from(&f.a.url);
+    let origin = claude_switch_agent::providers::origin(&f.a.url).unwrap();
+    f.keys.save_at("Keys fixture A", Some(&origin), KA).unwrap();
+    f.st.save_config();
+    let native = f.st.tabs.get(f.id).unwrap().native.clone().unwrap();
+    let dir = f.dir.clone();
+    let id = f.st.open_native_agent_tab(&dir, Some(NativeTab { session: "ses_child_same".into(), ..native }), None);
+    let id = id.unwrap();
+    wait(&mut f, "the tab is ready", |f| f.ready(id));
+    f.say(id, "Start a helper");
+    wait(&mut f, "only the subagent runs", |f| {
+        f.st.native_session(id).is_some_and(|s| !s.is_running() && s.has_active_children())
+    });
+    let a_name = f.a_name.clone();
+    let pick = ModelRef { provider: a_name, id: "other".into(), variant: None };
+    f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(pick);
+    f.st.drain_opencode_chats(Instant::now());
+    stage_send(&mut f.st, id, TEXT);
+    dispatch_send(&mut f.st, id);
+    let sent_to = |f: &Fixture| -> Vec<String> {
+        let requests = f.a.model_requests();
+        let with_text = requests.iter().map(|r| r.json()).filter(|b| b.to_string().contains(TEXT));
+        with_text.map(|b| b["model"].as_str().unwrap().to_owned()).collect()
+    };
+    for _ in 0..20 {
+        f.st.drain_opencode_chats(Instant::now());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(sent_to(&f), Vec::<String>::new(), "the pick still waits for the subagent");
+    release_child.send(()).unwrap();
+    wait(&mut f, "the message goes to the picked model", |f| !sent_to(f).is_empty());
+    f.turn_ends(id);
+    assert!(sent_to(&f).iter().all(|m| m == "other"), "{:?}", sent_to(&f));
+}
+
+/// "Stop and send now" lets a queued message go once the turn has stopped. Another model picked
+/// before that leaves it held.
+#[test]
+fn a_model_picked_after_stop_and_send_now_leaves_the_message_held() {
+    use super::super::tests::{dispatch_send, stage_send};
+    use crate::opencode_chat::types::SendState;
+    const TEXT: &str = "Queued for sonnet";
+    let (_finish, gate) = std::sync::mpsc::channel();
+    let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let mut replies = vec![fake::Reply::Gate(gate, Box::new(say("First done.")))];
+    replies.extend((0..8).map(|_| say(".")));
+    let mut f = fixture_with("target-send-now", replies, script("."), &|_, _| {});
+    let id = f.id;
+    f.say(id, "First");
+    wait(&mut f, "the turn runs", |f| f.asked() == 1);
+    f.st.drain_opencode_chats(Instant::now());
+    stage_send(&mut f.st, id, TEXT);
+    dispatch_send(&mut f.st, id);
+    let status = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+    let queued = status.outgoing.clone();
+    assert_eq!(queued[0].state, SendState::Queued);
+    let a_name = f.a_name.clone();
+    let pane = f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
+    pane.send_held_now(queued[0].id.clone());
+    pane.pick_native_model(ModelRef { provider: a_name, id: "other".into(), variant: None });
+    wait(&mut f, "the tab is on the pick", |f| {
+        f.st.tabs.get(id).unwrap().native.as_ref().unwrap().model == "other" && f.ready(id)
+    });
+    f.turn_ends(id);
+    assert!(!f.a.model_requests().iter().any(|r| r.json().to_string().contains(TEXT)));
+    let status = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+    assert_eq!(status.outgoing.iter().map(|o| &o.state).collect::<Vec<_>>(), [&SendState::Held]);
 }
 
 #[test]
