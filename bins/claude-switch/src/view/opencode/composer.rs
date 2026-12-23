@@ -299,6 +299,8 @@ pub(super) struct Composer {
     dismissed_next_prompt: Option<String>,
     context_menu: Option<NativeMenu>,
     limit_notice: Option<String>,
+    /// The `/model` or `/effort` line just taken out of the box, until its pick is taken.
+    model_command: String,
     caret: Option<Rect>,
     scale: f32,
     high_contrast: bool,
@@ -356,6 +358,7 @@ impl Composer {
             dismissed_next_prompt: None,
             context_menu: None,
             limit_notice: None,
+            model_command: String::new(),
             caret: None,
             scale: 1.0,
             high_contrast: false,
@@ -2345,6 +2348,22 @@ impl Composer {
         }
     }
 
+    fn take_model_command(&mut self, name: &str) {
+        self.model_command = self.editor.text().to_owned();
+        self.clear_if_slash_command(name);
+    }
+
+    pub(super) fn model_command_taken(&mut self) {
+        self.model_command.clear();
+    }
+
+    /// The pick was not taken: its command line comes back into an empty box.
+    pub(super) fn model_command_refused(&mut self, why: &str) {
+        let raw = std::mem::take(&mut self.model_command);
+        self.put_back_command_text(&raw);
+        self.set_notice(why);
+    }
+
     fn clear_if_slash_command(&mut self, name: &str) {
         let trimmed = self.editor.text().trim_end();
         let matches = trimmed
@@ -2521,7 +2540,7 @@ impl Composer {
             SlashDispatch::Effort(Some(arg)) => match resolve_effort_arg(&arg, status) {
                 Ok(model) => {
                     if from_editor {
-                        self.clear_if_slash_command("effort");
+                        self.take_model_command("effort");
                     }
                     ComposerAction::PickModel(model)
                 }
@@ -2551,14 +2570,14 @@ impl Composer {
             }
             SlashDispatch::ModelPicked(model) => {
                 if from_editor {
-                    self.clear_if_slash_command("model");
+                    self.take_model_command("model");
                 }
                 ComposerAction::PickModel(model)
             }
             SlashDispatch::Model(Some(arg)) => match resolve_model_arg(&arg, status) {
                 Ok(model) => {
                     if from_editor {
-                        self.clear_if_slash_command("model");
+                        self.take_model_command("model");
                     }
                     ComposerAction::PickModel(model)
                 }
@@ -3127,15 +3146,7 @@ pub(super) fn state_infobar(status: &Status, native: bool) -> Option<InfoBar> {
                     .closable(false)
                     .side_actions(true)
                     .action_with(NATIVE + crate::native_chat::CANCEL_HANDOVER, "Cancel", ActionKind::Secondary);
-                return Some(if status.native_switch_waiting {
-                    bar.action_with(
-                        NATIVE + crate::native_chat::CANCEL_SWITCH,
-                        "Keep this model",
-                        ActionKind::Secondary,
-                    )
-                } else {
-                    bar
-                });
+                return Some(bar);
             }
             if status.native_switch_waiting {
                 let detail = if status.notice.as_deref() == Some(crate::native_chat::WAITS_FOR_CHILDREN)

@@ -3532,6 +3532,58 @@ fn failed_handover_client_build_holds_the_original_submission_without_taking_it(
     assert!(inner.session.conversation().messages().is_empty());
 }
 
+/// The stopped turn gives the summary back, and it goes again with its batch.
+#[test]
+fn stop_and_send_now_sends_a_queued_summary_and_what_is_behind_it() {
+    use crate::opencode_chat::types::Unsent;
+    let (_finish, gate) = mpsc::channel();
+    let mut replies = vec![claude_switch_agent::fake::Reply::Gate(gate, Box::new(answer("Never.")))];
+    replies.extend((0..4).map(|_| answer("Done.")));
+    let model = FakeModel::start(replies);
+    let mut pane = open(&model, &tempfile_dir("stop-summary-batch"));
+    pane.send(1, "first", "First");
+    pane.until("the turn runs", |_| model.model_requests().len() == 1);
+    let summary = Unsent::handover("checkpoint");
+    let id = summary.id.clone();
+    assert!(pane.port.send(Command::Handover { operation: 2, id: id.clone(), text: summary.text }));
+    pane.send(3, "after", "Behind it");
+    pane.until("both queued", |p| p.status.outgoing.iter().filter(|o| o.state == SendState::Queued).count() == 2);
+    assert!(pane.port.send(Command::SendNow { id }));
+    pane.until("both sent", |p| p.status.outgoing.is_empty() && p.status.run == RunState::Idle);
+    let said = model.model_requests().iter().map(|r| r.json()["messages"].to_string()).collect::<String>();
+    assert!(said.contains("checkpoint") && said.contains("Behind it"), "{said}");
+}
+
+/// What the user sent behind a handover's summary speaks of what only the summary tells.
+#[test]
+fn a_message_saved_behind_a_summary_that_stayed_here_waits_for_a_press() {
+    use crate::opencode_chat::types::Unsent;
+    // The summary's own save failed, or its destination changed.
+    for saved in [false, true] {
+        let model = FakeModel::start(vec![answer("Done.")]);
+        let mut pane = open(&model, &tempfile_dir("behind-summary"));
+        let summary = Unsent::handover("checkpoint");
+        let session = pane.port.inner.lock().unwrap().session.clone();
+        session.bind_handover(summary.id.clone(), &"checkpoint".into(), |_| false);
+        pane.port.submitting(&[summary.id.clone(), "after".into()]);
+        assert!(pane.port.send(if saved {
+            Command::Handover { operation: 1, id: summary.id.clone(), text: summary.text.clone() }
+        } else {
+            Command::Adopt { operation: 1, unsent: vec![summary.clone()] }
+        }));
+        pane.until("the summary stays", |p| held(p) == [summary.id.as_str()] && p.status.run == RunState::Idle);
+        pane.send(2, "after", "Apply what we agreed on");
+        settle(&mut pane);
+        assert_eq!(held(&pane), [summary.id.as_str(), "after"], "saved: {saved}");
+        assert!(model.model_requests().is_empty(), "saved: {saved}");
+        // A new press sends it.
+        pane.port.submitting(&[]);
+        assert!(pane.port.send(Command::SendNow { id: "after".into() }));
+        pane.until("sent", |p| p.status.run == RunState::Idle && !model.model_requests().is_empty());
+        assert_eq!(held(&pane), [summary.id.as_str()]);
+    }
+}
+
 #[test]
 fn retry_event_sets_status_retry_and_clears_on_progress_or_idle() {
     let dir = tempfile_dir("retry-status");

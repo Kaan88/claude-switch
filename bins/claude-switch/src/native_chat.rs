@@ -83,6 +83,14 @@ pub const ENDPOINT_CHANGED: &str =
 pub const TARGET_CHANGED: &str =
     "Not sent: the message was for another model or effort. Choose Send now to send it to the one selected now.";
 
+/// Said when a handover is asked for while another model or effort is picked and not changed to yet.
+pub(crate) const HANDOVER_AFTER_CHANGE: &str =
+    "Hand over once the model has changed, after the messages that wait for it.";
+
+/// Said when another model or effort is picked while a handover waits or is being written.
+pub(crate) const CHANGE_AFTER_HANDOVER: &str =
+    "A handover is under way. Cancel it first to change the model or effort.";
+
 const HANDOVER_HELD: &str = "The model is changing, so the handover was not sent. Choose Send now once it has changed.";
 
 /// A message that goes by itself in this session, in `Inner::line`. Its text stays in the held
@@ -275,7 +283,7 @@ impl Meter {
             opened: _, // dropped: next holds the destination endpoint
             destinations, // carried when pending_switch is Some so Settings replacements invalidate it
             switch_key, // carried on non-Clear replacements with switch
-            switch_sends, // carried, on Handover only behind a summary that goes by itself; dropped on Clear
+            switch_sends, // carried on same-conversation replacements; dropped on Handover/Clear
             stop_asked: _, // dropped: a handover that Stop ends is never replaced meanwhile
             allow_mcp, // carried on same-folder replacements; dropped on FolderMove
             mcp_waiting: _, // rebuilt for the destination folder on next
@@ -316,16 +324,6 @@ impl Meter {
             next.selection_invalid.store(invalid, Ordering::Release);
             slot.upgrade()
         };
-        // The summary goes first, on this endpoint, then the change is made and they follow. Without
-        // it they would go into an empty conversation: a change of endpoint holds the summary.
-        if matches!(kind, ReplaceKind::Handover)
-            && let Some(picked) = &pending_switch
-            && self.opened.as_ref().is_some_and(|on| on.model.provider == picked.provider)
-        {
-            let sends = std::mem::take(&mut *switch_sends.lock().unwrap());
-            *next.switch_sends.lock().unwrap() =
-                sends.into_iter().map(|sent| SwitchSend { behind: None, ..sent }).collect();
-        }
         if let Some(session) = next_session {
             if invalid {
                 session.selection_invalid(true);
@@ -419,7 +417,25 @@ impl Meter {
         }
     }
 
-    pub(crate) fn pick_before_ready(&self, model: ModelRef) {
+    /// Why no handover may begin now. This and [`Self::change_refused`] keep a handover and a model
+    /// change that waits apart: every way to either asks here. Together each would wait for the
+    /// other, and what was sent between them would lose its place.
+    pub(crate) fn handover_refused(&self) -> Option<&'static str> {
+        let changing = self.switch.lock().unwrap().is_some() || !self.switch_sends.lock().unwrap().is_empty();
+        changing.then_some(HANDOVER_AFTER_CHANGE)
+    }
+
+    /// Why no other model or effort may be picked now.
+    pub(crate) fn change_refused(&self) -> Option<&'static str> {
+        use std::sync::atomic::Ordering::Acquire;
+        (self.handover_waiting.load(Acquire) || self.handover_writing.load(Acquire)).then_some(CHANGE_AFTER_HANDOVER)
+    }
+
+    /// False if the pick is refused.
+    pub(crate) fn pick_before_ready(&self, model: ModelRef) -> bool {
+        if self.change_refused().is_some() {
+            return false;
+        }
         let session = {
             let mut switch = self.switch.lock().unwrap();
             let slot = self.session.lock().unwrap();
@@ -431,6 +447,7 @@ impl Meter {
             session.switching(true);
             session.selection_invalid(false);
         }
+        true
     }
 
     /// Where a message sent now goes ([`Port::native_target`]). `None` while no valid model is
@@ -663,6 +680,9 @@ struct Inner {
     stopping: bool,
     /// Submissions the pane still saves before it sends them, each with the goal it stands behind.
     submitting: Vec<(String, Option<u64>)>,
+    /// Those that were being saved behind a handover's summary that then stayed here: they speak of
+    /// what only the summary tells, so they are held with it.
+    without_summary: Vec<String>,
     /// The messages the notice of a missing picture speaks of.
     refused_without_picture: Vec<String>,
     status: Status,
@@ -990,6 +1010,7 @@ impl NativePort {
             line: Vec::new(),
             stopping: false,
             submitting: Vec::new(),
+            without_summary: Vec::new(),
             refused_without_picture: Vec::new(),
             status,
             status_changed: true,
@@ -1076,8 +1097,22 @@ impl Port for NativePort {
         (self.wake)();
     }
 
+    fn change_refused(&self) -> Option<&'static str> {
+        self.inner.lock().unwrap().meter.change_refused()
+    }
+
     fn send(&self, command: Command) -> bool {
-        self.inner.lock().unwrap().command(command);
+        let mut inner = self.inner.lock().unwrap();
+        // The model the tab is on is no change that waits.
+        if let Command::Model(picked) = &command
+            && (inner.status.model.as_ref() != Some(picked)
+                || inner.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed))
+            && inner.meter.change_refused().is_some()
+        {
+            return false;
+        }
+        inner.command(command);
+        drop(inner);
         (self.wake)();
         true
     }
@@ -1224,6 +1259,11 @@ impl Inner {
 
     fn send_text(&mut self, id: String, text: PromptText, expected: Option<&RevertInfo>) -> bool {
         let behind = self.sent_behind(&id);
+        if let Some(i) = self.without_summary.iter().position(|w| *w == id) {
+            self.without_summary.remove(i);
+            self.set_outgoing(&id, text, SendState::Held);
+            return true;
+        }
         if text.unavailable {
             self.picture_unsent(&id, text, crate::opencode_chat::types::PICTURE_GONE);
             if !self.refused_without_picture.contains(&id) {
@@ -1239,6 +1279,7 @@ impl Inner {
                 return true;
             }
             if generated {
+                self.summary_stays();
                 self.notice(HANDOVER_HELD);
                 return true;
             }
@@ -1251,6 +1292,12 @@ impl Inner {
             return true;
         }
         self.submit(Waiting { id, expected: expected.cloned(), behind }, text)
+    }
+
+    /// The handover's summary did not go in: what the user sent after it does not go without it.
+    fn summary_stays(&mut self) {
+        self.line.clear();
+        self.without_summary = self.submitting.iter().map(|(id, _)| id.clone()).collect();
     }
 
     /// Sends the message now if nothing sent before it still waits, else at the end of the line.
@@ -1476,6 +1523,9 @@ impl Inner {
             return true;
         }
         if let Err(why) = submission {
+            if text.handover {
+                self.summary_stays();
+            }
             match why {
                 ActionError::Writer(_) if expected.is_none() => self.set_outgoing(&id, text, SendState::Held),
                 ActionError::UndoRequired if outgoing => {}
@@ -2070,7 +2120,13 @@ impl Inner {
                 self.ack(operation);
                 self.refresh_recorded();
                 for u in unsent {
+                    let summary = u.text.handover && !self.session.has_submission(&u.id);
+                    self.sent_behind(&u.id);
+                    self.without_summary.retain(|id| *id != u.id);
                     self.adopt(u);
+                    if summary {
+                        self.summary_stays();
+                    }
                 }
             }
             Command::DiscardDraft { id } => {
@@ -2619,11 +2675,17 @@ impl Inner {
                 // line has beside them was sent later.
                 self.line.sort_by_key(|w| prompts.iter().position(|p| p.id == w.id).unwrap_or(usize::MAX));
                 // The queued messages the stopped turn did not take: held for the user.
+                let mut summary = false;
                 for prompt in prompts {
                     if let Some(outgoing) = self.status.outgoing.iter_mut().find(|o| o.id == prompt.id) {
                         outgoing.state = SendState::Held;
+                        // In the line it goes again, by Stop and send now.
+                        summary |= outgoing.text.handover && !self.line.iter().any(|w| w.id == prompt.id);
                         self.status_changed = true;
                     }
+                }
+                if summary {
+                    self.summary_stays();
                 }
             }
             Event::Shells => self.shells(),

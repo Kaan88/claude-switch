@@ -2909,6 +2909,36 @@ fn text_typed_for_a_question_on_the_screen_stays_when_its_call_arrives() {
     assert_eq!(f.chat().question.field.text(), "Both of us");
 }
 
+/// Another question in the same words is not the one the text was typed for.
+#[test]
+fn text_typed_for_a_question_on_the_screen_goes_when_the_call_asks_another() {
+    type Change = fn(&mut Vec<Question>);
+    let changes: [(&str, Change); 5] = [
+        ("choices", |q| q[0].options[1].label = "Nobody".into()),
+        ("fewer choices", |q| drop(q[0].options.pop())),
+        ("subject", |q| q[0].header = "Deploy".into()),
+        ("several answers", |q| q[0].multi_select = true),
+        ("a form", |q| {
+            let more = Question { question: "And who tests it?".into(), ..q[0].clone() };
+            q.push(more);
+        }),
+    ];
+    for (what, change) in changes {
+        let mut questions = vec![question(false)];
+        change(&mut questions);
+        let mut f = Fixture::new(questions);
+        f.tab().pane.as_mut().unwrap().model.chat.pending = None;
+        f.screen(&menu(0, None), Instant::now());
+        f.sync();
+        assert!(f.chat().question.menu.is_some());
+        f.chat().question.field.set_text("Both of us");
+        f.tab().pane.as_mut().unwrap().model.chat.pending = Some(AT);
+        f.sync();
+        assert!(f.chat().question.item.is_some());
+        assert_eq!(f.chat().question.field.text(), "", "{what}");
+    }
+}
+
 #[test]
 fn enter_held_on_open_terminal_answers_nothing_there() {
     let mut f = Fixture::new(vec![question(false)]);

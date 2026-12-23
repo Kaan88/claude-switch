@@ -9,6 +9,7 @@
 //!   it was sent for.
 //! - A message that goes by itself says so, and one that says so does go.
 //! - A handover comes after every message sent before it.
+//! - A handover and a model change that waits are never there together: the later one is refused.
 //!
 //! `CS_ORDER_SEED` runs one seed, `CS_ORDER_RUNS` that many from it on.
 use std::sync::mpsc;
@@ -61,6 +62,8 @@ struct Run {
     taking: Vec<String>,
     /// The user asked for a handover, which has not begun.
     handover: bool,
+    /// Its summary is being written.
+    writing: bool,
     presses: usize,
     operation: u64,
     seen: usize,
@@ -118,6 +121,7 @@ impl Run {
             saving: Vec::new(),
             taking: Vec::new(),
             handover: false,
+            writing: false,
             presses: 0,
             operation: 0,
             seen: 0,
@@ -216,28 +220,46 @@ impl Run {
         if twice {
             self.fail("a message has two automatic senders");
         }
+        if self.meter.switch.lock().unwrap().is_some() && (self.handover || self.writing) {
+            self.fail("a model change waits beside a handover");
+        }
     }
 
-    /// As the window does after every drain: a handover that waits begins once it may. Its summary is
-    /// taken as cancelled, so the session goes on.
+    /// As the window tells the session and the port of a handover.
+    fn say_handover(&self, holds: bool) {
+        use std::sync::atomic::Ordering::Release;
+        self.meter.handover_waiting.store(self.handover, Release);
+        self.meter.handover_writing.store(self.writing, Release);
+        self.meter.writing.store(self.writing, Release);
+        self.port.inner.lock().unwrap().session.handing_over(holds);
+    }
+
+    /// The summary is cancelled, so the session goes on.
+    fn end_summary(&mut self) -> bool {
+        let wrote = std::mem::take(&mut self.writing);
+        if wrote {
+            self.say_handover(false);
+        }
+        wrote
+    }
+
+    /// As the window does after every drain: a handover that waits begins once it may.
     fn hand_over(&mut self) {
         use std::sync::atomic::Ordering;
         if !self.handover || !self.meter.session_at_rest() || self.meter.sends_wait.load(Ordering::Acquire) {
             return;
         }
         let here = self.meter.target(false).unwrap().model.id;
-        // One for another model goes after the change, which waits for the handover.
         let left = self
             .sent
             .iter()
-            .find(|s| !s.done && !s.goal && s.pressed.as_ref().is_some_and(|(_, model)| *model == here))
-            .filter(|_| self.target() == here);
+            .find(|s| !s.done && !s.goal && s.pressed.as_ref().is_some_and(|(_, model)| *model == here));
         if let Some(left) = left {
             self.fail(&format!("the handover overtakes {}", left.id));
         }
         self.handover = false;
-        self.meter.handover_waiting.store(false, Ordering::Release);
-        self.port.inner.lock().unwrap().session.handing_over(false);
+        self.writing = true;
+        self.say_handover(true);
     }
 
     /// Every message and goal that went in since the last look, in the order the model got them.
@@ -381,12 +403,11 @@ impl Run {
         for saved in &mut self.saving {
             saved.stopped = true;
         }
-        let inner = self.port.inner.lock().unwrap();
-        // The window ends a handover that waits, too.
-        if std::mem::take(&mut self.handover) {
-            self.meter.handover_waiting.store(false, std::sync::atomic::Ordering::Release);
-            inner.session.handing_over(false);
+        // The window ends a handover that waits or is written, too.
+        if std::mem::take(&mut self.handover) | std::mem::take(&mut self.writing) {
+            self.say_handover(false);
         }
+        let inner = self.port.inner.lock().unwrap();
         for sent in &mut self.sent {
             sent.cut = inner.status.outgoing.iter().any(|o| o.id == sent.id && o.state != SendState::Held);
             if !batch.contains(&sent.id) {
@@ -397,7 +418,13 @@ impl Run {
         }
     }
 
-    fn pick(&mut self, model: &str) {
+    /// Whether the pick was taken.
+    fn pick(&mut self, model: &str) -> bool {
+        let command = Command::Model(ModelRef { provider: "Claude".into(), id: model.into(), variant: None });
+        if (self.handover || self.writing) && self.meter.target(false).unwrap().model.id != model {
+            assert!(!self.port.send(command), "a model change beside a handover is refused");
+            return false;
+        }
         // What was sent for a change that is not made now stays, held.
         let dropped = self.meter.switch.lock().unwrap().as_ref().map(|m| m.id.clone()).filter(|m| m != model);
         // One still being saved is compared with the pick when it is sent.
@@ -407,7 +434,7 @@ impl Run {
                 sent.pressed = None;
             }
         }
-        self.command(Command::Model(ModelRef { provider: "Claude".into(), id: model.into(), variant: None }));
+        self.command(command);
         // What still waits here for the model that is left is held at the next look.
         if self.meter.switch.lock().unwrap().is_some() {
             let inner = self.port.inner.lock().unwrap();
@@ -416,13 +443,14 @@ impl Run {
             }
         }
         self.picked = true;
+        true
     }
 
     /// The pane opened again: for the picked model as the window does it, or after a restart.
     fn reopen(&mut self, change: bool) {
         self.dispatch();
-        // The window ends with the app, and makes no change before a handover that waits.
-        self.handover = false;
+        // The window ends with the app, and makes no change beside a handover.
+        (self.handover, self.writing) = (false, false);
         if !change {
             // The old session ends with the app: nothing of it goes on beside the new one.
             let session = self.port.inner.lock().unwrap().session.clone();
@@ -520,8 +548,8 @@ impl Run {
             }
             15 => {
                 let model = if self.roll(2) == 0 { "one" } else { "two" };
-                self.pick(model);
-                format!("pick {model}")
+                let taken = self.pick(model);
+                format!("pick {model}, taken: {taken}")
             }
             16 => {
                 let change = self.meter.switch.lock().unwrap().is_some();
@@ -569,15 +597,16 @@ impl Run {
                 }
             }
             19 => {
-                use std::sync::atomic::Ordering;
-                let may = !self.handover && self.meter.switch_sends.lock().unwrap().is_empty();
-                if may {
-                    self.handover = true;
-                    self.meter.handover_waiting.store(true, Ordering::Release);
-                    let sends_wait = self.meter.sends_wait.load(Ordering::Acquire);
-                    self.port.inner.lock().unwrap().session.handing_over(!sends_wait);
+                if self.end_summary() {
+                    "the summary ends".into()
+                } else {
+                    let may = !self.handover && self.meter.handover_refused().is_none();
+                    if may {
+                        self.handover = true;
+                        self.say_handover(!self.meter.sends_wait.load(std::sync::atomic::Ordering::Acquire));
+                    }
+                    format!("handover: {may}")
                 }
-                format!("handover: {may}")
             }
             _ => {
                 let all = rows(self, &|o| o.state != SendState::Sending && !self.taking.contains(&o.id));
@@ -637,6 +666,7 @@ impl Run {
             for gate in std::mem::take(&mut *self.gates.lock().unwrap()) {
                 let _ = gate.send(());
             }
+            self.end_summary();
             self.settle();
             let Some(left) = self.sent.iter().find(|s| !s.done && s.pressed.is_some()) else { break };
             if Instant::now() > deadline {

@@ -4952,12 +4952,8 @@ impl AppState {
             self.toast("Nothing to hand over yet.".into(), Instant::now());
             return;
         }
-        // They go once the model has changed, and the change waits for a handover: neither would end.
-        if self.native_lives.get(&id).is_some_and(|l| !l.meter.switch_sends.lock().unwrap().is_empty()) {
-            self.toast(
-                "Hand over once the messages that wait for the model change have gone in.".into(),
-                Instant::now(),
-            );
+        if let Some(why) = self.native_lives.get(&id).and_then(|l| l.meter.handover_refused()) {
+            self.toast(why.into(), Instant::now());
             return;
         }
         // Asked for after an earlier Stop.
@@ -4996,6 +4992,11 @@ impl AppState {
             return;
         }
         if self.native_lives.get(&id).is_some_and(|l| l.meter.is_selection_invalid()) {
+            return;
+        }
+        if let Some(why) = self.native_lives.get(&id).and_then(|l| l.meter.handover_refused()) {
+            self.cancel_native_handover(id);
+            self.toast(why.into(), Instant::now());
             return;
         }
         if !self
@@ -5242,8 +5243,11 @@ impl AppState {
             // The conversation must be as it was when the summary was started, and at rest: a
             // message sent meanwhile would be in neither the summary nor the new session. One that
             // still waits to go in counts too: it goes in here, by itself, as its row says.
-            let sends_wait = self.native_lives.get(id).is_some_and(|l| l.meter.sends_wait.load(Ordering::Acquire));
-            let still_current = !sends_wait
+            let overtakes = self
+                .native_lives
+                .get(id)
+                .is_some_and(|l| l.meter.sends_wait.load(Ordering::Acquire) || l.meter.handover_refused().is_some());
+            let still_current = !overtakes
                 && self.native_session(*id).is_some_and(|session| {
                     session.prepare_history_read().ok() == Some(basis)
                         && session.history_file().is_some_and(|history| history.is_current().unwrap_or(false))
@@ -5256,7 +5260,8 @@ impl AppState {
                     live.offered = false;
                 }
                 self.toast(
-                    "The handover waits: the conversation moved on while it was written.".into(),
+                    "The handover was given up: the conversation moved on while it was written. Ask for it again."
+                        .into(),
                     Instant::now(),
                 );
                 // What the summary held up goes on.

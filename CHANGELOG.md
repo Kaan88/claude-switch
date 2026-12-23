@@ -228,6 +228,8 @@
 - In a native tab, messages and goals sent after a message with a picture wait while Switch checks whether the model can take pictures. They could go first before.
 - In a native tab, Stop ends everything that would be sent by itself: messages that wait for a picture check, a model change or their own saving stay, held, until you send them. "Stop and send now" sends its messages in the order you sent them and holds the later ones. A message that goes by itself says what it waits for and offers no Send now.
 - In a native tab, "Hand over to a new session" waits until the messages you sent before it have gone in. A message behind a goal could stay behind before. While the summary is written the tab says so, counts as working and offers **Cancel**, which also ends the running request.
+- In a native tab, a handover and a model or effort change that waits no longer overlap: the one asked for second is refused and says why, and the `/model` or `/effort` line stays in the box. Together, a message could reach the new session without the handover's summary. A missing picture in the box no longer holds the summary back, and a message sent behind a summary that could not go in waits for you.
+- A handover overtaken by a message while its summary was written says that it was given up and has to be asked for again.
 - In a native tab, a message you take back is no longer sent while the tab is being saved, "Send again" waits until the message before it is saved, and a message for a model change you cancelled does not go to the model you stayed on.
 - In a native tab, a draft that waits above an empty message box is kept, with its pictures, when you change the model, effort, folder or project MCP servers. It was lost before.
 - In a native tab, a message stopped before it reached the conversation comes back to you. One stopped before an answer stays in the conversation, and the tab says so.
@@ -237,6 +239,7 @@
 - In JSON mode, text typed for a question Claude withdrew is no longer in the next question's field.
 - Text typed for a question or permission card of a Claude chat goes when another call takes the card's place, so it is not sent as the answer to that one.
 - Holding Enter on a question card's "Open terminal" no longer answers the question in the terminal, and Space there no longer types a space into it.
+- Text typed for a question read from the terminal stays only for that same question, with the same choices. Another one in the same words starts with an empty field.
 - The menu of a question card's answer field gives that field the keyboard, also from the search bar or after Claude took the terminal drawer from a shell.
 - The Files and Outputs lists beside a Claude chat show local times. They showed UTC.
 - Dates of old sessions, shells and tasks use the clock of that day. They were an hour off after a daylight saving change.

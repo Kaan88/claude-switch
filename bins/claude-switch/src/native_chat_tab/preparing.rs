@@ -121,14 +121,15 @@ impl Port for Preparing {
         self.models.lock().unwrap().pending_window = Some(window);
     }
 
+    fn change_refused(&self) -> Option<&'static str> {
+        self.meter.change_refused()
+    }
+
     fn send(&self, command: Command) -> bool {
         let mut state = self.state.lock().unwrap();
         match (&*state, command) {
             (State::Ready(port), command) => port.send(command),
-            (_, Command::Model(model)) => {
-                self.meter.pick_before_ready(model);
-                true
-            }
+            (_, Command::Model(model)) => self.meter.pick_before_ready(model),
             (State::Failed, Command::RetryHistory) => match Self::job(self.wake.clone(), self.open.clone()) {
                 Ok(job) => {
                     *state = State::Opening(job, true);

@@ -703,6 +703,19 @@ impl OpenCodePane {
         }
     }
 
+    /// A message is being saved, sent or taken back.
+    fn sends_unsettled(&self) -> bool {
+        !self.pending_ops.is_empty()
+            || !self.staged_sends.is_empty()
+            || !self.staged_take_backs.is_empty()
+            || self.status.outgoing.iter().any(|o| {
+                matches!(
+                    o.state,
+                    SendState::Sending | SendState::Cancelling | SendState::CancelUnconfirmed | SendState::Uncertain
+                )
+            })
+    }
+
     fn has_untagged_staged_ops(&self) -> bool {
         self.pending_ops.iter().any(|op| op.checkpoint_gen.is_none())
     }
@@ -2387,8 +2400,11 @@ impl OpenCodePane {
             ComposerAction::OpenTerminal => Some(PaneEvent::OpenTerminal),
             ComposerAction::OpenedModelPicker => Some(PaneEvent::NativeModelPickerOpened),
             ComposerAction::PickModel(model) => {
-                if !self.port.send(Command::Model(model)) {
-                    self.composer.set_notice("Could not change model right now — try again.");
+                if self.port.send(Command::Model(model)) {
+                    self.composer.model_command_taken();
+                } else {
+                    let why = self.port.change_refused();
+                    self.composer.model_command_refused(why.unwrap_or("Could not change model right now — try again."));
                 }
                 Some(PaneEvent::Redraw)
             }
@@ -4152,16 +4168,7 @@ impl ChatPane for OpenCodePane {
 
     fn switching_blocked(&self) -> bool {
         // A missing or failed picture's chip goes along with the draft: only one still loading waits.
-        self.composer.unsaved_pictures()
-            || !self.pending_ops.is_empty()
-            || !self.staged_sends.is_empty()
-            || !self.staged_take_backs.is_empty()
-            || self.status.outgoing.iter().any(|o| {
-                matches!(
-                    o.state,
-                    SendState::Sending | SendState::Cancelling | SendState::CancelUnconfirmed | SendState::Uncertain
-                )
-            })
+        self.composer.unsaved_pictures() || self.sends_unsettled()
     }
 
     fn arm_handover(&mut self) -> Option<String> {
@@ -4210,11 +4217,10 @@ impl ChatPane for OpenCodePane {
 
     fn stage_handover(&mut self, _now: Instant) -> bool {
         let Some((record, separate)) = self.handover.as_ref() else { return false };
-        if (!separate && record.text != self.composer.saved_draft().prompt)
-            || self.status.session.is_some()
-            || self.composer.picture_issue().is_some()
-            || self.switching_blocked()
-        {
+        // A summary kept apart from the box has nothing to do with the pictures in it.
+        let boxed =
+            !separate && (record.text != self.composer.saved_draft().prompt || self.composer.picture_issue().is_some());
+        if boxed || self.status.session.is_some() || self.sends_unsettled() {
             if let Some((record, true)) = self.handover.take() {
                 self.hold_native_messages(vec![record]);
             }
