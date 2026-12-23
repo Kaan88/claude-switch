@@ -3698,6 +3698,8 @@ impl OpenCodePane {
             return Some(PaneEvent::Redraw);
         }
         // Tab/Shift+Tab (or Up in an empty box) moves keyboard focus from the message box to the card.
+        // Not Up in a native tab: there it recalls the last prompt, and the next keys must not answer
+        // a card the user did not go to.
         if !self.asks_covered()
             && !self.asks.is_empty()
             && let Some(name) = name
@@ -3712,6 +3714,7 @@ impl OpenCodePane {
                 return Some(PaneEvent::Redraw);
             }
             if *name == KeyName::Up
+                && !self.native
                 && mods.none()
                 && !self.ui.focused
                 && self.composer.text().is_empty()

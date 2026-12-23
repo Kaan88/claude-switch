@@ -634,6 +634,47 @@ fn ctrl() -> Mods {
     Mods { ctrl: true, ..Mods::default() }
 }
 
+/// Up in the empty box recalls the last prompt also while a permission card waits. It never enters
+/// the card, where the next Up and Enter could allow every shell command. Tab still does.
+#[test]
+fn up_in_an_empty_box_recalls_a_prompt_and_leaves_a_waiting_card_alone() {
+    use crate::opencode_chat::types::{Ask, AskKey, PermissionAsk};
+    let (mut pane, port) = pane_with_prompts(&["old prompt"]);
+    let mut status = native_status();
+    status.session = Some("sess-drafts".into());
+    status.asks = vec![Ask::Permission(PermissionAsk {
+        native_scope: None,
+        for_session: false,
+        covers: Default::default(),
+        key: AskKey { session: "sess-drafts".into(), id: "waiting".into(), revision: 1 },
+        subagent: None,
+        action: "shell".into(),
+        resources: vec!["cargo test".into()],
+        save: vec!["cargo test".into()],
+        message: None,
+        incomplete: false,
+    })];
+    port.push_status(status);
+    pane.drain();
+    draw_at(&mut pane, 700, 640, true);
+    // The card takes keys only a moment after it showed up.
+    let armed = Instant::now() + std::time::Duration::from_secs(1);
+    port.take_commands();
+
+    pane.key(Some(&KeyName::Up), Mods::default(), None, false, armed);
+    assert!(!pane.asks.has_focus());
+    assert_eq!(pane.composer.text(), "old prompt");
+    pane.key(Some(&KeyName::Up), Mods::default(), None, false, armed);
+    pane.key(Some(&KeyName::Escape), Mods::default(), None, false, armed);
+    assert!(!pane.asks.has_focus());
+    assert_eq!(pane.composer.text(), "");
+    let answered = |port: &FakePort| port.take_commands().iter().any(|c| matches!(c, Command::Permission { .. }));
+    assert!(!answered(&port), "no key answered the card");
+
+    pane.key(Some(&KeyName::Tab), Mods::default(), None, false, armed);
+    assert!(pane.asks.has_focus());
+}
+
 /// Up and Down move between the lines a long paragraph wraps to. Only the first and the last of
 /// them lead to another prompt.
 #[test]
