@@ -1924,9 +1924,8 @@ fn a_goal_and_a_message_go_in_the_order_they_were_sent() {
 #[test]
 fn a_message_behind_a_goal_is_held_when_the_turn_fails() {
     let (finish, gate) = mpsc::channel();
-    let refused = json!({"error": {"type": "invalid_request_error", "message": "Not today"}});
-    let model =
-        FakeModel::start(vec![Reply::Gate(gate, Box::new(Reply::status(400, refused))), answer("Must not be asked.")]);
+    let refused = claude_switch_agent::fake::error(true, 401, "authentication_error", "invalid key");
+    let model = FakeModel::start(vec![Reply::Gate(gate, Box::new(refused)), answer("Must not be asked.")]);
     let mut pane = open(&model, &tempfile_dir("failed-line"));
     pane.send(1, "first", "First");
     pane.until("the turn runs", |_| model.model_requests().len() == 1);
