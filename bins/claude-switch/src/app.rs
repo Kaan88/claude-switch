@@ -36,12 +36,18 @@ pub(crate) enum PressOwner {
     OpenCode(Option<u64>),
     Terminal(Option<u64>),
     Session(Option<u64>),
+    /// Another button of what the tab shows.
+    Content(Option<u64>),
 }
 
 impl PressOwner {
     /// Whether the press is on what tab `id` shows (`None` for Sessions and Workers).
     pub(crate) fn in_tab(&self, id: Option<u64>) -> bool {
-        matches!(self, Self::Chat(tab) | Self::OpenCode(tab) | Self::Terminal(tab) | Self::Session(tab) if *tab == id)
+        matches!(
+            self,
+            Self::Chat(tab) | Self::OpenCode(tab) | Self::Terminal(tab) | Self::Session(tab) | Self::Content(tab)
+                if *tab == id
+        )
     }
 }
 
@@ -891,7 +897,12 @@ impl AppState {
                     self.command(cx.now, action, None);
                 }
             }
-            Some(t) => self.pressed = Some(t),
+            Some(t) => {
+                if t.in_tab_content() {
+                    self.capture(Button::Left, PressOwner::Content(self.tabs.active));
+                }
+                self.pressed = Some(t);
+            }
             None => {}
         }
         MouseAction::Done
@@ -950,6 +961,14 @@ impl AppState {
                     && self.nothing_over()
                     && self.hit(x, y) == Some(t)
                     && self.same_chat_press(t)
+                {
+                    return MouseAction::Activate(t, x);
+                }
+            }
+            PressOwner::Content(tab) => {
+                if let Some(t) = self.pressed.take()
+                    && self.tabs.active == tab
+                    && self.hit(x, y) == Some(t)
                 {
                     return MouseAction::Activate(t, x);
                 }

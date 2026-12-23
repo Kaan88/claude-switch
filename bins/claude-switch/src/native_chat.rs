@@ -66,6 +66,8 @@ pub enum CompactionOutcome {
 pub(crate) struct SwitchSend {
     id: String,
     target: SendTarget,
+    /// As [`Waiting::behind`].
+    behind: Option<u64>,
 }
 
 impl SwitchSend {
@@ -82,6 +84,31 @@ pub const TARGET_CHANGED: &str =
     "Not sent: the message was for another model or effort. Choose Send now to send it to the one selected now.";
 
 const HANDOVER_HELD: &str = "The model is changing, so the handover was not sent. Choose Send now once it has changed.";
+
+/// A message that goes by itself in this session, in `Inner::line`. Its text stays in the held
+/// outgoing record: whoever takes it out of the line leaves it held for the user.
+#[derive(Clone)]
+struct Waiting {
+    id: String,
+    /// The undo the user confirmed for it: checked again when it is delivered.
+    expected: Option<RevertInfo>,
+    /// The goal that was set before it and had not started then: the goal's prompt goes first.
+    behind: Option<u64>,
+}
+
+/// What the message at the head of the line does now.
+enum Turn {
+    Go,
+    /// It waits, and its row says for what.
+    Wait(&'static str),
+    /// It cannot go: held for the user, with the reason.
+    Unsent(&'static str),
+}
+
+const AFTER_CHECK: &str = "Goes in once the picture check is done.";
+const AFTER_GOAL: &str = "Goes in once the goal has started.";
+const AFTER_STOP: &str = "Goes in once the current step has stopped.";
+const AFTER_EARLIER: &str = "Goes in after the message before it.";
 
 const CHECKING_PICTURES: &str = "Checking whether this model can take pictures.";
 const PICTURES_UNKNOWN: &str =
@@ -156,6 +183,8 @@ pub struct Meter {
     /// Only explicit submissions for the pending destination travel with it, bound to the
     /// endpoint identity they were meant for. The pane's normal held records own the text/pictures.
     pub(crate) switch_sends: Mutex<Vec<SwitchSend>>,
+    /// The user pressed Stop: the window ends a handover that waits or is being written.
+    pub(crate) stop_asked: std::sync::atomic::AtomicBool,
     /// Servers of the folder's `.mcp.json` that `/mcp allow` let run; the window saves them in
     /// Settings and starts the tab's session again once its turn is over.
     /// Project servers allowed with `/mcp allow`: name and the mark of the entry as shown.
@@ -241,6 +270,7 @@ impl Meter {
             destinations, // carried when pending_switch is Some so Settings replacements invalidate it
             switch_key, // carried on non-Clear replacements with switch
             switch_sends, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
+            stop_asked: _, // dropped: a handover that Stop ends is never replaced meanwhile
             allow_mcp, // carried on same-folder replacements; dropped on FolderMove
             mcp_waiting: _, // rebuilt for the destination folder on next
             compact, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
@@ -600,11 +630,16 @@ pub struct NativePort {
 struct Inner {
     session: Arc<Session>,
     model_lookup: Option<ModelLookup>,
+    /// The time limit of the picture check the line waits for.
     picture_wait: Option<mdshared_app::job::Job<()>>,
-    /// Messages with pictures that wait for the model's capability, and what was sent after them,
-    /// in order. Each with the undo the user confirmed for it: checked again when the message is
-    /// delivered.
-    waiting_for_pictures: Vec<(String, Option<RevertInfo>)>,
+    /// The messages that go by themselves in this session, in the order they were sent: the one
+    /// automatic sender beside the session's own queue. A message is in the line, in `switch_sends`
+    /// or in that queue, never in two of them. Stop empties the line.
+    line: Vec<Waiting>,
+    /// The user stopped the turn and its end was not seen yet: the line waits for it.
+    stopping: bool,
+    /// Submissions the pane still saves before it sends them, each with the goal it stands behind.
+    submitting: Vec<(String, Option<u64>)>,
     /// The messages the notice of a missing picture speaks of.
     refused_without_picture: Vec<String>,
     status: Status,
@@ -632,8 +667,6 @@ struct Inner {
     running: Vec<Step>,
     /// Updates that go out before the next items and status (text put back).
     early: Vec<Update>,
-    /// The live queue when the user asked to stop and send it.
-    send_after_stop: Vec<String>,
     context_window: Option<u64>,
     meter: Arc<Meter>,
     /// Prompts' pictures as the pane shows them, decoded once by message identity.
@@ -931,7 +964,9 @@ impl NativePort {
             session,
             model_lookup: None,
             picture_wait: None,
-            waiting_for_pictures: Vec::new(),
+            line: Vec::new(),
+            stopping: false,
+            submitting: Vec::new(),
             refused_without_picture: Vec::new(),
             status,
             status_changed: true,
@@ -958,7 +993,6 @@ impl NativePort {
             ask_revision: 0,
             pictures: BTreeMap::new(),
             early: Vec::new(),
-            send_after_stop: Vec::new(),
             context_window,
             meter,
             pages: 1,
@@ -1045,6 +1079,17 @@ impl Port for NativePort {
 
     fn fork_preview(&self, id: String, prompt: &str) -> Option<Session> {
         self.inner.lock().unwrap().session.fork_preview(id, prompt, self.wake.clone())
+    }
+
+    fn submitting(&self, ids: &[String]) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.submitting.retain(|(waiting, _)| ids.contains(waiting));
+        for id in ids {
+            if !inner.submitting.iter().any(|(waiting, _)| waiting == id) {
+                let behind = inner.goal_first();
+                inner.submitting.push((id.clone(), behind));
+            }
+        }
     }
 
     fn native_unsent(&self) -> Vec<Unsent> {
@@ -1135,7 +1180,22 @@ impl Inner {
         self.session.is_selection_invalid() || self.meter.switch.lock().unwrap().is_some()
     }
 
+    /// The goal whose first prompt has not gone yet.
+    fn goal_first(&self) -> Option<u64> {
+        self.meter.goal.lock().unwrap().as_ref().and_then(goal::Goal::unstarted)
+    }
+
+    /// The goal that message `id`, sent now, stands behind: as it was when the user sent it, if the
+    /// pane saved it first.
+    fn sent_behind(&mut self, id: &str) -> Option<u64> {
+        match self.submitting.iter().position(|(waiting, _)| waiting == id) {
+            Some(i) => self.submitting.remove(i).1,
+            None => self.goal_first(),
+        }
+    }
+
     fn send_text(&mut self, id: String, text: PromptText, expected: Option<&RevertInfo>) -> bool {
+        let behind = self.sent_behind(&id);
         if text.unavailable {
             self.picture_unsent(&id, text, crate::opencode_chat::types::PICTURE_GONE);
             if !self.refused_without_picture.contains(&id) {
@@ -1155,21 +1215,174 @@ impl Inner {
                 return true;
             }
             if let Some(target) = self.meter.target(true) {
+                self.line.retain(|w| w.id != id);
                 let mut sends = self.meter.switch_sends.lock().unwrap();
                 sends.retain(|sent| sent.id != id);
-                sends.push(SwitchSend { id, target });
+                sends.push(SwitchSend { id, target, behind });
             }
             return true;
         }
-        // It goes after the picture message that waits, never before it.
-        if !self.waiting_for_pictures.is_empty() {
-            if !self.waiting_for_pictures.iter().any(|(waiting, _)| *waiting == id) {
-                self.set_outgoing(&id, text, SendState::Held);
-                self.waiting_for_pictures.push((id, expected.cloned()));
+        self.submit(Waiting { id, expected: expected.cloned(), behind }, text)
+    }
+
+    /// Sends the message now if nothing sent before it still waits, else at the end of the line.
+    fn submit(&mut self, message: Waiting, text: PromptText) -> bool {
+        if let Some(waiting) = self.line.iter_mut().find(|w| w.id == message.id) {
+            if message.expected.is_some() {
+                waiting.expected = message.expected;
             }
             return true;
         }
-        self.deliver(id, text, expected)
+        self.meter.switch_sends.lock().unwrap().retain(|sent| sent.id != message.id);
+        self.take_switch_sends();
+        if self.line.is_empty() {
+            match self.turn_of(&message, &text) {
+                Turn::Go => return self.deliver(message.id, text, message.expected.as_ref()),
+                Turn::Unsent(why) => {
+                    self.picture_unsent(&message.id, text, why);
+                    return true;
+                }
+                Turn::Wait(_) => {}
+            }
+        }
+        self.set_outgoing(&message.id, text, SendState::Held);
+        self.line.push(message);
+        // The window restarts no idle session under it.
+        self.meter.idle.store(false, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
+    /// The model change is done: what was sent for the new model joins the line. A staged undo
+    /// keeps it waiting for Redo, and a changed endpoint leaves it held.
+    fn take_switch_sends(&mut self) {
+        if self.meter.switch_sends.lock().unwrap().is_empty()
+            || self.session.is_suspended()
+            || self.changing_target()
+            || self.session.staged().is_some()
+        {
+            return;
+        }
+        let endpoint_changed = self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed);
+        for sent in std::mem::take(&mut *self.meter.switch_sends.lock().unwrap()) {
+            let held = self.status.outgoing.iter().any(|o| o.id == sent.id && o.state == SendState::Held);
+            if held && !endpoint_changed && !self.line.iter().any(|w| w.id == sent.id) {
+                self.line.push(Waiting { id: sent.id, expected: None, behind: sent.behind });
+            }
+        }
+    }
+
+    /// Whether the message may go now, were it the first of the line.
+    fn turn_of(&mut self, message: &Waiting, text: &PromptText) -> Turn {
+        if self.stopping {
+            if self.session.is_running() || self.status.run != RunState::Idle {
+                return Turn::Wait(AFTER_STOP);
+            }
+            self.stopping = false;
+        }
+        // A goal waits for a staged undo itself: the message says so then, instead of waiting too.
+        if message.behind.is_some() && message.behind == self.goal_first() && self.session.staged().is_none() {
+            return Turn::Wait(AFTER_GOAL);
+        }
+        if text.pictures.is_empty() {
+            return Turn::Go;
+        }
+        match self.picture_support() {
+            Some(true) => Turn::Go,
+            Some(false) => Turn::Unsent(PICTURES_UNSUPPORTED),
+            None if self.model_lookup.is_some() && self.check_runs() => Turn::Wait(AFTER_CHECK),
+            None => Turn::Unsent(PICTURES_UNKNOWN),
+        }
+    }
+
+    /// Starts the picture check's time limit if none runs. False once it is over.
+    fn check_runs(&mut self) -> bool {
+        if self.picture_wait.is_none() {
+            let wake = self.wake.clone();
+            self.picture_wait =
+                mdshared_app::job::Job::start(move || wake(), |_, _| std::thread::sleep(Duration::from_secs(2))).ok();
+            if self.picture_wait.is_some() {
+                self.notice(CHECKING_PICTURES);
+            }
+        }
+        self.picture_wait.as_ref().is_some_and(|job| job.finished().is_none())
+    }
+
+    fn end_picture_check(&mut self) {
+        self.picture_wait = None;
+        if self.status.notice.as_deref() == Some(CHECKING_PICTURES) {
+            self.status.notice = None;
+            self.status_changed = true;
+        }
+    }
+
+    /// Sends the line's messages from the front until one has to wait, and says for each that
+    /// waits what it waits for.
+    fn advance_line(&mut self) {
+        if self.changing_target() && !self.line.is_empty() {
+            // They were for the model the tab is leaving.
+            self.line.clear();
+            self.notice(TARGET_CHANGED);
+        }
+        let mut waits = None;
+        while let Some(head) = self.line.first().cloned() {
+            let Some(outgoing) = self.status.outgoing.iter().find(|o| o.id == head.id).cloned() else {
+                self.line.remove(0);
+                continue;
+            };
+            match outgoing.state {
+                // The stopped turn has not given it back yet.
+                SendState::Queued => waits = Some(AFTER_STOP),
+                SendState::Held => match self.turn_of(&head, &outgoing.text) {
+                    Turn::Wait(why) => waits = Some(why),
+                    Turn::Unsent(why) => {
+                        self.line.remove(0);
+                        self.picture_unsent(&head.id, outgoing.text, why);
+                        continue;
+                    }
+                    Turn::Go => {
+                        self.line.remove(0);
+                        if !self.deliver(head.id, outgoing.text, head.expected.as_ref()) {
+                            // Nothing may overtake it: the ones behind it stay held too.
+                            self.line.clear();
+                        }
+                        continue;
+                    }
+                },
+                _ => {
+                    self.line.remove(0);
+                    continue;
+                }
+            }
+            break;
+        }
+        if waits != Some(AFTER_CHECK) {
+            self.end_picture_check();
+        }
+        let first = self.goal_first();
+        let line: Vec<_> = self
+            .line
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                let why = match waits {
+                    Some(why) if i == 0 => why,
+                    _ if w.behind.is_some() && w.behind == first => AFTER_GOAL,
+                    _ => AFTER_EARLIER,
+                };
+                (w.id.clone(), why)
+            })
+            .collect();
+        if self.status.native_line != line {
+            self.status.native_line = line;
+            self.status_changed = true;
+        }
+    }
+
+    /// Whether nothing the user sent before the goal, or before asking the program to go on, still
+    /// waits to go.
+    fn nothing_before(&self, goal: Option<u64>) -> bool {
+        let after = |behind: Option<u64>| behind.is_some() && behind == goal;
+        self.line.iter().all(|w| after(w.behind)) && self.submitting.iter().all(|(_, behind)| after(*behind))
     }
 
     /// Gives the message to the session, whose endpoint, model and effort never change. Only for a
@@ -1177,37 +1390,6 @@ impl Inner {
     fn deliver(&mut self, id: String, text: PromptText, expected: Option<&RevertInfo>) -> bool {
         use claude_switch_agent::session::ActionError;
 
-        if !text.pictures.is_empty() {
-            match self.picture_support() {
-                Some(true) => {}
-                Some(false) => {
-                    self.picture_unsent(&id, text, PICTURES_UNSUPPORTED);
-                    return true;
-                }
-                None if self.model_lookup.is_some() => {
-                    if self.picture_wait.is_none() {
-                        let wake = self.wake.clone();
-                        self.picture_wait = mdshared_app::job::Job::start(
-                            move || wake(),
-                            |_, _| std::thread::sleep(Duration::from_secs(2)),
-                        )
-                        .ok();
-                    }
-                    if self.picture_wait.is_some() {
-                        self.waiting_for_pictures.push((id.clone(), expected.cloned()));
-                        self.set_outgoing(&id, text, SendState::Held);
-                        self.notice(CHECKING_PICTURES);
-                        return true;
-                    }
-                    self.picture_unsent(&id, text, PICTURES_UNKNOWN);
-                    return true;
-                }
-                None => {
-                    self.picture_unsent(&id, text, PICTURES_UNKNOWN);
-                    return true;
-                }
-            }
-        }
         let outgoing = self.status.outgoing.iter().any(|o| o.id == id);
         let was_read_only = self.session.writer_status().is_err();
         let idle = !self.session.is_running();
@@ -1288,43 +1470,6 @@ impl Inner {
     fn picture_unsent(&mut self, id: &str, text: PromptText, why: &str) {
         self.set_outgoing(id, text, SendState::Failed(why.into()));
         self.notice(why);
-    }
-
-    fn finish_picture_wait(&mut self) {
-        if self.waiting_for_pictures.is_empty() && self.picture_wait.is_none() {
-            return;
-        }
-        // None is left once the message with the picture was taken back.
-        let pictures = self
-            .waiting_for_pictures
-            .iter()
-            .any(|(id, _)| self.status.outgoing.iter().any(|o| o.id == *id && !o.text.pictures.is_empty()));
-        if pictures
-            && self.model_lookup.is_some()
-            && self.picture_wait.as_ref().and_then(mdshared_app::job::Job::finished).is_none()
-        {
-            return;
-        }
-        self.picture_wait = None;
-        if self.status.notice.as_deref() == Some(CHECKING_PICTURES) {
-            self.status.notice = None;
-            self.status_changed = true;
-        }
-        // Delivered with the undo the user confirmed for it, checked again as any confirmed send.
-        for (id, expected) in std::mem::take(&mut self.waiting_for_pictures) {
-            if self.changing_target() {
-                self.notice(TARGET_CHANGED);
-                continue;
-            }
-            let Some(outgoing) = self.status.outgoing.iter().find(|o| o.id == id).cloned() else { continue };
-            match self.picture_support() {
-                support if support == Some(true) || outgoing.text.pictures.is_empty() => {
-                    self.send_text(id, outgoing.text, expected.as_ref());
-                }
-                Some(false) => self.picture_unsent(&id, outgoing.text, PICTURES_UNSUPPORTED),
-                _ => self.picture_unsent(&id, outgoing.text, PICTURES_UNKNOWN),
-            }
-        }
     }
 
     fn set_outgoing(&mut self, id: &str, text: PromptText, state: SendState) {
@@ -1810,7 +1955,8 @@ impl Inner {
                 // waits until it is through.
                 if handover && !self.changing_endpoint() {
                     self.meter.limit.lock().unwrap().clear();
-                    self.deliver(id, text, None);
+                    let behind = self.sent_behind(&id);
+                    self.submit(Waiting { id, expected: None, behind }, text);
                 } else {
                     self.send_text(id, text, None);
                 }
@@ -1825,14 +1971,16 @@ impl Inner {
                 } else if self.session.is_running()
                     && self.status.outgoing.iter().any(|o| o.id == id && o.state == SendState::Queued)
                 {
-                    self.send_after_stop = self
+                    let batch = self
                         .status
                         .outgoing
                         .iter()
                         .filter(|o| o.state == SendState::Queued)
-                        .map(|o| o.id.clone())
+                        .map(|o| Waiting { id: o.id.clone(), expected: None, behind: None })
                         .collect();
-                    self.stop();
+                    self.stop_all();
+                    // Only what the session's queue gives back: what waited behind it stays held.
+                    self.line = batch;
                 }
             }
             Command::TakeBack { operation, id } => {
@@ -1853,7 +2001,7 @@ impl Inner {
                 }
                 self.meter.switch_sends.lock().unwrap().retain(|sent| sent.id != id);
                 let o = self.status.outgoing.remove(i);
-                self.waiting_for_pictures.retain(|(waiting, _)| *waiting != o.id);
+                self.line.retain(|w| w.id != o.id);
                 self.early.push(Update::PutBack { id: o.id, text: o.text });
                 self.status_changed = true;
             }
@@ -1868,7 +2016,7 @@ impl Inner {
                 self.status.outgoing.retain(|o| o.id != id || o.state != SendState::Draft);
                 self.status_changed = true;
             }
-            Command::Stop => self.stop(),
+            Command::Stop => self.stop_all(),
             Command::Permission { key, decision, message } => {
                 self.status.answers.processed += 1;
                 self.status_changed = true;
@@ -2193,8 +2341,18 @@ impl Inner {
         self.status_changed |= before != self.status.outgoing.len();
     }
 
+    /// The user's Stop: also a compaction or a handover asked for earlier starts no more.
+    fn stop_all(&mut self) {
+        self.meter.compact.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.meter.stop_asked.store(true, std::sync::atomic::Ordering::Release);
+        self.stop();
+    }
+
+    /// Ends the turn and everything that would send by itself. The messages stay, held.
     fn stop(&mut self) {
         self.meter.switch_sends.lock().unwrap().clear();
+        self.line.clear();
+        self.end_picture_check();
         self.meter.title_waits.store(false, std::sync::atomic::Ordering::Release);
         self.meter.suggest_waits.store(false, std::sync::atomic::Ordering::Release);
         if self.status.next_prompt.take().is_some() {
@@ -2214,6 +2372,7 @@ impl Inner {
             self.status_changed = true;
         }
         if active {
+            self.stopping = true;
             self.status.run = RunState::Stopping;
             self.status_changed = true;
         }
@@ -2390,6 +2549,9 @@ impl Inner {
             }
             Event::Children => self.children(),
             Event::Unsent(prompts) => {
+                // They come in the order they were sent, which need not be that of their rows. What the
+                // line has beside them was sent later.
+                self.line.sort_by_key(|w| prompts.iter().position(|p| p.id == w.id).unwrap_or(usize::MAX));
                 // The queued messages the stopped turn did not take: held for the user.
                 for prompt in prompts {
                     if let Some(outgoing) = self.status.outgoing.iter_mut().find(|o| o.id == prompt.id) {
@@ -2445,7 +2607,9 @@ impl Inner {
                 if self.status.retry.take().is_some() {
                     self.status_changed = true;
                 }
-                if let Some(goal) = self.meter.goal.lock().unwrap().as_mut() {
+                // Stop paused the goal of the turn it ended: one that has not started was set since.
+                let set_since = |goal: &goal::Goal| self.stopping && goal.unstarted().is_some();
+                if let Some(goal) = self.meter.goal.lock().unwrap().as_mut().filter(|g| !set_since(g)) {
                     if end == End::TurnLimit && goal.active {
                         goal.at_limit(&self.session)
                     } else {
@@ -2453,6 +2617,14 @@ impl Inner {
                     }
                 }
                 self.status.run = RunState::Idle;
+                if !self.session.is_running() {
+                    self.stopping = false;
+                } else if self.stopping {
+                    self.status.run = RunState::Stopping;
+                } else {
+                    // The next queued message has its own turn already: Stop must be there for it.
+                    self.start_turn();
+                }
                 self.load_commands();
                 self.turn_diff();
                 if let Some((message_id, files)) = self.pending_undo.take() {
@@ -2548,17 +2720,6 @@ impl Inner {
                     self.built = self.built.map(|_| u64::MAX);
                 }
                 self.status_changed = true;
-                for id in std::mem::take(&mut self.send_after_stop) {
-                    if self.changing_target() {
-                        self.notice(TARGET_CHANGED);
-                        break;
-                    }
-                    if self.status.outgoing.iter().any(|o| o.id == id && o.state == SendState::Held)
-                        && !self.send_held(&id)
-                    {
-                        break;
-                    }
-                }
             }
         }
     }
@@ -2840,25 +3001,13 @@ impl Inner {
         if self.meter.drop_other_sends() {
             self.notice(TARGET_CHANGED);
         }
-        // Only a successful writer transfer gives a new pane these IDs.
-        // Wait while an undo is staged so a switch completion neither collides with
-        // UndoRequired nor strands the held prompt if the user chooses Redo.
-        if !self.session.is_suspended()
-            && self.meter.switch.lock().unwrap().is_none()
-            && self.session.staged().is_none()
-        {
-            let endpoint_changed = self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed);
-            let sends = std::mem::take(&mut *self.meter.switch_sends.lock().unwrap());
-            for sent in sends {
-                if !endpoint_changed {
-                    self.send_held(&sent.id);
-                }
-            }
-        }
-        self.finish_picture_wait();
         for (e, loss) in self.session.drain_turns() {
             self.turn_event(e, loss);
         }
+        // Only a successful writer transfer gives a new pane these IDs.
+        self.take_switch_sends();
+        // After the events: a stopped turn gives its messages back before anything goes again.
+        self.advance_line();
         if let Some(before) = self.rules_before.lock().unwrap().take() {
             self.session.rules_changed_by_user(&before);
         }
@@ -3002,14 +3151,18 @@ impl Inner {
             || handover_waiting
             || self.meter.writing.load(std::sync::atomic::Ordering::Acquire)
             || self.session.is_suspended();
-        self.advance_limit(idle && !suspended);
+        self.advance_limit(idle && !suspended && self.nothing_before(None));
         self.advance_goal(
             !suspended
                 && own_idle
                 && self.status.run == RunState::Idle
                 && self.status.native_limit.is_none()
-                && self.waiting_for_pictures.is_empty(),
+                && self.nothing_before(self.goal_first()),
         );
+        // The goal has started, or was paused: what was sent after it follows.
+        if !self.line.is_empty() {
+            self.advance_line();
+        }
         if !self.meter.prompt_suggestions.load(std::sync::atomic::Ordering::Relaxed) {
             self.meter.suggest_waits.store(false, std::sync::atomic::Ordering::Relaxed);
             if self.status.next_prompt.take().is_some() {
@@ -3033,6 +3186,8 @@ impl Inner {
         }
         let idle = idle
             && self.status.run == RunState::Idle
+            && self.line.is_empty()
+            && self.submitting.is_empty()
             && (switching || !self.status.native_goal.as_ref().is_some_and(|g| g.active));
         self.meter.idle.store(idle, std::sync::atomic::Ordering::Relaxed);
         let mut since = self.meter.idle_since.lock().unwrap();
@@ -3808,5 +3963,7 @@ fn comma_u64(n: u64) -> String {
 
 #[cfg(test)]
 mod mem;
+#[cfg(test)]
+mod order_tests;
 #[cfg(test)]
 mod tests;

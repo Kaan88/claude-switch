@@ -238,6 +238,8 @@ struct StagedOp {
     /// Where the message goes, fixed when it was sent.
     destination: Option<Box<crate::opencode_chat::types::SendTarget>>,
     checkpoint_gen: Option<u64>,
+    /// The user pressed Stop after it: it is kept, and not sent once it is saved.
+    stopped: bool,
     kind: StagedOpKind,
 }
 
@@ -500,6 +502,7 @@ impl OpenCodePane {
             self.panel.observe_order(&self.status.panels);
             changed = true;
         }
+        self.tell_submissions();
         let updates = self.port.drain_with_switch_blocked(&|| {
             self.switching_blocked()
                 || self.attach().unsent.iter().any(|u| {
@@ -662,6 +665,42 @@ impl OpenCodePane {
                 .count()
     }
 
+    /// Tells a native port what is still being saved before it is sent, so that a goal's prompt does
+    /// not overtake it.
+    fn tell_submissions(&self) {
+        if self.native {
+            let sends = self.pending_ops.iter().filter(|op| !matches!(op.kind, StagedOpKind::TakeBack(_)));
+            self.port.submitting(&sends.map(|op| op.unsent().id.clone()).collect::<Vec<_>>());
+        }
+    }
+
+    /// Stop, in a native tab: what is still being saved goes nowhere by itself afterwards.
+    fn stop_submissions(&mut self) {
+        if !self.native {
+            return;
+        }
+        for op in &mut self.pending_ops {
+            op.stopped = !matches!(op.kind, StagedOpKind::TakeBack(_));
+        }
+        if let Some((record, true)) = self.handover.take_if(|(_, separate)| *separate) {
+            self.hold_native_messages(vec![record]);
+        }
+        self.handover = None;
+    }
+
+    /// Puts what an operation that was not sent took out of the box back into it.
+    fn restore_draft(&mut self, record: &Unsent, cleanup: composer::DraftCleanup) {
+        match cleanup {
+            composer::DraftCleanup::FullDraft => {
+                self.composer.put_back(&record.text);
+            }
+            composer::DraftCleanup::CommandTextOnly => {
+                self.composer.put_back_command_text(&record.text.full);
+            }
+            composer::DraftCleanup::Keep => {}
+        }
+    }
+
     fn has_untagged_staged_ops(&self) -> bool {
         self.pending_ops.iter().any(|op| op.checkpoint_gen.is_none())
     }
@@ -785,6 +824,12 @@ impl OpenCodePane {
         self.pending_ops = keep;
         let mut dispatched = false;
         for op in ready {
+            // A command has no held form: it would go to the model as text.
+            if op.stopped && matches!(op.kind, StagedOpKind::Slash { .. } | StagedOpKind::Compact { .. }) {
+                self.restore_draft(op.unsent(), op.kind.draft_cleanup());
+                self.composer.set_notice("Stopped before the command ran.");
+                continue;
+            }
             let operation = self.operation_token();
             let record = op.unsent().clone();
             let id = record.id.clone();
@@ -799,8 +844,10 @@ impl OpenCodePane {
                 }
                 // Only dispatch to the endpoint, model and effort chosen at submission. A later
                 // pick cannot redirect an already checkpointed prompt.
-                ref kind if self.native && !self.target_stands(kind, op.destination.as_deref()) => {
-                    self.composer.set_notice(crate::native_chat::TARGET_CHANGED);
+                ref kind if self.native && (op.stopped || !self.target_stands(kind, op.destination.as_deref())) => {
+                    if !op.stopped {
+                        self.composer.set_notice(crate::native_chat::TARGET_CHANGED);
+                    }
                     Command::Adopt { operation, unsent: vec![record.clone()] }
                 }
                 StagedOpKind::Handover { .. } => Command::Handover { operation, id, text: record.text.clone() },
@@ -824,15 +871,7 @@ impl OpenCodePane {
                 if separate_handover {
                     self.hold_native_messages(vec![record]);
                 } else {
-                    match cleanup {
-                        composer::DraftCleanup::FullDraft => {
-                            self.composer.put_back(&record.text);
-                        }
-                        composer::DraftCleanup::CommandTextOnly => {
-                            self.composer.put_back_command_text(&record.text.full);
-                        }
-                        composer::DraftCleanup::Keep => {}
-                    }
+                    self.restore_draft(&record, cleanup);
                 }
                 self.composer.set_notice(if take_back {
                     "Could not take back right now — try again."
@@ -868,15 +907,7 @@ impl OpenCodePane {
             if matches!(op.kind, StagedOpKind::Handover { separate: true, .. }) {
                 self.hold_native_messages(vec![op.unsent().clone()]);
             } else {
-                match op.kind.draft_cleanup() {
-                    composer::DraftCleanup::FullDraft => {
-                        self.composer.put_back(&op.unsent().text);
-                    }
-                    composer::DraftCleanup::CommandTextOnly => {
-                        self.composer.put_back_command_text(&op.unsent().text.full);
-                    }
-                    composer::DraftCleanup::Keep => {}
-                }
+                self.restore_draft(op.unsent(), op.kind.draft_cleanup());
             }
         }
         if had_send {
@@ -1650,7 +1681,13 @@ impl OpenCodePane {
             } else {
                 &item.state
             };
+            let by_itself = self
+                .goes_by_itself(&item.id)
+                .filter(|_| matches!(effective_state, SendState::Held | SendState::Queued));
             let (note, warn, buttons) = match effective_state {
+                _ if let Some(why) = by_itself => {
+                    (why.to_owned(), false, vec![(OutgoingHit::TakeBack(item.id.clone()), "Take back")])
+                }
                 SendState::Sending => ("Sending…".to_owned(), false, Vec::new()),
                 SendState::Queued => (
                     if self.status.sending_now { SEND_NOW_NOTE } else { "Queued: goes in after the current step" }
@@ -1664,8 +1701,6 @@ impl OpenCodePane {
                 SendState::Held => (
                     if self.status.sending_now {
                         HELD_SENDING_NOTE
-                    } else if self.goes_after_switch(&item.id) {
-                        NATIVE_SWITCH_NOTE
                     } else if self.native {
                         NATIVE_HELD_NOTE
                     } else {
@@ -1731,11 +1766,7 @@ impl OpenCodePane {
                     let w = (p.measure(Face::Semibold, 11.5, label) + 18.0).ceil();
                     let mut button = OutButton::new(hit, label, w);
                     if matches!(button.hit, OutgoingHit::SendNow(_)) {
-                        let (enabled, tip) = if self.goes_after_switch(&item.id) {
-                            (false, NATIVE_SWITCH_NOTE)
-                        } else {
-                            send_now_button(&gate, &self.status.run, effective_state)
-                        };
+                        let (enabled, tip) = send_now_button(&gate, &self.status.run, effective_state);
                         button.enabled = enabled;
                         button.tip = Some(tip);
                     }
@@ -1761,6 +1792,7 @@ impl OpenCodePane {
                     bubble_text.clone()
                 },
                 strip_label: match effective_state {
+                    _ if by_itself.is_some() => Some("Waiting"),
                     SendState::Queued => Some("Queued"),
                     SendState::Held => Some("Not sent"),
                     SendState::Draft => Some("Unsent draft"),
@@ -2299,6 +2331,8 @@ impl OpenCodePane {
             ComposerAction::Stop => {
                 if !self.port.send(Command::Stop) {
                     self.composer.set_notice("Could not send Stop right now — try again.");
+                } else {
+                    self.stop_submissions();
                 }
                 Some(PaneEvent::Redraw)
             }
@@ -2410,7 +2444,8 @@ impl OpenCodePane {
         // pending picker choice cannot claim it as a new user submission.
         let pending = !matches!(kind, StagedOpKind::Handover { separate: true, .. });
         let destination = self.port.native_target(pending).map(Box::new);
-        self.pending_ops.push(StagedOp { destination, checkpoint_gen: None, kind });
+        self.pending_ops.push(StagedOp { destination, checkpoint_gen: None, stopped: false, kind });
+        self.tell_submissions();
         if !self.defer_checkpoint {
             self.tag_staged_ops(0);
             let _ = self.dispatch_staged_ops(0);
@@ -2633,9 +2668,10 @@ impl OpenCodePane {
                 // The status may have moved on since the frame that drew it.
                 let gate = self.send_now_gate();
                 let Some(item) = self.status.outgoing.iter().find(|o| o.id == id) else { return PaneEvent::Redraw };
-                if self.goes_after_switch(&id) || !send_now_button(&gate, &self.status.run, &item.state).0 {
+                if self.goes_by_itself(&id).is_some() || !send_now_button(&gate, &self.status.run, &item.state).0 {
                     return PaneEvent::Redraw;
                 }
+                let stops = item.state == SendState::Queued;
                 if self.native
                     && item.state == SendState::Held
                     && self.confirm_send(item.text.clone(), Some(id.clone()), now)
@@ -2643,6 +2679,9 @@ impl OpenCodePane {
                     return PaneEvent::Redraw;
                 }
                 if self.port.send(Command::SendNow { id: id.clone() }) {
+                    if stops {
+                        self.stop_submissions();
+                    }
                     // It is disabled now: keep the keyboard on the same row.
                     if self.outgoing_focus.as_ref().is_some_and(|f| matches!(f, OutgoingHit::SendNow(_))) {
                         self.outgoing_focus = Some(OutgoingHit::TakeBack(id));
@@ -2659,6 +2698,7 @@ impl OpenCodePane {
                     self.pending_ops.push(StagedOp {
                         destination: None,
                         checkpoint_gen: None,
+                        stopped: false,
                         kind: StagedOpKind::TakeBack(record),
                     });
                     if !self.defer_checkpoint {
@@ -2692,9 +2732,12 @@ impl OpenCodePane {
         }
     }
 
-    /// Whether the held message goes by itself once the pending model change is done.
-    fn goes_after_switch(&self, id: &str) -> bool {
-        self.status.native_sends_waiting.iter().any(|waiting| waiting == id)
+    /// What the message waits for, if it goes by itself: its row offers no Send now then.
+    fn goes_by_itself(&self, id: &str) -> Option<&'static str> {
+        if self.status.native_sends_waiting.iter().any(|waiting| waiting == id) {
+            return Some(NATIVE_SWITCH_NOTE);
+        }
+        self.status.native_line.iter().find(|(waiting, _)| waiting == id).map(|(_, why)| *why)
     }
 
     /// What every Send now shares: the link, one already going, a question to answer first (a
@@ -3934,7 +3977,8 @@ impl ChatPane for OpenCodePane {
     }
     #[cfg(test)]
     fn send_stop(&mut self) {
-        let _ = self.port.send(Command::Stop);
+        assert!(self.port.send(Command::Stop));
+        self.stop_submissions();
     }
     #[cfg(test)]
     fn send_port_command(&mut self, cmd: Command) -> bool {

@@ -28,12 +28,7 @@ pub(crate) fn time_of_day_by(timestamp: &str, clock: impl Fn(i64) -> Civil) -> O
 
 #[cfg(unix)]
 fn unix_time(secs: i64) -> Option<Civil> {
-    // SAFETY: an all-zero `tm` is a valid value of this plain C struct (numbers and a null name).
-    let mut out: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: both pointers are to distinct live values; the call keeps neither.
-    if unsafe { libc::localtime_r(&secs, &mut out) }.is_null() {
-        return None;
-    }
+    let out = claude_switch_core::clock::unix_local(secs)?;
     Some(Civil {
         year: i64::from(out.tm_year) + 1900,
         month: (out.tm_mon + 1) as u8,

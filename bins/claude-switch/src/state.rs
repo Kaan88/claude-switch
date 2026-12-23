@@ -232,6 +232,39 @@ pub enum Target {
     MenuItem(u32),
 }
 
+impl Target {
+    /// Whether the control belongs to what the tab in front shows, and not to the window: its top
+    /// bar, tab strip, notes and dialogs.
+    pub(crate) fn in_tab_content(self) -> bool {
+        !matches!(
+            self,
+            Self::Title
+                | Self::Caption(_)
+                | Self::Account
+                | Self::UsageLines
+                | Self::UsagePopup
+                | Self::UsageRefresh
+                | Self::UsageOpenAs
+                | Self::NewSession
+                | Self::Refresh
+                | Self::MenuButton
+                | Self::Info(_)
+                | Self::InfoClose
+                | Self::ShellClose
+                | Self::ShellCopy
+                | Self::DuplicateLoginClose
+                | Self::Dialog(_)
+                | Self::Tab(_)
+                | Self::TabClose(_)
+                | Self::RestoreTabs
+                | Self::RestoreOpenCode { .. }
+                | Self::DismissTabs
+                | Self::SettingsPeek
+                | Self::MenuItem(_)
+        )
+    }
+}
+
 /// Which popup menu is open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MenuKind {

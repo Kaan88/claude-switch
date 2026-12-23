@@ -212,6 +212,12 @@ impl Port for Preparing {
         out
     }
 
+    fn submitting(&self, ids: &[String]) {
+        if let State::Ready(port) = &*self.state.lock().unwrap() {
+            port.submitting(ids);
+        }
+    }
+
     fn native_unsent(&self) -> Vec<Unsent> {
         match &*self.state.lock().unwrap() {
             State::Ready(port) => port.native_unsent(),

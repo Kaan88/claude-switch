@@ -89,10 +89,21 @@ struct Step {
     inserted: usize,
 }
 
+/// Pictures that came back without a caption. The editor has no step for them, so they are one of
+/// their own right after the step it was at.
+struct Pictures {
+    after: Option<StepId>,
+    group: Arc<()>,
+    held: Vec<(usize, super::pictures::Chip)>,
+}
+
 #[derive(Default)]
 pub(super) struct Cards {
     current: Snapshot,
     history: BTreeMap<StepId, Step>,
+    returned: Vec<Pictures>,
+    /// The ones Undo took away, for Redo.
+    undone: Vec<Pictures>,
     estimated_bytes: usize,
     expanded: OnceCell<Arc<DraftText>>,
     page: usize,
@@ -150,6 +161,10 @@ impl Cards {
     /// The editor's `text` with the cards' own text in place of their glyphs, and nothing else.
     pub(super) fn expand_line(&self, text: &str) -> String {
         self.current.expand(text, 0..text.len()).prompt.full
+    }
+
+    pub(super) fn redoes_pictures(&self) -> bool {
+        !self.undone.is_empty()
     }
 
     pub(super) fn invalidate(&mut self) {
@@ -324,7 +339,7 @@ impl Composer {
                             // Move only surviving chips from this return. Other
                             // attachments can be removed or added independently.
                             for i in (0..self.pictures.len()).rev() {
-                                if self.pictures[i].returned.as_ref().is_some_and(|g| Arc::ptr_eq(g, group)) {
+                                if self.pictures[i].in_group(group) {
                                     step.held.push((i, self.pictures.remove(i)));
                                 }
                             }
@@ -347,6 +362,7 @@ impl Composer {
             if restored {
                 self.recall.cancel_load();
             } else {
+                self.cards.undone.clear();
                 // Undo and Redo move within the drafts. Only a change of the text ends that.
                 self.end_recall();
                 let end = self.editor.caret().0;
@@ -426,7 +442,7 @@ impl Composer {
             self.cards.expanded.take();
             return true;
         }
-        let mut group = None;
+        let mut group = text.full.is_empty().then(|| Arc::new(()));
         if !text.full.is_empty() {
             let end = self.editor.text().len();
             let (display, returned) = Snapshot::display(text, &[], end, MAX_PASTES - self.cards.current.marks.len());
@@ -457,6 +473,52 @@ impl Composer {
             self.cards.invalidate();
             self.last_page();
         }
+        if text.full.is_empty()
+            && let Some(group) = group
+        {
+            // Typing after it is another step, or Undo could not tell which came first.
+            self.editor.end_undo_step();
+            self.cards.returned.push(Pictures { after: self.editor.undo_head(), group, held: Vec::new() });
+        }
+        true
+    }
+
+    /// Whether Undo and Redo go to pictures that came back without a caption.
+    pub(super) fn undoes_pictures(&self) -> (bool, bool) {
+        let head = self.editor.undo_head();
+        let shown = |p: &Pictures| self.pictures.iter().any(|c| c.in_group(&p.group));
+        (
+            self.cards.returned.iter().rev().find(|p| shown(p)).is_some_and(|p| p.after == head),
+            self.cards.undone.last().is_some_and(|p| p.after == head),
+        )
+    }
+
+    pub(super) fn undo_pictures(&mut self, back: bool) -> bool {
+        let (undoes, redoes) = self.undoes_pictures();
+        if !(if back { undoes } else { redoes }) {
+            return false;
+        }
+        if back {
+            // One whose pictures the user removed one by one has nothing left to undo.
+            while let Some(mut step) = self.cards.returned.pop() {
+                for i in (0..self.pictures.len()).rev() {
+                    if self.pictures[i].in_group(&step.group) {
+                        step.held.push((i, self.pictures.remove(i)));
+                    }
+                }
+                if !step.held.is_empty() {
+                    self.cards.undone.push(step);
+                    break;
+                }
+            }
+        } else if let Some(mut step) = self.cards.undone.pop() {
+            for (i, chip) in step.held.drain(..).rev() {
+                self.pictures.insert(i.min(self.pictures.len()), chip);
+            }
+            self.cards.returned.push(step);
+        }
+        self.cards.invalidate();
+        self.last_page();
         true
     }
 }

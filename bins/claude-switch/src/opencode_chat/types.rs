@@ -738,6 +738,8 @@ pub struct Status {
     pub(crate) native_switch_waiting: bool,
     /// The held messages that go by themselves once the pending model change is done.
     pub(crate) native_sends_waiting: Vec<String>,
+    /// The other messages that go by themselves, each with what it waits for.
+    pub(crate) native_line: Vec<(String, &'static str)>,
     /// A requested handover is waiting for running subagents to finish.
     pub(crate) native_handover_waiting: bool,
     /// The tab's current model is no longer listed on its endpoint.
@@ -1061,6 +1063,10 @@ pub trait Port: Send {
     fn drain_with_switch_blocked(&self, _blocked: &dyn Fn() -> bool) -> Vec<Update> {
         self.drain()
     }
+
+    /// The submissions the pane still saves before it sends them. A native tab starts nothing by
+    /// itself before they have gone.
+    fn submitting(&self, _ids: &[String]) {}
 
     /// Unsent messages held inside the port itself (including restored prompts not yet drained to
     /// the pane during a deferred startup switch).

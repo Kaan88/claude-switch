@@ -102,6 +102,8 @@ struct Answered {
 }
 
 pub(crate) struct Goal {
+    /// Tells this goal from the one set before or after it with the same words.
+    serial: u64,
     pub text: String,
     pub active: bool,
     round: u8,
@@ -171,7 +173,9 @@ const CHILD: &str = "child:";
 
 impl Goal {
     pub fn restored(text: &str) -> Self {
+        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
+            serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             text: text.into(),
             active: false,
             round: 0,
@@ -307,6 +311,11 @@ impl Goal {
             Some(Waiting::Work { until, .. }) => until.take_if(|at| *at <= now).is_some(),
             _ => false,
         }
+    }
+
+    /// The goal's serial while its first prompt has not gone yet.
+    pub fn unstarted(&self) -> Option<u64> {
+        (self.active && self.round == 0).then_some(self.serial)
     }
 
     pub fn exhausted(&self) -> bool {

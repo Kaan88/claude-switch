@@ -1406,6 +1406,22 @@ impl AppState {
         self.opencode_chat_wake()();
     }
 
+    /// Stop ends a handover that waits or is being written: it would open the new session and send
+    /// its first message by itself.
+    fn end_stopped_handovers(&mut self) {
+        let mut stopped = Vec::new();
+        for (id, live) in &self.native_lives {
+            if live.meter.stop_asked.swap(false, Ordering::AcqRel) && (live.handover_waiting || live.handover.is_some())
+            {
+                stopped.push(*id);
+            }
+        }
+        for id in stopped {
+            self.cancel_native_handover(id);
+            self.toast("The handover was cancelled by Stop.".into(), Instant::now());
+        }
+    }
+
     /// Settings' MCP list starts as a copy of OpenCode's local servers, once (E5); after that
     /// it is Switch's own.
     fn import_native_mcp(&mut self) {
@@ -4904,6 +4920,10 @@ impl AppState {
             self.toast("Nothing to hand over yet.".into(), Instant::now());
             return;
         }
+        // Asked for after an earlier Stop.
+        if let Some(live) = self.native_lives.get(&id) {
+            live.meter.stop_asked.store(false, Ordering::Release);
+        }
         let not_at_rest = !self.native_lives.get(&id).is_some_and(|l| l.meter.session_at_rest());
         if not_at_rest && let Some(s) = self.native_session(id) {
             s.handing_over(true);
@@ -5126,6 +5146,7 @@ impl AppState {
             }
             self.check_native_points(now);
         }
+        self.end_stopped_handovers();
         let handovers = self.take_written_native_handovers();
         if handovers {
             let now = Instant::now();
@@ -5410,6 +5431,7 @@ impl AppState {
         self.remember_native_modes();
         self.say_open_mode();
         self.settle_native_handover_sends();
+        self.end_stopped_handovers();
         let mut ready_handovers = Vec::new();
         for (id, live) in &self.native_lives {
             live.meter.writing.store(live.writing_summary(), Ordering::Release);

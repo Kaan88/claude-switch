@@ -218,14 +218,16 @@
 - The native agent's ChatGPT sign-in check compares prompt caching at three sizes and reports the result after sign-out.
 
 - Pictures in an unsent message of a native tab are kept across a restart. They were lost before.
-- One missing or damaged saved picture no longer keeps every tab from being offered at start. The tabs come back with their text, and Switch says that a picture is missing. A waiting message whose picture is gone says so and is not sent without it: take it back and add the picture again. In a native tab it does not hold up a model change, other messages or a goal, and Undo after Take back also removes the mark of the missing picture.
+- One missing or damaged saved picture no longer keeps every tab from being offered at start. The tabs come back with their text, and Switch says that a picture is missing. A waiting message whose picture is gone says so and is not sent without it: take it back and add the picture again. In a native tab it does not hold up a model change, other messages or a goal, and Undo after Take back also removes the mark of the missing picture, or a picture that had no text with it.
 - In a native tab, messages and goals sent after a message with a picture wait while Switch checks whether the model can take pictures. They could go first before.
-- Switching tabs with the keyboard while the mouse button is down lets go of a divider or a text selection, so it no longer follows the mouse later. This includes the switch between Sessions and Workers. A press on a button of the chat, such as an approval, no longer acts when you come back and let go.
+- In a native tab, Stop ends everything that would be sent by itself: messages that wait for a picture check, a model change or their own saving stay, held, until you send them. "Stop and send now" sends its messages in the order you sent them and holds the later ones. A message that goes by itself says what it waits for and offers no Send now.
+- In a native tab, Stop is there while a queued message has its turn. The tab said it was idle before.
+- Switching tabs with the keyboard while the mouse button is down lets go of a divider, a text selection or a button of Sessions or Workers, so it no longer follows the mouse later. This includes the switch between Sessions and Workers. A press on a button of the chat, such as an approval, no longer acts when you come back and let go.
 - In JSON mode, text typed for a question Claude withdrew is no longer in the next question's field.
 - Holding Enter on a question card's "Open terminal" no longer answers the question in the terminal.
 - The menu of a question card's answer field gives that field the keyboard, also from the search bar or after Claude took the terminal drawer from a shell.
 - The Files and Outputs lists beside a Claude chat show local times. They showed UTC.
-- On Linux and macOS, times in chats, usage limit resets and goals follow the computer's time zone. They were UTC, and "resets 3pm" in a limit notice was read as UTC too.
+- On Linux and macOS, times in chats, usage limit resets and goals follow the computer's time zone. They were UTC, and "resets 3pm" in a limit notice was read as UTC too. A changed time zone counts at once.
 
 ## 0.1.29 (2026-12-18)
 

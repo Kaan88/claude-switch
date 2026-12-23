@@ -1349,6 +1349,7 @@ fn run_sequence_inner(
                 .find(|t| {
                     let low = t.to_ascii_lowercase();
                     low.contains("handover waits")
+                        || low.contains("cancelled by stop")
                         || low.contains("nothing to hand over")
                         || low.contains("handover held")
                         || low.contains("destination")

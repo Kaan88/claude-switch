@@ -80,7 +80,69 @@ fn a_held_row_that_waits_for_a_model_change_says_that_it_goes_by_itself() {
     let rows = pane.measure_outgoing(&mut painter, 600.0);
     assert_eq!(rows[0].note, "Goes in once the model has changed.");
     draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
-    assert!(pane.outgoing_disabled.iter().any(|(_, hit)| *hit == send_now(&id)), "Send now is not offered");
+    let drawn = pane.outgoing_hits.iter().chain(&pane.outgoing_disabled);
+    assert!(drawn.clone().all(|(_, hit)| *hit != send_now(&id)), "Send now is not offered");
+    assert!(drawn.clone().any(|(_, hit)| *hit == OutgoingHit::TakeBack(id.clone())));
+}
+
+/// So does one that waits in this session's own line, whatever its state says.
+#[test]
+fn a_row_in_the_line_says_what_it_waits_for_and_offers_only_take_back() {
+    let now = Instant::now();
+    let mut status = queued(RunState::Idle, false);
+    status.outgoing[0].state = SendState::Held;
+    status.native_line = vec![("q1".into(), "Goes in once the picture check is done."), ("q2".into(), "Second.")];
+    let (mut pane, port) = pane_with(status, now);
+    pane.set_native();
+    let mut gfx = Gfx::new();
+    let mut bmp = Bitmap::new(900, 700);
+    let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+    for (row, note) in
+        pane.measure_outgoing(&mut painter, 600.0).iter().zip(["Goes in once the picture check is done.", "Second."])
+    {
+        assert_eq!((row.note.as_str(), row.strip_label), (note, Some("Waiting")));
+        assert_eq!(row.buttons.iter().map(|b| b.label).collect::<Vec<_>>(), ["Take back"]);
+    }
+    pane.activate_outgoing(send_now("q1"), now);
+    assert!(port.take_commands().is_empty(), "nor by a key pressed on an older frame");
+}
+
+/// What is still being saved when the user presses Stop is kept, and not sent once it is saved. A
+/// command goes back into the box: it has no form that waits.
+#[test]
+fn stop_holds_what_is_still_being_saved() {
+    use crate::opencode_chat_tab::ChatPane;
+    use mdshared_ui::host::KeyPress;
+    let now = Instant::now();
+    for send_now_instead in [false, true] {
+        let (mut pane, port) = pane_with(queued(RunState::Running, false), now);
+        pane.set_native();
+        port.set_native_endpoint(claude_switch_core::config::Endpoint { name: "gw".into(), ..Default::default() });
+        let _ = pane.paste("Being saved", None, now);
+        let enter = KeyPress { name: Some(KeyName::Enter), mods: Mods::default(), text: None, repeat: false };
+        assert!(ChatPane::key(&mut pane, now, &enter).checkpoint_send);
+        pane.defer_checkpoint = true;
+        pane.stage_send(StagedOpKind::Compact {
+            record: Unsent::new("cmd", "/compact"),
+            cleanup: crate::view::opencode::composer::DraftCleanup::FullDraft,
+        });
+        pane.defer_checkpoint = false;
+        pane.tag_staged_ops(1);
+        if send_now_instead {
+            pane.activate_outgoing(send_now("q1"), now);
+        } else {
+            pane.send_stop();
+        }
+        let sent = port.take_commands();
+        assert!(matches!(&sent[..], [Command::Stop | Command::SendNow { .. }]), "{sent:?}");
+        pane.dispatch_staged_ops(1);
+        let commands = port.take_commands();
+        assert!(
+            matches!(&commands[..], [Command::Adopt { unsent, .. }] if unsent[0].text.full == "Being saved"),
+            "{commands:?}"
+        );
+        assert_eq!(pane.composer.text(), "/compact");
+    }
 }
 
 fn tip_rect(pane: &OpenCodePane, id: &str) -> Rect {
