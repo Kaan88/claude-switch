@@ -276,9 +276,7 @@ impl AppState {
                 let running = self.tabs.list.iter().any(|tab| tab.id != id && tab.any_running());
                 let (native_live, native_active_tabs) =
                     self.native_work_total(self.tabs.list.iter().filter(|t| t.id != id));
-                let native_work = crate::tabs::OpenCodeWork::total(
-                    self.tabs.list.iter().filter(|t| t.id != id && t.native.is_some()),
-                );
+                let native_work = crate::tabs::OpenCodeWork::total(self.tabs.list.iter().filter(|t| t.id != id));
                 if running || native_live.any() || native_work.any() {
                     let mut parts = Vec::new();
                     if running {

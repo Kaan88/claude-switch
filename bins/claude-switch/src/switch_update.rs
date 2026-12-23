@@ -578,11 +578,8 @@ impl AppState {
     /// program runs (release review of 0.1.17, 5).
     fn restart_busy(&self) -> Option<String> {
         let now = std::time::Instant::now();
-        if let Some(why) = self
-            .tabs
-            .list
-            .iter()
-            .find_map(|t| tab_working_inner(t, t.native.is_some().then(|| self.native_work(t)), now))
+        if let Some(why) =
+            self.tabs.list.iter().find_map(|t| tab_working_inner(t, t.is_native().then(|| self.native_work(t)), now))
         {
             return Some(why);
         }

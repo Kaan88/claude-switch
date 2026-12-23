@@ -394,7 +394,7 @@ impl AppState {
     /// them, and the question says so rather than losing them unseen (review 2, 2026-12-03).
     pub fn ask_close_tab(&mut self, id: u64) {
         let Some(tab) = self.tabs.get(id) else { return };
-        if tab.native.is_some() {
+        if tab.is_native() {
             let live = self.native_work(tab);
             let work = tab.opencode_work();
             if live.any() || work.any() || tab.any_running() {
