@@ -183,6 +183,14 @@ impl Run {
 
     /// As the pane does at every drain.
     fn drain(&mut self) {
+        // What still waits here for the model that is left is held now: not at the pick, which may be
+        // taken back before.
+        if self.meter.switch.lock().unwrap().is_some() {
+            let inner = self.port.inner.lock().unwrap();
+            for sent in self.sent.iter_mut().filter(|s| inner.line.iter().any(|w| w.id == s.id)) {
+                sent.pressed = None;
+            }
+        }
         self.port.submitting(&self.saving.iter().map(|s| s.id.clone()).collect::<Vec<_>>());
         for update in self.port.drain() {
             match update {
@@ -481,13 +489,6 @@ impl Run {
             }
         }
         self.command(command);
-        // What still waits here for the model that is left is held at the next look.
-        if self.meter.switch.lock().unwrap().is_some() {
-            let inner = self.port.inner.lock().unwrap();
-            for sent in self.sent.iter_mut().filter(|s| inner.line.iter().any(|w| w.id == s.id)) {
-                sent.pressed = None;
-            }
-        }
         self.picked = true;
         true
     }
