@@ -15,18 +15,19 @@ Keep Switch running and the PC awake while you use it.
    `my-team.cloudflareaccess.com`), **App AUD** (the application's Audience tag), and **Your
    email** (the address you sign in to Access with; separate several with commas). Switch checks
    the address itself: anyone else is refused, even if the Access policy lets them in, and
-   without an address nothing is served. A changed address is used only when you press Enter in
-   the field, because half of one can be somebody else's. If you leave the field, it stays there
-   with "Press Enter to use it."; closing Settings in any way, or quitting, drops it. It reads
-   once it is saved. If that fails, or another window saved an address meanwhile, the saved one
-   stays in use and Switch says so, with what you typed; if you were quitting, the window stays
-   open for that, and closes when you close it again. The other fields are used after a short pause.
+   without an address nothing is served. What you type in a field is neither used nor saved until
+   you press Enter, go to another field or page, or press **Close**; Escape, a click beside
+   Settings and quitting drop it. A value that cannot be right is refused with the reason. If
+   another window changed the same field meanwhile, or the change cannot be saved, the saved value
+   stays and Switch says so, with what you typed; if you were quitting, the window stays open for
+   that, and closes when you close it again.
 4. Turn on **Phone view**, open your public HTTPS hostname on the phone, and sign in with Access.
-   Turn off **Phone view** to release the port. It is one setting for all Switch windows: one of
-   them serves the phone, with its own tabs, and another takes over when that one closes. An
-   address you change in another window than that is used within about three seconds: the phone's
-   connection ends, and only the new address reads from then on, still with the same tabs. If the phone view stops
-   by itself, the switch says why, and Switch starts it again after a few seconds.
+   Turn off **Phone view** to release the port. These are one set of settings for all Switch
+   windows, and each window serves only what is saved: one of them serves the phone, with its own
+   tabs, and another takes over when that one closes. What you change or turn off in another
+   window than that counts there within about three seconds. A changed address ends the phone's
+   connection, and only the new one reads from then on, still with the same tabs. If the phone
+   view stops by itself, the switch says why, and Switch starts it again after a few seconds.
 
 The phone shows conversation text, reasoning, tools and their results, and pending cards.
 Use **Earlier** to load more history. Answer questions and approve tools on the PC.

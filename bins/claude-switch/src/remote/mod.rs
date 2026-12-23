@@ -35,40 +35,54 @@ struct Endpoint {
 
 impl Endpoint {
     fn read(settings: &Remote) -> Result<Self, &'static str> {
-        let port = settings
-            .port
-            .trim()
-            .parse::<u16>()
-            .ok()
-            .filter(|port| *port != 0)
-            .ok_or("Enter a port from 1 to 65535.")?;
-        let host = settings.hostname.trim().to_ascii_lowercase();
-        if !dns_name(&host) || !host.contains('.') || host.parse::<Ipv4Addr>().is_ok() {
-            return Err("Enter the public hostname without https:// or a path.");
-        }
-        let team = settings.team_domain.trim().to_ascii_lowercase();
-        let team = team.strip_prefix("https://").unwrap_or(&team);
-        let team = team.strip_suffix('/').unwrap_or(team);
-        if !team.strip_suffix(".cloudflareaccess.com").is_some_and(|name| dns_name(name) && !name.contains('.')) {
-            return Err("Enter your team's cloudflareaccess.com domain.");
-        }
-        let audience = settings.audience.trim();
-        if audience.is_empty()
-            || audience.len() > 256
-            || !audience.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            return Err("Enter the Access application's AUD tag.");
-        }
-        let readers = addresses(&settings.emails).ok_or("Enter the email address you sign in with.")?;
-        Ok(Self { port, host, issuer: format!("https://{team}"), audience: audience.into(), readers })
+        Ok(Self {
+            port: port(&settings.port)?,
+            host: hostname(&settings.hostname)?,
+            issuer: format!("https://{}", team(&settings.team_domain)?),
+            audience: audience(&settings.audience)?,
+            readers: addresses(&settings.emails)?,
+        })
     }
 }
 
-/// The addresses in `text`. `None` without any, and when one of them is not a whole address: a
+pub(crate) fn port(text: &str) -> Result<u16, &'static str> {
+    text.trim().parse().ok().filter(|port| *port != 0).ok_or("Enter a port from 1 to 65535.")
+}
+
+pub(crate) fn hostname(text: &str) -> Result<String, &'static str> {
+    let host = text.trim().to_ascii_lowercase();
+    if !dns_name(&host) || !host.contains('.') || host.parse::<Ipv4Addr>().is_ok() {
+        return Err("Enter the public hostname without https:// or a path.");
+    }
+    Ok(host)
+}
+
+pub(crate) fn team(text: &str) -> Result<String, &'static str> {
+    let team = text.trim().to_ascii_lowercase();
+    let team = team.strip_prefix("https://").unwrap_or(&team);
+    let team = team.strip_suffix('/').unwrap_or(team);
+    if !team.strip_suffix(".cloudflareaccess.com").is_some_and(|name| dns_name(name) && !name.contains('.')) {
+        return Err("Enter your team's cloudflareaccess.com domain.");
+    }
+    Ok(team.to_owned())
+}
+
+pub(crate) fn audience(text: &str) -> Result<String, &'static str> {
+    let audience = text.trim();
+    if audience.is_empty()
+        || audience.len() > 256
+        || !audience.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("Enter the Access application's AUD tag.");
+    }
+    Ok(audience.to_owned())
+}
+
+/// The addresses in `text`. An error without any, and when one of them is not a whole address: a
 /// typing mistake must not quietly change who may read.
-fn addresses(text: &str) -> Option<Vec<String>> {
+pub(crate) fn addresses(text: &str) -> Result<Vec<String>, &'static str> {
     let entries = text.split(|c: char| matches!(c, ',' | ';') || c.is_whitespace()).filter(|entry| !entry.is_empty());
-    let readers: Vec<String> = entries
+    let readers: Option<Vec<String>> = entries
         .map(|entry| {
             let (name, domain) = entry.split_once('@')?;
             let whole = !name.is_empty()
@@ -77,8 +91,8 @@ fn addresses(text: &str) -> Option<Vec<String>> {
                 && dns_name(domain);
             whole.then(|| entry.to_owned())
         })
-        .collect::<Option<_>>()?;
-    (!readers.is_empty()).then_some(readers)
+        .collect();
+    readers.filter(|readers| !readers.is_empty()).ok_or("Enter the email address you sign in with.")
 }
 
 fn dns_name(name: &str) -> bool {
@@ -93,10 +107,6 @@ fn dns_name(name: &str) -> bool {
         })
 }
 
-/// How long after the last key a change typed in Settings is used: each one ends the phone's
-/// connection, and half a port number is another port. The addresses wait for more than a pause
-/// (`dialogs::use_typed_emails`).
-const TYPED: Duration = Duration::from_secs(1);
 /// How often the saved settings are read while Remote is on, so switching it off in one window
 /// ends it in all, and how often a port that was in use is tried again.
 const CHECK: Duration = Duration::from_secs(3);
@@ -179,18 +189,13 @@ pub(crate) struct Service {
     requested: Option<Remote>,
     server: Option<Server>,
     pub(crate) error: Option<String>,
-    /// When what was typed in Settings is used.
-    typed: Option<Instant>,
-    /// The addresses entered in Settings, until their save has ended: they read after it, not before.
-    pub(crate) saving: Option<String>,
-    /// Why they were not saved, when the window was already closing: it stays open to say so.
+    /// What was entered in Settings and not saved, found when the window was already closing: it
+    /// stays open to say so.
     pub(crate) refused_at_exit: Option<String>,
-    /// Texts another window saved, which may still be typed there: a later read must find the same.
-    unconfirmed: bool,
     /// The next [`CHECK`] or [`CHECK_OFF`].
     check: Option<Instant>,
-    /// The saved settings being read, and the ones here when that began.
-    saved: Option<(Remote, Ticket<Option<Remote>>)>,
+    /// The saved settings, being read.
+    read: Option<Ticket<Option<Remote>>>,
     /// When a chat's change was last sent to the server, and when the next one waits to be.
     published: Option<Instant>,
     publish: Option<Instant>,
@@ -201,10 +206,8 @@ impl Service {
         self.server = None;
         self.requested = None;
         self.error = None;
-        self.typed = None;
-        self.unconfirmed = false;
         self.check = None;
-        self.saved = None;
+        self.read = None;
         self.published = None;
         self.publish = None;
     }
@@ -226,6 +229,12 @@ impl Service {
         self.server.as_ref().and(self.requested.as_ref()).map(|settings| settings.port.as_str())
     }
 
+    /// The settings in use, or tried again.
+    #[cfg(test)]
+    pub(crate) fn used(&self) -> Option<&Remote> {
+        self.requested.as_ref()
+    }
+
     /// The addresses in use. Without a look at the server: something else in a test run can hold its
     /// port for a moment.
     #[cfg(test)]
@@ -235,17 +244,17 @@ impl Service {
 
     /// When [`AppState::remote_tick`] has something to do.
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        self.typed.into_iter().chain(self.check).chain(self.publish).min()
+        self.check.into_iter().chain(self.publish).min()
     }
 
+    /// The running server's port goes over to the next one, and whoever may not read any more is out.
+    /// A read that began under other settings is dropped: it may be older than these.
     fn configure(&mut self, settings: &Remote, allowed: bool) {
         if !allowed || !settings.enabled {
             self.stop();
             self.check = allowed.then(|| Instant::now() + CHECK_OFF);
             return;
         }
-        self.typed = None;
-        self.unconfirmed = false;
         if self.requested.as_ref() == Some(settings) {
             return;
         }
@@ -269,85 +278,29 @@ impl Service {
 }
 
 impl AppState {
+    /// Serves the phone as Settings › Remote is saved: what is entered here and not saved yet does
+    /// not count.
     pub(crate) fn configure_remote(&mut self) {
-        self.serve_remote(&self.usable_remote());
-    }
-
-    fn serve_remote(&mut self, settings: &Remote) {
-        self.remote.configure(settings, !self.source.is_demo() && !self.config_damaged);
+        let settings = self.saved_config().remote.clone();
+        self.remote.configure(&settings, !self.source.is_demo() && !self.config_damaged);
         self.publish_remote();
-    }
-
-    /// The settings here, with the addresses that are saved: a save can still be refused.
-    fn usable_remote(&self) -> Remote {
-        Remote { emails: self.saved_config().remote.emails.clone(), ..self.config.remote.clone() }
-    }
-
-    /// Enter was pressed after `emails` in Settings: they are used once they are saved.
-    pub(crate) fn save_remote_emails(&mut self, emails: String) {
-        self.config.remote.emails.clone_from(&emails);
-        self.remote.saving = Some(emails);
-        self.save_config();
-    }
-
-    /// A save has ended, or a later one is on its way; `refused` says why something was not saved.
-    pub(crate) fn remote_emails_saved(&mut self, refused: Option<String>) {
-        let saved = self.saved_config().remote.emails.clone();
-        if let Some(emails) = self.remote.saving.take_if(|emails| **emails != saved) {
-            if self.config_job.is_some() && self.config.remote.emails == emails {
-                self.remote.saving = Some(emails);
-            } else {
-                self.config.remote.emails.clone_from(&saved);
-                crate::dialogs::remote_emails_refused(self, &emails, &saved);
-                let why = refused.map(|why| format!("{why} ")).unwrap_or_default();
-                let used = if saved.is_empty() { "None is" } else { &format!("{saved} is still") };
-                let text = format!("{why}{used} in use. You typed: {emails}");
-                self.remote.refused_at_exit = self.quit.then(|| text.clone());
-                self.error("Your email was not changed", text);
-            }
-        } else {
-            self.remote.saving = None;
-        }
-    }
-
-    /// The saved addresses read from now on, and those they replace do not. The server keeps its port
-    /// meanwhile, and what is still being typed in another field stays out.
-    fn use_saved_remote_emails(&mut self) {
-        let saved = &self.saved_config().remote.emails;
-        let Some(requested) = self.remote.requested.as_ref().filter(|settings| settings.emails != *saved) else {
-            return;
-        };
-        let settings = Remote { emails: saved.clone(), ..requested.clone() };
-        let (typed, unconfirmed) = (self.remote.typed, self.remote.unconfirmed);
-        self.serve_remote(&settings);
-        self.remote.typed = typed;
-        self.remote.unconfirmed = unconfirmed;
-    }
-
-    /// A text in Settings › Remote was edited: it is used once the typing pauses. Nothing listens
-    /// while Remote is off, so there is nothing to wait for then.
-    pub(crate) fn remote_typed(&mut self, now: Instant) {
-        self.remote.typed = self.config.remote.enabled.then_some(now + TYPED);
     }
 
     /// What is due at [`Service::deadline`]. True when the window should be drawn again.
     pub(crate) fn remote_tick(&mut self, now: Instant) -> bool {
         let error = self.remote.error.clone();
-        if self.remote.typed.is_some_and(|at| at <= now) {
-            self.configure_remote();
-        }
         if self.remote.check.is_some_and(|at| at <= now) {
-            let enabled = self.config.remote.enabled;
-            let settled = self.remote.typed.is_none() && !self.remote.unconfirmed;
+            self.remote.check = Some(now + if self.saved_config().remote.enabled { CHECK } else { CHECK_OFF });
             if let Some(why) = self.remote.ended() {
                 // Said until the next check, which starts it again.
                 self.remote.error = Some(why);
-            } else if enabled && settled && self.remote.server.is_none() {
-                self.remote.requested = None;
-                self.configure_remote();
+            } else if self.remote.read.is_none()
+                && let Source::Real(roots) = &self.source
+            {
+                let roots = roots.clone();
+                let read = move || claude_switch_core::config::saved_remote(&roots);
+                self.remote.read = Some(save_queue::aside(self.wake_fn(), read));
             }
-            self.remote.check = Some(now + if enabled { CHECK } else { CHECK_OFF });
-            self.read_saved_remote();
             // Whatever closed or changed a tab without saying so here.
             self.publish_remote_soon(now);
         }
@@ -355,83 +308,45 @@ impl AppState {
             self.remote.published = Some(now);
             self.publish_remote();
         }
-        let changed = self.take_saved_remote(now) | (self.remote.error != error);
+        let changed = self.take_saved_remote() | (self.remote.error != error);
         if changed {
             crate::dialogs::refresh_remote_rows(self);
         }
         changed
     }
 
-    /// Whether the settings here are the saved ones, with no edit or save on its way.
-    fn remote_is_saved(&self) -> bool {
-        self.config_job.is_none() && self.config.remote == self.saved_config().remote
-    }
-
-    fn read_saved_remote(&mut self) {
-        if self.remote.saved.is_some() || !self.remote_is_saved() {
-            return;
-        }
-        let Source::Real(roots) = &self.source else { return };
-        let roots = roots.clone();
-        let ticket = save_queue::submit(self.wake_fn(), move || claude_switch_core::config::saved_remote(&roots));
-        self.remote.saved = Some((self.config.remote.clone(), ticket));
-    }
-
-    /// Takes over what another window saved. An edit made here since the read began wins.
-    fn take_saved_remote(&mut self, now: Instant) -> bool {
-        let Some((here, ticket)) = self.remote.saved.take() else { return false };
-        let saved = match ticket.poll() {
+    /// Follows what is saved, perhaps by another window, also while a change made here waits to be
+    /// saved. A server that does not run is started here, never on settings that may be old.
+    fn take_saved_remote(&mut self) -> bool {
+        let Some(read) = self.remote.read.take() else { return false };
+        let saved = match read.poll() {
             Poll::Pending => {
-                self.remote.saved = Some((here, ticket));
+                self.remote.read = Some(read);
                 return false;
             }
             Poll::Done(Some(saved)) => saved,
             Poll::Done(None) | Poll::Lost => return false,
         };
-        if self.config.remote != here || !self.remote_is_saved() {
+        // A save that has ended says what the file held after it, and this read may be older.
+        if self.collect_config() {
+            return true;
+        }
+        let changed = saved != self.saved_config().remote;
+        if changed {
+            self.adopt_saved_remote(saved);
+        } else if self.remote.server.is_none() && saved.enabled {
+            self.remote.requested = None;
+        } else {
             return false;
         }
-        if saved == here {
-            if self.remote.unconfirmed {
-                self.configure_remote();
-            }
-            return false;
-        }
-        self.adopt_saved_remote(saved);
-        self.remote_adopted(&here, now);
-        true
+        self.configure_remote();
+        changed
     }
 
-    /// A save of the settings has ended; `before` were the ones here.
-    pub(crate) fn remote_saved(&mut self, before: &Remote) {
-        if self.config_damaged {
-            self.configure_remote();
-        } else if self.config.remote != *before {
-            self.remote_adopted(before, Instant::now());
-        } else {
-            self.use_saved_remote_emails();
-        }
+    /// A save of the settings has ended, and what they are now is known.
+    pub(crate) fn remote_saved(&mut self) {
+        self.configure_remote();
         crate::dialogs::refresh_remote_rows(self);
-    }
-
-    /// The settings came from another window; `before` were the ones here.
-    ///
-    /// Settings saves every key typed, so a text may be half of one: it is used once a later read
-    /// finds it unchanged. The addresses are only saved whole: they count at once, with the other
-    /// texts as they are in use. So does turning Remote on or off.
-    fn remote_adopted(&mut self, before: &Remote, now: Instant) {
-        let settings = self.usable_remote();
-        if !settings.enabled || settings == (Remote { enabled: true, ..before.clone() }) {
-            self.configure_remote();
-            return;
-        }
-        self.use_saved_remote_emails();
-        if self.remote.requested.as_ref() == Some(&settings) {
-            self.configure_remote();
-        } else {
-            self.remote.unconfirmed = true;
-            self.remote.check = Some(now + CHECK);
-        }
     }
 
     /// A chat changed: the phone's copy follows at once, else [`PUBLISH`] after the last one.

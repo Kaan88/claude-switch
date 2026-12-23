@@ -720,8 +720,8 @@ impl AppState {
 
 /// What stopped the exit's saves: the close does not go on.
 pub(crate) enum ExitStop {
-    /// Settings › Remote › Your email was refused, and nobody has seen why.
-    Email(String),
+    /// What was entered in Settings › Remote was refused, and nobody has seen why.
+    Remote(String),
     NativeHistory(String),
     Handover(String),
     Window(claude_switch_core::Refusal),
@@ -789,7 +789,7 @@ impl AppState {
     /// per close: after a failure the next close skips it, as its message says.
     pub(crate) fn exit_saves(&mut self) -> Result<(), ExitStop> {
         if let Some(why) = self.remote.refused_at_exit.take() {
-            return Err(ExitStop::Email(why));
+            return Err(ExitStop::Remote(why));
         }
         for tab in &self.tabs.list {
             self.flush_native_history(tab.id).map_err(ExitStop::NativeHistory)?;
@@ -859,8 +859,8 @@ impl AppState {
             self.park_cancelled_codex_reviews(cx.now());
             let restarting = std::mem::take(&mut self.switch_update.restarting);
             match stop {
-                ExitStop::Email(why) => {
-                    self.error("Your email was not changed", format!("Close again to exit. {why}"));
+                ExitStop::Remote(why) => {
+                    self.error(crate::dialogs::REMOTE_NOT_SAVED, format!("Close again to exit. {why}"));
                 }
                 ExitStop::NativeHistory(error) => self.error("The window was not closed", error),
                 ExitStop::Handover(error) => self.error("Could not keep the automatic handover", error),

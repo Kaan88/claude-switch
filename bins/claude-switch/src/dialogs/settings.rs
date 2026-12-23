@@ -39,7 +39,8 @@ pub(crate) use native_page::key_jobs::{finish as finish_key_jobs, startup as sta
 pub(crate) use native_page::{AutoCheckError, AutoCheckRequest};
 pub(crate) use pages::Settings;
 pub(crate) use remote::{
-    refresh as refresh_remote_rows, refused as remote_emails_refused, typing as types_emails, use_typed_emails,
+    NOT_SAVED as REMOTE_NOT_SAVED, enter as enter_remote_draft, left as leave_remote_draft,
+    refresh as refresh_remote_rows, say_not_saved as say_remote_not_saved, typing as types_remote_draft,
 };
 
 pub(crate) fn refresh_native_endpoint_rows(st: &mut AppState, before: &[claude_switch_core::config::Endpoint]) {
@@ -410,7 +411,6 @@ pub(crate) fn settings_event(st: &mut AppState, event: SettingsEvent) {
                 settings.show_page(st, index);
                 st.settings_category = Some(name);
                 st.dialog = Some(Dialog::Settings(settings));
-                remote::refresh(st);
                 if leaving_native {
                     st.flush_native_window_edits();
                     st.apply_pending_native_model_refreshes();
@@ -418,7 +418,7 @@ pub(crate) fn settings_event(st: &mut AppState, event: SettingsEvent) {
             }
         }
     }
-    remote::catch_up(st);
+    remote::left(st);
 }
 
 fn page_form(st: &AppState, index: usize) -> Form {

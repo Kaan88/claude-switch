@@ -1,4 +1,5 @@
 use super::*;
+use claude_switch_core::config::Remote;
 
 type ConfigResult = Result<Config, Box<(claude_switch_core::Refusal, (Config, bool))>>;
 
@@ -6,6 +7,8 @@ type ConfigResult = Result<Config, Box<(claude_switch_core::Refusal, (Config, bo
 /// [`AppState::follow_native_settings`]): the settings as handed over, and its result.
 pub(crate) struct ConfigJob {
     sent: Config,
+    /// Settings › Remote as it was saved when this began: the changes to it are measured from there.
+    remote: Remote,
     ticket: crate::save_queue::Ticket<ConfigResult>,
 }
 
@@ -56,12 +59,13 @@ impl AppState {
         }
         let source = self.source.clone();
         let baseline = self.config_baseline.clone();
+        let remote = baseline.remote.clone();
         let sent = self.config.clone();
         let saving = sent.clone();
         let ticket = crate::save_queue::submit(self.wake_fn(), move || {
             source.save_config(&baseline, &saving).map_err(|error| Box::new((error, source.load_config())))
         });
-        self.config_job = Some(ConfigJob { sent, ticket });
+        self.config_job = Some(ConfigJob { sent, remote, ticket });
         if crate::save_queue::inline() {
             self.collect_config();
         }
@@ -94,10 +98,11 @@ impl AppState {
             let (file, damaged) = source.load_config();
             if !damaged {
                 taken.native_agent = file.native_agent;
+                taken.remote = file.remote;
             }
             Ok(taken)
         });
-        self.config_job = Some(ConfigJob { sent, ticket });
+        self.config_job = Some(ConfigJob { remote: sent.remote.clone(), sent, ticket });
         if crate::save_queue::inline() {
             self.collect_config();
         }
@@ -112,7 +117,7 @@ impl AppState {
             crate::save_queue::Poll::Lost => None,
         };
         let job = self.config_job.take().expect("checked above");
-        self.config_applied(&job.sent, done);
+        self.config_applied(&job.sent, job.remote, done);
         true
     }
 
@@ -130,9 +135,12 @@ impl AppState {
         &self.config_baseline
     }
 
-    /// Settings › Remote as another window saved it.
-    pub(crate) fn adopt_saved_remote(&mut self, saved: claude_switch_core::config::Remote) {
-        self.config.remote = saved.clone();
+    /// Settings › Remote as another window saved it. A save under way brings it into the settings
+    /// here, with the change that it makes.
+    pub(crate) fn adopt_saved_remote(&mut self, saved: Remote) {
+        if self.config_job.is_none() {
+            self.config.remote = saved.clone();
+        }
         self.config_baseline.remote = saved;
     }
 
@@ -141,13 +149,13 @@ impl AppState {
         // A change made while one ran is saved after it: wait for that one too.
         while let Some(job) = self.config_job.take() {
             let done = job.ticket.wait();
-            self.config_applied(&job.sent, done);
+            self.config_applied(&job.sent, job.remote, done);
         }
     }
 
-    fn config_applied(&mut self, sent: &Config, done: Option<ConfigResult>) {
+    fn config_applied(&mut self, sent: &Config, remote: Remote, done: Option<ConfigResult>) {
         let showed_history = self.config.show_opencode_sessions;
-        let remote = self.config.remote.clone();
+        let entered = self.config.remote.clone();
         let endpoints = self.config.native_agent.endpoints.clone();
         let done = match done {
             Some(done) => done,
@@ -156,7 +164,7 @@ impl AppState {
                 self.source.load_config(),
             ))),
         };
-        let mut not_saved = None;
+        let (mut not_saved, mut save_again) = (None, false);
         match done {
             Ok(saved) => {
                 // Changed here meanwhile: what was saved is the new baseline, and the edits made
@@ -186,9 +194,7 @@ impl AppState {
                     not_saved = Some(error.to_string());
                     self.error("The settings were not saved", error.to_string());
                 }
-                if edited {
-                    self.save_config();
-                }
+                save_again = edited;
             }
             Err(failed) => {
                 let (error, (file, damaged)) = *failed;
@@ -199,7 +205,8 @@ impl AppState {
                 // Not saved again at once, so a disk that keeps refusing does not loop.
                 let edited = !damaged && self.config != *sent;
                 let (config, refused) = if edited {
-                    self.source.carry_config_edits(&file, &self.config_baseline, sent, &self.config)
+                    let last = Config { remote: remote.clone(), ..self.config_baseline.clone() };
+                    self.source.carry_config_edits(&file, &last, sent, &self.config)
                 } else {
                     (file.clone(), None)
                 };
@@ -218,19 +225,22 @@ impl AppState {
                     if let Some(error) = refused {
                         self.error("The settings were not saved", error.to_string());
                     }
-                    if edited {
-                        self.save_config();
-                    }
+                    save_again = edited;
                 } else {
+                    // Nothing entered there waits for a later change: it is saved, or it is said.
+                    self.config.remote = self.config_baseline.remote.clone();
                     self.error("The settings were not saved", error.to_string());
                 }
             }
         }
-        self.remote_emails_saved(not_saved);
+        crate::dialogs::say_remote_not_saved(self, &remote, &entered, not_saved);
+        if save_again {
+            self.save_config();
+        }
         // A save can bring in another window's endpoints: the native tabs' waits are judged again.
         crate::dialogs::refresh_native_endpoint_rows(self, &endpoints);
         self.native_endpoints_changed(&endpoints);
-        self.remote_saved(&remote);
+        self.remote_saved();
         if self.config_job.is_none() {
             self.apply_pending_native_model_refreshes();
         }

@@ -34,12 +34,14 @@ pub(crate) use settings::{
     refresh_native_endpoint_rows, refresh_native_page, refresh_remote_rows, refresh_sessions_page, settings,
     settings_event, settings_page, start_key_jobs, take_claude_code_jobs,
 };
+pub(crate) use settings::{
+    REMOTE_NOT_SAVED, enter_remote_draft, leave_remote_draft, say_remote_not_saved, types_remote_draft,
+};
 #[cfg(test)]
 pub(crate) use settings::{
     close_settings, native_settings_key_env, native_settings_read_models, native_settings_take_job,
     native_settings_test_endpoint, native_settings_typed_models, native_settings_url, open_native_settings,
 };
-pub(crate) use settings::{remote_emails_refused, types_emails, use_typed_emails};
 
 pub const OK: u32 = 1;
 pub const CANCEL: u32 = 2;
@@ -1411,12 +1413,12 @@ pub fn key(st: &mut AppState, now: Instant, k: &KeyName, mods: Mods, text: Optio
     let Some(mut dialog) = st.dialog.take() else { return false };
     match &mut dialog {
         Dialog::Settings(form) => {
-            let entered = *k == KeyName::Enter && types_emails(form);
+            let entered = *k == KeyName::Enter && types_remote_draft(form);
             let o = form.key(&st.config, k, mods, text);
             st.dialog = Some(dialog);
             settings_event(st, o);
             if entered {
-                use_typed_emails(st);
+                enter_remote_draft(st);
             }
             return true;
         }

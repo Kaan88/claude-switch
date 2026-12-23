@@ -65,6 +65,37 @@ pub fn submit<T: Send + 'static>(
     wake: impl Fn() + Send + 'static,
     job: impl FnOnce() -> T + Send + 'static,
 ) -> Ticket<T> {
+    let (run, ticket) = ticketed(wake, job);
+    match threaded().then(sender).flatten() {
+        Some(queue) => {
+            if let Err(mpsc::SendError(run)) = queue.send(run) {
+                run();
+            }
+        }
+        None => run(),
+    }
+    ticket
+}
+
+/// As [`submit`], on a thread of its own: a read that must not wait for the writes. Lost when that
+/// thread cannot be started.
+pub fn aside<T: Send + 'static>(
+    wake: impl Fn() + Send + 'static,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> Ticket<T> {
+    let (run, ticket) = ticketed(wake, job);
+    if threaded() {
+        drop(std::thread::Builder::new().name("settings-read".into()).spawn(run));
+    } else {
+        run();
+    }
+    ticket
+}
+
+fn ticketed<T: Send + 'static>(
+    wake: impl Fn() + Send + 'static,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> (Job, Ticket<T>) {
     let (tx, rx) = mpsc::channel();
     let run = move || {
         // A panic ends this job only: its ticket reads as lost (the sender is dropped unsent),
@@ -75,15 +106,7 @@ pub fn submit<T: Send + 'static>(
         drop(tx);
         _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&wake));
     };
-    match threaded().then(sender).flatten() {
-        Some(queue) => {
-            if let Err(mpsc::SendError(run)) = queue.send(Box::new(run)) {
-                run();
-            }
-        }
-        None => run(),
-    }
-    Ticket(rx)
+    (Box::new(run), Ticket(rx))
 }
 
 /// Waits until every job handed over before this call has ended (the exit).

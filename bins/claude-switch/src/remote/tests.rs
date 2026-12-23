@@ -634,10 +634,9 @@ fn a_socket_that_cannot_be_registered_ends_the_server_with_the_reason() {
     assert!(service.server.is_none());
 }
 
-/// Whoever another window removed is out as soon as that is read, and the new address is in. The
-/// other texts may still be typed there: they wait for the next read.
+/// Whoever another window removed is out as soon as that is read, and all that it saved is in use.
 #[test]
-fn an_address_another_window_removed_reads_no_longer() {
+fn what_another_window_saved_is_used_at_the_first_read() {
     let (mut app, port, _scratch) = one_window("cs-remote-removed");
     let mut other = AppState::new(app.source.clone(), None, Default::default());
     let mut now = Instant::now();
@@ -646,47 +645,29 @@ fn an_address_another_window_removed_reads_no_longer() {
         app.remote_tick(now)
     };
     let over = |app: &AppState| Arc::clone(&app.remote.server.as_ref().unwrap()._over.0);
-    let used = |app: &AppState| {
-        let used = app.remote.requested.as_ref().unwrap();
-        (used.emails.clone(), used.hostname.clone(), used.port.clone())
-    };
-    let (_, host, own) = used(&app);
-    other.save_remote_emails("other@example.test".into());
     let asked = over(&app);
+    other.config.remote.emails = "other@example.test".into();
+    other.config.remote.hostname = "other.example.test".into();
+    other.save_config();
     assert!(check(&mut app));
     assert!(asked.load(Ordering::Acquire), "stopped at once");
     assert!(app.remote.server.is_some());
-    assert_eq!(app.remote.readers(), ["other@example.test"]);
+    assert_eq!(app.remote.used(), Some(&other.config.remote));
 
-    // Another field alone leaves the server on until it is confirmed.
-    other.config.remote.hostname = "half".into();
-    other.save_config();
+    // The same when a save of something else here brings it in.
     let asked = over(&app);
-    assert!(check(&mut app));
-    assert!(!asked.load(Ordering::Acquire));
-
-    // The same when a save of something else here brings it in, and with a port that is none.
-    other.config.remote.port = "x".into();
-    other.save_remote_emails("third@example.test".into());
+    other.config.remote.emails = "third@example.test".into();
+    other.save_config();
     app.config.show_usage = !app.config.show_usage;
     app.save_config();
-    app.drain_config();
     assert!(asked.load(Ordering::Acquire));
     assert!(app.remote.server.is_some());
-    assert_eq!(used(&app), ("third@example.test".into(), host.clone(), own.clone()));
-    // Those are used once they are confirmed.
-    other.config.remote.port = own.clone();
-    other.config.remote.hostname = "whole.example.test".into();
-    other.save_config();
-    check(&mut app);
-    assert_eq!(used(&app), ("third@example.test".into(), host, own.clone()));
-    check(&mut app);
-    assert_eq!(used(&app), ("third@example.test".into(), "whole.example.test".into(), own));
+    assert_eq!(app.remote.used(), Some(&other.config.remote));
 
-    // No address at all: nobody reads, also while another field waits.
+    // No address at all: nobody reads.
     let asked = over(&app);
-    other.config.remote.hostname = "half".into();
-    other.save_remote_emails(String::new());
+    other.config.remote.emails = String::new();
+    other.save_config();
     check(&mut app);
     assert!(asked.load(Ordering::Acquire) && app.remote.server.is_none());
     assert!(freed(port));
@@ -707,7 +688,8 @@ fn a_changed_address_leaves_the_phone_view_in_its_window() {
         let address = format!("reader{n}@example.test");
         // Changed in either window.
         let changed = if n % 3 == 2 { &mut first } else { &mut second };
-        changed.save_remote_emails(address.clone());
+        changed.config.remote.emails.clone_from(&address);
+        changed.save_config();
         for turn in 0..4 {
             let (one, two) = if n % 2 == 0 { (&mut first, &mut second) } else { (&mut second, &mut first) };
             check(one);
@@ -764,68 +746,24 @@ fn off_in_one_window_is_off_in_all_and_a_freed_port_is_taken() {
     // On again elsewhere: a window that had it off notices, and serves when nobody else does.
     third.config.remote.enabled = true;
     third.save_config();
+    assert!(third.remote.server.is_some());
+    third.remote.stop();
+    assert!(freed(port));
     assert!(!second.remote_tick(after(CHECK)), "looked for less often while it is off");
     assert!(second.remote_tick(after(CHECK_OFF)));
     assert!(second.remote.server.is_some() && second.config.remote.enabled);
 
-    // Half of a name typed in the other window is never used here.
-    let host = |app: &AppState| app.remote.requested.as_ref().unwrap().hostname.clone();
-    let before = host(&second);
-    for typed in ["n", "new.exam", "new.example.test"] {
-        third.config.remote.hostname = typed.into();
-        third.save_config();
-        second.remote_tick(after(CHECK));
-        assert_eq!((second.config.remote.hostname.as_str(), host(&second)), (typed, before.clone()));
-    }
-    second.remote_tick(after(CHECK));
-    assert_eq!(host(&second), "new.example.test");
-    // The server starts again on its own port, which may be held for a moment (see [`freed`]).
-    if second.remote.server.is_none() {
-        assert!(freed(port));
-        second.remote_tick(after(CHECK));
-    }
-    assert!(second.remote.server.is_some());
-
-    // Nor when a save of something else here brings it in.
-    third.config.remote.hostname = "half".into();
-    third.save_config();
-    second.config.show_usage = !second.config.show_usage;
+    // A read that began before a save here is older than it, and is not used.
+    let old = second.config.remote.clone();
+    let read = crate::save_queue::submit(|| {}, move || Some(old));
+    second.remote.read = Some(read);
+    second.config.remote.emails = "second@example.test".into();
     second.save_config();
-    second.drain_config();
-    assert_eq!((second.config.remote.hostname.as_str(), host(&second).as_str()), ("half", "new.example.test"));
-
-    // Nor when Remote is turned on before the texts are filled in.
-    third.config.remote.enabled = false;
-    third.save_config();
+    assert!(!second.take_saved_remote());
+    assert_eq!(second.remote.readers(), ["second@example.test"]);
     second.remote_tick(after(CHECK));
-    assert!(second.remote.server.is_none() && !second.config.remote.enabled);
-    third.config.remote.enabled = true;
-    third.config.remote.hostname = "whole.exam".into();
-    third.save_config();
-    second.remote_tick(after(CHECK_OFF));
-    assert!(second.remote.server.is_none() && second.config.remote.enabled);
-    third.config.remote.hostname = "whole.example.test".into();
-    third.save_config();
-    second.remote_tick(after(CHECK));
-    assert!(second.remote.server.is_none(), "it changed since the last read");
-    assert!(freed(port));
-    second.remote_tick(after(CHECK));
-    assert_eq!(host(&second), "whole.example.test");
-    assert!(second.remote.server.is_some());
+    assert_eq!(second.config.remote.emails, "second@example.test");
     second.remote.stop();
-    assert!(freed(port));
-
-    // A change made here while the file was read is not undone by it.
-    third.config.remote.enabled = true;
-    third.save_config();
-    third.configure_remote();
-    let read = crate::save_queue::submit(|| {}, move || Some(settings(port)));
-    third.remote.saved = Some((third.config.remote.clone(), read));
-    third.config.remote.emails = "second@example.test".into();
-    third.save_config();
-    assert!(!third.take_saved_remote(Instant::now()));
-    assert!(third.config.remote.enabled);
-    assert_eq!(third.config.remote.emails, "second@example.test");
 }
 
 /// They need Node. GitHub's machines have it; elsewhere a missing Node is said and is no failure.
