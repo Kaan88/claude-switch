@@ -223,6 +223,16 @@ Updated 2026-12-22. Read `DESIGN.md` first. Line numbers under "Open" are those 
   - Say on "Stop and send now" what it will end.
   - Test: the command finishes, its result arrives once, and the message arrives once and in order.
 
+- **Jump lines: animate on hover and show a glimpse of the message** (owner, 2026-12-23, for later). The marks at the right
+  edge of a chat, one per message of the user's (`view/ui/jump_lines.rs`). To do:
+  - Pointing at a mark grows it smoothly, and its neighbours a little; today it jumps from 7 to 10 px. Follow the
+    reduced-motion setting.
+  - Show a small card beside the mark with the start of the message (a few lines, and that it has pictures), instead of
+    the one-line tooltip of at most 80 characters.
+  - The same in native and Claude chats. The tooltip is asked for only through `sent_link_tip` (`view/mod.rs`), which reads
+    the Claude pane, so a native tab probably shows none (read in the code, not tried).
+  - Marks can be 6 px apart or closer: moving along them changes the card without flicker.
+
 ### Claude Code 2.1.332 to 2.1.353
 
 What Switch does not handle yet (read 2026-12-20, checked again in the code 2026-12-22; not seen in the running app):
