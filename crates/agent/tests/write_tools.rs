@@ -119,6 +119,26 @@ fn bash_reports_output_and_exit_codes() {
     assert_eq!(here, std::fs::canonicalize(&t.0).unwrap());
 }
 
+/// The call is no error, so the window and the model see none; the output and a note stay.
+#[test]
+fn bash_answers_a_search_without_a_match_as_no_failure() {
+    let t = Tree::new("bash-no-match");
+    t.file("a.txt", "one\n");
+    let cx = Context::new(t.0.clone());
+    let git = |args: &[&str]| {
+        assert!(std::process::Command::new("git").args(args).current_dir(&t.0).status().unwrap().success());
+    };
+    git(&["init", "-q"]);
+    git(&["add", "a.txt"]);
+    let out = run(&cx, "echo before; git grep zzz", 60_000).unwrap();
+    assert!(
+        out.starts_with("before") && out.contains("[Exit code 1 from git grep means that nothing was found."),
+        "{out}"
+    );
+    let err = run(&cx, "git grep one nosuchrevision", 60_000).unwrap_err();
+    assert!(err.contains("Exit code 128"), "{err}");
+}
+
 #[test]
 fn bash_shows_both_ends_and_read_opens_the_private_full_output() {
     let t = Tree::new("bashcut");

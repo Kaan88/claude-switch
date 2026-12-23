@@ -22,6 +22,7 @@ pub(crate) mod capture;
 mod capture_budget;
 pub(crate) mod capture_space;
 mod edit;
+mod exit_codes;
 pub mod fetch;
 mod git_ssh;
 mod glob;

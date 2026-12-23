@@ -98,6 +98,45 @@ pub fn analyze(shell: Shell, script: &str) -> ScriptAnalysis {
     analyze_with_context(shell, script, Path::new(""), &EnvView::process())
 }
 
+/// The names of the commands `script` runs directly and at most once: in no block, loop, function
+/// or subshell. In Bash `None` when the script holds anything but such commands, as a test, a
+/// negation or an assignment has an exit code of its own.
+pub(crate) fn direct_commands(shell: Shell, script: &str) -> Option<Vec<String>> {
+    let tree = match shell {
+        Shell::Bash => try_parse_shell(script)?,
+        Shell::PowerShell => {
+            let mut parser = Parser::new();
+            parser.set_language(&tree_sitter_powershell::LANGUAGE.into()).ok()?;
+            parser.parse(mask_powershell_quirks(script), None)?
+        }
+    };
+    let mut names = Vec::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        let mut cursor = node.walk();
+        let mut children = node.named_children(&mut cursor);
+        match (shell, node.kind()) {
+            (Shell::Bash, "command") => {
+                let name = children.next().filter(|c| c.kind() == "command_name")?;
+                names.push(extract_bash_literal_command_name(name, script)?.0);
+            }
+            (Shell::PowerShell, "command") => {
+                let name = children.find(|c| matches!(c.kind(), "command_name" | "command_name_expr"));
+                names.extend(name.and_then(|c| extract_ps_literal_command_name(c, script)));
+            }
+            (_, "program" | "pipeline")
+            | (Shell::Bash, "list" | "redirected_statement")
+            | (
+                Shell::PowerShell,
+                "statement_list" | "pipeline_chain" | "pipeline_chain_tail" | "assignment_expression",
+            ) => stack.extend(children),
+            (Shell::Bash, "comment" | "file_redirect") | (Shell::PowerShell, _) => {}
+            (Shell::Bash, _) => return None,
+        }
+    }
+    Some(names)
+}
+
 fn analyze_inner(
     shell: Shell,
     script: &str,

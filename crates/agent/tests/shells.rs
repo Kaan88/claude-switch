@@ -97,6 +97,18 @@ fn a_finished_shell_reports_its_exit_code_and_unknown_ids_are_refused() {
 }
 
 #[test]
+fn a_background_search_without_a_match_is_no_failure() {
+    let cx = context();
+    let dir = cx.cwd.join("no-match");
+    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&dir).status().unwrap().success());
+    let id = start(&cx, "git -C no-match grep zzz");
+    until("finished", || cx.shells.list()[0].ended.is_some());
+    assert_eq!(cx.shells.list()[0].ended.as_ref().unwrap().0, Ending::Exit(0));
+    let out = read(&cx, &id, None);
+    assert!(out.contains("[Exit code 1 from git grep means that nothing was found."), "{out}");
+}
+
+#[test]
 fn a_background_filter_finds_matches_outside_the_preview() {
     let cx = context();
     let command =
