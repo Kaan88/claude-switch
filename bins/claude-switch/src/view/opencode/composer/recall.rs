@@ -66,6 +66,14 @@ impl SavedDraft {
     }
 }
 
+#[cfg(test)]
+pub(in crate::view::opencode) type DraftHeld = (PromptText, Vec<PathBuf>);
+
+#[cfg(test)]
+fn pending_paths(pictures: &[super::pictures::Chip]) -> Vec<PathBuf> {
+    pictures.iter().filter_map(|p| p.classifying_path()).map(std::path::Path::to_path_buf).collect()
+}
+
 struct Browsing {
     generation: u64,
     /// `Some(id)` while stepping through transcript prompts with Up/Down; `None` when filled
@@ -301,6 +309,7 @@ impl Composer {
 
     /// Moves the draft out of the box, which is empty then.
     fn take_draft(&mut self) -> SavedDraft {
+        debug_assert!(!self.recall.active(), "an old prompt is no draft");
         let durable = self.saved_draft().clone();
         // Nothing held in it may go on when it comes back.
         self.editor.cancel();
@@ -341,7 +350,8 @@ impl Composer {
     /// step of its own left.
     pub(super) fn undoes_recall(&self) -> (bool, bool) {
         let back = self.recall.active() || !self.recall.before.is_empty();
-        let forth = !self.recall.after.is_empty();
+        // Not while an old prompt is shown: what Redo put in its place would be dropped with it.
+        let forth = !self.recall.active() && !self.recall.after.is_empty();
         (self.native && back && !self.editor.can_undo(), self.native && forth && !self.editor.can_redo())
     }
 
@@ -352,7 +362,8 @@ impl Composer {
         if !(if back { undoes } else { redoes }) {
             return false;
         }
-        if back && self.recall.active() {
+        self.recall.cancel_load();
+        if self.recall.active() {
             self.cancel_recall();
             return true;
         }
@@ -400,6 +411,39 @@ impl Composer {
         self.cards.invalidate();
     }
 
+    /// Every draft outside the box, each with the dropped files that are not looked at yet: the one
+    /// an old prompt is shown in place of, then those that Ctrl+Z and Ctrl+Y go to.
+    #[cfg(test)]
+    pub(in crate::view::opencode) fn set_aside(&self) -> (Option<DraftHeld>, Vec<DraftHeld>) {
+        let held = |d: &SavedDraft| (d.durable.prompt.clone(), pending_paths(&d.pictures));
+        (
+            self.recall.browsing.as_ref().map(|b| held(&b.saved)),
+            self.recall.before.iter().chain(&self.recall.after).map(held).collect(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(in crate::view::opencode) fn in_the_box(&self) -> DraftHeld {
+        (self.prompt(), pending_paths(&self.pictures))
+    }
+
+    /// As if Up had asked for an older page from the draft.
+    #[cfg(test)]
+    pub(in crate::view::opencode) fn wait_for_earlier(&mut self, generation: u64, version: u64) {
+        self.recall.loading = Some((generation, version));
+    }
+    /// Undo or Redo of the text menu, as a click on it does.
+    #[cfg(test)]
+    pub(in crate::view::opencode) fn menu_undo(&mut self, back: bool) {
+        use mdshared_ui::textarea::Outcome;
+        let (undoes, redoes) = self.undoes_recall();
+        if if back { undoes } else { redoes } {
+            let id = if back { super::MENU_UNDO } else { super::MENU_REDO };
+            self.map_editor_outcome(Outcome::AppMenu(id));
+        } else {
+            self.edit(|e| if if back { e.undo() } else { e.redo() } { Outcome::Edited } else { Outcome::Unused });
+        }
+    }
     fn show_recalled(&mut self, model: &Model, up: bool) -> bool {
         let current = self.recall.browsing.as_ref().and_then(|b| b.shown);
         let Some((id, prompt)) = step(&model.items, current, up) else {

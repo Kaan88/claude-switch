@@ -88,8 +88,8 @@ enum Waiting {
     /// without re-parsing an old `GOAL STATUS: WAITING` line. Work that still runs holds it `until`
     /// then ([`HOLD`]), `None` once that time is over.
     Work { reason: Option<String>, ids: BTreeSet<String>, answer: Answered, until: Option<Instant> },
-    /// Quiet because the model ended its reply with `GOAL STATUS: WAITING - <reason>` with no
-    /// tracked work running; wakes when a new turn finishes.
+    /// Quiet because the model ended its reply with `GOAL STATUS: WAITING - <reason>` while nothing
+    /// ran at all, so it waits for the user; wakes when a new turn finishes.
     Signal { reason: String, answer: Answered },
 }
 
@@ -116,7 +116,8 @@ pub(crate) struct Goal {
     review: Option<(Answered, Job<Option<Verdict>>)>,
     /// The answer whose review was already started or completed (prevents duplicate review calls).
     reviewed: Option<Answered>,
-    /// Background work from before this goal, which never holds it.
+    /// Background work from before this goal. It holds only an answer that says it waits, when
+    /// nothing of the goal's own runs.
     baseline_ids: BTreeSet<String>,
     /// Work it has waited for long enough. Only an answer that says so waits for it again.
     waited_ids: BTreeSet<String>,
@@ -449,6 +450,10 @@ impl Goal {
                 _ => None,
             };
             let ids: BTreeSet<String> = match &signal {
+                // With only older work running, that is what the answer means.
+                Some(Signal::Waiting(_)) if !waiting_consumed && goal_work.is_empty() && !bg.unwoken_news => {
+                    bg.running_ids.clone()
+                }
                 Some(Signal::Waiting(_)) if !waiting_consumed => goal_work,
                 None if !waiting_consumed => {
                     goal_work.difference(&self.waited_ids).filter(|id| id.starts_with(CHILD)).cloned().collect()
@@ -806,6 +811,32 @@ mod tests {
         }
         assert_eq!(goal.note, "Round limit reached");
         assert_eq!(model.model_requests().len(), 4);
+    }
+
+    /// Work from before the goal holds it only when the answer says that it waits, and then for the
+    /// same time as the goal's own work: a server that runs on ends no turn that could wake it.
+    #[test]
+    fn a_wait_with_only_older_work_running_ends_too() {
+        let model = claude_switch_agent::fake::FakeModel::start(vec![
+            say("Checked.\n\nGOAL STATUS: WAITING - the server"),
+            say(DONE),
+        ]);
+        let config = config_for(&model);
+        let session = Session::open("goal-older-server", config.clone(), Default::default(), quiet()).unwrap();
+        let mut goal = Goal::start("Check the page", 3, config);
+        goal.baseline_ids = BTreeSet::from(["shell:server".to_owned()]);
+        let work = running("shell:server");
+        assert!(goal.advance(&session, quiet(), &work));
+        turn_ends(&mut goal, &session);
+        goal.advance(&session, quiet(), &work);
+        assert_eq!(model.model_requests().len(), 1, "no review yet");
+        let due = goal.hold_until().expect("it waits for ever");
+        assert!(goal.end_hold(due));
+        until("the review", || {
+            goal.advance(&session, quiet(), &work);
+            !goal.active
+        });
+        assert_eq!(goal.note, "Met");
     }
 
     /// A subagent can ask at any moment, also right before the goal is told. That is no reason to

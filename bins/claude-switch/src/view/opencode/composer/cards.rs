@@ -344,7 +344,9 @@ impl Composer {
         }
         if restored || matches!(outcome, Outcome::Edited) {
             self.cards.expanded.take();
-            if !restored {
+            if restored {
+                self.recall.cancel_load();
+            } else {
                 // Undo and Redo move within the drafts. Only a change of the text ends that.
                 self.end_recall();
                 let end = self.editor.caret().0;
