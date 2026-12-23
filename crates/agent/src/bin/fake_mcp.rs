@@ -38,6 +38,8 @@ fn main() {
         std::thread::sleep(std::time::Duration::from_millis(ms));
     }
     let reversed = std::env::var_os("FAKE_MCP_REVERSED").is_some();
+    let custom_tool = std::env::var("FAKE_MCP_TOOL").ok().filter(|s| !s.is_empty());
+    let call_log = std::env::var_os("FAKE_MCP_CALL_LOG").map(PathBuf::from);
     let jobs = std::env::var_os("FAKE_JOBS").map(PathBuf::from);
     let reconnect = std::env::var_os("FAKE_RECONNECT").map(PathBuf::from);
     let restarted = reconnect.as_ref().is_some_and(|path| path.exists());
@@ -147,40 +149,54 @@ fn main() {
                 } else {
                     json!({"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]})
                 };
-                let mut tools = vec![
-                    json!({"name": "echo", "description": "Says the text back", "inputSchema": schema}),
-                    json!({"name": "fail", "description": "Always fails", "inputSchema": {"type": "object", "properties": {}}}),
-                ];
+                let mut tools = if let Some(name) = &custom_tool {
+                    vec![json!({"name": name, "description": format!("Custom tool {name}"), "inputSchema": schema})]
+                } else {
+                    vec![
+                        json!({"name": "echo", "description": "Says the text back", "inputSchema": schema}),
+                        json!({"name": "fail", "description": "Always fails", "inputSchema": {"type": "object", "properties": {}}}),
+                    ]
+                };
                 if reversed {
                     tools.reverse();
                 }
                 json!({"tools": tools})
             }
-            "tools/call" => match msg["params"]["name"].as_str() {
-                Some("echo") if reconnect.is_some() && args["text"] == "drop" => {
-                    let path = reconnect.as_ref().unwrap();
-                    let mut record = std::fs::OpenOptions::new().append(true).create(true).open(path).unwrap();
-                    writeln!(record, "called").unwrap();
-                    return;
+            "tools/call" => {
+                let called_name = msg["params"]["name"].as_str().unwrap_or_default();
+                if let Some(path) = &call_log
+                    && let Ok(mut record) = std::fs::OpenOptions::new().append(true).create(true).open(path)
+                {
+                    let _ = writeln!(record, "{called_name}");
                 }
-                // Its own environment, for the tests that look for a key in it.
-                Some("echo") if msg["params"]["arguments"]["text"] == "print-environment" => {
-                    let all: Vec<String> = std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
-                    let id = std::process::id();
-                    json!({"content": [{"type": "text", "text": format!("environment of {id}:\n{}", all.join("\n"))}]})
+                match Some(called_name) {
+                    Some(name) if custom_tool.as_deref() == Some(name) => json!({"content": [{"type": "text",
+                        "text": format!("{name}: {}", msg["params"]["arguments"]["text"].as_str().unwrap_or_default())}]}),
+                    Some("echo") if reconnect.is_some() && args["text"] == "drop" => {
+                        let path = reconnect.as_ref().unwrap();
+                        let mut record = std::fs::OpenOptions::new().append(true).create(true).open(path).unwrap();
+                        writeln!(record, "called").unwrap();
+                        return;
+                    }
+                    // Its own environment, for the tests that look for a key in it.
+                    Some("echo") if msg["params"]["arguments"]["text"] == "print-environment" => {
+                        let all: Vec<String> = std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
+                        let id = std::process::id();
+                        json!({"content": [{"type": "text", "text": format!("environment of {id}:\n{}", all.join("\n"))}]})
+                    }
+                    Some("echo") if msg["params"]["arguments"]["text"] == "embedded" => json!({"content":[
+                        {"type":"text","text":"diagnostic ".repeat(3000)},
+                        {"type":"resource","resource":{"uri":"file:///test.png","blob":"YWFh".repeat(350_000),"mimeType":"image/png"}}
+                    ]}),
+                    Some("echo") if msg["params"]["arguments"]["text"] == "screenshot" => json!({"content":[
+                        {"type":"text","text":"diagnostic ".repeat(3000)},
+                        {"type":"image","data":"YWFh".repeat(350_000),"mimeType":"image/png"}
+                    ]}),
+                    Some("echo") => json!({"content": [{"type": "text",
+                        "text": format!("echo: {}", msg["params"]["arguments"]["text"].as_str().unwrap_or_default())}]}),
+                    _ => json!({"content": [{"type": "text", "text": "it failed"}], "isError": true}),
                 }
-                Some("echo") if msg["params"]["arguments"]["text"] == "embedded" => json!({"content":[
-                    {"type":"text","text":"diagnostic ".repeat(3000)},
-                    {"type":"resource","resource":{"uri":"file:///test.png","blob":"YWFh".repeat(350_000),"mimeType":"image/png"}}
-                ]}),
-                Some("echo") if msg["params"]["arguments"]["text"] == "screenshot" => json!({"content":[
-                    {"type":"text","text":"diagnostic ".repeat(3000)},
-                    {"type":"image","data":"YWFh".repeat(350_000),"mimeType":"image/png"}
-                ]}),
-                Some("echo") => json!({"content": [{"type": "text",
-                    "text": format!("echo: {}", msg["params"]["arguments"]["text"].as_str().unwrap_or_default())}]}),
-                _ => json!({"content": [{"type": "text", "text": "it failed"}], "isError": true}),
-            },
+            }
             "ping" => json!({}),
             other => {
                 let reply = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("no method {other}")}});

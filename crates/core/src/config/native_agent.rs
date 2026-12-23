@@ -159,6 +159,26 @@ impl Endpoint {
             && providers
     }
 
+    /// Stable destination identity for scoping learned context limits: wire format, sign-in mode,
+    /// normalized address, and provider parameters (never the display name alone). Changing the
+    /// address, format or provider invalidates any previously learned limit. One saved while the
+    /// path was lowercased too fits only an address that is lowercase; the others are pruned.
+    pub fn window_identity(&self) -> String {
+        let url = normalize_endpoint_url(&self.base_url);
+        let mut out = format!("{}|{}|{url}", self.format.name(), u8::from(self.chatgpt));
+        if let Some(p) = &self.provider {
+            out.push('|');
+            out.push_str(&p.id);
+            for (k, v) in &p.values {
+                out.push('|');
+                out.push_str(k);
+                out.push('=');
+                out.push_str(v.trim());
+            }
+        }
+        out
+    }
+
     /// Stable fingerprint of the service this endpoint points to (format, normalized address,
     /// ChatGPT flag, and provider choice), recorded alongside the endpoint name in native history
     /// so reopening detects if an endpoint name was repointed to a different service (B17, Blocker 12).
@@ -306,6 +326,7 @@ pub enum RuleKind {
     McpTool,
     McpServer,
     Shell,
+    /// Allow all tools inside the folder without asking.
     AllTools,
     /// A Write or Edit of a path that matches this glob, relative to the folder.
     Path,
@@ -467,6 +488,16 @@ pub struct AllowedMcp {
     pub fingerprint: String,
 }
 
+/// A lower context-window limit learned from a provider refusal, kept separately from
+/// provider-discovered and user-manual model windows and scoped to the destination's stable
+/// identity (`Endpoint::window_identity`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LearnedWindow {
+    pub endpoint_identity: String,
+    pub model: String,
+    pub window: u64,
+}
+
 /// A saved rule that allows one command prefix to run outside auto mode's sandbox.
 /// Separate from ordinary allow rules (`Rule`) and created only from a refusal card.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -480,6 +511,8 @@ pub struct NativeAgent {
     /// Endpoint and model for tool-free goal reviews. None follows the tab.
     pub goal_reviewer: Option<(String, String)>,
     pub endpoints: Vec<Endpoint>,
+    /// Context limits learned from provider refusals, stored apart from `Model.context_window`.
+    pub learned_windows: Vec<LearnedWindow>,
     pub rules: Vec<Rule>,
     /// Separate saved rules allowing specific non-shell command prefixes outside auto mode's sandbox.
     pub outside_sandbox_rules: Vec<OutsideRule>,
@@ -782,6 +815,23 @@ impl NativeAgent {
         }
         let search_default =
             v["searchDefault"].as_str().map(str::to_owned).filter(|d| search.iter().any(|p| &p.name == d));
+        let mut learned_windows: Vec<LearnedWindow> = Vec::new();
+        for lw in v["learnedWindows"].as_array().into_iter().flatten().take(MAX_RULES) {
+            let (Some(endpoint_identity), Some(model), Some(window)) = (
+                lw["endpointIdentity"].as_str().map(str::trim).filter(|s| !s.is_empty()),
+                lw["model"].as_str().map(str::trim).filter(|s| !s.is_empty()),
+                lw["window"].as_u64().filter(|w| (1_024..=MAX_WINDOW).contains(w)),
+            ) else {
+                continue;
+            };
+            if !learned_windows.iter().any(|x| x.endpoint_identity == endpoint_identity && x.model == model) {
+                learned_windows.push(LearnedWindow {
+                    endpoint_identity: endpoint_identity.to_owned(),
+                    model: model.to_owned(),
+                    window,
+                });
+            }
+        }
         let mut auto_writable: Vec<String> = Vec::new();
         for f in v["autoWritable"].as_array().into_iter().flatten().take(64) {
             let Some(raw) = f.as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= MAX_PATTERN) else {
@@ -814,6 +864,7 @@ impl NativeAgent {
         }
         NativeAgent {
             endpoints,
+            learned_windows,
             rules,
             outside_sandbox_rules,
             auto_writable,
@@ -831,34 +882,120 @@ impl NativeAgent {
         }
     }
 
+    /// Learned lower context limit for `model` on `endpoint` (by stable destination identity).
+    pub fn learned_window(&self, endpoint: &Endpoint, model: &str) -> Option<u64> {
+        let id = endpoint.window_identity();
+        self.learned_windows.iter().find(|l| l.endpoint_identity == id && l.model == model).map(|l| l.window)
+    }
+
+    /// Records a lower learned context limit for `(endpoint, model)`. Returns true when changed.
+    pub fn set_learned_window(&mut self, endpoint: &Endpoint, model: &str, window: u64) -> bool {
+        let window = window.clamp(1_024, MAX_WINDOW);
+        let id = endpoint.window_identity();
+        if let Some(existing) = self.learned_windows.iter_mut().find(|l| l.endpoint_identity == id && l.model == model)
+        {
+            let next = existing.window.min(window);
+            let changed = existing.window != next;
+            existing.window = next;
+            return changed;
+        }
+        if self.learned_windows.len() >= MAX_RULES {
+            self.learned_windows.remove(0);
+        }
+        self.learned_windows.push(LearnedWindow { endpoint_identity: id, model: model.to_owned(), window });
+        true
+    }
+
+    /// Clears any learned context limit for `(endpoint, model)`. Returns true when removed.
+    pub fn clear_learned_window(&mut self, endpoint: &Endpoint, model: &str) -> bool {
+        let id = endpoint.window_identity();
+        let before = self.learned_windows.len();
+        self.learned_windows.retain(|l| !(l.endpoint_identity == id && l.model == model));
+        self.learned_windows.len() != before
+    }
+
+    /// Drops learned context limits whose endpoint destination no longer exists (e.g. after an
+    /// address, wire format, or provider change, or endpoint removal). Returns true when any dropped.
+    pub fn prune_learned_windows(&mut self) -> bool {
+        let live: Vec<String> = self.endpoints.iter().map(Endpoint::window_identity).collect();
+        let before = self.learned_windows.len();
+        self.learned_windows.retain(|l| live.iter().any(|id| id == &l.endpoint_identity));
+        self.learned_windows.len() != before
+    }
+
     /// The provider WebSearch uses: the default one, else the first; none when the list is empty.
     pub fn search_provider(&self) -> Option<&SearchProvider> {
         let named = self.search_default.as_deref().and_then(|d| self.search.iter().find(|p| p.name == d));
         named.or(self.search.first())
     }
 
-    /// The servers a native tab in `folder` starts: Switch's enabled ones, then the project's
-    /// that were allowed there as they are now. The project's not allowed come back apart.
-    pub fn mcp_for(&self, folder: &std::path::Path) -> (Vec<McpServer>, Vec<McpServer>) {
+    /// Shared authorization predicate for project `.mcp.json` servers: a project server runs
+    /// automatically only when the opened folder's filesystem identity matches a saved grant AND
+    /// the grant's recorded folder path still resolves to that same filesystem identity.
+    fn partition_mcp_servers(
+        &self,
+        folder_key: Option<&str>,
+        project_servers: &[McpServer],
+        mut grant_folder_key: impl FnMut(&str) -> Option<String>,
+    ) -> (Vec<McpServer>, Vec<McpServer>) {
         let mut run: Vec<McpServer> = self.mcp.iter().filter(|s| s.enabled).cloned().collect();
         let mut waiting = Vec::new();
-        let key = permission_folder_key(folder);
-        for s in project_mcp(folder) {
+        for s in project_servers {
             if run.iter().any(|x| x.name == s.name) {
                 continue;
             }
             let fp = s.fingerprint();
-            let allowed = key.as_deref().is_some_and(|folder_key| {
+            let allowed = folder_key.is_some_and(|fk| {
                 self.mcp_allowed.iter().any(|a| {
                     a.name == s.name
                         && a.fingerprint == fp
-                        && a.folder_id.as_deref() == Some(folder_key)
-                        && permission_folder_key(std::path::Path::new(&a.folder)).as_deref() == Some(folder_key)
+                        && a.folder_id.as_deref() == Some(fk)
+                        && grant_folder_key(&a.folder).as_deref() == Some(fk)
                 })
             });
-            if allowed { run.push(s) } else { waiting.push(s) }
+            if allowed { run.push(s.clone()) } else { waiting.push(s.clone()) }
         }
         (run, waiting)
+    }
+
+    /// Precomputes the current filesystem identity of every saved project-MCP grant's folder path
+    /// off the window thread so [`Self::mcp_for_preloaded`] enforces the exact same check as
+    /// [`Self::mcp_for`] without touching project files during UI publication.
+    pub fn preload_mcp_grant_folders(&self) -> std::collections::HashMap<String, Option<String>> {
+        let mut out = std::collections::HashMap::new();
+        for a in &self.mcp_allowed {
+            out.entry(a.folder.clone()).or_insert_with(|| permission_folder_key(std::path::Path::new(&a.folder)));
+        }
+        out
+    }
+
+    /// The servers a native tab in `folder` starts: Switch's enabled ones, then the project's
+    /// that were allowed there as they are now. The project's not allowed come back apart.
+    pub fn mcp_for(&self, folder: &std::path::Path) -> (Vec<McpServer>, Vec<McpServer>) {
+        let key = permission_folder_key(folder);
+        let project = project_mcp(folder);
+        let mut cache: std::collections::HashMap<String, Option<String>> = std::collections::HashMap::new();
+        self.partition_mcp_servers(key.as_deref(), &project, |path| {
+            cache.entry(path.to_owned()).or_insert_with(|| permission_folder_key(std::path::Path::new(path))).clone()
+        })
+    }
+
+    /// Like [`Self::mcp_for`], using a folder identity, project `.mcp.json` list, and validated
+    /// grant-folder identities already read off the window thread so session publication shares
+    /// the exact same authorization predicate without project-file I/O on the UI thread.
+    pub fn mcp_for_preloaded(
+        &self,
+        folder_key: Option<&str>,
+        project_servers: &[McpServer],
+        grant_folders: &std::collections::HashMap<String, Option<String>>,
+    ) -> (Vec<McpServer>, Vec<McpServer>) {
+        let mut extra: std::collections::HashMap<String, Option<String>> = std::collections::HashMap::new();
+        self.partition_mcp_servers(folder_key, project_servers, |path| {
+            if let Some(cached) = grant_folders.get(path) {
+                return cached.clone();
+            }
+            extra.entry(path.to_owned()).or_insert_with(|| permission_folder_key(std::path::Path::new(path))).clone()
+        })
     }
 
     /// Allows the project server `name` of `folder` as the user was shown it (`fingerprint`):
@@ -984,6 +1121,11 @@ impl NativeAgent {
                 obj
             })
             .collect();
+        let learned: Vec<Value> = self
+            .learned_windows
+            .iter()
+            .map(|l| json!({"endpointIdentity": l.endpoint_identity, "model": l.model, "window": l.window}))
+            .collect();
         let search: Vec<Value> = self
             .search
             .iter()
@@ -992,9 +1134,10 @@ impl NativeAgent {
         let outside_rules: Vec<Value> =
             self.outside_sandbox_rules.iter().map(|r| json!({"folder": r.folder, "pattern": r.pattern})).collect();
         json!({
-            "endpoints": endpoints, "rules": rules, "outsideSandboxRules": outside_rules,
-            "autoWritable": self.auto_writable, "mcp": mcp,
-            "mcpImported": self.mcp_imported, "openNotice": self.open_notice, "mcpAllowed": allowed, "chatgptHostId": self.chatgpt_host_id,
+            "endpoints": endpoints, "learnedWindows": learned, "rules": rules,
+            "outsideSandboxRules": outside_rules, "autoWritable": self.auto_writable, "mcp": mcp,
+            "mcpImported": self.mcp_imported, "openNotice": self.open_notice, "mcpAllowed": allowed,
+            "chatgptHostId": self.chatgpt_host_id,
             "search": search, "searchDefault": self.search_default, "goalReviewer": self.goal_reviewer,
         })
     }
@@ -1049,6 +1192,30 @@ mod tests {
             assert_eq!(e.window_of(unknown), None, "{unknown}: nothing is guessed");
         }
         assert_eq!(e.other_windows("opus").len(), 2);
+    }
+
+    /// Paths that differ in case are two services; a scheme and a host are not. A limit saved under
+    /// the old, lowercased address stays only where the address is that.
+    #[test]
+    fn a_learned_window_belongs_to_one_path_and_any_case_of_the_host() {
+        let at = |url: &str| Endpoint { name: url.into(), base_url: url.into(), ..Endpoint::default() };
+        let (one, two) = (at("https://Gate.example/TeamA/v1"), at("https://gate.example/teama/v1"));
+        let mut agent = NativeAgent { endpoints: vec![one.clone(), two.clone()], ..NativeAgent::default() };
+        assert!(agent.set_learned_window(&one, "opus", 90_000));
+        assert_eq!(agent.learned_window(&two, "opus"), None);
+        assert_eq!(agent.learned_window(&at("HTTPS://GATE.example/TeamA/v1/"), "opus"), Some(90_000));
+
+        let old = |url: &str| LearnedWindow {
+            endpoint_identity: two.window_identity().replace("https://gate.example/teama/v1", url),
+            model: "sonnet".into(),
+            window: 70_000,
+        };
+        agent.learned_windows = vec![old("https://gate.example/teama/v1")];
+        assert_eq!(agent.learned_window(&two, "sonnet"), Some(70_000));
+        assert_eq!(agent.learned_window(&one, "sonnet"), None);
+        agent.endpoints = vec![one];
+        assert!(agent.prune_learned_windows());
+        assert!(agent.learned_windows.is_empty());
     }
 
     #[test]
@@ -1572,5 +1739,48 @@ mod mcp_tests {
         assert!(is_browse(&s) && s.enabled);
         assert_eq!(s.args, ["mcp", "--tools", "plain"]);
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn renamed_folder_with_same_identity_asks_again_in_both_mcp_for_and_mcp_for_preloaded() {
+        let root = dir("mcp-rename");
+        let original = root.join("proj-a");
+        let renamed = root.join("proj-b");
+        std::fs::create_dir_all(&original).unwrap();
+        std::fs::write(
+            original.join(".mcp.json"),
+            r#"{"mcpServers": {"db": {"command": "db-mcp", "args": ["--ro"]}}}"#,
+        )
+        .unwrap();
+
+        let mut cfg = NativeAgent::default();
+        let (run, waiting) = cfg.mcp_for(&original);
+        assert!(run.is_empty() && waiting.len() == 1);
+        assert!(cfg.allow_mcp(&original, "db", &waiting[0].fingerprint()));
+
+        // While the original path still exists, both mcp_for and mcp_for_preloaded authorize it.
+        let orig_id = permission_folder_key(&original);
+        assert!(orig_id.is_some());
+        let orig_proj = project_mcp(&original);
+        let orig_grants = cfg.preload_mcp_grant_folders();
+        assert_eq!(cfg.mcp_for(&original).0.len(), 1);
+        assert_eq!(cfg.mcp_for_preloaded(orig_id.as_deref(), &orig_proj, &orig_grants).0.len(), 1);
+
+        // Rename the directory so its filesystem identity stays identical while the saved path moves.
+        std::fs::rename(&original, &renamed).unwrap();
+        let renamed_id = permission_folder_key(&renamed);
+        assert_eq!(renamed_id, orig_id, "renaming within the same directory keeps the filesystem identity");
+        let renamed_proj = project_mcp(&renamed);
+        let renamed_grants = cfg.preload_mcp_grant_folders();
+
+        let (run_direct, waiting_direct) = cfg.mcp_for(&renamed);
+        let (run_preloaded, waiting_preloaded) =
+            cfg.mcp_for_preloaded(renamed_id.as_deref(), &renamed_proj, &renamed_grants);
+        assert!(run_direct.is_empty() && waiting_direct.len() == 1, "mcp_for must ask again after rename");
+        assert!(
+            run_preloaded.is_empty() && waiting_preloaded.len() == 1,
+            "mcp_for_preloaded must ask again after rename just like mcp_for"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }

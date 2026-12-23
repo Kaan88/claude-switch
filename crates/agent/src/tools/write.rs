@@ -3,6 +3,7 @@
 use serde_json::{Value, json};
 
 use super::{Context, Handler, Output, Stamp, shown, string};
+use crate::undo::{Place, There, there};
 
 pub struct Write;
 
@@ -40,15 +41,18 @@ impl Write {
         let path = cx.resolve(raw_path);
         let content = string(input, "content").ok_or("content is required.")?;
         cx.check_write_boundary(rule_authorized, raw_path, &path)?;
-        if path.is_dir() {
-            return Err(format!("{} is a folder.", shown(&path)));
-        }
-        let existed = path.exists();
-        if existed {
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if meta.is_dir() {
+                return Err(format!("{} is a folder.", shown(&path)));
+            }
+            if !meta.is_file() {
+                return Err(format!("{} is not a regular file.", shown(&path)));
+            }
             check_read(cx, &path)?;
         }
-        let bytes = if existed {
-            let old = std::fs::read(&path).map_err(|e| format!("Cannot read {}: {e}", shown(&path)))?;
+        let place = Place::of(&path);
+        let old = read_now(cx, &path, &place)?;
+        let bytes = if let There::File(old) = &old {
             let mut new = if old.contains(&b'\r') && old.windows(2).any(|pair| pair == b"\r\n") {
                 content.replace("\r\n", "\n").replace('\n', "\r\n")
             } else {
@@ -63,10 +67,10 @@ impl Write {
         };
         cx.check_write_boundary(rule_authorized, raw_path, &path)?;
         cx.before_change(&path)?;
-        write_atomic(&path, &bytes)?;
-        cx.after_change(&path);
-        cx.note_read(&path);
-        Ok(if existed {
+        replace_read(&path, &place, &old, &bytes, || cx.check_write_boundary(rule_authorized, raw_path, &path))?;
+        cx.after_change(&path, &bytes);
+        cx.note_written(&path, &bytes);
+        Ok(if old != There::Nothing {
             format!("Wrote {} ({} lines).", shown(&path), content.lines().count())
         } else {
             format!("Created {} ({} lines).", shown(&path), content.lines().count())
@@ -78,21 +82,72 @@ impl Write {
 pub fn check_read(cx: &Context, path: &std::path::Path) -> Result<(), String> {
     match cx.read_stamp(path) {
         None => Err(format!("Read {} first: a file must be read before it is changed.", shown(path))),
-        Some(stamp) if Some(stamp) != Stamp::of(path) => Err(format!(
-            "{} changed since it was read (by someone else, or a command). Read it again before changing it.",
-            shown(path)
-        )),
+        Some(stamp) if Some(stamp) != Stamp::of(path) => Err(changed(path)),
         Some(_) => Ok(()),
     }
 }
 
+fn changed(path: &std::path::Path) -> String {
+    format!(
+        "{} changed since it was read (by someone else, or a command). Read it again before changing it.",
+        shown(path)
+    )
+}
+
+/// The file a tool is about to change, when it is one the agent has read.
+pub(super) fn read_now(cx: &Context, path: &std::path::Path, place: &Place) -> Result<There, String> {
+    let now = there(path, place).map_err(|e| format!("Cannot read {}: {e}", shown(path)))?;
+    match now {
+        // After the read: these bytes are then the ones the agent knows.
+        There::File(_) => check_read(cx, path)?,
+        There::Other => return Err(changed(path)),
+        There::Nothing => {}
+    }
+    Ok(now)
+}
+
+/// Writes `new` when the file is still as the tool read it, in the same place, and `allowed` agrees.
+pub(super) fn replace_read(
+    path: &std::path::Path,
+    place: &Place,
+    old: &There,
+    new: &[u8],
+    allowed: impl Fn() -> Output,
+) -> Result<(), String> {
+    let still = || {
+        allowed().map_err(std::io::Error::other)?;
+        Ok(there(path, place)? == *old)
+    };
+    if write_atomic_if(path, new, still)? { Ok(()) } else { Err(changed(path)) }
+}
+
 /// Writes beside the target and renames over it, so a reader never sees half a file.
 pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    write_atomic_if(path, bytes, || Ok(true)).map(|_| ())
+}
+
+/// [`write_atomic`], when `still` says so before anything is written and again just before the file is
+/// replaced. `false`: it did not.
+pub fn write_atomic_if(
+    path: &std::path::Path,
+    bytes: &[u8],
+    still: impl Fn() -> std::io::Result<bool>,
+) -> Result<bool, String> {
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    match still() {
+        Ok(true) => {}
+        Ok(false) => return Ok(false),
+        // Asked again below.
+        Err(e) if held(&e) => {}
+        Err(e) => return Err(format!("Cannot write {}: {e}", shown(path))),
+    }
     std::fs::create_dir_all(dir).map_err(|e| format!("Cannot make the folder {}: {e}", shown(dir)))?;
+    // Where it leads now, so that the temporary file is found again when a link changes.
+    let real = std::fs::canonicalize(dir);
+    let dir = real.as_deref().unwrap_or(dir);
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
-    let result = (|| -> std::io::Result<()> {
+    let result = (|| -> std::io::Result<bool> {
         use std::io::Write as _;
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
@@ -100,21 +155,36 @@ pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> 
         if let Ok(meta) = std::fs::metadata(path) {
             let _ = std::fs::set_permissions(&tmp, meta.permissions());
         }
-        rename(&tmp, path)
+        rename(&tmp, path, still)
     })();
-    if result.is_err() {
+    if !matches!(result, Ok(true)) {
         let _ = std::fs::remove_file(&tmp);
     }
     result.map_err(|e| format!("Cannot write {}: {e}", shown(path)))
 }
 
+/// On Windows another program may hold a file for a moment.
+fn held(e: &std::io::Error) -> bool {
+    // ERROR_SHARING_VIOLATION: how a held file answers a read.
+    cfg!(windows) && (e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32))
+}
+
 /// A rename that tries again for a moment: on Windows a scanner may hold a file just written.
-fn rename(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+fn rename(
+    from: &std::path::Path,
+    to: &std::path::Path,
+    still: impl Fn() -> std::io::Result<bool>,
+) -> std::io::Result<bool> {
     let mut tries = 0;
     loop {
-        match std::fs::rename(from, to) {
-            Ok(()) => return Ok(()),
-            Err(e) if cfg!(windows) && tries < 10 && e.kind() == std::io::ErrorKind::PermissionDenied => {
+        let renamed = match still() {
+            Ok(true) => std::fs::rename(from, to),
+            Ok(false) => return Ok(false),
+            Err(e) => Err(e),
+        };
+        match renamed {
+            Ok(()) => return Ok(true),
+            Err(e) if tries < 10 && held(&e) => {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(50 * tries));
             }
@@ -124,9 +194,116 @@ fn rename(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
+mod tests {
+    #[test]
+    fn a_file_that_changes_while_its_replacement_is_written_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.txt");
+        std::fs::write(&path, "a").unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let replaced = super::write_atomic_if(&path, b"b", || {
+            asked.borrow_mut().push(std::fs::read_dir(dir.path()).unwrap().count());
+            if asked.borrow().len() == 1 {
+                return Ok(true);
+            }
+            std::fs::write(&path, "mine").unwrap();
+            Ok(false)
+        });
+        assert_eq!(asked.into_inner(), [1, 2], "asked first, and once the new text is written");
+        assert_eq!(replaced, Ok(false));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "nothing is left beside it");
+    }
+
+    #[test]
+    fn no_folder_is_made_for_a_file_that_may_not_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new").join("f.txt");
+        assert_eq!(super::write_atomic_if(&path, b"b", || Ok(false)), Ok(false));
+        super::write_atomic_if(&path, b"b", || Err(std::io::Error::other("not allowed"))).unwrap_err();
+        assert!(!dir.path().join("new").exists());
+    }
+}
+
+#[cfg(test)]
 mod protected_boundary_tests {
     use super::*;
     use crate::rules::Rules;
+
+    #[test]
+    fn a_folder_that_is_no_longer_allowed_while_a_tool_writes_is_not_written_to() {
+        for edit in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (cwd, extra) = (dir.path().join("cwd"), dir.path().join("extra"));
+            std::fs::create_dir(&cwd).unwrap();
+            std::fs::create_dir(&extra).unwrap();
+            let f = extra.join("f.txt");
+            std::fs::write(&f, "text").unwrap();
+            let mut rules = Rules::default();
+            rules.allowed_folders.push(extra);
+            let shared = rules.shared();
+            let undo = std::sync::Arc::new(crate::undo::Undo::open(dir.path().join("u")));
+            let live = shared.clone();
+            let mut cx = Context::new(cwd).with_undo(undo.clone());
+            cx.bash_rules = Some(shared);
+            cx.set_anchor(Some("A".into()));
+            cx.note_read(&f);
+            let input =
+                serde_json::json!({"file_path": f, "content": "agent", "old_string": "text", "new_string": "agent"});
+            let input = input.as_object().unwrap();
+            let write = || {
+                if edit {
+                    super::super::Edit::call_checked(&cx, input, true)
+                } else {
+                    Write::call_checked(&cx, input, true)
+                }
+            };
+            write().expect("allowed until the folder goes");
+            std::fs::write(&f, "text").unwrap();
+            cx.note_read(&f);
+            *undo.meanwhile.lock().unwrap() = Some(Box::new(move |_| live.write().unwrap().allowed_folders.clear()));
+            assert!(write().unwrap_err().contains("outside the working folder"));
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), "text", "edit: {edit}");
+        }
+    }
+
+    /// Nothing of a file the agent has not read is loaded.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_was_not_read_is_refused_before_it_is_opened() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("f.txt");
+        std::fs::write(&f, "text").unwrap();
+        let _held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&f).unwrap();
+        let cx = Context::new(dir.path().to_path_buf());
+        let input =
+            serde_json::json!({"file_path": f, "content": "agent", "old_string": "text", "new_string": "agent"});
+        let input = input.as_object().unwrap();
+        for out in [Write.call(&cx, input), super::super::Edit.call(&cx, input)] {
+            let why = out.unwrap_err();
+            assert!(why.contains("must be read before it is changed"), "{why}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_named_pipe_is_refused_and_not_waited_for() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("pipe");
+        let name = std::ffi::CString::new(f.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` is a C string that lives through the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (done, answered) = std::sync::mpsc::channel();
+        let cx = Context::new(dir.path().to_path_buf());
+        std::thread::spawn(move || {
+            let input = serde_json::json!({"file_path": f, "content": "agent"});
+            let _ = done.send(Write.call(&cx, input.as_object().unwrap()));
+        });
+        let out = answered.recv_timeout(std::time::Duration::from_secs(10)).expect("waited for the pipe");
+        assert!(out.unwrap_err().contains("not a regular file"));
+    }
 
     #[test]
     fn write_and_edit_share_protected_path_decision_and_recheck_at_write_boundary() {

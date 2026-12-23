@@ -22,6 +22,7 @@ mod native_page;
 mod native_providers;
 mod pages;
 pub(crate) mod peek;
+mod remote;
 mod theme_editor;
 mod tiles;
 pub(crate) use cc_advanced::Page as CcPage;
@@ -37,6 +38,7 @@ pub(crate) use native_page::Read as NativeRead;
 pub(crate) use native_page::key_jobs::{finish as finish_key_jobs, startup as start_key_jobs};
 pub(crate) use native_page::{AutoCheckError, AutoCheckRequest};
 pub(crate) use pages::Settings;
+pub(crate) use remote::refresh as refresh_remote_rows;
 
 pub(crate) fn refresh_native_endpoint_rows(st: &mut AppState, before: &[claude_switch_core::config::Endpoint]) {
     native_page::refresh_after_save(st, before);
@@ -115,6 +117,7 @@ const PAGES: &[Page] = &[
     (HANDOVERS, handovers),
     (OPENCODE, opencode),
     (native_page::NATIVE_AGENT, native_page::rows),
+    (remote::NAME, remote::rows),
     (crate::workers_page::WORKERS, crate::workers_page::rows),
     ("Notification area", notifications),
 ];
@@ -406,6 +409,7 @@ pub(crate) fn settings_event(st: &mut AppState, event: SettingsEvent) {
                 st.settings_category = Some(name);
                 st.dialog = Some(Dialog::Settings(settings));
                 if leaving_native {
+                    st.flush_native_window_edits();
                     st.apply_pending_native_model_refreshes();
                 }
             }
@@ -778,6 +782,8 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
     }
     match o {
         Outcome::Closed => {
+            // Before the refreshed lists: a window typed just now belongs to its model's row.
+            st.flush_native_window_edits();
             st.dialog = None;
             st.apply_pending_native_model_refreshes();
         }
@@ -789,6 +795,7 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
         Outcome::Action(OPEN_HOUSEKEEPING) => st.ask_housekeeping(),
         Outcome::Action(id) if crate::workers_page::owns(id) => crate::workers_page::apply(st, id),
         Outcome::Action(id) if mcp::is_action(id) => mcp::apply(st, id),
+        Outcome::Changed { id, value } if remote::owns(id) => remote::apply(st, id, value),
         Outcome::Changed { id, value } if native_page::owns(id) => native_page::apply(st, id, Some(value)),
         Outcome::Action(id) if native_page::owns(id) => native_page::apply(st, id, None),
         Outcome::Changed { id, value } if chat_page::owns(id) => {
@@ -1393,6 +1400,7 @@ mod tests {
                 native_page::NEW_SEARCH_URL,
                 native_page::ADD_SEARCH,
             ],
+            &[remote::ENABLED, remote::PORT, remote::HOSTNAME, remote::TEAM, remote::AUD, remote::EMAILS],
             // Settings › Workers: its rows follow workers.json (`workers_page::tests`).
             &[],
             &[SET_TRAY, SET_CLOSE_TO_TRAY],

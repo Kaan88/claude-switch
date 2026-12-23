@@ -123,6 +123,8 @@ pub trait Observer: Send + Sync {
     fn steered(&self, message: &Message);
 }
 
+type McpAskLookup = Box<dyn Fn(&str) -> Option<crate::approval::RecordedMcp> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct Store {
     delivery: Arc<Mutex<DeliveryCache>>,
@@ -137,6 +139,9 @@ pub struct Store {
     users: Arc<std::sync::atomic::AtomicU64>,
     /// Resolve once per machine step, before taking any conversation lock.
     point: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
+    /// Lookup for the exact `{server, tool, fingerprint}` bound to an MCP permission question
+    /// when `ToolConfirmation` is persisted to history.
+    mcp_ask_lookup: Arc<OnceLock<McpAskLookup>>,
 }
 
 impl Store {
@@ -151,6 +156,7 @@ impl Store {
             delivery: Arc::default(),
             id: id.into(),
             point: Arc::new(point),
+            mcp_ask_lookup: Arc::default(),
             conversation: Arc::new(Mutex::new(conversation)),
             observer,
             users: Arc::new(std::sync::atomic::AtomicU64::new(
@@ -160,6 +166,13 @@ impl Store {
             pending: Arc::default(),
             version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
+    }
+
+    pub(crate) fn set_mcp_ask_lookup(
+        &self,
+        lookup: impl Fn(&str) -> Option<crate::approval::RecordedMcp> + Send + Sync + 'static,
+    ) {
+        let _ = self.mcp_ask_lookup.set(Box::new(lookup));
     }
 
     pub fn id(&self) -> &str {
@@ -427,6 +440,30 @@ impl EffectHandler<Loaded, Effect> for Store {
                             reads.lock().unwrap().annotate(m);
                         } else {
                             m.metadata.set_operation_note("background", "reads", serde_json::json!([]));
+                        }
+                    }
+                    if let Some(lookup) = self.mcp_ask_lookup.get() {
+                        let mut recorded = serde_json::Map::new();
+                        for c in &m.content {
+                            if let oi_kit_provider_types::conversation::message::MessageContent::ActionRequired(a) = c
+                                && let oi_kit_provider_types::conversation::message::ActionRequiredData::ToolConfirmation {
+                                    id,
+                                    tool_name,
+                                    ..
+                                } = &a.data
+                                && tool_name.starts_with(crate::mcp::PREFIX)
+                                && let Some(info) = lookup(id)
+                                && let Ok(val) = serde_json::to_value(&info)
+                            {
+                                recorded.insert(id.clone(), val);
+                            }
+                        }
+                        if !recorded.is_empty() {
+                            m.metadata.set_operation_note(
+                                "native",
+                                crate::approval::MCP_ASKS_NOTE,
+                                serde_json::Value::Object(recorded),
+                            );
                         }
                     }
                     match batch.last_mut() {

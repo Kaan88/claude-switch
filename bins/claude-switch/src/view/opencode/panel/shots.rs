@@ -922,6 +922,7 @@ fn opencode_compact_shots() {
         .map(|(script, title, state)| Shell {
             id: title.into(),
             script,
+            is_call: false,
             title: title.into(),
             started: Some(now - 20000),
             ended: (!state.active()).then_some(now - 9000),
@@ -1009,6 +1010,7 @@ fn mixed_panel(side: Side) -> OpenCodePane {
             id: format!("shell_{i}"),
             state: if i == 5 { ChildState::Running } else { ChildState::Finished },
             script: false,
+            is_call: false,
             title: format!("cargo test -p package-{i}"),
             started: Some(at + i * 60_000),
             ended: (i != 5).then_some(at + i * 60_000 + 9_000),
@@ -1130,7 +1132,7 @@ fn native_at_completion_edit_menu_retires_the_file_row() {
     render_at(&mut pane, true, 800., 1.);
     let files = pane.composer.file_popup_bounds();
     assert!(files.h > 0.);
-    pane.composer.menu_key();
+    pane.composer.menu_key(&pane.status);
     render_at(&mut pane, true, 800., 1.);
     assert_eq!(pane.composer.file_popup_bounds().h, 0.);
     assert!(pane.composer.popup_open(), "the edit menu is open");

@@ -32,11 +32,11 @@ pub(crate) fn loader(roots: &Roots, endpoint: &Endpoint) -> KeyLoader {
 }
 
 #[cfg(test)]
-type ReadProbe = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
+pub(super) type ReadProbe = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
 
 #[cfg(test)]
 thread_local! {
-    static NEXT_LOADER: std::cell::Cell<Option<ReadProbe>> = const { std::cell::Cell::new(None) };
+    pub(super) static NEXT_LOADER: std::cell::Cell<Option<ReadProbe>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]

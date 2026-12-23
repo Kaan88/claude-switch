@@ -24,6 +24,72 @@ pub(super) const POLL: Duration = Duration::from_secs(1);
 /// A key in the terminal this recently: the user is typing there.
 pub(super) const TYPING_HOLD: Duration = Duration::from_secs(3);
 
+/// Direct per-job reader (`bridge::Watch`) for verified worker launches of active Claude goals.
+/// Keeps the global Workers inventory out of the goal's correctness path and reads only Claude's
+/// bridge state folders.
+#[derive(Default)]
+pub(crate) struct GoalJobWatch {
+    watch: std::sync::Arc<std::sync::Mutex<claude_switch_core::bridge::Watch>>,
+    reading: Option<mdshared_app::job::Job<()>>,
+    #[cfg(test)]
+    test_dirs: Option<Vec<std::path::PathBuf>>,
+}
+
+impl GoalJobWatch {
+    pub(crate) fn poll(&mut self, ids: Vec<String>, wake: impl Fn() + Send + Sync + 'static) -> bool {
+        if ids.is_empty() {
+            self.clear();
+            return false;
+        }
+        if self.reading.is_some() {
+            return true;
+        }
+        let watch = self.watch.clone();
+        #[cfg(test)]
+        let test_dirs = self.test_dirs.clone();
+        self.reading = mdshared_app::job::Job::start(wake, move |_, _| {
+            #[cfg(test)]
+            let dirs = test_dirs.unwrap_or_else(crate::bridge_folders::claude_dirs);
+            #[cfg(not(test))]
+            let dirs = crate::bridge_folders::claude_dirs();
+            watch.lock().unwrap_or_else(|e| e.into_inner()).refresh(
+                &ids,
+                &dirs,
+                claude_switch_core::bridge::process::owner_alive,
+            );
+        })
+        .ok();
+        self.reading.is_some()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.reading = None;
+        self.watch.lock().unwrap_or_else(|e| e.into_inner()).refresh(&[], &[], |_, _| false);
+    }
+
+    pub(crate) fn take(&mut self) -> bool {
+        let Some(job) = self.reading.as_ref().filter(|j| !j.running()) else { return false };
+        let _ = job.take();
+        self.reading = None;
+        true
+    }
+
+    pub(crate) fn get(&self, id: &str) -> Option<claude_switch_core::bridge::Job> {
+        self.watch.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refresh_sync(
+        &mut self,
+        ids: &[String],
+        dirs: &[std::path::PathBuf],
+        alive: impl Fn(u32, u64) -> bool,
+    ) {
+        self.test_dirs = Some(dirs.to_vec());
+        self.watch.lock().unwrap_or_else(|e| e.into_inner()).refresh(ids, dirs, alive);
+    }
+}
+
 const WAIT_WINDOW: &str = "waiting until the window is restored and dialogs are closed";
 const WAIT_HANDOVER: &str = "waiting for the handover";
 const WAIT_RENAME: &str = "waiting for the session's new name to go first";
@@ -1340,10 +1406,34 @@ impl AppState {
                 facts.hold = self.goal_hold(id, now, window_allows_writes);
             }
         }
+        let finished_owned: Vec<(String, goal::JobOutcome)> = if facts.loaded {
+            pane.model
+                .mcp_tasks
+                .iter()
+                .filter(|task| {
+                    task.status == McpStatus::Running
+                        && task.worker_launch
+                        && goal.holds_mcp(&task.id, task.tool.offset)
+                })
+                .filter_map(|task| {
+                    let job = self.goal_jobs.get(&task.job)?;
+                    if !task.matches_bridge_job(&job) {
+                        return None;
+                    }
+                    let outcome = goal::JobOutcome::from_job(&job)?;
+                    Some((task.job.clone(), outcome))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let finished_refs: Vec<(&str, goal::JobOutcome)> =
+            finished_owned.iter().map(|(id, outcome)| (id.as_str(), *outcome)).collect();
         let tab = self.tabs.get_mut(id).unwrap();
         let (Some(goal), Some(pane)) = (&mut tab.goal, &tab.pane) else { return Step::Wait };
         let mcp = if facts.loaded { open_tasks(pane).collect::<Vec<_>>() } else { Vec::new() };
         facts.mcp = &mcp;
+        facts.finished_jobs = &finished_refs;
         if !carrying && facts.session.is_some_and(|s| !s.eq_ignore_ascii_case(&goal.session)) {
             return Step::Gone;
         }
@@ -1715,30 +1805,32 @@ impl AppState {
         }
     }
 
-    /// The dialog that sets or edits a tab's goal.
-    pub(crate) fn goal_dialog(&mut self, id: u64) {
+    /// The dialog that sets or edits a tab's goal. Returns `true` when the dialog opened.
+    pub(crate) fn goal_dialog(&mut self, id: u64) -> bool {
         if let Some(text) = self.native_goal(id) {
             self.dialog = Some(dialogs::name_dialog(
                 if text.is_empty() { "Set goal" } else { "Edit goal" },
                 &text,
                 NameFor::Goal(id),
             ));
-            return;
+            return true;
         }
-        let Some(tab) = self.tabs.get(id) else { return };
+        let Some(tab) = self.tabs.get(id) else { return false };
         if goal_session(tab).is_none() {
             self.toast("A goal needs a Claude session this tab is verified to run.".into(), Instant::now());
-            return;
+            return false;
         }
         let text = tab.goal.as_ref().map_or("", |goal| goal.text.as_str());
         self.dialog =
             Some(dialogs::name_dialog(if text.is_empty() { "Set goal" } else { "Edit goal" }, text, NameFor::Goal(id)));
+        true
     }
 
     /// Sets the tab's goal (blank text clears it). It starts running, with the counter at nought.
     pub(crate) fn set_goal(&mut self, now: Instant, id: u64, text: &str) {
         if self.native_goal(id).is_some() {
-            return self.set_native_goal(id, text);
+            let _ = self.set_native_goal(id, text);
+            return;
         }
         self.goal_next = None;
         if goal::clean(text).is_none() {
@@ -1769,7 +1861,8 @@ impl AppState {
 
     pub(crate) fn clear_goal(&mut self, id: u64) {
         if self.native_goal(id).is_some() {
-            return self.set_native_goal(id, "");
+            let _ = self.set_native_goal(id, "");
+            return;
         }
         self.goal_next = None;
         let Some(tab) = self.tabs.get_mut(id) else { return };
@@ -2014,7 +2107,9 @@ impl AppState {
             return self.native_goal_action(id, item);
         }
         match item {
-            EDIT => self.goal_dialog(id),
+            EDIT => {
+                let _ = self.goal_dialog(id);
+            }
             TOGGLE => self.toggle_goal(id),
             CLEAR => self.clear_goal(id),
             _ => {}

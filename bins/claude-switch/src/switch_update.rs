@@ -460,7 +460,30 @@ impl SwitchUpdate {
 /// dev server, a subagent, a worker job): the same test as a tab going to sleep
 /// (`goal::unrest_for_memory`, not strict: a draft is saved). Any other tab whose program runs
 /// (a shell, OpenCode, split panes) holds it as well: Switch cannot tell its prompt from work.
-fn tab_working(tab: &crate::tabs::Tab, now: std::time::Instant) -> Option<String> {
+fn tab_working_inner(
+    tab: &crate::tabs::Tab,
+    native: Option<crate::native_chat_tab::work::NativeWork>,
+    now: std::time::Instant,
+) -> Option<String> {
+    if let Some(native) = native {
+        if native.any() {
+            return Some(format!(
+                "Tab \"{}\" has {}, which the restart would end. {WHEN_DONE}",
+                tab.title(),
+                native.restart_summary()
+            ));
+        }
+        let work = tab.opencode_work();
+        if work.any() {
+            return Some(format!("Tab \"{}\" has {}. {WHEN_DONE}", tab.title(), work.native_restart_summary()));
+        }
+        return tab.any_running().then(|| {
+            format!(
+                "Tab \"{}\" runs a program of its own, which the restart would end. Close the tab, then restart to update.",
+                tab.title()
+            )
+        });
+    }
     let work = tab.opencode_work();
     if work.any() {
         let hint = if work.answers {
@@ -499,6 +522,11 @@ fn tab_working(tab: &crate::tabs::Tab, now: std::time::Instant) -> Option<String
         "Tab \"{}\" runs a program of its own, which the restart would end. Close the tab, then restart to update.",
         tab.title()
     ))
+}
+
+#[cfg(all(test, target_os = "windows", target_arch = "x86_64"))]
+fn tab_working(tab: &crate::tabs::Tab, now: std::time::Instant) -> Option<String> {
+    tab_working_inner(tab, None, now)
 }
 
 const WHEN_DONE: &str = "Restart to update when it is done.";
@@ -559,7 +587,12 @@ impl AppState {
     /// program runs (release review of 0.1.17, 5).
     fn restart_busy(&self) -> Option<String> {
         let now = std::time::Instant::now();
-        if let Some(why) = self.tabs.list.iter().find_map(|t| tab_working(t, now)) {
+        if let Some(why) = self
+            .tabs
+            .list
+            .iter()
+            .find_map(|t| tab_working_inner(t, t.native.is_some().then(|| self.native_work(t)), now))
+        {
             return Some(why);
         }
         let why = if self.restore.restoring() {

@@ -405,6 +405,8 @@ pub struct Config {
     pub native_agent: config::NativeAgent,
     /// Settings › Native agent › Global instructions (`nativeInstructions`).
     pub native_instructions: config::NativeInstructions,
+    /// The opt-in, read-only phone listener.
+    pub remote: config::Remote,
     /// Show archived desktop sessions in the list.
     pub show_archived: bool,
     /// Show the sessions started by tools and subagents ([`Session::worker`]) in the list.

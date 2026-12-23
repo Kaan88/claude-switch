@@ -102,3 +102,8 @@ pub(crate) fn dirs() -> Vec<PathBuf> {
 pub(crate) fn opencode_first() -> Vec<PathBuf> {
     with_folders(Folders::opencode_first)
 }
+
+/// The folders for Claude Code tabs only (default + `.claude.json` + approved `.mcp.json`).
+pub(crate) fn claude_dirs() -> Vec<PathBuf> {
+    with_folders(Folders::claude_dirs)
+}

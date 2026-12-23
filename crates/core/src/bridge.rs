@@ -34,6 +34,35 @@ use crate::util::str_field;
 /// The largest job file read: the bridge caps a job's reply at 20 000 characters.
 pub const MAX_JOB_FILE: usize = 1 << 20;
 
+/// Recognized MCP server names for the workers bridge (`workers` and `cliworkers`), used as the
+/// single shared rule across transcript parsing, handover carry, and bridge detection (B5).
+pub fn is_bridge_server_name(name: &str) -> bool {
+    matches!(name, "workers" | "cliworkers")
+}
+
+/// Splits an MCP tool name `mcp__<server>__<tool>` when `<server>` is a recognized workers bridge
+/// (`workers` or `cliworkers`), returning `Some((server, tool))`.
+pub fn worker_mcp_tool(name: &str) -> Option<(&str, &str)> {
+    let rest = name.strip_prefix("mcp__")?;
+    let (server, tool) = rest.split_once("__")?;
+    is_bridge_server_name(server).then_some((server, tool))
+}
+
+/// True when `name` is the workers bridge's job-launch tool (`mcp__workers__run` or `mcp__cliworkers__run`).
+pub fn is_worker_run_tool(name: &str) -> bool {
+    matches!(worker_mcp_tool(name), Some((_, "run")))
+}
+
+/// True when `name` is the workers bridge's job-result lookup tool (`mcp__workers__result` or `mcp__cliworkers__result`).
+pub fn is_worker_result_tool(name: &str) -> bool {
+    matches!(worker_mcp_tool(name), Some((_, "result")))
+}
+
+/// True when `name` is the workers bridge's job-cancel tool (`mcp__workers__cancel` or `mcp__cliworkers__cancel`).
+pub fn is_worker_cancel_tool(name: &str) -> bool {
+    matches!(worker_mcp_tool(name), Some((_, "cancel")))
+}
+
 /// The bridge's state folder: `claude-workers` in Node's temporary folder (`TEMP`, then `TMP`).
 pub fn folder() -> PathBuf {
     let temp = ["TEMP", "TMP"]

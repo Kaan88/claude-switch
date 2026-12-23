@@ -103,7 +103,7 @@ fn bridge_name(path: &Path) -> bool {
 
 /// Whether an MCP server of the native agent is the bridge, by its usual name or its program.
 pub(crate) fn is_bridge(name: &str, command: &str) -> bool {
-    name == "cliworkers" || bridge_name(Path::new(command))
+    claude_switch_core::bridge::is_bridge_server_name(name) || bridge_name(Path::new(command))
 }
 
 fn matches_bridge(path: &Path, id: &str) -> bool {

@@ -110,7 +110,10 @@ impl AppState {
                 self.goal_chosen(id, index);
                 return self.arm_chat_tick(cx);
             }
-            (MenuMode::Editor, GOAL) => return self.goal_dialog(id),
+            (MenuMode::Editor, GOAL) => {
+                let _ = self.goal_dialog(id);
+                return;
+            }
             _ => {}
         }
         let pane = self.tabs.shown_mut().unwrap().pane.as_mut().unwrap();

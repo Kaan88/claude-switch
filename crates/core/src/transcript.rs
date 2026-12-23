@@ -1092,7 +1092,7 @@ impl View {
         {
             self.background.mcp_started(tool, *at, &result.details);
         }
-        if matches!(name, "mcp__workers__result" | "mcp__workers__cancel")
+        if (crate::bridge::is_worker_result_tool(name) || crate::bridge::is_worker_cancel_tool(name))
             && let Some((_, result)) = self.results.get(tool)
         {
             self.background.waited(tool, &result.details, result.state == ToolState::Ok);
