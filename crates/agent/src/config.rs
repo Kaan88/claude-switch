@@ -137,8 +137,6 @@ pub fn effective_window(window: Option<u64>) -> u64 {
 
 /// The default number of model calls a turn may make before it stops and asks, including rejected requests.
 pub const DEFAULT_MAX_TURNS: u32 = 1_000;
-/// The default number of model calls a turn that only background work started may make on its own.
-pub const DEFAULT_WAKE_TURNS: u32 = 40;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -176,9 +174,6 @@ pub struct Config {
     /// Model calls since the last message the user wrote before a turn stops and asks
     /// (`budget`); a notice of background work does not start the count over. `0`: no limit.
     pub max_turns: u32,
-    /// Model answers a turn that only a notice of background work started may make, inside
-    /// `max_turns`; the user is told when it is reached.
-    pub wake_turns: u32,
     /// The tab's folder: where tools run and relative paths resolve.
     pub cwd: PathBuf,
     /// The system prompt (N5 assembles it; N1 takes it as given).
@@ -294,7 +289,6 @@ impl Config {
             effort: None,
             default_efforts: Default::default(),
             max_turns: DEFAULT_MAX_TURNS,
-            wake_turns: DEFAULT_WAKE_TURNS,
             cwd: std::env::current_dir().unwrap_or_default(),
             system_prompt: String::new(),
             system_prompt_suffix: String::new(),

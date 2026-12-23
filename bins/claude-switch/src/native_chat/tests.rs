@@ -3351,6 +3351,30 @@ fn native_goal_review_goes_before_the_title_when_calls_run_short() {
     }
 }
 
+/// The stop at Switch's own limit is a notice that says so, also in chats saved before; an error of
+/// the provider stays an API error.
+#[test]
+fn the_call_limit_is_not_shown_as_an_api_error() {
+    let row = |text: &str| {
+        let kind = ShownKind::Error(text.into());
+        let shown = Shown {
+            message: 0,
+            block: 0,
+            message_id: None,
+            inherited: false,
+            created: 0,
+            kind,
+            pictures: vec![],
+            pastes: vec![],
+        };
+        item(&shown, false).kind
+    };
+    let recorded =
+        "I've reached the maximum number of actions I can do without user input. Would you like me to continue?";
+    assert!(matches!(row(recorded), ItemKind::Notice { kind: NoticeKind::Info, text } if text == TURN_LIMIT));
+    assert!(matches!(row("overloaded"), ItemKind::Notice { kind: NoticeKind::ApiError, text } if text == "overloaded"));
+}
+
 #[test]
 fn a_summary_in_flight_is_discarded_when_undo_is_staged() {
     let dir = tempfile_dir("staged-summary");

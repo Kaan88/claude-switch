@@ -483,6 +483,10 @@ impl Goal {
             {
                 if bg.unwoken_news {
                     self.consumed = Some(answered.clone());
+                } else if session.budget_exhausted() {
+                    // No turn could come to say that the wait is over.
+                    self.at_limit(session);
+                    return false;
                 } else {
                     self.waiting = Some(Waiting::Signal { reason, answer: answered });
                     self.due = false;
@@ -765,6 +769,23 @@ mod tests {
 
     fn running(id: &str) -> BackgroundWork {
         BackgroundWork { running_ids: BTreeSet::from([id.to_owned()]), ..Default::default() }
+    }
+
+    /// An answer that waits, given with the last call there was: nothing could go on by itself, so
+    /// the goal pauses and says why.
+    #[test]
+    fn a_goal_that_waits_with_no_calls_left_pauses() {
+        let model = claude_switch_agent::fake::FakeModel::start(vec![say("Waiting.\n\nGOAL STATUS: WAITING - CI")]);
+        let mut config = config_for(&model);
+        config.max_turns = 1;
+        let session = Session::open("goal-last-call", config.clone(), Default::default(), quiet()).unwrap();
+        let mut goal = Goal::start("Ship it", 3, config);
+        assert!(goal.advance(&session, quiet(), &BackgroundWork::default()));
+        turn_ends(&mut goal, &session);
+        assert!(session.budget_exhausted());
+        goal.advance(&session, quiet(), &BackgroundWork::default());
+        assert!(!goal.active && goal.exhausted(), "{}", goal.note);
+        assert!(goal.note.starts_with("Model call limit reached"), "{}", goal.note);
     }
 
     /// A summary changes the conversation's version and not the answer that waits. The same line

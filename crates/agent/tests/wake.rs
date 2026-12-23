@@ -919,28 +919,28 @@ fn notices_do_not_start_the_model_call_budget_over() {
     assert!(last.matches("<task-notification>").count() >= 4, "the notices came between the steps: {last}");
 }
 
+/// Work a notice started goes on as long as work the user's message started: only the tab's own
+/// limit ends it (a chat with a goal stopped for a night after 40 calls).
 #[test]
-fn a_wake_has_a_budget_of_its_own() {
+fn a_wake_goes_on_until_the_tabs_own_limit() {
+    const STEPS: usize = 45;
+    let dir = folder("long-wake");
+    let file = dir.join("notes.txt");
+    std::fs::write(&file, "text").unwrap();
+    let ids: Vec<_> = (0..STEPS).map(|i| format!("r{i}")).collect();
     let mut replies = vec![turn(&[start("b1", &after("a", "built it", 0))]), say("It runs.")];
-    let (gates, calls): (Vec<_>, Vec<_>) = ["c1", "c2", "c3"].into_iter().map(gated_failure).unzip();
-    replies.extend(calls);
+    replies.extend(ids.iter().map(|id| turn(&[Call(id, "Read", json!({"file_path": file}))])));
+    replies.push(say("All done."));
     let model = FakeModel::start(replies);
-    let mut t = open_with(&model, &folder("wake-budget"), |c| c.wake_turns = 3);
+    let mut t = open_with(&model, &dir, |_| ());
     t.s.send("build");
     t.turns(1);
     t.go("a");
-    for (i, gate) in gates.into_iter().enumerate() {
-        t.ended(i + 1);
-        gate.send(()).unwrap();
-    }
     t.turns(2);
     assert_eq!(t.wakes(), 1);
-    assert!(matches!(t.last_end(), Some(End::TurnLimit)), "{:?}", t.events);
-    assert_eq!(model.model_requests().len(), 5, "the wake stopped after three answers of its own");
-    t.calm();
-    assert!(t.wakes() == 1, "nothing starts by itself after the limit");
+    assert!(matches!(t.last_end(), Some(End::Done)), "{:?}", t.last_end());
+    assert_eq!(model.model_requests().len(), STEPS + 3);
 }
-
 /// The model's own `result` call for a job the background waited for is answered from that wait,
 /// once: the end is not told again in a notice.
 #[test]
