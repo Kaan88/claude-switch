@@ -540,6 +540,8 @@ fn rows_are_ticked_by_mouse_by_keyboard_by_heading_and_all_at_once() {
     t.press(PICK_GROUP + notes as u32);
     assert_eq!(t.ticked().len(), 3, "the heading ticks its two notes");
     assert_eq!(t.page().group_state(GroupKind::HandoverNotes), Some(TickState::Checked));
+    // Where build folders stay these three are all there is, and all of them would be unticked.
+    t.press(PICK_ROW + tree as u32);
     t.key(KeyName::Char('a'), true);
     let all = t.page().removable(None).len();
     assert_eq!(t.ticked().len(), all);
