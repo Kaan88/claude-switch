@@ -4,8 +4,8 @@ A small desktop app that knows the owner's Claude accounts, lists every Claude C
 this computer with its working folder, and opens one with a click: in the Claude Code CLI or in the Claude
 desktop app, as the chosen account. A session can be carried to the other app or the other account.
 It is made for Windows first; Linux and macOS builds exist too, and what differs there is in
-`LINUX-PORT.md` and `MACOS-PORT.md`. Besides Claude Code it opens OpenCode tabs (`OPENCODE-CHAT.md`)
-and native tabs, Switch's own agent (`NATIVE-AGENT.md`).
+`LINUX-PORT.md` and `MACOS-PORT.md`. Besides Claude Code it opens native tabs, Switch's own agent
+(`NATIVE-AGENT.md`).
 
 Built with the owner's toolkit (`markdown-shared-rs`: `mdshared-ui` with the `host` window loop,
 `mdshared-app`, `mdshared-term`, `mdshared-pty`). The crates:
@@ -15,7 +15,7 @@ Built with the owner's toolkit (`markdown-shared-rs`: `mdshared-ui` with the `ho
 - `crates/claude-cli` (`claude-cli-compat`): the readers of Claude Code's terminal screens and
   transcript conventions, shared with the Workers bridge. No process, account or network access.
 - `crates/stream`: Claude Code's JSON mode over pipes (`JSON-MODE.md`).
-- `crates/opencode` (`opencode-cli`): the OpenCode CLI client shared with other GUI clients.
+- `crates/opencode` (`opencode-cli`): runs the OpenCode CLI for handover summaries and search.
 - `crates/agent`: the native agent (`NATIVE-AGENT.md`).
 - `bins/claude-switch`: the window.
 - `bins/claude-switch-headless`: the native agent without a window (`NATIVE-AGENT-HEADLESS.md`).
@@ -467,7 +467,7 @@ Offering a refused handover again after a restart is deferred (TODO.md).
 session's folder (or home when none is selected) and the current account. Start or Enter checks on a
 worker that the folder exists; for a missing one typed as a full path under an existing folder it
 offers to create it, and the next Start does. A relative path resolves against the folder the picker
-shows. Cancel or Escape closes the dialog without starting anything. New OpenCode, Codex and native
+shows. Cancel or Escape closes the dialog without starting anything. New Codex and native
 agent tabs use the same dialog with the folder only. While Settings ›
 Chat talks to Claude Code through the terminal, the footer's left holds **Open in JSON mode** (for
 this opening only), a tick box off each time the dialog opens; see "Open in JSON mode, once".
@@ -641,16 +641,14 @@ The stream session supplies its own turn, the visible Chat uses its send gate, a
 background Chat use the verified transcript sampled by attention. Even with notifications off,
 a running Claude terminal checks its verified transcript every five seconds. One shared worker
 checks size and modification time and reads only changed files. A resting prompt clears stale
-activity even if Claude restored the text. OpenCode chat lights and turns the dotted sphere
-only while a connected, loaded session runs or stops; otherwise the same sphere rests unlit, at
-the same size and place. An OpenCode terminal has no live session signal.
+activity even if Claude restored the text.
 After a turn, the mark keeps turning while the session has background work open (`Tab::busy`).
 A Claude terminal tab counts what the chat side panel lists from its records (`goal::mark_background`):
 a background shell or monitor, a subagent, an MCP task or a launch that has not reported, each only
 while the Claude Code the tab runs can still report it. An unfinished task from before a resume or
 a restart still holds sleep and the goal (`goal::background_hold`), but never turns the star. A
-JSON tab counts its process's own background tasks, live. OpenCode chat counts a shell or script its
-side panel lists as running. Background work only looks different at a glance (decided
+JSON tab counts its process's own background tasks, live. A native tab counts what its side
+panel lists as running. Background work only looks different at a glance (decided
 2026-12-18): the star turns at half the pace (3 s a cycle) with half the pulse, its ink on average
 as strong as the idle star's; the sphere's lights move at half the pace at half the strength. While
 every moving mark is background work's, the timer steps every 150 ms. Its tooltip says "Background
@@ -713,35 +711,8 @@ right-click edit menu. Losing focus cancels held controls, including a split ter
 selection or divider and the Sessions details reader's scrollbar, without clicking anything.
 An answer field that disappears when its question card changes also gives up the drag.
 
-**OpenCode tabs.** **New OpenCode tab…** in the top bar’s **⋯** menu and the palette opens the
-folder picker without a Claude account or app. The OpenCode setting selects a native chat or a
-terminal. See [OpenCode chat](OPENCODE-CHAT.md) for session search, tab identity and reopening.
-The terminal starts the owner's normal OpenCode with `opencode_cli::find_program`
-(native `opencode.exe`), the plain shell's sanitized environment (Claude Code's config and session
-variables removed, `PWD` removed because OpenCode prefers it to the process folder) and no OpenCode
-overrides, so the owner's own config, plugins and Magic Context apply, unlike the handover and
-search jobs. The installed CLI (v2.4.1, `opencode --help`) is `opencode [flags] [<directory>]` with
-`--prompt <text>` and `--session <id>`. Options go before the folder. The tab is labelled “OpenCode ·
-<folder>” and shows a terminal glyph instead of an account colour. It has no Claude session id, account,
-launch folder in the Claude sense or pane, so it is never a list row, gets no Chat or Session view,
-live-record matching, send gate, usage, handover or auto-handover, exactly as a shell tab; its folder is
-kept in its own field. The handover preview's **In OpenCode** keeps the edited handover as Open does
-and opens such a tab in the source session's folder, beside the source's tab, with the text as
-`--prompt` (one native argument, no shell). Above 15,000 UTF-16 units, or when the text starts with
-`-` (so OpenCode's parser cannot read it as an option), the prompt instead asks to read the saved
-handover file; OpenCode may ask permission to read it, since it is outside the project. The Claude
-session is left as it is and nothing is recorded in `marks.json`. Whether `--prompt` submits at once or
-waits for Enter was not checked (that would need a model request). Saved tabs keep a running OpenCode
-tab as `{"kind":"opencode","folder","active"}` beside the Claude rows in `terminal-tabs.json`
-(older builds skip such rows). Restore resolves the latest root session for a folder-only terminal
-through the registered server on a worker thread. It verifies the directory of each resolved or
-explicit ID before launching with `--session` and skips duplicate IDs with a notice. Saved chats with
-drafts or unsent text take priority. An empty list starts a fresh terminal. An unavailable server
-leaves the row for retry. Restore never repeats the first prompt. `--session <id>` with a new id
-does not create the session at startup (checked with `--standalone` in a scratch folder), and
-whether a later first message keeps that id could only be seen with a model request, so it is not
-relied on.
-A folder that is gone is listed in the "Tabs not reopened" notice.
+**OpenCode tabs** were removed on 2026-12-23. What became of them, and of saved ones, is in
+[OpenCode tabs](OPENCODE-CHAT.md).
 
 **Native tabs.** **New native agent tab…** (marked experimental) in the same menu and the palette
 opens Switch's own agent in a folder, with no Claude account; see [Native agent](NATIVE-AGENT.md).
@@ -765,8 +736,8 @@ kind of tab in the source session's folder, beside the source's tab, with the no
 to read the saved file, as for Claude Code) after `--`, so a note that starts like an option is
 never read as one; the handover is marked opened only once the tab attaches, and a spawn failure
 returns the handover to review with the error while leaving it offered at startup.
-The tab is labelled “Codex · <folder>”, shows the OpenCode tab's terminal glyph (`Tab::codex`) and
-keeps its folder in `Tab::folder`; like an OpenCode tab it has no session id, account or pane,
+The tab is labelled “Codex · <folder>”, shows a terminal glyph (`Tab::codex`) and
+keeps its folder in `Tab::folder`; like a shell tab it has no session id, account or pane,
 so it is never a list row and gets no Chat, Session view, live-record matching, send gate, usage or
 handover. A Codex tab is not saved in `terminal-tabs.json` and does not reopen at startup, as a
 shell tab: `codex resume --last` cannot tell apart two Codex tabs in the same folder, so restoring
@@ -819,7 +790,7 @@ and "Next pane"). There are no keys for them, by the owner's choice (no new shor
 programs. Pane 0 is the tab's own terminal (`Tab::term`): Chat, the session
 view, attention, the send gate, identity, saved tabs and the safeguard keep reading only it. A new
 pane is a plain shell (`launch::shell`, the same sanitized environment as a shell tab) started in
-the tab's launch folder (`Tab::folder`), else its session's, else its OpenCode folder, else the
+the tab's launch folder (`Tab::folder`), else its session's, else its chat's folder, else the
 home folder; never a second Claude Code on the session. It starts at about the half it will get
 and every pane is then fitted to its own rectangle on each layout, so a split or a divider drag
 resizes only the programs it divides. Keys, paste, dropped files, the mouse and find go to the
@@ -843,7 +814,7 @@ or not), and OK closes the tab as Close does; with no other pane it is "Close" o
 as before. Promoting a shell to be the tab's pane was not done: the tab's label, session, account,
 Chat and the safeguard all describe the program it was opened for. Closing the tab or the window counts the
 panes' programs as running. Splitting waits for the terminal layout; Chat's layout shows the
-panes one at a time in its drawer (below). A split tab's row in `terminal-tabs.json` (Claude and OpenCode tabs; plain shell
+panes one at a time in its drawer (below). A split tab's row in `terminal-tabs.json` (Claude tabs; plain shell
 tabs are not saved) carries `panes` (`panes/saved.rs`): the tree with its ratios, numbered leaves
 (0 the tab's own pane, `k` the shell started in `folders[k - 1]`) and the focused leaf; no commands,
 names or screen contents. Reopening the tab puts the layout back and starts each shell again in its
@@ -960,8 +931,8 @@ F23: a wake would silently go back to the default model or effort). Not kept ove
 panel choice and the scroll position. An explicit Chat to Terminal switch is an exception.
 The tab holds the session ID, the top transcript item and the offset within it across engine
 changes. A follower has no saved item. Returning to Chat follows the bottom immediately if
-the session changed or the item is missing. OpenCode resolves its server message ID against
-the new pane's local offsets. Both readers request up to ten earlier pages if needed,
+the session changed or the item is missing. A native tab's pane resolves the message ID against
+its own local offsets. Both readers request up to ten earlier pages if needed,
 one at a time. Explicit transcript navigation cancels restoration, including while a
 history request is in flight.
 A JSON tab sleeps by the same rules plus its own (`sleep_hold`: a background task of its process, a
@@ -1038,7 +1009,7 @@ following. In Chat that is a round button at the foot of the conversation while 
 in a strip of its own: no text is drawn (or taken by the pointer) under it, and the rows below the
 strip come into view as the conversation reaches its end, where it follows again and the strip goes.
 **Unread since** (owner, 2026-12-17; `view/ui/unread.rs`). A chat tab (a Claude tab's Chat, the
-OpenCode chat) that got new entries while another tab was shown draws a line, "Unread since 20:41",
+native tab) that got new entries while another tab was shown draws a line, "Unread since 20:41",
 above the first of them when the owner comes back: the time that entry was recorded, in the format of
 the messages' own times (with the date when it is not today, said again at the zone's next midnight; the time the
 tab was left if the entry has none). Entries are the answers and the other rows the conversation
@@ -1055,7 +1026,7 @@ change tells the two chats. Each layout of Chat's conversation notes where what 
 Claude tab, where its reader had read the transcript to; else just after its newest entry); leaving
 keeps the last such note, so an entry that came after the last frame drawn is unread, and whether the
 view followed the end. Coming back names the range from that note to where the conversation ends at
-that moment: an OpenCode chat takes its updates while hidden, so its newest entry; a Claude tab's
+that moment: a native tab takes its updates while hidden, so its newest entry; a Claude tab's
 transcript is read only now and then while hidden, so the file's length, and the first poll after the
 switch brings the rest in. The first layout that holds a row of that range places the line above it,
 once; later layouts keep it on that row. A switch with nothing new lays nothing out again, and one
@@ -1064,7 +1035,7 @@ subagent's conversation; none for a tab not shown since it opened (one restored 
 in the background); none for what a view showed while its history was still loading, nor for history
 loaded with Load earlier; none after a tab shown and left again between two frames. A conversation
 read afresh drops it rather than guess: a new reader (a `/clear`, another session) for a Claude tab,
-OpenCode's reload that numbers the entries again (also when a snapshot puts a missing part before a
+a reload that numbers the entries again in a native tab (also when a snapshot puts a missing part before a
 message's others: their ids would name other parts, so the session sends the items afresh); and a line
 whose row is gone (a rewind took it) goes, rather than move. A reconnect that loads the same history
 keeps what was seen. Each window
@@ -1580,7 +1551,7 @@ refuses before reading the transcript. Both routes recheck persisted consent bef
 The preview is editable, with characters and approximate tokens (characters / 4). Its text wraps at word
 boundaries (a word is cut only when it alone is longer than a row); End, Up/Down and a click past a
 row's end stay on that row. The review card is up to 760 px wide (880 px with **Open in… ▾**). Its
-footer has Back, Cancel, In OpenCode and Open in CLI (or Continue here) on the right and Copy, Save
+footer has Back, Cancel and Open in CLI (or Continue here) on the right and Copy, Save
 as… and **Open in… ▾** in a group on the left, which folds into **More ▾** when the card is too
 narrow for the two groups. **Open in… ▾** lists only what is there (`elsewhere_actions`): **In Claude
 Desktop**, **In Codex CLI**, **In ChatGPT app** and **In native agent** (with a choice of model when
@@ -1665,8 +1636,8 @@ dialog is passed as given. A manual handover (the dialog, `/switch-compact`, `co
 the agent the session ran as: Claude Code records `--agent` in the transcript as an `agent-setting`
 record (last one wins), and that name is preselected before the Settings default and checked the
 same way. Where the target account and folder lack it, the new chat starts as plain Claude and the
-dialog (or the command's notice) says so; the dialog's line under the choices also says that In
-OpenCode starts without it and that continuing in place keeps it with the process. An agent that discovery cannot see (a built-in or managed one, or one
+dialog (or the command's notice) says so; the dialog's line under the choices also says
+that continuing in place keeps it with the process. An agent that discovery cannot see (a built-in or managed one, or one
 defined only by `--agents` JSON) is dropped the same way, with the notice. The record is looked
 for backwards from the transcript's end (at most 64 MiB), so a later change wins over an older one.
 An automatic handover into a new tab picks the agent the same way. A stop because a JSON tab was
@@ -1675,7 +1646,7 @@ not at rest counts against the automatic handover's retries, after which it asks
 box) is New session's: shown only while Settings › Chat talks to Claude Code through the terminal,
 off each time the dialog opens, never saved; with it ticked a handover that opens a new tab opens it
 as a one-off JSON tab through the same path (same checks, and the terminal with its reason when it
-cannot be one). With in place it is quiet ("new tab only"), and In OpenCode ignores it. The Review
+cannot be one). With in place it is quiet ("new tab only"). The Review
 handover window after a background handover is the same dialog, so it has the box too. Built-in and managed agents are not in the catalog, so they cannot be
 the Settings default (they can still be named with `--agent`). Changing the target account
 resets to the configured default. A selected custom agent adds
@@ -1800,8 +1771,8 @@ the usage pop-up) and the keyboard has not been used anywhere in the app for 1.5
 someone typing a sentence goes on typing where they are; several open one after another, in the
 order they finished. It opens over the Chat composer or a terminal with the dialog focused, not its
 editor or name field: typing edits nothing until a click in one of them, or Tab (to the name
-field). For its first 300 ms it also ignores keys and typed text, and clicks on Open in CLI, In
-OpenCode and the delete box, so a key already on its way (an Enter half-typed into the composer)
+field). For its first 300 ms it also ignores keys and typed text, and clicks on Open in CLI
+and the delete box, so a key already on its way (an Enter half-typed into the composer)
 cannot act in it. The delete box starts off and where it continues (in place or a
 new tab) is checked again, as each time the review opens. When the window is not in front, its
 taskbar button flashes (and, when it is hidden in the notification area, a notice says the handover
@@ -1822,7 +1793,7 @@ mark, containing the window's lock name, before it publishes the Markdown file. 
 those steps can leave a mark without a handover, but never a finished file without its mark.
 The sweep checks for a missing file under the same lock as the publisher. Retention skips marked
 handovers, even when another window saves twenty later revisions. The handover is listed under the session's
-**Handovers…** at once, and the model's work survives a crash. Open and In OpenCode keep that same
+**Handovers…** at once, and the model's work survives a crash. Open keeps that same
 file when the text was not edited (an edited text is kept as a new file and the arrival copy is
 deleted) and remove the mark. Discarding the review deletes the copy: ✕ in the strip, or going
 back to the setup and closing the dialog; a handover written again replaces the unopened copy of
@@ -1881,7 +1852,7 @@ before.
 When a review is opened in the ChatGPT app (`shell_open.rs`, off the window thread) or Codex CLI, the exact
 submitted text is saved marked unopened before the launch is queued (`compact_open::keep_unopened`),
 replacing from the current unopened revision (`self.arrived`, falling back to `self.saved`) so a failed
-alternate opening such as OpenCode cannot orphan the original unopened mark. Only an `on_ok` callback
+alternate opening such as a native tab cannot orphan the original unopened mark. Only an `on_ok` callback
 on the shell worker settles the ChatGPT mark (`compact::settle_opened`); a shell
 refusal leaves the newest text offered on the next start. When an edit replaces an earlier revision of
 the same review (`compact::save_unopened_replacing`), the new revision's mark carries the flat list of
@@ -4126,7 +4097,7 @@ verified as, so a save in that gap does not drop it. After `/clear` or `/fork` t
 session counts as verified only once its transcript exists; until then the tab is saved as the
 session it last had verified (`Tab::last_verified`), a conversation the user had in that tab, so
 a crash in that gap reopens that conversation rather than losing the tab. A tab whose program has
-ended stays in these saves as it was while it ran, an OpenCode tab too, for a minute after it ended
+ended stays in these saves as it was while it ran, for a minute after it ended
 (`Term::ended_at`, set when the end is noticed): when Windows shuts down or restarts it ends the
 programs in the tabs first, and a save in the moments before Switch itself is ended must not take
 those tabs for closed ones. After that minute the tab leaves the saves made while the window runs
@@ -4147,8 +4118,7 @@ started writes one line to
 `tab-identity.log` beside config.json (its process's parent and image, account and folder, and
 each running record with its process, account, folder, app and id; no conversation text), so
 the next such report has evidence. A tab that ended hours ago does not stay in the file for the whole
-run (the exit's own save, after its scan, still keeps only verified sessions and running OpenCode
-tabs). A resize
+run (the exit's own save, after its scan, still keeps only verified sessions). A resize
 sends no move event, so a check that is due first reads the window's place again (not while the
 window is minimized or hidden).
 
@@ -4254,8 +4224,8 @@ file cannot be read, leaves its own file for the next start) by the one path (`e
 
 **Keeping the offer small** (`resume_tabs_offer.rs`). Because an unanswered offer is saved again
 beside the tabs opened meanwhile, each run would add its tabs to the offer, and one Reopen would
-some day start dozens of programs. Four rules bound it. A row is one tab: the same session, an
-OpenCode tab in the same folder, or a new conversation with the same draft in the same folder is
+some day start dozens of programs. Four rules bound it. A row is one tab: the same session,
+or a new conversation with the same draft in the same folder is
 not kept a second time beside an open tab or an earlier row (two tabs that are open are always
 two rows). A row whose session no longer exists leaves the offer after a scan, unless the scan
 found no session at all (it may have failed) or the row holds a draft. Each row carries a count,
@@ -4492,7 +4462,7 @@ marks file cannot be written) it opens through the terminal and the status says 
 The New session dialog has the same for a new session: **Open in JSON mode** on the footer's left,
 beside Start and Cancel (so a low window keeps its folder rows), with the muted note "for this
 opening only". It is shown only while Settings › Chat says "Through the terminal" (on JSON a new
-session opens in JSON mode anyway) and never in the New OpenCode tab picker. Off each time the
+session opens in JSON mode anyway) and never in the folder-only pickers (Codex, native agent). Off each time the
 dialog opens, whether it was cancelled or started, and never saved. It is the last Tab stop (after
 App) and Space ticks it; with the app on Desktop it is quiet, out of the Tab order and ignored by
 Start (JSON mode is the CLI), and back on CLI it is as it was. Start with it ticked starts the new
@@ -4595,7 +4565,7 @@ notice says why (a copy in an external terminal is waited for while the window r
 runs with the running poll. Plain **Open a copy** is unchanged and deletes nothing. The handover
 dialog's review step has a checkbox **Delete the original session afterwards** (Alt+D), off each
 time the dialog opens. It acts only after the handover fully succeeded: the expected Claude
-transcript appears in the session list (or the OpenCode tab started), or, continuing in place, the
+transcript appears in the session list, or, continuing in place, the
 first message taken and the tab following the new session; there it also refuses unless the tab
 follows a session other than the original. Every queued handover/copy delete carries its approved
 canonical path and coverage stamp into the worker and rechecks coverage under the delete lock
@@ -4642,9 +4612,7 @@ succeeds, that is when the session list sees the new tab's expected transcript o
 the first message is taken, the pin moves to the new session and the old one is unpinned, whether or
 not it is deleted. Its other marks and links stay. The early link of an in-place handover (made when the tab follows the new session, before the
 first message) moves no pin; rolling it back restores only fields the handover changed, leaving
-the user's other marks alone. A new tab that fails to start leaves the pin on the original. A
-handover into OpenCode makes no new Claude session to pin, so a pinned original is kept there and
-the notice says it is pinned.
+the user's other marks alone. A new tab that fails to start leaves the pin on the original.
 
 Moving a pin never leaves a saved state with it missing from both sessions or added to both:
 
@@ -4930,7 +4898,7 @@ The permission prompt check recognizes English Claude CLI text; a changed or unr
 without a bell is not detected. A very long turn whose user record has fallen outside the bounded
 tail cannot reliably be distinguished from the previous turn.
 
-OpenCode uses the same visibility check, settings and “Waiting for you” notice. The chat
+A native tab uses the same visibility check, settings and “Waiting for you” notice. The chat
 reports outstanding permissions and questions from its own session and confirmed children.
 The request kind, session and ID survive a revision or reconnect. Seeing the tab or settling
 the last request clears the mark. Saved chat rows keep the asking session, request ID, kind
@@ -4939,8 +4907,7 @@ even when the child list arrives later. Starting work clears the previous turn's
 keeps an outstanding unseen request marked. A running
 turn becoming idle or broken and deletion of the session also request attention. The turn
 number travels with the status so a fast turn can finish between two paints. Opening idle
-history is quiet. An OpenCode terminal supplies only bells, coalesced until seen. It has no
-Claude transcript to sample and Switch makes no guesses from its screen.
+history is quiet.
 
 The unpackaged Windows build uses `Shell_NotifyIcon` balloons rather than registered Windows
 toast activation. There is no installer or Start menu identity requirement. Window subclassing and
@@ -4970,22 +4937,13 @@ it neither closes the running tab nor sends the transcript at the click.
 `--demo --demo-notifications` uses two synthetic tabs and usage readings without a CLI launch or
 a request. The tray tooltip has a 127 UTF-16 unit Windows limit, so long lists may be truncated.
 
-## Shared OpenCode CLI and Workers controls
+## The OpenCode CLI
 
-`crates/opencode` is the MIT-licensed `opencode-cli` workspace library for Switch and other GUI
-clients. It centralizes native executable discovery, bounded no-window process capture and
-deadlines, service probes and verified restart, model IDs, and cancellable UTF-8 stdin prompts.
-Switch still supplies its sanitized child environment and the handover-only standalone agent
-policy. `opencode models` supplies provider/model IDs; richer model catalog data remains available
-via the generic runner. The library doesn't use GUI APIs or connect to the service itself.
-
-Settings → OpenCode shows the results of background probes. The probe checks `service status` before
-`session.active`, because the direct API command can auto-start the service. The restart
-confirmation counts only `running` sessions, warns that jobs will be cut off, and identifies
-an unavailable count as unknown. Cancel is the default. The worker asks again if the count
-changes after confirmation. Restart tries the native restart, falls back to stop/start, and
-checks the active-session response before reporting success. Config Studio is only offered when
-its executable is found at the fixed Local AppData install location.
+`crates/opencode` is the MIT-licensed `opencode-cli` workspace library. It centralizes native
+executable discovery, bounded no-window process capture and deadlines, model IDs, and cancellable
+UTF-8 stdin prompts. Switch uses it for handover summaries and search, when the user chose an
+OpenCode model for them, and supplies its sanitized child environment and the standalone text-only
+agent. It never talks to OpenCode's server.
 
 For longer handovers, the preview names the file-based behavior. Open saves the exact preview
 under the app's data folder, including edits, before constructing a first prompt that names the

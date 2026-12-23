@@ -8,11 +8,11 @@ Updated 2026-12-22. Read `DESIGN.md` first. Line numbers under "Open" are those 
   "Unreleased": above all the native agent tabs (milestones M1 to M5) and the first three permission stages (#187, #188).
 - **Next release:** 0.1.30 is not tagged. "No new release until all work is done", and "all work means all" (owner,
   2026-12-22): everything under "Open" comes first, except what waits for the owner's own trial or decision.
-- **Three kinds of tab:** Claude tabs (the terminal or JSON mode), native tabs (`crates/agent`, `native_chat*`) and OpenCode
-  tabs. OpenCode tabs keep working but are not improved; they go once native tabs have proved themselves (see "Open"). Native
-  and OpenCode tabs share one pane, `view/opencode`, so a fault in it counts for native tabs too.
-- **Compatibility checks:** the daily `cli-compat` run works again (the owner renewed its token on 2026-12-18). The newest
-  Claude Code version that passed is 2.1.355. OpenCode's run has failed since 2026-12-20 on 2.6.6 (issue #181). By hand:
+- **Two kinds of agent tab:** Claude tabs (the terminal or JSON mode) and native tabs (`crates/agent`, `native_chat*`). The
+  OpenCode tabs are gone (2026-12-23, `OPENCODE-CHAT.md`); their pane, `view/opencode`, and the types in `opencode_chat` now
+  serve native tabs only and keep their names for now.
+- **Compatibility check:** the daily `cli-compat` run works again (the owner renewed its token on 2026-12-18). The newest
+  Claude Code version that passed is 2.1.355. By hand:
   `tools/cli-compat.ps1` and `tools/publish-claude-code-ok.ps1`, both PowerShell 7. A scheduled Claude Code run needs the
   secret `CLAUDE_CODE_OAUTH_TOKEN`, or `ANTHROPIC_API_KEY` as the fallback.
 - **CI** runs on Windows, Ubuntu and macOS.
@@ -93,13 +93,10 @@ Updated 2026-12-22. Read `DESIGN.md` first. Line numbers under "Open" are those 
   terminal and transcript, and a text selection in a card. The release is dropped because another tab is in front
   (`app.rs:935`, `termapp.rs:331` `report_switch`). Let go as `pointer_lost` (`app.rs:981`) does.
 
-- **OpenCode 2.6.6 fails the compatibility check** (issue #181, since 2026-12-20). Find out whether anything breaks for a user.
-  OpenCode tabs are only kept working until they are removed.
-
 - **"Open a copy, then delete the original…" does not check that the copy is complete.** Read in the code: `delete.rs`,
   `copy_written`, looks only for the copy's id and the original's last message, so an original whose copy lacks earlier messages,
   or its subagent and tool output files, goes to the Recycle Bin. Fixed on `fix/accounts-just-work` (30e8c383), not merged.
-- **A long subagent title leaves only Reject on its permission card** (native and OpenCode tabs). To see it: a subagent with a
+- **A long subagent title leaves only Reject on its permission card** (native tabs). To see it: a subagent with a
   title wider than the card, or a narrow window, asks for permission. `view/opencode/asks/draw.rs`, `draw_subagent_badge`: the
   badge counts as read only when the whole title fits on one line. Wrap the title, or count the shortened badge as seen.
 
@@ -198,7 +195,7 @@ Updated 2026-12-22. Read `DESIGN.md` first. Line numbers under "Open" are those 
 
 - **Go over Settings as a whole with the owner** (owner, 2026-12-20): "it probably needs reorganization and redesign." Not to be
   started alone. Bring an inventory of every page and setting, and a proposal with pictures. To look at: what applies to Claude
-  tabs, OpenCode tabs or native tabs is hard to tell, and Settings › Native agent grows long (endpoints and all providers,
+  tabs or native tabs is hard to tell, and Settings › Native agent grows long (endpoints and all providers,
   search, rules, MCP servers, instructions, skills, waits).
 
 - **A native tab's notification says nothing useful** (owner, 2026-12-22: "notification description seems irrelevant with native
@@ -260,8 +257,6 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
   - Larger parts, 7 not started: shell commands from the box (52); Send now (57); a message to a running subagent (61); topics and
     suggested names (72); related sessions (73); plan mode (76); a compaction point per tab (77).
   - Left of finding 74: "Open a copy" from a native row in the Sessions list.
-  - Wording: text that still says OpenCode in a native tab, for example `app/pointer.rs:207`, `termapp.rs:523`, `tabs.rs:203`,
-    `switch_update.rs:471`, `view/opencode/mod.rs:75`, `view/opencode/asks/layout.rs:63`. A last sweep before the release.
 - **Pictures through the gateway, and models that take none:** #186.
 - **Remote mode: native tabs from the phone** (owner, 2026-12-22: "start remote mode work. in stages so it's usable in all new
   releases with more and more features."). Off by default, one switch in Settings › Remote; with it off nothing listens. It
@@ -281,8 +276,9 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
 - **For the owner's PC:** the memory comparison (N9 and L8; steps in `docs/NATIVE-AGENT-PLAN.md`, section 7), Browse with Chrome and
   Firefox on Windows, and the one-off conversion of the old OpenCode history (`crates/agent/examples/convert_opencode`, a dry run
   unless `--write` is given; tried on sample rows only).
-- **Remove the OpenCode tabs** after the owner's next good trial of native tabs. `opencode_chat` is about 34,000 lines. The pane
-  `view/opencode` stays, with a neutral name, and so does the converter for old sessions; run the conversion above first.
+- **Clean up the shared pane once the open branches that edit it are merged:** give `view/opencode`, `opencode_chat` and
+  `opencode_chat_tab` neutral names, drop the pane's branches for `native == false` (the only place that still has OpenCode
+  texts, which nobody can reach) and the variants marked "goes when the shared pane is cleaned up".
 
 ## Parked by the owner
 
@@ -300,6 +296,11 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
 
 ## Completed follow-ups
 
+- **OpenCode tabs removed** (owner, 2026-12-23: "opencode can be removed now"; `remove/opencode-tabs`). Gone: the tabs, the
+  server client, their session list rows, settings and status checks, and the daily compatibility check with its recorder. That
+  also closes "OpenCode 2.6.6 fails the compatibility check" (issue #181) and the audit's wording item. Saved OpenCode tabs are
+  named once at the start with their unsent text (`resume_tabs_retired.rs`). Kept: the converter
+  (`crates/agent/examples/convert_opencode`), workers that run through OpenCode, and OpenCode as a writer of handovers.
 - **Native composer, 25 findings of the interface audit** (`native/composer-main`, 2026-12-23): prompt recall and Ctrl+R (6, 7),
   `/compact`, slash commands, their arguments, pins and shortcuts (8, 20-23), Send turning into Stop under the pointer (18),
   attaching any file (19), starters, lists and width (24-26), goals (43), paste cards (47, 48), copying (49), suggestions (51);
