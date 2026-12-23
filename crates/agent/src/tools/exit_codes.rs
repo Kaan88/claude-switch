@@ -1,525 +1,234 @@
 //! Exit codes that are an answer and not a failure: `git grep` ends with 1 when nothing matches.
 //!
-//! The rule: the script runs exactly one outside program, directly and at most once, that program
-//! is in the table of [`answer`], and it gave the code listed there. Everything else in the script
-//! must be a command known to run no program. With a second program the code, or a failure it
-//! hides, may be the other one's, so the call stays an error.
+//! The rule accepts a few plain forms that it understands whole, and leaves every other call as it
+//! was. The script holds one program of the table in [`answer`], with literal words and known
+//! options only. In PowerShell, plain `cd`, `Get-Content`, `Write-Output` and `Select-Object` may
+//! stand beside it: they run no program, and their errors are seen in `$Error`. Bash keeps no such
+//! list, so there the program stands alone.
 //!
-//! The script is read before it runs and the shell's wrapper (`bash::shell`) turns the code into 0
-//! and a note. The wrapper is asked because only it knows whether PowerShell had an error of its
-//! own, and because foreground, background and headless commands then all follow the one rule.
+//! What only the shell can know is asked after the script, in the shell itself: that the name is a
+//! program and no function, and for git, which ends with 1 for a file it cannot read too, that the
+//! same command says nothing on its error output when it runs once more.
 
-use crate::command_safety::{RedirectTarget, Shell, analyze, script::direct_commands};
+use crate::command_safety::Shell;
 
-/// What a wrapper needs to tell an answer from a failure.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Harmless {
-    pub code: i32,
-    /// For the reader of the output, without a quote in it.
-    pub note: String,
-    /// A condition in the shell's language that must hold too.
-    pub check: Option<String>,
+/// PowerShell commands whose words are only printed.
+const PRINTS: &str = "echo write-host write-output";
+const READS: &str = "gc get-content";
+/// Only before the program: git runs once more in the folder where the script ends.
+const MOVES: &str = "cd set-location";
+const FILTERS: &str = "select select-object";
+const CMDLET_OPTIONS: &str = "-first -last -literalpath -path -raw -skip -tail -totalcount";
+
+const GIT_GREP: &str = "-n -i -E -F -P -I -w -l -c -h -o -e -A -B -C -nE -nF -ni -niE -hnE -lE -lP --cached --untracked \
+    --no-color";
+const GIT_DIFF: &str = "--quiet --exit-code --no-index --cached --staged --stat --numstat --name-only --name-status \
+    --no-color --no-ext-diff --ignore-all-space --ignore-cr-at-eol --ignore-space-at-eol -w -U";
+const RG: &str = "-n -i -F -w -l -c -e -g -t -A -B -C -ni --glob --type --hidden";
+const GREP: &str = "-n -i -E -F -r -w -l -c -h -o -q -e -A -B -C -rn -rnE -rni -rl -nE -ni";
+
+/// A word as written, and without its quotes.
+struct Word<'a> {
+    raw: &'a str,
+    value: &'a str,
 }
 
-/// PowerShell commands that run no program. Their errors are seen in `$Error`.
-const CMDLETS: &[&str] = &[
-    "%",
-    "?",
-    "cat",
-    "cd",
-    "convertfrom-json",
-    "convertto-json",
-    "dir",
-    "echo",
-    "foreach",
-    "foreach-object",
-    "format-list",
-    "format-table",
-    "ft",
-    "fl",
-    "gc",
-    "gci",
-    "get-childitem",
-    "get-content",
-    "get-date",
-    "get-item",
-    "get-location",
-    "group-object",
-    "join-path",
-    "ls",
-    "measure",
-    "measure-object",
-    "out-host",
-    "out-null",
-    "out-string",
-    "pop-location",
-    "popd",
-    "push-location",
-    "pushd",
-    "pwd",
-    "resolve-path",
-    "select",
-    "select-object",
-    "select-string",
-    "set-location",
-    "sl",
-    "sls",
-    "sort",
-    "sort-object",
-    "split-path",
-    "start-sleep",
-    "test-path",
-    "type",
-    "where",
-    "where-object",
-    "write",
-    "write-host",
-    "write-output",
-];
-const MOVES: &[&str] = &["cd", "pop-location", "popd", "push-location", "pushd", "set-location", "sl"];
-/// Bash keeps no list of errors, so only what does not fail: not `cd` or `printf`, which end with 1 too.
-const BUILTINS: &[&str] = &[":", "echo", "true"];
+/// One command of a pipeline.
+#[derive(Default)]
+struct Part<'a> {
+    words: Vec<Word<'a>>,
+    /// It ends with `2>&1` or with its errors thrown away.
+    redirected: bool,
+}
 
-/// The code of `script` that would be an answer, when it is certain which program gives it.
-pub(crate) fn harmless(shell: Shell, script: &str) -> Option<Harmless> {
-    let found = analyze(shell, script);
-    if found.unanalyzable.is_some() {
-        return None;
+/// The lines for the shell to run after `script`, when a certain exit code of it is an answer: they
+/// end the shell with 0 and a note then, and with the code as it is otherwise.
+pub(crate) fn after(shell: Shell, script: &str) -> Option<String> {
+    let ps = shell == Shell::PowerShell;
+    let mut found = None;
+    for parts in statements(ps, script)? {
+        let (first, filters) = parts.split_first()?;
+        if first.words.is_empty() && !first.redirected && filters.is_empty() {
+            continue;
+        }
+        if !filters.iter().all(|part| is_cmdlet(part, FILTERS)) {
+            return None;
+        }
+        let text = ps && first.words.len() == 1 && first.words[0].raw != first.words[0].value;
+        let beside = is_cmdlet(first, PRINTS) || is_cmdlet(first, READS) || found.is_none() && is_cmdlet(first, MOVES);
+        if text && !first.redirected || ps && beside {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(answer(shell, first)?);
     }
-    let runs_nothing = |name: &str| match shell {
-        Shell::PowerShell => CMDLETS.contains(&name.to_ascii_lowercase().as_str()),
-        Shell::Bash => BUILTINS.contains(&name),
+    found
+}
+
+/// The statements of a script with their pipelines, when it holds nothing but literal words. Bash
+/// has one statement of one command here.
+fn statements(ps: bool, script: &str) -> Option<Vec<Vec<Part<'_>>>> {
+    let redirects = if ps { ["2>&1", "2>$null"] } else { ["2>&1", "2>/dev/null"] };
+    let mut all = vec![vec![Part::default()]];
+    let mut rest = script.trim_matches([' ', '\t', '\r', '\n']);
+    while let Some(first) = rest.chars().next() {
+        let part = all.last_mut()?.last_mut()?;
+        let mut len = 1;
+        match first {
+            ' ' | '\t' => {}
+            ';' | '\r' | '\n' if ps => all.push(vec![Part::default()]),
+            '|' if ps => all.last_mut()?.push(Part::default()),
+            _ if part.redirected => return None,
+            _ => {
+                if let Some(redirect) = redirects.iter().find(|r| rest.starts_with(**r)) {
+                    part.redirected = true;
+                    len = redirect.len();
+                } else {
+                    let word = word(ps, rest)?;
+                    len = word.raw.len();
+                    part.words.push(word);
+                }
+                // Joined to something else it would be another word.
+                if rest[len..].starts_with(|c| !" \t;|\r\n".contains(c)) {
+                    return None;
+                }
+            }
+        }
+        rest = &rest[len..];
+    }
+    Some(all)
+}
+
+/// The word at the start of `rest`: bare text of safe characters, or one quoted string in which
+/// nothing expands and which reaches the program as one argument.
+fn word(ps: bool, rest: &str) -> Option<Word<'_>> {
+    let quote = rest.chars().next().filter(|c| ['"', '\''].contains(c));
+    let Some(quote) = quote else {
+        let safe = |c: char| c.is_ascii_alphanumeric() || "_./:=+-^~".contains(c) || ps && c == '\\';
+        let raw = &rest[..rest.find(|c| !safe(c)).unwrap_or(rest.len())];
+        return (!raw.is_empty() && !raw.starts_with('~')).then_some(Word { raw, value: raw });
     };
-    let mut programs = found.commands.iter().enumerate().filter(|(_, c)| !runs_nothing(&c.words[0]));
-    let (at, program) = programs.next()?;
-    if programs.next().is_some() || !direct_commands(shell, script)?.contains(&program.words[0]) {
-        return None;
-    }
-    match shell {
-        Shell::PowerShell => {
-            let text = script.to_ascii_lowercase();
-            let sets_code =
-                text.match_indices("lastexitcode").any(|(i, m)| text[i + m.len()..].trim_start().starts_with('='));
-            if sets_code || text.contains("error.clear") {
-                return None;
-            }
+    let value = &rest[1..=rest[1..].find(quote)?];
+    let bad = match (ps, quote) {
+        // PowerShell also ends a string at a curly quote. Its older versions drop an empty argument,
+        // and split one at a double quote or a last backslash.
+        (true, _) => {
+            value.is_empty()
+                || value.ends_with('\\')
+                || value.contains(['"', '\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}'])
+                || value.contains(['\u{201c}', '\u{201d}', '\u{201e}'])
+                || quote == '"' && value.contains(['$', '`'])
         }
-        // The shell itself ends with 1 when it cannot open a file or expand a word, and a last
-        // backslash would join the wrapper's next line.
-        Shell::Bash => {
-            let expands = |raw: &String| {
-                !raw.starts_with('\'') && ["$(", "${", "$[", "`", "<(", ">("].iter().any(|s| raw.contains(s))
-            };
-            if !found.read_redirects.is_empty()
-                || found.write_redirects.iter().any(|r| *r != RedirectTarget::Discard)
-                || found.commands.iter().any(|c| c.raw_words.iter().any(expands))
-                || script.trim_end().ends_with('\\')
-            {
-                return None;
+        (false, '"') => value.contains(['$', '`', '\\']),
+        (false, _) => false,
+    };
+    let raw = &rest[..value.len() + 2];
+    (!bad && !value.contains(char::is_control)).then_some(Word { raw, value })
+}
+
+/// Whether `word` is one of `words`.
+fn lists(words: &str, word: &str) -> bool {
+    words.split_whitespace().any(|w| w == word)
+}
+
+/// Whether the command is one of `names`, and could not fail without an entry in `$Error`.
+fn is_cmdlet(part: &Part<'_>, names: &str) -> bool {
+    let Some((name, args)) = part.words.split_first() else { return false };
+    let name = name.raw.to_ascii_lowercase();
+    // A pattern without a match is no error, and `Env:` is a place that git does not know.
+    let plain = |w: &str| !w.contains(['*', '?', '[']) && w.rfind(':').is_none_or(|at| at == 1);
+    lists(names, &name)
+        && !part.redirected
+        && args.iter().all(|w| {
+            if w.raw.starts_with('-') {
+                lists(CMDLET_OPTIONS, &w.raw.to_ascii_lowercase())
+            } else {
+                lists(PRINTS, &name) || plain(w.value)
             }
-        }
-    }
-    let answer = answer(shell, &program.words, &program.raw_words)?;
-    // A check looks at the folder the shell is in at the end.
-    let moved = found.commands[at..].iter().any(|c| MOVES.contains(&c.words[0].to_ascii_lowercase().as_str()));
-    (answer.check.is_none() || !moved).then_some(answer)
+        })
 }
 
 /// The programs and their codes, each from its documentation and tried out.
-fn answer(shell: Shell, words: &[String], raw: &[String]) -> Option<Harmless> {
-    let ps = shell == Shell::PowerShell;
-    let name = if ps { words[0].to_ascii_lowercase() } else { words[0].clone() };
-    let args: Vec<&str> = words[1..].iter().map(String::as_str).collect();
-    let says = |code: i32, program: &str, what: &str| {
-        let note = format!("[Exit code {code} from {program} means that {what}. It is not an error.]");
-        Some(Harmless { code, note, check: None })
-    };
+fn answer(shell: Shell, part: &Part<'_>) -> Option<String> {
     const NOTHING: &str = "nothing was found";
     const DIFFERENT: &str = "there are differences";
-    match name.strip_suffix(".exe").unwrap_or(&name) {
-        program @ ("grep" | "rg") => says(1, program, NOTHING),
-        // It ends with 1 for a file it cannot open as well, so only where it reads its input.
-        "findstr" if ps => {
-            let (options, strings): (Vec<&str>, Vec<&str>) = args.iter().partition(|a| a.starts_with(['/', '-']));
-            let has = |letter: &str| options.iter().any(|o| o[1..].to_ascii_lowercase().starts_with(letter));
-            let given = usize::from(has("c:"));
-            let certain = raw[1..].iter().all(|r| one_word(r)) && !has("f:") && !has("g:") && !has("d:");
-            if certain && given + strings.len() == 1 { says(1, "findstr", NOTHING) } else { None }
+    let ps = shell == Shell::PowerShell;
+    let (name, args) = part.words.split_first()?;
+    let mut args: Vec<&str> = args.iter().map(|w| w.value).collect();
+    let mut code = 1;
+    let (what, meaning, options) = match name.raw {
+        "rg" => ("rg", NOTHING, RG),
+        "grep" => ("grep", NOTHING, GREP),
+        // In PowerShell `diff` is a command of its own.
+        "diff" if !ps => ("diff", DIFFERENT, "-u -r -q -w -ru -rq -U"),
+        "cmp" if !ps => ("cmp", DIFFERENT, "-s"),
+        "gh" if args.starts_with(&["pr", "checks"]) => {
+            code = 8;
+            ("gh pr checks", "checks are still pending", "--repo -R --required")
         }
-        "cmp" => says(1, "cmp", DIFFERENT),
-        // Without `.exe` these two are aliases of PowerShell's own commands.
-        "diff" if !ps || name.ends_with(".exe") => says(1, "diff", DIFFERENT),
-        "fc" if ps && name.ends_with(".exe") => says(1, "fc", DIFFERENT),
-        "gh" if args.starts_with(&["pr", "checks"]) => says(8, "gh pr checks", "checks are still pending"),
         "git" => {
-            let mut sub = 0;
-            while args.get(sub)?.starts_with('-') {
-                let takes_value = matches!(args[sub], "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace");
-                sub += if takes_value { 2 } else { 1 };
+            loop {
+                match args[..] {
+                    ["-C", folder, ..] if !folder.starts_with('-') => args.drain(..2),
+                    ["--no-pager", ..] => args.drain(..1),
+                    _ => break,
+                };
             }
-            let options: Vec<&str> = args[sub + 1..].iter().copied().take_while(|a| *a != "--").collect();
-            match args[sub] {
-                "grep" if options.iter().any(|o| o.starts_with("-O") || o.starts_with("--open")) => None,
-                "grep" => says(1, "git grep", NOTHING),
-                "merge-base" if options.contains(&"--is-ancestor") => {
-                    says(1, "git merge-base --is-ancestor", "it is not an ancestor")
+            match args[..] {
+                ["grep", ..] => ("git grep", NOTHING, GIT_GREP),
+                ["merge-base", "--is-ancestor", _, _] => {
+                    ("git merge-base --is-ancestor", "it is not an ancestor", "--is-ancestor")
                 }
-                "diff" => {
-                    let check = diff_check(shell, &args, raw, sub, &options)?;
-                    says(1, "git diff", DIFFERENT).map(|h| Harmless { check, ..h })
+                ["diff", ..] if args.iter().any(|a| lists("--quiet --exit-code --no-index", a)) => {
+                    ("git diff", DIFFERENT, GIT_DIFF)
                 }
-                _ => None,
+                _ => return None,
             }
         }
-        _ => None,
-    }
-}
-
-/// Whether `git diff` answers with its code, and what must hold for a 1 to be that answer.
-///
-/// Comparing two paths outside of a repository's index, git ends with 1 for a missing one too
-/// ("Could not access"). It does that for `--no-index`, and by itself for two operands outside a
-/// repository: `git diff --quiet HEAD~1 HEAD` in a wrong folder.
-fn diff_check(shell: Shell, args: &[&str], raw: &[String], sub: usize, options: &[&str]) -> Option<Option<String>> {
-    let no_index = options.contains(&"--no-index");
-    if !no_index && !options.contains(&"--quiet") && !options.contains(&"--exit-code") {
-        return None;
-    }
-    // A bare variable can hold several operands.
-    if !raw[1..].iter().all(|r| one_word(r)) {
-        return None;
-    }
-    let after = sub + 1 + options.len();
-    let operands: Vec<&str> = options.iter().copied().filter(|a| !a.starts_with('-')).collect();
-    let operands: Vec<&str> = operands.into_iter().chain(args.iter().skip(after + 1).copied()).collect();
-    if !no_index && operands.len() < 2 {
-        return Some(None);
-    }
-    if !args[..sub].iter().chain(&operands).all(|w| literal(shell, w)) {
-        return None;
-    }
-    let quoted = |w: &str| match shell {
-        Shell::PowerShell => format!("'{}'", w.replace('\'', "''")),
-        Shell::Bash => format!("'{}'", w.replace('\'', r"'\''")),
+        _ => return None,
     };
-    if no_index {
-        let [a, b] = operands[..] else { return None };
-        if sub != 0 {
-            return None;
-        }
-        let (a, b) = (quoted(a), quoted(b));
-        return Some(Some(match shell {
-            Shell::PowerShell => {
-                format!("(Test-Path -LiteralPath {a} -PathType Leaf) -and (Test-Path -LiteralPath {b} -PathType Leaf)")
-            }
-            Shell::Bash => format!("[ -f {a} ] && [ -f {b} ]"),
-        }));
-    }
-    // In a repository, git still compares two paths this way when one lies outside of it.
-    let may_leave =
-        |w: &&str| w.starts_with(['/', '\\', '~']) || w.contains(':') || w.split(['/', '\\']).any(|part| part == "..");
-    if operands.iter().any(may_leave) {
+    // `-A5` is `-A` with its number. Words after `--` are judged alike, so that no value of an
+    // option can hide one.
+    let known = |a: &&str| {
+        let option = a.trim_end_matches(|c: char| c.is_ascii_digit());
+        *a == "--" || lists(options, a) || lists("-A -B -C -U", option) && lists(options, option)
+    };
+    if !args.iter().filter(|a| a.starts_with('-')).all(known) {
         return None;
     }
-    let git: String = args[..sub].iter().map(|w| quoted(w) + " ").collect();
-    Some(Some(match shell {
-        Shell::PowerShell => format!("(git {git}rev-parse --git-dir 2>$null)"),
-        Shell::Bash => format!("git {git}rev-parse --git-dir >/dev/null 2>&1"),
-    }))
-}
-
-/// Whether a word as written is one argument to the program, whatever its variables hold.
-fn one_word(raw: &str) -> bool {
-    raw.starts_with(['"', '\'']) || !(raw.starts_with(['@', '(']) || raw.contains(['$', '`']))
-}
-
-/// Whether the word is what the program gets, so that it can be written down again.
-fn literal(shell: Shell, word: &str) -> bool {
-    !word.contains(['$', '`', '\n']) && (shell == Shell::PowerShell || !word.contains(['\\', '*', '?', '[', '{', '~']))
+    let note = format!("[Exit code {code} from {what} means that {meaning}. It is not an error.]");
+    let name = name.raw;
+    // Git's remark on line ends is no error of its own.
+    let again = (name == "git").then(|| {
+        let words: Vec<&str> = part.words[1..].iter().map(|w| w.raw).collect();
+        format!("git -c core.safecrlf=false {}", words.join(" "))
+    });
+    Some(if ps {
+        let again = again.map_or_else(String::new, |again| {
+            format!(
+                " -and !({again} 2>&1 | Where-Object {{ $_ -is [System.Management.Automation.ErrorRecord] }}) \
+                 -and $LASTEXITCODE -eq {code}"
+            )
+        });
+        format!(
+            "$exited = $LASTEXITCODE\n\
+             if ($exited -eq {code} -and $Error.Count -eq 0 -and (Get-Command {name}).Path -like '*.exe'{again}) \
+             {{ '{note}'; exit 0 }}\n\
+             if ($exited) {{ exit $exited }}\n"
+        )
+    } else {
+        let again = again.map_or_else(String::new, |again| {
+            format!(" && {{ said=$({again} 2>&1 >/dev/null); [ $? -eq {code} ] && [ -z \"$said\" ]; }}")
+        });
+        format!(
+            "exited=$?\n\
+             if [ $exited -eq {code} ] && [ \"$(builtin type -t {name})\" = file ]{again}; then echo '{note}'; exit 0; fi\n\
+             exit $exited"
+        )
+    })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const BOTH: [Shell; 2] = [Shell::PowerShell, Shell::Bash];
-
-    /// Tells every wrong case at once.
-    #[derive(Default)]
-    struct Wrong(Vec<String>);
-
-    impl Wrong {
-        fn check(&mut self, right: bool, what: String) {
-            if !right {
-                self.0.push(what);
-            }
-        }
-    }
-
-    impl Drop for Wrong {
-        fn drop(&mut self) {
-            assert!(self.0.is_empty() || std::thread::panicking(), "wrong:\n{}", self.0.join("\n"));
-        }
-    }
-
-    fn code(shell: Shell, script: &str) -> Option<i32> {
-        harmless(shell, script).map(|h| h.code)
-    }
-
-    #[test]
-    fn a_code_that_is_an_answer_is_known_in_both_shells() {
-        let mut wrong = Wrong::default();
-        for shell in BOTH {
-            for (script, expected) in [
-                ("git grep -n zzz origin/main -- README.md", 1),
-                ("git -C sub --no-pager grep zzz", 1),
-                ("git grep zzz 2>&1", 1),
-                ("grep -r zzz src", 1),
-                ("rg -n \"a b|c\" src -g '*.rs'", 1),
-                ("git grep -n -E \"a|b\" -- '*.rs' ':!docs'", 1),
-                ("echo looking; rg zzz", 1),
-                ("cmp a.txt b.txt", 1),
-                ("git diff --quiet", 1),
-                ("git diff --exit-code main...HEAD", 1),
-                ("git diff --quiet HEAD -- a.txt", 1),
-                ("git diff --no-index a.txt b.txt", 1),
-                ("git merge-base --is-ancestor abc HEAD", 1),
-                ("gh pr checks 12 --repo a/b", 8),
-            ] {
-                wrong.check(code(shell, script) == Some(expected), format!("{shell:?}: {script}"));
-            }
-        }
-        for script in [
-            "git grep -n zzz origin/main -- README.md; 'this line ran'",
-            "Set-Location sub; git grep zzz | Select-Object -First 5; Get-Content a.txt",
-            "$hits = git grep zzz; if ($hits) { $hits.Count } else { 'none' }",
-            "git merge-base --is-ancestor a b; if ($LASTEXITCODE -eq 0) { 'yes' } else { 'no' }",
-            "Set-Location C:\\work\\repo; git grep -n zzz; Write-Output '---'; Get-Content C:\\work\\a.txt -TotalCount 5",
-            "git diff --quiet; $code = $LASTEXITCODE; \"code $code\"",
-            "git grep zzz || Write-Output 'none'",
-            "Get-Content a.txt | findstr /i zzz",
-            "'abc' | findstr /i /c:zzz",
-            "diff.exe a.txt b.txt",
-            "fc.exe a.txt b.txt",
-        ] {
-            wrong.check(code(Shell::PowerShell, script) == Some(1), format!("PowerShell: {script}"));
-        }
-        for script in ["diff a.txt b.txt", "grep zzz a.txt 2>/dev/null", "grep zzz a.txt && echo found"] {
-            wrong.check(code(Shell::Bash, script) == Some(1), format!("Bash: {script}"));
-        }
-    }
-
-    #[test]
-    fn a_doubtful_code_stays_an_error_in_both_shells() {
-        let mut wrong = Wrong::default();
-        for shell in BOTH {
-            for script in [
-                "git grep x; cargo test",
-                "cargo test; git grep x",
-                "git grep x; git grep y",
-                "git grep x && cargo test",
-                "cargo test 2>&1 | grep FAILED",
-                "cargo test",
-                "git status",
-                "git grep -Oless x",
-                "git diff",
-                "git diff --stat",
-                "git -C $dir diff --quiet A B",
-                "git diff --quiet $range",
-                "git diff --quiet a.txt ../other/b.txt",
-                "git diff --no-index a.txt $other",
-                "git merge-base a b",
-                "gh pr view 12",
-                "gh pr checks 12; git push",
-                "./grep x f",
-                "$tool grep x",
-            ] {
-                wrong.check(code(shell, script).is_none(), format!("{shell:?}: {script}"));
-            }
-        }
-        for script in [
-            "cargo test 2>&1 | Select-Object -Last 20",
-            "foreach ($p in 'a', 'b') { git grep $p }",
-            "'a', 'b' | ForEach-Object { git grep $_ }",
-            "git grep x; & $tool",
-            "git grep x; Invoke-Expression 'cargo test'",
-            "git grep x; .\\check.ps1",
-            "git grep x; \"result $(cargo test)\"",
-            "git grep x; Write-Output \"result $(cargo test)\"",
-            "git grep x; @\"\nresult $(cargo test)\n\"@",
-            "git grep x; $r = @(cargo test)",
-            "git grep x; $r = @{ a = cargo test }",
-            "git grep x; if (cargo test) { 'ok' }",
-            "git grep x; try { cargo test } catch { }",
-            "git grep x $(cargo test)",
-            "git grep x; Get-Content (cargo test)",
-            "git grep x; $LASTEXITCODE = 1",
-            "Get-Item nofile; $Error.Clear(); git grep x",
-            "findstr zzz a.txt",
-            "findstr /c:zzz a.txt",
-            "findstr /s /g:words.txt",
-            "'abc' | findstr /c: \"a b\"",
-            "Push-Location sub; git diff --quiet A B; Pop-Location",
-            "diff a.txt b.txt",
-        ] {
-            wrong.check(code(Shell::PowerShell, script).is_none(), format!("PowerShell: {script}"));
-        }
-        for script in [
-            "cd sub && grep x f",
-            "cat f | grep x",
-            "grep x f || printf %d x",
-            "! grep x f",
-            "[ -f f ] && grep x f",
-            "for f in a b; do grep x $f; done",
-            "(grep x f)",
-            "grep x < f",
-            "grep x f > out/list",
-            "grep $((1/0)) f",
-            "UID=1 grep x f",
-            "grep x f \\",
-        ] {
-            wrong.check(code(Shell::Bash, script).is_none(), format!("Bash: {script}"));
-        }
-    }
-
-    /// A repository with two commits and a changed file, a plain folder beside it, and stand-ins
-    /// for the programs a test computer may lack.
-    struct Place(tempfile::TempDir);
-
-    impl Place {
-        fn new() -> Place {
-            let place = Place(tempfile::tempdir().unwrap());
-            for folder in ["repo", "plain", "bin"] {
-                std::fs::create_dir(place.0.path().join(folder)).unwrap();
-            }
-            for folder in ["repo", "plain"] {
-                std::fs::write(place.0.path().join(folder).join("a.txt"), "one\n").unwrap();
-                std::fs::write(place.0.path().join(folder).join("b.txt"), "two\n").unwrap();
-            }
-            for args in ["init -q", "add .", "commit -qm x", "commit -qm y --allow-empty"] {
-                let done = std::process::Command::new("git")
-                    .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
-                    .args(args.split(' '))
-                    .current_dir(place.0.path().join("repo"))
-                    .status()
-                    .unwrap();
-                assert!(done.success(), "git {args}");
-            }
-            std::fs::write(place.0.path().join("repo/a.txt"), "changed\n").unwrap();
-            place.stand_in("rg", 1);
-            place.stand_in("gh", 8);
-            place.stand_in("cargo", 101);
-            place.stand_in("unknown", 1);
-            if cfg!(windows) {
-                place.stand_in("grep", 1);
-                place.stand_in("cmp", 1);
-            }
-            place
-        }
-
-        fn stand_in(&self, name: &str, code: i32) {
-            let file = self.0.path().join("bin").join(if cfg!(windows) { format!("{name}.cmd") } else { name.into() });
-            let text = if cfg!(windows) { format!("@exit /b {code}\r\n") } else { format!("#!/bin/sh\nexit {code}\n") };
-            std::fs::write(&file, text).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
-        }
-
-        /// The exit code and the output, as the Bash tool's shell gives them.
-        fn run(&self, folder: &str, script: &str) -> (i32, String) {
-            let own = std::env::var_os("PATH").unwrap();
-            let path = std::iter::once(self.0.path().join("bin")).chain(std::env::split_paths(&own));
-            let out = crate::tools::bash::shell(script)
-                .current_dir(self.0.path().join(folder))
-                .env("PATH", std::env::join_paths(path).unwrap())
-                .env("GIT_CEILING_DIRECTORIES", self.0.path())
-                .stdin(std::process::Stdio::null())
-                .output()
-                .unwrap();
-            (out.status.code().unwrap(), String::from_utf8_lossy(&out.stdout).into_owned())
-        }
-    }
-
-    #[test]
-    fn the_shell_ends_with_0_and_a_note_when_the_code_is_an_answer() {
-        let mut wrong = Wrong::default();
-        let place = Place::new();
-        let own: &[(&str, &str)] = if cfg!(windows) {
-            &[
-                ("git grep -n zzz HEAD -- a.txt; 'this line ran'", "this line ran"),
-                ("Get-Content a.txt | findstr zzz", "nothing was found"),
-                ("fc.exe a.txt b.txt", "there are differences"),
-                ("git merge-base --is-ancestor HEAD HEAD~1; if ($LASTEXITCODE) { 'no' }", "no"),
-            ]
-        } else {
-            &[("diff a.txt b.txt", "there are differences"), ("grep zzz a.txt 2>/dev/null", "nothing was found")]
-        };
-        let shared = [
-            ("git grep zzz", "nothing was found"),
-            ("grep zzz a.txt", "nothing was found"),
-            ("rg zzz", "nothing was found"),
-            ("cmp a.txt b.txt", "there are differences"),
-            ("git diff --quiet", "there are differences"),
-            ("git diff --exit-code", "+changed"),
-            ("git diff --quiet HEAD -- a.txt", "there are differences"),
-            ("git diff --no-index a.txt b.txt", "+two"),
-            ("git merge-base --is-ancestor HEAD HEAD~1", "it is not an ancestor"),
-            ("gh pr checks 12", "still pending"),
-        ];
-        for (script, expected) in shared.iter().chain(own) {
-            let (code, out) = place.run("repo", script);
-            wrong.check(
-                code == 0 && out.contains(expected) && out.contains("[Exit code "),
-                format!("{script}: {code}, {out}"),
-            );
-        }
-        // The answer of a program that found something has no note.
-        let (code, out) = place.run("repo", "git grep -h two");
-        assert_eq!((code, out.trim_end()), (0, "two"));
-    }
-
-    #[test]
-    fn a_failure_keeps_its_code() {
-        let mut wrong = Wrong::default();
-        let place = Place::new();
-        let own: &[(&str, i32)] = if cfg!(windows) {
-            &[
-                ("cargo test 2>&1 | Select-Object -Last 20", 101),
-                ("git grep zzz; Get-Item nofile; 'done'", 1),
-                ("Get-Item nofile; git grep zzz", 1),
-                ("git grep zzz; Write-Error 'wrong'", 1),
-                ("findstr one nofile", 1),
-                ("fc.exe a.txt nofile", 2),
-            ]
-        } else {
-            &[("cd nofolder && grep one a.txt", 1), ("grep one nofile", 2), ("diff a.txt nofile", 2)]
-        };
-        let shared = [
-            ("git grep zzz; cargo test", 101),
-            ("cargo test; git grep zzz", 1),
-            ("git grep zzz; unknown", 1),
-            ("unknown", 1),
-            ("git grep one nosuchrevision", 128),
-            ("git merge-base --is-ancestor nosuch HEAD", 128),
-            ("git diff --no-index a.txt nofile", 1),
-        ];
-        for (script, expected) in shared.iter().chain(own) {
-            let (code, out) = place.run("repo", script);
-            wrong.check(code == *expected && !out.contains("[Exit code "), format!("{script}: {code}, {out}"));
-        }
-        // Outside a repository git compares the two operands as paths, and does not find them.
-        for (script, expected) in
-            [("git diff --quiet HEAD~1 HEAD", 1), ("git diff --quiet HEAD -- a.txt", 1), ("git grep zzz", 128)]
-        {
-            wrong.check(place.run("plain", script).0 == expected, format!("outside a repository: {script}"));
-        }
-        // An unusable pattern: git's own error.
-        wrong.check(place.run("repo", "git grep '\\('").0 == 128, "git grep: a bad pattern".into());
-        // Any other code of the same program.
-        place.stand_in("git", 2);
-        wrong.check(place.run("repo", "git grep zzz").0 == 2, "git grep: code 2".into());
-    }
-}
+mod tests;

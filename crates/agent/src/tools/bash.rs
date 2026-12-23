@@ -503,26 +503,17 @@ fn prepared(
 /// The shell that runs `command` and ends with its exit code, or with 0 and a note where the code
 /// is an answer and no failure (`exit_codes`).
 pub(crate) fn shell(command: &str) -> Command {
-    let harmless = super::exit_codes::harmless(crate::command_safety::Shell::here(), command);
+    let after = super::exit_codes::after(crate::command_safety::Shell::here(), command);
     #[cfg(windows)]
     {
         let program = if which("pwsh.exe") { "pwsh.exe" } else { "powershell.exe" };
         let mut c = Command::new(program);
-        // The check may run a program, which sets $LASTEXITCODE.
-        let answered = harmless.map_or_else(String::new, |h| {
-            let check = h.check.map(|c| format!(" -and {c}")).unwrap_or_default();
-            format!(
-                "$exited = $LASTEXITCODE\n\
-                 if ($exited -eq {} -and $Error.Count -eq 0{check}) {{ '{}'; exit 0 }}\n\
-                 $LASTEXITCODE = $exited\n",
-                h.code, h.note
-            )
-        });
+        let after = after.unwrap_or_default();
         let script = format!(
             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8\n\
              {command}\n\
              $succeeded = $?\n\
-             {answered}\
+             {after}\
              if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n\
              if (!$succeeded) {{ exit 1 }}"
         );
@@ -533,18 +524,9 @@ pub(crate) fn shell(command: &str) -> Command {
     {
         let program = if which("bash") { "bash" } else { "sh" };
         let mut c = Command::new(program);
-        match harmless {
+        match after {
             None => c.args(["-c", command]),
-            Some(h) => {
-                let check = h.check.map(|c| format!(" && {c}")).unwrap_or_default();
-                c.arg("-c").arg(format!(
-                    "{command}\n\
-                     exited=$?\n\
-                     if [ \"$exited\" -eq {} ]{check}; then echo '{}'; exit 0; fi\n\
-                     exit \"$exited\"",
-                    h.code, h.note
-                ))
-            }
+            Some(after) => c.arg("-c").arg(format!("{command}\n{after}")),
         };
         c
     }
@@ -561,7 +543,7 @@ pub fn shell_name() -> &'static str {
     }
 }
 
-fn which(name: &str) -> bool {
+pub(super) fn which(name: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()))
 }
 

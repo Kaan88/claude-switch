@@ -283,10 +283,12 @@ on, or ends its turn, and is told when the work ends.
   minutes unless the call says otherwise, 10 at most). A moved command is ended after 4 hours; one
   started in the background may be a server and has no limit.
 - **Exit codes:** a code that only answers a question is no failure: nothing found (`git grep`,
-  `grep`, `rg`, `findstr` on piped text), files that differ (`git diff --quiet`, `--exit-code` or
-  `--no-index`, `diff`, `cmp`, `fc.exe`), `git merge-base --is-ancestor` and pending `gh pr checks`.
-  The command then ends with 0 and a note names the code. This holds only when that is the one
-  outside program in the call and PowerShell reports no error. Otherwise the call stays failed.
+  `rg`, `grep`), files that differ (`git diff` with `--quiet`, `--exit-code` or `--no-index`; `diff`
+  and `cmp` in Bash), `git merge-base --is-ancestor` and pending `gh pr checks`. The command then
+  ends with 0 and a note names the code. This holds for plain calls only: that one program with
+  literal words and common options, in PowerShell also with `cd` before it and `Get-Content`,
+  `Write-Output` and `Select-Object` beside it. Git runs once more to see that it reports no error.
+  Every other call stays failed.
 - **MCP calls** move there after 2 minutes, and are ended after 12 hours.
 - **Workers' jobs:** for each job that `run` starts, the tab waits in the background. The agent can
   list, message and cancel jobs meanwhile.

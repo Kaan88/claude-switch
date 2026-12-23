@@ -130,11 +130,8 @@ fn bash_answers_a_search_without_a_match_as_no_failure() {
     };
     git(&["init", "-q"]);
     git(&["add", "a.txt"]);
-    let out = run(&cx, "echo before; git grep zzz", 60_000).unwrap();
-    assert!(
-        out.starts_with("before") && out.contains("[Exit code 1 from git grep means that nothing was found."),
-        "{out}"
-    );
+    let out = run(&cx, "git grep zzz", 60_000).unwrap();
+    assert!(out.contains("[Exit code 1 from git grep means that nothing was found."), "{out}");
     let err = run(&cx, "git grep one nosuchrevision", 60_000).unwrap_err();
     assert!(err.contains("Exit code 128"), "{err}");
 }
