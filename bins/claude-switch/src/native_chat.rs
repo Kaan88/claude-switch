@@ -3014,7 +3014,12 @@ impl Inner {
             *since = Some(std::time::Instant::now());
         }
         drop(since);
-        let waiting: Vec<String> = self.meter.switch_sends.lock().unwrap().iter().map(|sent| sent.id.clone()).collect();
+        // Once the change is done, one still here waits for the user: a staged undo is redone, or made
+        // final by Send now.
+        let mut waiting: Vec<String> = Vec::new();
+        if self.meter.switch.lock().unwrap().is_some() {
+            waiting.extend(self.meter.switch_sends.lock().unwrap().iter().map(|sent| sent.id.clone()));
+        }
         if self.status.native_sends_waiting != waiting {
             self.status.native_sends_waiting = waiting;
             self.status_changed = true;

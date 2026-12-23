@@ -3708,6 +3708,9 @@ fn switch_sends_wait_across_staged_undo_and_resume_after_redo() {
         !f.b.model_requests().iter().any(|r| r.json()["messages"].to_string().contains("Prompt after staged undo")),
         "prompt must wait while undo is staged"
     );
+    // The change is done, so it no longer goes by itself: the row offers Send now again.
+    let status = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+    assert_eq!((status.outgoing.len(), status.native_sends_waiting.len()), (1, 0));
 
     // Choosing Redo clears the staged undo and automatically sends the waiting prompt on B.
     b_session.redo(false).expect("redo");

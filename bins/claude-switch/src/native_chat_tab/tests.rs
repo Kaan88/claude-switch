@@ -2109,7 +2109,8 @@ fn the_picker_moves_the_tab_to_another_model_and_effort_once_idle() {
     // Model switches proceed even while background jobs run: running calls carry over.
     st.native_lives[&id].meter.idle.store(true, Ordering::Relaxed);
     let (_call_id, finish_job) = st.native_session(id).unwrap().fake_worker_cancellable("picker_job");
-    st.check_native_points(Instant::now());
+    // As on each wake: the events are read, then the change is looked at.
+    st.drain_opencode_chats(Instant::now());
     assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().model, "opus");
     finish_job();
     let native = st.tabs.get(id).unwrap().native.clone().unwrap();
@@ -4418,8 +4419,11 @@ fn model_switch_succeeds_while_background_call_runs_and_new_model_receives_compl
     // Switch model while the background shell is still live.
     let pick = ModelRef { provider: "Claude".into(), id: "opus".into(), variant: None };
     *st.native_lives[&id].meter.switch.lock().unwrap() = Some(pick.clone());
-    st.check_native_points(Instant::now());
-    assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().model, "opus");
+    // An event that comes right after the others were read puts the change off to the next wake.
+    wait(&mut st, "on the new model", |st| {
+        st.drain_opencode_chats(Instant::now());
+        st.tabs.get(id).unwrap().native.as_ref().unwrap().model == "opus"
+    });
     assert!(
         st.native_session(id).unwrap().shells().iter().any(|s| s.ended.is_none()),
         "running shell must carry over into the switched session"

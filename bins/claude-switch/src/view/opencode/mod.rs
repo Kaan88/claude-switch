@@ -610,7 +610,11 @@ impl OpenCodePane {
                     let picker_changed = !picker_models_equal(&self.status.models, &st.models)
                         || self.status.native_model_unlisted != st.native_model_unlisted
                         || self.status.native_models_note != st.native_models_note;
+                    let held = self.holds_messages();
                     self.status = *st;
+                    if held {
+                        self.settle_target_notice();
+                    }
                     if picker_changed {
                         self.composer.refresh_model_picker(&self.status);
                     }
@@ -622,6 +626,7 @@ impl OpenCodePane {
                 }
                 Update::PutBack { id, text } => {
                     self.status.outgoing.retain(|o| o.id != id);
+                    self.settle_target_notice();
                     self.staged_sends.retain(|s| s.record.id != id);
                     self.staged_take_backs.retain(|s| s.record.id != id);
                     self.adopting_unsent.retain(|s| s.record.id != id);
@@ -2635,7 +2640,6 @@ impl OpenCodePane {
                     return PaneEvent::Redraw;
                 }
                 if self.port.send(Command::SendNow { id: id.clone() }) {
-                    self.composer.drop_notice(crate::native_chat::TARGET_CHANGED);
                     // It is disabled now: keep the keyboard on the same row.
                     if self.outgoing_focus.as_ref().is_some_and(|f| matches!(f, OutgoingHit::SendNow(_))) {
                         self.outgoing_focus = Some(OutgoingHit::TakeBack(id));
@@ -2649,7 +2653,6 @@ impl OpenCodePane {
                     && !self.has_pending_or_staged_take_back(&id)
                 {
                     let record = Unsent { id, text: o.text.clone(), cancelling: true };
-                    self.composer.drop_notice(crate::native_chat::TARGET_CHANGED);
                     self.pending_ops.push(StagedOp {
                         destination: None,
                         checkpoint_gen: None,
@@ -2673,6 +2676,17 @@ impl OpenCodePane {
             }
         }
         PaneEvent::Redraw
+    }
+
+    fn holds_messages(&self) -> bool {
+        self.status.outgoing.iter().any(|o| o.state == SendState::Held)
+    }
+
+    /// The composer's word that a message was not sent goes with the last held message.
+    fn settle_target_notice(&mut self) {
+        if !self.holds_messages() {
+            self.composer.drop_notice(crate::native_chat::TARGET_CHANGED);
+        }
     }
 
     /// Whether the held message goes by itself once the pending model change is done.

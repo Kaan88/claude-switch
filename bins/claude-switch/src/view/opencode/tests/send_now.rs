@@ -43,6 +43,27 @@ fn a_native_held_row_describes_sending_only_that_message() {
     );
 }
 
+/// The composer's "not sent" stays while any message is held, and goes with the last one.
+#[test]
+fn the_not_sent_notice_stays_until_no_message_is_held() {
+    let now = Instant::now();
+    let mut status = queued(RunState::Idle, false);
+    status.outgoing[0].state = SendState::Held;
+    let mut second = status.outgoing[0].clone();
+    second.id = "second".into();
+    status.outgoing.push(second);
+    let (mut pane, port) = pane_with(status.clone(), now);
+    pane.set_native();
+    pane.composer.set_notice(crate::native_chat::TARGET_CHANGED);
+    for left in [1, 0] {
+        assert!(pane.composer.limit_notice().is_some(), "{left} left next");
+        status.outgoing.truncate(left);
+        port.push_status(status.clone());
+        pane.drain();
+    }
+    assert_eq!(pane.composer.limit_notice(), None);
+}
+
 /// A message sent while a model change waits goes by itself: its row says so, and offers no Send now.
 #[test]
 fn a_held_row_that_waits_for_a_model_change_says_that_it_goes_by_itself() {
