@@ -114,10 +114,20 @@ struct Server {
     input: Arc<ArrayQueue<Vec<snapshot::Tab>>>,
     /// The same socket as the thread's, for the next server on this port.
     listener: TcpListener,
-    /// Set when it is over: from then on it answers nothing, whenever its thread comes to an end.
-    over: Arc<AtomicBool>,
+    /// From its end on it answers nothing, whenever its thread comes to an end.
+    _over: Over,
     /// Dropped, it ends the thread.
     _shutdown: oneshot::Sender<()>,
+}
+
+/// Set when it is dropped.
+#[derive(Default)]
+struct Over(Arc<AtomicBool>);
+
+impl Drop for Over {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 impl Server {
@@ -125,10 +135,10 @@ impl Server {
     fn start(endpoint: Endpoint, before: Option<Server>) -> io::Result<Self> {
         let same = |server: &Server| server.listener.local_addr().is_ok_and(|addr| addr.port() == endpoint.port);
         let listener = match before.filter(same) {
-            Some(before) => before.listener.try_clone()?,
+            Some(before) => before.listener,
             None => TcpListener::bind((Ipv4Addr::LOCALHOST, endpoint.port))?,
         };
-        listener.set_nonblocking(true)?;
+        let accepting = same_socket(&listener)?;
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let access = auth::Access::new(&endpoint).map_err(io::Error::other)?;
         let mut nonce = [0; 8];
@@ -137,21 +147,23 @@ impl Server {
         let (stop, shutdown) = oneshot::channel();
         let input = Arc::new(ArrayQueue::new(1));
         let worker_input = Arc::clone(&input);
-        let over = Arc::new(AtomicBool::new(false));
-        let (ended, accepting) = (Arc::clone(&over), listener.try_clone()?);
+        let over = Over::default();
+        let ended = Arc::clone(&over.0);
         thread::Builder::new().name("remote-http".into()).spawn(move || {
             runtime.block_on(http::serve(accepting, endpoint.host, access, identity, worker_input, ended, shutdown));
             // A history read already on a blocking worker can finish independently of the listener.
             runtime.shutdown_background();
         })?;
-        Ok(Self { input, listener, over, _shutdown: stop })
+        Ok(Self { input, listener, _over: over, _shutdown: stop })
     }
 }
 
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.over.store(true, Ordering::Release);
-    }
+/// Another handle to the socket of `listener`, for a server's thread. It does not wait in `accept`:
+/// on Windows each handle has to be told, and one that waits holds up the thread for good.
+fn same_socket(listener: &TcpListener) -> io::Result<TcpListener> {
+    let same = listener.try_clone()?;
+    same.set_nonblocking(true)?;
+    Ok(same)
 }
 
 /// The addresses as they stand in Settings while they are being typed. Half of one can be somebody

@@ -396,17 +396,19 @@ async fn the_window_never_waits_for_a_server_that_is_held_up() {
     let session = Arc::new(Session::open("remote-held", config, Default::default(), Arc::new(|| {})).unwrap());
     let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
     // What the server on the port says to a stranger, or nothing for a while.
-    let asked = async || {
+    let asked = async |most: Duration| {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let request = client.get(format!("http://127.0.0.1:{port}/tabs")).send();
-        let answer = tokio::time::timeout(Duration::from_millis(500), request).await.ok()?.ok()?;
+        let answer = tokio::time::timeout(most, request).await.ok()?.ok()?;
         Some(answer.status().as_u16())
     };
+    let (answered, silent) = (Duration::from_secs(5), Duration::from_millis(500));
     let mut service = Service::default();
     let mut settings = Remote { enabled: true, ..settings(port) };
     service.configure(&settings, true);
     let _ = service.server.as_ref().unwrap().input.force_push(vec![snapshot::Tab::of(1, &session)]);
-    assert_eq!(asked().await, Some(403));
+    assert_eq!(asked(answered).await, Some(403));
+    assert_eq!(asked(answered).await, Some(403), "nor does it wait for a connection");
 
     let (release, released) = std::sync::mpsc::channel::<()>();
     let (hold, held) = std::sync::mpsc::channel();
@@ -422,7 +424,7 @@ async fn the_window_never_waits_for_a_server_that_is_held_up() {
     });
     held.recv().unwrap();
     let until = Instant::now() + Duration::from_secs(5);
-    while asked().await.is_some() {
+    while asked(silent).await.is_some() {
         assert!(Instant::now() < until, "the server's thread is not held up");
     }
 
@@ -431,10 +433,10 @@ async fn the_window_never_waits_for_a_server_that_is_held_up() {
     service.configure(&settings, true);
     assert!(began.elapsed() < Duration::from_secs(5), "the window waited for {:?}", began.elapsed());
     assert_eq!(service.error, None);
-    assert_eq!(asked().await, Some(403), "the next server answers on the same port");
+    assert_eq!(asked(answered).await, Some(403), "the next server answers on the same port");
 
     let _ = service.server.as_ref().unwrap().input.force_push(vec![snapshot::Tab::of(1, &session)]);
-    while asked().await.is_some() {
+    while asked(silent).await.is_some() {
         assert!(Instant::now() < until + Duration::from_secs(10), "the server's thread is not held up");
     }
     let began = Instant::now();
@@ -443,6 +445,31 @@ async fn the_window_never_waits_for_a_server_that_is_held_up() {
     release.send(()).unwrap();
     holder.join().unwrap();
     assert!(freed(port));
+}
+
+/// A server's thread that waits in `accept` answers nothing: not the connection it just took either.
+#[test]
+fn a_servers_handle_to_the_socket_never_waits_for_a_connection() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    // Whether `accept` waits. A connection ends the wait.
+    let waits = |listener: TcpListener| {
+        let (done, end) = std::sync::mpsc::channel();
+        let accept = thread::spawn(move || done.send(listener.accept().map(drop).map_err(|e| e.kind())).unwrap());
+        let first = end.recv_timeout(Duration::from_secs(1));
+        if first.is_err() {
+            drop(std::net::TcpStream::connect(addr).unwrap());
+        }
+        accept.join().unwrap();
+        first.map_or(true, |result| {
+            assert_eq!(result, Err(io::ErrorKind::WouldBlock));
+            false
+        })
+    };
+    assert!(!waits(same_socket(&listener).unwrap()));
+    // The reason for `same_socket`: only elsewhere the handles share this.
+    assert_eq!(waits(listener.try_clone().unwrap()), cfg!(windows));
 }
 
 /// Its thread may still have a request then, and a phone's stream.
@@ -514,7 +541,8 @@ fn closing_the_other_tabs_takes_their_chats_off_the_phone() {
     let (keep, other) = (open("ses_keep"), open("ses_other"));
     let input = Arc::new(ArrayQueue::new(1));
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let server = Server { input: Arc::clone(&input), listener, over: Arc::default(), _shutdown: oneshot::channel().0 };
+    let server =
+        Server { input: Arc::clone(&input), listener, _over: Over::default(), _shutdown: oneshot::channel().0 };
     app.remote.server = Some(server);
     let sent = || input.pop().map(|tabs| tabs.iter().map(|tab| tab.id).collect::<Vec<_>>());
     app.publish_remote();
