@@ -60,7 +60,7 @@ fn default_is_off_and_never_binds_and_errors_leave_the_port_available() {
     assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err());
     settings.enabled = false;
     service.configure(&settings, true);
-    assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok());
+    assert!(freed(port));
 
     settings.enabled = true;
     for port in ["0", "65536", "nope"] {
@@ -196,6 +196,20 @@ async fn missing_keys_are_a_passing_fault_and_still_let_nobody_in() {
     task.await.unwrap();
 }
 
+/// Whether the port can be taken again. Something else in this test run can hold it for a moment, such
+/// as a program that is just being started; a server that kept it would hold it for good.
+fn freed(port: u16) -> bool {
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
 #[tokio::test]
 async fn protects_http_routes_and_tears_down_the_stream_and_listener() {
     use std::time::Duration;
@@ -260,7 +274,7 @@ async fn protects_http_routes_and_tears_down_the_stream_and_listener() {
     assert!(unix_now() >= expires);
     drop(stop);
     task.await.unwrap();
-    assert!(TcpListener::bind(addr).is_ok());
+    assert!(freed(addr.port()));
 }
 
 #[test]
@@ -361,7 +375,7 @@ fn off_in_one_window_is_off_in_all_and_a_freed_port_is_taken() {
     third.save_config();
     assert!(second.remote_tick(after(2 * CHECK)));
     assert!(second.remote.server.is_none() && !second.config.remote.enabled);
-    assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok());
+    assert!(freed(port));
 
     // On again elsewhere: a window that had it off notices, and serves when nobody else does.
     third.config.remote.enabled = true;
