@@ -313,6 +313,49 @@ pub fn draw_below_title_with(
     (top, moving)
 }
 
+/// The message why the window did not close, and where it was last drawn over a dialog, which
+/// covers the bars below the title.
+#[derive(Default)]
+pub(crate) struct InfoOverDialog {
+    /// The title of the bar in `AppState::info`; another message there is not drawn over one.
+    pub title: Option<&'static str>,
+    bar: Rect,
+    close: Rect,
+}
+
+fn info_over_dialog(st: &AppState) -> Option<&mdshared_ui::infobar::InfoBar> {
+    let info = st.info.as_ref().filter(|_| st.dialog.is_some())?;
+    (st.info_over_dialog.title == Some(info.title())).then_some(info)
+}
+
+#[cfg(test)]
+impl AppState {
+    pub(crate) fn info_over_dialog_rects(&self) -> (Rect, Rect) {
+        (self.info_over_dialog.bar, self.info_over_dialog.close)
+    }
+}
+
+/// Draws it, after the dialog.
+pub(crate) fn draw_info_over_dialog(st: &mut AppState, p: &mut Painter, w: f32) {
+    let Some(bar) = info_over_dialog(st) else { return };
+    let r = Rect::new(8.0, TITLE_H + 8.0, w - 16.0, bar.height(p, w - 16.0));
+    draw_infobar(p, st.pal(), r, bar, None);
+    let close = bar.parts(p, r).close.unwrap_or_default();
+    (st.info_over_dialog.bar, st.info_over_dialog.close) = (r, close);
+    st.animation.overlay(r);
+}
+
+/// A left press on it: the dialog below does not get it.
+pub(crate) fn press_info_over_dialog(st: &mut AppState, x: f32, y: f32) -> bool {
+    if info_over_dialog(st).is_none() || !st.info_over_dialog.bar.contains(x, y) {
+        return false;
+    }
+    if st.info_over_dialog.close.contains(x, y) {
+        st.close_info();
+    }
+    true
+}
+
 /// The id of the shell bar's Copy action.
 const SHELL_COPY: u32 = 1;
 
