@@ -398,11 +398,12 @@ impl Undo {
     }
 
     /// Before a tool changes `path` in the turn of prompt `anchor`: the file as it is, the first
-    /// time only.
+    /// time only. The caller holds `edits`, so no other tool and no undo changes files meanwhile.
     pub fn before_change(&self, anchor: &str, path: &Path) -> Result<(), String> {
         #[cfg(test)]
         self.run_meanwhile(path);
-        let mut state = self.state.lock().unwrap();
+        // Read before the state is taken: a drive may not answer for long, and a closing chat and a
+        // turn that wakes by itself ask for the state.
         let place = Place::of(path);
         let bytes = match there(path, &place) {
             Ok(There::File(bytes)) => Some(bytes),
@@ -412,6 +413,7 @@ impl Undo {
         };
         let after = bytes.as_deref().map(Sum::of_bytes);
         let file = place.leads;
+        let mut state = self.state.lock().unwrap();
         if let Some(entry) = state.entries.iter_mut().find(|e| e.anchor == anchor && e.file() == file) {
             if !entry.intervening_edit && entry.after != after {
                 self.log(&json!({
@@ -446,9 +448,9 @@ impl Undo {
     pub fn after_change(&self, anchor: &str, path: &Path, written: &[u8]) {
         #[cfg(test)]
         self.run_meanwhile(path);
-        let mut state = self.state.lock().unwrap();
         let after = Some(Sum::of_bytes(written));
         let file = leads(path);
+        let mut state = self.state.lock().unwrap();
         if let Some(e) = state.entries.iter_mut().find(|e| e.anchor == anchor && e.file() == file) {
             let row = json!({"anchor": anchor, "path": e.path, "leads": e.leads, "after": Sum::to_json(after)});
             let _ = self.log(&row);
@@ -595,9 +597,8 @@ impl Undo {
         self.save_owed(&mut self.state.lock().unwrap())
     }
 
-    /// The same for a chat that closes. It does not wait long for a file that a stopped turn still
-    /// reads, perhaps on a drive that does not answer: no save is owed then, since the prompt that
-    /// started the turn made the undo final.
+    /// The same for a chat that closes. It does not wait long for an undo or a Redo that still puts
+    /// files back, perhaps on a drive that does not answer.
     pub(crate) fn save_at_close(&self) {
         let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
         loop {
@@ -1424,12 +1425,12 @@ mod tests {
         }
     }
 
-    /// A turn may still read a file on a drive that does not answer when its chat closes.
+    /// An undo may still put back a file on a drive that does not answer when its chat closes.
     #[test]
-    fn a_closing_chat_does_not_wait_for_a_file_that_is_still_read() {
+    fn a_closing_chat_does_not_wait_long_for_an_undo_that_still_runs() {
         let dir = tempfile::tempdir().unwrap();
         let undo = Undo::open(dir.path().join("undo"));
-        let read = undo.state.lock().unwrap();
+        let runs = undo.state.lock().unwrap();
         std::thread::scope(|scope| {
             let (done, closed) = std::sync::mpsc::channel();
             let undo = &undo;
@@ -1438,8 +1439,8 @@ mod tests {
                 done.send(()).unwrap();
             });
             let closed = closed.recv_timeout(std::time::Duration::from_secs(10));
-            drop(read);
-            closed.expect("the close waited for the file");
+            drop(runs);
+            closed.expect("the close waited for the undo");
         });
     }
 
