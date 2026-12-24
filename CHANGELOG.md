@@ -1,26 +1,19 @@
 # Changelog
 
 ## Unreleased
+
 - A message can steer the running turn even while a goal waits. The goal takes pending background reports into its first turn.
-
 - ChatGPT endpoints offer Use another account and Cancel. Switch checks the new sign-in before replacing the current one and reports unconfirmed sign-outs.
-
 - Ctrl+K opens the palette and Ctrl+N opens New session in chat. With terminal focus the palette shortcut is Ctrl+Shift+K.
-
 - Native notifications show what needs attention and how much work still runs. You can hide the text in Settings.
-
 - Native summaries keep running work IDs and recent Git details.
-
 - Switch removes the private OpenCode sessions it creates for handovers and search.
-
 - A long subagent title wraps on permission cards. Allow becomes available after the whole scope has been visible.
-
 - Opening a subagent closes the parent’s Undo card.
-
 - Undo and Redo run in the background. They count files left alone separately and check saved copies before restoring them.
-
 - A native chat can summarize more than 24 excerpts. A large request no longer shrinks a correct context window. Messages keep their order at a permission card, and a command held by a model change returns to the box.
-
+- Goal reviews explain failures and stop waiting after 20 minutes. A met goal stays complete after reopening.
+- Stop also tells an active MCP server to cancel. Send now leaves a turn alone once it has taken the message.
 - Native tabs show a command’s nonzero exit code without marking the command as failed.
 
 - A pending model change stays visible with Cancel. On the same endpoint, the current model can hear about completed work while other subagents are still running.

@@ -207,6 +207,8 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
 
 "Do all items related to native tabs now" (owner, 2026-12-20). Milestones M1 to M5 are merged. What is left:
 
+- **A native chat's automatic title can grow stale.** Rename it when its subject clearly changes. Leave a title the user gave it alone.
+
 - **Permissions** ("too many prompts", owner). Stages 1 to 3 are merged (#187, #188).
   - Still to be confirmed by the owner: that stage 3 ended his two complaints of 2026-12-22, several questions for one long
     multi-line command, and "Allow for this session" that did not say what it covers.
@@ -275,28 +277,26 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
 
 ## Completed follow-ups
 
+- Native path tests cover a long temp directory and allowed folders behind links. The write tests now use normal folder
+  approval. Redirected links remain refused.
+- Native composer tests cover long summaries, permission-card order, preserved drafts and supported window limits.
+  Review failures explain why. Goals have a deadline and completed goals stay cleared. Stop sends the MCP cancellation.
+  Send now checks that the message is still queued. A held slash command returns to the box.
+- MCP and Undo tests wait for the background marker and completed turn respectively. The original intermittent failures
+  were not reproduced locally.
 - A waiting goal leaves steering available and takes pending reports on its first turn. Tested with two workers and idle submissions. No Windows window check.
-
 - ChatGPT sign-in distinguishes reauthorization from a different account. The user still needs to try two accounts
   and workspaces in a running app. The refusal reported after signing out remains unexplained.
-- Ctrl+K opens the palette and Ctrl+N opens New session in chat. With terminal focus the palette shortcut is Ctrl+Shift+K. Covered by automated tests. No Windows window check.
-
-- Native notifications show what needs attention and how much work still runs. You can hide the text in Settings. Covered by automated tests. No Windows window check.
-
-- Native summaries keep running work IDs and recent Git details. Covered by automated tests. No Windows window check.
-
-- Switch removes the private OpenCode sessions it creates for handovers and search. Covered by automated tests. No Windows window check.
-
-- A long subagent title wraps on permission cards. Allow becomes available after the whole scope has been visible. Covered by automated tests. No Windows window check.
-
-- Opening a subagent closes the parent’s Undo card. Covered by automated tests. No Windows window check.
-
-- Undo and Redo run in the background. They count files left alone separately and check saved copies before restoring them. Covered by automated tests. No Windows window check.
-
-- Native tabs show a command’s nonzero exit code without marking the command as failed. Covered by automated tests. No Windows window check.
-
-- A pending model change stays visible with Cancel. On the same endpoint, the current model can hear about completed work while other subagents are still running. Covered by automated tests. No Windows window check.
-
+- Ctrl+K opens the palette and Ctrl+N opens New session in chat. With terminal focus the palette shortcut is Ctrl+Shift+K.
+- Native notifications show what needs attention and how much work still runs. You can hide the text in Settings.
+- Native summaries keep running work IDs and recent Git details.
+- Switch removes the private OpenCode sessions it creates for handovers and search.
+- A long subagent title wraps on permission cards. Allow becomes available after the whole scope has been visible.
+- Opening a subagent closes the parent’s Undo card.
+- Undo and Redo run in the background. They count files left alone separately and check saved copies before restoring them.
+- Native tabs show a command’s nonzero exit code without marking the command as failed.
+- A pending model change stays visible with Cancel. On the same endpoint, the current model can hear about completed work while other subagents are still running.
+- These checks use automated tests. Nobody has tried the changes in a running window on Windows.
 
 - **The m7 branch** (`integrate/m7`, 2026-12-24): #205, #207 and #209 fitted together. Up in an empty box of a native tab recalls the
   last message and no longer enters a waiting permission card. When a turn fails, a message that waited for a goal or a picture
