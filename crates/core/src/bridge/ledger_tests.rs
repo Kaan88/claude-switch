@@ -264,3 +264,50 @@ fn two_live_jobs_do_not_keep_the_reader_busy_forever() {
     }
     panic!("one live job starved the next");
 }
+
+#[test]
+fn a_resumed_job_that_repeats_a_whole_previous_turn_only_pays_for_the_new_one() {
+    let dir = TempDir::new("ledger-turns");
+    let state = dir.0.join("state");
+    repository(&dir.0);
+    for (id, at) in [("job_a_1", 200), ("job_a_2", 300)] {
+        job(&state, id, "done", "thread", &dir.0, at);
+    }
+    let frames = |text: &str| {
+        let mut out = String::new();
+        for line in text.lines() {
+            let mut frame: serde_json::Value = serde_json::from_str(line).unwrap();
+            frame["params"]["threadId"] = json!("thread");
+            out.push_str(&format!("{frame}\n"));
+        }
+        out
+    };
+    let first = frames(&stream("turn1", 0, &[422_170_000]));
+    let next = frames(&stream("turn2", 422_170_000, &[30_050_000]));
+    put(&state.join("job_a_1.jsonl"), &first);
+    put(&state.join("job_a_2.jsonl"), &format!("{first}{next}"));
+    let file = dir.0.join("worker-usage.json");
+    for _ in 0..2 {
+        let mut book = Book::new(Some(file.clone()));
+        let facts = book.refresh(&read(&state), &key(&state, "job_a_2"), FOREVER).0.unwrap();
+        assert_eq!(facts.own.tokens.total(), 30_050_000);
+        assert_eq!(facts.session.unwrap().tokens.total(), 452_220_000);
+        assert_eq!(facts.branch.unwrap().1.tokens.total(), 452_220_000);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn two_state_folders_that_differ_only_in_case_keep_their_own_jobs() {
+    let dir = TempDir::new("ledger-case");
+    let (a, b) = (dir.0.join("Work"), dir.0.join("work"));
+    for (folder, n) in [(&a, 100), (&b, 200)] {
+        job(folder, "job_a_1", "done", "s1", &dir.0, 200);
+        put(&folder.join("job_a_1.jsonl"), &stream("a", 0, &[n]));
+    }
+    let mut jobs = read(&a);
+    jobs.extend(read(&b));
+    let mut book = Book::new(None);
+    assert_eq!(book.refresh(&jobs, &key(&a, "job_a_1"), FOREVER).0.unwrap().own.tokens.total(), 100);
+    assert_eq!(book.refresh(&jobs, &key(&b, "job_a_1"), FOREVER).0.unwrap().own.tokens.total(), 200);
+}
