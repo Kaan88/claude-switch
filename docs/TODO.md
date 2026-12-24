@@ -20,7 +20,7 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
 - **Linux tests on the owner's PC:** run them with the normal `HOME`. Its Inter fonts lie in `~/.local/share/fonts`; with a
   temporary home the message bar's labels are drawn wider and 26 layout tests fail ("Handover exceeds 64").
 
-- **Cloud session, prepared 2026-12-25:** branch `cloud/next-work`, its `TASK.md` holds nearly everything under "Open" in seven steps.
+- **Cloud session, prepared 2026-12-25:** branch `cloud/next-work`, its `TASK.md` holds nearly everything under "Open" for five chats.
   The owner starts it. Each step ends in a draft pull request that is checked here before a merge. Look there before starting an item.
 
 ### How to work from here
