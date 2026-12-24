@@ -351,6 +351,50 @@ fn a_copy_without_the_whole_history_or_the_folder_keeps_its_original() {
     }
 }
 
+#[test]
+fn the_original_of_a_recorded_fork_goes_and_that_of_an_incomplete_one_never_does() {
+    let (original, whole) = crate::testing::recorded_fork(ID, NEW);
+    let copy_of = |r: &mut Real, original: &str, copied: &str| {
+        put(&r.transcript, original);
+        let session = r.st.sessions[0].clone();
+        r.st.delete_after_copy(&session, NEW, "main", None);
+        let copy = r.st.copy_deletes[0].copy_file.clone();
+        put(&copy, copied);
+        put(&copy.with_extension("").join("subagents").join("agent-1.jsonl"), "{}\n");
+        assert!(r.st.check_copy_deletes(Instant::now()));
+    };
+    let mut r = real("fork-whole");
+    copy_of(&mut r, &original, &whole);
+    r.deleted();
+
+    let without = |uuid: &str| {
+        let own = format!("\"uuid\":\"{uuid}");
+        let left: String = whole.lines().filter(|line| !line.contains(&own)).map(|line| format!("{line}\n")).collect();
+        assert_ne!(left, whole);
+        left
+    };
+    let and = |record: serde_json::Value| format!("{original}{record}\n");
+    let changed = whole.replace("\"content\":\"Reply with just the word: alpha\"", "\"content\":\"Something else\"");
+    assert_ne!(changed, whole);
+    for (name, original, copied) in [
+        ("fork-no-prompt", original.clone(), without("c86a1a99")),
+        ("fork-no-context", original.clone(), without("3f72969b")),
+        ("fork-other-prompt", original.clone(), changed),
+        (
+            "fork-queued",
+            and(serde_json::json!({"type": "queue-operation", "operation": "enqueue", "content": "Never sent."})),
+            whole.clone(),
+        ),
+        ("fork-unsent", and(serde_json::json!({"type": "last-prompt", "lastPrompt": "Never sent."})), whole.clone()),
+        ("fork-named", and(serde_json::json!({"type": "custom-title", "customTitle": "Mine"})), whole.clone()),
+    ] {
+        let mut r = real(name);
+        copy_of(&mut r, &original, &copied);
+        r.kept();
+        assert!(r.info().1.contains("whole conversation"), "{name}: {:?}", r.info());
+    }
+}
+
 /// Review of the 0.1.15 report (owner, 2026-12-05): Claude Code writes a `cost-state` record to
 /// the old transcript at `/clear`, so every in-place original counted as changed and was kept as
 fn in_place_proof(r: &Real, new_id: &str, prompt: &str) -> crate::delete::HandoverDeleteProof {

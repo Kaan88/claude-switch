@@ -124,6 +124,25 @@ pub(crate) fn owner_session(scratch: &Path, id: &str) -> (crate::state::AppState
     (app, login)
 }
 
+/// A session and its untouched copy as Claude Code 2.1.332 wrote them, under these ids. The
+/// original ends where the copy was made. What `/fork` alone writes, to tell its background copy
+/// where it comes from, is left out: Switch opens its copies with `--fork-session`.
+pub(crate) fn recorded_fork(original: &str, copy: &str) -> (String, String) {
+    const FROM: &str = "b251c8e6-184e-48ea-a1db-c43a9618612d";
+    const TO: &str = "d356e845-f0ad-412a-a14a-bd7e652ebc66";
+    let old = include_str!(
+        "../../../crates/core/src/transcript/fixtures/fork-2.1.332/b251c8e6-184e-48ea-a1db-c43a9618612d.jsonl"
+    );
+    let new = include_str!(
+        "../../../crates/core/src/transcript/fixtures/fork-2.1.332/d356e845-f0ad-412a-a14a-bd7e652ebc66.jsonl"
+    );
+    let named = |line: &str| format!("{}\n", line.replace(FROM, original).replace(TO, copy));
+    let old: String = old.lines().take_while(|line| !line.contains("<command-name>/fork")).map(named).collect();
+    let new: String = new.lines().filter(|line| !line.contains("<fork-source>")).map(named).collect();
+    assert!(old.contains("alpha") && new.contains("requestSessionId") && !old.contains("requestSessionId"));
+    (old, new)
+}
+
 #[test]
 fn a_scratch_folder_is_its_own_and_goes_when_dropped() {
     let (a, b) = (Scratch::created("cs-scratch"), Scratch::new("cs-scratch"));

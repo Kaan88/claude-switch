@@ -62,18 +62,15 @@ pub const MAX_TRANSCRIPT: u64 = 64 * 1024 * 1024;
 /// A longer session may be this large and still be read to see what it holds. It is only read.
 pub const MAX_HOLDER: u64 = 512 * 1024 * 1024;
 
-/// Top-level record fields that provably differ between a session copy/fork and the longer session
-/// that holds its turns, carrying no conversation content of their own:
+/// Top-level record fields that differ between a session and its copy although the message under the
+/// same UUID is the same: Claude Code gives a copy its own or leaves them out. They say which run
+/// wrote the record and hold nothing of the conversation, so an original may also be deleted for a
+/// copy without them. The one list for the duplicate check ([`Transcript`]), Undo ([`no_new_work`])
+/// and the check of a whole copy ([`crate::transcript::ConversationHistory`]).
 /// Every other field on a conversation-carrying record counts as content.
-const PER_COPY_FIELDS: [&str; 2] = [
-    "sessionId", // The copy's own session UUID.
-    "timestamp", // When the copy wrote or replayed the entry.
-];
-
-/// Top-level fields that say which run wrote a record. Claude Code gives a fork its own or leaves
-/// them out, while the message under the same UUID stays the same. An account copy keeps them, so
-/// [`fork_digest`] still compares them.
-const RUN_FIELDS: [&str; 7] = [
+const PER_COPY_FIELDS: [&str; 9] = [
+    "sessionId",          // The copy's own session UUID.
+    "timestamp",          // When the copy wrote or replayed the entry.
     "requestSessionId",   // The session the request was sent for.
     "promptId",           // The id of the prompt's run.
     "slug",               // The name given to the session's plan file.
@@ -229,12 +226,8 @@ pub struct Transcript {
     /// Uuids of records that are not compared, with the nearest compared record before each, so
     /// that a link to one of them is followed to what it stands for.
     passed: HashMap<Arc<str>, Option<Box<str>>>,
-    /// The texts of its own prompts with their index in `turns`; only until [`Transcript::settle`].
-    prompts: Vec<(usize, String)>,
-    /// Prompts that were queued, likewise. Each is sent as one later prompt, or never.
-    queued: Vec<(usize, String)>,
-    /// Records of the last prompt, likewise.
-    last: Vec<(usize, String)>,
+    /// Its prompts with their index in `turns`; only until [`Transcript::settle`].
+    prompts: Prompts,
     branch: crate::transcript::Branch,
     /// How many records came so far.
     read: u64,
@@ -403,7 +396,7 @@ impl Transcript {
             *slot = id.and_then(|id| self.followed(id));
         }
         let message = matches!(kind, "user" | "assistant");
-        self.note_prompts(kind, v);
+        self.prompts.note(self.turns.len(), v);
         self.turns.push(Record { digest, message, at: self.read, active: true, cwd, uuid, links });
 
         if matches!(kind, "custom-title" | "last-prompt" | "agent-setting") {
@@ -428,65 +421,14 @@ impl Transcript {
         self.passed.get(id).map_or_else(|| Some(Box::from(id)), Clone::clone)
     }
 
-    /// Remembers the text of a prompt, and of a record that may only repeat one.
-    fn note_prompts(&mut self, kind: &str, v: &Value) {
-        let at = self.turns.len();
-        let mut sent = |content| self.prompts.extend(plain_texts(content).0.into_iter().map(|text| (at, text)));
-        match kind {
-            "user" => sent(&v["message"]["content"]),
-            "attachment" if v["attachment"]["type"] == "queued_command" => sent(&v["attachment"]["prompt"]),
-            "queue-operation" => {
-                if let (texts, true) = plain_texts(&v["content"])
-                    && let [text] = texts.as_slice()
-                {
-                    self.queued.push((at, text.clone()));
-                }
-            }
-            "last-prompt" if records::kind(v) == records::Kind::Aside => {
-                self.last.push((at, squeezed(v["lastPrompt"].as_str().unwrap_or_default())));
-            }
-            _ => {}
-        }
-    }
-
     /// Once the whole file is read: marks what a rewind left behind, and drops the records that
-    /// only repeat a prompt it holds. A queued prompt is dropped for one later prompt of its own, so
-    /// one that was never sent stays and is compared, also when its words were sent before. A last
-    /// prompt is dropped when it is that of the messages right around it.
+    /// only repeat a prompt it holds.
     fn settle(&mut self) {
         let left = std::mem::take(&mut self.branch).left();
         for turn in &mut self.turns {
             turn.active = !left.contains(&turn.at);
         }
-        let prompts = std::mem::take(&mut self.prompts);
-        let mut drop = HashSet::new();
-        let mut later: HashMap<&str, std::collections::VecDeque<usize>> = HashMap::new();
-        for (at, text) in &prompts {
-            later.entry(text).or_default().push_back(*at);
-        }
-        for (at, text) in std::mem::take(&mut self.queued) {
-            let Some(sent) = later.get_mut(text.as_str()) else { continue };
-            while sent.front().is_some_and(|sent| *sent < at) {
-                sent.pop_front();
-            }
-            if sent.pop_front().is_some() {
-                drop.insert(at);
-            }
-        }
-        for (at, text) in std::mem::take(&mut self.last) {
-            let next = prompts.partition_point(|(sent, _)| *sent < at);
-            let same = |sent: usize| {
-                let of = prompts[sent].0;
-                let whole = |words: &str| match text.strip_suffix('…') {
-                    Some(cut) => words.starts_with(cut.trim_end()),
-                    None => words == text,
-                };
-                prompts.iter().filter(|(at, _)| *at == of).any(|(_, words)| whole(&squeezed(words)))
-            };
-            if text.is_empty() || next > 0 && same(next - 1) || next < prompts.len() && same(next) {
-                drop.insert(at);
-            }
-        }
+        let drop = std::mem::take(&mut self.prompts).repeated(|_| true);
         let mut at = 0;
         self.turns.retain(|_| {
             at += 1;
@@ -539,6 +481,74 @@ impl Transcript {
             }
             _ => {}
         }
+    }
+}
+
+/// The prompts of a transcript and the records that may only repeat one, each with its place among
+/// the compared records.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Prompts {
+    sent: Vec<(usize, String)>,
+    /// Each is sent as one later prompt, or never.
+    queued: Vec<(usize, String)>,
+    last: Vec<(usize, String)>,
+}
+
+impl Prompts {
+    /// Remembers the text of a prompt, and of a record that may only repeat one.
+    pub(crate) fn note(&mut self, at: usize, v: &Value) {
+        let mut sent = |content| self.sent.extend(plain_texts(content).0.into_iter().map(|text| (at, text)));
+        match v["type"].as_str().unwrap_or_default() {
+            "user" => sent(&v["message"]["content"]),
+            "attachment" if v["attachment"]["type"] == "queued_command" => sent(&v["attachment"]["prompt"]),
+            "queue-operation" => {
+                if let (texts, true) = plain_texts(&v["content"])
+                    && let [text] = texts.as_slice()
+                {
+                    self.queued.push((at, text.clone()));
+                }
+            }
+            "last-prompt" if records::kind(v) == records::Kind::Aside => {
+                self.last.push((at, squeezed(v["lastPrompt"].as_str().unwrap_or_default())));
+            }
+            _ => {}
+        }
+    }
+
+    /// The records that only repeat a prompt which `counts` (is compared itself). A queued prompt
+    /// is one for one later prompt of its own, so one that was never sent is not, also when its
+    /// words were sent before. A last prompt is one when it is that of the messages right around it.
+    pub(crate) fn repeated(&self, counts: impl Fn(usize) -> bool) -> HashSet<usize> {
+        let prompts: Vec<_> = self.sent.iter().filter(|(at, _)| counts(*at)).collect();
+        let mut repeated = HashSet::new();
+        let mut later: HashMap<&str, std::collections::VecDeque<usize>> = HashMap::new();
+        for (at, text) in &prompts {
+            later.entry(text).or_default().push_back(*at);
+        }
+        for (at, text) in &self.queued {
+            let Some(sent) = later.get_mut(text.as_str()) else { continue };
+            while sent.front().is_some_and(|sent| sent < at) {
+                sent.pop_front();
+            }
+            if sent.pop_front().is_some() {
+                repeated.insert(*at);
+            }
+        }
+        for (at, text) in &self.last {
+            let next = prompts.partition_point(|(sent, _)| sent < at);
+            let same = |sent: usize| {
+                let of = prompts[sent].0;
+                let whole = |words: &str| match text.strip_suffix('…') {
+                    Some(cut) => words.starts_with(cut.trim_end()),
+                    None => words == text,
+                };
+                prompts.iter().filter(|(at, _)| *at == of).any(|(_, words)| whole(&squeezed(words)))
+            };
+            if text.is_empty() || next > 0 && same(next - 1) || next < prompts.len() && same(next) {
+                repeated.insert(*at);
+            }
+        }
+        repeated
     }
 }
 
@@ -606,14 +616,9 @@ fn hash_str(h: &mut Context, s: &str) {
     h.update(s.as_bytes());
 }
 
-/// Validate and hash a conversation record for the duplicate check.
+/// Validate and hash a conversation record for duplicate and account-copy
+/// checks. The type is part of the digest, even for identical message bodies.
 fn record_digest(v: &Value) -> Option<[u8; 32]> {
-    digest_without(v, &RUN_FIELDS)
-}
-
-/// Validate and hash a conversation record without the fields every copy has its own of, and
-/// without `also`. The type is part of the digest, even for identical message bodies.
-fn digest_without(v: &Value, also: &[&str]) -> Option<[u8; 32]> {
     let recognized = match v["type"].as_str()? {
         "user" | "assistant" => !v["message"]["content"].is_null() || !v["toolUseResult"].is_null(),
         _ => matches!(records::kind(v), records::Kind::Conversation | records::Kind::Aside),
@@ -622,7 +627,7 @@ fn digest_without(v: &Value, also: &[&str]) -> Option<[u8; 32]> {
         return None;
     }
     let mut h = Context::new(&SHA256);
-    hash_record(v, also, &mut h);
+    hash_record(v, &mut h);
     Some(finish_sha256(h))
 }
 
@@ -635,7 +640,7 @@ pub(crate) fn fork_digest(v: &Value) -> Result<Option<[u8; 32]>, ()> {
         return Ok(None);
     }
     let mut h = Context::new(&SHA256);
-    h.update(&digest_without(v, &[]).ok_or(())?);
+    h.update(&record_digest(v).ok_or(())?);
     for field in ["uuid", "cwd"].into_iter().chain(RECORD_LINKS) {
         record_id(v, field).ok_or(())?;
         hash_value(&v[field], &mut h);
@@ -676,8 +681,8 @@ pub fn no_new_work(original: &[u8], copy: &[u8]) -> bool {
     new.into_iter().all(|record| old.any(|other| other == record))
 }
 
-/// Hashes the record, excluding copy-specific fields, `also` and fields compared by the matcher.
-fn hash_record(v: &Value, also: &[&str], h: &mut Context) {
+/// Hashes the record, excluding copy-specific fields and fields compared by the matcher.
+fn hash_record(v: &Value, h: &mut Context) {
     let Value::Object(o) = v else {
         hash_value(v, h);
         return;
@@ -686,10 +691,7 @@ fn hash_record(v: &Value, also: &[&str], h: &mut Context) {
         .keys()
         .filter(|k| {
             let key = k.as_str();
-            !PER_COPY_FIELDS.contains(&key)
-                && !also.contains(&key)
-                && !RECORD_LINKS.contains(&key)
-                && !matches!(key, "cwd" | "uuid")
+            !PER_COPY_FIELDS.contains(&key) && !RECORD_LINKS.contains(&key) && !matches!(key, "cwd" | "uuid")
         })
         .collect();
     keys.sort();

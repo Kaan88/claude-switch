@@ -326,6 +326,8 @@ pub struct ConversationHistory {
     active: Active,
     turns: Vec<String>,
     records: Vec<(u64, [u8; 32])>,
+    /// The prompts, with their index in `records`.
+    prompts: crate::duplicates::Prompts,
     calls: crate::records::Calls,
     uncertain: bool,
 }
@@ -338,7 +340,10 @@ impl ConversationHistory {
         // recognize partial forks. Enqueues and resume metadata can lack IDs.
         self.calls.add(value);
         match crate::duplicates::fork_digest(value) {
-            Ok(Some(digest)) => self.records.push((offset, digest)),
+            Ok(Some(digest)) => {
+                self.prompts.note(self.records.len(), value);
+                self.records.push((offset, digest));
+            }
             Ok(None) => {}
             Err(()) => self.uncertain = true,
         }
@@ -388,7 +393,9 @@ impl ConversationHistory {
     }
 
     /// Require the retained turns in order and consistent links where the two
-    /// histories share records (including intervening compaction boundaries).
+    /// histories share records (including intervening compaction boundaries). A
+    /// record of a queued or last prompt need not be in the copy when it only
+    /// repeats a retained message of the original: that message is required.
     pub fn covers(&mut self, original: &mut Self) -> bool {
         // A call only its announcement tells of is nowhere else to be compared.
         if self.uncertain
@@ -400,7 +407,12 @@ impl ConversationHistory {
         }
         let covered = {
             let mut copied = self.retained_records();
-            original.retained_records().all(|record| copied.any(|other| other == record))
+            original.active.finish();
+            let retained = |at: usize| !original.active.hides(original.records[at].0);
+            let repeated = original.prompts.repeated(retained);
+            (original.records.iter().enumerate())
+                .filter(|(at, _)| retained(*at) && !repeated.contains(at))
+                .all(|(_, (_, record))| copied.any(|other| other == record))
         };
         covered
             && original.active.nodes.iter().all(|(id, node)| {

@@ -1174,7 +1174,8 @@ fn what_only_says_which_run_wrote_a_record_does_not_hide_a_fork() {
         found.iter().filter(|f| f.id == "copy" && f.kind == Kind::Copy).count()
     };
     let plain = |_: &mut Value| {};
-    for field in RUN_FIELDS {
+    // Whose session and when: checked with every other test here.
+    for field in PER_COPY_FIELDS.into_iter().filter(|f| !matches!(*f, "sessionId" | "timestamp")) {
         let own = |r: &mut Value| r[field] = json!({"of": "the copy"});
         let other = |r: &mut Value| r[field] = json!("of the holder");
         assert_eq!(copies(&own, &plain), 1, "{field} only in the copy");
@@ -1182,12 +1183,14 @@ fn what_only_says_which_run_wrote_a_record_does_not_hide_a_fork() {
         assert_eq!(copies(&own, &other), 1, "{field} in both");
         // The same name inside the message is something Claude or the user wrote.
         assert_eq!(copies(&|r| r["message"][field] = json!("written"), &plain), 0, "message.{field}");
-        // An account copy keeps them: without one it is not whole.
+        // Nor do they make a copy incomplete, or used.
         let (mut with, without) = (record("user", json!("x"), "u", "t"), record("user", json!("x"), "u", "t"));
         own(&mut with);
-        assert_ne!(fork_digest(&with), fork_digest(&without), "{field}");
+        assert_eq!(fork_digest(&with), fork_digest(&without), "{field}");
+        with["message"][field] = json!("written");
+        assert_ne!(fork_digest(&with), fork_digest(&without), "message.{field}");
     }
-    assert_eq!(copies(&|r| RUN_FIELDS.iter().for_each(|f| r[*f] = json!("own")), &plain), 1, "all at once");
+    assert_eq!(copies(&|r| PER_COPY_FIELDS[2..].iter().for_each(|f| r[*f] = json!("own")), &plain), 1, "all at once");
     for field in ["gitBranch", "toolUseResult", "isMeta", "aFieldOfTomorrow"] {
         assert_eq!(copies(&|r| r[field] = json!("own"), &plain), 0, "{field} counts");
     }

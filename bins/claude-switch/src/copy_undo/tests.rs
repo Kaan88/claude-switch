@@ -222,3 +222,21 @@ fn undo_keeps_edited_messages_queued_instructions_and_new_files() {
     std::fs::write(files.join("one.txt"), "Only here.").unwrap();
     assert!(!nothing_new(&old, &new));
 }
+
+/// Claude Code gives the records of a copy fields of their own; that is no work in it.
+#[test]
+fn an_untouched_recorded_fork_has_nothing_new_until_a_message_is_written_or_changed() {
+    let scratch = crate::testing::Scratch::created("copy-undo-recorded");
+    let (old, new) = (scratch.join("old.jsonl"), scratch.join("new.jsonl"));
+    let (original, copy) = crate::testing::recorded_fork("old", "new");
+    std::fs::write(&old, original).unwrap();
+    std::fs::write(&new, &copy).unwrap();
+    assert!(nothing_new(&old, &new));
+    let own = turn("new", "own", Some("f3e63904-1fea-4642-a84b-1ef51d327c37"), &scratch);
+    std::fs::write(&new, format!("{copy}{own}\n")).unwrap();
+    assert!(!nothing_new(&old, &new), "a new message");
+    let changed = copy.replace(r#""text":"alpha""#, r#""text":"bravo""#);
+    assert_ne!(changed, copy);
+    std::fs::write(&new, changed).unwrap();
+    assert!(!nothing_new(&old, &new), "a changed answer");
+}
