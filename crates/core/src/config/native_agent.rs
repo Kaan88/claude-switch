@@ -1495,6 +1495,50 @@ mod tests {
     }
 
     #[test]
+    fn a_cleared_window_survives_an_older_switch_rewriting_the_model() {
+        let mut model = Model { id: "gpt-5".into(), ..Default::default() };
+        model.window.edit(Some(32_000));
+        model.window.edit(None);
+        let mut saved = models_json(&[model]);
+        // An older writer knows only contextWindow and manualWindow.
+        let row = saved[0].as_object_mut().unwrap();
+        row.remove("reportedWindow");
+        row.remove("clearedWindow");
+        let endpoint = Endpoint { models: read_models(&saved), ..Default::default() };
+        assert_eq!(endpoint.resolve_window("gpt-5", None, None, |_| Some(400_000)), Some(400_000));
+        assert!(saved[0]["contextWindow"].is_null());
+    }
+
+    #[test]
+    fn clearing_a_legacy_report_releases_it_until_the_next_report() {
+        let saved = json!([{"id":"gpt-5", "contextWindow":32000, "manualWindow":false}]);
+        let mut endpoint = Endpoint { models: read_models(&saved), ..Default::default() };
+        let used = |e: &Endpoint| e.resolve_window("gpt-5", None, None, |_| Some(400_000));
+        assert_eq!(used(&endpoint), Some(32_000));
+        endpoint.models[0].window.edit(None);
+        assert_eq!(used(&endpoint), Some(400_000));
+        endpoint.models = read_models(&models_json(&endpoint.models));
+        assert_eq!(used(&endpoint), Some(400_000));
+        assert_eq!(endpoint.models[0].window.cleared, Some(32_000));
+        endpoint.models[0].window.report(64_000);
+        assert_eq!(used(&endpoint), Some(64_000));
+        assert_eq!(endpoint.models[0].window.cleared, None);
+    }
+
+    #[test]
+    fn the_last_cleared_override_replaces_a_larger_mistake() {
+        let mut endpoint =
+            Endpoint { models: vec![Model { id: "sonnet".into(), ..Default::default() }], ..Default::default() };
+        for size in [2_000_000, 200_000] {
+            endpoint.models[0].window.edit(Some(size));
+            endpoint.models[0].window.edit(None);
+            assert_eq!(endpoint.resolve_window("sonnet", None, None, |_| Some(200_000)), Some(size));
+            endpoint.models[0].window.edit(None);
+            assert_eq!(endpoint.models[0].window.cleared, Some(size));
+        }
+    }
+
+    #[test]
     fn context_window_source_survives_saving_and_keeps_legacy_caps() {
         let models = read_models(&json!([
             {"id": "read", "contextWindow": 8192, "manualWindow": false},
@@ -1504,7 +1548,13 @@ mod tests {
         assert_eq!(models[0].window.reported, Some(8192));
         assert_eq!(models[1].window.typed, Some(4096));
         assert_eq!(models[2].window.typed, Some(8000));
-        assert_eq!(read_models(&models_json(&models)), models);
+        let saved = models_json(&models);
+        assert_eq!(read_models(&saved), models);
+        let endpoint = Endpoint { models, ..Default::default() };
+        for (index, size) in [(0, 8192), (1, 4096), (2, 8000)] {
+            assert_eq!(saved[index]["contextWindow"], size);
+            assert_eq!(endpoint.resolve_window(&endpoint.models[index].id, None, None, |_| Some(400_000)), Some(size));
+        }
     }
 
     #[test]
