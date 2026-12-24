@@ -101,6 +101,11 @@ impl Calls {
         Ok(())
     }
 
+    /// The user's Stop holds automatic work, until their next message.
+    pub(crate) fn held_by_stop(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
     /// Automatic work is admitted: not while Stop holds, within the budget, on the tab's own file.
     pub(crate) fn allowed(&self) -> Result<(), &'static str> {
         if self.stopped.load(Ordering::Acquire) {
