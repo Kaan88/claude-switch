@@ -639,7 +639,7 @@ fn palette_and_new_session_keys_and_menu_follow_keyboard_focus() {
     use crate::actions::{NEW_SESSION, PALETTE};
     let mut st = demo();
     let folder = st.sessions[0].cwd.clone();
-    make_chat_tab(&mut st, folder.clone(), None, None, false, vec![]);
+    st.open_test_chat(Attach { folder, ..Default::default() }, None);
     let ctrl = Mods { ctrl: true, ..Default::default() };
     let check = |st: &mut AppState, chat: bool| {
         st.main_menu(Rect::default());
@@ -652,6 +652,81 @@ fn palette_and_new_session_keys_and_menu_follow_keyboard_focus() {
         assert_eq!(st.tab_shortcut(&KeyName::Char('k'), Mods { shift: true, ..ctrl }), Some(PALETTE));
     };
     check(&mut st, true);
-    st.open_opencode_tab(&folder, crate::opencode_tab::Start::Session("ses_test".into())).unwrap();
+    st.open_started("Shell".into(), [0; 3], crate::term::Term::empty(st.grid), true);
     check(&mut st, false);
+}
+
+#[test]
+fn composer_cut_waits_for_successful_clipboard_write() {
+    let mut st = demo();
+    let folder = st.sessions[0].cwd.clone();
+    let tab = open_offline(&mut st, Attach { folder, ..Default::default() }, Some("saved prompt".into()));
+    let now = Instant::now();
+    let ctrl = |ch| KeyPress {
+        mods: Mods { ctrl: true, ..Mods::default() },
+        name: Some(KeyName::Char(ch)),
+        text: None,
+        repeat: false,
+    };
+    let pane = st.tabs.get_mut(tab).unwrap().opencode_chat.as_mut().unwrap();
+    pane.key(now, &ctrl('a'));
+    for success in [false, true] {
+        let pane = st.tabs.get_mut(tab).unwrap().opencode_chat.as_mut().unwrap();
+        let cut = pane.key(now, &ctrl('x'));
+        assert_eq!(cut.actions, [HostAction::Cut("saved prompt".into())]);
+        assert_eq!(pane.draft().as_deref(), Some("saved prompt"));
+        st.apply_opencode_actions_with(
+            tab,
+            now,
+            cut.actions,
+            |text| {
+                assert_eq!(text, "saved prompt");
+                success
+            },
+            |_| unreachable!(),
+        );
+        let pane = st.tabs.get(tab).unwrap().opencode_chat.as_ref().unwrap();
+        assert_eq!(pane.draft().as_deref(), (!success).then_some("saved prompt"));
+    }
+}
+
+#[test]
+fn native_chat_tab_cannot_be_split_and_has_no_terminal_commands() {
+    use crate::actions::{FIND_TERMINAL, SESSION_VIEW, SPLIT_DOWN, SPLIT_RIGHT};
+    let mut st = demo();
+    let folder = st.sessions[0].cwd.clone();
+    let id = open_offline(&mut st, Attach { folder, ..Default::default() }, None);
+    st.window_focused = true;
+    assert!(!st.terminal_focused());
+    assert!(!st.can_split(id));
+    st.split_pane(Instant::now(), id, crate::panes::Axis::Right);
+    assert!(!st.tabs.get(id).unwrap().panes.is_split());
+    st.open_find();
+    assert!(st.tabs.get(id).unwrap().term.find.is_none());
+    st.open_palette();
+    let palette = st.palette.as_ref().unwrap();
+    for command in [FIND_TERMINAL, SPLIT_RIGHT, SPLIT_DOWN, SESSION_VIEW] {
+        assert_eq!(palette.label_of(command), None);
+    }
+}
+
+#[test]
+fn unified_patch_reader_keeps_hunk_offsets_and_caps_the_whole_patch() {
+    use crate::opencode_chat::session::tools::parse_unified_patch_with_limit;
+    let patch = "--- old\r\n+++ new\r\n@@ -4 +4,2 @@ heading\r\n same\r\n+added\r\n@@ -8 +9 @@\r\n-before\r\n+after\r\n\\ No newline at end of file\r\n";
+    let hunks = parse_unified_patch_with_limit(patch, 4);
+    assert_eq!(hunks.len(), 2);
+    assert_eq!((hunks[0].old_start, hunks[0].new_start), (4, 4));
+    assert_eq!(hunks[0].lines, [" same", "+added"]);
+    assert_eq!((hunks[1].old_start, hunks[1].new_start), (8, 9));
+    assert_eq!(hunks[1].lines, ["-before", "+after"]);
+    assert_eq!(hunks[1].more, 0);
+    let partial = parse_unified_patch_with_limit(patch, 3);
+    assert_eq!(partial[1].lines, ["-before"]);
+    assert_eq!(partial[1].more, 1);
+    let capped = parse_unified_patch_with_limit(patch, 1);
+    assert_eq!(capped.len(), 1);
+    assert_eq!(capped[0].lines, [" same"]);
+    assert_eq!(capped[0].more, 3);
+    assert!(parse_unified_patch_with_limit(patch, 0).is_empty());
 }

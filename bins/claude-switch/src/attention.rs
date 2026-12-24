@@ -1045,3 +1045,108 @@ mod tests {
         assert!(!prompt_footer("Enter to select · ↑/↓ to navigate · Esc to cancel"));
     }
 }
+
+#[cfg(test)]
+mod native_attention_tests {
+    use super::*;
+    use crate::opencode_chat::types::{AskKey, FormAsk, PermissionAsk};
+
+    fn observe(tab: &mut TabAttention, status: &Status, visible: bool) -> bool {
+        tab.chat_status(status, visible);
+        tab.observe(None, visible, Attention::ToastAndMark)
+    }
+
+    fn question(session: &str, revision: u64) -> Ask {
+        Ask::Permission(PermissionAsk {
+            key: AskKey { session: session.into(), id: "same".into(), revision },
+            subagent: None,
+            action: "read".into(),
+            resources: vec![],
+            save: vec![],
+            message: None,
+            native_scope: None,
+            for_session: false,
+            covers: Default::default(),
+            incomplete: false,
+        })
+    }
+
+    #[test]
+    fn native_attention_requests_are_once_per_kind_session_and_id() {
+        let mut tab = TabAttention::default();
+        let mut status = Status::default();
+        for session in ["root", "child"] {
+            let permission = question(session, 1);
+            let form = Ask::Form(FormAsk {
+                key: permission.key().clone(),
+                subagent: None,
+                title: "Confirm".into(),
+                description: String::new(),
+                fields: Some(Vec::new()),
+            });
+            for ask in [permission, form] {
+                status.asks.push(ask);
+                assert!(observe(&mut tab, &status, false));
+                assert!(!observe(&mut tab, &status, false));
+                assert!(tab.marked);
+            }
+        }
+        assert_eq!(tab.request_marks().len(), 4);
+        status.asks.clear();
+        assert!(!observe(&mut tab, &status, false));
+        assert!(!tab.marked);
+    }
+
+    #[test]
+    fn buffered_turn_notifies_once_even_if_the_pane_missed_the_start() {
+        let mut tab = TabAttention::default();
+        let status = Status { turn_number: 1, ..Default::default() };
+        assert!(observe(&mut tab, &status, false));
+        assert!(!observe(&mut tab, &status, false));
+        assert!(tab.marked);
+    }
+
+    #[test]
+    fn native_attention_ends_errors_restart_and_deletion() {
+        let mut tab = TabAttention::default();
+        let mut status = Status::default();
+        assert!(!observe(&mut tab, &status, false));
+        for (end, visible) in [(RunState::Idle, false), (RunState::Broken, false), (RunState::Idle, true)] {
+            status.turn_number += 1;
+            status.run = RunState::Running;
+            assert!(!observe(&mut tab, &status, false));
+            assert!(!tab.marked);
+            status.run = end;
+            assert_eq!(observe(&mut tab, &status, visible), !visible);
+            assert!(!observe(&mut tab, &status, false));
+            assert_eq!(tab.marked, !visible);
+        }
+        status.deleted = true;
+        assert!(observe(&mut tab, &status, false));
+        assert!(!observe(&mut tab, &status, false));
+        assert!(tab.marked);
+        assert!(!observe(&mut tab, &status, true));
+        assert!(!tab.marked);
+    }
+
+    #[test]
+    fn restart_restores_request_acknowledgement_without_another_toast() {
+        for (seen, reconnecting) in [(true, false), (true, true), (false, false)] {
+            let mut tab = TabAttention::default();
+            let mut status = Status { asks: vec![question("child", 1)], ..Default::default() };
+            assert!(observe(&mut tab, &status, false));
+            if reconnecting {
+                status.asks.clear();
+                status.session_sync_pending = true;
+            }
+            assert!(!observe(&mut tab, &status, seen));
+            let mut fresh = TabAttention::default();
+            fresh.restore_requests(tab.request_marks());
+            assert!(!observe(&mut fresh, &Status::default(), false));
+            let restored = Status { asks: vec![question("child", 2)], ..Default::default() };
+            assert!(!observe(&mut fresh, &restored, false));
+            assert_eq!(fresh.marked, !seen);
+            assert_eq!(fresh.request_marks().values().copied().collect::<Vec<_>>(), [seen]);
+        }
+    }
+}
