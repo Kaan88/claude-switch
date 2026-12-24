@@ -150,16 +150,38 @@ pub fn models(mut command: Command, timeout: Duration, cancelled: impl Fn() -> b
 /// Runs one noninteractive prompt on stdin. Additional CLI options are caller policy.
 /// Never surfaces stderr, which may contain private prompt text.
 pub fn run_prompt(
-    mut command: Command,
+    command: Command,
     model: &str,
     options: &[&str],
     prompt: &str,
     timeout: Duration,
     cancelled: impl Fn() -> bool,
 ) -> Result<String, String> {
+    observe_prompt(command, model, options, prompt, timeout, cancelled, |_| {})
+}
+
+/// As run_prompt, observing private output even on failure for local session cleanup.
+/// The observer must not log it or expose it in diagnostics.
+pub fn observe_prompt(
+    mut command: Command,
+    model: &str,
+    options: &[&str],
+    prompt: &str,
+    timeout: Duration,
+    cancelled: impl Fn() -> bool,
+    observed: impl FnOnce(&[u8]),
+) -> Result<String, String> {
     Model::parse(model).ok_or("Choose a valid OpenCode provider/model.")?;
     command.args(["run", "--model", model]).args(options);
-    private(command, Some(prompt), timeout, cancelled)
+    private_output(process::capture_with_clock(
+        command,
+        Some(prompt),
+        true,
+        cancelled,
+        timeout,
+        std::time::Instant::now,
+        observed,
+    )?)
 }
 
 fn private(
@@ -168,7 +190,10 @@ fn private(
     timeout: Duration,
     cancelled: impl Fn() -> bool,
 ) -> Result<String, String> {
-    let output = process::capture(command, prompt, true, cancelled, timeout)?;
+    private_output(process::capture(command, prompt, true, cancelled, timeout)?)
+}
+
+fn private_output(output: std::process::Output) -> Result<String, String> {
     if !output.status.success() {
         return Err("OpenCode ended with an error. Check the installation and model in OpenCode.".into());
     }
