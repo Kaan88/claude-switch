@@ -2112,11 +2112,12 @@ fn an_undo_confirmed_with_a_picture_keeps_its_confirmation_through_the_lookup() 
     // The answer is shown as it streams: the undo waits for the turn's end.
     pane.until("the first turn ended", |p| !p.port.inner.lock().unwrap().session.is_running());
     let (release, blocked) = mpsc::channel();
+    pane.port.inner.lock().unwrap().stage_undo("msg_first".into(), false);
+    pane.until("staged before lookup", |p| p.status.revert.is_some());
     {
         let mut inner = pane.port.inner.lock().unwrap();
         // This in-memory session never asks for a title. Once the first turn
         // is committed, the old fixture's version zero must be refused.
-        inner.stage_undo("msg_first".into(), false);
         let staged = inner.session.staged().unwrap();
         let stale = super::revert_info(&staged, inner.session.cwd(), 0);
         assert!(super::confirmed_undo(Some(&staged), &stale, &inner.session).is_err());
