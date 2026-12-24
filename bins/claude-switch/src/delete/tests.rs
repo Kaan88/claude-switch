@@ -289,7 +289,7 @@ fn a_copy_deletes_its_original_only_once_the_copy_is_written() {
     put(
         &r.transcript,
         &format!(
-            "{{\"type\":\"user\",\"uuid\":\"turn-last\",\"sessionId\":\"{ID}\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n"
+            "{{\"type\":\"user\",\"uuid\":\"turn-last\",\"parentUuid\":null,\"sessionId\":\"{ID}\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n"
         ),
     );
     let original = r.st.sessions[0].clone();
@@ -307,9 +307,11 @@ fn a_copy_deletes_its_original_only_once_the_copy_is_written() {
     put(
         &copy,
         &format!(
-            "{{\"type\":\"user\",\"uuid\":\"turn-last\",\"sessionId\":\"{NEW}\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n"
+            "{{\"type\":\"user\",\"uuid\":\"turn-last\",\"parentUuid\":null,\"sessionId\":\"{NEW}\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n"
         ),
     );
+    // The original's folder goes only when the copy has its files too.
+    put(&copy.with_extension("").join("subagents").join("agent-1.jsonl"), "{}\n");
     let title = r.st.title_of(&original).to_owned();
     assert!(r.st.check_copy_deletes(Instant::now()));
     r.deleted();
@@ -318,6 +320,34 @@ fn a_copy_deletes_its_original_only_once_the_copy_is_written() {
     // The copy is the same session: it keeps the original's name and is its continuation.
     assert_eq!(r.st.marks.name(NEW), Some(title.as_str()));
     assert_eq!(r.st.marks.parent(NEW), Some(ID));
+}
+
+#[test]
+fn a_copy_without_the_whole_history_or_the_folder_keeps_its_original() {
+    let turn = |id: &str, uuid: &str, parent: Option<&str>| {
+        let line = serde_json::json!({"type": "user", "uuid": uuid, "parentUuid": parent, "sessionId": id,
+            "message": {"role": "user", "content": uuid}});
+        format!("{line}\n")
+    };
+    let first = |id: &str| turn(id, "turn-first", None);
+    let last = |id: &str| turn(id, "turn-last", Some("turn-first"));
+    for (name, copied, why) in [
+        ("copy-short", last(NEW), "whole conversation"),
+        ("copy-no-folder", first(NEW) + &last(NEW), "saved tool outputs"),
+    ] {
+        let mut r = real(name);
+        put(&r.transcript, &(first(ID) + &last(ID)));
+        put(&r.folder.join("tool-results").join("one.txt"), "the only copy of this output");
+        let original = r.st.sessions[0].clone();
+        r.st.delete_after_copy(&original, NEW, "main", None);
+        let copy = r.st.copy_deletes[0].copy_file.clone();
+        put(&copy, &copied);
+        assert!(r.st.check_copy_deletes(Instant::now()));
+        r.st.settle_delete_jobs(Instant::now());
+        assert!(r.transcript.is_file() && r.folder.is_dir(), "{name}: the original stays");
+        assert!(r.info().1.contains(why), "{name}: {:?}", r.info());
+        assert_eq!(r.st.marks.parent(NEW), None, "{name}: nor is it marked as continued");
+    }
 }
 
 /// Review of the 0.1.15 report (owner, 2026-12-05): Claude Code writes a `cost-state` record to

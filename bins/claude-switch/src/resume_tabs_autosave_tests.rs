@@ -556,6 +556,72 @@ fn saved_foreign_approval_asks_again_and_cancel_never_resumes_under_either_engin
     }
 }
 
+/// A tab the user opened "as Work" before the session's owner was known resumed the original.
+/// Reopened, it starts as a copy; with another login on Work since, that needs a new yes.
+#[test]
+fn a_restored_tab_with_a_picked_account_starts_as_a_copy_unless_the_login_changed() {
+    use crate::dialogs::{Dialog, Pending};
+    for same_login in [true, false] {
+        let scratch = crate::testing::Scratch::created("picked-restore");
+        let (mut app, _) = crate::testing::owner_session(&scratch, A);
+        let i = app.by_id[A];
+        let cwd = app.sessions[i].cwd.clone();
+        app.config.chat.engine = Some(claude_switch_core::config::ChatEngine::Json);
+        app.config.chat.trust(&cwd);
+        app.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+        app.sessions[i].owner_uuid = None;
+        let mut picked = app.chosen_approval(A, "work");
+        if !same_login {
+            picked.login = claude_switch_core::accounts::LiveUuid::Known(Some("u-before".into()));
+        }
+        app.sessions[i].owner_uuid = Some("u-main".into());
+        let saved = Entry {
+            account: "work".into(),
+            cwd,
+            active: true,
+            chat: Some(true),
+            engine: Some(crate::stream_tab::SavedEngine::Json),
+            approval: Some(super::super::SavedApproval::Approved(picked)),
+            ..row(A)
+        };
+        app.restore.pending = decode(&encode([saved]));
+        let now = Instant::now();
+        app.begin_tab_restore(now);
+        app.settle_profile_jobs(now);
+        app.drain_stream_tabs(now);
+        if same_login {
+            assert!(app.dialog.is_none());
+            let copy = saved_id(app.tabs.shown().unwrap(), false).unwrap().clone();
+            let args = &app.streams.spawned.as_ref().unwrap().args;
+            assert!(args.windows(5).any(|a| a == ["--resume", A, "--fork-session", "--session-id", &copy]));
+            assert_eq!(app.copy_undos.len(), 1);
+        } else {
+            assert!(matches!(app.dialog, Some(Dialog::Confirm { then: Pending::AccountCopy(_), .. })));
+            assert!(app.tabs.is_empty() && app.streams.spawned.is_none());
+        }
+    }
+}
+
+#[test]
+fn a_waiting_tab_opened_as_a_picked_account_becomes_a_copy_without_a_question() {
+    let scratch = crate::testing::Scratch::created("picked-waiting");
+    let (mut app, _) = crate::testing::owner_session(&scratch, A);
+    app.config.embedded_terminal = true;
+    app.win_file.chat_default = true;
+    app.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+    let waiting = restore_waiting_json_tab(&mut app, None);
+    let i = app.by_id[A];
+    app.sessions[i].owner_uuid = Some("u-main".into());
+    let now = Instant::now();
+    app.open_json_with(now, A, "work".into(), true);
+    app.settle_profile_jobs(now);
+    app.drain_stream_tabs(now);
+    assert!(app.dialog.is_none());
+    assert!(app.streams.spawned.as_ref().unwrap().args.iter().any(|a| a == "--fork-session"));
+    assert!(app.tabs.get(waiting).is_none(), "nothing unsent waited in it");
+    assert_eq!((app.tabs.list.len(), app.copy_undos.len()), (1, 1));
+}
+
 #[test]
 fn saved_foreign_approval_can_restore_the_original_as_its_owner() {
     use crate::dialogs::{self, Dialog, Pending};

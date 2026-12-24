@@ -1,5 +1,6 @@
-//! 2.1.346 offers --fork-session for continuing on the current sign-in. Ask before
-//! sharing the history, without queuing a message or answering a terminal prompt.
+//! 2.1.346 offers --fork-session for continuing on the current sign-in. An account the user picked
+//! by name is the yes: the copy starts at once, with Undo (`copy_undo`). Any other account is asked
+//! about before the history is shared. No message is queued and no terminal prompt is answered.
 use super::{App, AppState, Dialog, Instant, OpenFolders, PathBuf, Pending, ResumeApproval};
 use claude_switch_core::accounts::LiveUuid;
 
@@ -105,7 +106,12 @@ impl AppState {
         }
         let Some(copy) = AccountCopy::new(&approval, App::Cli, false, None) else { return false };
         let owner = self.session_owner(id);
+        let chosen = approval.chosen;
         self.tabs.shown_mut().unwrap().account_notice = Some(approval.session);
+        if chosen {
+            self.open_account_copy(Instant::now(), copy);
+            return true;
+        }
         self.account_copy_card(copy, owner, None);
         true
     }
@@ -119,6 +125,10 @@ impl AppState {
         warning: Option<&str>,
     ) -> bool {
         let Some(copy) = AccountCopy::new(approval, app, json, folder) else { return false };
+        if approval.chosen {
+            self.open_account_copy(Instant::now(), copy);
+            return true;
+        }
         let owner = match self.session_open_live(&approval.session) {
             Some(crate::folder_defaults::LiveOpen::Ready(slug, _, true)) => Some(slug),
             _ => None,
@@ -175,37 +185,54 @@ impl AppState {
         });
     }
 
-    pub(super) fn open_account_copy(&mut self, now: Instant, mut copy: AccountCopy) {
+    /// Starts the copy; true once its tab (or terminal) opened.
+    pub(super) fn open_account_copy(&mut self, now: Instant, mut copy: AccountCopy) -> bool {
         let id = &copy.approval.session;
-        let Some(&i) = self.by_id.get(id) else { return };
+        let Some(&i) = self.by_id.get(id) else { return false };
         let mut session = self.sessions[i].clone();
         if let Some(folder) = copy.folder.take() {
             self.gone_folder_choice = Some((id.clone(), folder));
         }
         if self.folder_gone(&mut session, Pending::AccountCopy(Box::new(copy.clone()))).is_none() {
-            return;
+            return false;
         }
         let copy_id = match crate::compact_open::session_id() {
             Ok(id) => id,
-            Err(e) => return self.error("Not opened", e),
+            Err(e) => {
+                self.error("Not opened", e);
+                return false;
+            }
         };
+        let chosen = copy.approval.chosen;
         let approval = copy.approval.for_account_copy(&session, &copy_id);
         let launch = match self.prepare_copy(&session, &approval) {
             Ok(l) => l,
-            Err(r) => return self.refused("Not copied", r),
+            Err(r) => {
+                self.refused("Not copied", r);
+                return false;
+            }
         };
         let account = approval.account.clone();
         let done = format!("Opened a copy of “{}” as {}", self.title_of(&session), self.account_name(&account));
-        let start = |st: &mut Self| st.start_with_result(now, &launch, Some(approval), Some(&account), done, None);
+        // A tab says it in its note with Undo; an outside terminal cannot be undone from here.
+        let noted = chosen && self.cli_in_tabs();
+        let folder = noted.then(|| self.folder_default_before(&session.cwd)).flatten();
+        let said = if noted { String::new() } else { done.clone() };
+        let start = |st: &mut Self| st.start_with_result(now, &launch, Some(approval), Some(&account), said, None);
         let started = if copy.json { self.start_json_once(now, self.json_once_refused(), start) } else { start(self) };
-        if let Ok(tab) = started
-            && !copy.json
-        {
+        let Ok(tab) = started else { return false };
+        match tab {
+            Some(tab) if noted => self.offer_copy_undo(now, tab, &session.id, copy.app, folder),
+            None if noted => self.toast(done, now),
+            _ => {}
+        }
+        if !copy.json {
             self.save_open_folders(
                 tab,
                 &account,
                 OpenFolders { session: copy_id, picked: None, default: Some((session.cwd, App::Cli, false)) },
             );
         }
+        true
     }
 }

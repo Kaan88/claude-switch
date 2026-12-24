@@ -415,6 +415,9 @@ impl AppState {
                 if self.undo_hide.take_if(|undo| undo.until <= now).is_some() {
                     cx.request_redraw_all();
                 }
+                if self.tick_copy_undo(now) {
+                    cx.request_redraw_all();
+                }
                 // A resize alone sends no move: the window's place is read again before a check
                 // that is due (not while minimized or hidden, where what Windows reports is not
                 // the place to come back to).

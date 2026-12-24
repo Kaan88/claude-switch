@@ -79,7 +79,7 @@ impl Requested {
 }
 
 /// The largest transcript this reads; a larger one is never adopted (and so never deleted).
-const READ: usize = 64 * 1024 * 1024;
+pub(crate) const READ: usize = 64 * 1024 * 1024;
 
 #[derive(Default)]
 struct Facts {
@@ -209,6 +209,29 @@ fn verified_copy(original: &Path, copy: &Path, expected: Option<&Requested>) -> 
     recognized.then_some(Verification::Keep)
 }
 
+/// Whether `copy` holds the whole of `original`: its conversation, proved as for an account copy,
+/// and the files of its own folder. Looked at again for a moment, as the copy may still be
+/// being written.
+pub(crate) fn whole_copy(original: &Path, copy: &Path) -> Result<(), &'static str> {
+    let covered = || {
+        let (mut old, mut new) = (facts(original, None)?, facts(copy, None)?);
+        Some(!old.uncertain && !new.uncertain && new.history.covers(&mut old.history))
+    };
+    for attempt in 0..4 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        if covered() == Some(true) {
+            return if claude_switch_core::duplicates::sibling_folder_covered(original, copy) {
+                Ok(())
+            } else {
+                Err(FILES_UNVERIFIED)
+            };
+        }
+    }
+    Err("Switch could not verify that the copy has the whole conversation.")
+}
+
 /// Wait for a recognizable partial fork to finish writing. The worker only
 /// rereads changed versions, with a shared deadline and at most four retries.
 fn check_written_copy(
@@ -292,6 +315,10 @@ impl AppState {
                     || self.marks.parent(&request.copy).is_some()
                 {
                     tab.resume_approval.as_mut().unwrap().account_copy = None;
+                    continue;
+                }
+                // While its note offers Undo, the original keeps its place.
+                if Self::copy_undo_stands(&self.copy_undos, tab.id) {
                     continue;
                 }
                 let pending = tab.resume_approval.as_mut().and_then(|a| a.account_copy.as_deref_mut()).unwrap();

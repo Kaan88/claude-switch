@@ -185,6 +185,7 @@ impl Compact {
                 self.account = i;
                 self.reset_agents();
                 self.check_in_place(st);
+                self.refresh_note(st);
                 if !self.compact_in_place && self.data.is_none() && self.phase == Phase::Setup && !st.source.is_demo() {
                     self.load(st, false);
                 }
