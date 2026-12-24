@@ -41,7 +41,7 @@ when the task cannot go on without them. Say nothing about long instruction file
 agent does.";
 
 fn model_default(default: &str) -> String {
-    format!("If omitted, model defaults to {default} unless the named agent specifies a model.")
+    format!("If left out, model defaults to {default} unless the named agent specifies a model.")
 }
 
 pub fn description(default: &str, models: &[String], agents: &[AgentFile], wake: bool) -> String {
