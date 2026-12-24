@@ -747,12 +747,19 @@ impl AppState {
             let Some(tab) = self.tabs.get(id) else { continue };
             // The app's own name is the notice's label: the title names the session.
             let title = tab_name(self, tab);
-            let text = format!("{title} is waiting for you");
+            let mut body = "Waiting for you".to_owned();
+            let mut title = title;
+            if let Some(session) = self.native_session(id)
+                && let Some(status) = tab.opencode_chat.as_ref().and_then(|pane| pane.attention_status())
+            {
+                title = session.mask_ended_text(&title);
+                body = native_alert(status, &session, self.config.notifications.native_preview);
+            }
             // Where the notice cannot be shown and the taskbar cannot flash (Wayland), an in-app
             // toast says it once the window is in front, unless the tab was closed or shown by then.
-            let toasted = self.signal_attention(cx, &title, "Waiting for you", Some(id), true);
+            let toasted = self.signal_attention(cx, &title, &body, Some(id), true);
             if self.notifications.demo && !toasted {
-                self.toast(text, now);
+                self.toast(format!("{title} · {body}"), now);
             }
         }
         if watching
@@ -766,6 +773,39 @@ impl AppState {
             cx.wake_at(at.max(now));
         }
     }
+}
+
+pub(crate) fn native_alert(status: &Status, session: &claude_switch_agent::Session, show: bool) -> String {
+    use claude_switch_agent::subagents::ChildState;
+    if !show {
+        return "Waiting for you".into();
+    }
+    let body = match status.asks.first() {
+        Some(Ask::Form(form)) => form
+            .fields
+            .as_deref()
+            .and_then(|f| f.first())
+            .map_or(&form.title, |field| if field.description.is_empty() { &field.title } else { &field.description })
+            .to_owned(),
+        Some(Ask::Permission(ask)) => format!("Allow {}?", ask.resources.first().unwrap_or(&ask.action)),
+        None => status.native_alert.clone().unwrap_or_default(),
+    };
+    let clean = session.mask_ended_text(&body);
+    let line = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut preview: String = line.chars().take(160).collect();
+    if preview.len() < line.len() {
+        preview.push('…');
+    }
+    if preview.is_empty() {
+        preview = "Waiting for you".into();
+    }
+    let running = session.shells().iter().filter(|job| job.ended.is_none()).count()
+        + session.children().iter().filter(|c| matches!(c.state, ChildState::Running | ChildState::Waiting)).count()
+        + usize::from(session.is_running() && !session.is_asking());
+    if running > 0 {
+        preview.push_str(&format!("\n{running} still running"));
+    }
+    preview
 }
 
 /// What says an attention signal in the app when nothing outside it can.

@@ -572,7 +572,7 @@ impl Background {
         }
         Some(match state {
             ToolState::Running => return None,
-            ToolState::Ok => AgentEnd::Finished,
+            ToolState::Ok | ToolState::Exit(_) => AgentEnd::Finished,
             ToolState::Failed if lines.iter().any(|l| super::interrupted(l)) => AgentEnd::Interrupted,
             ToolState::Failed => AgentEnd::Failed,
         })

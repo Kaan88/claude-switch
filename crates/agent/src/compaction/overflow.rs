@@ -205,17 +205,16 @@ pub(crate) fn reported_context_limit(text: &str) -> Option<u64> {
     None
 }
 
-/// Computes a strictly lower effective context window after the provider refused a request as too
-/// long. Uses an explicit reported limit when the error gives one; otherwise steps below both the
-/// previous window and the rejected request's token size.
+/// Only a smaller reported limit or a rejection below the known limit is evidence for lowering it.
 pub(crate) fn lowered_window(previous: Option<u64>, rejected_tokens: u64, error_text: &str) -> u64 {
     let prev = crate::config::effective_window(previous);
-    let max_next = prev.saturating_sub(1).max(MIN_WINDOW);
     if let Some(limit) = reported_context_limit(error_text) {
-        return limit.min(max_next).max(MIN_WINDOW);
+        return limit.min(prev).max(MIN_WINDOW);
     }
-    let ceiling = if rejected_tokens > 0 && rejected_tokens < prev { rejected_tokens } else { prev };
-    (ceiling.saturating_mul(4) / 5).max(MIN_WINDOW).min(max_next)
+    if rejected_tokens > 0 && rejected_tokens < prev {
+        return (rejected_tokens.saturating_mul(4) / 5).max(MIN_WINDOW);
+    }
+    prev
 }
 
 #[cfg(test)]
@@ -296,7 +295,10 @@ mod tests {
             ),
             160_000
         );
-        // Never stays equal or grows when already at or above prev.
-        assert!(lowered_window(Some(200_000), 250_000, "prompt is too long") < 200_000);
+        // A request above a correct limit tells us nothing smaller.
+        for size in [0, 200_000, 250_000] {
+            assert_eq!(lowered_window(Some(200_000), size, "prompt is too long"), 200_000);
+        }
+        assert_eq!(lowered_window(Some(200_000), 250_000, "context window is 200000"), 200_000);
     }
 }

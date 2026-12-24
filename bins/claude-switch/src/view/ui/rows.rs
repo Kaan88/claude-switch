@@ -1295,11 +1295,16 @@ impl Rows<'_> {
                     row.target.clear();
                 }
                 row.title = words.done;
+                let exit;
                 let (label, tone) = match (state, denial) {
                     // Who refused it, instead of "failed": the call never ran.
                     (_, Some(denial)) => (crate::view::chat::question::denials::label(denial.kind), Tone::Warning),
                     (ToolState::Running, _) => ("", Tone::Normal),
                     (ToolState::Ok, _) => ("", Tone::Muted),
+                    (ToolState::Exit(code), _) => {
+                        exit = format!("Exit code {code}");
+                        (exit.as_str(), Tone::Muted)
+                    }
                     (ToolState::Failed, _) => ("failed", Tone::Warning),
                 };
                 row.stamp = label.trim_start_matches(['✗', ' ']).into();

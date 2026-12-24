@@ -1,7 +1,6 @@
 # Mirrors Claude Switch's update files from GitHub into this Forgejo repository, so that Switch
 # (Settings > Claude Code > Updates > Address) can read them from the local network:
 #
-#   hub.txt                    Switch's release manifest for Hub
 #   claude-switch-update.txt   Switch's own update manifest
 #   claude-code-ok.txt         the Claude Code versions the compatibility check passed
 #
@@ -216,17 +215,12 @@ jobs:
               [ "$url" = "https://github.com/Kaan88/claude-switch/releases/download/v$version/claude-switch.exe" ] &&
               [ "$size" -le 134217728 ]
           }
-          # reads <file> <name>: whether Switch (or Hub) would read the file.
+          # reads <file> <name>: whether Switch would read the file.
           reads() {
             # Without carriage returns, a byte-order mark and blank or comment lines.
             sed 's/\r$//; 1s/^\xEF\xBB\xBF//' "$1" | sed "s/^[ $tab]*//; s/[ $tab]*\$//" |
               grep -v -e '^$' -e '^#' > "$1.lines" || true
             case "$2" in
-              hub.txt)
-                [ "$(head -n 1 "$1.lines")" = 'hub: 1' ] &&
-                  grep -qx 'app: claude-switch' "$1.lines" &&
-                  grep -qEx "version: $num\.$num\.$num(-[0-9A-Za-z.-]+)?" "$1.lines"
-                ;;
               claude-switch-update.txt)
                 update_reads "$1"
                 ;;
@@ -269,7 +263,6 @@ jobs:
             cp "$tmp/$name" "$name"
             changed="$changed $name"
           }
-          mirror hub.txt
           mirror claude-switch-update.txt
           mirror claude-code-ok.txt
           if [ -z "$changed" ]; then

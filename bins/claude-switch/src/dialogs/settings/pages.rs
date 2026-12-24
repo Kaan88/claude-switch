@@ -1393,8 +1393,7 @@ mod tests {
             let mut st = AppState::new(Source::Demo, Some(dark), Default::default());
             let model = |id: &str, w: Option<u64>| NativeModel {
                 id: id.into(),
-                context_window: w,
-                manual_window: false,
+                window: claude_switch_core::config::ModelWindow { reported: w, ..Default::default() },
                 efforts: Vec::new(),
                 default_effort: None,
             };
@@ -1499,8 +1498,7 @@ mod tests {
                     base_url: url.into(),
                     models: vec![NativeModel {
                         id: "glm-5".into(),
-                        context_window: Some(200_000),
-                        manual_window: true,
+                        window: claude_switch_core::config::ModelWindow { typed: Some(200_000), ..Default::default() },
                         efforts: Vec::new(),
                         default_effort: None,
                     }],

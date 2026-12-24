@@ -154,7 +154,7 @@ impl Run {
         )
     }
 
-    fn command(&self, command: Command) {
+    fn command(&mut self, command: Command) {
         assert!(self.port.send(command));
     }
 
@@ -172,7 +172,9 @@ impl Run {
         self.presses += 1;
         let pressed = Some((self.presses, self.target()));
         match self.sent.iter_mut().find(|s| s.id == id) {
-            Some(sent) => sent.pressed = pressed,
+            Some(sent) => {
+                sent.pressed = pressed;
+            }
             None => self.sent.push(Sent { id: id.into(), goal, pressed, done: false, cut: false }),
         }
     }
@@ -567,7 +569,8 @@ impl Run {
                 let mut reviewer = inner.session.reviewer();
                 reviewer.model = "reviewer".into();
                 assert!(inner.session.request_goal(false));
-                *self.meter.goal.lock().unwrap() = Some(goal::Goal::start(&id, 1, reviewer));
+                *self.meter.goal.lock().unwrap() =
+                    Some(goal::Goal::start(&id, 1, reviewer).with_baseline(&inner.session));
                 drop(inner);
                 for old in self.sent.iter_mut().filter(|s| s.goal) {
                     old.done = true;

@@ -42,7 +42,7 @@ fn a_subagent_of_a_saved_endpoint_gets_its_models_saved_window() {
         args::parse(["--model".to_owned(), "big".to_owned(), "--endpoint".to_owned(), NAME.to_owned()]).unwrap();
     let args::Parsed::Run(args) = parsed else { panic!("a job's settings") };
     let endpoint = setup::endpoint(&args, Some(&roots)).unwrap();
-    assert_eq!(endpoint.models, ["small", "nowindow", "small-high", "nowindow-low", "big-xhigh"]);
+    assert_eq!(endpoint.models, ["big", "small", "nowindow", "small-high", "nowindow-low", "big-xhigh"]);
     let config = setup::config(&args, &endpoint, endpoint.key.clone().unwrap(), &place.work, Some(&roots)).unwrap();
     assert_eq!(config.context_window, Some(200_000), "the chosen model's");
     let known = [("small", 8_192), ("small-high", 8_192), ("big-xhigh", 100_000)];

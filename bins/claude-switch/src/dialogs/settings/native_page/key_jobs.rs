@@ -29,7 +29,7 @@ enum Update {
     Recovered(Vec<(String, String)>),
     Loaded {
         saved: HashMap<String, bool>,
-        signed_in: Vec<(String, Option<Option<String>>)>,
+        signed_in: Vec<(String, Option<super::AccountState>)>,
     },
     Changed {
         name: String,
@@ -111,8 +111,9 @@ fn run(roots: &Roots, action: Action) -> Update {
             signed_in: accounts
                 .into_iter()
                 .map(|name| {
-                    let email =
-                        crate::chatgpt_login::read(roots, &name).ok().flatten().map(|stored| stored.grant.email);
+                    let email = crate::chatgpt_login::read(roots, &name)
+                        .map(|stored| stored.map(|s| s.grant.email))
+                        .transpose();
                     (name, email)
                 })
                 .collect(),

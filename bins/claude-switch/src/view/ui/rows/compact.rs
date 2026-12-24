@@ -144,6 +144,7 @@ fn activity(run: &[(ItemId, &Item)]) -> (Vec<(String, String)>, String) {
     let mut names = vec![];
     let mut running = [0usize; 6];
     let mut failed = String::new();
+    let mut exits = BTreeSet::new();
     let mut add = |name: &str, n: usize, live: bool| {
         let i = match words(name).kind {
             Kind::Edit => 0,
@@ -165,6 +166,9 @@ fn activity(run: &[(ItemId, &Item)]) -> (Vec<(String, String)>, String) {
             thinking = true;
             continue;
         };
+        if let ToolState::Exit(code) = state {
+            exits.insert(*code);
+        }
         if *state == ToolState::Failed && (failed.is_empty() || name == "Script") {
             failed = format!("{} failed", if name == "REPL" { "Code" } else { name });
         }
@@ -261,6 +265,7 @@ fn activity(run: &[(ItemId, &Item)]) -> (Vec<(String, String)>, String) {
     if thinking {
         parts.push(("Thinking".into(), String::new()));
     }
+    parts.extend(exits.into_iter().map(|code| ("Exit code".into(), code.to_string())));
     (parts, failed)
 }
 
@@ -302,5 +307,9 @@ mod tests {
             ]
         );
         assert_eq!(failed, "Script failed");
+        let exit = tool("other", "Bash", "check", ToolState::Exit(7));
+        let (parts, failed) = activity(&[(ItemId { offset: 12, block: 0 }, &exit)]);
+        assert!(failed.is_empty());
+        assert!(parts.contains(&("Exit code".into(), "7".into())));
     }
 }
