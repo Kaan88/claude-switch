@@ -812,13 +812,15 @@ impl Tools {
     ) -> Tools {
         let models = &config.subagent_models;
         let efforts = crate::subagents::efforts(config);
-        let Value::Object(schema) = crate::subagents::schema(models, &efforts, self.cx.wake) else { unreachable!() };
+        let Value::Object(schema) = crate::subagents::schema(&config.model, models, &efforts, self.cx.wake) else {
+            unreachable!()
+        };
         let at = self.definitions.iter().position(|t| t.name == bash::NAME).map_or(self.definitions.len(), |i| i + 1);
         self.definitions.insert(
             at,
             Tool::new(
                 crate::subagents::NAME,
-                crate::subagents::description(models, agents, self.cx.wake),
+                crate::subagents::description(&config.model, models, agents, self.cx.wake),
                 Arc::new(schema),
             ),
         );

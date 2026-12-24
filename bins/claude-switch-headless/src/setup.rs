@@ -29,9 +29,9 @@ pub struct Endpoint {
     pub key: Option<Secret>,
     pub compact: claude_switch_core::compact::Preferences,
     pub context_window: Option<u64>,
-    /// The endpoint's other models, which the Task tool may name.
+    /// All models of the endpoint, including the model of this session.
     pub models: Vec<String>,
-    /// Their context windows as Settings has them.
+    /// Windows for other models. The chosen model uses context_window.
     pub windows: HashMap<String, u64>,
     /// The effort levels of the endpoint's models that name some.
     pub efforts: HashMap<String, Vec<String>>,
@@ -109,7 +109,7 @@ pub fn endpoint(args: &Args, roots: Option<&Roots>) -> Result<Endpoint, Stop> {
         key: Some(key),
         compact: config.compact,
         context_window: args.context_window.or_else(|| e.window_of(&args.model)),
-        models: e.models.iter().map(|m| m.id.clone()).filter(|m| *m != args.model).collect(),
+        models: e.models.iter().map(|m| m.id.clone()).collect(),
         windows: e.other_windows(&args.model),
         efforts: e.efforts(),
         variables: e.key_env.iter().cloned().collect(),

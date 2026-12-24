@@ -1492,6 +1492,11 @@ impl Session {
             tools = tools.only(names);
         }
         let subagents = (!config.child).then(|| {
+            // Older callers supply only alternatives. A model can also disappear
+            // from discovery while its tab remains usable. Keep endpoint order.
+            config.subagent_models.push(config.model.clone());
+            let mut seen = std::collections::HashSet::new();
+            config.subagent_models.retain(|id| seen.insert(id.clone()));
             let dir = file.as_ref().map(|f| f.path().with_extension("agents"));
             Arc::new(crate::subagents::Subagents::new(
                 &id,

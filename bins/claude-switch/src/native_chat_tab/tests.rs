@@ -433,6 +433,55 @@ fn a_failed_recorded_prompt_is_removed_from_its_stale_checkpoint() {
     assert_eq!(model.model_requests().len(), 1);
 }
 
+#[test]
+fn task_lists_the_current_model_and_uses_its_window_and_effort_after_switching() {
+    use crate::opencode_chat::types::ModelRef;
+    use serde_json::json;
+    let task = fake::anthropic_turn(
+        &[],
+        &[fake::Call("own", "Task", json!({"description":"Check","prompt":"Check it","model":"opus","effort":"high"}))],
+        Tokens::default(),
+    );
+    let answer = || fake::anthropic_turn(&["Done."], &[], Tokens::default());
+    let model = FakeModel::start(vec![answer(), task, answer(), answer()]);
+    let mut ep = endpoint(&model.url);
+    ep.models.push(NativeModel {
+        id: "opus".into(),
+        context_window: Some(96_000),
+        efforts: vec!["high".into()],
+        ..NativeModel::default()
+    });
+    let (mut st, id, _) = tab_with_endpoint("task-default", ep);
+    st.native_session(id).unwrap().history_file().unwrap().set_title("Task default").unwrap();
+    let send = |st: &mut AppState, prompt: &str| {
+        let session = st.native_session(id).unwrap();
+        session.send(prompt);
+        wait(st, "turn finished", |st| {
+            st.drain_opencode_chats(Instant::now());
+            !session.is_running() && st.native_meter(id).unwrap().idle.load(Ordering::Relaxed)
+        });
+        session
+    };
+    send(&mut st, "Start");
+    st.switch_native_model(id, ModelRef { provider: "Claude".into(), id: "opus".into(), variant: None }).unwrap();
+    st.drain_opencode_chats(Instant::now());
+    let session = send(&mut st, "Use your own model");
+    let requests = model.model_requests();
+    let child = session.child(&session.children()[0].id).unwrap();
+    assert_eq!(child.effective_window(), Some(96_000));
+    assert_eq!(requests[2].json()["model"], "opus");
+    assert_eq!(requests[2].json()["output_config"]["effort"], "high");
+    for (index, default) in [(0, "sonnet"), (1, "opus")] {
+        let body = requests[index].json();
+        let task = body["tools"].as_array().unwrap().iter().find(|t| t["name"] == "Task").unwrap();
+        let model = &task["input_schema"]["properties"]["model"];
+        assert_eq!(model["enum"], json!(["sonnet", "opus"]));
+        for text in [&task["description"], &model["description"]] {
+            assert!(text.as_str().unwrap().contains(&format!("defaults to {default}")), "{text}");
+        }
+    }
+}
+
 fn tab_with_endpoint(name: &str, endpoint: Endpoint) -> (AppState, u64, PathBuf) {
     tab_with_endpoint_and_draft(name, endpoint, None)
 }

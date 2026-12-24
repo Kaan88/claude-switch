@@ -277,6 +277,9 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
 
 ## Completed follow-ups
 
+- Task lists the endpoint's models once each and names the current default. Tested across a model switch with a child
+  that names the current model, including its window and effort.
+
 - Native path tests cover a long temp directory and allowed folders behind links. The write tests now use normal folder
   approval. Redirected links remain refused.
 - Native composer tests cover long summaries, permission-card order, preserved drafts and supported window limits.

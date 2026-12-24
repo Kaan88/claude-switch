@@ -456,6 +456,8 @@ The saved tab carries the choice across a restart. If the tab is more than 30 mi
 Explicit reset fields in provider errors, timestamps and Claude's local reset notices are supported. An ordinary retry delay does not count as a reset time.
 
 ## In the tab
+- Task lists each endpoint model once. Its default is the current chat model unless a named agent specifies another. A child that names the chat model uses its live context window and available efforts.
+
 - During a turn, queued messages join at the next step. An unstarted goal reserves the next automatic turn, so a reports-only turn cannot get ahead of it. While idle, the goal and messages keep their send order.
 
 - Sign in again uses the active registration. Use another account and a sign-in after sign-out request a new registration with the same host ID. Each endpoint keeps its client and subject mappings in the credential store. A failed or cancelled browser attempt leaves the current grant in place.

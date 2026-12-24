@@ -408,7 +408,7 @@ pub(crate) fn agent_config_at(
     c.endpoint_id = Some(e.identity_fingerprint());
     c.context_window = e.window_of(model);
     // A subagent may run on another model of the same endpoint (E10).
-    c.subagent_models = e.models.iter().map(|m| m.id.clone()).filter(|m| m != model).collect();
+    c.subagent_models = e.models.iter().map(|m| m.id.clone()).collect();
     c.subagent_windows = e.other_windows(model);
     c.subagent_efforts = e.efforts();
     c.effort = effort.and_then(claude_switch_agent::Effort::from_wire);

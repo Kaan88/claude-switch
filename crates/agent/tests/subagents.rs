@@ -62,6 +62,21 @@ fn tool_names(body: &serde_json::Value) -> Vec<String> {
 }
 
 #[test]
+fn task_offers_each_model_once_even_with_a_partial_or_repeated_list() {
+    for (name, ids) in [("partial", vec!["haiku"]), ("repeated", vec!["haiku", "sonnet", "haiku", "sonnet"])] {
+        let model = FakeModel::start(vec![fake::anthropic_turn(&["Done."], &[], Tokens::default())]);
+        let (session, wake) = open_with(&model, name, |config| {
+            config.subagent_models = ids.into_iter().map(str::to_owned).collect();
+        });
+        session.send("Check");
+        until(&session, &wake, "idle", idle);
+        let request = model.model_requests()[0].json();
+        let task = request["tools"].as_array().unwrap().iter().find(|t| t["name"] == "Task").unwrap();
+        assert_eq!(task["input_schema"]["properties"]["model"]["enum"], json!(["haiku", "sonnet"]));
+    }
+}
+
+#[test]
 fn a_task_runs_a_child_on_the_model_it_names_and_answers_with_its_last_message() {
     let model = FakeModel::start(vec![
         fake::anthropic_turn(

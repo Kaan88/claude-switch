@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Task lists the chat’s own model and names it as the default, including after a model change.
 - A message can steer the running turn even while a goal waits. The goal takes pending background reports into its first turn.
 - ChatGPT endpoints offer Use another account and Cancel. Switch checks the new sign-in before replacing the current one and reports unconfirmed sign-outs.
 - Ctrl+K opens the palette and Ctrl+N opens New session in chat. With terminal focus the palette shortcut is Ctrl+Shift+K.

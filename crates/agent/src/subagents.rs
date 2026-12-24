@@ -40,7 +40,11 @@ since it sees only your last message. You cannot ask that agent anything; ask th
 when the task cannot go on without them. Say nothing about long instruction files: the other \
 agent does.";
 
-pub fn description(models: &[String], agents: &[AgentFile], wake: bool) -> String {
+fn model_default(default: &str) -> String {
+    format!("If omitted, model defaults to {default} unless the named agent specifies a model.")
+}
+
+pub fn description(default: &str, models: &[String], agents: &[AgentFile], wake: bool) -> String {
     let mut text = "Starts a subagent for one self-contained task: searching or reading widely, or \
          work that can go on beside other work. It has the same tools except Task, works in the same \
          folder, and answers with one final message, which is this call's result. Several Task calls \
@@ -55,10 +59,7 @@ pub fn description(models: &[String], agents: &[AgentFile], wake: bool) -> Strin
         );
     }
     if !models.is_empty() {
-        text.push_str(&format!(
-            " model runs it on another model than yours, for a harder task or a cheaper one: one of {}.",
-            models.join(", ")
-        ));
+        text.push_str(&format!(" Choose model from {}. {}", models.join(", "), model_default(default)));
     }
     if !agents.is_empty() {
         text.push_str(" subagent_type picks an agent with its own instructions (general-purpose if left out):");
@@ -78,8 +79,8 @@ pub(crate) fn efforts(config: &Config) -> Vec<&'static str> {
         .collect()
 }
 
-pub fn schema(models: &[String], efforts: &[&str], wake: bool) -> Value {
-    let mut model = json!({"type": "string", "description": "The model to run it on; yours if left out"});
+pub fn schema(default: &str, models: &[String], efforts: &[&str], wake: bool) -> Value {
+    let mut model = json!({"type": "string", "description": model_default(default)});
     if !models.is_empty() {
         model["enum"] = json!(models);
     }
@@ -746,14 +747,17 @@ impl Subagents {
                 std::iter::once("general-purpose").chain(self.agents.iter().map(|a| a.name.as_str())).collect();
             format!("There is no agent named {kind}. These are: {}.", names.join(", "))
         });
-        let mut models = self.config.subagent_models.clone();
-        models.push(self.config.model.clone());
         let model = previous
             .as_ref()
             .map(|c| c.model.clone())
             .or_else(|| Some(text("model")))
             .filter(|m| !m.is_empty())
-            .or_else(|| crate::agents::resolve_model(agent.as_ref().and_then(|a| a.model.as_deref()), &models))
+            .or_else(|| {
+                crate::agents::resolve_model(
+                    agent.as_ref().and_then(|a| a.model.as_deref()),
+                    &self.config.subagent_models,
+                )
+            })
             .unwrap_or_else(|| self.config.model.clone());
         let mut effort = agent.as_ref().and_then(|a| a.effort);
         // One that goes on keeps its own, as it keeps its model.
