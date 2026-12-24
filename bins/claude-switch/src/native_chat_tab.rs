@@ -342,11 +342,35 @@ pub(crate) fn config_for(
     model: &str,
     effort: Option<&str>,
 ) -> Result<claude_switch_agent::Config, String> {
+    config_with(source, e, model, effort, crate::chatgpt_login::signed)
+}
+
+/// A live tab already opened its grant on a worker. Never wait for a cold
+/// credential lookup or an account change while routing a window action.
+fn window_config(
+    source: &crate::source::Source,
+    e: &Endpoint,
+    model: &str,
+    effort: Option<&str>,
+) -> Result<claude_switch_agent::Config, String> {
+    config_with(source, e, model, effort, |_, e| {
+        crate::chatgpt_login::cached(&e.name)?
+            .ok_or_else(|| "Sign in to ChatGPT in Settings › Native agent first.".into())
+    })
+}
+
+fn config_with(
+    source: &crate::source::Source,
+    e: &Endpoint,
+    model: &str,
+    effort: Option<&str>,
+    sign: impl FnOnce(&crate::source::Source, &Endpoint) -> Result<Arc<claude_switch_agent::chatgpt::Signed>, String>,
+) -> Result<claude_switch_agent::Config, String> {
     check_endpoint_address(e)?;
     let key = key_of(source, e)?;
     let mut config = agent_config_at(e, key, model, effort);
     if e.chatgpt {
-        config.signed = Some(crate::chatgpt_login::signed(source, e)?);
+        config.signed = Some(sign(source, e)?);
         config.base_url = claude_switch_agent::chatgpt::API.to_owned();
     }
     Ok(config)
@@ -1747,6 +1771,34 @@ impl AppState {
                 }
             }
         };
+        // An immediate open can race the first model refresh. Use the
+        // normal restoration worker until the shared account is ready.
+        if !self.source.is_demo()
+            && self.endpoint(&native.endpoint)?.chatgpt
+            && crate::chatgpt_login::cached(&native.endpoint)?.is_none()
+        {
+            return self.start_native_open_job(
+                native.session.clone(),
+                folder,
+                exact_file,
+                false,
+                allow_create,
+                require_writer,
+                None,
+                None,
+                Some(native.endpoint.clone()),
+                Some(native.model.clone()),
+                None,
+                Some(native),
+                None,
+                draft,
+                unsent,
+                Default::default(),
+                false,
+                None,
+                true,
+            );
+        }
         let keep_composer = draft.is_none() && !unsent.iter().any(|u| u.is_draft());
         let had_existing = exact_file.as_ref().is_some_and(|p| p.is_file());
         let (mut pane, live) = self.native_pane_full_mode(
@@ -4260,7 +4312,7 @@ impl AppState {
             check_endpoint_address(&endpoint)?;
             agent_config_at(&endpoint, String::new(), &native.model, native.effort.as_deref())
         } else {
-            config_for(&self.source, &endpoint, &native.model, native.effort.as_deref())?
+            window_config(&self.source, &endpoint, &native.model, native.effort.as_deref())?
         };
         config.context_window = self.effective_window_for(&endpoint, &native.model);
         config.subagent_windows = subagent_windows(&self.config.native_agent, &endpoint, None, &native.model);
@@ -4677,7 +4729,7 @@ impl AppState {
                 Ok(e) => e,
                 Err(why) => return self.error("Could not change folder", why),
             };
-            if let Err(why) = config_for(&self.source, &endpoint, &native.model, native.effort.as_deref()) {
+            if let Err(why) = window_config(&self.source, &endpoint, &native.model, native.effort.as_deref()) {
                 return self.error("Could not change folder", why);
             }
         }

@@ -53,6 +53,21 @@ fn tokens(access: &str, refresh: Option<&str>, nonce: &str, expires_in: i64) -> 
 }
 
 #[test]
+fn a_long_encoded_hint_does_not_break_the_browser_address() {
+    let endpoints = Endpoints {
+        authorize: "https://auth.example/oauth/authorize".into(),
+        token: "https://auth.example/token".into(),
+        revoke: None,
+    };
+    let mut pending = chatgpt::begin(&endpoints, Some("app_returning"), &chatgpt::new_host_id()).unwrap();
+    let before = pending.url().to_owned();
+    pending.hint(&"/".repeat(800));
+    assert!(pending.url() == before);
+    pending.hint("short.id.token");
+    assert_eq!(param(pending.url(), "id_token_hint").as_deref(), Some("short.id.token"));
+}
+
+#[test]
 fn a_first_sign_in_registers_checks_the_state_and_exchanges_the_code() {
     let server = FakeModel::start(Vec::new());
     let endpoints = Endpoints {

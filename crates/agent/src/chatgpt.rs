@@ -260,7 +260,11 @@ impl Pending {
             && let Ok(mut url) = url::Url::parse(&self.url)
         {
             url.query_pairs_mut().append_pair("id_token_hint", token);
-            self.url = url.into();
+            // Keep the complete encoded address below the Windows shell limit.
+            // The hint is optional. Never truncate the token or the authorization URL.
+            if url.as_str().len() < 2080 {
+                self.url = url.into();
+            }
         }
     }
 

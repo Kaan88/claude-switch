@@ -181,7 +181,7 @@ pub(crate) struct Read {
     mcp_note: Option<String>,
     /// The ChatGPT endpoints signed in, with the account's email when known (read when the page
     /// opens and after a sign-in or sign-out).
-    signed_in: HashMap<String, Option<String>>,
+    signed_in: HashMap<String, AccountState>,
     /// The new search provider's fields as typed.
     new_search_name: String,
     new_search_kind: usize,
@@ -890,6 +890,8 @@ fn mcp_change(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
     }
 }
 
+type AccountState = Result<Option<String>, String>;
+
 /// A ChatGPT endpoint's rows: who is signed in, sign in or out, the usage page, its models.
 fn chatgpt_rows(st: &AppState, i: usize, e: &claude_switch_core::config::Endpoint) -> Vec<Row> {
     let page = &st.native_page;
@@ -898,8 +900,9 @@ fn chatgpt_rows(st: &AppState, i: usize, e: &claude_switch_core::config::Endpoin
     let mut rows = vec![Row::header(format!("{} · ChatGPT plan", e.name))];
     let state = match (busy, signed) {
         (true, _) => "Working…".to_owned(),
-        (false, Some(Some(email))) => format!("Signed in as {email}"),
-        (false, Some(None)) => "Signed in".to_owned(),
+        (false, Some(Ok(Some(email)))) => format!("Signed in as {email}"),
+        (false, Some(Ok(None))) => "Signed in".to_owned(),
+        (false, Some(Err(why))) => why.clone(),
         (false, None) => "Not signed in".to_owned(),
     };
     if page.signing_in.as_deref() == Some(&e.name) {
@@ -1796,7 +1799,7 @@ fn take_endpoint_job(st: &mut AppState) -> bool {
             if !stored.previous_ended {
                 unconfirmed(st);
             }
-            st.native_page.signed_in.insert(name.clone(), stored.email);
+            st.native_page.signed_in.insert(name.clone(), Ok(stored.email));
             st.bump_native_endpoint_generation(&name);
             // Its models next, read with the new sign-in.
             if let Some(i) = st.config.native_agent.endpoints.iter().position(|e| e.name == name) {
