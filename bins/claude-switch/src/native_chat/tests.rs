@@ -4416,7 +4416,20 @@ fn a_goal_precedes_steering_left_over_at_the_final_answer() {
     pane.until("first request", |_| model.model_requests().len() == 1);
     start_goal(&pane, "reviewer", 1);
     pane.send(2, "late", "Later message");
+    let (session, meter) = {
+        let inner = pane.port.inner.lock().unwrap();
+        (inner.session.clone(), inner.meter.clone())
+    };
     finish.send(()).unwrap();
+    // The session finished between the window's drain and its handover check.
+    // Idle has not yet returned the unused steering to the pane.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while session.is_running() {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert!(!meter.session_at_rest(), "handover overtook deferred steering");
+    assert!(session.settle().is_err());
     pane.until("second request", |_| model.model_requests().len() >= 2);
     let second = model.model_requests()[1].json()["messages"].to_string();
     assert!(second.contains("Verify changes") && !second.contains("Later message"), "{second}");
@@ -4446,4 +4459,35 @@ fn a_press_still_being_saved_when_undo_fails_stays_held() {
     pane.drain();
     assert!(pane.status.outgoing.iter().any(|o| o.id == "saving" && o.state == SendState::Held));
     assert_eq!(model.model_requests().len(), 1);
+}
+
+#[test]
+fn replacing_a_goal_while_a_message_saves_keeps_the_whole_queue_in_order() {
+    let (finish, gate) = mpsc::channel();
+    let model = FakeModel::start(vec![
+        Reply::Gate(gate, Box::new(answer("Done."))),
+        answer("One."),
+        answer("Two."),
+        answer("Three."),
+        answer(r#"{"verdict":"met","reason":"done","changed":true}"#),
+    ]);
+    let mut pane = open(&model, &tempfile_dir("replace-while-saving"));
+    pane.send(1, "first", "Start here");
+    pane.until("first request", |_| model.model_requests().len() == 1);
+    start_goal(&pane, "reviewer", 1);
+    pane.send(2, "early", "Earlier press");
+    pane.port.submitting(&["late".into()]);
+    start_goal(&pane, "reviewer", 1);
+    pane.send(3, "late", "Later press");
+    finish.send(()).unwrap();
+    pane.until("next request", |_| model.model_requests().len() >= 2);
+    let next = model.model_requests()[1].json()["messages"].to_string();
+    assert!(next.contains("Earlier press") && !next.contains("Later press"), "{next}");
+    pane.until("replacement goal", |_| model.model_requests().len() >= 4);
+    let fourth = model.model_requests()[3].json()["messages"].to_string();
+    let order = ["Earlier press", "Later press", "Verify changes"].map(|text| {
+        assert_eq!(fourth.matches(text).count(), 1, "{fourth}");
+        fourth.find(text).unwrap()
+    });
+    assert!(order[0] < order[1] && order[1] < order[2], "{fourth}");
 }

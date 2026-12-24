@@ -2863,13 +2863,16 @@ impl Session {
 
     /// A final answer has no next inference step. Return its unused steering
     /// to the pane in queue order, with the goal each press followed.
-    pub fn take_deferred_steering(&self) -> Vec<(String, u64)> {
+    pub fn take_deferred_steering(&self) -> Vec<(String, Option<u64>)> {
         let mut state = self.inner.state.lock().unwrap();
         if state.running || !state.asking.is_empty() {
             return Vec::new();
         }
-        let count = state.queue.iter().take_while(|p| p.after_goal.is_some()).count();
-        state.queue.drain(..count).map(|p| (p.id, p.after_goal.unwrap())).collect()
+        // Only a deferred batch stays queued at idle. A goal may have
+        // changed while a later press was being saved, so some entries
+        // have no goal. Leaving any behind would put it ahead of the rest
+        // when the pane submits the first one again.
+        state.queue.drain(..).map(|p| (p.id, p.after_goal)).collect()
     }
 
     /// A handover's first message with the pane's checkpoint id, as `try_send_with_id`: the user's
@@ -3574,6 +3577,12 @@ impl Session {
         self.inner.state.lock().unwrap().running
     }
 
+    /// A turn can be over while its unused steering still waits for the pane.
+    /// Check the same boundary as settle and handover under one state lock.
+    pub fn is_at_rest(&self) -> bool {
+        self.inner.at_rest().is_some()
+    }
+
     /// Whether events wait for [`Self::drain`]. A turn's end is queued before the session looks at
     /// rest, so what the window knows of a session at rest is current only once none wait.
     pub fn has_events(&self) -> bool {
@@ -4235,7 +4244,12 @@ impl Inner {
     /// is let go, also not by itself.
     fn at_rest(&self) -> Option<std::sync::MutexGuard<'_, State>> {
         let state = self.state.lock().unwrap();
-        (!state.running && !state.revert_pending && !state.reverting && state.asking.is_empty() && !state.closed)
+        (!state.running
+            && state.queue.is_empty()
+            && !state.revert_pending
+            && !state.reverting
+            && state.asking.is_empty()
+            && !state.closed)
             .then_some(state)
     }
 

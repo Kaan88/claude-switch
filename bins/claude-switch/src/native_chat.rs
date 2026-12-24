@@ -536,8 +536,7 @@ impl Meter {
     }
 
     pub(crate) fn session_at_rest(&self) -> bool {
-        self.session()
-            .is_some_and(|session| !session.is_running() && !session.is_asking() && !session.has_active_children())
+        self.session().is_some_and(|session| session.is_at_rest() && !session.has_active_children())
     }
 
     /// Authoritative check for running background MCP/worker calls: reads the live session's
@@ -2863,10 +2862,10 @@ impl Inner {
                 // Steering not taken by the final step belongs back in the
                 // line ahead of later sends. A Stop or failure returns it
                 // through Unsent instead.
-                for (id, goal) in self.session.take_deferred_steering().into_iter().rev() {
+                for (id, behind) in self.session.take_deferred_steering().into_iter().rev() {
                     if let Some(o) = self.status.outgoing.iter_mut().find(|o| o.id == id) {
                         o.state = SendState::Held;
-                        self.line.insert(0, Waiting { id, behind: Some(goal), expected: None });
+                        self.line.insert(0, Waiting { id, behind, expected: None });
                         self.status_changed = true;
                     }
                 }
