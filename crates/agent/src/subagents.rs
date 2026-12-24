@@ -899,7 +899,30 @@ impl Subagents {
     }
 
     pub(crate) fn set_windows(&self, parent: Option<u64>, subagent_windows: std::collections::HashMap<String, u64>) {
-        *self.windows.lock().unwrap() = (parent, subagent_windows);
+        let mut windows = self.windows.lock().unwrap();
+        let mut changed = Vec::new();
+        if parent.is_some() && windows.0 != parent {
+            windows.0 = parent;
+            changed.push(self.config.model.clone());
+        }
+        for (model, size) in subagent_windows {
+            if windows.1.get(&model) != Some(&size) {
+                changed.push(model.clone());
+                windows.1.insert(model, size);
+            }
+        }
+        drop(windows);
+        if changed.is_empty() {
+            return;
+        }
+        let children = self.children.lock().unwrap().clone();
+        for child in children {
+            if changed.contains(&child.model)
+                && let Some(session) = child.session.get()
+            {
+                session.set_context_window(self.window_for(&child.model));
+            }
+        }
     }
 
     pub(crate) fn window_for(&self, model: &str) -> Option<u64> {

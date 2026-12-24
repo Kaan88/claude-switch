@@ -530,9 +530,6 @@ impl Inference<Loaded, Effect> for Running {
                             ))
                     });
                     if self.budget.weak.swap(1, Ordering::AcqRel) > 0 && continues {
-                        if let Some(u) = usage {
-                            self.budget.usage(&u);
-                        }
                         let results: u64 = request
                             .messages()
                             .iter()
@@ -541,9 +538,28 @@ impl Inference<Loaded, Effect> for Running {
                             .filter(|m| m.is_tool_response())
                             .map(message_tokens)
                             .sum();
-                        bail!(
-                            "Two summaries in a row left more than three quarters of the compaction point in use ({after} of {limit} tokens). Fixed instructions and tools take about {fixed} tokens, newest results about {results}. Shorten the instructions or results, or choose a larger window."
+                        // Keep the answer and its usage in the normal durable step, but
+                        // yield before approval or dispatch can run any of these calls.
+                        let mut replies = Message::user();
+                        for effect in &step.effects {
+                            if let Effect::Conversation(ConversationEffect::AppendMessage(m)) = effect {
+                                for id in m.get_tool_request_ids() {
+                                    let error =
+                                        rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text(
+                                            "Not run. Work stopped after repeated summaries.",
+                                        )]);
+                                    replies = replies.with_tool_response(id, Ok(error));
+                                }
+                            }
+                        }
+                        if replies.is_tool_response() {
+                            step.effects.push(replies.into());
+                        }
+                        let why = format!(
+                            "Work stopped. Two summaries in a row left more than three quarters of the compaction point in use ({after} of {limit} tokens). Fixed instructions and tools take about {fixed} tokens, newest results about {results}. Shorten the instructions or results, or choose a larger window. Then send another message."
                         );
+                        step.effects.push(Message::assistant().with_error(MessageErrorKind::Other, why).into());
+                        return oi_kit_agent::operation::yielded_with(std::mem::take(&mut step.effects));
                     }
                 } else {
                     self.budget.weak.store(0, Ordering::Release);

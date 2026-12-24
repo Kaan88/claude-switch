@@ -2482,3 +2482,115 @@ fn switch_adds_local_running_ids_without_sending_them_to_the_writer() {
     s.end_shells();
     assert!(summary.text.contains(&id) && summary.text.contains(&shell), "{}", summary.text);
 }
+
+#[test]
+fn clearing_a_million_token_window_during_a_step_keeps_the_running_point() {
+    let dir = Dir::new("clear-running");
+    let (release, gate) = mpsc::channel();
+    let model = FakeModel::start(vec![
+        fake::Reply::Gate(gate, Box::new(step(1, 305_000))),
+        fake::anthropic_turn(&["Continued"], &[], Tokens::default()),
+    ]);
+    let n = Arc::new(AtomicUsize::new(0));
+    let (s, rx) = long(&model, &dir, counted(n.clone()));
+    s.set_context_window(Some(1_000_000));
+    s.send("work");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while model.model_requests().is_empty() {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    s.set_context_window(None);
+    release.send(()).unwrap();
+    assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
+    assert_eq!(n.load(Ordering::Relaxed), 0);
+    assert!(s.conversation().last().unwrap().as_concat_text().contains("Continued"));
+    assert!(s.follow_context_window(None));
+    assert_eq!(s.effective_window(), Some(1_000_000));
+}
+
+#[test]
+fn a_missing_window_does_not_erase_a_subagents_last_window() {
+    let dir = Dir::new("keep-child-window");
+    let model = FakeModel::start(vec![]);
+    let (s, _) = unknown_window(&dir, &model);
+    s.set_subagent_windows(Some(1_000_000), [("known".into(), 240_000)].into());
+    s.set_subagent_windows(None, Default::default());
+    assert_eq!(s.subagent_window("known"), Some(240_000));
+    assert_eq!(s.subagent_window("unknown"), None);
+}
+
+#[test]
+fn repeated_summaries_save_the_last_answer_and_close_every_call() {
+    use claude_switch_agent::fake::Call;
+    use serde_json::json;
+    let dir = Dir::new("summary-stop");
+    let last = fake::anthropic_turn(
+        &["Last answer."],
+        &[
+            Call("blocked1", "Write", json!({"file_path":"never","content":"no"})),
+            Call("blocked2", "Glob", json!({"pattern":"*"})),
+        ],
+        Tokens { input: 17_000, ..Default::default() },
+    );
+    let model = FakeModel::start(vec![
+        step(1, 17_000),
+        step(2, 17_000),
+        last,
+        fake::anthropic_turn(&["Back."], &[], Tokens::default()),
+    ]);
+    let policy = || Policy::new(HardPoint::Tokens(16_000), Arc::new(|_, _, _| Ok("checkpoint".into())));
+    let (s, rx) = long(&model, &dir, policy());
+    s.send("work");
+    let events = idle(&s, &rx);
+    assert!(matches!(events.last(), Some(Event::Idle(End::Failed { .. }))), "{events:?}");
+    assert_eq!(model.model_requests().len(), 3);
+    assert!(!dir.0.join("never").exists());
+    let check = |s: &Session| {
+        assert!(s.conversation().messages().iter().any(|m| m.as_concat_text().contains("Last answer.")));
+        assert!(s.shown().iter().any(|m| matches!(&m.kind, ShownKind::Error(t) if t.contains("stopped") && t.contains("summaries") && t.contains("larger window"))));
+        assert!(!s.is_asking());
+    };
+    check(&s);
+    drop(s);
+    let (s, rx) = long(&model, &dir, policy());
+    check(&s);
+    s.send("Next message");
+    assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
+    let next = model.model_requests()[3].json()["messages"].to_string();
+    for call in ["blocked1", "blocked2"] {
+        assert_eq!(next.matches(call).count(), 2, "{next}");
+    }
+    assert!(next.contains("Next message"));
+}
+
+#[test]
+fn running_child_takes_a_new_window_but_keeps_it_when_missing() {
+    let dir = Dir::new("running-child-window");
+    let (release, gate) = mpsc::channel();
+    let answer = || fake::anthropic_turn(&["done"], &[], Tokens::default());
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("job", "Task", serde_json::json!({"description":"Look","prompt":"Look","model":"known"}))],
+            Tokens::default(),
+        ),
+        fake::Reply::Gate(gate, Box::new(answer())),
+        answer(),
+    ]);
+    let (s, rx) = unknown_window(&dir, &model);
+    s.send("look");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while model.model_requests().len() < 2 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let child = s.child(&s.children()[0].id).unwrap();
+    assert_eq!(child.effective_window(), Some(200_000));
+    s.set_subagent_windows(None, [("known".to_string(), 110_000)].into());
+    assert_eq!(child.effective_window(), Some(110_000));
+    s.set_subagent_windows(None, Default::default());
+    assert_eq!(child.effective_window(), Some(110_000));
+    release.send(()).unwrap();
+    idle(&s, &rx);
+}

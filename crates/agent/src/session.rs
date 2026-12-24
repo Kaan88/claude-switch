@@ -2117,6 +2117,11 @@ impl Session {
     pub fn set_context_window(&self, window: Option<u64>) -> u64 {
         let version = {
             let mut state = self.inner.effective_window.lock().unwrap();
+            // A session is bound to one model and destination. A missing
+            // report is not evidence for a smaller, assumed window.
+            if window.is_none() {
+                return state.version;
+            }
             state.value = window;
             state.given = window;
             state.version = state.version.saturating_add(1);
@@ -2137,7 +2142,7 @@ impl Session {
         }
         {
             let mut state = self.inner.effective_window.lock().unwrap();
-            if state.given != window {
+            if window.is_some() && state.given != window {
                 state.given = window;
                 state.value = window;
             }
