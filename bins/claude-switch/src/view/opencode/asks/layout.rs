@@ -618,12 +618,15 @@ pub(super) fn measure_card_height(
     let inner_w = (width - 2.0 * INSET).max(40.0);
     let scale = p.scale;
     let mut h = TOP_PAD + HEAD_H + HEAD_GAP;
-    let subagent = match ask {
-        Ask::Permission(perm) => perm.subagent.as_deref(),
-        Ask::Form(form) => form.subagent.as_deref(),
-    };
-    if subagent.is_some_and(|s| !s.is_empty()) {
-        h += SUBAGENT_H + SUBAGENT_GAP;
+    match ask {
+        Ask::Permission(perm) => {
+            if let Some(sub) = perm.subagent.as_deref().filter(|s| !s.is_empty()) {
+                h += text_height(&format!("Subagent: {sub}"), scale, inner_w - 30., CHIP_SIZE, true).max(SUBAGENT_H)
+                    + SUBAGENT_GAP;
+            }
+        }
+        Ask::Form(form) if form.subagent.as_deref().is_some_and(|s| !s.is_empty()) => h += SUBAGENT_H + SUBAGENT_GAP,
+        _ => {}
     }
     match ask {
         Ask::Permission(perm) => {

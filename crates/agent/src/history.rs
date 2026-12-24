@@ -1841,7 +1841,14 @@ fn claude_block(content: &MessageContent) -> Option<Value> {
         }
         MessageContent::ToolResponse(r) if r.metadata.is_none() => {
             let result = r.tool_result.as_ref().ok()?;
-            if result.structured_content.is_some() || result.meta.is_some() || result.is_error.is_none() {
+            // Keep the ordinary tool_result block readable to older versions and to
+            // transcript readers. Other metadata still needs the lossless fallback.
+            let exit_code = match &result.meta {
+                None => None,
+                Some(meta) if meta.0.len() == 1 => Some(meta.0.get(crate::shown::EXIT_CODE)?.as_i64()?),
+                _ => return None,
+            };
+            if result.structured_content.is_some() || result.is_error.is_none() {
                 return None;
             }
             let mut parts = Vec::new();
@@ -1852,7 +1859,12 @@ fn claude_block(content: &MessageContent) -> Option<Value> {
                 }
                 parts.push(json!({"type": "text", "text": t.text}));
             }
-            Some(json!({"type": "tool_result", "tool_use_id": r.id, "content": parts, "is_error": result.is_error}))
+            let mut block =
+                json!({"type": "tool_result", "tool_use_id": r.id, "content": parts, "is_error": result.is_error});
+            if let Some(code) = exit_code {
+                block["switchExitCode"] = code.into();
+            }
+            Some(block)
         }
         _ => None,
     }
@@ -1882,8 +1894,11 @@ fn from_claude_block(block: &Value) -> Option<MessageContent> {
                 .iter()
                 .map(|p| p["text"].as_str().map(ContentBlock::text))
                 .collect::<Option<_>>()?;
-            let result =
+            let mut result =
                 if block["is_error"] == true { CallToolResult::error(parts) } else { CallToolResult::success(parts) };
+            if let Some(code) = block["switchExitCode"].as_i64() {
+                result.meta.get_or_insert_default().0.insert(crate::shown::EXIT_CODE.into(), code.into());
+            }
             MessageContent::tool_response(s("tool_use_id")?, Ok(result))
         }
         _ => return None,

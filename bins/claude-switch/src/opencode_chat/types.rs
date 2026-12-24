@@ -93,6 +93,18 @@ pub struct RevertInfo {
 }
 
 impl RevertInfo {
+    pub(crate) fn restored_files(&self) -> usize {
+        self.files.iter().filter(|f| f.status != "kept").count()
+    }
+
+    pub(crate) fn kept_note(&self) -> Option<String> {
+        match self.files.len() - self.restored_files() {
+            0 => None,
+            1 => Some("1 file left as it is".into()),
+            n => Some(format!("{n} files left as they are")),
+        }
+    }
+
     pub(crate) fn same_boundary(&self, other: &Self) -> bool {
         self.message_id == other.message_id
             && self.part_id == other.part_id
@@ -739,6 +751,8 @@ pub struct Status {
     pub next_prompt: Option<String>,
     /// A pending model switch is waiting for an in-flight summary to finish.
     pub(crate) native_switch_waiting: bool,
+    pub(crate) native_reports: Option<(usize, &'static str)>,
+    pub(crate) native_alert: Option<String>,
     /// The held messages that go by themselves once the pending model change is done.
     pub(crate) native_sends_waiting: Vec<String>,
     /// The held messages that go once a staged undo is redone. Send now makes the undo final instead.

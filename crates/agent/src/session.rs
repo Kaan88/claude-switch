@@ -361,6 +361,22 @@ pub struct Session {
     inner: Arc<Inner>,
 }
 
+/// An unstarted goal owns the next automatic turn. Replacing or clearing
+/// the goal must release that place even if no further tab event comes.
+pub struct PendingGoal(std::sync::Weak<Inner>);
+
+impl Drop for PendingGoal {
+    fn drop(&mut self) {
+        let Some(inner) = self.0.upgrade() else { return };
+        let mut state = inner.state.lock().unwrap();
+        state.pending_goals -= 1;
+        if state.pending_goals == 0 && !state.running && !state.closed {
+            drop(state);
+            inner.wake_soon();
+        }
+    }
+}
+
 /// A permission pause resumes the same submission. Only an automatic
 /// handover keeps its verified request provider through the turn.
 #[derive(Clone)]
@@ -482,17 +498,55 @@ struct State {
     /// The turn goes on from words of the user (a question's answer, a reason for a no): news waits
     /// for a later step, so the model does not read it as part of them.
     answered: bool,
-    /// The window moves the tab to another model: automatic work waits for it.
+    reverting: bool,
+    /// The tab has requested file work but the worker may not yet have started.
+    revert_pending: bool,
+    /// The window moves the tab to another model. Only same-endpoint reports may start.
     switching: bool,
+    report_before_switch: bool,
+    pending_goals: usize,
+    wake_refusal: Option<&'static str>,
     /// A pending model pick was invalidated: the session stays suspended for automatic and new
     /// requests until the window clears it on a valid choice.
     selection_invalid: bool,
 }
 
+/// Blocks new turns from the request through publication of the worker result.
+/// The session may close before the window sees that result.
+pub struct PendingRevert(std::sync::Weak<Inner>);
+
+impl Drop for PendingRevert {
+    fn drop(&mut self) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.state.lock().unwrap().revert_pending = false;
+            if inner.undo.staged_message_id().is_none() {
+                inner.wake_soon();
+            }
+        }
+    }
+}
+
+/// Excludes turns and replacement without holding the session lock over file I/O.
+struct Reverting<'a>(&'a Inner);
+
+impl<'a> Reverting<'a> {
+    fn begin(inner: &'a Inner, mut state: MutexGuard<'_, State>) -> Self {
+        state.reverting = true;
+        Self(inner)
+    }
+}
+
+impl Drop for Reverting<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap().reverting = false;
+        self.0.turn_done.notify_all();
+    }
+}
+
 impl State {
     /// Automatic work waits while a model switch is pending or an invalidated pick awaits a choice.
     pub(super) fn suspended(&self) -> bool {
-        self.switching || self.selection_invalid
+        self.revert_pending || self.reverting || self.switching || self.selection_invalid
     }
 
     fn writes_summary(&self) -> bool {
@@ -548,6 +602,8 @@ pub(crate) struct Submission {
     pub(crate) pastes: Vec<std::ops::Range<usize>>,
     /// The work that a notice of the running program tells of ([`Session::send_notice`]).
     tells: Vec<String>,
+    /// May steer a running turn, but cannot take this goal's place at idle.
+    after_goal: Option<u64>,
 }
 
 /// When a message may be given to the session.
@@ -1203,7 +1259,14 @@ impl Session {
     // All entry points that write or prepare to write use this guard. A stale reader becomes
     // current, but the action it confirmed against the old view is refused.
     fn action_state(&self) -> Result<(MutexGuard<'_, State>, bool), ActionError> {
+        self.action_state_for(false)
+    }
+
+    fn action_state_for(&self, revert: bool) -> Result<(MutexGuard<'_, State>, bool), ActionError> {
         let mut state = self.inner.state.lock().unwrap();
+        if state.reverting || (state.revert_pending && !revert) {
+            return Err(ActionError::Changed("Wait for Undo or Redo to finish."));
+        }
         let before = self.writer_status().is_err().then(|| (self.conversation(), self.staged()));
         let taken = self.take_writer(&mut state).map_err(|e| ActionError::Writer(e.to_string()))?;
         if taken {
@@ -1452,6 +1515,11 @@ impl Session {
             tools = tools.only(names);
         }
         let subagents = (!config.child).then(|| {
+            // Older callers supply only alternatives. A model can also disappear
+            // from discovery while its tab remains usable. Keep endpoint order.
+            config.subagent_models.push(config.model.clone());
+            let mut seen = std::collections::HashSet::new();
+            config.subagent_models.retain(|id| seen.insert(id.clone()));
             let dir = file.as_ref().map(|f| f.path().with_extension("agents"));
             Arc::new(crate::subagents::Subagents::new(
                 &id,
@@ -1702,10 +1770,15 @@ impl Session {
         Some(prompts[at..].to_vec())
     }
 
+    pub fn reserve_revert(&self) -> PendingRevert {
+        self.inner.state.lock().unwrap().revert_pending = true;
+        PendingRevert(Arc::downgrade(&self.inner))
+    }
+
     /// Undoes to prompt `message_id`: it and what follows are to be hidden, and with `files` the
     /// files Write and Edit changed since go back. Not while a turn runs.
     pub fn stage_undo(&self, message_id: &str, files: bool) -> Result<crate::undo::Staged, String> {
-        let (state, _) = self.action_state().map_err(|e| e.to_string())?;
+        let (state, _) = self.action_state_for(true).map_err(|e| e.to_string())?;
         if state.running || !state.asking.is_empty() {
             return Err("Stop the turn before undoing.".into());
         }
@@ -1713,7 +1786,15 @@ impl Session {
         let conversation = self.inner.store.snapshot();
         let messages = conversation.messages();
         let at = messages.iter().position(|m| m.id.as_deref() == Some(message_id));
-        let staged = self.inner.undo.stage(message_id, &prompts, files)?;
+        let reservation = Reverting::begin(&self.inner, state);
+        let staged = match self.inner.undo.stage(message_id, &prompts, files) {
+            Ok(staged) => staged,
+            Err(why) => {
+                drop(reservation);
+                self.inner.wake_soon();
+                return Err(why);
+            }
+        };
         self.inner.events.parts.undone();
         // The subagents the undone turns started go with them, along with any background shells
         // they started (including after a model switch or MCP restart).
@@ -1736,11 +1817,12 @@ impl Session {
         restore_files: bool,
         confirmed: impl FnOnce(Option<&crate::undo::Staged>) -> Result<(), String>,
     ) -> Result<Vec<std::path::PathBuf>, String> {
-        let (state, _) = self.action_state().map_err(|e| e.to_string())?;
+        let (state, _) = self.action_state_for(true).map_err(|e| e.to_string())?;
         if state.running || !state.asking.is_empty() {
             return Err("Stop the turn before redoing.".into());
         }
         confirmed(self.staged().as_ref())?;
+        let reservation = Reverting::begin(&self.inner, state);
         let left = self.inner.undo.redo(restore_files);
         if left.is_ok()
             && let Some(children) = &self.inner.subagents
@@ -1748,6 +1830,7 @@ impl Session {
             children.bring_back();
         }
         self.inner.tools.context().shells.clear_undone_launches();
+        drop(reservation);
         // News waited while the undo was staged.
         self.inner.wake_soon();
         left
@@ -2010,6 +2093,7 @@ impl Session {
         let (config, capture) = self.inner.summary_client()?;
         let inner = self.inner.clone();
         Ok(crate::compaction::Snapshot::new(&config, self.conversation(), Some(capture), self.redactor())
+            .with_work(inner.active_records())
             .track(Arc::new(move || inner.summary_client()))
             .held(hold))
     }
@@ -2033,6 +2117,11 @@ impl Session {
     pub fn set_context_window(&self, window: Option<u64>) -> u64 {
         let version = {
             let mut state = self.inner.effective_window.lock().unwrap();
+            // A session is bound to one model and destination. A missing
+            // report is not evidence for a smaller, assumed window.
+            if window.is_none() {
+                return state.version;
+            }
             state.value = window;
             state.given = window;
             state.version = state.version.saturating_add(1);
@@ -2053,7 +2142,7 @@ impl Session {
         }
         {
             let mut state = self.inner.effective_window.lock().unwrap();
-            if state.given != window {
+            if window.is_some() && state.given != window {
                 state.given = window;
                 state.value = window;
             }
@@ -2081,6 +2170,25 @@ impl Session {
     /// during the brief gather delay before an automatic wake turn starts).
     pub fn has_pending_news(&self) -> bool {
         self.inner.has_news()
+    }
+
+    /// The last refused wake, only while its reports are still waiting.
+    pub fn waiting_reports(&self) -> Option<(usize, &'static str)> {
+        let mut state = self.inner.state.lock().unwrap();
+        let reason = state.wake_refusal?;
+        let n = self.inner.news_count();
+        if n == 0 {
+            state.wake_refusal = None;
+            return None;
+        }
+        Some((n, reason))
+    }
+
+    /// Reserve the next automatic turn for a goal's first prompt, which
+    /// collects pending reports in the same write as the prompt.
+    pub fn hold_for_goal(&self) -> PendingGoal {
+        self.inner.state.lock().unwrap().pending_goals += 1;
+        PendingGoal(Arc::downgrade(&self.inner))
     }
 
     /// True only when finished background work waits AND an automatic wake turn is actually
@@ -2185,24 +2293,29 @@ impl Session {
         let (mut state, _) = self.action_state().map_err(|e| e.to_string())?;
         // Exhaustively destructure State so any new field forces an explicit carry/wait/drop choice.
         let State {
-            running,              // waited for: checked below
-            cancel: _,            // dropped: no turn is running
-            idle_summary: _,      // waited for: window waits while live.writing()
-            suggestion_cancel: _, // dropped: old session's in-flight suggestion is cancelled below
-            stop_generation: _,   // dropped: fresh stop generation on replacement
-            summary_writer: _,    // as `idle_summary`
-            settling,             // carried: the gateway knows the conversation by its name
-            next: _,              // none: no turn is running or about to
-            queue: _,             // dropped: no turn is running / empty at rest
-            asking,               // waited for: checked below
-            deadlines: _,         // dropped: no call is asking
-            recovered: _,         // dropped: no call is asking
-            answer_timer: _,      // dropped: the old session's timer ends when it closes
-            quiet,                // carried: copied to replacement after redirect_running
-            handing_over: _,      // waited for: window waits while live.writing()
-            handover_cancel: _,   // the same
-            closed: _,            // dropped: old session is marked closed once open succeeds
-            answered: _,          // dropped: no turn is running
+            running,                 // waited for: checked below
+            cancel: _,               // dropped: no turn is running
+            idle_summary: _,         // waited for: window waits while live.writing()
+            suggestion_cancel: _,    // dropped: old session's in-flight suggestion is cancelled below
+            stop_generation: _,      // dropped: fresh stop generation on replacement
+            summary_writer: _,       // as `idle_summary`
+            settling,                // carried: the gateway knows the conversation by its name
+            next: _,                 // none: no turn is running or about to
+            queue: _,                // dropped: no turn is running / empty at rest
+            asking,                  // waited for: checked below
+            deadlines: _,            // dropped: no call is asking
+            recovered: _,            // dropped: no call is asking
+            answer_timer: _,         // dropped: the old session's timer ends when it closes
+            quiet,                   // carried: copied to replacement after redirect_running
+            handing_over: _,         // waited for: window waits while live.writing()
+            handover_cancel: _,      // the same
+            closed: _,               // dropped: old session is marked closed once open succeeds
+            answered: _,             // dropped: no turn is running
+            pending_goals: _,        // the tab transfers the goal to the replacement
+            report_before_switch: _, // recomputed for the destination
+            wake_refusal: _,         // the replacement rechecks its ledger
+            revert_pending: _,
+            reverting: _,         // action_state excludes an undo or redo
             switching: _,         // carried by window's Meter::transfer_to into replacement
             selection_invalid: _, // carried by window's Meter::transfer_to into replacement
         } = &*state;
@@ -2636,7 +2749,14 @@ impl Session {
     /// work it is about, which are not given out again.
     pub fn send_notice(&self, notice: impl Into<Prompt>, tells: Vec<String>) -> String {
         let id = format!("msg_{}", uuid::Uuid::new_v4());
-        self.sent(Submission { own: false, id: id.clone(), prompt: notice.into(), pastes: Vec::new(), tells });
+        self.sent(Submission {
+            own: false,
+            id: id.clone(),
+            prompt: notice.into(),
+            pastes: Vec::new(),
+            after_goal: None,
+            tells,
+        });
         id
     }
 
@@ -2645,7 +2765,7 @@ impl Session {
     pub fn send_after_ends(&self, id: String, prompt: impl Into<Prompt>) -> Option<bool> {
         let own = self.inner.caller == Caller::Parent;
         self.sent_when(
-            Submission { own, id, prompt: prompt.into(), pastes: Vec::new(), tells: Vec::new() },
+            Submission { own, id, prompt: prompt.into(), pastes: Vec::new(), after_goal: None, tells: Vec::new() },
             When::EndsRead,
         )
     }
@@ -2657,13 +2777,21 @@ impl Session {
             id,
             prompt: prompt.into(),
             pastes: Vec::new(),
+            after_goal: None,
             tells: Vec::new(),
         })
     }
 
     /// A handover's first message with a caller's id. Returns false if it was already recorded.
     pub fn send_handover_with_id(&self, id: String, prompt: impl Into<Prompt>) -> bool {
-        self.sent(Submission { own: false, id, prompt: prompt.into(), pastes: Vec::new(), tells: Vec::new() })
+        self.sent(Submission {
+            own: false,
+            id,
+            prompt: prompt.into(),
+            pastes: Vec::new(),
+            after_goal: None,
+            tells: Vec::new(),
+        })
     }
 
     /// `send_with_id` and `send_handover_with_id`: what could not be given to the session comes
@@ -2718,10 +2846,38 @@ impl Session {
                 id,
                 prompt: prompt.into(),
                 pastes,
+                after_goal: None,
                 tells: Vec::new(),
             },
             confirmed,
         )
+    }
+
+    /// The pane still owns the outgoing row. None means the running turn
+    /// ended before the message could join it. Keep it behind the goal.
+    pub fn steer_before_idle(
+        &self,
+        id: String,
+        prompt: Prompt,
+        pastes: Vec<std::ops::Range<usize>>,
+        goal: u64,
+    ) -> Result<Option<bool>, ActionError> {
+        let submission = Submission { own: true, id, prompt, pastes, tells: Vec::new(), after_goal: Some(goal) };
+        self.submit_inner(submission, None, When::Always)
+    }
+
+    /// A final answer has no next inference step. Return its unused steering
+    /// to the pane in queue order, with the goal each press followed.
+    pub fn take_deferred_steering(&self) -> Vec<(String, Option<u64>)> {
+        let mut state = self.inner.state.lock().unwrap();
+        if state.running || !state.asking.is_empty() {
+            return Vec::new();
+        }
+        // Only a deferred batch stays queued at idle. A goal may have
+        // changed while a later press was being saved, so some entries
+        // have no goal. Leaving any behind would put it ahead of the rest
+        // when the pane submits the first one again.
+        state.queue.drain(..).map(|p| (p.id, p.after_goal)).collect()
     }
 
     /// A handover's first message with the pane's checkpoint id, as `try_send_with_id`: the user's
@@ -2743,7 +2899,10 @@ impl Session {
         pastes: Vec<std::ops::Range<usize>>,
         confirmed: Option<&UndoBoundary>,
     ) -> Result<bool, ActionError> {
-        self.submit(Submission { own: false, id, prompt: prompt.into(), pastes, tells: Vec::new() }, confirmed)
+        self.submit(
+            Submission { own: false, id, prompt: prompt.into(), pastes, after_goal: None, tells: Vec::new() },
+            confirmed,
+        )
     }
 
     /// Whether this prompt id was recorded, even if its turn failed or was undone.
@@ -2755,7 +2914,7 @@ impl Session {
         let id = format!("msg_{}", uuid::Uuid::new_v4());
         let mut prompt = prompt.into();
         prompt.text = self.mask_text(&prompt.text);
-        let submission = Submission { id, prompt, own: false, pastes: Vec::new(), tells: Vec::new() };
+        let submission = Submission { id, prompt, own: false, pastes: Vec::new(), after_goal: None, tells: Vec::new() };
         self.submit_inner(submission, None, When::Idle).is_ok_and(Option::unwrap_or_default)
     }
 
@@ -2842,6 +3001,9 @@ impl Session {
             }
             (_, Some(_)) => return Err(ActionError::Changed("The staged undo changed. Review it, then send again.")),
         }
+        if submission.after_goal.is_some() && !state.running {
+            return Ok(None);
+        }
         if submission.own {
             self.inner.calls.stopped.store(false, Ordering::Release);
             self.inner.bash_approvals().held().clear_turn_refusals();
@@ -2850,6 +3012,16 @@ impl Session {
             state.queue.push_back(submission);
             return Ok(Some(true));
         }
+        // A permission card pauses the turn. A new prompt dismisses that card, but
+        // cannot overtake the messages already waiting behind the paused step.
+        let submission = if when == When::Idle && state.pending_goals > 0 {
+            submission
+        } else if let Some(first) = state.queue.pop_front() {
+            state.queue.push_back(submission);
+            first
+        } else {
+            submission
+        };
         let unanswered = !std::mem::take(&mut state.asking).is_empty();
         state.answered = false;
         state.quiet = false;
@@ -2915,6 +3087,9 @@ impl Session {
     fn finish_card(&self, id: &str, policy: Option<&str>, answer: Answer, by: By, on_answer: impl FnOnce()) -> bool {
         let mut by_rule = by == By::Rule;
         let mut state = self.inner.state.lock().unwrap();
+        if state.revert_pending {
+            return false;
+        }
         let Some(at) = state.asking.iter().position(|a| a == id) else { return false };
         if by_rule && state.recovered.contains(id) {
             return false;
@@ -3196,10 +3371,18 @@ impl Session {
     /// behind the turn come back as [`Event::Unsent`]. Work that runs then waits for the user's
     /// next saved message (`Shells::pause_running`); so does all automatic work (`Calls::stopped`).
     pub fn stop(&self) {
+        self.stop_if_queued(None);
+    }
+
+    /// For Stop and send now, the row and the stop must still refer to the same turn.
+    pub fn stop_if_queued(&self, id: Option<&str>) -> bool {
         let shells = &self.inner.tools.context().shells;
-        self.inner.tools.clear_bound_calls();
         let (asking, paused) = {
             let mut state = self.inner.state.lock().unwrap();
+            if id.is_some_and(|id| !state.queue.iter().any(|s| s.id == id)) {
+                return false;
+            }
+            self.inner.tools.clear_bound_calls();
             // Before the turn hears of Stop, and under the lock a new turn or a handover needs.
             let paused = self.inner.config.wake.then(|| shells.pause_running());
             if state.running || state.writes_summary() {
@@ -3244,6 +3427,7 @@ impl Session {
         if let Some(paused) = paused {
             shells.save_paused(&paused);
         }
+        true
     }
 
     pub fn uses_custom_endpoint(&self) -> bool {
@@ -3334,10 +3518,20 @@ impl Session {
 
     /// The window is moving the tab to another model (`pending`): automatic work waits for it.
     pub fn switching(&self, pending: bool) {
+        self.set_switch(pending, false);
+    }
+
+    /// Only reporting is allowed on the old model while waiting for a change on the same endpoint.
+    pub fn switching_on_endpoint(&self) {
+        self.set_switch(true, true);
+    }
+
+    fn set_switch(&self, pending: bool, report: bool) {
         let wake = {
             let mut state = self.inner.state.lock().unwrap();
             state.switching = pending;
-            !state.suspended()
+            state.report_before_switch = report;
+            !state.suspended() || report
         };
         if wake {
             self.inner.wake_soon();
@@ -3386,6 +3580,12 @@ impl Session {
 
     pub fn is_running(&self) -> bool {
         self.inner.state.lock().unwrap().running
+    }
+
+    /// A turn can be over while its unused steering still waits for the pane.
+    /// Check the same boundary as settle and handover under one state lock.
+    pub fn is_at_rest(&self) -> bool {
+        self.inner.at_rest().is_some()
     }
 
     /// Whether events wait for [`Self::drain`]. A turn's end is queued before the session looks at
@@ -3774,6 +3974,13 @@ impl Inner {
     /// busy), seal, and release the writer. The caller then wakes any waiting reopen.
     fn finish_close(&self, was_running: bool, had_asks: bool) {
         panics::point(&self.id, "close");
+        // Keep the file writer until the undo worker has published its boundary.
+        {
+            let mut state = self.state.lock().unwrap();
+            while state.reverting {
+                state = self.turn_done.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+        }
         if self.config.child {
             // A child shares its parent's `shells` ledger: only wait boundedly for its own turn
             // writes, flush its child history, and release its child file writer.
@@ -4042,7 +4249,39 @@ impl Inner {
     /// is let go, also not by itself.
     fn at_rest(&self) -> Option<std::sync::MutexGuard<'_, State>> {
         let state = self.state.lock().unwrap();
-        (!state.running && state.asking.is_empty() && !state.closed).then_some(state)
+        (!state.running
+            && state.queue.is_empty()
+            && !state.revert_pending
+            && !state.reverting
+            && state.asking.is_empty()
+            && !state.closed)
+            .then_some(state)
+    }
+
+    fn active_records(self: &Arc<Self>) -> crate::compaction::records::Active {
+        let inner = self.clone();
+        Arc::new(move || {
+            let mut jobs: Vec<_> = inner
+                .tools
+                .context()
+                .shells
+                .list_for(inner.shell_owner_filter())
+                .into_iter()
+                .filter(|job| job.ended.is_none())
+                .map(|job| (job.id, job.title))
+                .collect();
+            if let Some(children) = &inner.subagents {
+                use crate::subagents::ChildState;
+                jobs.extend(
+                    children
+                        .list()
+                        .into_iter()
+                        .filter(|c| matches!(c.state, ChildState::Waiting | ChildState::Asking | ChildState::Running))
+                        .map(|c| (c.id, c.title)),
+                );
+            }
+            jobs
+        })
     }
 
     fn shell_owner_filter(&self) -> Option<&str> {
@@ -4051,22 +4290,30 @@ impl Inner {
 
     /// Background work that ended and the conversation does not tell the model of.
     fn has_news(&self) -> bool {
-        let current = self.store.delivery();
-        let scan = current.get().unwrap();
-        // Compaction can install a notice during the gather delay. The next
-        // inference already has it, but still needs to start if allowed.
-        scan.last_notice
-            || !self.tools.context().shells.pending_for(scan, Delivery::Automatic, self.shell_owner_filter()).is_empty()
+        self.news_count() != 0
     }
 
-    /// Whether background work that ended may go to the model now without the user.
+    fn news_count(&self) -> usize {
+        let current = self.store.delivery();
+        let scan = current.get().unwrap();
+        scan.last_reports
+            + self.tools.context().shells.pending_for(scan, Delivery::Automatic, self.shell_owner_filter()).len()
+    }
+
+    fn wake_admission(&self, state: &State) -> Result<(), &'static str> {
+        if !self.config.wake || state.quiet {
+            return Err("Waiting for your next message");
+        }
+        // A pending model change also suspends the goal. Keep same-endpoint
+        // reporting available on the old model in that case.
+        if state.pending_goals > 0 && !state.switching {
+            return Err("Waiting for the goal");
+        }
+        self.admit(state, true)
+    }
+
     fn may_wake(&self, state: &State) -> bool {
-        self.config.wake
-            && !state.quiet
-            && !state.handing_over
-            && !state.closed
-            && self.has_news()
-            && self.may_continue(state)
+        self.wake_admission(state).is_ok() && self.has_news()
     }
 
     /// Whether the program may start automatic work now: a goal's round, a review or a wake.
@@ -4104,9 +4351,14 @@ impl Inner {
     fn wake_now(&self) -> Option<CancellationToken> {
         // Not at rest: the running turn takes the news, or the one after the answer does.
         // A staged undo waits for the user: a turn would make it final.
-        let mut state = self.at_rest()?;
+        let mut state = self.state.lock().unwrap();
+        if state.closed || !self.has_news() {
+            return None;
+        }
         panics::point(&self.id, "wake");
-        if !self.may_wake(&state) || self.undo.staged().is_some() {
+        let admission = if state.running { Err("Waiting for this turn") } else { self.wake_admission(&state) };
+        state.wake_refusal = admission.err();
+        if state.wake_refusal.is_some() {
             drop(state);
             self.events.wake();
             return None;
@@ -4309,6 +4561,7 @@ impl Inner {
                 let mut unsent: Vec<_> = self.events.steering.lock().unwrap().drain(..).collect();
                 if !unsent.is_empty()
                     || cancel.is_cancelled()
+                    || state.revert_pending
                     || end.gives_back()
                     || state.selection_invalid
                     || self.store.has_unsaved_results()
@@ -4318,7 +4571,10 @@ impl Inner {
                 if !unsent.is_empty() {
                     self.events.queue(Event::Unsent(unsent));
                 }
-                let next = match state.queue.pop_front() {
+                // The goal owns the first new turn. Only an earlier press
+                // may take its own turn ahead of it.
+                let defer = state.pending_goals > 0 && state.queue.front().is_some_and(|s| s.after_goal.is_some());
+                let next = match if defer { None } else { state.queue.pop_front() } {
                     Some(text) if !cancel.is_cancelled() => {
                         state.quiet = false;
                         state.next = Some(event::Unsent { id: text.id.clone(), text: text.prompt.text.clone() });
@@ -4402,6 +4658,7 @@ impl Inner {
             ));
         let inference = match (&self.config.compaction, &self.file) {
             (Some(policy), Some(file)) => Step::Inference(Arc::new(crate::compaction::Running {
+                active: self.active_records(),
                 runner,
                 verified: verified.clone(),
                 current: {
@@ -4464,7 +4721,7 @@ impl Inner {
             }
             let keys = session.redactor();
             let state = &mut *state.lock().unwrap();
-            if state.selection_invalid {
+            if state.selection_invalid || state.revert_pending {
                 return Vec::new();
             }
             // A queued handover must pass through enter's destination check.
@@ -4689,6 +4946,46 @@ mod tests {
             assert!(Instant::now() < until, "the turn did not end");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn a_failed_stage_wakes_the_job_that_finished_during_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let reply = || fake::anthropic_turn(&["Done."], &[], Tokens::default());
+        let model = FakeModel::start(vec![reply(), reply()]);
+        let mut config = config_in(dir.path(), &model);
+        config.wake = true;
+        config.gather_delay = Some(Duration::from_millis(10));
+        let s = Arc::new(Session::open_file("s", config, &dir.path().join("s.jsonl"), Arc::new(|| ())).unwrap());
+        let id = s.send("Start");
+        assert_eq!(turn_end(&s), End::Done);
+        let undo = &s.inner.undo;
+        std::fs::create_dir_all(crate::undo::Undo::dir(undo).join("staged.json")).unwrap();
+        let edits = undo.edits.lock().unwrap();
+        let worker = s.clone();
+        let stage = std::thread::spawn(move || worker.stage_undo(&id, false));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let wait = |what: &str, until: &dyn Fn() -> bool| {
+            while !until() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait("worker reserved", &|| s.inner.state.lock().unwrap().reverting);
+        s.inner.tools.context().shells.add_call(
+            "",
+            ("w".into(), "result".into(), serde_json::json!({"job":"during-undo"})),
+            0,
+            CancellationToken::new(),
+            |_| async { ("REPORT_during_undo".into(), false) },
+        );
+        wait("report refused", &|| s.waiting_reports().is_some());
+        drop(edits);
+        assert!(stage.join().unwrap().is_err());
+        wait("wake after failure", &|| model.model_requests().len() == 2);
+        assert_eq!(turn_end(&s), End::Done);
+        assert!(model.model_requests()[1].json().to_string().contains("REPORT_during_undo"));
+        assert!(!s.has_pending_news());
     }
 
     /// Every end of a turn says whether everything the turn streamed is in the stored conversation:

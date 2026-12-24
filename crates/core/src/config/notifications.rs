@@ -26,13 +26,20 @@ impl Attention {
 pub struct Notifications {
     pub attention: Attention,
     pub usage_warnings: bool,
+    pub native_preview: bool,
     pub tray_icon: bool,
     pub close_to_tray: bool,
 }
 
 impl Default for Notifications {
     fn default() -> Self {
-        Self { attention: Attention::default(), usage_warnings: true, tray_icon: false, close_to_tray: false }
+        Self {
+            attention: Attention::default(),
+            usage_warnings: true,
+            native_preview: true,
+            tray_icon: false,
+            close_to_tray: false,
+        }
     }
 }
 
@@ -44,6 +51,7 @@ impl Notifications {
                 .iter()
                 .find(|(_, id, _)| Some(*id) == value["attention"].as_str())
                 .map_or(flags.attention, |(mode, _, _)| *mode),
+            native_preview: value["nativePreview"].as_bool().unwrap_or(flags.native_preview),
             usage_warnings: value["usageWarnings"].as_bool().unwrap_or(flags.usage_warnings),
             tray_icon: value["trayIcon"].as_bool().unwrap_or(flags.tray_icon),
             close_to_tray: value["closeToTray"].as_bool().unwrap_or(flags.close_to_tray),
@@ -53,6 +61,7 @@ impl Notifications {
     pub(super) fn json(&self) -> serde_json::Value {
         serde_json::json!({
             "attention": Attention::OPTIONS[self.attention.index()].1,
+            "nativePreview":self.native_preview,
             "usageWarnings": self.usage_warnings,
             "trayIcon": self.tray_icon,
             "closeToTray": self.close_to_tray,
@@ -199,7 +208,13 @@ mod tests {
     fn defaults_and_every_attention_choice_round_trip() {
         assert_eq!(Notifications::read(&serde_json::Value::Null), Notifications::default());
         for (attention, _, _) in Attention::OPTIONS {
-            let settings = Notifications { attention, usage_warnings: false, tray_icon: true, close_to_tray: true };
+            let settings = Notifications {
+                attention,
+                native_preview: false,
+                usage_warnings: false,
+                tray_icon: true,
+                close_to_tray: true,
+            };
             assert_eq!(Notifications::read(&settings.json()), settings);
         }
     }

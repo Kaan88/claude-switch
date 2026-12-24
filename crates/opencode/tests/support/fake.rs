@@ -11,7 +11,27 @@ fn main() {
         let mut out = fs::OpenOptions::new().create(true).append(true).open(log).unwrap();
         writeln!(out, "{}", args.join(" ")).unwrap();
     }
+    let here = env::current_exe().unwrap().parent().unwrap().to_owned();
     match args.as_slice() {
+        ["run", "--model", model, rest @ ..] if rest.contains(&"--standalone") => {
+            let mut input = String::new();
+            std::io::stdin().read_to_string(&mut input).unwrap();
+            println!(r#"{{"type":"text","sessionID":"ses_run","part":{{"type":"text","text":"ses_keep"}}}}"#);
+            use std::io::Write;
+            std::io::stdout().flush().unwrap();
+            fs::write(here.join("started"), "").unwrap();
+            match *model {
+                "p/error" => process::exit(1),
+                "p/cancel" | "p/timeout" => thread::sleep(Duration::from_secs(12)),
+                _ => {}
+            }
+        }
+        ["session", "delete", id] => fs::write(here.join(id), "").unwrap(),
+        ["api", "GET", query] if query.starts_with("/api/session?") => {
+            let page = if query.contains("cursor=a%2Bb") { "second" } else { "first" };
+            println!("{}", fs::read_to_string(here.join(page)).unwrap());
+        }
+
         ["--version"] => println!("  2.0.5  "),
         ["service", "status"] if mode == "down" => println!("OpenCode service is not running"),
         ["service", "status"] => println!("http://127.0.0.1:12345"),

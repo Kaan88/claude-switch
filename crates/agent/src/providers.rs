@@ -409,6 +409,49 @@ fn snowflake_host(account: &str) -> String {
     if host.ends_with(HOST) { format!("https://{host}") } else { format!("https://{host}{HOST}") }
 }
 
+/// Resolve a model's current window without copying catalogue or inherited
+/// values into settings. During initial setup there may be no saved settings.
+pub fn model_window(
+    settings: Option<&claude_switch_core::config::NativeAgent>,
+    endpoint: &claude_switch_core::config::Endpoint,
+    model: &str,
+) -> Option<u64> {
+    let catalogue = match (&endpoint.provider, endpoint.format) {
+        (Some(p), _) => &p.id,
+        (None, claude_switch_core::config::NativeFormat::Anthropic) => "anthropic",
+        _ => "openai",
+    };
+    let base = if catalogue == "openrouter" {
+        oi_kit_provider_types::canonical::strip_openrouter_variant(model)
+    } else {
+        None
+    };
+    endpoint.resolve_window(model, settings, base, |name| models::window(find(catalogue)?, name))
+}
+
+/// A resumed child can still use an unlisted model. The parent model uses
+/// the live session window, including any refusal received during this turn.
+pub fn other_model_windows(
+    settings: Option<&claude_switch_core::config::NativeAgent>,
+    endpoint: &claude_switch_core::config::Endpoint,
+    model: &str,
+) -> std::collections::HashMap<String, u64> {
+    let identity = endpoint.window_identity();
+    let unlisted = settings
+        .into_iter()
+        .flat_map(|cfg| &cfg.unlisted_windows)
+        .filter(|w| w.endpoint_identity == identity)
+        .map(|w| &w.model);
+    endpoint
+        .models
+        .iter()
+        .map(|m| &m.id)
+        .chain(unlisted)
+        .filter(|id| *id != model)
+        .filter_map(|id| Some((id.clone(), model_window(settings, endpoint, id)?)))
+        .collect()
+}
+
 /// What Settings keeps of a model the user named: what the provider's definition or oi-kit's
 /// catalogue knows of it.
 pub fn listed(id: &str, model: &str) -> crate::probe::Listed {

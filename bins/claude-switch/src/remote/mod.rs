@@ -16,6 +16,10 @@ mod auth;
 mod events;
 mod http;
 mod render;
+
+pub(crate) fn plain_markdown(text: &str) -> String {
+    render::plain(&render::markdown(text))
+}
 mod snapshot;
 #[cfg(test)]
 mod tests;

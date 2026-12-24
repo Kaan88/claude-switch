@@ -85,4 +85,4 @@ Decided 2026-12-02: an asset of the newest release.
 
 Rejected: a tag per version (a list needs the API, rate-limited without credentials), a
 file committed to a branch (the check would need write access to the code), a fixed release of
-its own (then not beside `hub.txt`).
+its own (then not beside the update manifest).

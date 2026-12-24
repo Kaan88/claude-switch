@@ -247,6 +247,11 @@ fn encode_page(
 }
 
 impl Parent {
+    #[cfg(test)]
+    pub(crate) fn tool_text(&self) -> Vec<String> {
+        self.items().into_iter().filter(|row| row.label == "Tool").map(|row| row.text).collect()
+    }
+
     fn items(&self) -> Vec<Item> {
         let Some(session) = self.session.upgrade() else { return Vec::new() };
         let staged = session.staged_message_id();
@@ -272,10 +277,14 @@ impl Parent {
                 ShownKind::Error(text) => error(text),
                 ShownKind::Compacted(text) => ("Compacted", text.clone()),
                 ShownKind::Background(text) => ("Background", text.clone()),
-                ShownKind::Tool { name, input, result, .. } => {
+                ShownKind::Tool { name, input, result, exit_code, .. } => {
                     let mut text = format!("{name}\n{}", serde_json::to_string_pretty(input).unwrap_or_default());
                     if let Some((output, failed)) = result {
-                        text.push_str(if *failed { "\n\nError\n" } else { "\n\nResult\n" });
+                        if let Some(code) = exit_code {
+                            text.push_str(&format!("\n\nExit code {code}\n"));
+                        } else {
+                            text.push_str(if *failed { "\n\nError\n" } else { "\n\nResult\n" });
+                        }
                         text.push_str(output);
                     }
                     ("Tool", text)

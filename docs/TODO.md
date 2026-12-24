@@ -44,27 +44,6 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
 
 ### Bugs
 
-- **A native tab looks frozen while a model or effort change waits** (owner, 2026-12-23: "you froze again"; found in m5, still in
-  m7). To see it: pick another effort while subagents run. Until all of them end, finished background work does not wake the
-  chat, and the "Model switch waiting" bar is hidden while a background MCP or worker call runs. Way out: pick the ticked effort
-  level again. Cause: `State::suspended` (`crates/agent/src/session.rs`) blocks every wake while `switching` is set;
-  `waiting_for_children` (`native_chat.rs`) leaves the bar out when `has_running_calls`. To do: always show the bar while a change
-  waits; let finished work wake the chat when the endpoint stays the same; say why a wake was refused. Branch `fix/silent-wake`
-  is empty.
-
-- **A command that ran and returned a code other than 0 is shown as failed** (native tabs; owner, 2026-12-24). Show a neutral
-  "Exit code N" instead, and keep "Failed" for a command that could not run. #216 went another way and was closed.
-
-- **Findings of the later reviews of the native composer (#203) and Undo (#202)** that are not fixed yet. Check each against the
-  code first; the change that holds messages in one line (#207) may have ended some:
-  - A very long chat cannot be shortened: the limit of 24 requests in `compaction/evidence.rs` also counts the first request of
-    each part, so above about 1.4 MB of text every try fails.
-  - An "Unsent draft" is lost when the tab is rebuilt with an empty box, for example by a change of model
-    (`native_chat_tab.rs`, `restore_ui_state`).
-  - A correct context window is lowered by 20% and saved when the endpoint refuses a request without naming its limit
-    (`compaction/overflow.rs`).
-  - Undo: five points, no blocker. The reports are on the owner's PC (`notes/review-fable-composer.md`, `review-fable-undo.md`).
-
 - **An automatic handover never lands in a chat that keeps being woken** (built in #215, which needs one more round and main
   taken in; put off by the owner, who no longer uses Claude tabs, until native tabs are satisfactory) (owner, 2026-12-20: "handover failed on this chat
   overnight. context is at 774k"). To see it: a Claude tab past its handover point whose background jobs report every few
@@ -82,10 +61,6 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
 - **The scrollbar of the model picker cannot be dragged** (owner, 2026-12-22). It is the toolkit's: its menu draws one and takes no
   press on it. The toolkit branch `menu-scrollbar` is unfinished. The wheel's direction is fixed (#206).
 
-- **Opening a subagent leaves a parent's Undo card armed** (native tabs). To see it: press Undo at a prompt, then open a subagent
-  in the Agents panel. The card stays up, and its keys still undo the parent's messages and files. `view/opencode/mod.rs:2790`
-  gives the panel its press before line 2802 would close the card.
-
 - **Claude's question card stalls on an answer of your own** on one page of a form when only the screen shows the question
   (Claude Code 2.1.340 and later; `view/chat/question/screens.rs:1158`, `question.rs:1708`; the recorded screen
   `ask340_form_page2.ansi` shows it).
@@ -96,25 +71,6 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
 - **"Open a copy, then delete the original…" does not check that the copy is complete.** Read in the code: `delete.rs`,
   `copy_written`, looks only for the copy's id and the original's last message, so an original whose copy lacks earlier messages,
   or its subagent and tool output files, goes to the Recycle Bin. Fixed on `fix/accounts-just-work` (30e8c383), not merged.
-- **A long subagent title leaves only Reject on its permission card** (native and OpenCode tabs). To see it: a subagent with a
-  title wider than the card, or a narrow window, asks for permission. `view/opencode/asks/draw.rs`, `draw_subagent_badge`: the
-  badge counts as read only when the whole title fits on one line. Wrap the title, or count the shortened badge as seen.
-
-- **Every handover and search leaves a chat behind in OpenCode** (owner, 2026-12-22: "why does it leave clutter?"). To see it:
-  let OpenCode write a handover, then count the sessions named "Claude Switch handover" in its database; `opencode session list`
-  does not show them. On the owner's PC there were 1,543, 235 of them from one day, since each part of a long summary is a run
-  of its own. Cause: `bins/claude-switch/src/compact_runner.rs` (`make_metered`, `search_request`) runs OpenCode with
-  `--archived`, which only hides the session, and nothing deletes it. OpenCode 2.6.7 has no option to save nothing. To do:
-  - Delete the session once its answer is read, and also after a failure, a timeout or a cancel.
-  - Clear out what a crash left behind: only sessions Switch made itself (its title and its `cs-` agent), older than a day.
-
-- **A native tab's compaction summary loses IDs, branches and commits** (found 2026-12-22 in the owner's coordinator chat). To
-  see it: let a long native chat with background jobs, worktrees and subagents compact, then read the summary. After six
-  compactions that chat's summary said "IDs, worktrees, branches, and commit hashes are unknown", though the chat had them.
-  Probable cause, not proven: `crates/core/src/compact.rs` gives an outside writer only answers and fixed tool categories
-  (`Work::consented`), and asks for about 700 characters a section. To do: have Switch add these facts itself, from its own
-  records and after the writer's text: running background commands and subagents with their IDs, and the worktrees, branches
-  and commits last used. Redact them as the rest is, and keep what an outside writer is sent unchanged.
 
 - **The `/subagents` limit is lost when a chat is closed** (native tabs; owner, 2026-12-24). To see it: set `/subagents 10`,
   close the chat and open it again: the limit is 4. Cause: only the command calls `set_subagent_limit` (`native_chat.rs`), and
@@ -199,16 +155,6 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
   tabs, OpenCode tabs or native tabs is hard to tell, and Settings › Native agent grows long (endpoints and all providers,
   search, rules, MCP servers, instructions, skills, waits).
 
-- **A native tab's notification says nothing useful** (owner, 2026-12-22: "notification description seems irrelevant with native
-  tabs"). It shows the chat's name and always "Waiting for you" (`bins/claude-switch/src/attention.rs`, `attention_tick`),
-  whether the agent asks for permission, asks a question, failed or simply finished. The name can be stale too: the owner's
-  chat still had the name of its first task hours later. To do:
-  - Say what happened, from the tab's own status (`opencode_chat/types.rs`, `Status`): the question, the command or tool that
-    needs approval, the error, or the first words of the final answer. Without markdown, cut to one or two lines.
-  - While background commands or subagents of the chat still run, say so ("Answered, 3 agents still running").
-  - Keep keys masked as the tab does. Offer a setting that hides the text, since Windows can show it on the lock screen.
-  - Name a chat again when its subject has clearly changed, but never one the user named.
-
 - **Steer a native tab without cutting off its work** (owner, 2026-12-23: "if possible, non distruptive steering support").
   A message sent during a turn already reaches the model between two steps. While a long tool runs it waits for that tool,
   and the only way past it, "Stop and send now", ends the tool: the owner's question cut off a trial of several minutes, whose
@@ -233,9 +179,6 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
 
 - **Redesigns asked for by the owner** (2026-12-22), mockups first, none started: New session as the one way in for every kind of
   session; Review handover; plain terminal tabs apart from sessions, with a choice of shell.
-- **Ctrl+K and Ctrl+N do nothing in a chat tab** (owner, 2026-12-22), though the main menu shows Ctrl+K there. The tab takes the
-  keys first (`app.rs`, `termkeys::shortcut`). In a real terminal Ctrl+K stays the program's.
-
 ### Claude Code 2.1.332 to 2.1.353
 
 Points are built on `feat/claude-code-catchup`; it needs three recordings of real screens, main, a review and a full run.
@@ -265,6 +208,8 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
 ### Native tabs
 
 "Do all items related to native tabs now" (owner, 2026-12-20). Milestones M1 to M5 are merged. What is left:
+
+- **A native chat's automatic title can grow stale.** Rename it when its subject clearly changes. Leave a title the user gave it alone.
 
 - **Permissions** ("too many prompts", owner). Stages 1 to 3 are merged (#187, #188).
   - Still to be confirmed by the owner: that stage 3 ended his two complaints of 2026-12-22, several questions for one long
@@ -338,6 +283,46 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
   worktree markers, handover notes, active sessions and cancellation after the bin check. Linux Trash names
   are claimed without replacement. Tests use temporary projects and a test bin. Nobody tried this revision
   in a running Windows window or with the system Recycle Bin.
+
+- Context windows keep overrides, endpoint reports and cleared bounds separately. Settings, chats and
+  subagents look up catalogue and base values when needed. Tests cover both kinds of names through
+  edits, removal, refresh and restart, concurrent edits, shared destinations and unverified addresses.
+  Cleared sizes stay out of the older settings field. Tests simulate an older writer and cover
+  clearing an old report and correcting a mistyped bound. No older app was run against the file.
+  Live provider accounts and a running Windows window were not exercised.
+- Summary records require evidence that git worktree add succeeded. Tested single commands, sequences, alternatives and pipes with both shell parsers. No live Windows shell session was used.
+- ChatGPT handovers keep the first send through account loading. Local tests cover delivery, failure, closing and folder modes. No live two-window sign-in was tried.
+- Native window settings, chats and subagents keep known sizes through incomplete reads. A repeated summary stop saves the answer and closes unused calls. Tested with local endpoints, restarts and a turn at 305,000 tokens. The original settings edits and live Windows behaviour are unverified.
+
+- Native tab review of #218. Covered concurrent ChatGPT reads, damaged credentials, long browser addresses
+  and failed launches with test credentials. No live browser or account check.
+- Covered goal order at the final answer, visible controls with pending reports, writes from kept turns,
+  failed Undo wakeups and the wait for Undo and Redo workers. No running Windows window check.
+- Git summary tests cover Bash and PowerShell commands, separators and misleading branch markers.
+
+- Task lists the endpoint's models once each and names the current default. Tested across a model switch with a child
+  that names the current model, including its window and effort.
+
+- Native path tests cover a long temp directory and allowed folders behind links. The write tests now use normal folder
+  approval. Redirected links remain refused.
+- Native composer tests cover long summaries, permission-card order, preserved drafts and supported window limits.
+  Review failures explain why. Goals have a deadline and completed goals stay cleared. Stop sends the MCP cancellation.
+  Send now checks that the message is still queued. A held slash command returns to the box.
+- MCP and Undo tests wait for the background marker and completed turn respectively. The original intermittent failures
+  were not reproduced locally.
+- A waiting goal leaves steering available and takes pending reports on its first turn. Tested with two workers and idle submissions. No Windows window check.
+- ChatGPT sign-in distinguishes reauthorization from a different account. The user still needs to try two accounts
+  and workspaces in a running app. The refusal reported after signing out remains unexplained.
+- Ctrl+K opens the palette and Ctrl+N opens New session in chat. With terminal focus the palette shortcut is Ctrl+Shift+K.
+- Native notifications show what needs attention and how much work still runs. You can hide the text in Settings.
+- Native summaries keep running work IDs and recent Git details.
+- Switch removes the private OpenCode sessions it creates for handovers and search.
+- A long subagent title wraps on permission cards. Allow becomes available after the whole scope has been visible.
+- Opening a subagent closes the parent’s Undo card.
+- Undo and Redo run in the background. They count files left alone separately and check saved copies before restoring them.
+- Native tabs show a command’s nonzero exit code without marking the command as failed.
+- A pending model change stays visible with Cancel. On the same endpoint, the current model can hear about completed work while other subagents are still running.
+- These checks use automated tests. Nobody has tried the changes in a running window on Windows.
 
 - **The m7 branch** (`integrate/m7`, 2026-12-24): #205, #207 and #209 fitted together. Up in an empty box of a native tab recalls the
   last message and no longer enters a waiting permission card. When a turn fails, a message that waited for a goal or a picture

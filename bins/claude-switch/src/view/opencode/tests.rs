@@ -4218,7 +4218,10 @@ fn agents_panel_transfers_navigation_to_child_and_back_to_root() {
         let conv = pane.layout.conv;
         click(&mut pane, conv, now);
         let child = pane.panel.child_rect().unwrap();
+        pane.revert.open("m1".into(), "Turn".into(), false, now);
+        assert!(pane.revert.is_open());
         click(&mut pane, child, now);
+        assert!(!pane.revert.is_open(), "a child must not inherit the parent's Undo keys");
         assert_eq!(port.take_commands(), vec![Command::ViewChild(Some("ses_child".into()))]);
         let switch = |pane: &mut OpenCodePane, viewing: Option<String>| {
             let mut status = st.clone();
@@ -4678,4 +4681,45 @@ fn a_chat_read_afresh_drops_its_unread_line() {
     ChatPane::drain(&mut pane, Instant::now());
     draw_frame(&mut pane, &dark_pal(), 900.0, 600.0, 1.0, Instant::now());
     assert_eq!(pane.ui.unread_label(), None);
+}
+
+#[test]
+fn kept_files_do_not_count_as_restored() {
+    use crate::opencode_chat::types::{RevertFile, RevertInfo};
+    let mut st = ready_status();
+    st.revert = Some(RevertInfo {
+        message_id: "p".into(),
+        part_id: None,
+        snapshot: None,
+        hidden_messages: 1,
+        files: vec![RevertFile { file: "kept".into(), status: "kept".into(), additions: 0, deletions: 0 }],
+    });
+    let bar = super::composer::state_infobar(&st, true).unwrap();
+    assert!(bar.message().contains("1 file left as it is"), "{}", bar.message());
+    assert!(!bar.message().contains("restored"));
+}
+
+#[test]
+fn waiting_reports_leave_limit_and_goal_actions_available() {
+    let mut st = ready_status();
+    st.native_reports = Some((2, "Waiting for your next message"));
+    st.native_goal = Some(crate::native_chat::goal::Line {
+        title: "Goal".into(),
+        detail: "Check work".into(),
+        active: false,
+        checking: false,
+        exhausted: false,
+    });
+    let check = |st: &Status, expected: &[&str]| {
+        let bar = super::composer::state_infobar(st, true).unwrap();
+        assert_eq!(bar.actions().iter().map(|a| a.label.as_str()).collect::<Vec<_>>(), expected);
+    };
+    check(&st, &["Resume", "Edit goal…", "Clear goal"]);
+    st.native_limit = Some(crate::native_chat::limit::Line { time: Some("12:00".into()), armed: false });
+    check(&st, &["Continue at 12:00", "Try again"]);
+    st.native_limit.as_mut().unwrap().armed = true;
+    check(&st, &["Cancel"]);
+    st.native_limit = None;
+    st.native_goal = None;
+    assert!(super::composer::state_infobar(&st, true).unwrap().message().contains("2 reports waiting"));
 }

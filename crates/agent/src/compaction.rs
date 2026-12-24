@@ -7,6 +7,7 @@ mod ledger;
 mod meter;
 pub(crate) mod overflow;
 mod preparation;
+pub(crate) mod records;
 use crate::redact::Redactor;
 mod request;
 mod running;

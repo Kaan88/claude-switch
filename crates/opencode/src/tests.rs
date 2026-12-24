@@ -114,7 +114,8 @@ fn timeout_and_cancel_kill_children_instead_of_leaving_them_running() {
             false,
             || false,
             budget,
-            || { if ready.is_file() || started.elapsed() >= TIME { started + budget } else { started } }
+            || { if ready.is_file() || started.elapsed() >= TIME { started + budget } else { started } },
+            |_| {}
         )
         .unwrap_err(),
         "OpenCode timed out."

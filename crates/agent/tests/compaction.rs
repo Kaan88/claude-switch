@@ -2347,3 +2347,250 @@ fn a_summary_refused_for_good_is_sent_once() {
     assert!(matches!(events.last(), Some(Event::Idle(End::Failed { .. }))), "{events:?}");
     assert_eq!(model.model_requests().len(), 2, "{events:?}");
 }
+
+#[test]
+fn each_initial_excerpt_has_a_request_before_recovery_attempts() {
+    let dir = Dir::new("long-archive");
+    seed_archive(&dir.0.join("archive.jsonl"), &dir.0, 110_000);
+    let model = FakeModel::start((0..64).map(|_| summary_reply("one finding")).collect());
+    let written = write_reopened(&dir, &model, 32_000).unwrap();
+    assert!(written.text.contains("one finding"));
+    assert!(model.model_requests().len() > 24);
+}
+
+#[test]
+fn switch_adds_local_git_records_after_the_outside_writer_returns() {
+    let dir = Dir::new("local-facts");
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").current_dir(&dir.0).args(args).output().unwrap();
+        assert!(out.status.success(), "{:?}", out.stderr);
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-b", "topic/private-record"]);
+    git(&["-c", "user.name=Local", "-c", "user.email=local@example.com", "commit", "--allow-empty", "-m", "initial"]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("git", "Bash", serde_json::json!({"command":"git worktree list --porcelain"}))],
+            Tokens { input: 210_000, ..Default::default() },
+        ),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let hash = commit.clone();
+    let policy = Policy::new(
+        HardPoint::Tokens(16_000),
+        Arc::new(move |data, _, _| {
+            data.make("", 60_000, |input| {
+                assert!(!input.contains(&hash) && !input.contains("topic/private-record"));
+                Ok(r#"{"goal":"outside-checkpoint"}"#.into())
+            })
+        }),
+    );
+    let (s, rx) = long(&model, &dir, policy);
+    s.send("Inspect the repository");
+    while !s.is_asking() {
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+    s.answer("git", Answer::Once);
+    assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
+    let history = s.conversation();
+    let text = history.messages().iter().find(|m| m.is_compaction_summary()).unwrap().as_concat_text();
+    assert!(
+        text.contains("outside-checkpoint")
+            && text.contains("topic/private-record")
+            && text.contains(&commit)
+            && text.contains("Worktree"),
+        "{text}"
+    );
+}
+
+#[test]
+fn switch_adds_local_running_ids_without_sending_them_to_the_writer() {
+    let dir = Dir::new("running-facts");
+    let ask = || {
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("b", "Bash", serde_json::json!({"command":"echo test"}))],
+            Tokens::default(),
+        )
+    };
+    let wait = if cfg!(windows) { "Start-Sleep -Seconds 60" } else { "sleep 60" };
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call(
+                "bg",
+                "Bash",
+                serde_json::json!({"command":wait,"description":"Local sleeper","run_in_background":true}),
+            )],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call(
+                "task",
+                "Task",
+                serde_json::json!({"description":"Local reviewer","prompt":"check","run_in_background":true}),
+            )],
+            Tokens::default(),
+        ),
+        ask(),
+        ask(),
+        fake::anthropic_turn(&["waiting"], &[], Tokens::default()),
+    ]);
+    let policy = Policy::new(
+        HardPoint::Tokens(400_000),
+        Arc::new(|data, _, _| {
+            data.make("", 60_000, |request| {
+                assert!(
+                    !request.contains("Local sleeper")
+                        && !request.contains("Local reviewer")
+                        && !request.contains("bash_1")
+                );
+                Ok(r#"{"goal":"public summary"}"#.into())
+            })
+        }),
+    );
+    let (s, rx) = long(&model, &dir, policy.clone());
+    s.send("Inspect");
+    let wait_for = |check: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !check() {
+            assert!(Instant::now() < deadline);
+            let _ = rx.recv_timeout(Duration::from_millis(50));
+        }
+    };
+    wait_for(&|| s.is_asking());
+    s.answer("bg", Answer::Once);
+    wait_for(&|| s.is_asking() && s.children().iter().any(|c| !c.asks.is_empty()));
+    s.answer("b", Answer::Reject);
+    wait_for(&|| !s.is_running() && !s.is_asking());
+    let id = s.children()[0].id.clone();
+    let shell = s.shells()[0].id.clone();
+    let file = dir.0.join("long.jsonl");
+    let data = claude_switch_core::compact::Handover::read(
+        claude_switch_core::sessions::read_transcript(&file).unwrap(),
+        "native".into(),
+    )
+    .unwrap()
+    .native(true);
+    let snapshot = s.summary_snapshot().unwrap();
+    let owner = snapshot.owner().clone();
+    let summary = policy.write(data, snapshot, Ok(&owner), &|| false).unwrap();
+    s.stop();
+    s.end_shells();
+    assert!(summary.text.contains(&id) && summary.text.contains(&shell), "{}", summary.text);
+}
+
+#[test]
+fn clearing_a_million_token_window_during_a_step_keeps_the_running_point() {
+    let dir = Dir::new("clear-running");
+    let (release, gate) = mpsc::channel();
+    let model = FakeModel::start(vec![
+        fake::Reply::Gate(gate, Box::new(step(1, 305_000))),
+        fake::anthropic_turn(&["Continued"], &[], Tokens::default()),
+    ]);
+    let n = Arc::new(AtomicUsize::new(0));
+    let (s, rx) = long(&model, &dir, counted(n.clone()));
+    s.set_context_window(Some(1_000_000));
+    s.send("work");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while model.model_requests().is_empty() {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    s.set_context_window(None);
+    release.send(()).unwrap();
+    assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
+    assert_eq!(n.load(Ordering::Relaxed), 0);
+    assert!(s.conversation().last().unwrap().as_concat_text().contains("Continued"));
+    assert!(s.follow_context_window(None));
+    assert_eq!(s.effective_window(), Some(1_000_000));
+}
+
+#[test]
+fn a_missing_window_does_not_erase_a_subagents_last_window() {
+    let dir = Dir::new("keep-child-window");
+    let model = FakeModel::start(vec![]);
+    let (s, _) = unknown_window(&dir, &model);
+    s.set_subagent_windows(Some(1_000_000), [("known".into(), 240_000)].into());
+    s.set_subagent_windows(None, Default::default());
+    assert_eq!(s.subagent_window("known"), Some(240_000));
+    assert_eq!(s.subagent_window("unknown"), None);
+}
+
+#[test]
+fn repeated_summaries_save_the_last_answer_and_close_every_call() {
+    use claude_switch_agent::fake::Call;
+    use serde_json::json;
+    let dir = Dir::new("summary-stop");
+    let last = fake::anthropic_turn(
+        &["Last answer."],
+        &[
+            Call("blocked1", "Write", json!({"file_path":"never","content":"no"})),
+            Call("blocked2", "Glob", json!({"pattern":"*"})),
+        ],
+        Tokens { input: 17_000, ..Default::default() },
+    );
+    let model = FakeModel::start(vec![
+        step(1, 17_000),
+        step(2, 17_000),
+        last,
+        fake::anthropic_turn(&["Back."], &[], Tokens::default()),
+    ]);
+    let policy = || Policy::new(HardPoint::Tokens(16_000), Arc::new(|_, _, _| Ok("checkpoint".into())));
+    let (s, rx) = long(&model, &dir, policy());
+    s.send("work");
+    let events = idle(&s, &rx);
+    assert!(matches!(events.last(), Some(Event::Idle(End::Failed { .. }))), "{events:?}");
+    assert_eq!(model.model_requests().len(), 3);
+    assert!(!dir.0.join("never").exists());
+    let check = |s: &Session| {
+        assert!(s.conversation().messages().iter().any(|m| m.as_concat_text().contains("Last answer.")));
+        assert!(s.shown().iter().any(|m| matches!(&m.kind, ShownKind::Error(t) if t.contains("stopped") && t.contains("summaries") && t.contains("larger window"))));
+        assert!(!s.is_asking());
+    };
+    check(&s);
+    drop(s);
+    let (s, rx) = long(&model, &dir, policy());
+    check(&s);
+    s.send("Next message");
+    assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
+    let next = model.model_requests()[3].json()["messages"].to_string();
+    for call in ["blocked1", "blocked2"] {
+        assert_eq!(next.matches(call).count(), 2, "{next}");
+    }
+    assert!(next.contains("Next message"));
+}
+
+#[test]
+fn running_child_takes_a_new_window_but_keeps_it_when_missing() {
+    let dir = Dir::new("running-child-window");
+    let (release, gate) = mpsc::channel();
+    let answer = || fake::anthropic_turn(&["done"], &[], Tokens::default());
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("job", "Task", serde_json::json!({"description":"Look","prompt":"Look","model":"known"}))],
+            Tokens::default(),
+        ),
+        fake::Reply::Gate(gate, Box::new(answer())),
+        answer(),
+    ]);
+    let (s, rx) = unknown_window(&dir, &model);
+    s.send("look");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while model.model_requests().len() < 2 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let child = s.child(&s.children()[0].id).unwrap();
+    assert_eq!(child.effective_window(), Some(200_000));
+    s.set_subagent_windows(None, [("known".to_string(), 110_000)].into());
+    assert_eq!(child.effective_window(), Some(110_000));
+    s.set_subagent_windows(None, Default::default());
+    assert_eq!(child.effective_window(), Some(110_000));
+    release.send(()).unwrap();
+    idle(&s, &rx);
+}

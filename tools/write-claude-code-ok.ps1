@@ -20,7 +20,7 @@
   `withdrawn:` of the merged lists. They are never listed as `ok:`, and Switch never installs or
   offers them. Switch takes the newest; it ignores keys it does not know,
   so later keys can be added without breaking older Switches. A separate file and not a key of
-  hub.txt: Hub's parser refuses unknown keys, and hub.txt is fixed per release.
+  claude-switch-update.txt: its reader refuses unknown keys, and it is fixed per release.
 
   -Existing names the files as published now, one or more (separated by ';', so that one argument
   of `pwsh -File` can carry several): the newest release's and the ones before it, merged, so that

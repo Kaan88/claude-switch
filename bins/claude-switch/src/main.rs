@@ -270,6 +270,9 @@ fn main() {
     if demo && demo_workers {
         state.opencode_settings(true);
     }
+    if !demo {
+        compact_runner::cleanup_on_start();
+    }
     if demo && demo_jobs {
         state.start_demo_workers();
     }

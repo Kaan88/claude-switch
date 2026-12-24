@@ -1066,7 +1066,7 @@ fn private_and_protected_paths_by_dotdot_case_env_tilde_and_symlink() {
         &json!({"file_path": extra_file.to_string_lossy()}),
         &env
     ));
-    rules.allowed_folders.push(extra.clone());
+    rules.add_allowed_folder_with_env(&extra, &env).unwrap();
     assert!(rules.allows_with_env(
         &cwd,
         Shell::Bash,

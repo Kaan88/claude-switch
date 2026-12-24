@@ -1,5 +1,5 @@
 //! A scheduled retry is part of one saved tab, never a global setting.
-use super::{AppState, Instant, config_for};
+use super::{AppState, Instant, window_config};
 use crate::native_chat::limit;
 
 impl AppState {
@@ -38,7 +38,7 @@ impl AppState {
             {
                 let current = self
                     .bound_endpoint(live)
-                    .and_then(|e| config_for(&self.source, e, &native.model, native.effort.as_deref()));
+                    .and_then(|e| window_config(&self.source, e, &native.model, native.effort.as_deref()));
                 if current.is_ok_and(|mut c| {
                     c.cwd = tab.folder.clone().unwrap_or_default();
                     limit.same_account(&c, native, self.source.is_demo())

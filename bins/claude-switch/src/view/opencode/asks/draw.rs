@@ -212,13 +212,25 @@ impl Asks {
         self.permission_review.heading |= record && contains_rect(viewport, Rect::new(x, scope_top, w, HEAD_H));
         let mut reviewed = record && self.permission_review.heading;
         if let Some(sub) = perm.subagent.as_deref().filter(|s| !s.is_empty()) {
-            let badge = Rect::new(x, origin + scope_end, w, SUBAGENT_H);
-            draw_subagent_badge(p, pal, badge, sub);
-            self.permission_review.subagent |= record
-                && contains_rect(viewport, badge)
-                && p.measure(Face::Semibold, CHIP_SIZE, &format!("Subagent: {sub}")) + 30.0 <= w;
-            reviewed &= self.permission_review.subagent;
-            scope_end += SUBAGENT_H + SUBAGENT_GAP;
+            let label = format!("Subagent: {sub}");
+            let width = w - 30.;
+            let lines = layout::text_layout(&label, pal, pal.text, scale, width, CHIP_SIZE, true);
+            let height = lines.height().ceil().max(SUBAGENT_H);
+            let badge = Rect::new(x, origin + scope_end, w, height);
+            let top = badge.y + (height - lines.height()) / 2.;
+            let tint = mix(look::raised(pal), pal.accent, if pal.dark { 0.16 } else { 0.10 });
+            p.rbox(Rect::new(x, badge.y, (lines.width() + 30.).min(w), height), SUBAGENT_H / 2., tint);
+            p.icon(look::AGENT, 12., x + 12., badge.cy(), pal.accent);
+            lines.draw(p, x + 22., top, None, pal);
+            if record && lines.width() <= width {
+                for (range, y0, y1) in lines.line_spans() {
+                    if contains_rect(viewport, Rect::new(x, top + y0, w, y1 - y0)) {
+                        self.permission_review.subagent.record(range);
+                    }
+                }
+            }
+            reviewed &= self.permission_review.subagent.covers(label.len());
+            scope_end += height + SUBAGENT_GAP;
         }
 
         if let Some(msg) = perm.message.as_deref().filter(|m| !m.trim().is_empty()) {

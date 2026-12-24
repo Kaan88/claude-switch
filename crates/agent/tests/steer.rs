@@ -147,3 +147,24 @@ fn only_a_saved_steering_message_refreshes_the_budget() {
         assert!(s.automatic().is_err());
     }
 }
+
+#[test]
+fn a_message_sent_at_a_permission_card_stays_behind_an_earlier_message() {
+    let (release, gate) = mpsc::channel();
+    let ask = fake::anthropic_turn(&[], &[Call("c1", "Bash", json!({"command":"echo test"}))], Tokens::default());
+    let done = || fake::anthropic_turn(&["done"], &[], Tokens::default());
+    let model = FakeModel::start(vec![Reply::Gate(gate, Box::new(ask)), done(), done()]);
+    let (s, wake) = open(&model, Format::Anthropic);
+    s.send("first");
+    s.send("second");
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !s.is_asking() {
+        assert!(Instant::now() < deadline);
+        let _ = wake.recv_timeout(Duration::from_millis(20));
+    }
+    s.drain();
+    s.send("third");
+    until_idle(&s, &wake);
+    assert_eq!(prompts(&s), vec!["first", "second", "third"]);
+}
