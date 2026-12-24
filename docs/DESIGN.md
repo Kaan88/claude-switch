@@ -4805,7 +4805,8 @@ move or the sentence that says why the row is only reported.
   checkout or bare), no link in them leads out and no drive is mounted in them. A project may build into
   its `target` and into every `target-dir` and `build-dir` that a Cargo configuration around it or Switch's own environment
   names; of a path with a template (`D:/build/{workspace-path-hash}`) the folder before the template
-  counts. A configuration that cannot be read, or that uses `include`, keeps every build folder while
+  counts. The folders under such a hash lie two deep; the scan does not look for them, and the page says so.
+  A configuration that cannot be read, or that uses `include`, keeps every build folder while
   something works there. What a user put deeper down by hand is not recognized, and the question says so.
 - **Git worktrees** are only listed, with their state and a command to copy. Two reviews found what is
   still missing for a safe removal; the conditions are in `docs/TODO.md`.

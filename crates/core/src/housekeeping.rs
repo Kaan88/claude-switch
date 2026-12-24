@@ -258,6 +258,11 @@ pub fn scan(places: &Places, roots: &Roots, config: &Config, known: &HashSet<Str
             }
         }
     }
+    if hashes_build_dir(repos.iter().chain(&trees).chain(&places.folders), places) {
+        found
+            .problems
+            .push("Build folders under Cargo's {workspace-path-hash} lie two folders deep and are not listed".into());
+    }
     let mut default_ancestors = HashSet::new();
     for project in repos.iter().chain(&trees).chain(&places.folders) {
         // Check the original spelling before taking ancestors. An innocent-looking ancestor
@@ -810,6 +815,23 @@ fn outputs(folder: &Path, places: &Places) -> io::Result<Option<Vec<PathBuf>>> {
         }
     }
     Ok(Some(all))
+}
+
+/// Whether Cargo is told to build into folders named by a hash of the workspace's path, which lie
+/// deeper than [`scan`] looks.
+fn hashes_build_dir<'a>(projects: impl Iterator<Item = &'a PathBuf>, places: &'a Places) -> bool {
+    let hashed = |dir: &Path| dir.to_string_lossy().contains("{workspace-path-hash}");
+    if let Some(dir) = places.cargo_build_dir.as_deref().filter(|dir| !dir.as_os_str().is_empty()) {
+        return hashed(dir);
+    }
+    let told = |config: PathBuf| {
+        let text = config_text(&config).ok()??;
+        let read = toml_edit::Document::parse(text.as_str()).ok()?;
+        build_dir_in(&read, "build-dir").ok()?
+    };
+    let configs: BTreeSet<PathBuf> =
+        projects.flat_map(|project| config_dirs(project, places)).chain(cargo_home(places)).collect();
+    configs.into_iter().filter_map(told).any(|dir| hashed(&dir))
 }
 
 /// The folder that a path with a template (`D:/build/{workspace-path-hash}`) lies in for certain.

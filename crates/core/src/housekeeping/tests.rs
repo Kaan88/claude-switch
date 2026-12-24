@@ -928,6 +928,28 @@ fn every_folder_a_build_may_write_to_is_told_or_nothing_is() {
     assert!(outputs(&project, &places).is_err());
 }
 
+#[test]
+fn build_folders_named_by_a_hash_are_said_not_to_be_listed() {
+    let t = TempDir::new("hk-hashed-build-dir");
+    let base = canonical(&t.0).unwrap();
+    let project = base.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let (roots, mut places) = (t.roots(), places(&base, &[&project]));
+    let config = config_with(&roots, &[]);
+    let said = |places: &Places| {
+        let problems = scan(places, &roots, &config, &HashSet::new()).problems;
+        problems.iter().filter(|p| p.contains("{workspace-path-hash}") && p.contains("not listed")).count()
+    };
+    put(&project.join(".cargo/config.toml"), "build.build-dir = 'out'");
+    assert_eq!(said(&places), 0);
+    put(&project.join(".cargo/config.toml"), "build.build-dir = '../shared/{workspace-path-hash}'");
+    assert_eq!(said(&places), 1);
+    places.cargo_build_dir = Some("out".into());
+    assert_eq!(said(&places), 0, "the environment goes before the configuration");
+    places.cargo_build_dir = Some("shared/{workspace-path-hash}".into());
+    assert_eq!(said(&places), 1);
+}
+
 mod removal {
     use super::super::remove::{Removal, add_in_use, remove};
     use super::*;
