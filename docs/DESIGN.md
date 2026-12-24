@@ -4902,7 +4902,8 @@ Three kinds are listed, each under its own heading:
 - **All in** (a copy): session A is in the same project as B, begins with the same record, and its records
   appear in B in the same order (a subsequence, counting repeats). A record on A's active branch must also be on B's: after a rewind the turns
   left behind are still in the file, but no longer in the chat. Of two sessions with the same records
-  (a branch nobody went on with) only the one changed later is listed; at equal times the ID decides. The holder named is the
+  (a branch nobody went on with) the one with a name of its own stays, else only the one changed later is
+  listed; at equal times the ID decides. The holder named is the
   longest such session, which is never listed itself. Two sessions that went on separately from one
   handover note each hold turns the other lacks, so neither is a copy.
 - **Almost the same (report-only):** at least half of A's messages (and two or more) are in B, but not

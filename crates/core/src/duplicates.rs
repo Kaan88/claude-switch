@@ -250,6 +250,8 @@ pub struct Transcript {
     pub note: Option<Note>,
     /// True once the session's opening human message (or an assistant turn) has been seen.
     opening_seen: bool,
+    /// It has a name of its own.
+    named: bool,
     calls: Calls,
 }
 
@@ -373,6 +375,9 @@ impl Transcript {
         self.branch.record(self.read, v);
         // A name is shown with the session wherever it is listed; it is no part of the chat.
         let named = kind == "custom-title" && v["customTitle"].is_string();
+        if named {
+            self.named = v["customTitle"].as_str().is_some_and(|name| !name.trim().is_empty());
+        }
         if is_bookkeeping(v) || records::own_context(v) || named {
             let Some(parent) = record_id(v, "parentUuid") else { return false };
             if let Some(uuid) = uuid {
@@ -830,10 +835,10 @@ pub fn find_all(all: &[Transcript], running: &HashSet<String>, ambiguous: &HashS
             by_first.entry(first.digest).or_default().push(i);
         }
     }
-    // Longest holder first; break ties deterministically by earlier change, id, then account.
+    // Longest holder first; break ties deterministically by a name, earlier change, id, then account.
     let rank = |i: usize| {
         let t = &all[i];
-        (std::cmp::Reverse(t.turns.len()), t.modified_ms, t.id.as_str(), t.key.account.as_str())
+        (std::cmp::Reverse(t.turns.len()), !t.named, t.modified_ms, t.id.as_str(), t.key.account.as_str())
     };
     let mut out = Vec::new();
     let mut listed = HashSet::new();
@@ -844,7 +849,7 @@ pub fn find_all(all: &[Transcript], running: &HashSet<String>, ambiguous: &HashS
             .copied()
             .filter(|&b| {
                 let (len, own) = (all[b].turns.len(), t.turns.len());
-                // Of two with the same records the later one is the copy, so that one always stays.
+                // Of two with the same records the lower ranked one is the copy, so that one always stays.
                 b != a && (len > own || len == own && rank(b) < rank(a)) && subsequence(t, &all[b])
             })
             .min_by(|&x, &y| rank(x).cmp(&rank(y)));

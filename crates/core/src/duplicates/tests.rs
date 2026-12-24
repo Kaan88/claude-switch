@@ -80,6 +80,19 @@ fn of_two_sessions_with_the_same_records_only_the_later_one_is_a_copy() {
 }
 
 #[test]
+fn of_two_sessions_with_the_same_records_the_named_one_stays() {
+    let title = |name: &str| json!({"type":"custom-title", "customTitle":name, "sessionId":"x"});
+    let first = transcript("first", NOW - 3 * HOUR, &BASE, "a");
+    let mut later = transcript("later", NOW - 2 * HOUR, &BASE, "b");
+    assert!(later.add(&title("Release plan")));
+    let found = find(&[first.clone(), later.clone()], &none(), NOW);
+    assert_eq!(found.iter().map(|f| (f.id.as_str(), f.holder.as_str())).collect::<Vec<_>>(), [("first", "later")]);
+    // An empty name is none.
+    assert!(later.add(&title(" ")));
+    assert_eq!(find(&[first, later], &none(), NOW)[0].id, "later");
+}
+
+#[test]
 fn reordered_or_unmatched_repeated_turns_are_not_copies() {
     let holder = transcript("holder", NOW - 2 * HOUR, &BASE, "a");
     let swapped = transcript("swapped", NOW - 3 * HOUR, &[BASE[0], BASE[3], BASE[1]], "b");
