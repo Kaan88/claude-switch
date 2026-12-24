@@ -1037,7 +1037,7 @@ pub(crate) mod tests {
                 std::fs::write(undo.blob_path(&name), corruption).unwrap();
                 let undo = Undo::open(path);
                 if redo {
-                    assert_eq!(undo.redo(true).unwrap(), [file.clone()]);
+                    assert_eq!(undo.redo(true).unwrap(), std::slice::from_ref(&file));
                     assert_eq!(read(&file).unwrap(), "mine");
                 } else {
                     assert_eq!(undo.stage("A", &["A".into()], true).unwrap().files[0].change, FileChange::Kept);

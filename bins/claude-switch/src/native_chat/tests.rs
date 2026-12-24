@@ -3021,17 +3021,17 @@ fn an_answer_takes_the_out_of_usage_notice_away_and_no_other() {
     let script = vec![usage_stop(None), answer("done"), usage_stop(None), answer("done again")];
     let model = FakeModel::start(script);
     let mut p = open(&model, &tempfile_dir("usage-notice"));
-    let used_up = Some("This account is out of usage for now.");
+    let used_up = "This account is out of usage for now.";
     p.send(1, "msg-1", "check");
-    p.until("the notice", |p| p.status.notice.as_deref() == used_up);
-    assert_eq!(p.alert(true), used_up.unwrap());
+    p.until("the notice", |p| p.status.notice.as_deref() == Some(used_up));
+    assert_eq!(p.alert(true), used_up);
     p.send(2, "msg-2", "again");
     p.until("answered", |p| p.status.run == RunState::Idle && model.model_requests().len() == 2);
     assert_eq!(p.status.notice, None);
     assert!(p.status.native_limit.is_none());
 
     p.send(3, "msg-3", "check");
-    p.until("the notice again", |p| p.status.notice.as_deref() == used_up);
+    p.until("the notice again", |p| p.status.notice.as_deref() == Some(used_up));
     p.port.inner.lock().unwrap().notice("Something else.");
     p.send(4, "msg-4", "again");
     p.until("answered again", |p| p.status.run == RunState::Idle && model.model_requests().len() == 4);

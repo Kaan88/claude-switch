@@ -209,12 +209,9 @@ fn cleanup(program: &Path, now: u64) {
     // session list omits archived runs and does not identify the agent.
     let mut query = String::from("/api/session?archived=true&search=Claude%20Switch&limit=100");
     let mut seen = std::collections::HashSet::new();
-    loop {
-        let Ok(body) =
-            opencode_cli::run(command(program, &scratch.0, true), &["api", "GET", &query], Duration::from_secs(20))
-        else {
-            break;
-        };
+    while let Ok(body) =
+        opencode_cli::run(command(program, &scratch.0, true), &["api", "GET", &query], Duration::from_secs(20))
+    {
         let Ok(page) = serde_json::from_str::<serde_json::Value>(&body) else { break };
         let Some(rows) = page["data"].as_array() else { break };
         for row in rows {
