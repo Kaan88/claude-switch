@@ -2,7 +2,7 @@
 //! work and answers with the child's last message. A child runs on the tab's model unless the
 //! call names another (a higher or lower one on the same endpoint), with the tab's folder, rules
 //! and tools but no Task of its own. At most `limit` children run at once (4 unless the tab sets
-//! another); the rest wait for a place. A child's questions and permission asks go to the user
+//! another); only workflows wait for a place. A child's questions and permission asks go to the user
 //! through the parent's session. Calls run one at a time in a step, so the first Task call of a
 //! step starts every Task call of that step, and each waits for its own child.
 //!
@@ -340,11 +340,11 @@ const FAULT: &str = "The subagent ended because of an internal fault in Switch."
 pub(crate) const NO_REPLY: &str = "(The subagent ended without a reply.)";
 
 /// One of the places for children that run at once; the next child takes it when this goes.
-struct Place<'a>(&'a Subagents);
+struct Place(Arc<Subagents>, Arc<str>);
 
-impl Drop for Place<'_> {
+impl Drop for Place {
     fn drop(&mut self) {
-        *self.0.running.lock().unwrap() -= 1;
+        self.0.running.lock().unwrap().retain(|name| !Arc::ptr_eq(name, &self.1));
         self.0.place.notify_waiters();
     }
 }
@@ -380,7 +380,7 @@ pub struct Subagents {
     dir: Option<PathBuf>,
     undo: Arc<crate::undo::Undo>,
     limit: Mutex<usize>,
-    running: Mutex<usize>,
+    running: Mutex<Vec<Arc<str>>>,
     place: tokio::sync::Notify,
     children: Mutex<Vec<Arc<Child>>>,
     /// The Task calls with a child, oldest first. Locked after `children` where both are. A child
@@ -435,7 +435,7 @@ impl Subagents {
             dir,
             undo,
             limit: Mutex::new(DEFAULT_LIMIT),
-            running: Mutex::new(0),
+            running: Mutex::default(),
             place: tokio::sync::Notify::new(),
             children: Mutex::default(),
             calls: Mutex::default(),
@@ -500,7 +500,7 @@ impl Subagents {
         }
     }
 
-    /// Starts a workflow's agent. It waits for a place like a Task's child.
+    /// Starts a workflow's agent. Unlike Task, it waits for a place.
     pub(crate) fn start_lean(self: &Arc<Self>, lean: Lean) -> Result<LeanRun, NoStart> {
         let mut children = self.children.lock().unwrap();
         if self.is_closing() {
@@ -562,7 +562,7 @@ impl Subagents {
         });
         self.calls.lock().unwrap().extend(record.clone());
         drop(children);
-        self.launch(child.clone(), record);
+        self.launch(child.clone(), record, None);
         self.changed();
         Ok(LeanRun(child))
     }
@@ -956,6 +956,21 @@ impl Subagents {
         }
     }
 
+    fn reserve(self: &Arc<Self>, title: &str) -> Result<Place, String> {
+        let mut running = self.running.lock().unwrap();
+        let limit = self.limit();
+        if running.len() >= limit {
+            let names = running.join(", ");
+            return Err(format!(
+                "Not started: {} of {limit} subagents are running. Wait for one to end, then call Task again. Running: {names}.",
+                running.len()
+            ));
+        }
+        let name: Arc<str> = if title.is_empty() { "untitled" } else { title }.into();
+        running.push(name.clone());
+        Ok(Place(self.clone(), name))
+    }
+
     fn start(
         self: &Arc<Self>,
         anchor: Option<String>,
@@ -973,6 +988,8 @@ impl Subagents {
             calls.allowed()?;
         }
         let text = |k: &str| input.get(k).and_then(Value::as_str).map(str::trim).unwrap_or_default().to_owned();
+        // Reserve before removing a resumed child or registering background work.
+        let place = self.reserve(&text("description"))?;
         let resume = text("resume");
         let previous = if self.config.wake && input.get("resume").is_some_and(|id| !id.is_null()) {
             let old = children.iter().position(|c| c.id == resume).ok_or("Unknown subagent ID in this session.")?;
@@ -1088,19 +1105,19 @@ impl Subagents {
             });
         self.calls.lock().unwrap().extend(record.clone());
         drop(children);
-        self.launch(child.clone(), record);
+        self.launch(child.clone(), record, Some(place));
         self.changed();
         Ok(child)
     }
 
     /// Runs `child` to its end on the runtime, and records how it ended.
-    fn launch(self: &Arc<Self>, child: Arc<Child>, record: Option<ChildRecord>) {
+    fn launch(self: &Arc<Self>, child: Arc<Child>, record: Option<ChildRecord>, place: Option<Place>) {
         let this = self.clone();
         crate::runtime::get().spawn(async move {
             if let Some(record) = &record {
                 this.write(record);
             }
-            let result = panics::caught(this.drive(&child)).await.unwrap_or_else(|fault| {
+            let result = panics::caught(this.drive(&child, place)).await.unwrap_or_else(|fault| {
                 // Its turn may still run, with nobody left to read it.
                 if let Some(session) = child.session.get() {
                     let _ = panics::caught_now(|| session.stop());
@@ -1140,28 +1157,26 @@ impl Subagents {
     }
 
     /// Waits for a place, runs the child to its end and gives its last message.
-    async fn drive(&self, child: &Child) -> Result<String, String> {
+    async fn drive(self: &Arc<Self>, child: &Child, place: Option<Place>) -> Result<String, String> {
         if let Some(why) = &child.refused {
             return Err(why.clone());
         }
         if child.prompt.is_empty() {
             return Err("prompt is required.".into());
         }
-        loop {
-            let place = self.place.notified();
-            if child.stop.load(Ordering::SeqCst) {
-                return Err("The subagent was stopped before it started.".into());
-            }
-            {
-                let mut running = self.running.lock().unwrap();
-                if *running < self.limit() {
-                    *running += 1;
-                    break;
+        let _place = match place {
+            Some(place) => place,
+            None => loop {
+                let ready = self.place.notified();
+                if child.stop.load(Ordering::SeqCst) {
+                    return Err("The subagent was stopped before it started.".into());
                 }
-            }
-            place.await;
-        }
-        let _place = Place(self);
+                if let Ok(place) = self.reserve(&child.title) {
+                    break place;
+                }
+                ready.await;
+            },
+        };
         self.run_child(child).await
     }
 
