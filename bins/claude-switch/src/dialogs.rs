@@ -52,8 +52,6 @@ pub(crate) const OPEN_AS_OTHER: u32 = 11;
 pub(crate) const CLOSE_REVIEW_TAB: u32 = 13;
 pub(crate) const DISCARD_ANSWERS: u32 = 14;
 pub(crate) const OPEN_OWNER: u32 = 15;
-pub(crate) const COPY_RETIRED: u32 = 16;
-pub(crate) const FORGET_RETIRED: u32 = 17;
 pub const FIELD: u32 = 4;
 pub const ADD: u32 = 5;
 /// An account's buttons: `ACCOUNT + index * 10 + one of the `ACT_` numbers.
@@ -86,10 +84,6 @@ pub enum Pending {
         review: Box<crate::view::opencode::ReviewDraft>,
     },
     DiscardOpenCodeAnswers(u64),
-    /// The notice about saved OpenCode tabs (`resume_tabs::retired`), with or without unsent text.
-    RetiredTabs {
-        drafts: bool,
-    },
     Open {
         id: String,
         account: String,
@@ -251,7 +245,6 @@ impl Pending {
                 | Pending::UnknownOwner { .. }
                 | Pending::SwitchTerminal { .. }
                 | Pending::FolderGone(_)
-                | Pending::RetiredTabs { .. }
         )
     }
 }
@@ -609,10 +602,7 @@ pub fn draw_with(
             let stop = matches!(then, Pending::SwitchTerminal { turn: Some(_), .. });
             let width: f32 = if matches!(
                 then,
-                Pending::UnknownOwner { .. }
-                    | Pending::ReviewOpenCode { .. }
-                    | Pending::RetiredTabs { drafts: true }
-                    | Pending::AccountCopy(_)
+                Pending::UnknownOwner { .. } | Pending::ReviewOpenCode { .. } | Pending::AccountCopy(_)
             ) {
                 580.0
             } else if stop {
@@ -761,16 +751,6 @@ pub fn draw_with(
 pub(crate) fn confirm_buttons<'a>(ok: &'a str, then: &'a Pending) -> Vec<(&'a str, bool, u32)> {
     let primary = then.ok_is_primary();
     let mut buttons = vec![(ok, primary, OK)];
-    if let Pending::RetiredTabs { drafts } = then {
-        if *drafts {
-            buttons.extend([
-                ("Copy", false, COPY_RETIRED),
-                ("Discard", false, FORGET_RETIRED),
-                ("Later", false, CANCEL),
-            ]);
-        }
-        return buttons;
-    }
     if let Pending::AccountCopy(copy) = then
         && let Some((_, label)) = &copy.owner
     {
@@ -1040,12 +1020,6 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
                 st.ask_discard_opencode_answers(tab)
             }
             (OK, Pending::DiscardOpenCodeAnswers(tab)) => st.discard_opencode_answers(tab, &text),
-            (OK, Pending::RetiredTabs { drafts: true }) => st.open_retired_drafts(now),
-            (COPY_RETIRED, Pending::RetiredTabs { .. }) => st.copy_retired_tabs(&text, now),
-            // Nothing unsent to lose: closing the notice in any way has read it.
-            (FORGET_RETIRED, Pending::RetiredTabs { .. }) | (_, Pending::RetiredTabs { drafts: false }) => {
-                st.forget_retired_tabs(now)
-            }
             (OPEN_OWNER, Pending::AccountCopy(copy)) if copy.restoring => {
                 if let Some((slug, _)) = copy.owner {
                     st.restore_as_owner(now, slug);

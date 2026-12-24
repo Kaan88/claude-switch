@@ -55,10 +55,7 @@ fn row(id: &str) -> Entry {
         cwd: crate::testing::native("C:/a").into(),
         active: false,
         chat: None,
-        opencode: false,
         opencode_chat: None,
-        parked_chat: None,
-        opencode_companion: None,
         panes: None,
         draft: None,
         rename: None,
@@ -1691,7 +1688,8 @@ fn crash_review_an_unanswered_session_draft_survives_a_colliding_tab() {
 #[test]
 fn crash_review_duplicate_open_tabs_from_a_single_source_survive_an_unanswered_offer() {
     let Fixture { _scratch: _keep, mut app, file } = fixture("cs-open-twice");
-    let code = Entry::opencode(std::env::temp_dir(), false);
+    let draft = crate::view::chat::Draft { text: "typed".into(), ..Default::default() };
+    let code = Entry { id: String::new(), draft: Some(draft), ..row(A) };
     std::fs::write(&file, encode([code.clone(), code])).unwrap();
     app.load_tab_restore();
     app.save_tab_restore().unwrap();
@@ -2055,7 +2053,7 @@ fn tabs_whose_programs_just_ended_stay_in_the_running_save() {
     t.resume_id = None;
     t.term.ended = ended;
     let saved = rows(&tabs, true);
-    assert_eq!(saved.iter().map(|r| (r.id.as_str(), r.opencode)).collect::<Vec<_>>(), [(A, false)]);
+    assert_eq!(saved.iter().map(|r| (r.id.as_str(), r.native.is_some())).collect::<Vec<_>>(), [(A, false)]);
     // The exit's own save, after its scan, does not keep it: no verified session.
     assert!(rows(&tabs, false).is_empty());
 }
@@ -2360,12 +2358,11 @@ fn folded_folders_and_the_chat_drawer_height_follow_into_window_ini_and_back() {
 fn an_offer_ignored_run_after_run_stays_small_instead_of_growing_with_every_run() {
     let Fixture { _scratch: _keep, app, file } = fixture("cs-offer-ignored");
     drop(app);
-    let folder = std::env::temp_dir();
-    // What an earlier run left: a session, an OpenCode tab and a new conversation's draft.
+    // What an earlier run left: a session and a new conversation’s draft.
     let draft =
         crate::view::chat::Draft { text: "typed and not sent".into(), files: vec![], shell: false, unsent: vec![] };
     let fresh = Entry { id: String::new(), draft: Some(draft), ..row(A) };
-    std::fs::write(&file, super::super::encode([row(A), Entry::opencode(folder.clone(), false), fresh])).unwrap();
+    std::fs::write(&file, super::super::encode([row(A), fresh])).unwrap();
     let id = |run: usize, n: usize| format!("{:08x}-0000-0000-0000-00000000000{n}", run + 1);
     let mut offered = Vec::new();
     for run in 0..30 {
@@ -2385,18 +2382,16 @@ fn an_offer_ignored_run_after_run_stays_small_instead_of_growing_with_every_run(
         assert_eq!(std::fs::read_to_string(&file).unwrap(), running, "run {run}");
     }
     // The first runs still offer what the earlier run left; after three ignored offers a row is
-    // gone, so from then on the offer is the tabs of the last three runs and no more. The OpenCode
-    // tab is never offered: its row waits for the answer to its own notice.
+    // gone, so from then on the offer is the tabs of the last three runs and no more.
     assert_eq!(offered[..4], [2, 4, 6, 6]);
     assert!(offered[4..].iter().all(|&n| n == 6), "{offered:?}");
     let text = std::fs::read_to_string(&file).unwrap();
     let rows = decode(&text);
-    assert_eq!(rows.len(), 10, "{text}");
-    assert_eq!(rows.iter().filter(|r| r.opencode).count(), 1, "one OpenCode tab for the folder");
+    assert_eq!(rows.len(), 9, "{text}");
     assert!(!rows.iter().any(|r| r.id == A));
     assert!(rows.iter().any(|r| r.fresh() && r.offered >= 3), "expired text is available for manual recovery");
     let counts: Vec<u8> = rows.iter().filter(|r| !r.fresh()).map(|r| r.offered).collect();
-    assert_eq!(counts, [0, 0, 1, 1, 2, 2, 3, 3, 0], "the open tabs, then the older the later, then the OpenCode tab");
+    assert_eq!(counts, [0, 0, 1, 1, 2, 2, 3, 3], "the open tabs, then the older the later");
 }
 
 #[test]
@@ -2421,9 +2416,9 @@ fn the_offer_leaves_out_rows_ignored_before_for_its_limit_and_rows_whose_session
     let text = super::super::encode([numbered(1, 2), numbered(2, 0)]);
     assert!(text.contains(r#""offered":2"#) && text.matches("offered").count() == 1, "{text}");
     assert_eq!(decode(&text).iter().map(|r| r.offered).collect::<Vec<_>>(), [2, 0]);
-    // An OpenCode tab of a folder that is open again is the same tab.
-    let folder = std::env::temp_dir();
-    let code = Entry::opencode(folder.clone(), false);
+    // A new conversation with the same draft that is open again is the same tab.
+    let draft = crate::view::chat::Draft { text: "in progress".into(), ..Default::default() };
+    let code = Entry { id: String::new(), draft: Some(draft), ..row(A) };
     assert_eq!(union(vec![code.clone()], [code.clone(), row(A), row(A)]).len(), 2);
     assert_eq!(union(vec![code.clone(), code.clone()], []).len(), 2, "two open tabs stay two");
 
@@ -3533,32 +3528,99 @@ fn take_back_on_queued_persists_cancelling_intent_before_dispatch() {
     );
 }
 
-fn parked_terminal() -> Entry {
-    let mut row = Entry::opencode(std::env::temp_dir(), true);
-    row.opencode_companion = Some("ses_parked".into());
-    row.parked_chat = Some(super::super::OpenCodeChatRow {
-        requests: Default::default(),
-        session: row.opencode_companion.clone(),
-        planned_session: None,
-        project: None,
-        draft: Some("parked draft".into()),
-        unsent: vec![crate::opencode_chat::types::Unsent::new("msg_keep", "keep this")],
-    });
-    row
+#[test]
+fn unknown_tab_kinds_cannot_claim_a_claude_session_or_focus() {
+    use serde_json::{Value, json};
+    let mut rows: Vec<Value> = serde_json::from_str(&encode([row(A)])).unwrap();
+    for kind in [json!("future"), json!(null), json!(42)] {
+        let mut unknown = rows[0].clone();
+        unknown["kind"] = kind;
+        unknown["account"] = json!("wrong");
+        unknown["active"] = json!(true);
+        rows.insert(0, unknown);
+    }
+    assert_eq!(decode(&json!(rows).to_string()), [row(A)]);
 }
 
 #[test]
-fn unanswered_parked_offer_survives_matching_terminal() {
-    for known in [false, true] {
-        let mut offered = parked_terminal();
-        if !known {
-            offered.opencode_companion = None;
+fn old_tabs_and_their_missing_pictures_leave_both_snapshots_quietly() {
+    use super::super::{decode_with, disk, encode_with, pictures};
+    use crate::opencode_chat::types::{DraftText, PromptText, Unsent};
+    use claude_switch_core::transcript::Picture;
+    use serde_json::{Value, json};
+
+    for secondary in [false, true] {
+        for (mode, update) in [
+            (RestoreTabs::Ask, false),
+            (RestoreTabs::Always, false),
+            (RestoreTabs::Never, false),
+            (RestoreTabs::Never, true),
+        ] {
+            let Fixture { _scratch: _keep, mut app, file } = fixture("cs-old-tabs");
+            let side = file.with_file_name("terminal-tabs-window-4-2.json");
+            let saved = if secondary { &side } else { &file };
+            let folder = std::env::temp_dir();
+            let pic = Picture::inline("image/png", vec![12; 64]);
+            let mut prompt = PromptText::from("typed");
+            prompt.pictures = vec![pic.clone()].into();
+            let native = Entry::native_draft_recovery(
+                folder.clone(),
+                B.into(),
+                None,
+                None,
+                Some(DraftText { prompt: prompt.clone(), ..Default::default() }),
+                vec![Unsent::new("msg_held", prompt)],
+            );
+            let fresh = Entry {
+                id: String::new(),
+                draft: Some(crate::view::chat::Draft { text: "new draft".into(), ..Default::default() }),
+                ..row(A)
+            };
+            let mut files = pictures::Files::new();
+            let text = encode_with([row(A), native, fresh], &mut files);
+            let mut rows: Vec<Value> = serde_json::from_str(&text).unwrap();
+            let missing = pictures::references(&[Picture::inline("image/png", vec![23])], &mut pictures::Files::new());
+            rows.insert(
+                1,
+                json!({"kind":"opencode", "mode":"chat", "folder":folder, "active":true,
+                "sessionID":"ses_chat", "draft":"old", "draftFiles":rows[1]["draftFiles"]}),
+            );
+            rows.push(json!({"kind":"opencode", "mode":"terminal", "folder":folder, "active":false,
+                "sessionID":"ses_term", "parkedChat":{"sessionID":"ses_term","draft":"parked","draftFiles":missing}}));
+            rows.push(json!({"kind":"opencode","folder":folder,"active":false}));
+            disk::write(saved, &text, None, &files).unwrap();
+            std::fs::write(saved, json!(rows).to_string()).unwrap();
+
+            app.win_file.restore_tabs = mode;
+            app.restore.after_update = update;
+            app.load_tab_restore();
+            assert!(app.info.is_none() && app.dialog.is_none());
+            let keep = mode != RestoreTabs::Never || update;
+            let expected = if keep { decode_with(&text, &files) } else { VecDeque::new() };
+            assert_eq!(app.restore.pending, expected);
+            app.save_tab_restore().unwrap();
+            let (clean, images) = disk::load(&file).unwrap();
+            assert!(!clean.contains("opencode"));
+            assert!(!side.exists());
+            assert_eq!(decode_with(&clean, &images), expected);
+            if keep {
+                assert_eq!(images, files);
+            }
         }
-        let mut open = offered.clone();
-        open.parked_chat = None;
-        let rows = union(vec![open], [offered.clone()]);
-        let again = union(rows, [offered.clone()]);
-        assert_eq!(again.len(), 2);
-        assert_eq!(decode(&encode(again))[1].parked_chat, offered.parked_chat);
     }
+}
+
+#[test]
+fn only_old_tabs_clear_the_update_marker() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-old-tabs-update");
+    let old = serde_json::json!([{"kind":"opencode","folder":std::env::temp_dir(),"active":true}]);
+    std::fs::write(&file, old.to_string()).unwrap();
+    app.mark_restart_pending().unwrap();
+    app.restore.after_update = true;
+    app.restore.restarted = true;
+    app.load_tab_restore();
+    assert!(app.restore.pending.is_empty() && !app.restore.after_update);
+    assert!(!app.restart_pending_elsewhere());
+    app.save_tab_restore().unwrap();
+    assert_eq!(super::super::disk::read(&file).unwrap(), "[]");
 }

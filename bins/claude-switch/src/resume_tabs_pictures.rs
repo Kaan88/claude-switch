@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 const MAX_FILE: usize = 96 * 1024 * 1024;
 
 pub(super) fn key(pic: &Picture) -> String {
-    URL_SAFE_NO_PAD.encode(pic.digest().expect("OpenCode pictures have a digest"))
+    URL_SAFE_NO_PAD.encode(pic.digest().expect("Native pictures have a digest"))
 }
 
 pub(super) fn valid(hash: &str) -> bool {
@@ -32,13 +32,7 @@ fn path(file: &Path, hash: &str) -> PathBuf {
 }
 
 fn visit<E>(rows: &mut [Value], mut picture: impl FnMut(&mut Value) -> Result<(), E>) -> Result<(), E> {
-    for row in rows.iter_mut().filter(|r| r["kind"] == "opencode" || r["kind"] == "native") {
-        let chat = if row["mode"] == "terminal" {
-            let Some(parked) = row.get_mut("parkedChat") else { continue };
-            parked
-        } else {
-            row
-        };
+    for chat in rows.iter_mut().filter(|r| r["kind"] == "native") {
         if let Some(files) = chat.get_mut("draftFiles").and_then(Value::as_array_mut) {
             for file in files {
                 picture(file)?;
@@ -198,20 +192,22 @@ mod tests {
     fn plan(pic: &Picture, n: usize) -> (String, Files) {
         let mut files = Files::new();
         use crate::opencode_chat::types::{DraftText, Unsent};
-        use crate::resume_tabs::{Entry, encode_with, read_chat};
-        let folder = std::env::temp_dir();
-        let mut draft = read_chat(&json!({}), &files);
-        draft.draft = Some(DraftText {
+        use crate::resume_tabs::{Entry, encode_with};
+        let draft = DraftText {
             prompt: PromptText { pictures: vec![pic.clone(); n].into(), ..Default::default() },
             ..Default::default()
-        });
-        let mut parked = read_chat(&json!({}), &files);
+        };
         let mut queued = PromptText::from("another tab");
         queued.pictures = vec![pic.clone()].into();
-        parked.unsent.push(Unsent::new("msg_1", queued));
-        let mut terminal = Entry::opencode(folder.clone(), false);
-        terminal.parked_chat = Some(parked);
-        let text = encode_with([Entry::opencode_chat(folder, true, draft, 0), terminal], &mut files);
+        let row = Entry::native_draft_recovery(
+            std::env::temp_dir(),
+            "ses_native".into(),
+            None,
+            None,
+            Some(draft),
+            vec![Unsent::new("msg_1", queued)],
+        );
+        let text = encode_with([row], &mut files);
         (text, files)
     }
 
@@ -232,7 +228,7 @@ mod tests {
         let rows = crate::resume_tabs::decode_with(&saved, &images);
         let draft = rows[0].opencode_chat.as_ref().unwrap().draft.as_ref().unwrap();
         assert_eq!(draft.prompt.pictures.len(), 5);
-        let queued = &rows[1].parked_chat.as_ref().unwrap().unsent;
+        let queued = &rows[0].opencode_chat.as_ref().unwrap().unsent;
         assert_eq!(queued[0].text.pictures[0], pic);
         // 51 draft references and one queued reference exceed 1 GiB.
         let (huge, files) = plan(&pic, 51);
@@ -257,9 +253,9 @@ mod tests {
         let blob = path(&file, &key(&pic));
         let blank = |files: &Files| {
             let rows = crate::resume_tabs::decode_with(&text, files);
-            let draft = rows[0].saved_chat().unwrap().1.unwrap().prompt;
+            let draft = &rows[0].opencode_chat.as_ref().unwrap().draft.as_ref().unwrap().prompt;
             assert!(draft.unavailable && draft.pictures.is_empty());
-            let queued = rows[1].parked().unwrap().0.unsent;
+            let queued = &rows[0].opencode_chat.as_ref().unwrap().unsent;
             assert_eq!(queued[0].text.full, "another tab");
             assert!(queued[0].text.unavailable && queued[0].text.pictures.is_empty());
         };
@@ -300,21 +296,21 @@ mod tests {
     #[test]
     fn one_missing_picture_leaves_the_others_and_the_text_of_its_draft() {
         use crate::opencode_chat::types::DraftText;
-        use crate::resume_tabs::{Entry, decode_with, encode_with, read_chat};
+        use crate::resume_tabs::{Entry, decode_with, encode_with};
         let dir = crate::testing::Scratch::created("oc-picture-one-missing");
         let file = dir.join("tabs.json");
         let (gone, kept) = (Picture::inline("image/png", vec![1]), Picture::inline("image/png", vec![2]));
         let mut files = Files::new();
-        let mut chat = read_chat(&json!({}), &files);
         let mut prompt = PromptText::from("compare these");
         prompt.pictures = vec![gone.clone(), kept.clone()].into();
-        chat.draft = Some(DraftText { prompt, ..Default::default() });
-        let text = encode_with([Entry::opencode_chat(dir.to_path_buf(), true, chat, 0)], &mut files);
+        let draft = DraftText { prompt, ..Default::default() };
+        let row = Entry::native_draft_recovery(dir.to_path_buf(), "ses_native".into(), None, None, Some(draft), vec![]);
+        let text = encode_with([row], &mut files);
         disk::write(&file, &text, None, &files).unwrap();
         fs::remove_file(path(&file, &key(&gone))).unwrap();
         let (saved, images) = disk::load(&file).unwrap();
         let rows = decode_with(&saved, &images);
-        let draft = rows[0].saved_chat().unwrap().1.unwrap().prompt;
+        let draft = &rows[0].opencode_chat.as_ref().unwrap().draft.as_ref().unwrap().prompt;
         assert_eq!(draft.full, "compare these");
         assert_eq!(*draft.pictures, [kept]);
         assert!(draft.unavailable, "the draft says that one is missing");

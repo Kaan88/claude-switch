@@ -134,11 +134,11 @@ pub struct Autosave {
     adopted: Vec<Left>,
     /// Older side files already superseded by the files we are adopting.
     pub(super) absorbed: std::collections::BTreeSet<String>,
-    /// Monotonic counter bumped whenever an OpenCode tab stages a Send / TakeBack checkpoint.
+    /// Monotonic counter bumped whenever a native tab stages a Send / TakeBack checkpoint.
     opencode_gen: u64,
     /// `opencode_gen` captured by the currently running `self.writing` write (0 when none).
     writing_opencode_gen: u64,
-    /// OpenCode tabs `(tab_id, required_gen)` waiting for a completed disk write before
+    /// Native tabs `(tab_id, required_gen)` waiting for a completed disk write before
     /// dispatching their staged Send / TakeBack commands.
     pending_opencode: Vec<(u64, u64)>,
 }
@@ -270,7 +270,7 @@ impl AppState {
         self.autosave_write(None, window, None, now);
     }
 
-    /// Stages an OpenCode Send/TakeBack checkpoint for `tab_id` and guarantees the staged command
+    /// Stages a native Send/TakeBack checkpoint for `tab_id` and guarantees the staged command
     /// is never dispatched until a disk write carrying that record has completed (or immediately
     /// when saved-tab persistence is disabled). If another write is in flight, queues behind it.
     pub(crate) fn checkpoint_opencode(&mut self, tab_id: u64, now: Instant) {
@@ -856,7 +856,7 @@ fn outcome(done: &Outcome) -> Result<bool, Refusal> {
 }
 
 /// The open tabs' rows, then each further row that is not the same tab as one before it
-/// (`offer::key`: the same session, an OpenCode tab in the same folder, a new conversation with
+/// (`offer::key`: the same session, a new conversation with
 /// the same draft in the same folder). Open tabs are never left out, also not two alike. At most
 /// one row stays active: an open tab's, when one is.
 pub(super) fn union(rows: Vec<Entry>, extra: impl IntoIterator<Item = Entry>) -> Vec<Entry> {
@@ -875,8 +875,8 @@ pub(super) fn union(rows: Vec<Entry>, extra: impl IntoIterator<Item = Entry>) ->
         combined.push(row);
     }
     let mut rows = combined;
-    // Match occurrences across sources, not within a source. Two actual OpenCode
-    // tabs in the same folder in one snapshot must survive the next save.
+    // Match occurrences across sources, not within a source. Two new tabs with the
+    // same draft in one snapshot must survive the next save.
     let mut copies = HashMap::<String, usize>::new();
     let mut sessions = HashMap::new();
     for row in &rows {

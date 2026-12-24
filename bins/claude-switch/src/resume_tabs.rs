@@ -52,20 +52,14 @@ mod pictures;
 pub(crate) mod process;
 #[path = "resume_tabs_restart.rs"]
 pub(crate) mod restart;
-#[path = "resume_tabs_retired.rs"]
-mod retired;
 #[path = "resume_tabs_side.rs"]
 mod side;
 pub use autosave::{Autosave, REREAD, TAKE_OVER};
 pub use drawing::draw_toasts;
 
-/// Saved state of a native OpenCode chat tab.
+/// A native tab's draft and held messages.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct OpenCodeChatRow {
-    requests: crate::attention::RequestMarks,
-    session: Option<String>,
-    planned_session: Option<String>,
-    project: Option<String>,
     draft: Option<DraftText>,
     unsent: Vec<crate::opencode_chat::types::Unsent>,
 }
@@ -123,7 +117,7 @@ pub(crate) fn merge_native_work(kept: &mut Entry, other: &mut Entry) {
     }
 }
 
-/// Preserve OpenCode unsent messages in full without clipping text or dropping entries beyond a
+/// Preserve unsent messages in full without clipping text or dropping entries beyond a
 /// count cap (limits are enforced before accepting new text or sends in the composer).
 fn clean_oc_unsent(items: &[crate::opencode_chat::types::Unsent]) -> Vec<crate::opencode_chat::types::Unsent> {
     let mut out: Vec<crate::opencode_chat::types::Unsent> = Vec::new();
@@ -167,7 +161,7 @@ fn decode_oc_unsent(v: &Value, files: &pictures::Files) -> Vec<crate::opencode_c
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Entry {
-    /// The session to resume. Empty for an OpenCode tab, and for a new conversation that had
+    /// The session to resume. Empty for a native tab, and for a new conversation that had
     /// only a draft ([`Entry::fresh`]).
     id: String,
     account: String,
@@ -175,14 +169,7 @@ pub(crate) struct Entry {
     pub(crate) active: bool,
     /// Saved chat view.
     chat: Option<bool>,
-    /// An OpenCode tab in `cwd` (`id` and `account` are empty).
-    opencode: bool,
-    /// When `Some`, this OpenCode row is a native chat tab (`"mode": "chat"`).
     opencode_chat: Option<OpenCodeChatRow>,
-    /// When `Some`, this OpenCode terminal row was opened as a companion for that exact session
-    /// (`"mode": "terminal"`, `"sessionID": ...`); offered on restart instead of auto-launched.
-    opencode_companion: Option<String>,
-    parked_chat: Option<OpenCodeChatRow>,
     /// The tab's panes when it was split (`panes::saved`).
     panes: Option<Value>,
     /// What the user typed into Chat's message box and did not send, with the files attached
@@ -212,9 +199,6 @@ pub(crate) struct Entry {
     handover_point: Option<claude_switch_core::compact::HardPoint>,
     /// Per-tab "Where it continues" override (`TabAuto::continue_in`); `None` uses the setting.
     handover_continue_in: Option<claude_switch_core::compact::ContinueIn>,
-    /// A native agent tab (`"kind": "native"`, `native_chat_tab`). Such a row is also marked
-    /// `opencode`, so nothing of a Claude row (account, rename, drafts) applies to it, and it is
-    /// routed before every OpenCode branch.
     pub(crate) native: Option<crate::native_chat_tab::NativeTab>,
     /// A native tab's questions and whether the user has seen each, so a restart does not call
     /// them new.
@@ -486,9 +470,6 @@ pub struct Restore {
     kept: Vec<Entry>,
     /// Expired drafts and failed saved tabs. Only an explicit recovery request opens them.
     deferred: VecDeque<Entry>,
-    /// OpenCode tabs saved by an earlier version, kept until the user answers their notice.
-    retired: Vec<Entry>,
-    retired_told: bool,
     /// Exact orphan rows already handled while the main snapshot was unreadable.
     answered_unread: HashSet<String>,
     failures: Vec<String>,
@@ -565,20 +546,17 @@ impl Entry {
     /// A Claude tab whose conversation had not started (no session to resume) and whose message
     /// box held a draft: it reopens as a new session in its folder with the draft in the box.
     fn fresh(&self) -> bool {
-        self.id.is_empty() && !self.opencode
+        self.id.is_empty() && self.native.is_none()
     }
 
-    fn opencode(cwd: PathBuf, active: bool) -> Self {
+    fn empty(cwd: PathBuf, active: bool) -> Self {
         Self {
             id: String::new(),
             account: String::new(),
             cwd,
             active,
             chat: None,
-            opencode: true,
             opencode_chat: None,
-            parked_chat: None,
-            opencode_companion: None,
             panes: None,
             draft: None,
             rename: None,
@@ -607,7 +585,7 @@ impl Entry {
         requests: crate::attention::RequestMarks,
         offered: u8,
     ) -> Self {
-        Self { native: Some(native), native_requests: requests, offered, ..Self::opencode(cwd, active) }
+        Self { native: Some(native), native_requests: requests, offered, ..Self::empty(cwd, active) }
     }
 
     /// Updates a saved native row's draft and unsent messages to match the live composer state
@@ -656,10 +634,6 @@ impl Entry {
         entry
     }
 
-    fn opencode_chat(cwd: PathBuf, active: bool, chat: OpenCodeChatRow, offered: u8) -> Self {
-        Self { opencode_chat: Some(chat), offered, ..Self::opencode(cwd, active) }
-    }
-
     /// True when any saved draft or held message on this row had a picture that failed or timed out.
     pub(crate) fn has_unavailable_picture(&self) -> bool {
         self.opencode_chat.as_ref().is_some_and(|c| {
@@ -667,16 +641,9 @@ impl Entry {
         })
     }
 
-    fn saved_opencode_id(&self) -> Option<&str> {
-        self.opencode_chat
-            .as_ref()
-            .and_then(|c| c.session.as_deref().or(c.planned_session.as_deref()))
-            .or(self.opencode_companion.as_deref())
-    }
-
     fn has_saved_draft(&self) -> bool {
         self.draft.is_some()
-            || self.opencode_chat.iter().chain(&self.parked_chat).any(|oc| oc.draft.is_some() || !oc.unsent.is_empty())
+            || self.opencode_chat.as_ref().is_some_and(|oc| oc.draft.is_some() || !oc.unsent.is_empty())
     }
 }
 
@@ -701,16 +668,7 @@ fn folder_default_of(row: &Value) -> Option<(PathBuf, App, bool)> {
     folder.is_absolute().then_some((folder, app, value["byOwner"].as_bool()?))
 }
 
-impl crate::tabs::Tab {}
-
 fn read_chat(row: &Value, files: &pictures::Files) -> OpenCodeChatRow {
-    let session = row["sessionID"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s)).map(str::to_owned);
-    let planned_session = if session.is_some() {
-        None
-    } else {
-        row["plannedSessionID"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s)).map(str::to_owned)
-    };
-    let project = row["projectID"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s)).map(str::to_owned);
     let draft = row["draft"].as_str().and_then(|s| {
         let mut prompt = PromptText::from_parts(s, &row["draftMetadata"]);
         pictures::resolve(&mut prompt, &row["draftFiles"], files);
@@ -726,8 +684,7 @@ fn read_chat(row: &Value, files: &pictures::Files) -> OpenCodeChatRow {
         Some(DraftText { prompt, shown })
     });
     let unsent = decode_oc_unsent(&row["unsent"], files);
-    let requests = read_requests(row);
-    OpenCodeChatRow { requests, session, planned_session, project, draft, unsent }
+    OpenCodeChatRow { draft, unsent }
 }
 
 /// A row's questions and whether each was seen (`"requests"`).
@@ -755,15 +712,6 @@ fn write_requests(obj: &mut Value, requests: &crate::attention::RequestMarks) {
 }
 
 fn write_chat(obj: &mut Value, oc: &OpenCodeChatRow, files: &mut pictures::Files) {
-    write_requests(obj, &oc.requests);
-    if let Some(sid) = oc.session.as_deref().filter(|s| crate::opencode_chat_tab::valid_id(s)) {
-        obj["sessionID"] = json!(sid);
-    } else if let Some(psid) = oc.planned_session.as_deref().filter(|s| crate::opencode_chat_tab::valid_id(s)) {
-        obj["plannedSessionID"] = json!(psid);
-    }
-    if let Some(pid) = oc.project.as_deref().filter(|s| crate::opencode_chat_tab::valid_id(s)) {
-        obj["projectID"] = json!(pid);
-    }
     if let Some(text) = oc.draft.as_ref().filter(|s| !s.is_empty()) {
         obj["draft"] = json!(text.prompt.full);
         if text.prompt.unavailable {
@@ -893,7 +841,6 @@ fn decode(text: &str) -> VecDeque<Entry> {
 fn decode_with(text: &str, files: &pictures::Files) -> VecDeque<Entry> {
     let Ok(Value::Array(rows)) = serde_json::from_str(text) else { return VecDeque::new() };
     let mut ids = HashSet::new();
-    let mut oc_sessions = HashSet::new();
     let mut out: VecDeque<Entry> = VecDeque::new();
     for row in rows {
         if row["kind"] == "native" {
@@ -907,39 +854,12 @@ fn decode_with(text: &str, files: &pictures::Files) -> VecDeque<Entry> {
             }
             continue;
         }
-        if row["kind"] == "opencode" && row["mode"] == "chat" {
-            let Some(cwd) = row["folder"].as_str().map(PathBuf::from).filter(|p| p.is_absolute()) else {
-                continue;
-            };
-            let Some(active) = row["active"].as_bool() else { continue };
-            let oc = read_chat(&row, files);
-            let entry = Entry::opencode_chat(cwd, active, oc, offered_of(&row));
-            if entry.saved_opencode_id().is_none() || oc_sessions.insert(offer::key(&entry)) {
-                out.push_back(entry);
-            }
+        // Claude sessions have no kind. Ignore retired and unknown kinds before
+        // reserving a session id or choosing the active tab.
+        if row.get("kind").is_some() && row["kind"] != "new" {
             continue;
         }
         let entry = (|| -> Option<Entry> {
-            if row["kind"] == "opencode" {
-                let cwd = PathBuf::from(row["folder"].as_str()?);
-                let active = row["active"].as_bool()?;
-                if !cwd.is_absolute() {
-                    return None;
-                }
-                let opencode_companion = if row["mode"] == "terminal" {
-                    row["sessionID"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s)).map(str::to_owned)
-                } else {
-                    None
-                };
-                return Some(Entry {
-                    opencode_companion,
-                    chat: (row["parkedChat"].is_object() && row["chatPicker"] == true).then_some(true),
-                    parked_chat: row["parkedChat"].is_object().then(|| read_chat(&row["parkedChat"], files)),
-                    panes: panes_of(&row),
-                    offered: offered_of(&row),
-                    ..Entry::opencode(cwd, active)
-                });
-            }
             if row["kind"] == "new" {
                 let account = row["account"].as_str().filter(|a| !a.is_empty())?;
                 let cwd = PathBuf::from(row["folder"].as_str()?);
@@ -951,7 +871,6 @@ fn decode_with(text: &str, files: &pictures::Files) -> VecDeque<Entry> {
                     chat: row["chat"].as_bool(),
                     panes: panes_of(&row),
                     draft: Some(draft),
-                    opencode: false,
                     offered: offered_of(&row),
                     engine: row.get("engine").and_then(crate::stream_tab::SavedEngine::read),
                     handover_point: row
@@ -960,7 +879,7 @@ fn decode_with(text: &str, files: &pictures::Files) -> VecDeque<Entry> {
                     handover_continue_in: row
                         .get("handoverContinueIn")
                         .and_then(claude_switch_core::compact::ContinueIn::from_json),
-                    ..Entry::opencode(cwd, active)
+                    ..Entry::empty(cwd, active)
                 });
             }
             let id = row["id"].as_str()?;
@@ -974,10 +893,7 @@ fn decode_with(text: &str, files: &pictures::Files) -> VecDeque<Entry> {
                     cwd,
                     active,
                     chat: row["chat"].as_bool(),
-                    opencode: false,
                     opencode_chat: None,
-                    parked_chat: None,
-                    opencode_companion: None,
                     panes: panes_of(&row),
                     draft: draft_of(&row),
                     rename: rename_from(&row),
@@ -1141,29 +1057,6 @@ fn encode_with(rows: impl IntoIterator<Item = Entry>, files: &mut pictures::File
                     }
                     write_requests(&mut obj, &row.native_requests);
                     obj
-                } else if let Some(oc) = &row.opencode_chat {
-                    let mut obj = json!({
-                        "kind": "opencode",
-                        "mode": "chat",
-                        "folder": row.cwd.to_str()?,
-                        "active": row.active,
-                    });
-                    write_chat(&mut obj, oc,files);
-                    obj
-                } else if row.opencode {
-                    if let Some(sid) =
-                        row.opencode_companion.as_deref().filter(|s| crate::opencode_chat_tab::valid_id(s))
-                    {
-                        json!({
-                            "kind": "opencode",
-                            "mode": "terminal",
-                            "sessionID": sid,
-                            "folder": row.cwd.to_str()?,
-                            "active": row.active,
-                        })
-                    } else {
-                        json!({"kind": "opencode", "folder": row.cwd.to_str()?, "active": row.active})
-                    }
                 } else if row.id.is_empty() {
                     // A new conversation is saved for its draft.
                     draft.as_ref()?;
@@ -1173,43 +1066,35 @@ fn encode_with(rows: impl IntoIterator<Item = Entry>, files: &mut pictures::File
                     json!({"id": row.id, "account": row.account, "folder": row.cwd.to_str()?, "active": row.active,
                     "chat":row.chat})
                 };
-                if let Some(parked) = &row.parked_chat {
-                    v["mode"] = json!("terminal");
-                    if row.chat == Some(true) {
-                        v["chatPicker"] = json!(true);
-                    }
-                    v["parkedChat"] = json!({});
-                    write_chat(&mut v["parkedChat"], parked,files);
-                }
                 if let Some(panes) = row.panes {
                     v["panes"] = panes;
                 }
-                if let Some(draft) = draft.filter(|_| !row.opencode) {
+                if let Some(draft) = draft.filter(|_| row.native.is_none()) {
                     v["draft"] = draft;
                 }
-                if let Some((name, after_handover)) = row.rename.filter(|_| !row.opencode) {
+                if let Some((name, after_handover)) = row.rename.filter(|_| row.native.is_none()) {
                     v["rename"] = json!({"name": name, "afterHandover": after_handover});
                 }
                 if row.offered > 0 {
                     v["offered"] = json!(row.offered);
                 }
-                if row.unverified && !row.opencode && !row.id.is_empty() {
+                if row.unverified && row.native.is_none() && !row.id.is_empty() {
                     v["unverified"] = json!(true);
                 }
-                if let Some(engine) = row.engine.filter(|_| !row.opencode) {
+                if let Some(engine) = row.engine.filter(|_| row.native.is_none()) {
                     v["engine"] = json!(engine.key());
                 }
-                if let Some(point) = row.handover_point.filter(|_| !row.opencode) {
+                if let Some(point) = row.handover_point.filter(|_| row.native.is_none()) {
                     v["handoverPoint"] = point.to_json();
                 }
-                if let Some(continue_in) = row.handover_continue_in.filter(|_| !row.opencode) {
+                if let Some(continue_in) = row.handover_continue_in.filter(|_| row.native.is_none()) {
                     v["handoverContinueIn"] = continue_in.to_json();
                 }
-                if let Some(owner) = row.expected_owner.filter(|o| !o.is_empty() && !row.opencode && !row.id.is_empty())
+                if let Some(owner) = row.expected_owner.filter(|o| !o.is_empty() && row.native.is_none() && !row.id.is_empty())
                 {
                     v["expectedOwner"] = json!(owner);
                 }
-                if !row.opencode && !row.id.is_empty() {
+                if row.native.is_none() && !row.id.is_empty() {
                     if let Some(approval) = row.approval {
                         v["resumeApproval"] = approval.json();
                     }
@@ -1269,10 +1154,7 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             cwd,
             active: tabs.active == Some(t.id),
             chat: t.pane.as_ref().map(|p| p.chat.enabled),
-            opencode: false,
             opencode_chat: None,
-            parked_chat: None,
-            opencode_companion: None,
             panes: crate::panes::saved::save(&t.panes),
             draft: draft_of_tab(t),
             rename,
@@ -1312,7 +1194,6 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             chat: t.pane.as_ref().map(|p| p.chat.enabled),
             panes: crate::panes::saved::save(&t.panes),
             draft: Some(draft),
-            opencode: false,
             unverified: true,
             engine: crate::stream_tab::SavedEngine::of(t),
             expected_owner: t.expected_owner.clone(),
@@ -1321,7 +1202,7 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             folder_default: t.open_folders.as_ref().and_then(|folders| folders.default.clone()),
             handover_point: t.auto.point,
             handover_continue_in: t.auto.continue_in,
-            ..Entry::opencode(t.cwd.clone()?, tabs.active == Some(t.id))
+            ..Entry::empty(t.cwd.clone()?, tabs.active == Some(t.id))
         })
     };
     // A new conversation not yet started has no session to resume. It is saved when its message
@@ -1339,11 +1220,10 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             chat: Some(pane.chat.enabled),
             panes: crate::panes::saved::save(&t.panes),
             draft: Some(draft),
-            opencode: false,
             engine: crate::stream_tab::SavedEngine::of(t),
             handover_point: t.auto.point,
             handover_continue_in: t.auto.continue_in,
-            ..Entry::opencode(t.cwd.clone()?, tabs.active == Some(t.id))
+            ..Entry::empty(t.cwd.clone()?, tabs.active == Some(t.id))
         })
     };
     let active = tabs.shown().and_then(entry).map(|t| t.id.to_ascii_lowercase());
@@ -1364,21 +1244,14 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
                     let unsent = clean_oc_unsent(&pane.attach().unsent);
                     let draft = pane.draft().filter(|draft| !draft.is_empty());
                     if draft.is_some() || !unsent.is_empty() {
-                        row.opencode_chat = Some(OpenCodeChatRow {
-                            requests: Default::default(),
-                            session: None,
-                            planned_session: None,
-                            project: None,
-                            draft,
-                            unsent,
-                        });
+                        row.opencode_chat = Some(OpenCodeChatRow { draft, unsent });
                     }
                 }
                 return Some(row);
             }
             if t.native_opening.is_some() {
                 // Native-opening placeholders are serialized solely by their `NativeOpenJob`
-                // (`native_open_job_save_entry`), never as OpenCode chat rows.
+                // (`native_open_job_save_entry`).
                 return None;
             }
             entry(t).or_else(|| unverified(t)).or_else(|| fresh(t))
@@ -1879,9 +1752,8 @@ impl AppState {
                     .restore
                     .without_paused(decode_with(text, &self.restore.pictures).into())
                     .into_iter()
-                    .filter(|row| row.offered == offer::UPDATE_RETRY || row.retired())
+                    .filter(|row| row.offered == offer::UPDATE_RETRY)
                     .collect();
-                let retry = self.restore.retire(retry);
                 self.restore.deferred = autosave::union(retry, std::mem::take(&mut self.restore.deferred)).into();
             }
             file.iter().flat_map(|file| side::orphans(file)).for_each(|(_, left)| left.remove());
@@ -1900,10 +1772,7 @@ impl AppState {
                     cwd: s.cwd,
                     active: i == 1,
                     chat: None,
-                    opencode: false,
                     opencode_chat: None,
-                    parked_chat: None,
-                    opencode_companion: None,
                     panes: None,
                     draft: None,
                     rename: None,
@@ -1961,7 +1830,6 @@ impl AppState {
         }
         let pending = std::mem::take(&mut self.restore.pending);
         let pending = self.restore.without_paused(pending.into());
-        let pending = self.restore.retire(pending);
         self.restore.pending = offer::partition(pending, &mut self.restore.deferred).into();
     }
 
@@ -2021,8 +1889,7 @@ impl AppState {
 
     pub fn save_tab_restore(&mut self) -> Result<(), Refusal> {
         self.autosave_drain();
-        // Drain any pending OpenCode hub updates so quit snapshots include the latest session ID
-        // and settled/unsent outbox before detaching.
+        // Include the latest native outbox before detaching.
         self.drain_opencode_chats(Instant::now());
         let restarting = self.switch_update.restarting;
         // The saved tabs are the first window's: a second one neither restores nor replaces them
@@ -2222,7 +2089,7 @@ impl AppState {
 
     fn next_restore_tab(&mut self, now: Instant) {
         while let Some(front) = self.restore.pending.front() {
-            if !front.opencode {
+            if front.native.is_none() {
                 let account = front.account.clone();
                 if !self.launch_ready(Some(&account)) {
                     self.restore.profile_wait = true;
@@ -2726,14 +2593,7 @@ impl AppState {
             let draft = pane.draft();
             let mut merged = item.clone();
             merged.native_requests = tab.attention.request_marks();
-            merged.opencode_chat = Some(OpenCodeChatRow {
-                requests: Default::default(),
-                session: None,
-                planned_session: None,
-                project: None,
-                draft: draft.clone(),
-                unsent: attach.unsent.clone(),
-            });
+            merged.opencode_chat = Some(OpenCodeChatRow { draft: draft.clone(), unsent: attach.unsent.clone() });
             let mut incoming = item.clone();
             merge_native_work(&mut merged, &mut incoming);
             if let Some(work) = merged.opencode_chat {
@@ -2763,7 +2623,7 @@ impl AppState {
         let Some(draft) = item.draft.clone() else {
             return false;
         };
-        if item.opencode {
+        if item.native.is_some() {
             return false;
         }
         if reason == ALREADY_OPEN {
@@ -3029,14 +2889,7 @@ mod tests {
                 let mut files = pictures::Files::new();
                 write_chat(
                     &mut row,
-                    &OpenCodeChatRow {
-                        requests: Default::default(),
-                        session: None,
-                        planned_session: None,
-                        project: None,
-                        draft: None,
-                        unsent: vec![Unsent::new(held.id, held.text)],
-                    },
+                    &OpenCodeChatRow { draft: None, unsent: vec![Unsent::new(held.id, held.text)] },
                     &mut files,
                 );
                 drop(pane);
@@ -3114,18 +2967,7 @@ mod tests {
         drop(pane);
         let mut row = json!({});
         let mut files = pictures::Files::new();
-        write_chat(
-            &mut row,
-            &OpenCodeChatRow {
-                requests: Default::default(),
-                session: None,
-                planned_session: None,
-                project: None,
-                draft: None,
-                unsent: staged,
-            },
-            &mut files,
-        );
+        write_chat(&mut row, &OpenCodeChatRow { draft: None, unsent: staged }, &mut files);
         assert_eq!(row["unsent"][0]["nativeHandover"], json!(true), "{row}");
         // Switch exited between the checkpoint and the send: the tab is reopened from the row.
         let unsent = decode_oc_unsent(&row["unsent"], &files);
@@ -3222,9 +3064,6 @@ mod tests {
             cwd: app.sessions[2].cwd.clone(),
             active: true,
             chat: None,
-            opencode: false,
-            parked_chat: None,
-            opencode_companion: None,
             opencode_chat: None,
             panes: Some(layout.clone()),
             draft: None,
@@ -3281,10 +3120,7 @@ mod tests {
             cwd: app.sessions[2].cwd.clone(),
             active: true,
             chat: None,
-            opencode: false,
             opencode_chat: None,
-            parked_chat: None,
-            opencode_companion: None,
             panes: None,
             draft: None,
             rename: None,
@@ -3352,10 +3188,7 @@ mod tests {
             cwd: app.sessions[2].cwd.clone(),
             active: true,
             chat: None,
-            opencode: false,
             opencode_chat: None,
-            parked_chat: None,
-            opencode_companion: None,
             panes: None,
             draft: None,
             rename: None,
@@ -3401,10 +3234,7 @@ mod tests {
             cwd: std::env::temp_dir().join("folder"),
             active: true,
             chat: Some(true),
-            opencode: false,
             opencode_chat: None,
-            parked_chat: None,
-            opencode_companion: None,
             panes: None,
             draft: None,
             rename: None,
@@ -3533,10 +3363,7 @@ mod tests {
             cwd: crate::testing::native("C:/a").into(),
             active: true,
             chat: None,
-            opencode: false,
             opencode_chat: None,
-            parked_chat: None,
-            opencode_companion: None,
             panes: None,
             draft: None,
             rename: None,
@@ -3600,10 +3427,7 @@ mod tests {
             cwd: crate::testing::native("C:/a").into(),
             active: true,
             chat: None,
-            opencode: false,
             opencode_chat: None,
-            parked_chat: None,
-            opencode_companion: None,
             panes: None,
             draft: None,
             rename: None,
@@ -3733,10 +3557,7 @@ mod tests {
             cwd: std::env::temp_dir(),
             active: false,
             chat: Some(true),
-            opencode: false,
             opencode_chat: None,
-            parked_chat: None,
-            opencode_companion: None,
             panes: None,
             draft: None,
             rename: None,
@@ -4002,12 +3823,10 @@ mod tests {
     }
 
     #[test]
-    fn opencode_chat_rows_round_trip_without_clipping_and_stay_compatible_with_older_switch() {
+    fn native_chat_rows_round_trip_without_clipping() {
         use crate::opencode_chat::types::Unsent;
 
-        let folder = std::env::temp_dir().join("cs-oc-roundtrip");
-
-        // Save a chat tab with session id, project, draft, and unsent messages (including >1 MiB and >32):
+        // Save a native tab with session id, draft, and unsent messages (including >1 MiB and >32):
         // saving and decoding must preserve existing oversized rows and text in full.
         let one_mib = 1024 * 1024;
         let mut unsent: Vec<Unsent> = (0..40).map(|i| Unsent::new(format!("msg_{i}"), format!("body {i}"))).collect();
@@ -4015,162 +3834,44 @@ mod tests {
         let long_unsent_len = unsent[0].text.len();
         let long_draft = "a".repeat(one_mib + 500);
         let long_draft_len = long_draft.len();
-        let saved = Entry::opencode_chat(
-            folder.clone(),
-            true,
-            OpenCodeChatRow {
-                session: Some("ses_exact_1".into()),
-                project: Some("proj_1".into()),
-                draft: Some(long_draft.into()),
-                unsent,
-                ..Default::default()
-            },
-            0,
-        );
-        let read = decode(&encode([saved.clone()]));
-        let oc = read[0].opencode_chat.as_ref().expect("saved as OpenCode chat");
+        let saved =
+            Entry::native_draft_recovery(std::env::temp_dir(), A.into(), None, None, Some(long_draft.into()), unsent);
+        let read = decode(&encode([saved]));
+        let oc = read[0].opencode_chat.as_ref().expect("saved as native chat");
         assert_eq!(oc.draft.as_deref().map(str::len), Some(long_draft_len), "draft never clipped");
         assert_eq!(oc.unsent.len(), 40, "unsent messages past 32 never dropped");
         assert_eq!(oc.unsent[0].text.len(), long_unsent_len, "unsent text never clipped");
-
-        // Encode alongside a Claude row and a legacy OpenCode row.
-        let claude = entry(A);
-        let legacy = Entry::opencode(folder.clone(), false);
-        let text = encode([claude.clone(), legacy.clone(), saved.clone()]);
-        let decoded = decode(&text);
-        assert_eq!(decoded.len(), 3);
-        assert_eq!(decoded[0], claude);
-        assert_eq!(decoded[1], legacy, "old row still decodes as legacy terminal OpenCode tab");
-        assert_eq!(decoded[2], saved, "new row round-trips whole");
-
-        // Simulate an older Switch reading the new JSON (pre-chat decode ignores unknown keys).
-        let raw: Vec<Value> = serde_json::from_str(&text).unwrap();
-        let older_claude_ids: Vec<String> = raw
-            .iter()
-            .filter_map(|row| {
-                if row["kind"] == "opencode" || row["kind"] == "new" {
-                    return None;
-                }
-                row["id"].as_str().map(str::to_owned)
-            })
-            .collect();
-        let older_opencode_folders: Vec<String> = raw
-            .iter()
-            .filter_map(|row| (row["kind"] == "opencode").then(|| row["folder"].as_str()).flatten().map(str::to_owned))
-            .collect();
-        assert_eq!(older_claude_ids, [A], "older Switch keeps its Claude tabs");
-        assert_eq!(older_opencode_folders.len(), 2, "older Switch tolerates extra keys on opencode rows");
     }
 
     #[test]
-    fn duplicate_chat_work_stays_separate_through_decode_and_union() {
+    fn duplicate_native_work_stays_whole_through_decode_and_union() {
         use crate::opencode_chat::types::Unsent;
-
-        let folder = std::env::temp_dir().join("cs-oc-duplicate");
-
-        // 1. Keep each draft with its own unsent list.
-        let raw = json!([
-            {
-                "kind": "opencode",
-                "mode": "chat",
-                "folder": folder.to_string_lossy(),
-                "active": true,
-                "sessionID": "ses_dup",
-                "draft": "first draft",
-                "unsent": [{"id": "m1", "text": "unsent one"}]
-            },
-            {
-                "kind": "opencode",
-                "mode": "chat",
-                "folder": folder.to_string_lossy(),
-                "active": false,
-                "sessionID": "ses_dup",
-                "projectID": "proj_dup",
-                "draft": "second draft",
-                "unsent": [{"id": "m1", "text": "unsent one"}, {"id": "m2", "text": "unsent two"}]
-            }
-        ])
-        .to_string();
-        let decoded = decode(&raw);
-        assert_eq!(decoded.len(), 2);
-        let first = decoded[0].opencode_chat.as_ref().unwrap();
-        assert_eq!(first.draft.as_deref(), Some("first draft"));
-        assert_eq!(first.unsent, [Unsent::new("m1", "unsent one")]);
-        let second = decoded[1].opencode_chat.as_ref().unwrap();
-        assert_eq!(second.project.as_deref(), Some("proj_dup"));
-        assert_eq!(second.draft.as_deref(), Some("second draft"));
-        assert_eq!(second.unsent, [Unsent::new("m1", "unsent one"), Unsent::new("m2", "unsent two")]);
-
-        // 2. Autosave may discard only identical copies of work.
-        let kept = Entry::opencode_chat(
-            folder.clone(),
-            true,
-            OpenCodeChatRow {
-                requests: Default::default(),
-                session: Some("ses_u".into()),
-                planned_session: None,
-                project: None,
-                draft: Some("open draft".into()),
-                unsent: vec![Unsent::new("u1", "first unsent")],
-            },
-            0,
-        );
-        let extra = Entry::opencode_chat(
-            folder.clone(),
-            false,
-            OpenCodeChatRow {
-                requests: Default::default(),
-                session: Some("ses_u".into()),
-                planned_session: None,
-                project: Some("proj_u".into()),
-                draft: Some("other window draft".into()),
-                unsent: vec![Unsent::new("u1", "first unsent"), Unsent::new("u2", "second unsent")],
-            },
-            0,
-        );
+        let make = |letter: &str| {
+            let unsent = (0..20).map(|i| Unsent::new(format!("{letter}_{i}"), format!("msg {letter} {i}"))).collect();
+            Entry::native_draft_recovery(
+                std::env::temp_dir(),
+                A.into(),
+                None,
+                None,
+                Some(letter.repeat(700 * 1024).into()),
+                unsent,
+            )
+        };
+        let kept = make("a");
+        let extra = make("b");
         let combined = autosave::union(vec![kept.clone()], [kept.clone(), extra.clone()]);
-        assert_eq!(combined, [kept, extra]);
-    }
-
-    #[test]
-    fn opencode_chat_union_and_decode_never_clip_or_drop_past_limits() {
-        use crate::opencode_chat::types::Unsent;
-
-        let folder = std::env::temp_dir().join("cs-oc-merge-full");
-        let part_a = "x".repeat(700 * 1024);
-        let part_b = "y".repeat(700 * 1024);
-        let unsent_a: Vec<Unsent> = (0..20).map(|i| Unsent::new(format!("a_{i}"), format!("msg a {i}"))).collect();
-        let unsent_b: Vec<Unsent> = (0..20).map(|i| Unsent::new(format!("b_{i}"), format!("msg b {i}"))).collect();
-
-        let kept = Entry::opencode_chat(
-            folder.clone(),
-            true,
-            OpenCodeChatRow {
-                requests: Default::default(),
-                session: Some("ses_big".into()),
-                planned_session: None,
-                project: None,
-                draft: Some(part_a.clone().into()),
-                unsent: unsent_a,
-            },
-            0,
-        );
-        let extra = Entry::opencode_chat(
-            folder,
-            false,
-            OpenCodeChatRow {
-                requests: Default::default(),
-                session: Some("ses_big".into()),
-                planned_session: None,
-                project: None,
-                draft: Some(part_b.clone().into()),
-                unsent: unsent_b,
-            },
-            0,
-        );
-        let combined = autosave::union(vec![kept.clone()], [extra.clone()]);
-        assert_eq!(combined, [kept, extra]);
-        assert_eq!(decode(&encode(combined.clone())), combined);
+        let decoded = decode(&encode([kept, extra]));
+        for rows in [combined, Vec::from(decoded)] {
+            assert_eq!(rows.len(), 1);
+            let work = rows[0].opencode_chat.as_ref().unwrap();
+            assert_eq!(work.draft.as_deref(), Some("a".repeat(700 * 1024).as_str()));
+            assert_eq!(work.unsent.len(), 41);
+            assert_eq!(work.unsent[0].text.full, "msg a 0");
+            assert_eq!(work.unsent[39].text.full, "msg b 19");
+            assert!(work.unsent[40].is_draft());
+            assert_eq!(work.unsent[40].text.full, "b".repeat(700 * 1024));
+            assert_eq!(decode(&encode(rows.clone())), rows);
+        }
     }
 
     #[test]
