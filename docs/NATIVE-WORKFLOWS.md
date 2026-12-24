@@ -35,29 +35,54 @@ single-agent runs". Neither moves the plan out of the conversation.
 ## What was measured
 
 One task on this repository: four source files of `crates/agent` (about 500 lines) with eight
-faults planted, two in each; find them. Same files, model (Claude Haiku 5.5 through a saved
-gateway endpoint), effort (low) and commit for every row, one run each, with the headless program.
-Tokens are what the session files record.
+faults planted, two in each; find them. Claude Haiku 5.5 at low effort through a saved gateway
+endpoint, one run for each row, with the headless program. Tokens are what the session files
+record.
 
 | How | Model calls | Input, not cached | Input, cached | Output | Time | Faults found |
 | :- | -: | -: | -: | -: | -: | -: |
 | One chat, reading the files itself | 3 | 11,617 | 32,414 | 1,805 | 10 s | 6 of 8 |
 | Task: one subagent for each file | 10 | 53,134 | 61,066 | 4,082 | 14 s | 7 of 8 |
-| Lean agents, the file in the prompt, no tools (prototype of a workflow's fan-out) | 4 | 12,888 | 3,424 | 3,052 | 14 s | 8 of 8 |
-| The Workflow tool itself, chat included | WF_CALLS | WF_UNCACHED | WF_CACHED | WF_OUTPUT | WF_TIME | WF_FOUND |
+| Lean agents, the file in the prompt, no tools (a prototype of the fan-out, without a chat) | 4 | 12,888 | 3,424 | 3,052 | 14 s | 8 of 8 |
+| The Workflow tool, chat included | 7 | 16,706 | 35,337 | 2,471 | 10 s | 8 of 8 |
+
+The last row is the tool as built. The chat asked for the plan's form, wrote a plan (a `read` step,
+one agent for each file with no tools, and a `lines` step that merged their lines without a model)
+and answered from the result. Of the row, the chat's three calls are 3,158 tokens not cached,
+35,337 cached and 1,405 output; the four agents are 13,548 and 1,066, each in one request of 2,800
+to 4,000 tokens: its file and a few lines. The engine's own count of the run, 14,614, is the
+session files' to the token. The chat chose Claude Sonnet 5.6 at medium effort for its agents by
+itself, so the agents' tokens in that row are a dearer model's; the plan's form now tells the
+model not to name a stronger model than the chat's unasked, which no real run has tried yet.
 
 What the rows say, and what they do not:
 
-- Against **subagents** the fan-out costs about a quarter of the input (12,888 against 53,134
-  tokens not read from a cache): a Task child carries the tab's whole fixed part, about 10,000
-  tokens here (tools 6,000, instruction files 3,000, the prompt 1,500) and far more in a chat with
-  many MCP tools, and then reads its file in a second model call that sends all of it again.
-- Against **one chat** it is not cheaper on a task this small. The chat read four files in one
-  step and paid for its fixed part once, mostly from the cache. A workflow starts to win when the
-  material no longer fits one context comfortably, or when the per-item work is independent and
-  wide; below that the tool's own description tells the model to do the work in the chat.
+- Against **subagents** the workflow used under a third of the input (16,706 against 53,134
+  tokens not read from a cache) and three fifths of the output, chat included. A Task child
+  carries the tab's whole fixed part, about 10,000 tokens here (tools 6,000, instruction files
+  3,000, the prompt 1,500) and far more in a chat with many MCP tools, and then reads its file in
+  a second model call that sends all of it again.
+- Against **one chat** it is not cheaper on a task this small: 16,706 against 11,617. The chat
+  read four files in one step and paid for its fixed part once, mostly from the cache; a workflow
+  adds the plan's form (about 1,500 tokens, once in a chat), the plan and the result. It starts to
+  win when the material no longer fits one context comfortably, or when the per-item work is
+  independent and wide; below that the tool's own description tells the model to leave it alone.
 - "Faults found" is one run per row: the direction is plausible (an agent with one file and
   nothing else looks harder at it), the numbers are not a result.
+
+**Getting the tool called took three tries**, each a real run, and that is a result too:
+
+| Asked | The tool's description said | What the chat did |
+| :- | :- | :- |
+| "Review the four files … with a workflow: one agent per file, each file given to its agent already read" | "Use it only when the user asks for a workflow." | Read the four files, then started four Task subagents with a file pasted into each prompt: 62,398 tokens not cached, 43,259 cached, 10,076 output, 34 s. The dearest way of all. |
+| The same | "… use this and not Task." | Read the four files and answered alone, as the chat of the first row did: 10,496 tokens not cached, 22,348 cached, 1,700 output, 8 s, 5 of 8 faults. |
+| "Run a workflow to review the four files …: one agent per file, the workflow reads each file for its agent" | "… use this and not Task, and read no files for it yourself: its steps read them for its agents." | Called the tool: the last row above. |
+
+Both misses began with the chat reading the files, after which a workflow has no point. The
+request and the description both changed before the third try, so it does not say which of the
+two did it. A small model at low effort is the hard case and the only one tried: not a stronger
+model, not another provider's, and not a chat with **Workflows** on that is left to decide by
+itself.
 
 Each saving that could be isolated, with four agents and a shared part of about 10,700 tokens:
 
@@ -68,7 +93,7 @@ Each saving that could be isolated, with four agents and a shared part of about 
 | The shared part at the head of the user message instead | Measured: never cached, alone or at once (this endpoint caches instructions and tools). |
 | Only the tools a step needs | Measured: the fixed part is 10,787 tokens with everything, 2,976 with three reading tools and no instruction files, 1,565 with no tools. |
 | The files given already read | Measured in the first table: one model call for an agent in place of two or three. |
-| Steps without a model, the result filtered in code | Not measured separately: such a step makes no request at all. |
+| Steps without a model, the result filtered in code | In the first table's last row a `read` step gave the agents their files and a `lines` step merged their replies: no request for either. |
 
 ## The plan
 
@@ -152,9 +177,12 @@ of a file unless the step says otherwise.
   ended at one. **Resume** on the card is the user's word and gives the run its limits again, so a
   run that was stopped or cut off with all its agents started goes on at the first click.
 
-What the tool adds to every request of every native chat: its description and schema, about 550
-characters with workflows off and 660 with them on (WF_TOOL_TOKENS). The plan's form, about 2,800
-characters (700 tokens), is sent only when the model asks for it.
+What the tool adds to every request of every native chat: its name, description and schema, 624
+characters with workflows off and 742 with them on. The endpoint counted about 310 tokens for the
+first (a request with the tool against one without it: 290, measured with a description 71
+characters shorter) and by that about 340 for the second, a schema being mostly marks. After a
+chat's first request they are read from the cache. The plan's form, about 3,500 characters, is
+sent only when the model asks for it, and counted about 1,500 tokens.
 
 ## States and what ends a run
 
@@ -200,8 +228,9 @@ are undone with the turn.
 
 - The effort menu's last entry, **Workflows**, lets the agent start workflows by itself for this
   chat; the effort chip turns purple, as a Claude tab's does for Ultracode. Off (the default), the
-  tool's description tells the model to use it only when the user asks. The change costs one
-  uncached request, since the tool list is part of the cached prefix.
+  tool's description tells the model to use it when the user asks for a workflow and not
+  otherwise. The change costs one uncached request, since the tool list is part of the cached
+  prefix.
 - The Agents tab lists a workflow as a card of the kind Claude tabs show for Claude Code's
   workflows (`view/agent_card.rs`, `view/chat/side/workflows.rs`: the same card, phase headings,
   agent rows and buttons, drawn by shared code). The card has the state, tokens against the limit,

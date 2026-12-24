@@ -602,7 +602,7 @@ fn every_chat_carries_a_small_workflow_tool_whose_words_follow_the_mode() {
     assert!(on["description"].as_str().unwrap().contains("by yourself"), "{on}");
     // What every request of every chat pays for it, in characters; docs/NATIVE-WORKFLOWS.md has it in tokens.
     for tool in [&off, &on] {
-        assert!(tool.to_string().len() < 800, "{} characters", tool.to_string().len());
+        assert!(tool.to_string().len() < 820, "{} characters", tool.to_string().len());
     }
     let names = tools_of(&chat[0]);
     let task = names.iter().position(|n| n == "Task").unwrap();

@@ -462,9 +462,12 @@ can write a plan and let Switch run it in the background, in place of starting s
 and reading every answer itself. Only the plan's result comes back into the chat. How it is built,
 what was measured and what was rejected is in [NATIVE-WORKFLOWS.md](NATIVE-WORKFLOWS.md).
 
-- **Asking for one.** Say "use a workflow". To let the agent decide by itself, turn on **Workflows**
-  at the end of the effort menu; the effort chip turns purple. It is off by default and kept per
-  chat. Either way the tool adds about 150 tokens to each request.
+- **Asking for one.** Ask for the workflow itself: "Run a workflow to review these files, one agent
+  per file." A small model at low effort needs it that plainly; asked in passing it has done the
+  work alone or with subagents. To let the agent decide by itself, turn on **Workflows** at the end
+  of the effort menu; the effort chip turns purple. It is off by default and kept per chat. The
+  tool adds about 310 tokens to each request, 340 with Workflows on, read from the cache after a
+  chat's first.
 - **What a plan can do.** Find, search and read files and filter lines without a model, which costs
   nothing; start one agent, or one for each item of a list; run steps in order or at the same time;
   skip a step when an earlier one gave nothing; repeat steps up to five times; name a model and an

@@ -55,16 +55,18 @@ const SAVED: &str = "switch-workflows";
 
 /// The tool's description: every request of every chat carries it, so it is a few sentences and
 /// the plan's form is given on demand ([`plan::help`]). It names Task, because a model that is
-/// asked for a workflow otherwise takes the tool it knows: in the measurement a small model read
-/// the files itself and gave each to a subagent (docs/NATIVE-WORKFLOWS.md, "What was measured").
+/// asked for a workflow otherwise takes the tool it knows, and it says who reads the files,
+/// because a model that has read them sees no use in a workflow any more: in the measurement a
+/// small model read the files and gave each to a subagent, and with Task ruled out read them and
+/// answered alone (docs/NATIVE-WORKFLOWS.md, "What was measured").
 const ASKED: &str = "Runs a workflow, a plan of steps and agents, in the background and returns only its result. When the \
-     user asks for a workflow, use this and not Task. Otherwise do not use it. Call it with {\"help\": true} first for \
-     the plan's form.";
+     user asks for a workflow, use this and not Task, and read no files for it yourself: its steps read them for its \
+     agents. Otherwise do not use it. Call it with {\"help\": true} first for the plan's form.";
 /// The same where the user turned workflows on for the chat: the model decides by itself.
 const FREE: &str = "Runs a workflow, a plan of steps and agents, in the background and returns only its result. Use it by \
      yourself in place of several Task calls for wide work: many files or items for independent agents, or several \
-     checks of the same material. Its agents get their files already read and cost far less. Not for what a few tool \
-     calls do. Call it with {\"help\": true} first for the plan's form.";
+     checks of the same material. Read no files for it yourself: its steps read them for its agents, which costs far \
+     less. Not for what a few tool calls do. Call it with {\"help\": true} first for the plan's form.";
 
 /// What an agent is told in place of the tab's prompt.
 const LEAN: &str = "You do one step of a larger job that a program runs. Do exactly what the message asks and reply with \
@@ -1965,7 +1967,7 @@ mod tests {
         // The description and the schema together, for each of the two descriptions. A request
         // counts more tokens for them than a quarter of the characters: a schema is mostly marks.
         let schema = schema().to_string();
-        for (free, most) in [(false, 600), (true, 740)] {
+        for (free, most) in [(false, 640), (true, 760)] {
             let size = description(free).len() + schema.len() + NAME.len();
             assert!(size < most, "{size} characters with free={free}");
         }
