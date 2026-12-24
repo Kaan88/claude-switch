@@ -129,6 +129,12 @@ mod tests {
     const S: &str = "9c43a701-c0d3-4305-bee8-237fb748723e";
 
     #[test]
+    fn a_summary_written_before_the_reader_understood_rewinds_is_not_reused() {
+        let old = json!({"version":2,"session":S,"basis":3,"mark":"m","body":"old"});
+        assert_eq!(Finished::parse(&serde_json::to_vec(&old).unwrap(), S), None);
+    }
+
+    #[test]
     fn a_summary_nobody_came_back_for_in_a_week_is_not_loaded() {
         let dir = TempDir::new("finished-left");
         let roots = Roots { home: dir.0.join("home"), appdata: dir.0.join("appdata") };

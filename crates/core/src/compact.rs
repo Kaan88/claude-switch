@@ -15,8 +15,8 @@ mod storage;
 mod withheld;
 pub use finished::{Finished, Fit};
 pub use focus::{FOCUS_MAX, FocusKind, clean_focus};
-pub use parts::{PARTS_BUSY, forget_parts_since};
 pub use newest::Newest;
+pub use parts::{PARTS_BUSY, forget_parts_since};
 pub use storage::{
     AUTO_PERCENT, AUTO_TOKENS, AutoHandover, ContinueIn, DEFAULT_IDLE_TOKENS, DEFAULT_TOKENS, HandoverMarker,
     HandoverNote, HardPoint, IDLE_TOKENS, Preferences, discard_unopened, export, list, mark_opened, mark_unopened,

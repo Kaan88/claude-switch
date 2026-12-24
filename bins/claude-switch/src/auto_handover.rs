@@ -3765,6 +3765,13 @@ mod tests {
         assert_eq!(launch.env.get(ENV.0).map(String::as_str), Some("1"));
     }
 
+    #[test]
+    fn a_cancel_near_capacity_can_be_rearmed_before_the_window_runs_out() {
+        let mut auto = TabAuto { regrow: Some(("s".into(), Some(198_000))), ..Default::default() };
+        assert!(!auto.regrown("s", 198_000, (200_000, 190_000)));
+        assert!(auto.regrown("s", 199_500, (200_000, 190_000)));
+    }
+
     fn sample(context: u64, ended: bool) -> Sample {
         Sample {
             tab: 1,

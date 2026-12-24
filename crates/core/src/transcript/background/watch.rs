@@ -651,6 +651,23 @@ mod tests {
     }
 
     #[test]
+    fn two_reports_in_one_delivery_close_both_jobs() {
+        let dir = TempDir::new("two-reports");
+        let path = dir.0.join("session.jsonl");
+        let mut file = File::create(&path).unwrap();
+        let mut append = |r| writeln!(file, "{r}").unwrap();
+        let mut blocks = Vec::new();
+        for id in ["b1", "b2"] {
+            append(call(id, "PowerShell", json!({"command":"build"})));
+            append(result(id, json!("no output path"), json!({"backgroundTaskId":id})));
+            blocks.push(json!({"type":"text","text":notify(id,"completed")["message"]["content"]}));
+        }
+        assert_eq!(open(&path).unwrap(), Some(BackgroundWork::Shell));
+        append(json!({"type":"user","origin":{"kind":"task-notification"},"message":{"content":blocks}}));
+        assert_eq!(open(&path).unwrap(), None);
+    }
+
+    #[test]
     fn review_chat_and_watch_agree_on_id_only_moves_and_terminal_reports() {
         use crate::transcript::{Reader, ShellStatus};
         let dir = TempDir::new("goal-parity");

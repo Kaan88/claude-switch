@@ -614,6 +614,59 @@ mod tests {
         assert!(!data.with_newest(made).append_context("x".into()).contains("ROLLOVER: READY"));
     }
 
+    #[test]
+    fn a_queued_instruction_is_kept_once_even_after_compaction() {
+        let instruction = "Leave the test folder alone.";
+        let chat = Chat::new(
+            "steering",
+            &[
+                user("Fix it."),
+                json!({"type":"attachment","attachment":{
+            "type":"queued_command","commandMode":"prompt","origin":{"kind":"human"},"prompt":instruction}}),
+            ],
+        );
+        assert_eq!(chat.handover(&chat.finished()).matches(instruction).count(), 1);
+        chat.add(&[json!({"type":"system","subtype":"compact_boundary"}), said("Continuing.")]);
+        assert_eq!(chat.handover(&chat.finished()).matches(instruction).count(), 1);
+    }
+
+    #[test]
+    fn a_short_report_cannot_cancel_a_different_tasks_report() {
+        let other = report("<task-notification><task-id>b2</task-id><result>done</result></task-notification>");
+        let chat = Chat::new("different-tasks", &[other, copy("done")]);
+        assert_eq!(chat.all().matches("done").count(), 2);
+    }
+
+    #[test]
+    fn an_empty_queue_slot_still_counts_when_a_message_is_taken() {
+        let chat = Chat::new(
+            "empty-slot",
+            &[
+                json!({"type":"queue-operation","operation":"enqueue","content":""}),
+                json!({"type":"queue-operation","operation":"enqueue","content":"Keep this."}),
+                json!({"type":"queue-operation","operation":"dequeue"}),
+            ],
+        );
+        assert!(chat.all().contains("Keep this."));
+    }
+
+    #[test]
+    fn an_unreadable_user_record_is_not_treated_as_covered() {
+        use std::io::Write as _;
+        let chat = Chat::new("damaged", &[user("Start.")]);
+        let mut file = std::fs::OpenOptions::new().append(true).open(&chat.session.file).unwrap();
+        file.write_all(b"{\"type\":\"user\",\"message\":\n").unwrap();
+        chat.add(&[said("Done.")]);
+        assert!(Handover::read_since(chat.session, "chat".into(), 0, || false).is_err());
+    }
+
+    #[test]
+    fn a_shortened_prompt_appears_once() {
+        let long = format!("Keep this instruction. {}", "word ".repeat(20000));
+        let chat = Chat::new("long-prompt", &[user(&long), said("Okay.")]);
+        assert_eq!(chat.handover(&chat.finished()).matches("Keep this instruction.").count(), 1);
+    }
+
     /// Review M1.
     #[test]
     fn a_recent_prompt_is_in_the_handover_once_and_an_older_one_still_is() {

@@ -307,6 +307,28 @@ mod tests {
     }
 
     #[test]
+    fn assignments_and_quoted_arguments_are_masked_in_full() {
+        for line in [
+            "password = example123",
+            "password = \"example123\"",
+            r#"{"token":"abcdefghijklmno"}"#,
+            "ACCESS_TOKEN=1234567890123456",
+            "curl -u \"alice:example password\"",
+            "Cookie: session=\"example123456\"",
+            "1: -----BEGIN PRIVATE KEY-----\n2: MIIEexample\n3: -----END PRIVATE KEY-----",
+        ] {
+            let masked = text(line);
+            assert!(masked.contains(GONE));
+            assert!(
+                !masked.contains("example")
+                    && !masked.contains(" password")
+                    && !masked.contains("123456")
+                    && !masked.contains("abcdef")
+            );
+        }
+    }
+
+    #[test]
     fn ordinary_results_are_kept_as_they_were() {
         for same in [
             "token: CancelToken, secret: Option<String>",

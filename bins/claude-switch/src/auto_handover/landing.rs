@@ -1012,6 +1012,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn later_instructions_while_the_writer_runs_override_a_ready_note() {
+        let (root, brief) = chat("changed-instructions");
+        let done = ready(
+            attempt(&brief, |_| {
+                add(&brief, json!({"type":"user","message":{"role":"user","content":"Do not merge."}}));
+                Ok("## Goal\n\n> Work.".into())
+            })
+            .0,
+        );
+        assert!(done.text.contains("Do not merge.") && !done.text.contains(NOTE));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_partial_final_line_cannot_be_retried_forever_as_movement() {
+        let (root, brief) = chat("truncated");
+        let mut file = std::fs::OpenOptions::new().append(true).open(&brief.session.file).unwrap();
+        file.write_all(b"{\"type\":\"user\"").unwrap();
+        drop(file);
+        assert!(attempt(&brief, unpaid).0.is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// Reviews F5 and F7.
     #[test]
     fn a_kept_summary_is_looked_for_again_after_an_error_and_its_note_is_old_once_the_user_wrote() {
