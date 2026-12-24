@@ -24,8 +24,8 @@ use mdshared_ui::theme::Palette;
 use crate::opencode_chat::magic_context::SidebarSnapshot;
 use crate::opencode_chat::panels::ChildState;
 use crate::opencode_chat::panels::{
-    ContextUsage, DiffLoadState, FileDiffStatus, MagicContextSidebarState, McpLoadState, McpStatus, PanelSnapshot,
-    TodoStatus, WorkerRun,
+    ContextUsage, DiffLoadState, FileDiffStatus, FlowAct, FlowRun, FlowRunState, MagicContextSidebarState,
+    McpLoadState, McpStatus, PanelSnapshot, TodoStatus, WorkerRun,
 };
 use crate::opencode_chat::types::Command;
 use crate::view::look;
@@ -34,6 +34,7 @@ use crate::view::{
     agent_card::{self, Card},
     agent_status,
     chat::Side,
+    chat::side::workflows as runs,
     segment::{Count, Segment, State, wrapped_rects},
 };
 
@@ -94,6 +95,10 @@ enum PanelHit {
     Child(String),
     /// A worker job's card, by its job id.
     Worker(String),
+    /// A workflow's card, by its id: opens and closes its steps.
+    Flow(String),
+    /// A button under an open workflow.
+    FlowAct(String, FlowAct),
     Todo(usize),
     File(usize),
     RefreshDiff,
@@ -157,6 +162,8 @@ pub(super) struct SidePanel {
     side: Option<Side>,
     folded: BTreeSet<Section>,
     expanded_todos: BTreeSet<usize>,
+    /// The workflows whose steps are shown, by id.
+    open_flows: BTreeSet<String>,
     details: RailScroll,
     cards: RailScroll,
     order: order::Order,
@@ -231,11 +238,124 @@ fn worker_card(run: &WorkerRun) -> Card {
     Card::from_session("Worker job".into(), detail, worker_status(run), run.started_ms(), run.ended_ms())
 }
 
-/// The Agents tab's running and listed entries: subagents and worker jobs.
+/// The Agents tab's running and listed entries: subagents, workflows and worker jobs.
 fn agents_count(panels: &PanelSnapshot) -> (usize, usize) {
     let running = panels.children.iter().filter(|c| c.state.active()).count()
+        + panels.flows.iter().filter(|f| f.state.active()).count()
         + panels.workers.iter().filter(|w| w.live()).count();
-    (running, panels.children.len() + panels.workers.len())
+    (running, panels.children.len() + panels.flows.len() + panels.workers.len())
+}
+
+/// A native workflow's state in the words and marks of a Claude tab's run, and what its card says.
+fn flow_status(state: FlowRunState) -> (runs::RunState, agent_status::Status) {
+    use agent_status::State;
+    let (run, state, word, why) = match state {
+        FlowRunState::Running => {
+            (runs::RunState::Running, State::Running, "Running", "The engine of this tab runs it.")
+        }
+        FlowRunState::Paused => (
+            runs::RunState::Running,
+            State::Waiting,
+            "Paused",
+            "No new agent starts until it is resumed; those that run finish.",
+        ),
+        FlowRunState::Done => (runs::RunState::Completed, State::Finished, "Completed", "Every step of its plan ran."),
+        FlowRunState::Failed => {
+            (runs::RunState::Failed, State::Stopped, "Failed", "A step failed. It can go on with what it has.")
+        }
+        FlowRunState::Stopped => {
+            (runs::RunState::Stopped, State::Stopped, "Stopped", "It was stopped. It can go on with what it has.")
+        }
+        FlowRunState::Limit => (
+            runs::RunState::Stopped,
+            State::Stopped,
+            "Limit reached",
+            "It reached its limit of tokens or agents and ended with what it had. Resume gives it as much again.",
+        ),
+        FlowRunState::Interrupted => (
+            runs::RunState::Stopped,
+            State::Stopped,
+            "Interrupted",
+            "The session closed while it ran. It can go on with what it has.",
+        ),
+    };
+    (run, agent_status::Status { state, word, why })
+}
+
+/// A workflow's card: a Claude tab's, then what it has used of its limits and its id.
+fn flow_card(flow: &FlowRun) -> Card {
+    let (run, status) = flow_status(flow.state);
+    let mut card = Card::native_flow(&flow.run, run, status);
+    card.detail.push_str(&format!(
+        "\n{} of {} tokens · {} of {} agents\n{}",
+        format_compact_tokens(flow.spent),
+        format_compact_tokens(flow.limit),
+        flow.agents.0,
+        flow.agents.1,
+        flow.run.run_id
+    ));
+    card
+}
+
+/// The buttons under an open workflow: what its state allows.
+fn flow_acts(state: FlowRunState) -> Vec<(&'static str, FlowAct)> {
+    match state {
+        FlowRunState::Running => vec![("Pause", FlowAct::Pause), ("Stop", FlowAct::Stop)],
+        FlowRunState::Paused => vec![("Resume", FlowAct::Resume), ("Stop", FlowAct::Stop)],
+        _ if state.resumable() => vec![("Resume", FlowAct::Resume)],
+        _ => Vec::new(),
+    }
+}
+
+/// The rows under an open workflow's card: what it used, its steps with their agents, why it
+/// ended, and its buttons.
+fn flow_rows(rows: &mut RailRows, flow: &FlowRun) {
+    let (run, _) = flow_status(flow.state);
+    let tone = match flow.spent.saturating_mul(10) / flow.limit.max(1) {
+        0..=7 => StatTone::Normal,
+        8..=9 => StatTone::Warn,
+        _ => StatTone::Danger,
+    };
+    let of = |used: u64, most: u64| format!("{} of {}", format_compact_tokens(used), format_compact_tokens(most));
+    rows.push(ROW_H - 4., RailRow::Stat { label: "Tokens counted".into(), value: of(flow.spent, flow.limit), tone });
+    rows.push(
+        ROW_H - 4.,
+        RailRow::Stat {
+            label: "Read from the cache".into(),
+            value: format_compact_tokens(flow.cached),
+            tone: StatTone::Muted,
+        },
+    );
+    for phase in &flow.run.phases {
+        let current = flow.state.active() && phase.detail.as_deref().is_some_and(|d| d.starts_with("running"));
+        // A step without a model has no agents to count: where it stands is its note.
+        let note = if phase.agents.is_empty() {
+            phase.detail.clone().unwrap_or_default()
+        } else {
+            runs::phase_note(phase, run)
+        };
+        rows.push(22., RailRow::FlowPhase { title: phase.title.clone(), note, current });
+        for agent in &phase.agents {
+            let (mark, word) = runs::agent_mark(agent.state, run);
+            rows.push(
+                24.,
+                RailRow::FlowAgent {
+                    child: agent.has_transcript.then(|| agent.id.clone()),
+                    mark,
+                    label: agent.label.clone(),
+                    note: runs::agent_note(agent, word),
+                    busy: agent.state == claude_switch_core::transcript::AgentRun::Running,
+                },
+            );
+        }
+    }
+    if !flow.note.is_empty() {
+        rows.push(34., RailRow::MutedNote(flow.note.clone()));
+    }
+    let acts = flow_acts(flow.state);
+    if !acts.is_empty() {
+        rows.push(ITEM_H, RailRow::FlowActs { id: flow.run.run_id.clone(), acts });
+    }
 }
 
 fn draw_card(p: &mut Painter, pal: &Palette, frame: Rect, card: Card, hot: bool, opens: bool) {
@@ -537,6 +657,18 @@ impl SidePanel {
                 Some(run) => Some(PanelEvent::WorkerJob(job, run.state.as_ref().map(|s| s.dir.clone()))),
                 None => Some(PanelEvent::Redraw),
             },
+            PanelHit::Flow(id) => {
+                if !self.open_flows.remove(&id) {
+                    self.open_flows.insert(id);
+                }
+                // Its rows come and go with it.
+                self.agent_rows = None;
+                Some(PanelEvent::Redraw)
+            }
+            PanelHit::FlowAct(id, act) if panels.flows.iter().any(|f| f.run.run_id == id) => {
+                Some(PanelEvent::Command(Command::Workflow { id, act }))
+            }
+            PanelHit::FlowAct(..) => Some(PanelEvent::Redraw),
             PanelHit::Todo(idx) => {
                 if !self.expanded_todos.remove(&idx) {
                     self.expanded_todos.insert(idx);
@@ -951,6 +1083,39 @@ impl SidePanel {
                     let hot = add_hit(r, PanelHit::Worker(run.job.clone()));
                     draw_card(p, pal, r, worker_card(run), hot, true);
                 }
+                RailRow::Flow(i) => {
+                    let flow = &panels.flows[*i];
+                    let id = &flow.run.run_id;
+                    let hot = add_hit(r, PanelHit::Flow(id.clone()));
+                    let card = flow_card(flow);
+                    card.paint_heading(p, pal, r, hot, false, self.open_flows.contains(id));
+                    let d = Card::detail_rect(r);
+                    for (i, line) in card.detail.lines().take(3).enumerate() {
+                        p.text(Face::Ui, agent_card::DETAIL_SIZE, d.x, d.y + 9. + 20. * i as f32, line, pal.text, d.w);
+                    }
+                }
+                RailRow::FlowPhase { title, note, current } => {
+                    runs::paint_phase(p, pal, r, r.x + 10.0, title, note, *current);
+                }
+                RailRow::FlowAgent { child, mark, label, note, busy } => {
+                    let row = Rect::new(r.x + 6.0, r.y + 1.0, (r.w - 6.0).max(0.0), r.h - 2.0);
+                    // One whose conversation is there opens it, as its own card does.
+                    let opens = child.as_ref().filter(|id| panels.children.iter().any(|c| &c.id == *id));
+                    let hot = opens.is_some_and(|id| add_hit(row, PanelHit::Child(id.clone())));
+                    runs::paint_agent(p, pal, row, hot, mark, label, note, *busy);
+                }
+                RailRow::FlowActs { id, acts } => {
+                    let mut x = r.x + 10.0;
+                    for (label, act) in acts {
+                        let w = runs::action_width(p, label);
+                        let b = Rect::new(x, r.y + 3.0, w.min((r.right() - x).max(0.0)), r.h - 8.0);
+                        if b.w > 5.0 {
+                            let hot = add_hit(b, PanelHit::FlowAct(id.clone(), *act));
+                            runs::paint_action(p, pal, b, label, hot);
+                        }
+                        x += w + 4.0;
+                    }
+                }
                 RailRow::Shell(i) => {
                     let shell = &panels.shells[*i];
                     let card = Card::from_session(
@@ -1106,6 +1271,7 @@ impl SidePanel {
         self.agent_count = agents_count(panels);
         self.shell_count = (panels.shells.iter().filter(|s| s.state.active()).count(), panels.shells.len());
         self.agent_timer = panels.children.iter().any(|c| c.state.active() && c.started > 0)
+            || panels.flows.iter().any(|f| f.state.active())
             || panels.workers.iter().any(WorkerRun::live);
         self.shell_timer = panels.shells.iter().any(|s| s.state.active() && s.started.is_some());
     }
@@ -1120,7 +1286,7 @@ impl SidePanel {
 
     fn selected(&self, panels: &PanelSnapshot) -> Side {
         self.side.unwrap_or_else(|| {
-            if !panels.children.is_empty() || !panels.workers.is_empty() {
+            if !panels.children.is_empty() || !panels.flows.is_empty() || !panels.workers.is_empty() {
                 Side::Agents
             } else if self.shell_count.0 > 0 {
                 Side::Shells
@@ -1161,6 +1327,13 @@ impl SidePanel {
             }
             let y = rows.height;
             rows.push(height, entry.row());
+            // An open workflow's steps go with its card.
+            if let order::Key::Flow(id) = &entry.key
+                && self.open_flows.contains(id)
+                && let Some(flow) = panels.flows.iter().find(|f| &f.run.run_id == id)
+            {
+                flow_rows(&mut rows, flow);
+            }
             (entry, y, height)
         });
         let placed = order::Placed::new(placed);
@@ -1707,6 +1880,27 @@ enum RailRow {
     Child(usize),
     /// A worker job's card, by its place in `PanelSnapshot::workers`.
     Worker(usize),
+    /// A workflow's card, by its place in `PanelSnapshot::flows`.
+    Flow(usize),
+    /// A step of an open workflow: its id and kind, and where it stands.
+    FlowPhase {
+        title: String,
+        note: String,
+        current: bool,
+    },
+    /// An agent of a step. `child`: its conversation, when it started one.
+    FlowAgent {
+        child: Option<String>,
+        mark: &'static str,
+        label: String,
+        note: String,
+        busy: bool,
+    },
+    /// The buttons under an open workflow.
+    FlowActs {
+        id: String,
+        acts: Vec<(&'static str, FlowAct)>,
+    },
     Shell(usize),
     Todo {
         index: usize,

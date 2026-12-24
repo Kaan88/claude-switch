@@ -40,6 +40,7 @@ use std::path::{Path, PathBuf};
 mod notices;
 
 use notices::Notice;
+mod flows;
 pub(crate) mod goal;
 mod kept;
 pub(crate) mod limit;
@@ -2096,6 +2097,17 @@ impl Inner {
             self.status.panels.children = Arc::new(rows);
             self.status_changed = true;
         }
+        // The workflows whose agents some of those are, and whether the agent may start one by itself.
+        let flows = flows::rows(&self.session.workflows(), &|text| self.session.mask_text(text));
+        if *self.status.panels.flows != flows {
+            self.status.panels.flows = Arc::new(flows);
+            self.status_changed = true;
+        }
+        let free = Some(self.session.workflows_free());
+        if self.status.native_workflows != free {
+            self.status.native_workflows = free;
+            self.status_changed = true;
+        }
         // The rows of the calls open them.
         let calls = self.session.subagent_calls();
         if calls != self.subagent_calls {
@@ -2498,6 +2510,22 @@ impl Inner {
                     self.built = None;
                     self.status_changed = true;
                 }
+            }
+            Command::Workflow { id, act } => {
+                use crate::opencode_chat::panels::FlowAct;
+                let done = match act {
+                    FlowAct::Pause => self.session.pause_workflow(&id),
+                    FlowAct::Stop => self.session.stop_workflow(&id),
+                    FlowAct::Resume => self.session.resume_workflow(&id).map_err(|why| self.notice(&why)).is_ok(),
+                };
+                if done {
+                    self.children();
+                }
+            }
+            Command::Workflows(on) => {
+                // From the next request: the tool's description says which.
+                self.session.set_workflows_free(on);
+                self.children();
             }
             Command::RefreshDiff => self.turn_diff(),
             Command::AsksShown => self.asking_sessions(|s| s.asks_shown(std::time::Instant::now())),

@@ -1,6 +1,6 @@
 //! The order of the Agents and Shells cards: what runs or waits first, newest first, then what
-//! ended, newest first. Subagents and worker jobs are one list. The reader's place is kept when
-//! something new starts above it.
+//! ended, newest first. Subagents, workflows and worker jobs are one list. The reader's place is
+//! kept when something new starts above it.
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -14,6 +14,8 @@ use super::RailRow;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Key {
     Child(String),
+    /// A native chat's workflow, by its id.
+    Flow(String),
     Worker(String),
     Shell(String),
 }
@@ -30,6 +32,7 @@ impl Entry {
     pub fn row(&self) -> RailRow {
         match self.key {
             Key::Child(_) => RailRow::Child(self.index),
+            Key::Flow(_) => RailRow::Flow(self.index),
             Key::Worker(_) => RailRow::Worker(self.index),
             Key::Shell(..) => RailRow::Shell(self.index),
         }
@@ -52,6 +55,10 @@ impl Order {
         panels.workers.len().hash(&mut hash);
         for w in &panels.workers {
             (&w.job, w.live(), w.started, w.started_ms(), w.ended_ms()).hash(&mut hash);
+        }
+        // An open workflow's rows hold what its steps and agents say, so all of it counts.
+        if !panels.flows.is_empty() {
+            format!("{:?}", panels.flows).hash(&mut hash);
         }
         hash.finish()
     }
@@ -79,7 +86,11 @@ impl Order {
                 w.ended_ms(),
             )
         });
-        self.sorted(children.chain(workers).collect(), now)
+        let flows = panels.flows.iter().enumerate().map(|(index, f)| {
+            let key = Key::Flow(f.run.run_id.clone());
+            (Entry { key, active: f.state.active(), index }, f.run.start_ms.filter(|&t| t > 0), f.run.end_ms)
+        });
+        self.sorted(children.chain(flows).chain(workers).collect(), now)
     }
 
     pub fn shells(&mut self, panels: &PanelSnapshot, now: i64) -> Vec<Entry> {
@@ -159,7 +170,7 @@ mod tests {
     fn names(list: &[Entry]) -> Vec<&str> {
         list.iter()
             .map(|e| match &e.key {
-                Key::Child(s) | Key::Worker(s) | Key::Shell(s) => s.as_str(),
+                Key::Child(s) | Key::Flow(s) | Key::Worker(s) | Key::Shell(s) => s.as_str(),
             })
             .collect()
     }
