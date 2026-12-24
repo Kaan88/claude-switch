@@ -1758,8 +1758,15 @@ impl Session {
         let conversation = self.inner.store.snapshot();
         let messages = conversation.messages();
         let at = messages.iter().position(|m| m.id.as_deref() == Some(message_id));
-        let _reservation = Reverting::begin(&self.inner, state);
-        let staged = self.inner.undo.stage(message_id, &prompts, files)?;
+        let reservation = Reverting::begin(&self.inner, state);
+        let staged = match self.inner.undo.stage(message_id, &prompts, files) {
+            Ok(staged) => staged,
+            Err(why) => {
+                drop(reservation);
+                self.inner.wake_soon();
+                return Err(why);
+            }
+        };
         self.inner.events.parts.undone();
         // The subagents the undone turns started go with them, along with any background shells
         // they started (including after a model switch or MCP restart).
@@ -4835,6 +4842,46 @@ mod tests {
             assert!(Instant::now() < until, "the turn did not end");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn a_failed_stage_wakes_the_job_that_finished_during_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let reply = || fake::anthropic_turn(&["Done."], &[], Tokens::default());
+        let model = FakeModel::start(vec![reply(), reply()]);
+        let mut config = config_in(dir.path(), &model);
+        config.wake = true;
+        config.gather_delay = Some(Duration::from_millis(10));
+        let s = Arc::new(Session::open_file("s", config, &dir.path().join("s.jsonl"), Arc::new(|| ())).unwrap());
+        let id = s.send("Start");
+        assert_eq!(turn_end(&s), End::Done);
+        let undo = &s.inner.undo;
+        std::fs::create_dir_all(crate::undo::Undo::dir(undo).join("staged.json")).unwrap();
+        let edits = undo.edits.lock().unwrap();
+        let worker = s.clone();
+        let stage = std::thread::spawn(move || worker.stage_undo(&id, false));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let wait = |what: &str, until: &dyn Fn() -> bool| {
+            while !until() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait("worker reserved", &|| s.inner.state.lock().unwrap().reverting);
+        s.inner.tools.context().shells.add_call(
+            "",
+            ("w".into(), "result".into(), serde_json::json!({"job":"during-undo"})),
+            0,
+            CancellationToken::new(),
+            |_| async { ("REPORT_during_undo".into(), false) },
+        );
+        wait("report refused", &|| s.waiting_reports().is_some());
+        drop(edits);
+        assert!(stage.join().unwrap().is_err());
+        wait("wake after failure", &|| model.model_requests().len() == 2);
+        assert_eq!(turn_end(&s), End::Done);
+        assert!(model.model_requests()[1].json().to_string().contains("REPORT_during_undo"));
+        assert!(!s.has_pending_news());
     }
 
     /// Every end of a turn says whether everything the turn streamed is in the stored conversation:
