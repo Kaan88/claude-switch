@@ -2,7 +2,7 @@
 //! tabs opened meanwhile, so that neither is lost; left at that, every run would add its tabs to
 //! the offer and one Reopen would some day start dozens of programs. Four things bound it:
 //!
-//! - a row is one tab: the same session, an OpenCode tab in the same folder, or a new
+//! - a row is one tab: the same session or a new
 //!   conversation with the same draft in the same folder is not kept twice ([`key`]);
 //! - a row whose session no longer exists leaves the offer ([`AppState::prune_tab_offer`]);
 //! - a row that was offered in [`OFFERS_MAX`] runs and each time left unanswered while other tabs
@@ -59,25 +59,6 @@ impl Restore {
 pub(super) fn key(row: &Entry) -> String {
     if let Some(native) = &row.native {
         format!("native\n{}", native.session)
-    } else if row.opencode && row.has_saved_draft() {
-        // A session can have independent drafts in different windows.
-        // Only an identical copy (apart from focus and offer age) can replace it.
-        row.answer_key()
-    } else if let Some(oc) = &row.opencode_chat {
-        match (&oc.session, &oc.planned_session) {
-            (Some(sid), _) => format!("opencode-chat\nsession\n{sid}"),
-            (None, Some(psid)) => format!("opencode-chat\nplanned\n{psid}"),
-            (None, None) => {
-                let draft = oc.draft.as_deref().unwrap_or("");
-                let unsent: Vec<(&str, &str)> =
-                    oc.unsent.iter().map(|u| (u.id.as_str(), u.text.full.as_str())).collect();
-                format!("opencode-chat\nblank\n{}\n{draft}\n{unsent:?}", folder_key(&row.cwd))
-            }
-        }
-    } else if let Some(sid) = &row.opencode_companion {
-        format!("opencode-terminal\nsession\n{sid}")
-    } else if row.opencode {
-        format!("opencode\n{}", folder_key(&row.cwd))
     } else if row.id.is_empty() {
         let draft = row.draft.as_ref();
         let (text, files) = (draft.map_or("", |d| d.text.as_str()), draft.map(|d| &d.files));
@@ -114,7 +95,7 @@ pub(super) fn partition(rows: Vec<Entry>, deferred: &mut std::collections::VecDe
 
 impl AppState {
     pub(super) fn update_retry_rows(&self) -> Vec<Entry> {
-        let keeps = |row: &Entry| row.offered == UPDATE_RETRY || row.retired();
+        let keeps = |row: &Entry| row.offered == UPDATE_RETRY;
         self.rows_to_save(Vec::new()).into_iter().filter(keeps).collect()
     }
 
@@ -159,7 +140,6 @@ impl AppState {
             .iter()
             .chain(&self.restore.kept)
             .chain(&self.restore.deferred)
-            .chain(&self.restore.retired)
             .chain(self.autosave.carried())
             .cloned()
             .chain(self.pending_native_endpoints.iter().filter_map(|p| p.save_entry()))

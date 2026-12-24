@@ -246,7 +246,7 @@ mod tests {
         let pic = Picture::inline("image/png", vec![byte; 64]);
         let hash = super::super::pictures::key(&pic);
         let text =
-            serde_json::json!([{"kind": "opencode", "draftFiles": [{"pictureSha256": hash, "mime": "image/png"}]}]);
+            serde_json::json!([{"kind": "native", "draftFiles": [{"pictureSha256": hash, "mime": "image/png"}]}]);
         let files = super::super::pictures::Files::from([(hash.clone(), pic)]);
         super::super::pictures::stage(side, &text.to_string(), &files).unwrap();
         let mut name = side.as_os_str().to_owned();

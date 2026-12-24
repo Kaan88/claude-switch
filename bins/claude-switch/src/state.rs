@@ -260,7 +260,6 @@ impl Target {
                 | Self::Tab(_)
                 | Self::TabClose(_)
                 | Self::RestoreTabs
-                | Self::RestoreOpenCode { .. }
                 | Self::DismissTabs
                 | Self::SettingsPeek
                 | Self::MenuItem(_)
