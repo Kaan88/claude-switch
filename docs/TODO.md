@@ -79,10 +79,6 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
 - **"Open a copy, then delete the original…" does not check that the copy is complete.** Read in the code: `delete.rs`,
   `copy_written`, looks only for the copy's id and the original's last message, so an original whose copy lacks earlier messages,
   or its subagent and tool output files, goes to the Recycle Bin. Fixed on `fix/accounts-just-work` (30e8c383), not merged.
-- **A long subagent title leaves only Reject on its permission card** (native and OpenCode tabs). To see it: a subagent with a
-  title wider than the card, or a narrow window, asks for permission. `view/opencode/asks/draw.rs`, `draw_subagent_badge`: the
-  badge counts as read only when the whole title fits on one line. Wrap the title, or count the shortened badge as seen.
-
 - **Every handover and search leaves a chat behind in OpenCode** (owner, 2026-12-22: "why does it leave clutter?"). To see it:
   let OpenCode write a handover, then count the sessions named "Claude Switch handover" in its database; `opencode session list`
   does not show them. On the owner's PC there were 1,543, 235 of them from one day, since each part of a long summary is a run
@@ -307,6 +303,8 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
 - claude-workers items (2026-12-14): closing lost jobs and cancelling a queued job are done there; the concurrency limit, a shared MCP bridge, same-account jobs as subagents (on hold for anthropics/claude-code#97074) and `codexCommand`'s labels are tracked in claude-workers' own `docs/TODO.md` (4b8a170). A queued job can be cancelled by writing `<WORKERS_STATE_DIR>/<job id>.cancel`.
 
 ## Completed follow-ups
+- A long subagent title wraps on permission cards. Allow becomes available after the whole scope has been visible. Covered by automated tests. No Windows window check.
+
 - Opening a subagent closes the parent’s Undo card. Covered by automated tests. No Windows window check.
 
 - Undo and Redo run in the background. They count files left alone separately and check saved copies before restoring them. Covered by automated tests. No Windows window check.

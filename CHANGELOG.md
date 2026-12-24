@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- A long subagent title wraps on permission cards. Allow becomes available after the whole scope has been visible.
+
 - Opening a subagent closes the parent’s Undo card.
 
 - Undo and Redo run in the background. They count files left alone separately and check saved copies before restoring them.
