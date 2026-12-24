@@ -359,6 +359,39 @@ fn a_runs_targets_name_the_run_and_the_agent_not_a_place_in_the_list() {
 }
 
 #[test]
+fn a_failed_run_of_the_running_claude_code_leads_to_its_list_of_runs() {
+    let demo = demo();
+    let mut model = model_of(&demo);
+    settle(&mut model, |m| m.workflows.len() == 3);
+    let start = run(&model, FLAKES).start_ms.unwrap();
+    model.set_agent_parent(Parent::Running(start - 1));
+    let mut details = Details { panels: true, ..Default::default() };
+    details.refresh(&model, std::path::Path::new("."), Side::Agents);
+    for id in [RUNNING, AUDIT, FLAKES] {
+        details.toggle(Key::Workflow(id.into()));
+    }
+    let offered = |details: &mut Details, model: &Model, id: &str| {
+        let hit = flow(model, id, Part::Resume);
+        let drawn = has(&draw(details, model, Side::Agents, false, 1200), hit);
+        let action = details.action(model, TAB, Side::Agents, hit);
+        assert_eq!(drawn, action.is_some(), "{id}: drawn as it acts");
+        assert!(action.is_none_or(|action| action == Action::Command("/workflows")));
+        drawn
+    };
+    assert!(offered(&mut details, &model, FLAKES));
+    assert!(!offered(&mut details, &model, RUNNING) && !offered(&mut details, &model, AUDIT));
+    assert!(Details::tip(&model, flow(&model, FLAKES, Part::Resume)).unwrap().contains("press p"));
+    // Not where no terminal of this Claude Code can show the list.
+    details.panels = false;
+    assert!(!offered(&mut details, &model, FLAKES));
+    details.panels = true;
+    for parent in [Parent::Exited, Parent::Unverified, Parent::Running(start + 1)] {
+        model.set_agent_parent(parent);
+        assert!(!offered(&mut details, &model, FLAKES), "{parent:?}");
+    }
+}
+
+#[test]
 fn when_nobody_is_running_it_any_more_a_run_without_an_end_reads_unknown_and_its_agents_a_question_mark() {
     let demo = demo();
     let mut model = model_of(&demo);

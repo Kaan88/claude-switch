@@ -25,7 +25,7 @@ pub fn turn_activity(file: &Path) -> Option<TurnActivity> {
             continue;
         }
         let Some(v) = parse(line) else { continue };
-        if flag(&v, "isSidechain") || flag(&v, "isMeta") || flag(&v, "isCompactSummary") {
+        if aside(&v) {
             continue;
         }
         let kind = str_field(&v, "type");
@@ -47,6 +47,13 @@ pub fn turn_activity(file: &Path) -> Option<TurnActivity> {
     Some(turn)
 }
 
+/// Records that say nothing about the main conversation's turn. A Code Mode script's own calls
+/// (`isVirtual`) are among them: they can come after the turn's end, and the script's call before
+/// them already says that the turn runs.
+fn aside(v: &Value) -> bool {
+    ["isSidechain", "isMeta", "isCompactSummary", "isVirtual"].iter().any(|name| flag(v, name))
+}
+
 pub(super) fn activity(lines: &Lines) -> (String, bool) {
     let (mut latest, mut ended) = (None, None);
     for line in lines.recent() {
@@ -57,7 +64,7 @@ pub(super) fn activity(lines: &Lines) -> (String, bool) {
             continue;
         }
         let Some(v) = parse(line) else { continue };
-        if flag(&v, "isSidechain") || flag(&v, "isMeta") || flag(&v, "isCompactSummary") {
+        if aside(&v) {
             continue;
         }
         let kind = str_field(&v, "type");
@@ -196,6 +203,14 @@ mod tests {
         ] {
             assert!(!check(&format!("{ended}\n{next}")), "{next}");
         }
+        // A Code Mode script's own call and result after the turn's end start no turn.
+        let call = r#"{"type":"assistant","isVirtual":true,"message":{"stop_reason":"tool_use","content":[{"type":"tool_use"}]}}"#;
+        let result = r#"{"type":"user","isVirtual":true,"message":{"content":[{"type":"tool_result"}]}}"#;
+        assert!(check(&format!("{ended}\n{call}\n{result}")));
+        let dir = TempDir::new("virtual-calls");
+        let file = dir.0.join("test.jsonl");
+        put(&file, &format!("{{\"type\":\"user\",\"message\":{{\"content\":\"go\"}}}}\n{ended}\n{call}\n{result}\n"));
+        assert!(turn_activity(&file).unwrap().waiting);
     }
 
     #[test]

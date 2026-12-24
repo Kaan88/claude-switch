@@ -19,6 +19,7 @@ pub(in crate::view) mod denials;
 mod preview;
 mod prompt;
 pub(in crate::view) mod rewind;
+pub(super) mod run_anyway;
 pub(super) mod screens;
 pub(super) mod stream_card;
 
@@ -387,6 +388,8 @@ pub enum Hit {
     Background,
     /// Stop the background agent the card offers at this place.
     StopAgent(usize),
+    /// Answer Claude Code's "Blocked by auto mode: Run anyway?".
+    RunAnyway(run_anyway::Answer),
     /// Put away a card that stopped (a rewind's); nothing is sent.
     Close,
     /// Esc: leave the menu, or decline the question or prompt.
@@ -861,6 +864,9 @@ pub(super) struct Card {
     /// Claude Code's list of the calls auto mode blocked (/permissions), read from the screen.
     blocked: Option<blocked::Shown>,
     blocked_view: blocked::View,
+    /// "Blocked by auto mode: Run anyway?" over the CLI's input box, read from the screen.
+    run_anyway: Option<run_anyway::Shown>,
+    run_view: run_anyway::View,
     /// The dialog has the keys, even if not fully readable or shown in Chat.
     blocked_live: bool,
     /// The current turn's denied permissions, from the transcript, and how the card shows them.
@@ -1695,6 +1701,7 @@ impl Card {
             self.queued.front().map(|intent| intent.expires),
             self.background_step.as_ref().map(|(_, due, _)| *due),
             self.agent_step.as_ref().map(|step| step.due),
+            self.run_view.due(),
             self.agent_send.as_ref().map(agent_send::Step::due),
             self.rewind.as_ref().and_then(|r| r.due),
         ];
@@ -2210,7 +2217,7 @@ impl Chat {
         let queued = !card.queued.is_empty();
         card.queued.clear();
         let rewind = card.rewind.as_mut().filter(|r| r.in_flight()).map(|r| r.interrupt(INTERRUPTED)).is_some();
-        let side = card.background_step.take().is_some() | card.agent_step.take().is_some();
+        let side = card.background_step.take().is_some() | card.agent_step.take().is_some() | card.run_view.stop();
         if side || queued {
             card.error = Some(INTERRUPTED);
         }
@@ -2500,6 +2507,12 @@ impl Chat {
         changed |= self.question.agents != agents;
         self.question.agents = agents;
         self.question.menu = menu;
+        let run_anyway = if covered || question || self.menus_off { None } else { run_anyway::shown(model, screen) };
+        if self.question.run_anyway != run_anyway {
+            self.question.run_view.changed();
+            self.question.run_anyway = run_anyway;
+            changed = true;
+        }
         // An interruption's notice is about the card that was shown: not the next one's status.
         if (other || background_changed) && !self.question.failed && self.question.error == Some(INTERRUPTED) {
             self.question.error = None;
@@ -2553,6 +2566,7 @@ impl Chat {
         (card.step.is_some()
             || card.background_step.is_some()
             || card.agent_step.is_some()
+            || card.run_view.sending()
             || card.agent_send.is_some()
             || rewind)
             .then_some(WAITING)
@@ -2623,6 +2637,7 @@ pub(super) fn note_user_answer(chat: &mut Chat, hit: Hit) {
             | Hit::ScreenCancel
             | Hit::Background
             | Hit::StopAgent(_)
+            | Hit::RunAnyway(_)
             | Hit::Approve
             | Hit::Retry
     ) {
@@ -2782,6 +2797,9 @@ pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
     }
     if let Hit::StopAgent(which) = hit {
         return background::press_stop(tab, now, which);
+    }
+    if let Hit::RunAnyway(answer) = hit {
+        return run_anyway::press(tab, now, answer);
     }
     if let Some(menu) = chat.question.menu.clone() {
         return press_menu(tab, now, hit, menu);
@@ -3184,6 +3202,7 @@ pub(super) fn advance(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
         | pane.chat.sync_question(&pane.model, &pane.cwd, &tab.term.screen)
         | background::advance_background(tab, now)
         | background::advance_agent(tab, now, may_write)
+        | run_anyway::advance(tab, now)
         | agent_send::advance(tab, now, may_write)
         | rewind::advance(tab, now, may_write);
     let changed = changed | tab.pane.as_mut().expect("Chat pane").chat.clear_busy();
@@ -3688,6 +3707,8 @@ pub(super) fn place(chat: &mut Chat, model: &Model) {
         (Some(old(inside)), true)
     } else if let Some(parts) = &parts {
         (Some(cards::height(parts, cards::Density::Roomy)), true)
+    } else if let Some(inside) = run_anyway::height(&chat.question, inner_w) {
+        (Some(old(inside)), false)
     } else if let Some(inside) = background::height(&chat.question) {
         (Some(old(inside)), false)
     } else {
@@ -3764,6 +3785,7 @@ enum Body {
     Prompt,
     Blocked,
     Parts,
+    RunAnyway,
     Background,
     /// The denied permissions' strip, alone.
     Denials,
@@ -3784,6 +3806,8 @@ fn body(card: &Card, model: &Model) -> Option<Body> {
         Body::Blocked
     } else if card.laid.is_some() {
         Body::Parts
+    } else if card.run_anyway.is_some() {
+        Body::RunAnyway
     } else if background::height(card).is_some() {
         Body::Background
     } else if card.denials_only && !card.denials.is_empty() {
@@ -3889,6 +3913,7 @@ impl Draw<'_> {
                     chat.question.laid = Some(parts);
                 }
             }
+            Body::RunAnyway => self.run_anyway(p, chat, inner, hits),
             Body::Background => self.background(p, chat, inner, hits),
             Body::Denials => {
                 self.denials(p, chat, Rect::new(r.x, r.y - lift, r.w, r.h.max(chat.question.natural)), hits)

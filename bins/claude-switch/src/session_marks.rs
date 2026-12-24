@@ -168,6 +168,9 @@ impl AppState {
                 s.last_active_ms = s.last_active_ms.max(at);
                 s.last_prompt = update.prompt;
                 s.turn_ended = update.ended;
+                if let Some(on) = update.code_mode {
+                    s.code_mode = on;
+                }
                 if let Some(owner) = update.owner {
                     s.owner_uuid = owner;
                 }

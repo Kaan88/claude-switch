@@ -3,6 +3,9 @@
 # names that key under the queue ("Queued · ctrl+x ctrl+s to send now"), hands both messages to
 # the running turn at once (the running command moves to the background) and does not stop the
 # turn. Two model requests.
+# The pauses are short on purpose: Claude Code 2.1.358 does the same by itself about 9 seconds
+# after the command started (2.1.357: 24). The wait below ends about 3 seconds after the start;
+# the key, and the snapshot after it, must come before that.
 #: args --permission-mode default --settings {scripts}/allow-ping.json
 #: seconds 45
 start
@@ -10,15 +13,15 @@ send Run exactly this with the Bash tool and nothing else: ping -n 30 127.0.0.1
 sleep 800
 send \r
 wait ctrl+b to run in background 60000
-sleep 1500
+sleep 300
 send \e[200~Also reply with the word echo.\e[201~
-sleep 1000
+sleep 600
 send \r
-sleep 1500
+sleep 600
 send \e[200~Then reply with the word foxtrot.\e[201~
-sleep 1000
+sleep 600
 send \r
-sleep 1500
+sleep 600
 snap waiting
 send \x18\x13
 sleep 1500

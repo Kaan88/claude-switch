@@ -118,6 +118,7 @@ fn read_transcript_handle(
         if !read_owners {
             return Some((Some((session, from, None)), 0));
         }
+        session.code_mode = crate::code_mode::from_scan(f, stamp.size, &lines.head, &lines.tail).ok()?;
         let (owner_cache, bytes) = read_owner_cached(f, stamp.size, &lines, previous_owner).ok()?;
         session.owner_uuid = owner_cache.owner.clone();
         Some((Some((session, from, Some(owner_cache))), bytes))
@@ -137,6 +138,8 @@ pub struct RowActivity {
     pub stamp: Stamp,
     pub prompt: String,
     pub ended: bool,
+    /// A newly seen Code Mode setting. No record in the tail leaves the earlier one in force.
+    pub code_mode: Option<bool>,
     /// `Some(owner)` when the owner was rediscovered, including `Some(None)` when no record was
     /// found. `None` when a validated anchor still identifies the newest owner record.
     pub owner: Option<Option<String>>,
@@ -163,13 +166,21 @@ pub fn changed_row_activity_full(
         return None;
     }
     let same_file_grew = stamp.identity.is_some() && stamp.identity == previous.identity && stamp.size > previous.size;
-    let (lines, owner, tail_check) = checked(&mut file, stamp, |f| {
-        let lines = Lines::read_from(f, stamp.size, 0)?;
+    let (lines, owner, tail_check, code_mode) = checked(&mut file, stamp, |f| {
+        // A small append fits in the tail. Replacing a file or appending a large tool result
+        // can put the newest mode outside that tail, so use the same check as a full scan.
+        let tail_only = same_file_grew && stamp.size - previous.size < CHUNK;
+        let lines = Lines::read_from(f, stamp.size, if tail_only { 0 } else { CHUNK })?;
+        let code_mode = if tail_only {
+            crate::code_mode::last_mode(if lines.whole { &lines.head } else { &lines.tail })
+        } else {
+            Some(crate::code_mode::from_scan(f, stamp.size, &lines.head, &lines.tail).ok()?)
+        };
         let (owner, tail_check) = activity_owner_update(f, stamp.size, &lines, same_file_grew, previous_tail).ok()?;
-        Some((lines, owner, tail_check))
+        Some((lines, owner, tail_check, code_mode))
     })?;
     let (prompt, ended) = prompts::activity(&lines);
-    Some(RowActivity { stamp, prompt, ended, owner, tail_check })
+    Some(RowActivity { stamp, prompt, ended, code_mode, owner, tail_check })
 }
 
 fn changed_row_activity_with(

@@ -1121,12 +1121,7 @@ pub(super) fn panel(screen: &Screen) -> Option<Panel> {
             } else if !tab_bar(first) {
                 title = (*first).to_owned();
             }
-            notes = (0..menu.entries.len())
-                .map(|i| {
-                    let end = menu.entries.get(i + 1).map_or(menu.footer, |e| e.row);
-                    rows_between(menu, menu.entries[i].row + 1, end)
-                })
-                .collect();
+            notes = choice_notes(menu);
         }
     }
     // Rows of blocked calls are never plain choices, whatever footer Claude Code draws under
@@ -1163,6 +1158,19 @@ pub(super) fn panel(screen: &Screen) -> Option<Panel> {
     Some(Panel { title, menu, rows, esc, notes, question, header, form })
 }
 
+/// Keep one description per choice, even an empty one. Since 2.1.340 the editable row
+/// can be last. The echo check masks just that row and its notes before comparing pages.
+fn choice_notes(menu: &Menu) -> Vec<String> {
+    menu.entries
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            let end = menu.entries.get(i + 1).map_or(menu.footer, |next| next.row);
+            rows_between(menu, entry.row + 1, end)
+        })
+        .collect()
+}
+
 fn form_panel(screen: &Screen) -> Option<Panel> {
     let menu = walk_menu(screen)?;
     let (bar, mut tabs) = form_header(screen, menu.footer)?;
@@ -1180,12 +1188,7 @@ fn form_panel(screen: &Screen) -> Option<Panel> {
     (!text.iter().any(|row| rule(row))).then_some(())?;
     let title = collapse(&text.join(" "));
     (!title.is_empty()).then_some(())?;
-    let notes = menu
-        .entries
-        .iter()
-        .zip(menu.entries.iter().skip(1))
-        .map(|(entry, next)| rows_between(&menu, entry.row + 1, next.row))
-        .collect();
+    let notes = choice_notes(&menu);
     // Text-only recordings have no selected-tab colours. Sequentially answered forms can still
     // show the next unanswered tab when all the ticks precede it.
     if tabs.current.is_none()

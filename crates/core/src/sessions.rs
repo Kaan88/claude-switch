@@ -268,7 +268,7 @@ fn read_inner(file: &Path, stamp: Stamp, lines: &Lines) -> Option<(Session, Titl
         take(&mut cwd, "cwd");
         take(&mut branch, "gitBranch");
         take(&mut entrypoint, "entrypoint");
-        if kind == Some("assistant") {
+        if kind == Some("assistant") && !flag(&v, "isVirtual") {
             if model.is_none()
                 && let Some(m) = v["message"]["model"].as_str().filter(|s| !s.is_empty())
             {
@@ -302,6 +302,7 @@ fn read_inner(file: &Path, stamp: Stamp, lines: &Lines) -> Option<(Session, Titl
         last_prompt,
         grouping,
         turn_ended,
+        code_mode: false,
         answered,
         transcript_ms,
         cwd: cwd.map(PathBuf::from).unwrap_or_default(),
@@ -349,6 +350,7 @@ fn read_native_inner(file: &Path, f: &mut File, stamp: Stamp) -> Option<(Session
         last_prompt,
         grouping: Default::default(),
         turn_ended,
+        code_mode: false,
         answered,
         transcript_ms,
         cwd: eff.cwd.unwrap_or_default(),

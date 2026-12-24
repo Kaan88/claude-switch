@@ -152,6 +152,16 @@ fn session_launch(
     launch
 }
 
+/// Why a Code Mode session does not open in the desktop app (documented under Code Mode's limits).
+const CODE_MODE_DESKTOP: &str = "This session uses Code Mode, which Claude Code offers in the terminal only. \
+     Open it in the CLI.";
+
+/// The launch that continues a Code Mode session turns Code Mode on for itself; any other is as it was.
+fn with_code_mode(on: bool, mut launch: Launch) -> Launch {
+    crate::code_mode::set(&mut launch, on);
+    launch
+}
+
 /// Continues `session` as `account` in `app`. Refuses with [`Refusal::AlreadyRunning`] when `running`
 /// (read just before by the caller) holds the session, [`Refusal::Invalid`] when it was launched less
 /// than 20 seconds ago ([`note_starting`]), [`Refusal::NotLoggedIn`] when the account's CLI has no
@@ -285,15 +295,22 @@ fn resume_checked_with_sync(
     let cwd = crate::config::resolve_trust_dir(&session.cwd)
         .unwrap_or_else(|| crate::config::resolve_trust_dir(&roots.home).unwrap_or_else(|| roots.home.clone()));
     let folder = folder_name(&cwd);
+    let code_mode = session.code_mode;
+    if code_mode && app == App::Desktop {
+        return Err(Refusal::Invalid(CODE_MODE_DESKTOP.into()));
+    }
     Ok(match app {
-        App::Cli => session_launch(
-            roots,
-            config,
-            account,
-            &["--resume", &session.id],
-            cwd,
-            Place::Terminal,
-            format!("{} · {folder} · Resume", account.name),
+        App::Cli => with_code_mode(
+            code_mode,
+            session_launch(
+                roots,
+                config,
+                account,
+                &["--resume", &session.id],
+                cwd,
+                Place::Terminal,
+                format!("{} · {folder} · Resume", account.name),
+            ),
         ),
         App::Desktop if account.primary => session_launch(
             roots,
@@ -427,15 +444,9 @@ fn fork_checked_with_sync(
     }
     let cwd = if session.cwd.is_dir() { session.cwd.clone() } else { roots.home.clone() };
     let label = format!("{} · {} · Copy", account.name, folder_name(&session.cwd));
-    Ok(session_launch(
-        roots,
-        config,
-        account,
-        &["--resume", &session.id, "--fork-session", "--session-id", new_id],
-        cwd,
-        Place::Terminal,
-        label,
-    ))
+    let args = ["--resume", &session.id, "--fork-session", "--session-id", new_id];
+    let launch = session_launch(roots, config, account, &args, cwd, Place::Terminal, label);
+    Ok(with_code_mode(session.code_mode, launch))
 }
 
 /// A branch of `session` as `account`: `claude --resume <new_id>`, where `new_id` is the copy of
@@ -498,7 +509,8 @@ fn branch_checked_with_sync(
     }
     let cwd = if session.cwd.is_dir() { session.cwd.clone() } else { roots.home.clone() };
     let label = format!("{} · {} · Branch", account.name, folder_name(&session.cwd));
-    Ok(session_launch(roots, config, account, &["--resume", new_id], cwd, Place::Terminal, label))
+    let launch = session_launch(roots, config, account, &["--resume", new_id], cwd, Place::Terminal, label);
+    Ok(with_code_mode(session.code_mode, launch))
 }
 
 /// Cheap metadata stamp of the files a launch's settings sync would read, or `None` when no sync

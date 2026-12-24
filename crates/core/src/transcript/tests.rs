@@ -1827,3 +1827,81 @@ fn only_ordinary_user_records_strip_claude_codes_outer_paste_newlines() {
         assert_eq!(crate::prompt_clean::prompt_blocks([raw.as_str()], format).collect::<Vec<_>>(), [expected]);
     }
 }
+
+/// The records of a Code Mode turn as Claude Code 2.1.353 wrote them in three real sessions, with
+/// made-up text: the script's result comes at once, `Poll` waits for it, and each call the script
+/// makes is a pair of `isVirtual` rows without token counts.
+#[test]
+fn a_code_mode_script_shows_its_real_calls_and_waits_for_nobody() {
+    let real = |id: &str, name: &str, input: Value| {
+        serde_json::json!({"type":"assistant","message":{"model":"claude-opus-5-5","stop_reason":"tool_use",
+            "usage":{"input_tokens":5,"cache_read_input_tokens":9000,"output_tokens":1},
+            "content":[{"type":"tool_use","id":id,"name":name,"input":input}]}})
+    };
+    let scripted = |id: &str, name: &str, input: Value| {
+        serde_json::json!({"type":"assistant","isVirtual":true,"ranByToolUseId":"toolu_1",
+            "message":{"model":"<synthetic>","stop_reason":"tool_use",
+            "usage":{"input_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":0},
+            "content":[{"type":"tool_use","id":id,"name":name,"input":input}]}})
+    };
+    let result = |id: &str, scripted: bool, structured: Value| {
+        serde_json::json!({"type":"user","isVirtual":scripted,"toolUseResult":structured,
+            "message":{"content":[{"type":"tool_result","tool_use_id":id,"content":"done"}]}})
+    };
+    let patch = serde_json::json!({"filePath":"a.rs","structuredPatch":[
+        {"oldStart":3,"oldLines":1,"newStart":3,"newLines":1,"lines":["-old","+new"]}]});
+    let edit = serde_json::json!({"file_path":"a.rs","old_string":"old","new_string":"new"});
+    let code = serde_json::json!({"code":"await edit('a.rs', 'old', 'new')","description":"Rename it"});
+    let mut rows = vec![
+        serde_json::json!({"type":"user","message":{"content":"rename it"}}),
+        real("toolu_1", "REPL", code),
+        result("toolu_1", false, serde_json::json!({"asyncDispatched":true,"stdout":"","stderr":""})),
+        real("toolu_2", "Poll", serde_json::json!({})),
+        scripted("repl_1", "Edit", edit),
+        result("repl_1", true, patch),
+        scripted("repl_2", "Bash", serde_json::json!({"command":"cargo test"})),
+        result("repl_2", true, serde_json::json!({"stdout":"ok","stderr":""})),
+    ];
+    let dir = crate::util::testing::TempDir::new("transcript-code-mode");
+    let path = dir.0.join("s.jsonl");
+    let read = |rows: &[Value]| {
+        let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        fs::write(&path, text).unwrap();
+        let mut reader = Reader::open(&path, 1 << 20).unwrap();
+        while reader.has_earlier() {
+            reader.earlier().unwrap();
+        }
+        let tools: Vec<(String, String, ToolState, usize)> = reader
+            .items()
+            .filter_map(|(_, item)| match &item.kind {
+                ItemKind::Tool { name, summary, state, card, .. } => {
+                    Some((name.clone(), summary.clone(), *state, card.as_ref().map_or(0, |card| card.hunks().len())))
+                }
+                _ => None,
+            })
+            .collect();
+        (reader.chat(), tools)
+    };
+    // One row per real call and one for the script, none for the wait.
+    let (info, tools) = read(&rows);
+    let row = |name: &str, summary: &str, hunks| (name.to_owned(), summary.to_owned(), ToolState::Ok, hunks);
+    assert_eq!(tools, [row("REPL", "Rename it", 0), row("Edit", "a.rs", 1), row("Bash", "cargo test", 0)]);
+    let session = crate::sessions::read_transcript(&path).unwrap();
+    assert_eq!(session.model.as_deref(), Some("claude-opus-5-5"));
+    // Claude waits for its script: no call is pending, and the turn goes on.
+    assert!(info.polling && info.pending.is_none());
+    assert_eq!(info.latest.map(|(_, phase)| phase), Some(ChatPhase::Active));
+    // The script's calls carry no counts and no model of their own.
+    assert_eq!((info.context, info.model.as_deref()), (Some(9005), Some("claude-opus-5-5")));
+
+    rows.push(result("toolu_2", false, Value::Null));
+    let (info, _) = read(&rows);
+    assert!(!info.polling && info.pending.is_none());
+    // A call the script still makes after the turn's end starts no turn.
+    rows.push(serde_json::json!({"type":"assistant","message":{"model":"claude-opus-5-5","stop_reason":"end_turn",
+        "content":[{"type":"text","text":"Done."}]}}));
+    rows.push(scripted("repl_3", "Read", serde_json::json!({"file_path":"a.rs"})));
+    rows.push(result("repl_3", true, Value::Null));
+    let (info, _) = read(&rows);
+    assert_eq!(info.latest.map(|(_, phase)| phase), Some(ChatPhase::EndTurn));
+}

@@ -176,3 +176,21 @@ fn activity_poll_updates_owner_when_a_new_owner_is_appended_or_replaced() {
     let a4 = changed_row_activity_full(&path, a3.stamp, Some(a3.tail_check)).unwrap();
     assert_eq!(a4.owner, Some(None));
 }
+
+#[test]
+fn code_mode_changes_reach_the_scan_and_the_activity_poll() {
+    let t = TempDir::new("scan-code-mode");
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    let path = config.accounts[0].cli_dir.join("projects/fixture/code.jsonl");
+    let mode = |on: bool| format!("{{\"type\":\"repl-mode\",\"replMode\":{on}}}\n");
+    let long = prompt(&"x".repeat(3 * CHUNK as usize));
+    put(&path, &format!("{}{}{}{}{}", mode(false), prompt("start"), long, mode(true), long));
+    let mut cache = ScanCache::default();
+    assert!(cache.scan(&roots, &config)[0].code_mode);
+    let stamp = cache.transcript_stamp(&path).unwrap();
+    OpenOptions::new().append(true).open(&path).unwrap().write_all(mode(false).as_bytes()).unwrap();
+    let changed = changed_row_activity_full(&path, stamp, cache.transcript_tail_check(&path)).unwrap();
+    assert_eq!(changed.code_mode, Some(false));
+    assert!(!cache.scan(&roots, &config)[0].code_mode);
+}

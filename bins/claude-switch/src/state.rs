@@ -961,6 +961,13 @@ impl AppState {
         if let Some(reader) = &mut self.details_reader {
             changed |= crate::keytrace::time("details_collect", || reader.collect());
         }
+        if let Some(crate::dialogs::Dialog::Accounts { shares, reading, .. }) = &mut self.dialog
+            && let Some(result) = reading.as_ref().and_then(Job::finished)
+        {
+            *reading = None;
+            *shares = result.unwrap_or_default();
+            changed = true;
+        }
         changed |= self.collect_opencode_history();
         changed |= self.take_conversation_search();
         changed |= self.take_related();

@@ -1,6 +1,9 @@
 # Two messages waiting in Claude Code's queue (sent while a tool runs), then Esc, as Chat's Stop
 # sends it. Claude Code 2.1.332 does not put them back on its input: it sends them as the next
 # turn, so Chat has nothing to take back and its input reads empty. Two model requests.
+# The pauses are short on purpose: Claude Code 2.1.358 moves the command to the background about 9
+# seconds after it started (2.1.357: 24) and hands the waiting messages to the turn by itself. The
+# wait below ends about 3 seconds after the start, and Esc must come while they still wait.
 #: args --permission-mode default --settings {scripts}/allow-ping.json
 #: seconds 50
 start
@@ -8,15 +11,15 @@ send Run exactly this with the Bash tool and nothing else: ping -n 21 127.0.0.1
 sleep 800
 send \r
 wait ctrl+b to run in background 60000
-sleep 1500
+sleep 300
 send \e[200~Also reply with the word echo.\e[201~
-sleep 1000
+sleep 600
 send \r
-sleep 1500
+sleep 600
 send \e[200~Then reply with the word foxtrot.\rOn one line.\e[201~
-sleep 1000
+sleep 600
 send \r
-sleep 1500
+sleep 600
 snap waiting
 send \e
 sleep 2500

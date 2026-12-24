@@ -8,12 +8,16 @@ use crate::{Account, Refusal, Roots};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-/// The names shared by link, in order: `projects`, `skills`, `agents`, `plugins`, `mcp-servers`
-/// (folders), `CLAUDE.md`, `keybindings.json` (files). `settings.json` is not among them: Claude
+/// The names shared by link, in order: `projects`, `skills`, `agents`, `plugins`, `mcp-servers`,
+/// `rules` (folders), `CLAUDE.md`, `keybindings.json` (files). `settings.json` is not among them: Claude
 /// Code saves it as a new file, which breaks a hard link, so it is copied instead
 /// ([`crate::settings_sync`]).
-pub const SHARED: [&str; 7] =
-    ["projects", "skills", "agents", "plugins", "mcp-servers", "CLAUDE.md", "keybindings.json"];
+pub const SHARED: [&str; 8] =
+    ["projects", "skills", "agents", "plugins", "mcp-servers", "rules", "CLAUDE.md", "keybindings.json"];
+
+/// The instructions among them. Since Claude Code 2.1.347 an account with a folder of its own reads
+/// the first account's only through these, so a broken link leaves its sessions without them.
+pub const INSTRUCTIONS: [&str; 2] = ["rules", "CLAUDE.md"];
 
 /// How one shared name stands in an account's CLI folder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,8 +103,22 @@ fn state_of(source: &Path, target: &Path) -> LinkState {
     }
 }
 
-/// How each shared name stands for the account. For the first account every row is `Linked`.
-pub fn status(roots: &Roots, account: &Account) -> Vec<ShareState> {
+/// The account's own `CLAUDE.md` brings in the first account's with the line Claude Code documents
+/// for it, which does what the link does.
+fn imports_instructions(target: &Path) -> bool {
+    use std::io::Read;
+    const MAX: u64 = 1024 * 1024;
+    if !std::fs::symlink_metadata(target).is_ok_and(|m| m.is_file() && !crate::util::reparse(&m) && m.len() <= MAX) {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(target) else { return false };
+    let mut text = String::new();
+    file.take(MAX + 1).read_to_string(&mut text).is_ok_and(|n| n <= MAX as usize)
+        && text.lines().any(|line| line.trim() == "@~/.claude/CLAUDE.md")
+}
+
+/// The actual links. Provisioning never needs to read the text of an account's instructions.
+fn links(roots: &Roots, account: &Account) -> Vec<ShareState> {
     let primary = roots.primary_cli_dir();
     SHARED
         .iter()
@@ -113,6 +131,17 @@ pub fn status(roots: &Roots, account: &Account) -> Vec<ShareState> {
             },
         })
         .collect()
+}
+
+/// The Accounts dialog also recognizes Claude Code's documented import. Read on a worker.
+pub fn status(roots: &Roots, account: &Account) -> Vec<ShareState> {
+    let mut rows = links(roots, account);
+    if let Some(row) = rows.iter_mut().find(|row| row.name == "CLAUDE.md" && row.state == LinkState::Conflict)
+        && imports_instructions(&account.cli_dir.join(row.name))
+    {
+        row.state = LinkState::Linked;
+    }
+    rows
 }
 
 /// Where Claude Code as `account` should keep its memory: the first account's CLI folder as it is
@@ -191,7 +220,7 @@ fn make_junction(link: &Path, _target: &Path) -> Result<(), Refusal> {
 /// link does not stop the others; the first such error is returned after all were tried.
 pub fn apply(roots: &Roots, account: &Account) -> Result<Vec<ShareState>, Refusal> {
     if account.primary {
-        return Ok(status(roots, account));
+        return Ok(links(roots, account));
     }
     let primary = roots.primary_cli_dir();
     let mut first_error = None;
@@ -202,7 +231,7 @@ pub fn apply(roots: &Roots, account: &Account) -> Result<Vec<ShareState>, Refusa
             first_error = Some(e);
         }
     };
-    for row in status(roots, account) {
+    for row in links(roots, account) {
         let source = primary.join(row.name);
         let target = account.cli_dir.join(row.name);
         if row.state != LinkState::Missing {
@@ -225,7 +254,7 @@ pub fn apply(roots: &Roots, account: &Account) -> Result<Vec<ShareState>, Refusa
             note(std::fs::hard_link(&source, &target).map_err(|e| io_refusal("link", &target, &e)));
         }
     }
-    let states = status(roots, account);
+    let states = links(roots, account);
     match first_error {
         Some(e) => Err(e),
         None => Ok(states),
@@ -331,6 +360,7 @@ mod tests {
                 ("agents", LinkState::Conflict),
                 ("plugins", LinkState::NoSource),
                 ("mcp-servers", LinkState::NoSource),
+                ("rules", LinkState::NoSource),
                 ("CLAUDE.md", LinkState::Conflict),
                 ("keybindings.json", LinkState::Missing),
             ]
@@ -353,6 +383,43 @@ mod tests {
         assert!(!work.cli_dir.join("settings.json").exists());
         // Doing it again changes nothing.
         assert_eq!(states(&apply(&roots, &work).unwrap()), expected);
+    }
+
+    #[test]
+    fn rules_are_linked_and_a_link_that_no_longer_leads_there_is_a_conflict() {
+        let t = TempDir::new("sh-rules");
+        let roots = t.roots();
+        let p = roots.primary_cli_dir();
+        put(&p.join("rules").join("style.md"), "short words");
+        put(&p.join("CLAUDE.md"), "primary notes");
+        let work = further(&roots, "work", "Work");
+        let instructions = || {
+            let rows = status(&roots, &work);
+            INSTRUCTIONS.map(|name| rows.iter().find(|row| row.name == name).unwrap().state)
+        };
+        apply(&roots, &work).unwrap();
+        assert_eq!(instructions(), [LinkState::Linked; 2]);
+        assert_eq!(std::fs::read_to_string(work.cli_dir.join("rules").join("style.md")).unwrap(), "short words");
+        // Saved as a new file by a program, and a folder put in the link's place.
+        std::fs::remove_file(work.cli_dir.join("CLAUDE.md")).unwrap();
+        put(&work.cli_dir.join("CLAUDE.md"), "primary notes, edited");
+        #[cfg(windows)]
+        std::fs::remove_dir(work.cli_dir.join("rules")).unwrap();
+        #[cfg(not(windows))]
+        std::fs::remove_file(work.cli_dir.join("rules")).unwrap();
+        put(&work.cli_dir.join("rules").join("own.md"), "own");
+        assert_eq!(instructions(), [LinkState::Conflict; 2]);
+        apply(&roots, &work).unwrap();
+        assert_eq!(instructions(), [LinkState::Conflict; 2], "the account's own is never replaced");
+        // The documented line in a CLAUDE.md of its own does what the link does.
+        put(&work.cli_dir.join("CLAUDE.md"), "@~/.claude/CLAUDE.md\nand mine");
+        assert_eq!(instructions(), [LinkState::Conflict, LinkState::Linked]);
+        // Provisioning works on physical links. It must not open the account's notes.
+        let physical = apply(&roots, &work).unwrap();
+        assert_eq!(physical.iter().find(|row| row.name == "CLAUDE.md").unwrap().state, LinkState::Conflict);
+        // Leave unbounded or unreadable instructions to the owner.
+        put(&work.cli_dir.join("CLAUDE.md"), &format!("@~/.claude/CLAUDE.md\n{}", "x".repeat(1024 * 1024)));
+        assert_eq!(instructions(), [LinkState::Conflict; 2]);
     }
 
     #[test]

@@ -13,6 +13,7 @@ branch|Branch this conversation
 btw|Ask a side question
 bug|Open the feedback form
 cd|Change the working directory
+changelog|Read what is new in Claude Code
 chrome|Configure Claude in Chrome
 claude-api|Help with Claude API projects
 claude-approvals|Configure Claude Approvals

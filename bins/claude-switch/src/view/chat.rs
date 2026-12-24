@@ -1,4 +1,5 @@
 //! Chat's conservative PTY input gate and per-tab state.
+mod cli_state;
 pub(super) mod clipboard;
 pub(in crate::view) mod commands;
 pub(crate) mod composer;
@@ -178,11 +179,18 @@ struct Signals<'a> {
     typed: bool,
     /// The screen shows the CLI's input at rest (empty or not): quiet, with no working line.
     resting: bool,
+    /// Claude waits for a Code Mode script of its own, and no dialog has the input box's place.
+    polling: bool,
 }
 
 /// The CLI's live input box is on the screen: no prompt or menu has its place.
 pub(crate) fn input_box_shown(screen: &mdshared_term::Screen) -> bool {
     question::screens::input_box(screen).is_some()
+}
+
+/// Claude Code asks whether to run a call that auto mode blocked (`question::run_anyway`).
+pub(crate) fn run_anyway_waits(screen: &mdshared_term::Screen) -> bool {
+    question::run_anyway::waits(screen)
 }
 
 fn assess(s: Signals<'_>) -> (Gate, Option<Reason>) {
@@ -208,7 +216,7 @@ fn assess(s: Signals<'_>) -> (Gate, Option<Reason>) {
     // then shows something Chat has no card for.
     let silent_tool = s.pending_for.is_some_and(|age| age >= TOOL_WAIT) && s.quiet_for >= QUIET;
     let silent_turn = s.fresh && s.phase == Some(ChatPhase::Active) && s.quiet_for >= TOOL_WAIT && !s.typed;
-    if (silent_tool || silent_turn) && !s.working {
+    if (silent_tool || silent_turn) && !s.working && !s.polling {
         return (Gate::Check, Some(Reason::Tool));
     }
     // OSC title strings are not a protocol. Only an explicit busy label is a veto; no
@@ -507,6 +515,8 @@ pub struct Chat {
     /// A message or command Chat submitted: the output it was written after, and when.
     sent: Option<(u64, Instant)>,
     last_gate: Option<Gate>,
+    /// What Claude Code itself says it does, asked before Chat says it may be waiting.
+    cli_state: cli_state::CliState,
     // A stale busy title can still block submission after the turn has stopped.
     resting_at_gate: bool,
     /// The tick's gate decision, made once by the tick (`progress_chat_tabs`) and reused by the
@@ -916,6 +926,7 @@ impl Chat {
             after(self.pending.map(|(_, since)| since), QUIET),
         ]
         .into_iter()
+        .chain(self.cli_state.deadline(self.last_output).map(|at| at.filter(|at| *at > now)))
         .flatten()
         .min()
     }
@@ -1015,6 +1026,12 @@ impl Chat {
         if let Some(seen) = question::screens::blocked_seen(&term.screen) {
             return (Gate::Check, Some(Reason::blocked(seen)));
         }
+        // The retry prompt sits above what looks like an idle input. A queued draft or
+        // automatic write must not go past it, even if cards are turned off.
+        if run_anyway_waits(&term.screen) {
+            let reason = if self.question.retry_shown() { Reason::Approval } else { Reason::Permission };
+            return (Gate::Check, Some(reason));
+        }
         // A question card answers its own menu, whatever its words.
         let question_card =
             info.pending.is_some() && self.question.answerable == info.pending && !self.question.approval;
@@ -1052,6 +1069,7 @@ impl Chat {
         let first = self.first_send_open(info);
         // A call the screen showed to be over waits for nothing.
         let pending = self.pending_call(info, &term.screen);
+        let polling = info.polling && input_box_shown(&term.screen);
         let mut decision = assess(Signals {
             phase: if first { Some(ChatPhase::EndTurn) } else { info.latest.map(|(_, phase)| phase) },
             fresh: self.fresh || first,
@@ -1071,9 +1089,11 @@ impl Chat {
             working: !self.demo && submission::screen::working(&term.screen),
             typed: self.demo || submission::screen::prompt(&term.screen).is_some_and(|text| !text.is_empty()),
             resting: self.screen_resting(term, now),
+            polling,
         });
         if self.reason == Some(Reason::Tool)
             && self.pending.is_some()
+            && !polling
             && !self.call_is_over(info, &term.screen)
             && decision.1.is_none()
             && decision.0 != Gate::Ready
@@ -1084,6 +1104,11 @@ impl Chat {
         // The card answers it: the same refusal, without sending the user to the terminal.
         if decision.1 == Some(Reason::Tool) && info.pending.is_some() && self.question.answerable == info.pending {
             decision.1 = Some(if self.question.approval { Reason::Approval } else { Reason::Question });
+        }
+        // Only a guess: Claude Code says it is busy, or is being asked.
+        let said = self.reason == Some(Reason::Tool);
+        if decision.1 == Some(Reason::Tool) && self.cli_state.overrules(self.last_output, said, now) {
+            decision = (Gate::Running, None);
         }
         // A CLI menu shows as a card: nothing is sent past it and the drawer stays closed.
         if (self.question.menu.is_some() || self.question.blocked_shown())
@@ -1106,6 +1131,7 @@ impl Chat {
         question::disarm_handover_read(self, "the tab followed another session");
         // Another session's agents: its model has not read the list yet.
         self.listed_read = None;
+        self.cli_state.forget();
         self.interrupt_submission();
         self.forget_queued();
         // Messages entered into the old session's turns: their offsets are another file's.
