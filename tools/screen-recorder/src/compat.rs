@@ -1716,7 +1716,12 @@ mod tests {
 
     fn workflow() -> String {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/cli-compat.yml");
-        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        lf(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())))
+    }
+
+    /// With LF line ends: a checkout on Windows (GitHub's runners) may give a workflow CRLF.
+    fn lf(text: &str) -> String {
+        text.replace("\r\n", "\n")
     }
 
     #[test]
@@ -2225,6 +2230,16 @@ mod tests {
     /// What the first job's choice of code says for a run (`GITHUB_REF`, the `ref` input), with a
     /// stand-in `gh` that names `latest` as the newest release: its outputs, or None when it failed.
     fn target(github_ref: &str, input: &str, latest: &str) -> Option<std::collections::BTreeMap<String, String>> {
+        target_with_tests(github_ref, input, "", latest)
+    }
+
+    /// As `target`, with the `tests` input.
+    fn target_with_tests(
+        github_ref: &str,
+        input: &str,
+        tests: &str,
+        latest: &str,
+    ) -> Option<std::collections::BTreeMap<String, String>> {
         let text = workflow();
         let step = steps(&text).into_iter().find(|s| s.contains("name: Which Switch to check")).expect("the step");
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
@@ -2244,6 +2259,7 @@ mod tests {
             .env("GITHUB_REF", github_ref)
             .env("GITHUB_SHA", "0123abc")
             .env("REF", input)
+            .env("TESTS", tests)
             .env("FAKE_LATEST", latest)
             .output()
             .expect("bash runs the step");
@@ -2713,18 +2729,24 @@ exit 2
         git(&work, &["remote", "add", "origin", remote.to_str().unwrap()]);
         git(&work, &["push", "-q", "-u", "origin", "main"]);
         let commits = || git(&remote, &["rev-list", "--count", "main"]).trim().parse::<u32>().unwrap();
-        let hub = "hub: 1\napp: claude-switch\nversion: 0.1.12\n";
-        std::fs::write(source.join("hub.txt"), hub).unwrap();
+        let update = concat!(
+            "manifest: 1\nversion: 0.1.12\n",
+            "windows-x86_64.asset: claude-switch.exe\n",
+            "windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.1.12/claude-switch.exe\n",
+            "windows-x86_64.sha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
+            "windows-x86_64.size: 1000\n",
+        );
+        std::fs::write(source.join("claude-switch-update.txt"), update).unwrap();
         std::fs::write(source.join("claude-code-ok.txt"), "claude-code-ok: 1\nok: 2.1.335\n").unwrap();
 
         let (ok, said) = mirror(&work, &source);
         assert!(ok, "{said}");
         assert_eq!(commits(), 2, "{said}");
-        assert_eq!(std::fs::read_to_string(work.join("hub.txt")).unwrap(), hub);
+        assert_eq!(std::fs::read_to_string(work.join("claude-switch-update.txt")).unwrap(), update);
         let message = git(&remote, &["log", "-1", "--format=%s %an <%ae>"]);
         assert_eq!(
             message.trim(),
-            "Mirror hub.txt claude-code-ok.txt from GitHub Update mirror <update-mirror@localhost>"
+            "Mirror claude-switch-update.txt claude-code-ok.txt from GitHub Update mirror <update-mirror@localhost>"
         );
 
         // Nothing changed: no commit.
@@ -2740,18 +2762,18 @@ exit 2
         assert_eq!(git(&remote, &["log", "-1", "--format=%s"]).trim(), "Mirror claude-code-ok.txt from GitHub");
 
         // A page instead of the file, or no file: the mirror keeps its copy and commits nothing.
-        std::fs::write(source.join("hub.txt"), "<html>Not Found</html>").unwrap();
+        std::fs::write(source.join("claude-switch-update.txt"), "<html>Not Found</html>").unwrap();
         std::fs::remove_file(source.join("claude-code-ok.txt")).unwrap();
         let (ok, said) = mirror(&work, &source);
         assert!(ok, "{said}");
-        assert!(said.contains("hub.txt does not read as Switch reads it"), "{said}");
+        assert!(said.contains("claude-switch-update.txt does not read as Switch reads it"), "{said}");
         assert!(said.contains("claude-code-ok.txt could not be downloaded"), "{said}");
         assert_eq!(commits(), 3);
-        assert_eq!(std::fs::read_to_string(work.join("hub.txt")).unwrap(), hub);
+        assert_eq!(std::fs::read_to_string(work.join("claude-switch-update.txt")).unwrap(), update);
 
         // Only what Switch reads is mirrored: a list naming no version at all, one naming something
         // that is not a version, one larger than Switch reads, a manifest of another app.
-        std::fs::write(source.join("hub.txt"), "hub: 1\napp: other\nversion: 1.0.0\n").unwrap();
+        std::fs::write(source.join("claude-switch-update.txt"), update.replace("claude-switch.exe", "other.exe")).unwrap();
         for (list, why) in [
             ("claude-code-ok: 1\n".to_owned(), "no version"),
             ("claude-code-ok: 1\nOK: 2.1.336\n".to_owned(), "a key of another case"),
@@ -3214,6 +3236,323 @@ withdrawn: 2.1.334
         );
     }
 
+    fn autofix() -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/compat-autofix.yml");
+        lf(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())))
+    }
+
+    /// A new empty folder of this test run.
+    fn scratch(name: &str) -> PathBuf {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("rec-{name}-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The released Switch is checked with main's scripts and expectations; another branch's can be
+    /// tried, and that publishes nothing.
+    #[test]
+    fn the_release_is_checked_with_mains_tests_and_a_branchs_tests_publish_nothing() {
+        let main = target("refs/heads/main", "", "v0.1.14").expect("a run on main");
+        assert_eq!((main["tests"].as_str(), main["publish"].as_str()), ("0123abc", "true"));
+        let tried = target_with_tests("refs/heads/main", "", "compat/x-1", "v0.1.14").expect("a branch's tests");
+        assert_eq!(tried["ref"], "refs/tags/v0.1.14");
+        assert_eq!(
+            (tried["tests"].as_str(), tried["publish"].as_str(), tried["tag"].as_str()),
+            ("compat/x-1", "false", "")
+        );
+        // Other code is checked with its own tests.
+        assert!(!target("refs/heads/main", "main", "v0.1.14").unwrap().contains_key("tests"));
+        assert!(!target("refs/heads/fix", "", "v0.1.14").unwrap().contains_key("tests"));
+        // Only with the newest release, and only a ref.
+        assert!(target_with_tests("refs/heads/main", "main", "x", "v0.1.14").is_none());
+        assert!(target_with_tests("refs/heads/fix", "", "x", "v0.1.14").is_none());
+        assert!(target_with_tests("refs/heads/main", "", "x\npublish=true", "v0.1.14").is_none());
+        // Such a run fails when a screen does not match: compat-autofix.yml reads its result.
+        let text = workflow();
+        let fail = steps(&text).into_iter().find(|s| s.contains("name: Fail when the tests asked for")).unwrap();
+        assert!(fail.contains("if: always() && inputs.tests != '' && steps.run.outputs.result != 'ok'"), "{fail}");
+        assert!(fail.contains("exit 1"));
+    }
+
+    /// Main's tests replace the release's own, but not one the release does not have, not one that
+    /// changed together with the app since, and nothing that is no script or expectation.
+    #[test]
+    fn only_tests_the_release_has_are_replaced() {
+        let dir = scratch("tests");
+        let write = |path: &str, text: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let ours = "tools/screen-recorder";
+        for path in ["scripts/a.txt", "scripts/a.json", "expect/a.expect", "scripts/b.txt", "expect/b.expect"] {
+            write(&format!("{ours}/{path}"), "old");
+            write(&format!("compat-tests/{ours}/{path}"), "old");
+        }
+        git(&dir, &["init", "-q"]);
+        let main = dir.join("compat-tests");
+        let commit = || {
+            git(&main, &["add", "-A"]);
+            git(&main, &["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "x"]);
+        };
+        git(&main, &["init", "-q"]);
+        commit();
+        git(&main, &["tag", "v1"]);
+        for path in ["scripts/a.txt", "scripts/a.json", "scripts/new.txt", "expect/a.expect", "expect/new.expect"] {
+            write(&format!("compat-tests/{ours}/{path}"), "new");
+        }
+        commit();
+        // One merge with the app's change and the test's in commits of their own.
+        git(&main, &["switch", "-qc", "side"]);
+        write("compat-tests/bins/reader.rs", "new");
+        commit();
+        write(&format!("compat-tests/{ours}/expect/b.expect"), "new");
+        commit();
+        git(&main, &["switch", "-q", "-"]);
+        let merge =
+            ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "merge", "-q", "--no-ff", "-m", "x", "side"];
+        git(&main, &merge);
+        let text = workflow();
+        let step = steps(&text).into_iter().find(|s| s.contains("name: Use the current scripts")).expect("the step");
+        assert!(step.contains("if: needs.version.outputs.tests != ''"));
+        let file = dir.join("step.ps1");
+        std::fs::write(&file, "$ErrorActionPreference = 'Stop'\n".to_owned() + &script(step)).unwrap();
+        let out = Command::new("pwsh")
+            .args(["-NoProfile", "-NonInteractive", "-File"])
+            .arg(&file)
+            .current_dir(&dir)
+            .env("CODE", "refs/tags/v1")
+            .output()
+            .expect("pwsh runs the step");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let read = |path: &str| std::fs::read_to_string(dir.join(ours).join(path)).ok();
+        assert_eq!(read("scripts/a.txt").as_deref(), Some("new"));
+        assert_eq!(read("expect/a.expect").as_deref(), Some("new"));
+        assert_eq!(read("scripts/a.json").as_deref(), Some("old"));
+        assert_eq!((read("scripts/b.txt").as_deref(), read("expect/b.expect").as_deref()), (Some("old"), Some("old")));
+        assert_eq!((read("scripts/new.txt"), read("expect/new.expect")), (None, None));
+        assert!(!dir.join("compat-tests").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Whether tools/compat-autofix/guard.sh takes a change, when only the script `steer` failed.
+    fn guard(change: impl Fn(&Path)) -> (bool, String) {
+        let dir = scratch("guard");
+        let repo = dir.join("repo");
+        let write = |path: &str, text: &str| {
+            let path = repo.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("tools/screen-recorder/scripts/steer.txt", "#: args --model haiku\n#: seconds 30\nsend one\n");
+        write("tools/screen-recorder/expect/steer.expect", "[one]\nkind = idle\n");
+        write("tools/screen-recorder/scripts/other.txt", "send two\n");
+        write("bins/app.rs", "fn main() {}\n");
+        let commit = || {
+            git(&repo, &["add", "-A"]);
+            git(
+                &repo,
+                &["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "x", "--allow-empty"],
+            );
+            git(&repo, &["rev-parse", "HEAD"]).trim().to_owned()
+        };
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "core.autocrlf", "false"]);
+        let base = commit();
+        change(&repo);
+        let head = commit();
+        std::fs::write(dir.join("failed.txt"), "steer\n").unwrap();
+        let guard = Path::new(env!("CARGO_MANIFEST_DIR")).join("../compat-autofix/guard.sh");
+        let out = Command::new(git_bash())
+            .arg(guard)
+            .args(["../failed.txt", &base, &head])
+            .current_dir(&repo)
+            .output()
+            .expect("bash runs the guard");
+        let _ = std::fs::remove_dir_all(&dir);
+        let said = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+        (out.status.success(), said)
+    }
+
+    #[test]
+    fn an_automatic_fix_changes_only_the_tests_that_failed() {
+        let scripts = "tools/screen-recorder/scripts";
+        let put = |path: String, text: &'static str| move |repo: &Path| std::fs::write(repo.join(&path), text).unwrap();
+        let steer = format!("{scripts}/steer.txt");
+        let (ok, said) = guard(|repo| {
+            std::fs::write(repo.join(&steer), "#: args --model haiku\n#: seconds 45\nsend one\n# Esc ends it.\nsleep 200\nsend \\e\\r\nwait back again 900\n").unwrap();
+            std::fs::write(repo.join("tools/screen-recorder/expect/steer.expect"), "[one]\nkind = working\n").unwrap();
+        });
+        assert!(ok, "{said}");
+        let refused = |change: &dyn Fn(&Path), why: &str| {
+            let (ok, said) = guard(change);
+            assert!(!ok && said.contains(why), "{why}: {said}");
+        };
+        refused(&|_| {}, "changes nothing");
+        refused(&put("bins/app.rs".into(), "fn main() { }\n"), "Not a compatibility script");
+        refused(&put(format!("{scripts}/other.txt"), "send three\n"), "did not fail");
+        refused(&put(format!("{scripts}/more.txt"), "send one\n"), "Only existing test files");
+        refused(&|repo| std::fs::remove_file(repo.join(&steer)).unwrap(), "Only existing test files");
+        // How Claude Code is started stays: changed, added or taken out.
+        for header in ["#: args --model opus\n#: seconds 30\n", "#: seconds 30\n"] {
+            let text = format!("{header}send one\n");
+            refused(&|repo| std::fs::write(repo.join(&steer), &text).unwrap(), "how a script starts Claude Code");
+        }
+        let env = "#: args --model haiku\n#: env A=1\n#: seconds 30\nsend one\n";
+        refused(&put(steer.clone(), env), "how a script starts Claude Code");
+        // What it types is what it typed before: nothing new reaches Claude Code or its shell mode.
+        for typed in
+            ["send !dir", "send \\x21dir", "send Run mkdir x", "send one\\r", "longpaste 900 one", "handover x one"]
+        {
+            let text = format!("#: args --model haiku\n#: seconds 30\nsend one\n{typed}\n");
+            refused(&|repo| std::fs::write(repo.join(&steer), &text).unwrap(), "types or runs something new");
+            // The last line counts without its newline too: the recorder reads it.
+            let open_end = text.trim_end();
+            refused(&|repo| std::fs::write(repo.join(&steer), open_end).unwrap(), "types or runs something new");
+        }
+        // Git shows a file with a NUL as binary, without its lines.
+        let nul = "#: args --model opus\n#: seconds 30\nsend one\n# \0\n";
+        refused(&put(steer.clone(), nul), "control character");
+        let long = "#: args --model haiku\n#: seconds 30\n".to_owned() + &"send one\n".repeat(400);
+        refused(&|repo| std::fs::write(repo.join(&steer), &long).unwrap(), "at most 300");
+    }
+
+    /// The model's part has no write access, main's own rules judge the change, and nothing is
+    /// merged without CI, the real check and the review.
+    #[test]
+    fn an_automatic_fix_is_merged_only_after_the_guard_the_checks_and_an_approval() {
+        let text = autofix();
+        let job = |name: &str| {
+            let from = &text[text.find(&format!("\n  {name}:\n")).unwrap_or_else(|| panic!("{name}")) + 1..];
+            let end = from
+                .match_indices("\n  ")
+                .find(|(at, _)| from[at + 3..].starts_with(|c: char| c.is_ascii_lowercase()))
+                .map_or(from.len(), |(at, _)| at);
+            &from[..end]
+        };
+        // Whoever holds the sign-in, or reads the recordings, can write nothing to GitHub.
+        for name in ["propose", "review"] {
+            assert!(!job(name).contains(": write"), "{name}");
+            assert_eq!(job(name).matches("${{ secrets.").count(), 1, "{name}");
+            assert!(job(name).contains("persist-credentials: false"), "{name}");
+        }
+        for name in ["open", "verify", "merge", "report"] {
+            assert!(!job(name).contains("secrets."), "{name}");
+        }
+        assert!(job("propose").contains("if: github.ref == 'refs/heads/main'"));
+        assert!(job("review").contains("Read,Grep,Glob \"$RUNNER_TEMP/answer.json\" --model opus --effort high"));
+        // The rules are copied before anything of the change is in the folder.
+        let open = job("open");
+        let at = |what: &str| open.find(what).unwrap_or_else(|| panic!("{what}"));
+        assert!(at("cp tools/compat-autofix/guard.sh") < at("git apply"));
+        // The failed scripts' names come from the job's output, not from a file the session can edit.
+        for name in ["propose", "open", "merge"] {
+            assert!(job(name).contains("tr ',' '\\n' <<< \"$SCRIPTS\" > \"$RUNNER_TEMP/failed.txt\""), "{name}");
+            assert!(job(name).contains("guard.sh\" \"$RUNNER_TEMP/failed.txt\"") || name == "merge", "{name}");
+        }
+        assert!(
+            at("git apply") < at("bash \"$RUNNER_TEMP/guard.sh\"")
+                && at("bash \"$RUNNER_TEMP/guard.sh\"") < at("git push")
+        );
+        assert!(open.contains("if: needs.propose.outputs.kind == 'tests'"));
+        let merge = job("merge");
+        assert!(merge.contains("needs: [propose, open, verify, review]"));
+        assert!(merge.contains("if: needs.review.outputs.verdict == 'approve'"));
+        assert!(merge.contains("ref: ${{ github.sha }}"), "main's guard");
+        assert!(merge.find("guard.sh").unwrap() < merge.find("gh pr merge").unwrap());
+        assert!(merge.contains("--match-head-commit \"$SHA\""));
+        // Merged is not the end: only a published version counts, and everything else is reported.
+        assert!(
+            job("recheck").contains("needs: [propose, merge]") && job("recheck").contains("Publish the passed version")
+        );
+        assert!(workflow().contains("\n    name: Publish the passed version\n"));
+        assert!(job("report").contains("needs.recheck.result != 'success'"));
+        // Only a version's first whole run asks for a fix, so a fix that does not help starts no other.
+        let check = workflow();
+        let fix = &check[check.find("\n  fix:").expect("the fix job")..];
+        assert!(
+            fix.contains("if: needs.check.outputs.seen != 'true' && inputs.only == ''")
+                && fix.contains("compat-autofix.yml --ref main")
+        );
+    }
+
+    /// A workflow's step run in bash with a stand-in gh whose first answer to each request (or
+    /// every answer, with `down`) is an error: its text on stdout, as the real gh prints it.
+    /// Whether the step passed, what it wrote as output, and whether it started a workflow.
+    fn with_failing_requests(text: &str, step: &str, ci: &str, down: bool) -> (bool, String, bool) {
+        let dir = scratch("requests");
+        let stand_ins = r#"set -e
+sleep() { echo x >> naps; if [[ $(wc -l < naps) -gt 40 ]]; then exit 9; fi; }
+jq() { if [[ -n "$(cat)" ]]; then echo 0; fi; }
+gh() {
+  local kind answer=''
+  if [[ "$1" == workflow ]]; then : > started; return 0; fi
+  case "$2" in
+    list) kind=issues answer='[]' ;;
+    */ci.yml/runs*) kind=ci answer=11 ;;
+    */cli-compat.yml/runs*) kind=check answer=22 ;;
+    */runs/11/jobs) kind=ci-jobs answer="$CI" ;;
+    */runs/22) kind=run answer="$RUN_STATE" ;;
+    */runs/22/jobs*) kind=published answer=success ;;
+    */runs/22/artifacts) kind=artifacts answer=cli-compat-2.0.0 ;;
+    *) kind=other ;;
+  esac
+  if [[ -n "$DOWN" || ! -e "$kind" ]]; then
+    : > "$kind"
+    if [[ "$1" == api ]]; then echo '{"message":"Server Error","status":"502"}'; fi
+    return 1
+  fi
+  echo "$answer"
+}
+"#;
+        let step = steps(text).into_iter().find(|s| s.contains(step)).expect("the step");
+        let run_state = if step.contains("ci_ok") { "ok" } else { "success" };
+        // compat-autofix.yml names bash as its shell, which adds pipefail; cli-compat.yml does not.
+        let pipefail = if text == autofix() { "set -o pipefail\n" } else { "" };
+        let file = dir.join("step.sh");
+        std::fs::write(&file, stand_ins.to_owned() + pipefail + &script(step) + "\n").unwrap();
+        let out = Command::new(git_bash())
+            .arg("step.sh")
+            .current_dir(&dir)
+            .env("GITHUB_OUTPUT", "output")
+            .env("GITHUB_REPOSITORY", "o/claude-switch")
+            .env("GITHUB_RUN_ID", "5")
+            .env("BRANCH", "compat/x-1")
+            .env("SHA", "0123abc")
+            .env("VERSION", "2.0.0")
+            .env("TITLE", "x")
+            .env("CI", ci)
+            .env("RUN_STATE", run_state)
+            .env("DOWN", if down { "1" } else { "" })
+            .output()
+            .expect("bash runs the step");
+        let written = std::fs::read_to_string(dir.join("output")).unwrap_or_default();
+        let started = dir.join("started").exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        (out.status.success(), written, started)
+    }
+
+    /// gh prints the text of an error where the answer would be: it is no pass and no run's number.
+    #[test]
+    fn a_failed_request_is_never_an_answer() {
+        let text = autofix();
+        let wait = "ci_ok=''";
+        assert_eq!(with_failing_requests(&text, wait, "ok", false), (true, "recheck=22\n".to_owned(), false));
+        let (passed, written, _) = with_failing_requests(&text, wait, "failed", false);
+        assert!(!passed && written.is_empty(), "{written}");
+        // Text that is neither word does not pass either: the wait goes on.
+        assert!(!with_failing_requests(&text, wait, "odd", false).0);
+        assert!(!with_failing_requests(&text, wait, "ok", true).0);
+        // The check after the merge is waited for through failed requests.
+        assert!(with_failing_requests(&text, "name: Start the whole check and wait", "", false).0);
+        // An issue that cannot be read does not keep a version from being tried.
+        for down in [false, true] {
+            let (passed, _, started) =
+                with_failing_requests(&workflow(), "name: Start compat-autofix.yml for this run", "", down);
+            assert!(passed && started, "down: {down}");
+        }
+    }
     #[test]
     fn the_stamp_is_a_date_and_a_time() {
         let stamp = stamp();

@@ -1536,7 +1536,7 @@ impl Session {
         }
         tools = tools.with_skills(skills);
         tools = tools.with_search(config.search.clone());
-        tools = tools.without(&config.tools_without);
+        tools = tools.without(&config.tools_without).settled();
         let tools = Arc::new(tools);
         {
             // Weak: the tools' shells hold the store, so a strong handle here would keep both alive.

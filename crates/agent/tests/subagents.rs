@@ -1792,3 +1792,152 @@ fn an_unsaved_subagent_record_goes_along_when_the_model_is_changed() {
     drop(again);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn turn_of(call: Call) -> Reply {
+    fake::anthropic_turn(&[], &[call], Tokens::default())
+}
+
+/// Until the turn is over, allowing what a subagent or the chat itself asks.
+fn allowing(
+    s: &Session,
+    wake: &mpsc::Receiver<()>,
+    what: &str,
+    done: impl Fn(&[Event], &Session) -> bool,
+) -> Vec<Event> {
+    until(s, wake, what, |events, s| {
+        for c in s.children() {
+            for ask in &c.asks {
+                s.answer_child(&c.id, &ask.id, Answer::Once);
+            }
+        }
+        for e in events {
+            if let Event::Ask { id, .. } = e {
+                s.answer(id, Answer::Once);
+            }
+        }
+        done(events, s)
+    })
+}
+
+/// A subagent is not told of the end of background work. It waits for it with BashOutput, which
+/// answers as soon as the command ends, and may not sleep instead.
+#[test]
+fn a_subagent_waits_for_its_command_with_bash_output_and_not_by_sleeping() {
+    let (build, sleep) = if cfg!(windows) {
+        ("Start-Sleep 2; Write-Output ('BUILT_' + 'IT')", "Set-Content slept 1; Start-Sleep 100")
+    } else {
+        ("sleep 2; printf 'BUILT_%s\\n' IT", "touch slept; sleep 100")
+    };
+    let model = FakeModel::start(vec![
+        turn_of(Call("t1", "Task", json!({"description": "Build", "prompt": "Build it"}))),
+        turn_of(Call("start", "Bash", json!({"command": build, "run_in_background": true}))),
+        turn_of(Call("sleep", "Bash", json!({"command": sleep, "timeout": 200_000}))),
+        turn_of(Call("wait", "BashOutput", json!({"bash_id": "bash_1", "wait_seconds": 600}))),
+        fake::anthropic_turn(&["It is built."], &[], Tokens::default()),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, "waits");
+    s.send("build");
+    allowing(&s, &wake, "the build is waited for", idle);
+    let r: Vec<_> = model.model_requests().iter().map(|r| r.json()).collect();
+    let tool = |body: &serde_json::Value, name: &str| {
+        body["tools"].as_array().unwrap().iter().find(|t| t["name"] == name).unwrap().clone()
+    };
+    // Only the subagent, which needs it, is offered the wait.
+    assert!(tool(&r[0], "BashOutput")["input_schema"]["properties"]["wait_seconds"].is_null());
+    assert!(!tool(&r[0], "Bash").to_string().contains("wait_seconds"));
+    assert!(!tool(&r[1], "BashOutput")["input_schema"]["properties"]["wait_seconds"].is_null());
+    assert!(tool(&r[1], "Bash").to_string().contains("wait_seconds"));
+    let last = |i: usize| r[i]["messages"].as_array().unwrap().last().unwrap().to_string();
+    assert!(last(2).contains("wait_seconds"), "{}", last(2));
+    assert!(last(3).contains("Nothing of this command was run") && last(3).contains("wait_seconds"), "{}", last(3));
+    assert!(!s.cwd().join("slept").exists());
+    assert!(last(4).contains("finished, exit code 0") && last(4).contains("BUILT_IT"), "{}", last(4));
+}
+
+/// An agent whose file leaves BashOutput out is not told to wait with it, and may sleep: it has no
+/// other way.
+#[test]
+fn a_subagent_without_bash_output_is_not_told_to_wait_with_it() {
+    let (held, looped) = if cfg!(windows) {
+        ("Start-Sleep 5", "foreach ($i in 1..2) { Start-Sleep 1 }; Write-Output ('SLEPT_' + 'IT')")
+    } else {
+        ("sleep 5", "for i in 1 2; do sleep 1; done; printf 'SLEPT_%s\\n' IT")
+    };
+    let model = FakeModel::start(vec![
+        turn_of(Call("t1", "Task", json!({"description": "Run", "prompt": "Run it", "subagent_type": "runner"}))),
+        turn_of(Call("start", "Bash", json!({"command": held, "run_in_background": true}))),
+        turn_of(Call("loop", "Bash", json!({"command": looped, "timeout": 200_000}))),
+        fake::anthropic_turn(&["It ran."], &[], Tokens::default()),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open_with(&model, "nowait", |config| {
+        let file = config.cwd.join(".claude/agents/runner.md");
+        std::fs::write(file, "---\nname: runner\ndescription: Runs\ntools: Read, Bash\n---\nYou run things.\n")
+            .unwrap();
+    });
+    s.send("run");
+    allowing(&s, &wake, "it ran", idle);
+    let r: Vec<_> = model.model_requests().iter().map(|r| r.json()).collect();
+    assert_eq!(tool_names(&r[1]), ["Read", "Bash"]);
+    let last = |i: usize| r[i]["messages"].as_array().unwrap().last().unwrap().to_string();
+    assert!(last(2).contains("bash_1"), "{}", last(2));
+    assert!(last(3).contains("SLEPT_IT"), "{}", last(3));
+    assert!(r[1..4].iter().all(|body| !body.to_string().contains("wait_seconds")));
+}
+
+/// The main chat is told of the end, so its long sleep is refused too, before the user is asked
+/// about it; a short one runs.
+#[test]
+fn the_main_chat_may_sleep_only_shortly() {
+    let command = |seconds: u32| {
+        if cfg!(windows) {
+            format!("Start-Sleep {seconds}; Write-Output ('SLEPT_' + 'IT')")
+        } else {
+            format!("sleep {seconds}; printf 'SLEPT_%s\\n' IT")
+        }
+    };
+    let model = FakeModel::start(vec![
+        turn_of(Call("long", "Bash", json!({"command": command(100)}))),
+        turn_of(Call("short", "Bash", json!({"command": command(1)}))),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, "sleeps");
+    s.send("go");
+    let events = allowing(&s, &wake, "both answered", idle);
+    let result = |call: &str| {
+        events
+            .iter()
+            .find_map(|e| match e {
+                Event::ToolResult { id, output, is_error, .. } if id == call => Some((output.clone(), *is_error)),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let (long, error) = result("long");
+    assert!(error && long.contains("you are told when it ends") && !long.contains("wait_seconds"), "{long}");
+    let asked: Vec<_> =
+        events.iter().filter_map(|e| if let Event::Ask { id, .. } = e { Some(id) } else { None }).collect();
+    assert_eq!(asked, ["short"]);
+    let (short, error) = result("short");
+    assert!(!error && short.contains("SLEPT_IT"), "{short}");
+}
+
+/// Stop is heard while a subagent waits.
+#[test]
+fn stop_ends_a_subagents_wait() {
+    let held = if cfg!(windows) { "Start-Sleep 60" } else { "sleep 60" };
+    let model = FakeModel::start(vec![
+        turn_of(Call("t1", "Task", json!({"description": "Build", "prompt": "Build it"}))),
+        turn_of(Call("start", "Bash", json!({"command": held, "run_in_background": true}))),
+        turn_of(Call("wait", "BashOutput", json!({"bash_id": "bash_1", "wait_seconds": 600}))),
+    ]);
+    let (s, wake) = open(&model, "stopwait");
+    s.send("build");
+    allowing(&s, &wake, "the wait is asked for", |_, _| model.model_requests().len() == 3);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(s.is_running(), "it waits");
+    s.stop();
+    until(&s, &wake, "stopped", |_, s| !s.is_running());
+    s.close();
+}
