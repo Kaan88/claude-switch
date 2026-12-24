@@ -6,7 +6,7 @@
 //! - A message has one automatic sender at most, and goes in once.
 //! - Stop ends all of them; "Stop and send now" sends its batch and nothing else.
 //! - Otherwise messages and goals go in the order in which the user sent them, a message to the model
-//!   it was sent for. Steering queued on a running turn precedes a goal waiting for that turn to end.
+//!   it was sent for.
 //! - A message that goes by itself says so, and one that says so does go.
 //! - A handover comes after every message sent before it.
 //! - A handover and a model change that waits are never there together: the later one is refused.
@@ -29,7 +29,6 @@ use crate::opencode_chat::types::Command;
 struct Sent {
     id: String,
     goal: bool,
-    queued_on_turn: bool,
     /// When it was pressed last, and for which model; `None` while it waits for a press.
     pressed: Option<(usize, String)>,
     /// It went in, or was taken back or replaced: it never goes (again).
@@ -157,17 +156,6 @@ impl Run {
 
     fn command(&mut self, command: Command) {
         assert!(self.port.send(command));
-        // A gate can open before the next drain. Observe a queued steering
-        // message now, even if it is already accepted when the window looks.
-        Self::record_steering(&mut self.sent, &self.port.inner.lock().unwrap().status);
-    }
-
-    fn record_steering(sent: &mut [Sent], status: &Status) {
-        for row in status.outgoing.iter().filter(|o| o.state == SendState::Queued) {
-            if let Some(sent) = sent.iter_mut().find(|s| s.id == row.id) {
-                sent.queued_on_turn = true;
-            }
-        }
     }
 
     fn operation(&mut self) -> u64 {
@@ -186,11 +174,8 @@ impl Run {
         match self.sent.iter_mut().find(|s| s.id == id) {
             Some(sent) => {
                 sent.pressed = pressed;
-                sent.queued_on_turn = false;
             }
-            None => {
-                self.sent.push(Sent { id: id.into(), goal, queued_on_turn: false, pressed, done: false, cut: false })
-            }
+            None => self.sent.push(Sent { id: id.into(), goal, pressed, done: false, cut: false }),
         }
     }
 
@@ -214,7 +199,6 @@ impl Run {
                 Update::Items { .. } => {}
             }
         }
-        Self::record_steering(&mut self.sent, &self.status);
         // A picture the model cannot take, or may not: its row asks for a press from here on.
         for row in self.status.outgoing.iter().filter(|o| matches!(o.state, SendState::Failed(_))) {
             if let Some(sent) = self.sent.iter_mut().find(|s| s.id == row.id) {
@@ -351,11 +335,10 @@ impl Run {
                 if !self.sent[i].goal && body["model"] != target.as_str() {
                     self.fail(&format!("{} was for {target}, not {}", self.sent[i].id, body["model"]));
                 }
-                let before = self.sent.iter().find(|s| {
-                    !s.done
-                        && !(s.goal && self.sent[i].queued_on_turn)
-                        && s.pressed.as_ref().is_some_and(|(earlier, _)| *earlier < press)
-                });
+                let before = self
+                    .sent
+                    .iter()
+                    .find(|s| !s.done && s.pressed.as_ref().is_some_and(|(earlier, _)| *earlier < press));
                 if let Some(before) = before {
                     self.fail(&format!("{} went in before {}", self.sent[i].id, before.id));
                 }

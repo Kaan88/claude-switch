@@ -602,6 +602,8 @@ pub(crate) struct Submission {
     pub(crate) pastes: Vec<std::ops::Range<usize>>,
     /// The work that a notice of the running program tells of ([`Session::send_notice`]).
     tells: Vec<String>,
+    /// May steer a running turn, but cannot take this goal's place at idle.
+    after_goal: Option<u64>,
 }
 
 /// When a message may be given to the session.
@@ -2742,7 +2744,14 @@ impl Session {
     /// work it is about, which are not given out again.
     pub fn send_notice(&self, notice: impl Into<Prompt>, tells: Vec<String>) -> String {
         let id = format!("msg_{}", uuid::Uuid::new_v4());
-        self.sent(Submission { own: false, id: id.clone(), prompt: notice.into(), pastes: Vec::new(), tells });
+        self.sent(Submission {
+            own: false,
+            id: id.clone(),
+            prompt: notice.into(),
+            pastes: Vec::new(),
+            after_goal: None,
+            tells,
+        });
         id
     }
 
@@ -2751,7 +2760,7 @@ impl Session {
     pub fn send_after_ends(&self, id: String, prompt: impl Into<Prompt>) -> Option<bool> {
         let own = self.inner.caller == Caller::Parent;
         self.sent_when(
-            Submission { own, id, prompt: prompt.into(), pastes: Vec::new(), tells: Vec::new() },
+            Submission { own, id, prompt: prompt.into(), pastes: Vec::new(), after_goal: None, tells: Vec::new() },
             When::EndsRead,
         )
     }
@@ -2763,13 +2772,21 @@ impl Session {
             id,
             prompt: prompt.into(),
             pastes: Vec::new(),
+            after_goal: None,
             tells: Vec::new(),
         })
     }
 
     /// A handover's first message with a caller's id. Returns false if it was already recorded.
     pub fn send_handover_with_id(&self, id: String, prompt: impl Into<Prompt>) -> bool {
-        self.sent(Submission { own: false, id, prompt: prompt.into(), pastes: Vec::new(), tells: Vec::new() })
+        self.sent(Submission {
+            own: false,
+            id,
+            prompt: prompt.into(),
+            pastes: Vec::new(),
+            after_goal: None,
+            tells: Vec::new(),
+        })
     }
 
     /// `send_with_id` and `send_handover_with_id`: what could not be given to the session comes
@@ -2824,10 +2841,35 @@ impl Session {
                 id,
                 prompt: prompt.into(),
                 pastes,
+                after_goal: None,
                 tells: Vec::new(),
             },
             confirmed,
         )
+    }
+
+    /// The pane still owns the outgoing row. None means the running turn
+    /// ended before the message could join it. Keep it behind the goal.
+    pub fn steer_before_idle(
+        &self,
+        id: String,
+        prompt: Prompt,
+        pastes: Vec<std::ops::Range<usize>>,
+        goal: u64,
+    ) -> Result<Option<bool>, ActionError> {
+        let submission = Submission { own: true, id, prompt, pastes, tells: Vec::new(), after_goal: Some(goal) };
+        self.submit_inner(submission, None, When::Always)
+    }
+
+    /// A final answer has no next inference step. Return its unused steering
+    /// to the pane in queue order, with the goal each press followed.
+    pub fn take_deferred_steering(&self) -> Vec<(String, u64)> {
+        let mut state = self.inner.state.lock().unwrap();
+        if state.running || !state.asking.is_empty() {
+            return Vec::new();
+        }
+        let count = state.queue.iter().take_while(|p| p.after_goal.is_some()).count();
+        state.queue.drain(..count).map(|p| (p.id, p.after_goal.unwrap())).collect()
     }
 
     /// A handover's first message with the pane's checkpoint id, as `try_send_with_id`: the user's
@@ -2849,7 +2891,10 @@ impl Session {
         pastes: Vec<std::ops::Range<usize>>,
         confirmed: Option<&UndoBoundary>,
     ) -> Result<bool, ActionError> {
-        self.submit(Submission { own: false, id, prompt: prompt.into(), pastes, tells: Vec::new() }, confirmed)
+        self.submit(
+            Submission { own: false, id, prompt: prompt.into(), pastes, after_goal: None, tells: Vec::new() },
+            confirmed,
+        )
     }
 
     /// Whether this prompt id was recorded, even if its turn failed or was undone.
@@ -2861,7 +2906,7 @@ impl Session {
         let id = format!("msg_{}", uuid::Uuid::new_v4());
         let mut prompt = prompt.into();
         prompt.text = self.mask_text(&prompt.text);
-        let submission = Submission { id, prompt, own: false, pastes: Vec::new(), tells: Vec::new() };
+        let submission = Submission { id, prompt, own: false, pastes: Vec::new(), after_goal: None, tells: Vec::new() };
         self.submit_inner(submission, None, When::Idle).is_ok_and(Option::unwrap_or_default)
     }
 
@@ -2948,6 +2993,9 @@ impl Session {
             }
             (_, Some(_)) => return Err(ActionError::Changed("The staged undo changed. Review it, then send again.")),
         }
+        if submission.after_goal.is_some() && !state.running {
+            return Ok(None);
+        }
         if submission.own {
             self.inner.calls.stopped.store(false, Ordering::Release);
             self.inner.bash_approvals().held().clear_turn_refusals();
@@ -2958,7 +3006,9 @@ impl Session {
         }
         // A permission card pauses the turn. A new prompt dismisses that card, but
         // cannot overtake the messages already waiting behind the paused step.
-        let submission = if let Some(first) = state.queue.pop_front() {
+        let submission = if when == When::Idle && state.pending_goals > 0 {
+            submission
+        } else if let Some(first) = state.queue.pop_front() {
             state.queue.push_back(submission);
             first
         } else {
@@ -4501,7 +4551,10 @@ impl Inner {
                 if !unsent.is_empty() {
                     self.events.queue(Event::Unsent(unsent));
                 }
-                let next = match state.queue.pop_front() {
+                // The goal owns the first new turn. Only an earlier press
+                // may take its own turn ahead of it.
+                let defer = state.pending_goals > 0 && state.queue.front().is_some_and(|s| s.after_goal.is_some());
+                let next = match if defer { None } else { state.queue.pop_front() } {
                     Some(text) if !cancel.is_cancelled() => {
                         state.quiet = false;
                         state.next = Some(event::Unsent { id: text.id.clone(), text: text.prompt.text.clone() });

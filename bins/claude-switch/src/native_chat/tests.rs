@@ -4401,3 +4401,28 @@ fn undo_reserves_idle_before_the_file_worker_runs() {
         }
     }
 }
+#[test]
+fn a_goal_precedes_steering_left_over_at_the_final_answer() {
+    let (finish, gate) = mpsc::channel();
+    let model = FakeModel::start(vec![
+        Reply::Gate(gate, Box::new(answer("Final answer."))),
+        answer("Next turn."),
+        answer("Last turn."),
+        answer(r#"{"verdict":"met","reason":"done","changed":true}"#),
+    ]);
+    let mut pane = open(&model, &tempfile_dir("goal-at-end"));
+    pane.send(1, "first", "Start here");
+    pane.until("first request", |_| model.model_requests().len() == 1);
+    start_goal(&pane, "reviewer", 1);
+    pane.send(2, "late", "Later message");
+    finish.send(()).unwrap();
+    pane.until("second request", |_| model.model_requests().len() >= 2);
+    let second = model.model_requests()[1].json()["messages"].to_string();
+    assert!(second.contains("Verify changes") && !second.contains("Later message"), "{second}");
+    pane.until("third request", |_| model.model_requests().len() >= 3);
+    let third = model.model_requests()[2].json()["messages"].to_string();
+    for text in ["Verify changes", "Later message"] {
+        assert_eq!(third.matches(text).count(), 1, "{third}");
+    }
+    pane.until("delivered", |p| p.status.outgoing.is_empty());
+}

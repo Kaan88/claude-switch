@@ -1360,7 +1360,7 @@ impl Inner {
         self.take_switch_sends();
         if self.line.is_empty() {
             match self.turn_of(&message, &text) {
-                Turn::Go => return self.deliver(message.id, text, message.expected.as_ref()),
+                Turn::Go => return self.deliver(message, text),
                 Turn::Unsent(why) => {
                     self.picture_unsent(&message.id, text, why);
                     return true;
@@ -1415,7 +1415,7 @@ impl Inner {
         // Only idle submissions compete with the goal for a new turn.
         // A running turn takes steering at its next step.
         if message.behind.is_some()
-            && !self.session.is_running()
+            && (text.handover || !self.session.is_running())
             && message.behind == self.goal_first()
             && self.session.staged().is_none()
         {
@@ -1491,7 +1491,7 @@ impl Inner {
                     }
                     Turn::Go => {
                         self.line.remove(0);
-                        if !self.deliver(head.id, outgoing.text, head.expected.as_ref()) {
+                        if !self.deliver(head, outgoing.text) {
                             // Nothing may overtake it: the ones behind it stay held too.
                             self.line.clear();
                         }
@@ -1559,7 +1559,9 @@ impl Inner {
 
     /// Gives the message to the session, whose endpoint, model and effort never change. Only for a
     /// message whose target was found to be this session's right before.
-    fn deliver(&mut self, id: String, text: PromptText, expected: Option<&RevertInfo>) -> bool {
+    fn deliver(&mut self, message: Waiting, text: PromptText) -> bool {
+        let id = message.id.clone();
+        let expected = message.expected.as_ref();
         use claude_switch_agent::session::ActionError;
 
         let outgoing = self.status.outgoing.iter().any(|o| o.id == id);
@@ -1579,6 +1581,17 @@ impl Inner {
                     .map_err(ActionError::Undo)?;
                 self.send_as(&id, prompt, pastes, boundary.as_ref(), text.handover)
             })
+        } else if let Some(goal) = message.behind.filter(|g| Some(*g) == self.goal_first() && !text.handover) {
+            match self.session.steer_before_idle(id.clone(), prompt, pastes, goal) {
+                Ok(None) => {
+                    self.set_outgoing(&id, text, SendState::Held);
+                    self.line.insert(0, message);
+                    self.note_waits();
+                    return true;
+                }
+                Ok(Some(sent)) => Ok(sent),
+                Err(e) => Err(e),
+            }
         } else {
             self.send_as(&id, prompt, pastes, None, text.handover)
         };
@@ -2843,6 +2856,16 @@ impl Inner {
                 }
             }
             Event::Idle(end) => {
+                // Steering not taken by the final step belongs back in the
+                // line ahead of later sends. A Stop or failure returns it
+                // through Unsent instead.
+                for (id, goal) in self.session.take_deferred_steering().into_iter().rev() {
+                    if let Some(o) = self.status.outgoing.iter_mut().find(|o| o.id == id) {
+                        o.state = SendState::Held;
+                        self.line.insert(0, Waiting { id, behind: Some(goal), expected: None });
+                        self.status_changed = true;
+                    }
+                }
                 if self.status.retry.take().is_some() {
                     self.status_changed = true;
                 }
