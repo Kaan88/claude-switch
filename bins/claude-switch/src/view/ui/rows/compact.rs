@@ -302,5 +302,9 @@ mod tests {
             ]
         );
         assert_eq!(failed, "Script failed");
+        let exit = tool("other", "Bash", "check", ToolState::Exit(7));
+        let (parts, failed) = activity(&[(ItemId { offset: 12, block: 0 }, &exit)]);
+        assert!(failed.is_empty());
+        assert!(parts.contains(&("Exit code".into(), "7".into())));
     }
 }

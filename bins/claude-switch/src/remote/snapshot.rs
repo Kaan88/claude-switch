@@ -247,6 +247,11 @@ fn encode_page(
 }
 
 impl Parent {
+    #[cfg(test)]
+    pub(crate) fn tool_text(&self) -> Vec<String> {
+        self.items().into_iter().filter(|row| row.label == "Tool").map(|row| row.text).collect()
+    }
+
     fn items(&self) -> Vec<Item> {
         let Some(session) = self.session.upgrade() else { return Vec::new() };
         let staged = session.staged_message_id();

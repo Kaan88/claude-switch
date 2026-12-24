@@ -2478,6 +2478,7 @@ fn a_workers_run_call_shows_its_job_and_a_failed_or_other_call_does_not() {
         inherited: false,
         created: 1_700_000_000,
         kind: ShownKind::Tool {
+            exit_code: None,
             id: id.into(),
             name: name.into(),
             input: json!({"label": "Lint all", "effort": "high"}),
@@ -4212,6 +4213,10 @@ fn shell_exit_is_neutral_only_when_the_process_returned_a_code() {
         assert!(result.get("is_error").is_none(), "{result}");
         assert_eq!(result["content"].as_str().unwrap().contains("Exit code 7"), code == 7);
         assert!(!request.to_string().contains("switch/exitCode"));
+        let session = pane.port.inner.lock().unwrap().session.clone();
+        let phone = crate::remote::Parent::new(&session, &[], std::iter::empty()).tool_text().join("");
+        assert!(!phone.contains("\n\nError\n"));
+        assert_eq!(phone.contains("\n\nExit code 7\n"), code == 7, "{phone}");
         assert!(pane.kinds().iter().any(
             |k| matches!(k,ItemKind::Tool{state,..} if *state==if code==0 {ToolState::Ok} else {ToolState::Exit(code)})
         ));
