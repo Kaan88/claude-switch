@@ -154,6 +154,13 @@ impl Policy {
                 reason: "The MCP server for this tool changed or could not be confirmed.".into(),
             };
         }
+        // Before anyone is asked: an approved command that is then not run would be a riddle.
+        if name == bash::NAME
+            && let Some(reason) = call.arguments.as_ref().and_then(|input| self.tools.sleep_refusal(input))
+        {
+            self.set_reason(id, None);
+            return ApprovalDecision::Deny { reason };
+        }
         let servers = self.tools.servers_for(id);
         let found = {
             // B7: the rules and approvals are copied, so no lock is held while the disk is looked at,

@@ -1,0 +1,449 @@
+name: Fix the compatibility tests
+
+# When the daily check (cli-compat.yml) finds screens of a new Claude Code that do not read as
+# expected, this finds out whether only the tests are out of date and, if so, fixes, checks,
+# reviews and merges them, and has the version checked again. That check approves the version when
+# it passes whole; no release of Switch is needed for it. tools/screen-recorder/README.md, "Fixed
+# without a person", describes it.
+#
+# Opus proposes the change and another Opus session on high effort, which is given none of the
+# first one's words, reviews it. Neither can run commands, reach the web or write to GitHub
+# (tools/compat-autofix/ask.sh): they read files and answer. What may be changed is decided by
+# tools/compat-autofix/guard.sh, before the push and again before the merge. Everything else
+# stays with a person, and the version's issue says why.
+#
+# Started by cli-compat.yml once per version, or by hand with the number of a failed run.
+
+run-name: Fix the compatibility tests (run ${{ inputs.run }})
+
+'on':
+  workflow_dispatch:
+    inputs:
+      run:
+        description: 'The number of the failed "Claude Code compatibility" run on main (the digits at the end of its address).'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compat-autofix
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  propose:
+    name: Find the cause and propose a fix
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.failed.outputs.version }}
+      scripts: ${{ steps.failed.outputs.scripts }}
+      tag: ${{ steps.failed.outputs.tag }}
+      old: ${{ steps.failed.outputs.old }}
+      held: ${{ steps.failed.outputs.held }}
+      kind: ${{ steps.package.outputs.kind }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Take the failed run
+        id: failed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.run }}
+        run: |
+          [[ "$RUN" =~ ^[0-9]{1,20}$ ]] || { echo '::error::The input run must be a number.'; exit 1; }
+          api="repos/$GITHUB_REPOSITORY/actions"
+          about="$(gh api "$api/runs/$RUN" --jq '[(.path | split("@")[0]), .head_branch, .head_repository.full_name] | join(" ")')"
+          [[ "$about" == ".github/workflows/cli-compat.yml main $GITHUB_REPOSITORY" ]] || { echo '::error::Not a run of the compatibility check on main.'; exit 1; }
+          name="$(gh api "$api/runs/$RUN/artifacts" --jq '[.artifacts[] | select((.expired | not) and (.name | test("^cli-compat-[0-9]"))) | .name][0] // ""')"
+          version="${name#cli-compat-}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]] || { echo '::error::The run has no recordings any more.'; exit 1; }
+          # From here on a failure is said in the version's issue (job `report`).
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          # Never committed: the recordings and the other copies of the repository.
+          echo '/.compat/' >> .git/info/exclude
+          gh run download "$RUN" -n "$name" -D .compat/new
+          jq -e '.fatal == null' .compat/new/summary.json > /dev/null || { echo '::error::That check did not run whole.'; exit 1; }
+          jq -r '[.states[] | select(.ok | not) | .script] | unique[]' .compat/new/summary.json > .compat/failed.txt
+          [[ -s .compat/failed.txt ]] || { echo '::error::No screen failed in that run.'; exit 1; }
+          if grep -Evq '^[a-z0-9-]+$' .compat/failed.txt; then echo '::error::A script has an unexpected name.'; exit 1; fi
+          # The newest recordings of an earlier version, to compare with; it does without them.
+          old="$(gh api "$api/artifacts?per_page=100" --jq "[.artifacts[] | select((.expired | not) and (.name | test(\"^cli-compat-[0-9]\")) and .name != \"$name\" and .workflow_run.head_branch == \"main\" and .workflow_run.id < $RUN)] | sort_by(.created_at) | last | if . then \"\(.workflow_run.id) \(.name)\" else \"\" end")"
+          if [[ -n "$old" ]]; then gh run download "${old%% *}" -n "${old#* }" -D .compat/old || rm -rf .compat/old; fi
+          tag="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo '::error::The newest release could not be found.'; exit 1; }
+          # A test that changed together with the app since the release is not used with it
+          # (cli-compat.yml, "Use the current scripts and expectations"): a fix could not be tried.
+          git log --first-parent --diff-merges=first-parent --no-renames --format=tformat:commit --name-only "refs/tags/$tag..HEAD" | awk '
+            function flush_names() { if (app) for (n in names) print n; for (n in names) delete names[n]; app = 0 }
+            $0 == "commit" { flush_names(); next }
+            /^(bins|crates)\// { app = 1 }
+            /^tools\/screen-recorder\/(scripts|expect)\/[a-z0-9-]+\.(txt|expect)$/ { n = $0; sub(/.*\//, "", n); sub(/\.[a-z]+$/, "", n); names[n] = 1 }
+            END { flush_names() }' > "$RUNNER_TEMP/held.txt"
+          if grep -Fxf "$RUNNER_TEMP/held.txt" .compat/failed.txt; then
+            echo "held=true" >> "$GITHUB_OUTPUT"
+            echo '::error::These tests changed together with the app since the release: they wait for the next one.'
+            exit 1
+          fi
+          git worktree add --quiet --detach .compat/release "refs/tags/$tag"
+          {
+            echo "tag=$tag"
+            echo "old=$old"
+            echo "scripts=$(paste -sd, .compat/failed.txt)"
+          } >> "$GITHUB_OUTPUT"
+          echo "Claude Code $version, failed: $(paste -sd' ' .compat/failed.txt); compared with ${old:-nothing}."
+      - name: Install Claude Code
+        run: |
+          curl -fsSL https://claude.ai/install.sh | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Ask Opus for the cause and a fix
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          DISABLE_AUTOUPDATER: '1'
+          SCHEMA: '{"type":"object","additionalProperties":false,"required":["kind","summary"],"properties":{"kind":{"enum":["tests","app","unclear"]},"summary":{"type":"string"}}}'
+        # The scripts run from copies outside the folder the session can edit.
+        run: |
+          cp tools/compat-autofix/ask.sh tools/compat-autofix/guard.sh "$RUNNER_TEMP/"
+          bash "$RUNNER_TEMP/ask.sh" tools/compat-autofix/fix.md "$SCHEMA" Read,Grep,Glob,Edit "$RUNNER_TEMP/answer.json" --model opus
+      - name: Keep the change if it stays inside the rules
+        id: package
+        env:
+          VERSION: ${{ steps.failed.outputs.version }}
+          SCRIPTS: ${{ steps.failed.outputs.scripts }}
+        run: |
+          # Not .compat/failed.txt: the session could edit that one.
+          tr ',' '\n' <<< "$SCRIPTS" > "$RUNNER_TEMP/failed.txt"
+          out="$RUNNER_TEMP/proposal"
+          mkdir -p "$out"
+          kind="$(jq -r .kind "$RUNNER_TEMP/answer.json")"
+          # Shown on GitHub: no mention reaches anyone.
+          jq -r .summary "$RUNNER_TEMP/answer.json" | head -c 4000 | sed 's/@/(at)/g' > "$out/summary.md"
+          if [[ "$kind" == tests ]]; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            base="$(git rev-parse HEAD)"
+            git add -A
+            git commit --quiet --allow-empty -m "Compatibility tests: follow Claude Code $VERSION"
+            bash "$RUNNER_TEMP/guard.sh" "$RUNNER_TEMP/failed.txt" "$base" HEAD
+            git diff --binary "$base" HEAD > "$out/change.patch"
+          fi
+          echo "kind=$kind" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.failed.outcome == 'success'
+        with:
+          name: proposal
+          path: ${{ runner.temp }}/proposal
+          retention-days: 30
+          if-no-files-found: ignore
+
+  open:
+    name: Open the pull request
+    needs: propose
+    if: needs.propose.outputs.kind == 'tests'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    outputs:
+      branch: ${{ steps.push.outputs.branch }}
+      sha: ${{ steps.push.outputs.sha }}
+      pr: ${{ steps.pr.outputs.pr }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: proposal
+          path: ${{ runner.temp }}/proposal
+      - name: Push the change
+        id: push
+        env:
+          VERSION: ${{ needs.propose.outputs.version }}
+          SCRIPTS: ${{ needs.propose.outputs.scripts }}
+          BRANCH: compat/claude-code-${{ needs.propose.outputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          tr ',' '\n' <<< "$SCRIPTS" > "$RUNNER_TEMP/failed.txt"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          # main's rules, taken before the change is applied: a change cannot bring its own.
+          cp tools/compat-autofix/guard.sh "$RUNNER_TEMP/guard.sh"
+          git switch --quiet -c "$BRANCH"
+          git apply --index "$RUNNER_TEMP/proposal/change.patch"
+          git commit --quiet -m "Compatibility tests: follow Claude Code $VERSION"
+          bash "$RUNNER_TEMP/guard.sh" "$RUNNER_TEMP/failed.txt" "$GITHUB_SHA" HEAD
+          git push --quiet origin "HEAD:refs/heads/$BRANCH"
+          { echo "branch=$BRANCH"; echo "sha=$(git rev-parse HEAD)"; } >> "$GITHUB_OUTPUT"
+      - name: Open it and start its checks
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.propose.outputs.version }}
+          SCRIPTS: ${{ needs.propose.outputs.scripts }}
+          BRANCH: ${{ steps.push.outputs.branch }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          body="$RUNNER_TEMP/body.md"
+          {
+            cat "$RUNNER_TEMP/proposal/summary.md"
+            printf '\n\n---\nWritten by Opus in %s. It is merged by itself once CI, the changed tests against the real Claude Code and a separate review have passed.\n' "$RUN_URL"
+          } > "$body"
+          url="$(gh pr create --base main --head "$BRANCH" --title "Compatibility tests: follow Claude Code $VERSION" --body-file "$body")"
+          echo "pr=${url##*/}" >> "$GITHUB_OUTPUT"
+          # GitHub starts no workflow for a push or pull request of a workflow's own token.
+          gh workflow run ci.yml --ref "$BRANCH"
+          gh workflow run cli-compat.yml --ref main -f "tests=$BRANCH" -f "only=$SCRIPTS"
+
+  verify:
+    name: Wait for CI and the changed tests
+    needs: [propose, open]
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      recheck: ${{ steps.wait.outputs.recheck }}
+    steps:
+      - name: Wait
+        id: wait
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BRANCH: ${{ needs.open.outputs.branch }}
+          SHA: ${{ needs.open.outputs.sha }}
+        run: |
+          api="repos/$GITHUB_REPOSITORY/actions"
+          # The answer of a request, or nothing when it failed: gh prints the error's text on stdout,
+          # and that must never count as an answer.
+          ask() { local said; if said="$(gh api "$@")"; then printf '%s' "$said"; fi; }
+          ci='' check='' ci_ok='' check_ok=''
+          while [[ -z "$ci_ok" || -z "$check_ok" ]]; do
+            sleep 60
+            # A failed request is tried again; the job's limit ends the wait.
+            [[ -n "$ci" ]] || ci="$(ask "$api/workflows/ci.yml/runs?event=workflow_dispatch&head_sha=$SHA" --jq '.workflow_runs[0].id // ""')"
+            [[ -n "$check" ]] || check="$(ask "$api/workflows/cli-compat.yml/runs?event=workflow_dispatch&per_page=50" --jq "[.workflow_runs[] | select(.head_branch == \"main\" and .display_title == \"Claude Code compatibility: tests of $BRANCH\")][0].id // \"\"")"
+            if [[ -n "$ci" && -z "$ci_ok" ]]; then
+              # Windows and Linux decide, as for every pull request; macOS is followed on main.
+              state="$(ask "$api/runs/$ci/jobs" --jq '[.jobs[] | select(.name == "windows" or .name == "linux")] | if any(.status == "completed" and .conclusion != "success") then "failed" elif length == 2 and all(.conclusion == "success") then "ok" else "" end')"
+              if [[ "$state" == failed ]]; then echo "::error::CI failed on the change (run $ci)."; exit 1; fi
+              if [[ "$state" == ok ]]; then ci_ok=ok; fi
+            fi
+            if [[ -n "$check" && -z "$check_ok" ]]; then
+              state="$(ask "$api/runs/$check" --jq 'if .status != "completed" then "" elif .conclusion == "success" then "ok" else "failed" end')"
+              if [[ "$state" == failed ]]; then echo "::error::The changed tests did not pass against the real Claude Code (run $check)."; exit 1; fi
+              if [[ "$state" == ok ]]; then check_ok=ok; fi
+            fi
+          done
+          echo "recheck=$check" >> "$GITHUB_OUTPUT"
+
+  review:
+    name: Review the change
+    needs: [propose, open, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      verdict: ${{ steps.verdict.outputs.verdict }}
+    steps:
+      # The prompt, the rules and the files before the change are main's.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Gather what the review reads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.run }}
+          VERSION: ${{ needs.propose.outputs.version }}
+          TAG: ${{ needs.propose.outputs.tag }}
+          OLD: ${{ needs.propose.outputs.old }}
+          SCRIPTS: ${{ needs.propose.outputs.scripts }}
+          SHA: ${{ needs.open.outputs.sha }}
+          RECHECK: ${{ needs.verify.outputs.recheck }}
+        run: |
+          echo '/.compat/' >> .git/info/exclude
+          mkdir -p .compat
+          tr ',' '\n' <<< "$SCRIPTS" > .compat/failed.txt
+          git diff --text "$GITHUB_SHA" "$SHA" > .compat/change.diff
+          git worktree add --quiet --detach .compat/changed "$SHA"
+          git worktree add --quiet --detach .compat/release "refs/tags/$TAG"
+          gh run download "$RUN" -n "cli-compat-$VERSION" -D .compat/new
+          # A newer Claude Code may be out by now: whichever version was recorded.
+          gh run download "$RECHECK" -p 'cli-compat-*' -D .compat/after
+          if [[ -n "$OLD" ]]; then gh run download "${OLD%% *}" -n "${OLD#* }" -D .compat/old || rm -rf .compat/old; fi
+      - name: Install Claude Code
+        run: |
+          curl -fsSL https://claude.ai/install.sh | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Ask Opus on high effort
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          DISABLE_AUTOUPDATER: '1'
+          SCHEMA: '{"type":"object","additionalProperties":false,"required":["verdict","reasons"],"properties":{"verdict":{"enum":["approve","reject"]},"reasons":{"type":"string"}}}'
+        run: bash tools/compat-autofix/ask.sh tools/compat-autofix/review.md "$SCHEMA" Read,Grep,Glob "$RUNNER_TEMP/answer.json" --model opus --effort high
+      - name: Keep the verdict
+        id: verdict
+        run: |
+          mkdir -p "$RUNNER_TEMP/review"
+          jq -r .reasons "$RUNNER_TEMP/answer.json" | head -c 4000 | sed 's/@/(at)/g' > "$RUNNER_TEMP/review/review.md"
+          echo "verdict=$(jq -r .verdict "$RUNNER_TEMP/answer.json")" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: review
+          path: ${{ runner.temp }}/review
+          retention-days: 30
+
+  merge:
+    name: Merge and check the version again
+    needs: [propose, open, verify, review]
+    if: needs.review.outputs.verdict == 'approve'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: review
+          path: ${{ runner.temp }}/review
+      - name: Merge exactly what was reviewed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.open.outputs.sha }}
+          PR: ${{ needs.open.outputs.pr }}
+          SCRIPTS: ${{ needs.propose.outputs.scripts }}
+        run: |
+          tr ',' '\n' <<< "$SCRIPTS" > "$RUNNER_TEMP/failed.txt"
+          bash tools/compat-autofix/guard.sh "$RUNNER_TEMP/failed.txt" "$GITHUB_SHA" "$SHA"
+          { printf 'Review by a separate Opus session on high effort: approved.\n\n'; cat "$RUNNER_TEMP/review/review.md"; } > "$RUNNER_TEMP/comment.md"
+          gh pr comment "$PR" --body-file "$RUNNER_TEMP/comment.md"
+          # main's tests or readers changed meanwhile: what was checked is not what would be merged.
+          git fetch --quiet origin main
+          if ! git diff --quiet "$GITHUB_SHA" origin/main -- tools/screen-recorder; then
+            echo '::error::The compatibility tests changed on main meanwhile.'
+            exit 1
+          fi
+          gh pr merge "$PR" --merge --match-head-commit "$SHA" --delete-branch
+
+  # From main, so its pass is published (claude-code-ok.txt) and closes the version's issue.
+  recheck:
+    name: Check the version again
+    needs: [propose, merge]
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    permissions:
+      actions: write
+      issues: write
+    steps:
+      - name: Start the whole check and wait for its pass
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.propose.outputs.version }}
+        run: |
+          api="repos/$GITHUB_REPOSITORY/actions"
+          # The answer of a request, or nothing when it failed: gh prints the error's text on stdout,
+          # and that must never count as an answer.
+          ask() { local said; if said="$(gh api "$@")"; then printf '%s' "$said"; fi; }
+          # GitHub keeps one waiting run of the check and drops an older one: then it is started again.
+          for attempt in 1 2 3; do
+            since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            gh workflow run cli-compat.yml --ref main || { sleep 60; continue; }
+            run='' ended=''
+            while [[ -z "$ended" ]]; do
+              sleep 60
+              # A failed request is tried again; the job's limit ends the wait.
+              [[ -n "$run" ]] || run="$(ask "$api/workflows/cli-compat.yml/runs?event=workflow_dispatch&branch=main&created=%3E%3D$since" --jq '[.workflow_runs[] | select(.display_title == "Claude Code compatibility")] | last | .id // ""')"
+              [[ -z "$run" ]] || ended="$(ask "$api/runs/$run" --jq 'if .status == "completed" then .conclusion else "" end')"
+            done
+            if [[ "$ended" == cancelled ]]; then continue; fi
+            # The run is green on a mismatch too: only a published version passed whole.
+            published=""
+            for try in 1 2 3 4 5; do
+              if published="$(gh api "$api/runs/$run/jobs?per_page=100" --jq '[.jobs[] | select(.name == "Publish the passed version")][0].conclusion // ""')"; then break; fi
+              sleep 30
+            done
+            if [[ "$published" == success ]]; then
+              # Another Claude Code may be the current one by now: then that one was checked.
+              checked="$(ask "$api/runs/$run/artifacts" --jq '[.artifacts[].name | select(test("^cli-compat-[0-9]"))][0] // ""')"
+              checked="${checked#cli-compat-}"
+              if [[ -n "$checked" && "$checked" != "$VERSION" ]]; then
+                title="Chat: screens changed in Claude Code $VERSION"
+                issue="$(gh issue list --state open --limit 20 --search "\"$title\" in:title" --json number,title | jq -r --arg t "$title" '[.[] | select(.title == $t)][0].number // ""' || true)"
+                [[ -z "$issue" ]] || gh issue close "$issue" --comment "The tests are corrected. Claude Code $checked was the current version by then and passed the whole check in place of $VERSION, which was not checked again." || true
+              fi
+              exit 0
+            fi
+            echo "::error::The check after the merge did not pass whole (run $run)."
+            exit 1
+          done
+          echo '::error::The check after the merge could not be started or was cancelled three times.'
+          exit 1
+
+  report:
+    name: Leave the rest to a person
+    needs: [propose, open, verify, review, merge, recheck]
+    if: always() && needs.propose.outputs.version != '' && needs.recheck.result != 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - name: Say in the issue why nothing was merged
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.propose.outputs.version }}
+          KIND: ${{ needs.propose.outputs.kind }}
+          HELD: ${{ needs.propose.outputs.held }}
+          PR: ${{ needs.open.outputs.pr }}
+          PROPOSE: ${{ needs.propose.result }}
+          OPEN: ${{ needs.open.result }}
+          VERIFY: ${{ needs.verify.result }}
+          VERDICT: ${{ needs.review.outputs.verdict }}
+          MERGE: ${{ needs.merge.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Chat: screens changed in Claude Code $VERSION"
+          issue="$(gh issue list --state all --limit 20 --search "\"$title\" in:title" --json number,title | jq -r --arg t "$title" '[.[] | select(.title == $t)][0].number // ""')"
+          if [[ -z "$issue" ]]; then echo "::warning::No issue for Claude Code $VERSION."; exit 0; fi
+          text=''
+          if [[ "$HELD" == true ]]; then why="A test that failed changed together with Switch since the last release, so it can only be corrected with the next one."
+          elif [[ "$PROPOSE" != success ]]; then why='No screen failed (another check did), the cause could not be worked out, or the proposed change went beyond what may be changed without a person.'
+          elif [[ "$KIND" == app ]]; then why='Switch itself needs a fix, and then a release.'; text=proposal/summary.md
+          elif [[ "$KIND" != tests ]]; then why='The recordings do not settle the cause.'; text=proposal/summary.md
+          elif [[ "$OPEN" != success ]]; then why='The tests need a fix, but its pull request could not be opened or its checks not started.'; text=proposal/summary.md
+          elif [[ "$VERIFY" != success ]]; then why="CI or the changed tests failed (#$PR)."
+          elif [[ "$VERDICT" == reject ]]; then why="The review rejected the change (#$PR)."; text=review/review.md
+          elif [[ "$MERGE" != success ]]; then why="The review or the merge could not be finished (#$PR)."
+          else why="The corrected tests were merged (#$PR), but the whole check after it did not pass or did not finish. Start \"Claude Code compatibility\" by hand from main after looking at it."; fi
+          gh run download "$GITHUB_RUN_ID" -D "$RUNNER_TEMP/out" || true
+          {
+            printf 'Not finished automatically: %s Claude Code %s stays unapproved. Details: %s\n' "$why" "$VERSION" "$RUN_URL"
+            if [[ -n "$text" && -s "$RUNNER_TEMP/out/$text" ]]; then printf '\n'; cat "$RUNNER_TEMP/out/$text"; fi
+          } > "$RUNNER_TEMP/comment.md"
+          gh issue comment "$issue" --body-file "$RUNNER_TEMP/comment.md"

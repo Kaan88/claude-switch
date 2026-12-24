@@ -151,15 +151,19 @@ fn stop_ends_foreground_command_with_descendants_while_background_shell_continue
     let bg_cmd = format!("Start-Sleep -Seconds 3; Set-Content -Path '{}' -Value bg-ok", bg_done.display());
     #[cfg(not(windows))]
     let bg_cmd = format!("sleep 3; echo bg-ok > '{}'", bg_done.display());
+    // Not a sleep: a long one is refused in the foreground.
     #[cfg(windows)]
     let fg_cmd = format!(
-        "$p = Start-Process powershell.exe -NoNewWindow -ArgumentList '-NoProfile -Command \"Start-Sleep 60; Set-Content ''{}'' bad\"' -PassThru; Set-Content -Encoding ascii '{}' $p.Id; $p.WaitForExit()",
+        "$p = Start-Process powershell.exe -NoNewWindow -ArgumentList '-NoProfile -Command \"ping -n 60 127.0.0.1 | Out-Null; Set-Content ''{}'' bad\"' -PassThru; Set-Content -Encoding ascii '{}' $p.Id; $p.WaitForExit()",
         fg_done.display(),
         fg_pid_file.display()
     );
     #[cfg(not(windows))]
-    let fg_cmd =
-        format!("(sleep 60 && echo bad > '{}') & echo $! > '{}'; wait", fg_done.display(), fg_pid_file.display());
+    let fg_cmd = format!(
+        "(tail -f /dev/null && echo bad > '{}') & echo $! > '{}'; wait",
+        fg_done.display(),
+        fg_pid_file.display()
+    );
 
     let model = FakeModel::start(vec![
         fake::anthropic_turn(

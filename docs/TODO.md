@@ -120,6 +120,13 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
   records and after the writer's text: running background commands and subagents with their IDs, and the worktrees, branches
   and commits last used. Redact them as the rest is, and keep what an outside writer is sent unchanged.
 
+- **The `/subagents` limit is lost when a chat is closed** (native tabs; owner, 2026-12-24). To see it: set `/subagents 10`,
+  close the chat and open it again: the limit is 4. Cause: only the command calls `set_subagent_limit` (`native_chat.rs`), and
+  every session starts at `DEFAULT_LIMIT` (`crates/agent/src/subagents.rs`). To do:
+  - Save the limit with the chat and restore it on reopening, before any subagent starts.
+  - Add a setting for the default in new chats.
+  - Test: set 10, close, reopen, still 10.
+
 ### Asked for by the owner
 
 - **Opening a session in another account should just work, without the question about copying the chat** (built on `fix/accounts-just-work`; needs main, a review and a full run) (owner,
