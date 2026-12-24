@@ -4235,7 +4235,8 @@ impl Inner {
     /// is let go, also not by itself.
     fn at_rest(&self) -> Option<std::sync::MutexGuard<'_, State>> {
         let state = self.state.lock().unwrap();
-        (!state.running && !state.reverting && state.asking.is_empty() && !state.closed).then_some(state)
+        (!state.running && !state.revert_pending && !state.reverting && state.asking.is_empty() && !state.closed)
+            .then_some(state)
     }
 
     fn active_records(self: &Arc<Self>) -> crate::compaction::records::Active {

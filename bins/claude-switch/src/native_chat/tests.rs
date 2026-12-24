@@ -4383,6 +4383,7 @@ fn undo_reserves_idle_before_the_file_worker_runs() {
         pane.drain();
         assert!(!session.is_running(), "the line started a turn before the Undo worker");
         assert!(session.is_suspended());
+        assert!(session.settle().is_err(), "handover must wait for Undo");
         release.send(()).unwrap();
         pane.until("worker finished", |p| p.status.revert_busy.is_none());
         assert_eq!(pane.status.revert.is_none(), fail);
@@ -4425,4 +4426,24 @@ fn a_goal_precedes_steering_left_over_at_the_final_answer() {
         assert_eq!(third.matches(text).count(), 1, "{third}");
     }
     pane.until("delivered", |p| p.status.outgoing.is_empty());
+}
+
+#[test]
+fn a_press_still_being_saved_when_undo_fails_stays_held() {
+    let model = FakeModel::start(vec![answer("First."), answer("Must not go")]);
+    let mut pane = open(&model, &tempfile_dir("undo-saving"));
+    pane.send(1, "first", "First prompt");
+    pane.until("first turn", |p| p.status.run == RunState::Idle && p.status.outgoing.is_empty());
+    pane.port.submitting(&["saving".into()]);
+    let (release, gate) = mpsc::channel();
+    pane.port.inner.lock().unwrap().revert_gate = Some(gate);
+    assert!(pane.port.send(Command::RevertStage { message_id: "missing".into(), files: false }));
+    pane.drain();
+    assert!(pane.status.revert_busy.is_some());
+    release.send(()).unwrap();
+    pane.until("failed stage", |p| p.status.revert_busy.is_none());
+    pane.send(2, "saving", "Still saving");
+    pane.drain();
+    assert!(pane.status.outgoing.iter().any(|o| o.id == "saving" && o.state == SendState::Held));
+    assert_eq!(model.model_requests().len(), 1);
 }

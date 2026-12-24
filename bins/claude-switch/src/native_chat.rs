@@ -703,9 +703,9 @@ struct Inner {
     stopping: bool,
     /// Submissions the pane still saves before it sends them, each with the goal it stands behind.
     submitting: Vec<(String, Option<u64>)>,
-    /// Those that were being saved behind a handover's summary that then stayed here: they speak of
-    /// what only the summary tells, so they are held with it.
-    without_summary: Vec<String>,
+    /// The pane was still saving these when a handover stayed here or Undo changed
+    /// the conversation. Keep them held even if the operation failed.
+    hold_after_save: Vec<String>,
     /// The messages the notice of a missing picture speaks of.
     refused_without_picture: Vec<String>,
     status: Status,
@@ -1039,7 +1039,7 @@ impl NativePort {
             line: Vec::new(),
             stopping: false,
             submitting: Vec::new(),
-            without_summary: Vec::new(),
+            hold_after_save: Vec::new(),
             refused_without_picture: Vec::new(),
             status,
             status_changed: true,
@@ -1298,8 +1298,8 @@ impl Inner {
 
     fn send_text(&mut self, id: String, text: PromptText, expected: Option<&RevertInfo>) -> bool {
         let behind = self.sent_behind(&id);
-        if let Some(i) = self.without_summary.iter().position(|w| *w == id) {
-            self.without_summary.remove(i);
+        if let Some(i) = self.hold_after_save.iter().position(|w| *w == id) {
+            self.hold_after_save.remove(i);
             self.set_outgoing(&id, text, SendState::Held);
             return true;
         }
@@ -1345,7 +1345,11 @@ impl Inner {
         if let Some(goal) = self.meter.goal.lock().unwrap().as_mut().filter(|goal| goal.unstarted().is_some()) {
             goal.pause("Paused");
         }
-        self.without_summary = self.submitting.iter().map(|(id, _)| id.clone()).collect();
+        self.hold_submitting();
+    }
+
+    fn hold_submitting(&mut self) {
+        self.hold_after_save = self.submitting.iter().map(|(id, _)| id.clone()).collect();
     }
 
     /// Sends the message now if nothing sent before it still waits, else at the end of the line.
@@ -2164,7 +2168,7 @@ impl Inner {
                 text.handover |= handover;
                 // The pane found it bound to this session's model: a pick on the same endpoint
                 // waits until it is through.
-                if handover && !self.changing_endpoint() {
+                if handover && !self.hold_after_save.contains(&id) && !self.changing_endpoint() {
                     self.meter.limit.lock().unwrap().clear();
                     let behind = self.sent_behind(&id);
                     self.submit(Waiting { id, expected: None, behind }, text);
@@ -2233,7 +2237,7 @@ impl Inner {
                     let known = self.status.outgoing.iter().any(|o| o.id == u.id);
                     let summary = u.text.handover && !known && !self.session.has_submission(&u.id);
                     self.sent_behind(&u.id);
-                    self.without_summary.retain(|id| *id != u.id);
+                    self.hold_after_save.retain(|id| *id != u.id);
                     self.adopt(u);
                     if summary {
                         self.summary_stays();
@@ -3587,6 +3591,7 @@ impl Inner {
     // outgoing text for the user, even if the file worker could not start.
     fn release_revert(&mut self, staged_or_failed: bool) {
         if staged_or_failed {
+            self.hold_submitting();
             self.line.clear();
             self.status.native_line.clear();
             self.meter.switch_sends.lock().unwrap().clear();
