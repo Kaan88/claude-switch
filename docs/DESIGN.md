@@ -2338,7 +2338,20 @@ request rewrites the whole context to the cache. **Settings → Handovers → Of
 long idle** (`compact.idleOffer.enabled`, on by default) and **Idle handover from**
 (`compact.idleOffer.tokens`, default 80K tokens, 40K–500K) offer a handover at that moment instead.
 
-The decision is a pure function in the core (`rollover::idle_offer`). `ChatInfo` records the newest
+Claude and native chats share `rollover::idle_offer`, the texts, controls and dismissal by request
+time. Only the sources of the facts and the action behind **Compact here** differ. Native tabs
+use the bound endpoint's cache policy and always compact in the same session. The parent
+request's dispatch time is an optional `request_ms` on its existing call-budget record. Titles,
+reviews and child requests leave that clock alone. Older files and forks without a budget use
+the last retained answer's timestamp. A clock that moved backwards cannot expire the cache early.
+
+The native opening worker reads the conversation up to a staged undo, after final cuts and forks.
+It stops at the newest measured answer or summary. The optional `native.context` operation note
+on the answer carries the agent meter's result. Raw usage remains the billing total, which can
+cover multiple calls. The pane displays restored sizes without arming automatic compaction.
+Live automatic compaction keeps its existing idle timer. The warning uses the persisted clock.
+
+For Claude tabs, `ChatInfo` records the newest
 assistant usage record's timestamp (`usage_ms`) and the prompt cache TTL reported by the transcript
 (`promptCacheRequested` `"1h"` / `"5m"`, or `usage.cache_creation.ephemeral_{1h,5m}_input_tokens`),
 replacing both on each newest accepted usage record (clearing absent fields instead of inheriting stale

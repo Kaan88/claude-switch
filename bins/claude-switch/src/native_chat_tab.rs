@@ -5590,6 +5590,50 @@ impl AppState {
         }
     }
 
+    pub(crate) fn native_idle_sample<'a>(
+        &self,
+        tab: &'a crate::tabs::Tab,
+    ) -> Option<crate::auto_handover::IdleChat<'a>> {
+        use crate::opencode_chat::types::{RunState, SendState};
+        let native = tab.native.as_ref()?;
+        let live = self.native_lives.get(&tab.id)?;
+        let endpoint = self.bound_endpoint(live).ok().filter(|e| keeps_cache(e))?;
+        let pane = tab.opencode_chat.as_ref()?;
+        let status = pane.attention_status()?;
+        let meter = &live.meter;
+        let session = meter.session()?;
+        let context = status.panels.context.tokens.filter(|n| *n > 0)?;
+        let usage_ms = session.last_request_ms()?;
+        let ended = meter.idle.load(Ordering::Relaxed) && status.run == RunState::Idle && meter.session_at_rest();
+        let busy = live.writing()
+            || meter.is_suspended()
+            || meter.compact.load(Ordering::Relaxed)
+            || meter.history_changed.load(Ordering::Relaxed)
+            || session.has_events()
+            || session.writing_summary()
+            || session.staged_message_id().is_some()
+            || status.revert.is_some()
+            || status.revert_busy.is_some()
+            || status.native_switch_waiting
+            || status.native_writing
+            || status.native_handover_waiting
+            || !status.asks.is_empty()
+            || !status.native_line.is_empty()
+            || pane.awaiting_checkpoint()
+            || status
+                .outgoing
+                .iter()
+                .any(|o| !matches!(o.state, SendState::Held | SendState::Failed(_) | SendState::Draft));
+        Some(crate::auto_handover::IdleChat {
+            session: &native.session,
+            context,
+            usage_ms,
+            ttl: endpoint.cold_wait(),
+            ended,
+            busy,
+        })
+    }
+
     /// The handover point (Settings › Handovers: when and whether) for each native tab: offered
     /// once, or compacted in place, when the context passes it or the model says the conversation
     /// is full.

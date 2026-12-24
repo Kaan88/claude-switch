@@ -746,6 +746,20 @@ A growing final part waits for compaction. Short conversations make no backgroun
 Changes to evidence or instructions invalidate the affected parts. Switch checks the writer and
 consent before sending each part. The tab's own model writes its checkpoint when compaction starts.
 
+When you reopen a native chat, **Context** shows the size after the last counted answer in the
+conversation you kept. A gateway can add up several calls, so Switch saves the size measured
+for one call with the answer. An **≈** marks an estimate from the conversation, instructions
+and built-in tools when the file has no reliable measurement. A dash means unknown. After a
+summary the panel says **compacted** until the next measurement.
+
+Opening a chat spends no tokens on a summary. The restored count is for display and the idle
+warning. Automatic summaries, including background preparation, wait for a new answer.
+If the endpoint caches conversations and the chat is large and idle, the same **Offer a handover
+after a long idle** and **Idle handover from** settings as in Claude tabs apply. The endpoint's
+**Wait for a cold cache** sets the delay. **Compact here** runs `/compact` in the same chat.
+**Continue here** leaves the conversation intact and lets you send your draft. A new request
+can bring the warning back after another idle period. Slash commands stay available.
+
 At the handover point a summary lands at once. On a tab whose history stays cached between turns
 (Claude and Codex through the claude-workers gateway, ChatGPT signed in, or providers using
 Anthropic cache markers), an automatic summary may land earlier, from half the point, once the tab has been idle for its endpoint's

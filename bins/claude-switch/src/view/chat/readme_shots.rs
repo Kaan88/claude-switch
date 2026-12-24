@@ -108,6 +108,7 @@ pub(crate) fn frame_clipped(
     crate::topbar::draw(st, &mut p, w, false, false, false);
     let (top, _) = crate::topbar::draw_below_title_with(st, anim, &mut p, w);
     let top = st.draw_tab_restore(&mut p, top, w);
+    let top = st.draw_idle_handover_bar(&mut p, top, w, now);
     st.main_top = top;
     let area = Rect::new(0.0, top, w, h - top);
     st.session_view.area = area;
@@ -116,7 +117,9 @@ pub(crate) fn frame_clipped(
         st.layout_terminals(term_area, area, scale);
     }
     if st.terminal_shown() {
-        if st.chat_active() {
+        if st.opencode_chat_active() {
+            st.draw_opencode_chat_frame(&mut p, area, &pal, now, false);
+        } else if st.chat_active() {
             st.draw_chat_with(&mut p, area, &pal, now, false, true);
             if term_area.h > 0.0 {
                 st.draw_terminal_still(&mut p, term_area);

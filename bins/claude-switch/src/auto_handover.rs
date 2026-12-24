@@ -47,6 +47,24 @@ const MIN_COMPACT_WINDOW: u64 = 100_000;
 /// Where Claude Code compacts by default, as a share of the window (see DESIGN.md).
 pub const CLAUDE_PERCENT: u8 = 95;
 
+/// The facts supplied by a pane. Preferences, dismissal and the chain belong to the tab.
+pub(crate) struct IdleChat<'a> {
+    pub session: &'a str,
+    pub context: u64,
+    pub usage_ms: i64,
+    pub ttl: Duration,
+    pub ended: bool,
+    pub busy: bool,
+}
+
+fn idle_notice(compact: bool) -> &'static str {
+    if compact {
+        "This tab's prompt cache has expired. Choose Compact here or Continue here above."
+    } else {
+        "This tab's prompt cache has expired: choose Hand over or Continue here above."
+    }
+}
+
 /// Per tab: what the watcher knows and did.
 #[derive(Default)]
 pub struct TabAuto {
@@ -3372,9 +3390,40 @@ impl AppState {
         now: Instant,
         now_ms: i64,
     ) -> Option<rollover::IdleOffer> {
+        let sample = self.idle_chat(tab)?;
+        let dismissed = tab.auto.idle_dismissed.as_ref().map(|(s, ms)| (s.as_str(), *ms));
+        let facts = rollover::IdleFacts {
+            enabled: self.config.compact.idle_offer,
+            threshold: self.config.compact.idle_tokens,
+            session: sample.session,
+            context: sample.context,
+            usage_ms: sample.usage_ms,
+            now_ms,
+            ttl: sample.ttl,
+            ended: sample.ended,
+            busy: sample.busy,
+            dismissed,
+        };
+        rollover::idle_offer(&facts, &tab.auto.chain, now)
+    }
+
+    fn idle_chat<'a>(&self, tab: &'a crate::tabs::Tab) -> Option<IdleChat<'a>> {
         if !self.config.compact.idle_offer || self.source.is_demo() {
             return None;
         }
+        if tab.native.is_some() { self.native_idle_sample(tab) } else { self.claude_idle_sample(tab) }
+    }
+
+    // Wake the window at cache expiry even if automatic compaction is off. The timer
+    // only requests a redraw. The bar rechecks all facts, including the wall clock.
+    pub(crate) fn idle_offer_deadline(&self, now: Instant) -> Option<Instant> {
+        let sample = self.idle_chat(self.tabs.shown()?)?;
+        let due = sample.usage_ms.checked_add(i64::try_from(sample.ttl.as_millis()).ok()?)?;
+        let remaining = u64::try_from(due).ok()?.checked_sub(claude_switch_core::usage::now_ms())?;
+        now.checked_add(Duration::from_millis(remaining))
+    }
+
+    fn claude_idle_sample<'a>(&self, tab: &'a crate::tabs::Tab) -> Option<IdleChat<'a>> {
         if !runs(tab) || tab.signing_in {
             return None;
         }
@@ -3409,20 +3458,18 @@ impl AppState {
             || tab.auto.note.as_ref().is_some_and(|n| !matches!(n, Note::Ready { .. }))
             || pane.chat.idle_busy()
             || tab.stream.as_ref().is_some_and(|st| !st.session.at_rest() || st.session.hold().is_some());
-        let dismissed = tab.auto.idle_dismissed.as_ref().map(|(s, ms)| (s.as_str(), *ms));
-        let facts = rollover::IdleFacts {
-            enabled: self.config.compact.idle_offer,
-            threshold: self.config.compact.idle_tokens,
-            session,
-            context,
-            usage_ms,
-            now_ms,
-            ttl: cache_ttl.unwrap_or(rollover::CACHE_TTL_1H),
-            ended,
-            busy,
-            dismissed,
-        };
-        rollover::idle_offer(&facts, &tab.auto.chain, now)
+        Some(IdleChat { session, context, usage_ms, ttl: cache_ttl.unwrap_or(rollover::CACHE_TTL_1H), ended, busy })
+    }
+
+    fn idle_compacts_here(&self, id: u64, session: &str) -> bool {
+        self.tabs.get(id).is_some_and(|t| {
+            t.native.is_some() || rollover_compact_in_place(self.config.compact.continue_in(), t, session)
+        })
+    }
+
+    pub(crate) fn idle_send_notice(&self, now: Instant) -> Option<&'static str> {
+        let (id, offer) = self.shown_idle_offer(now)?;
+        Some(idle_notice(self.idle_compacts_here(id, &offer.session)))
     }
 
     /// The idle handover offer for the currently shown tab, if any.
@@ -3443,6 +3490,9 @@ impl AppState {
         let Some((tab_id, offer)) = self.shown_idle_offer(now) else { return };
         if let Some(tab) = self.tabs.get_mut(tab_id) {
             tab.auto.idle_dismissed = Some((offer.session, offer.usage_ms));
+            if let Some(pane) = tab.opencode_chat.as_mut() {
+                pane.set_idle_notice(None);
+            }
         }
     }
 
@@ -3450,6 +3500,11 @@ impl AppState {
     /// transcript alone (or an already-recorded note), never sending a request to the cold session.
     pub(crate) fn accept_idle_offer(&mut self, now: Instant) {
         let Some((tab_id, offer)) = self.shown_idle_offer(now) else { return };
+        if self.tabs.get(tab_id).is_some_and(|t| t.native.is_some()) {
+            self.dismiss_idle_offer(now);
+            self.ask_native_compaction(tab_id);
+            return;
+        }
         if self.compact.auto.making.is_some()
             || self.handover_continuing(&offer.session).is_some()
             || self.compact.jobs.of(&offer.session).is_some()
@@ -3507,11 +3562,13 @@ impl AppState {
         use mdshared_ui::infobar::{ActionKind, Hit, InfoBar, Look, Severity, draw_infobar_with};
         const IDLE_ACCEPT: u32 = 1;
         const IDLE_DISMISS: u32 = 2;
-        let Some((tab_id, offer)) = self.shown_idle_offer(now) else { return top };
-        let compact_in_place = self
-            .tabs
-            .get(tab_id)
-            .is_some_and(|t| rollover_compact_in_place(self.config.compact.continue_in(), t, &offer.session));
+        let shown = self.shown_idle_offer(now);
+        if let Some(pane) = self.tabs.shown_mut().filter(|t| t.native.is_some()).and_then(|t| t.opencode_chat.as_mut())
+        {
+            pane.set_idle_notice(shown.as_ref().map(|_| idle_notice(true)));
+        }
+        let Some((tab_id, offer)) = shown else { return top };
+        let compact_in_place = self.idle_compacts_here(tab_id, &offer.session);
         let text = if compact_in_place {
             rollover::idle_compact_offer_text(&offer)
         } else {

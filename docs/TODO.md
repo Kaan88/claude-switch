@@ -285,6 +285,10 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
 
 ## Completed follow-ups
 
+- Restored native context, the shared Claude idle warning and native subagent effort cards.
+  Checked with scripted requests, real journals and offscreen frames at two widths. No live
+  provider, real cache expiry or running Windows window check.
+
 - Context windows keep overrides, endpoint reports and cleared bounds separately. Settings, chats and
   subagents look up catalogue and base values when needed. Tests cover both kinds of names through
   edits, removal, refresh and restart, concurrent edits, shared destinations and unverified addresses.
