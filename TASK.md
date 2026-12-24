@@ -271,6 +271,19 @@ Same audit file.
    that reaches its timeout does; the model gets that as the call's result, reads the message in the next step and is told when
    the command ends. The same for a subagent the turn waits for. A call that cannot move keeps running and the button says that
    the message waits for it. "Stop and send now" says what it will end.
+   **Bug to fix with it (the owner, m7 b867a7eb, 2026-12-24): a message never goes in while a goal waits to start.** Seen: "Working… 6m 26s",
+   2 agents running, "Goal · 0 of 5", and the message under it says "Goes in once the goal has started." for as long as the turn runs.
+   To see it: set a goal while a turn runs, then send a message. Read in the code, not reproduced:
+   - An ordinary message joins the running turn at its next step. One sent after a goal that has not started is held in the tab's
+     `line` instead (`turn_of`, `goal_first`, `AFTER_GOAL` in `native_chat.rs`, new with b8daa310), so it cannot steer the turn.
+   - The goal starts only when the session is at rest (`advance_goal`). At the end of a turn, finished background work starts the next
+     turn at once (`Next::News` at the end of the loop in `session.rs`), before the goal gets its place. Agents that keep reporting can
+     put off goal and message again and again.
+   To do: a message sent during a running turn goes into that turn, also when a goal waits; the goal starts at the first end of a turn,
+   ahead of a turn made only for background news, which it takes along. Keep what b8daa310 was for: with no turn running, goal and
+   message go in the order they were sent, and nothing is sent twice. `a_goal_and_a_message_go_in_the_order_they_were_sent` and
+   `a_message_behind_a_goal_is_held_when_the_turn_fails` fix today's rule for a running turn: change them on purpose and say so. New
+   tests: the message reaches the running turn; the goal starts although two agents report one after the other.
 5. **A message from one open tab to another.** The receiver shows who sent it, and an idle tab wakes. Ask the user the first time
    for each pair of tabs. Such a message is never the user's approval of anything. Two tabs must not wake each other
    without end: set a limit and say so in the chat. A closed or sleeping tab gives a clear answer.
