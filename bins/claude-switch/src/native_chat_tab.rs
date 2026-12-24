@@ -5605,7 +5605,9 @@ impl AppState {
         let context = status.panels.context.tokens.filter(|n| *n > 0)?;
         let usage_ms = session.last_request_ms()?;
         let ended = meter.idle.load(Ordering::Relaxed) && status.run == RunState::Idle && meter.session_at_rest();
-        let busy = live.writing()
+        let busy = !ended
+            || live.writing()
+            || meter.sends_wait.load(Ordering::Acquire)
             || meter.is_suspended()
             || meter.compact.load(Ordering::Relaxed)
             || meter.history_changed.load(Ordering::Relaxed)

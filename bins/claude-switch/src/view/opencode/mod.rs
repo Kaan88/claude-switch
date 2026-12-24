@@ -4204,6 +4204,11 @@ impl ChatPane for OpenCodePane {
     }
 
     fn set_idle_notice(&mut self, notice: Option<&'static str>) {
+        if let Some(old) = self.idle_notice
+            && notice != Some(old)
+        {
+            self.composer.drop_notice(old);
+        }
         self.idle_notice = notice;
     }
 

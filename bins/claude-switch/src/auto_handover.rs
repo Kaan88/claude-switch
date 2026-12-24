@@ -3583,7 +3583,7 @@ impl AppState {
         let bw = (w - 16.0).max(0.0);
         let r = Rect::new(8.0, top + 8.0, bw, bar.height(p, bw));
         let pal = *self.pal();
-        if !self.chat_active() {
+        if !self.chat_active() && !self.opencode_chat_active() {
             let s = self.terminal_scheme();
             p.fill(Rect::new(0.0, top, w, r.bottom() + 8.0 - top), s.background);
         }

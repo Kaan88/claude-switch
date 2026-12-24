@@ -1,6 +1,6 @@
 //! An actual session, closed and reopened with the request clock moved back.
 use super::*;
-use crate::view::chat::readme_shots::{Size, chat_window, settled_at};
+use crate::view::chat::readme_shots::{Size, chat_window, frame_at, settled_at};
 use claude_switch_core::usage::now_ms;
 use mdshared_ui::{
     host::KeyPress,
@@ -106,6 +106,7 @@ fn idle_offer_holds_the_whole_draft_and_continue_rearms_after_an_answer() {
     assert!(pane.composer_notice().is_some_and(|s| s.contains("Continue here")));
     assert_eq!(model.model_requests().len(), 1);
     st.dismiss_idle_offer(now);
+    assert!(st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().composer_notice().is_none());
     assert_eq!(bar(&mut st), 0.);
     assert!(enter(&mut st, id));
     st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().tag_staged_ops(1);
@@ -128,7 +129,7 @@ fn idle_offer_matches_claude_shots() {
     let (mut native, id, then) = old_chat(&model, None);
     let now = Instant::now();
     let demo = crate::demo::Transcript::new_showcase(None).unwrap();
-    let (mut claude, other) = chat_window(false, &demo);
+    let (mut claude, other) = chat_window(native.pal().dark, &demo);
     claude.source = native.source.clone();
     claude.config.compact.idle_offer = true;
     claude.config.compact.set_continue_in(ContinueIn::SameSession);
@@ -153,8 +154,16 @@ fn idle_offer_matches_claude_shots() {
     for w in [1300, 460] {
         let size = Size { w: w as f32, h: 790., scale: 1. };
         let mut targets = Vec::new();
+        let mut bars = Vec::new();
         for (name, st) in [("claude", &mut claude), ("native", &mut native)] {
-            let image = settled_at(st, now, size);
+            let mut anim = mdshared_ui::anim::Animator::new();
+            st.config.compact.idle_offer = false;
+            frame_at(st, &mut anim, now, size);
+            let top = st.main_top as usize;
+            st.config.compact.idle_offer = true;
+            let image = if out.is_some() { settled_at(st, now, size) } else { frame_at(st, &mut anim, now, size) };
+            let stride = image.width as usize * 4;
+            bars.push(image.pixels[top * stride..st.main_top as usize * stride].to_vec());
             let hits: Vec<_> = st
                 .hits
                 .iter()
@@ -172,6 +181,7 @@ fn idle_offer_matches_claude_shots() {
             }
         }
         assert_eq!(targets[0], targets[1]);
+        assert!(bars[0] == bars[1], "the idle bars at {w} differ");
     }
 }
 
@@ -226,13 +236,14 @@ fn idle_offer_waits_for_a_question_or_a_running_child() {
     for child in [false, true] {
         let (release, gate) = std::sync::mpsc::channel();
         let gate = std::sync::Mutex::new(Some(gate));
+        let parent = std::sync::atomic::AtomicUsize::new(0);
         let model = FakeModel::start_dynamic(move |req| {
             let data = req.json();
             let messages = data["messages"].as_array().unwrap();
             if messages[0].to_string().contains("Review separately") {
                 return fake::Reply::Gate(gate.lock().unwrap().take().unwrap(), Box::new(large()));
             }
-            if messages.len() != 3 {
+            if parent.fetch_add(1, Ordering::Relaxed) != 1 {
                 return large();
             }
             let call = if child {
