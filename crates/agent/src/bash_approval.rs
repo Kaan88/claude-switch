@@ -30,6 +30,12 @@ pub(crate) struct Scope {
     policy_revision: u64,
 }
 
+/// Whether a command is one that asks because it needs a service outside: it never runs without the
+/// user's approval or a rule for it, so it may then reach the service.
+fn needs_services(cwd: &Path, command: &str) -> bool {
+    crate::rules::leaves_in_sandbox_mode(Shell::here(), command, cwd, &EnvView::process())
+}
+
 impl Scope {
     #[cfg(test)]
     pub fn new(cwd: &Path, rules: &Rules, input: &Value) -> Result<Self, String> {
@@ -40,7 +46,11 @@ impl Scope {
         let command = input["command"].as_str().ok_or("command is required.")?.to_owned();
         let cwd = cwd.canonicalize().map_err(|_| "The working folder is unavailable.")?;
         let sandbox = (rules.auto && !bash::outside(input))
-            .then(|| Sandbox::for_folder_with_extra(&cwd, rules.auto_network, &rules.auto_writable));
+            .then(|| Sandbox::for_folder_with_extra(&cwd, rules.auto_network, &rules.auto_writable))
+            .map(|sandbox| {
+                let guarded = rules.sandbox_mode;
+                sandbox.guarding(guarded).with_services(guarded && needs_services(&cwd, &command))
+            });
         Ok(Self {
             command,
             cwd,
@@ -59,11 +69,12 @@ impl Scope {
     pub fn tighten(mut self, rules: &Rules) -> Self {
         let network_tightened = self.asked_with_network && !rules.auto_network;
         if self.sandbox.is_some() || (rules.auto && !self.was_auto) || network_tightened {
-            self.sandbox = Some(Sandbox::for_folder_with_extra(
-                &self.cwd,
-                self.asked_with_network && rules.auto_network,
-                &rules.auto_writable,
-            ));
+            // Once guarded it stays so: what waits can only become tighter.
+            let guarded = rules.sandbox_mode || self.sandbox.as_ref().is_some_and(|s| s.guarded);
+            let network = self.asked_with_network && rules.auto_network;
+            let sandbox = Sandbox::for_folder_with_extra(&self.cwd, network, &rules.auto_writable);
+            let services = guarded && needs_services(&self.cwd, &self.command);
+            self.sandbox = Some(sandbox.guarding(guarded).with_services(services));
         }
         self.was_auto = rules.auto;
         self.asked_with_network &= rules.auto_network;
@@ -214,6 +225,12 @@ pub(crate) struct Approvals {
     pub unanswered: HashSet<(String, String)>,
     /// Sandboxed commands whose refusal was already reported in the current turn.
     pub seen_refusals: HashSet<(PathBuf, String)>,
+    /// The folder such a command could not write to, as its output named it.
+    pub refused_folders: HashMap<(PathBuf, String), PathBuf>,
+    /// Git commands to run outside the sandbox, by call, with the repositories in the writable
+    /// folders that the user had not approved when they were looked at. While there are any, only
+    /// the user's own answer lets the call run.
+    pub git: HashMap<String, crate::sandbox::trust::Unknown>,
 }
 
 /// What makes a call the same as one nobody answered: a command's text, whether in or out of the
@@ -262,6 +279,12 @@ impl Approvals {
         self.declined_outside.clear();
         self.unanswered.clear();
         self.seen_refusals.clear();
+        self.refused_folders.clear();
+    }
+
+    pub fn note_refused_folder(&mut self, cwd: &Path, command: &str, folder: &str) {
+        let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+        self.refused_folders.insert((cwd, command.to_owned()), folder.into());
     }
 
     /// Records a sandbox refusal for `(cwd, command)` and returns `true` if it was already seen.

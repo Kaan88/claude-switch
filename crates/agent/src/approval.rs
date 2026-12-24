@@ -13,6 +13,7 @@ use oi_kit_provider_types::conversation::message::{ActionRequiredData, MessageCo
 use crate::bash_approval::{Ready, Scope};
 use crate::command_safety::Shell;
 use crate::panics::{Held as _, Mutex};
+use crate::sandbox::trust::Unknown;
 use crate::store::Loaded;
 use crate::tools::{ASKING, bash};
 
@@ -133,6 +134,8 @@ struct Found {
     reason: Option<String>,
     /// For a command: what it would run with.
     scope: Option<Result<Scope, String>>,
+    /// Before Git runs outside the sandbox: repositories the user has not approved.
+    git: Option<Unknown>,
     /// The user allowed this command for the session.
     remembered: bool,
 }
@@ -176,7 +179,8 @@ impl Policy {
             let (name, call, input) = (name.clone(), call.clone(), input.clone());
             let (tools, call_id) = (self.tools.clone(), id.to_owned());
             crate::runtime::on_disk(move || {
-                let mut found = Found { refused: None, allowed: true, reason: None, scope: None, remembered: false };
+                let mut found =
+                    Found { refused: None, allowed: true, reason: None, scope: None, git: None, remembered: false };
                 found.refused = own.and_then(|cx| cx.refuses_own_folder(&name, call.arguments.as_ref()));
                 if found.refused.is_some() || quiet {
                     return found;
@@ -202,6 +206,13 @@ impl Policy {
                 );
                 if command {
                     let scope = Scope::new_at(&cwd, &rules, rev, &input);
+                    found.git = look_before_git(&cwd, &rules, &input);
+                    if let Some(git) = found.git.as_ref().filter(|git| !git.is_empty()) {
+                        found.allowed = false;
+                        found.reason = Some(git.reason(&cwd));
+                        found.scope = Some(scope);
+                        return found;
+                    }
                     found.remembered = !found.allowed
                         && rules.auto
                         && attended
@@ -249,6 +260,10 @@ impl Policy {
             }
             approvals.ready.remove(id);
             approvals.waiting.remove(id);
+            approvals.git.remove(id);
+            if let Some(git) = found.git {
+                approvals.git.insert(id.to_owned(), git);
+            }
             if scope.is_outside_in_auto() && approvals.declined_outside.contains(&scope.key()) {
                 return ApprovalDecision::Deny {
                     reason: "The user already declined running this command outside the sandbox in this turn. Do not \
@@ -273,6 +288,24 @@ impl Policy {
         self.set_reason(id, found.reason);
         self.ask(id, &name, input)
     }
+}
+
+/// In Sandbox mode, for a Git command that is to run outside: what the user has to know first.
+/// Reads all folders that sandboxed commands may write to, but the temporary ones and build caches.
+pub(crate) fn look_before_git(
+    cwd: &std::path::Path,
+    rules: &crate::rules::Rules,
+    input: &serde_json::Value,
+) -> Option<Unknown> {
+    let script = input["command"].as_str()?;
+    if !(rules.auto && rules.sandbox_mode && bash::outside(input))
+        || !crate::sandbox::trust::runs_git(Shell::here(), script, cwd)
+    {
+        return None;
+    }
+    let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let roots = crate::sandbox::guarded_folders(Some(&cwd), &rules.auto_writable);
+    Some(crate::sandbox::trust::unknown(&roots, rules.approved_repositories.as_deref()))
 }
 
 /// A question waiting for the user: a call that asked and has no answer yet.

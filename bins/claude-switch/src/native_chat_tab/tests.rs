@@ -5580,6 +5580,18 @@ fn extra_writable_folders_default_empty_validate_and_sync_to_live_tabs() {
     assert_eq!(st.config.native_agent.auto_writable.len(), 1);
     assert_eq!(st.native_lives[&id].rules.read().unwrap().auto_writable.len(), 1);
 
+    // A linked replacement must not grant access to a different folder on the next sync.
+    #[cfg(unix)]
+    {
+        let replacement = folder("extra-writable-replacement");
+        std::fs::remove_dir(&cache).unwrap();
+        std::os::unix::fs::symlink(&replacement, &cache).unwrap();
+        st.sync_native_rules(RulesFrom::Settings);
+        assert!(st.native_lives[&id].rules.read().unwrap().auto_writable.is_empty());
+        st.keep_build_cache(&cache);
+        assert_eq!(st.config.native_agent.auto_writable.len(), 1);
+    }
+
     // Removing removes it from live rules too.
     st.remove_auto_writable_folder(0);
     assert!(st.config.native_agent.auto_writable.is_empty());

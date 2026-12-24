@@ -31,14 +31,36 @@ pub fn outside(input: &Value) -> bool {
     }
 }
 
+/// How a command goes on that the sandbox stopped: the cheapest way first.
+const SANDBOX_WAY_ON: &str = " If the sandbox stops a command, do not retry it unchanged. First keep its output in the \
+     working folder (most tools take a build or cache folder as a flag or variable). If it needs a cache or build \
+     folder elsewhere, name that folder and ask the user to allow it in Settings › Native agent › Folders that \
+     commands may also write to in auto mode; then run the command again in the sandbox. Only what cannot run there, \
+     such as git add and git commit, you run with outside_sandbox set to true, that command alone, and say why in \
+     description; the user is asked first.";
+
 #[cfg(not(windows))]
 const SANDBOX_NOTE: &str = " When the user has the tab in auto mode, commands run in a sandbox without asking: \
+     only the working folder and the temporary folders can be written, .git, Git hooks and project settings (such as \
+     .claude, .mcp.json, .vscode, .cargo, .envrc) are read-only, sockets of services such as Docker and ssh-agent \
+     cannot be reached, and the network is off unless the user allowed it.";
+
+#[cfg(windows)]
+const SANDBOX_NOTE: &str = " When the user has the tab in auto mode, commands run in a sandbox without asking: \
+     only the working folder and its temporary folder are writable, project metadata and config files (such as \
+     .git, .claude, .mcp.json, .vscode, .cargo) are read-only, listed credential, browser and Switch folders are \
+     blocked, and the network is off unless the user allowed it.";
+
+/// Where nobody approves commands (the headless binary), whose sandbox leaves `.git` writable on
+/// Linux and macOS.
+#[cfg(not(windows))]
+const SANDBOX_NOTE_ALONE: &str = " When the user has the tab in auto mode, commands run in a sandbox without asking: \
      only the working folder and the temporary folders can be written, and the network is off unless the user \
      allowed it. If a command fails because of the sandbox, run it again with outside_sandbox set to true and \
      say why in description; the user is asked first.";
 
 #[cfg(windows)]
-const SANDBOX_NOTE: &str = " When the user has the tab in auto mode, commands run in a sandbox without asking: \
+const SANDBOX_NOTE_ALONE: &str = " When the user has the tab in auto mode, commands run in a sandbox without asking: \
      only the working folder and its temporary folder are writable, project metadata and config files (such as \
      .git, .claude, .mcp.json, .vscode, .cargo) are read-only, listed credential, browser and Switch folders are \
      blocked, and the network is off unless the user allowed it. If a command fails because of the sandbox (for \
@@ -69,7 +91,14 @@ pub fn description(wake: bool, asks: bool) -> String {
     };
     // Said where a sandbox exists, the same in and out of auto mode, so the tool list stays
     // the same when the user flips it. On Windows this avoids probing MXC at startup.
-    let sandbox = if crate::sandbox::note_included() { SANDBOX_NOTE } else { "" };
+    let sandbox = match (crate::sandbox::note_included(), asks) {
+        (false, _) => String::new(),
+        (true, true) if crate::sandbox::TOP_FOLDER_CLOSED => {
+            format!("{SANDBOX_NOTE} {}{SANDBOX_WAY_ON}", crate::sandbox::TOP_FOLDER_NOTE)
+        }
+        (true, true) => format!("{SANDBOX_NOTE}{SANDBOX_WAY_ON}"),
+        (true, false) => SANDBOX_NOTE_ALONE.to_owned(),
+    };
     // The same in every permission mode, so the tool list stays the same when the user changes it.
     let approval = if asks { APPROVAL_NOTE } else { "" };
     format!("{base}{approval} {NO_INPUT}{}{sandbox}", if wake { WAKE_NOTE } else { "" })

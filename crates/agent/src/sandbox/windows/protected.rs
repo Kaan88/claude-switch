@@ -222,6 +222,15 @@ fn collect_with_bounds(cwd: &Path, bounds: WalkBounds) -> std::result::Result<(V
             protect_git_targets(&entry, &cwd_norm, &mut stamps, &mut push)?;
         }
     }
+    for path in git_places(cwd) {
+        push(&path)?;
+    }
+    for file in ["config", "index"] {
+        let path = cwd.join(".git").join(file);
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            stamps.push((path, meta.modified().ok()));
+        }
+    }
 
     let mut visited = 0usize;
     let mut nested_added = 0usize;
@@ -229,6 +238,20 @@ fn collect_with_bounds(cwd: &Path, bounds: WalkBounds) -> std::result::Result<(V
     visited_dirs.insert(cwd.to_path_buf());
     walk_nested(cwd, &cwd_norm, 0, bounds, &mut visited, &mut nested_added, &mut visited_dirs, &mut stamps, &mut push)?;
     Ok((out, stamps))
+}
+
+/// The hooks folder, included config files and submodules of the repository at `root` that are
+/// inside `root`, there or not. For one whose folder is missing too, the topmost missing folder.
+fn git_places(root: &Path) -> Vec<PathBuf> {
+    let root = crate::path_policy::strip_verbatim(root.to_path_buf());
+    let places = crate::sandbox::git::places(&root);
+    let all = places.git.into_iter().chain(places.hooks).chain(places.config);
+    all.filter(|p| *p != root && crate::path_policy::path_contains(&root, p))
+        .map(|path| {
+            let missing = path.ancestors().take_while(|p| fs::symlink_metadata(p).is_err()).last();
+            missing.map_or_else(|| path.clone(), Path::to_path_buf)
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]

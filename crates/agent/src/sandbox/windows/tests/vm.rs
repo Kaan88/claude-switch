@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod aliases;
 mod builds;
 mod escape;
+mod git;
 
 pub(super) const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(45);
 
