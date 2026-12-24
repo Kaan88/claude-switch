@@ -164,6 +164,14 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
 - **Subagents** (owner, 2026-12-22 and 23), not started: message a running subagent, which reads it after its current step; stop one;
   message another open tab. With no free place a new subagent is refused at once instead of waiting in a queue
   (`crates/agent/src/subagents.rs`).
+- **Fast versions of the GPT models for subagents, with the ChatGPT sign-in** (owner, 2026-12-25), not started. Switch sends no
+  service tier today. To do:
+  - Find out from the signed-in model list, or from Codex's source, which models have a fast tier, how a request asks for it
+    and what it costs of the plan. Offer it only where the account has it.
+  - The models offered to the Task tool include the fast version, named as such and with what is known of its extra cost. The
+    agent picks it only when the user or an agent file asks for it.
+  - The subagent's card shows that it ran fast, also after a restart and a resume.
+  - Test: a fast subagent's requests carry the tier; the tab's own requests and other endpoints' stay as they are.
 - **Plan mode with a plan both sides can edit, and workflows ("ultracode")** (owner, 2026-12-22), not started. Workflows begin with
   a measurement: one real task in a single chat, with subagents and as a workflow. Low usage is a requirement.
 - **Pictures through the gateway, and models that take none:** #186.
