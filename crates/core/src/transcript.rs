@@ -615,6 +615,12 @@ impl Reader {
             self.items().rev().take_while(|(id, _)| info.prompt.is_none_or(|prompt| id.offset > prompt)).find_map(
                 |(id, item)| matches!(item.kind, ItemKind::Tool { state: ToolState::Running, .. }).then_some(id.offset),
             );
+        let polling = |(id, at): (&String, &u64)| {
+            !self.view.results.contains_key(id)
+                && info.prompt.is_none_or(|prompt| *at > prompt)
+                && !self.view.active.hides(*at)
+        };
+        info.polling = self.view.polls.iter().any(polling);
         info
     }
 
@@ -1070,6 +1076,8 @@ struct View {
     last_command: Option<(u64, String)>,
     /// The newest shell-mode row, which its output record fills.
     last_shell: Option<ItemId>,
+    /// Code Mode's `Poll` calls, by tool use id: they only wait for a script, so they have no row.
+    polls: HashMap<String, u64>,
 }
 
 struct ToolResult {
@@ -1176,6 +1184,9 @@ impl View {
         if flag(&value, "isSidechain") && !self.is_agent {
             return;
         }
+        // A call that a Code Mode script made: it has a row and a result, but is no step of the turn
+        // (no token counts, the model `<synthetic>`) and can come after the turn's end.
+        let virtual_call = flag(&value, "isVirtual");
         let task_payload = incoming::task_payload(kind, &value);
         let (incoming_user, notice) = incoming::delivery(kind, &value, task_payload);
         if !self.is_agent {
@@ -1364,7 +1375,7 @@ impl View {
                         changes,
                     );
                 }
-                if !results.is_empty() {
+                if !results.is_empty() && !virtual_call {
                     self.chat.observe(offset, ChatPhase::Active);
                 }
                 let structured = if results.len() == 1 { &value["toolUseResult"] } else { &Value::Null };
@@ -1400,13 +1411,17 @@ impl View {
                 }
             }
             LineKind::Assistant => {
-                self.chat.usage(offset, &value);
+                if !virtual_call {
+                    self.chat.usage(offset, &value);
+                }
                 let phase = match value["message"]["stop_reason"].as_str() {
                     Some("end_turn") if !blocks(content).any(|b| b["type"] == "tool_use") => ChatPhase::EndTurn,
                     Some("tool_use") => ChatPhase::Active,
                     _ => ChatPhase::Unknown,
                 };
-                self.chat.observe(offset, phase);
+                if !virtual_call {
+                    self.chat.observe(offset, phase);
+                }
                 if phase == ChatPhase::EndTurn {
                     let last = if content.is_string() {
                         Some(0)
@@ -1444,6 +1459,8 @@ impl View {
                                 changes,
                             );
                         }
+                    } else if let Some((tool, _, _)) = tool_use(block).filter(|(_, name, _)| *name == "Poll") {
+                        self.polls.insert(tool.into(), offset);
                     } else if let Some((tool, name, input)) = tool_use(block) {
                         let item = ItemKind::Tool {
                             id: tool.into(),
@@ -1992,7 +2009,7 @@ pub fn tool_summary(name: &str, input: &Value) -> String {
         "Bash" | "PowerShell" => &["command"],
         "Read" | "Write" | "Edit" => &["file_path", "path"],
         "Grep" | "Glob" => &["pattern"],
-        "Agent" | "Task" => &["description"],
+        "Agent" | "Task" | "REPL" => &["description"],
         "WebSearch" => &["query"],
         "WebFetch" => &["url"],
         "Skill" => &["skill"],

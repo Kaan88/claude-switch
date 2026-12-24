@@ -30,6 +30,7 @@ const CLI_COMMANDS: &[&str] = &[
     "background",
     "branch",
     "cd",
+    "changelog",
     "chrome",
     "clear",
     "color",
@@ -135,6 +136,8 @@ const PANELS: &[&str] = &[
     "sandbox",
     "statusline",
     "rate-limit-options",
+    "changelog",
+    "workflows",
 ];
 
 /// The command a typed name stands for: its alias resolved, in lower case.

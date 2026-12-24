@@ -223,21 +223,21 @@ impl AppState {
         (hit.tab() == tab.id).then(|| super::side::Details::tip(&pane.model, hit)).flatten()
     }
 
-    pub(super) fn detail_control(&mut self, hit: super::side::Hit) {
-        let Some(tab) = self.tabs.shown_mut() else { return };
-        let Some(pane) = &mut tab.pane else { return };
+    /// A command from the panel goes through the same gate as a typed slash command.
+    pub(super) fn detail_control(&mut self, hit: super::side::Hit) -> Option<&'static str> {
+        let tab = self.tabs.shown_mut()?;
+        let pane = tab.pane.as_mut()?;
         // Chat's panel shows every section: a target says which it belongs to.
         let side = if pane.chat.enabled {
             hit.side()
-        } else if let Some(side) = pane.ui.detail_side() {
-            side
         } else {
-            return;
+            pane.ui.detail_side()?
         };
         match super::side::activate(pane, tab.id, side, hit) {
             super::side::Activated::None => {}
             super::side::Activated::Focus => self.session_view.text_focus = true,
             super::side::Activated::Stop(id) => self.ask_shell_manager(id),
+            super::side::Activated::Command(line) => return Some(line),
             super::side::Activated::Workers(job) => {
                 self.workers.select_asked(&job, None);
                 self.show_tab(crate::tabs::WORKERS);
@@ -248,6 +248,7 @@ impl AppState {
                 }
             }
         }
+        None
     }
 
     pub fn chat_paste(&mut self) -> bool {
@@ -488,6 +489,23 @@ impl AppState {
         self.progress_chat_tabs_with_reader(now, window_allows_writes, true, true)
     }
 
+    /// Starts the calls that ask Claude Code what a silent tab does (`cli_state`).
+    fn ask_cli_states(&mut self) {
+        for at in 0..self.tabs.list.len() {
+            if !self.tabs.list[at].pane.as_ref().is_some_and(|pane| pane.chat.cli_state.unasked()) {
+                continue;
+            }
+            let wake = self.wake_fn();
+            let tab = &mut self.tabs.list[at];
+            let Some(state) = tab.pane.as_mut().map(|pane| &mut pane.chat.cli_state) else { continue };
+            let account = tab.account.as_ref().and_then(|slug| self.config.accounts.iter().find(|a| a.slug == *slug));
+            match (account, &tab.session) {
+                (Some(account), Some(session)) => state.start(account.clone(), session.clone(), wake),
+                _ => state.answered(None),
+            }
+        }
+    }
+
     /// `mark_reads`: the window is not minimized, so hidden tabs' turning marks are seen.
     fn progress_chat_tabs_with_reader(
         &mut self,
@@ -498,6 +516,7 @@ impl AppState {
     ) -> bool {
         let active = self.tabs.active;
         let menus_off = !self.config.chat.answer_menus;
+        let asks_cli = !cfg!(test) && !self.source.is_demo();
         let mut redraw = false;
         let mut followed = false;
         for tab in &mut self.tabs.list {
@@ -626,7 +645,16 @@ impl AppState {
             let asks = chat.screen_asks(&tab.term.screen);
             chat.settle(idle, super::submission::screen::working(&tab.term.screen), asks, now);
             let queued = chat.reconcile_queued(&pane.model, idle, now);
+            let answered = chat.cli_state.collect();
             let decision = chat.decision(&pane.model.chat, &tab.term, &tab.program_title, now);
+            // Before Chat says that Claude Code may be waiting, Claude Code is asked; the call
+            // starts below.
+            let ask = asks_cli && decision.1 == Some(super::Reason::Tool) && tab.session.is_some();
+            let decision = if ask && chat.cli_state.ask(chat.last_output, now) {
+                chat.decision(&pane.model.chat, &tab.term, &tab.program_title, now)
+            } else {
+                decision
+            };
             if chat.last_gate.is_some_and(|gate| gate != super::Gate::Ready) && decision.0 == super::Gate::Ready {
                 chat.layout_notice = None;
             }
@@ -637,7 +665,7 @@ impl AppState {
             let reacted = chat.react_at(decision.1, now);
             let running = chat.turn_running();
             chat.resting_at_gate = decision.0 == super::Gate::Running && chat.screen_resting(&tab.term, now);
-            let changed = card | reacted | (chat.last_gate.replace(decision.0) != Some(decision.0));
+            let changed = card | reacted | answered | (chat.last_gate.replace(decision.0) != Some(decision.0));
             let changed = changed || running != chat.turn_running();
             let changed = changed
                 | super::screen_context::observe(chat, &pane.model, &tab.term.screen)
@@ -668,6 +696,9 @@ impl AppState {
             }
             redraw |= shown
                 && (changed || catalog || suggested || reported || advanced || collected || recalled || queued || room);
+        }
+        if asks_cli {
+            self.ask_cli_states();
         }
         let mut paired = Vec::new();
         for tab in &mut self.tabs.list {
@@ -1243,7 +1274,12 @@ impl AppState {
                 self.stop_conversation(cx, Some(crate::view::working::Turn(generation, prompt)));
                 return;
             }
-            Control::Detail(hit) => return self.detail_control(hit),
+            Control::Detail(hit) => {
+                if let Some(line) = self.detail_control(hit) {
+                    self.chat_run_slash(cx, line.into(), false);
+                }
+                return;
+            }
             Control::DrawerPane(id) => return self.pick_drawer_pane(id),
             Control::SideTab(side) => {
                 if let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) {

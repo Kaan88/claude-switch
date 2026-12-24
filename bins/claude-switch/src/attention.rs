@@ -142,7 +142,7 @@ impl TabAttention {
         let bell = screen.take_bell();
         let mut waiting = bell;
         if output {
-            let permission = screen_permission_prompt(screen);
+            let permission = screen_permission_prompt(screen) || crate::view::chat::run_anyway_waits(screen);
             waiting |= permission && !self.permission_visible;
             self.permission_visible = permission;
         }

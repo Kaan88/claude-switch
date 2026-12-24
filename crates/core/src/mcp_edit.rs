@@ -13,7 +13,7 @@ use serde_json::Value;
 use crate::mcp_servers::Scope;
 use crate::{Account, Roots};
 
-/// One run of `claude mcp`.
+/// One run of `claude` aside, mostly `claude mcp`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Call {
     pub args: Vec<String>,
@@ -26,7 +26,7 @@ pub struct Call {
 }
 
 impl Call {
-    fn new(account: &Account, args: &[&str]) -> Self {
+    pub(crate) fn new(account: &Account, args: &[&str]) -> Self {
         Self {
             args: args.iter().map(|a| (*a).to_owned()).collect(),
             config_dir: (!account.primary).then(|| account.cli_dir.clone()),

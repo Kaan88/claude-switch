@@ -14,12 +14,14 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub mod accounts;
+pub mod agents_list;
 pub mod archive;
 pub mod branch;
 pub mod bridge;
 pub mod cc_config;
 pub mod cc_status;
 pub mod clock;
+pub mod code_mode;
 pub mod compact;
 pub mod config;
 pub mod delete;

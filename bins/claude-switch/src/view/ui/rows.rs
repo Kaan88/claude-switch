@@ -49,6 +49,8 @@ pub(super) enum Kind {
     Tasks,
     Edit,
     Thought,
+    /// A Code Mode script; the calls it makes have rows of their own.
+    Code,
     Other,
 }
 
@@ -64,7 +66,7 @@ impl Kind {
             Kind::Tasks => glyph::TASK,
             Kind::Edit => glyph::EDIT,
             Kind::Thought => glyph::INFO,
-            Kind::Other => glyph::SLIDERS,
+            Kind::Code | Kind::Other => glyph::SLIDERS,
         }
     }
 }
@@ -92,6 +94,7 @@ fn words(name: &str) -> Words {
     };
     match name {
         "Bash" | "PowerShell" => w(Kind::Command, "Ran", "Running", "run", true),
+        "REPL" => w(Kind::Code, "Ran code", "Running code", "run code", false),
         "Read" | "NotebookRead" => w(Kind::Read, "Read", "Reading", "read", true),
         "Grep" => w(Kind::Search, "Searched for", "Searching for", "search for", true),
         "Glob" => w(Kind::Search, "Listed", "Listing", "list", true),
@@ -122,9 +125,10 @@ fn summary(kinds: &[Kind]) -> String {
     let mut seen: Vec<Kind> = Vec::new();
     for &kind in kinds {
         // The task list has the panel; beside other work it is not worth a word here. Nor is a
-        // thought beside the calls it led to.
-        let aside = matches!(kind, Kind::Tasks | Kind::Thought) && !only_tasks;
-        if seen.contains(&kind) || aside && kinds.iter().any(|k| !matches!(k, Kind::Tasks | Kind::Thought)) {
+        // thought beside the calls it led to, nor Code Mode's script beside the calls it made.
+        let small = |k: &Kind| matches!(k, Kind::Tasks | Kind::Thought | Kind::Code);
+        let aside = small(&kind) && !only_tasks;
+        if seen.contains(&kind) || aside && !kinds.iter().all(small) {
             continue;
         }
         seen.push(kind);
@@ -144,6 +148,7 @@ fn summary(kinds: &[Kind]) -> String {
             (Kind::Edit, n) => format!("edited {n} files"),
             (Kind::Tasks, _) => "updated the task list".into(),
             (Kind::Thought, _) => "thought".into(),
+            (Kind::Code, _) => "ran code".into(),
             (Kind::Other, 1) => "used a tool".into(),
             (Kind::Other, n) => format!("used {n} tools"),
         });

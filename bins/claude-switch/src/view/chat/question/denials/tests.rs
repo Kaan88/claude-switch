@@ -41,7 +41,7 @@ impl Live {
         model.items.insert(ItemId { offset, block: 0 }, Item { kind, timestamp: None });
     }
 
-    fn denied(&mut self, offset: u64, tool: &str, target: &str, kind: DenialKind) {
+    pub(in crate::view::chat::question) fn denied(&mut self, offset: u64, tool: &str, target: &str, kind: DenialKind) {
         self.call(offset, tool, target, ToolState::Failed, Some(denial(kind)));
     }
 

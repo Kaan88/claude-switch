@@ -297,6 +297,8 @@ fn a_run_reads_in_words_by_kind_and_a_call_a_card_asks_about_waits() {
         "Ran a command, read 3 files, searched the code"
     );
     assert_eq!(summary(&[Kind::Thought, Kind::Thought]), "Thought");
+    assert_eq!(summary(&[Kind::Code, Kind::Edit, Kind::Code, Kind::Command]), "Edited a file, ran a command");
+    assert_eq!(summary(&[Kind::Code]), "Ran code");
     assert_eq!(summary(&[Kind::Tasks, Kind::Tasks]), "Updated the task list");
     assert_eq!(summary(&[Kind::Tasks, Kind::Thought]), "Updated the task list, thought");
     assert_eq!(

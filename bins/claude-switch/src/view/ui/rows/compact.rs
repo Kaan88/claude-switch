@@ -166,7 +166,12 @@ fn activity(run: &[(ItemId, &Item)]) -> (Vec<(String, String)>, String) {
             continue;
         };
         if *state == ToolState::Failed && (failed.is_empty() || name == "Script") {
-            failed = format!("{name} failed");
+            failed = format!("{} failed", if name == "REPL" { "Code" } else { name });
+        }
+        // A Code Mode script says nothing beside the calls it made.
+        let made = |item: &Item| matches!(&item.kind, ItemKind::Tool { name, .. } if name != "REPL");
+        if name == "REPL" && run.iter().any(|(_, item)| made(item)) {
+            continue;
         }
         if name == "Script" {
             if let Some(ToolCard::Rollup { edited_paths, other_calls }) = card {

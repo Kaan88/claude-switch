@@ -145,7 +145,7 @@ A further account **shares** with the first, so nothing has to be kept in step b
 
 - linked into its CLI folder (directory junctions or hard links):
   `projects` (transcripts and memory), `skills`, `agents`, `plugins`, `mcp-servers`,
-  `CLAUDE.md`, `keybindings.json`;
+  `rules`, `CLAUDE.md`, `keybindings.json`;
 - copied: `settings.json` and a few `/config` choices of `.claude.json`, by the settings sync
   (`settings_sync`), since Claude Code saves `settings.json` as a new file, which breaks a link;
 - the user-scope `mcpServers` of `.claude.json`: shared by the settings sync below. A launch can
@@ -154,7 +154,10 @@ A further account **shares** with the first, so nothing has to be kept in step b
 
 A hard-linked file stops being a link when a program saves it by writing a temporary file and renaming
 it. Before every launch missing links are provisioned. Existing copies, even identical ones, are left
-as conflicts rather than risking loss of a concurrent edit.
+as conflicts rather than risking loss of a concurrent edit. Since Claude Code 2.1.347 a further account
+reads the first one's instructions only through the links of `rules` and `CLAUDE.md`, so Accounts says
+that its sessions miss them when one of the two is its own; a `CLAUDE.md` with the documented line
+`@~/.claude/CLAUDE.md` counts as linked.
 
 **The settings sync never spreads an empty file.** A sharing account's `settings.json` that is
 missing, empty, white space only or just `{}` has no settings of its own: it never wins, and it is filled with
@@ -405,6 +408,14 @@ Several different sessions on one account at once are fine.
 entry use `launch::fork` (`claude --resume <id> --fork-session`) to continue in a new session. The
 desktop app keeps a live process for sessions it has open, even idle ones, so resuming those sessions
 is refused. Opening a copy leaves the original alone and is safe without a Desktop hand-over.
+
+**Code Mode sessions** (`code_mode.rs`). In Claude Code's experimental Code Mode Claude writes a script
+(`REPL`) that makes the tool calls. Such a session goes on in Code Mode only with
+`CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`. Switch reads the newest `repl-mode` record and sets the variable for
+that resume, copy or branch only, never as a default; the desktop app has no Code Mode, so opening there
+is refused with the reason. In the conversation the script is one folded "Ran code" row and each call it
+made (`isVirtual`) a row of its own; `Poll`, which only waits for the script, has none and is no wait for
+the user.
 
 **Desktop warning.** When a session is no longer running but the desktop app still lists it, opening
 it in the CLI asks first: do not continue it in Desktop while it is open here. If changing accounts
@@ -3345,6 +3356,7 @@ is in bold, or named.
 | 37 | Auto-update channel | `autoUpdatesChannel` | S | shown, not changed there | always | — |
 | 38 | Theme | `theme` | S | dark, light, … | always | CC |
 | 39 | Local notifications (Notifications) | `preferredNotifChannel` | G | **auto**, terminal_bell, iterm2, iterm2_with_bell, kitty, ghostty, notifications_disabled | always | Adv |
+| 39a | Show previews in local notifications (2.1.348) | `showNotificationPreviews` | G | **true**, false | always | Adv |
 | 40 | Push when actions required | `inputNeededNotifEnabled` | G | **false**, true | push notifications available | Adv |
 | 41 | Push when Claude decides | `agentPushNotifEnabled` | G | **false**, true | push notifications available | Adv |
 | 42 | Output style | `outputStyle` | the folder's `.claude/settings.local.json` | default, explanatory, learning, … | always | — |
@@ -5226,6 +5238,13 @@ The conversation still shows the call as running until Claude Code writes its re
 across a Stop) never matched Claude Code's row, which has a no-break space before the word; it
 does now. A screen report says whether the pending call counted as over.
 
+**A second opinion** (`view/chat/cli_state.rs`). "May be waiting" is a guess from a silent terminal, so
+before Chat says it, it asks `claude agents --json --all` for this session (about 0.2 s, no usage), and
+holds the guess back for two seconds at most. `busy`: nothing is said, and Claude Code is asked again
+after 15 silent seconds. `waiting`: the card's title names what for. Any other answer, or none, leaves
+the guess as it was. Such an answer holds until the terminal draws something; every answer ends four
+seconds after it was asked for once that happened.
+
 **The terminal card** (`view/chat/terminal_card.rs`). While Claude Code may be waiting, the bell
 rang, an unreadable question or permission prompt is shown with the drawer closed, or a send is
 refused because the screen cannot be read (the check, prompt, input, menu and full-screen
@@ -5714,6 +5733,14 @@ read "✗ 0 permissions denied"). Its buttons do the least: **Review blocked cal
 /permissions** for a rule) runs `/permissions` as any slash command, under that command's checks; **Ask Claude to
 retry** puts one sentence naming the calls that were not auto mode's in the message box when it is
 empty (else once it is) and sends nothing.
+**"Blocked by auto mode: Run anyway?"** (`question/run_anyway.rs`; Claude Code 2.1.347, since 2.1.353 only
+when auto mode gives a reason). The prompt over the CLI's input box gets a card and the needs-you mark.
+Its buttons are the answers the prompt names, by the documented keys: Ctrl+X O allow once, Ctrl+X Y
+allow for this session or always allow (whichever it says), Ctrl+X D deny. They show only when every
+key it names has its documented words and it holds the whole command of a call the transcript says auto
+mode blocked this turn; otherwise the card shows the rows and only **Open terminal**. Built from the
+documentation, not from a recording.
+
 What Claude Code offers for a call auto mode blocked, recorded (`blocked_*`): `/permissions` opens
 on its "Recently blocked" tab while there are such calls ("Commands auto mode recently blocked.
 Approving adds no rule."), newest first as "n. ✘ what  why", with the highlighted call's command
@@ -6282,7 +6309,9 @@ Everything comes from files Claude Code already writes
   `pickedEffortModel`), else the phase's. A click on an agent opens its transcript in the
   subagent view (`Reader::open_subagent` finds it in the run folder; a transcript under
   `subagents/workflows/wf_*/` is an agent's, not a session's), with its label and state in the header.
-  "Show call" jumps to the `Workflow` call.
+  "Show call" jumps to the `Workflow` call. A failed or stopped run of the Claude Code running now also
+  has "Resume in /workflows" in a terminal tab's Chat: it opens that panel with the keyboard in it, where
+  `p` resumes the run (2.1.345).
 - Targets name the run (`Hit::flow`, its launching result) and the agent (`Part::WfAgent`, a hash of
   its id), never a place in a list, so they survive runs starting and ending (F51); a press goes
   stale only with its run. MCP rows keep their indices.

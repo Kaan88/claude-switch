@@ -943,8 +943,7 @@ fn draw_accounts(
             p.paragraph_wrapped(Face::Ui, 12.0, x + 18.0, y - 8.0, lw, &text, pal.text, Wrap::Anywhere);
             p.restore(clip);
             if !conflict.is_empty() {
-                let c = format!("{} is this account's own and is left alone.", conflict.join(", "));
-                p.text(Face::Ui, 12.0, x + 18.0, y + 34.0, &c, pal.warn, tw - 18.0);
+                p.text(Face::Ui, 12.0, x + 18.0, y + 34.0, &conflict_text(&conflict), pal.warn, tw - 18.0);
             }
             let r = Rect::new(rx - kw, y - 6.0, kw, 28.0);
             if r.y >= body.y && r.bottom() <= body.bottom() {
@@ -1341,6 +1340,16 @@ pub(crate) fn separate_text(states: &[ShareState]) -> String {
         format!("Kept separate: no settings are copied. Still linked from before: {}.", linked.join(", "))
     };
     format!("{start} Switch's Claude Code update setting still applies.")
+}
+
+/// What an account's own files in the place of links mean. Its own instructions are a warning: Claude
+/// Code then reads none of the first account's.
+fn conflict_text(conflict: &[&str]) -> String {
+    let names = conflict.join(", ");
+    if conflict.iter().any(|name| claude_switch_core::share::INSTRUCTIONS.contains(name)) {
+        return format!("{names}: not linked, so sessions here miss the first account's instructions.");
+    }
+    format!("{names} is this account's own and is left alone.")
 }
 
 /// What the question on adding an account says is shared, who wins and where backups go.
