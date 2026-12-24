@@ -1481,6 +1481,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_manual_claude_code_probes_parse_without_running_them() {
+        for script in [include_str!("../manual/run-anyway.txt"), include_str!("../manual/code-mode.txt")] {
+            script_reads(script).unwrap();
+        }
+    }
+
+    #[test]
     fn transcript_copy_requires_the_recorded_process_session() {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("rec-current-{}-{nonce}", std::process::id()));

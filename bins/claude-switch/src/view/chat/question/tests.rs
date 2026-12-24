@@ -3814,6 +3814,33 @@ fn next_discards_the_unadded_draft_without_replaying_the_form_entrance() {
 }
 
 #[test]
+fn a_typed_answer_on_the_last_row_of_a_screen_form_waits_for_its_exact_echo() {
+    use screens::recorded::{ASK340_FORM_SECOND, recorded};
+    let mut f = Fixture::idle();
+    let now = Instant::now();
+    let page = recorded(ASK340_FORM_SECOND);
+    f.tab().term.screen = page;
+    let refresh = |f: &mut Fixture| {
+        f.chat().output(now, true, false);
+        advance(f.tab(), now, true);
+        f.writes()
+    };
+    assert!(refresh(&mut f).is_empty());
+    f.chat().question.field.set_text("medium");
+    assert!(press(f.tab(), now, Hit::Answer));
+    assert_eq!(f.writes(), [down(2)]);
+    // Keep the recording's tab highlights and option descriptions. Move only the cursor
+    // marker and echo the answer, as the terminal does on this last row.
+    f.screen("\x1b[16;3H \x1b[20;3H❯", now);
+    assert_eq!(refresh(&mut f), [b"medium".to_vec()]);
+    f.screen("\x1b[20;8H\x1b[Kmed", now);
+    assert!(refresh(&mut f).is_empty());
+    f.screen("\x1b[20;11Hium", now);
+    assert_eq!(refresh(&mut f), [b"\r".to_vec()]);
+    assert!(refresh(&mut f).is_empty());
+}
+
+#[test]
 fn screen_form_keys_follow_recorded_pages_and_submit_only_the_displayed_review() {
     use screens::recorded::*;
     let now = Instant::now();

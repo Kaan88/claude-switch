@@ -388,8 +388,10 @@ pub(super) fn draw(
     hover: Option<Target>,
     hits: &mut Vec<(Rect, Target)>,
 ) {
+    let waits_for = chat.cli_state.waits_for(chat.last_output);
     let card = &mut chat.terminal_card;
     let (Some(cause), r) = (card.cause, card.rect) else { return };
+    let label = waits_for.filter(|_| cause == Cause::Reason(Reason::Tool)).unwrap_or(cause.label());
     if r.h <= 0.0 {
         return;
     }
@@ -407,7 +409,7 @@ pub(super) fn draw(
     button(p, "Dismiss", Hit::Dismiss, 70.0);
     button(p, "Answer in terminal", Hit::Answer, 136.0);
     let words = (x - r.x - PAD - 6.0).max(0.0);
-    p.text(Face::Semibold, 12.0, r.x + PAD, r.y + PAD + (HEAD - 4.0) / 2.0, cause.label(), pal.text, words);
+    p.text(Face::Semibold, 12.0, r.x + PAD, r.y + PAD + (HEAD - 4.0) / 2.0, label, pal.text, words);
     // The screen's rows on the terminal's own background; the bottom rows when not all fit.
     let screen = Rect::new(r.x + PAD, r.y + PAD + HEAD, r.w - 2.0 * PAD, r.h - 2.0 * PAD - HEAD);
     p.frame(screen, 6.0, scheme.background, pal.line);

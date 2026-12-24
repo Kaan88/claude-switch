@@ -1,0 +1,9 @@
+# Run with REC_ENV=CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1 in a fresh work folder.
+start
+send Use Code Mode to read first.txt and second.txt, edit first.txt from alpha to gamma, then run sleep 20 in Bash and wait for it. Do nothing else and answer DONE.
+sleep 800
+send \r
+watch 45000 working
+quiet 1500 30000
+snap ended
+tscopy code

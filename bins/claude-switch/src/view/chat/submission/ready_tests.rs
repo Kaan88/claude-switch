@@ -2703,6 +2703,7 @@ fn a_panel_command_opens_the_drawer_and_is_typed_there() {
     f.pass(SECOND / 10);
     assert!(f.chat().drawer_focus, "the panel gets the keyboard");
     assert!(super::super::commands::opens_panel("/settings") && super::super::commands::opens_panel("/MCP list"));
+    assert!(["/workflows", "/changelog"].into_iter().all(super::super::commands::opens_panel));
     assert!(!super::super::commands::opens_panel("/model") && !super::super::commands::opens_panel("/my-skill"));
 }
 

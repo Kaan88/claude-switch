@@ -245,6 +245,13 @@ pub const ENTRIES: &[Entry] = &[
             default: Some(0),
         },
     ),
+    switch(
+        "showNotificationPreviews",
+        "Show previews in local notifications",
+        "Desktop notices show the session's name and the start of the reply.",
+        Global,
+        true,
+    ),
     switch("inputNeededNotifEnabled", "Push when actions required", "A phone notice when Claude waits.", Global, false),
     switch("agentPushNotifEnabled", "Push when Claude decides", "Claude may send a phone notice.", Global, false),
     entry(

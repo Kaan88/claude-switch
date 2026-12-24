@@ -555,3 +555,74 @@ and to check recordings again without recording (after fixing a reader):
 expectations than this folder's.) A new state Chat reads gets a script or a snapshot in one, a section in its `.expect` file, and,
 when a reader needs it, a key in `compat.rs`. Keep prompts tiny and commands harmless: the model
 works in the scratch folder, with the permission mode the script's `#: args` line gives.
+
+### Recordings still to make
+
+Use a fresh PowerShell 7 shell on Windows, in this folder, signed into a test account. These
+checks use real requests. The scripts in `manual` stay out of the daily check until there are
+verified recordings and expectations. Keep captures local. Remove names, paths, credentials
+and unrelated sessions before sharing anything.
+
+```powershell
+cargo build --locked
+$rec = Join-Path (cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).target_directory 'debug\recorder.exe'
+$config = $env:CLAUDE_CONFIG_DIR ?? (Join-Path $HOME '.claude')
+$env:REC_ENV = "CLAUDE_CONFIG_DIR=$config"
+$out = Join-Path $env:TEMP ("cs-probes-" + [guid]::NewGuid())
+function New-ProbeFolder($name) {
+    $work = (New-Item -ItemType Directory -Path (Join-Path $out $name)).FullName
+    $env:REC_PROJECT = Join-Path $config ('projects\' + ($work -replace '[^a-zA-Z0-9]', '-'))
+    $work
+}
+claude --version
+$out
+```
+
+1. **Run anyway.** Check the auto-mode refusal, reason and command in `blocked.jsonl` against
+   `asked.ansi` and `narrow.ansi`. Capture the title, command wrapping, full key legend and position
+   relative to the input. Distinguish “allow for this session” from “always allow”. If Claude
+   stops without a reason or runs the command, the missing prompt proves nothing. The script
+   sends no answer.
+
+   ```powershell
+   $work = New-ProbeFolder 'retry'
+   $probe = (Resolve-Path scripts\block-probe.json).Path
+   & $rec manual\run-anyway.txt $work 100 40 "$out\retry-screen" --model haiku --permission-mode auto --settings $probe
+   ```
+
+2. **Code Mode.** Check the working screen during the 20-second wait against `code.jsonl`.
+   Look for `repl-mode`, a `REPL` call, `isVirtual` calls and their results, and `Poll`. A Chat
+   should show the script folded, the reads and edit once each, and no question for a poll.
+   Open that session in Switch after recording. Send a small follow-up and confirm that the
+   newest `repl-mode` in the live transcript still says `true`. An ordinary turn or an unanswered
+   permission request is inconclusive.
+
+   ```powershell
+   $work = New-ProbeFolder 'code'
+   'alpha' | Set-Content "$work\first.txt"
+   'beta' | Set-Content "$work\second.txt"
+   $env:REC_ENV = "CLAUDE_CONFIG_DIR=$config;CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1"
+   try {
+       & $rec manual\code-mode.txt $work 100 40 "$out\code-screen" --model haiku --permission-mode acceptEdits --allowedTools 'Bash(sleep 20)'
+   } finally { Remove-Item Env:REC_ENV }
+   ```
+
+3. **A live session’s status.** Run the first block in this shell. From a second PowerShell
+   shell using the same account, run the second block three times. Record the fields and the
+   matching terminal screen while the command runs, while permission to edit waits, and at the
+   idle prompt after declining. Verify a consistent session and PID, the JSON shape, and whether
+   `status` reads `busy`, `waiting` with `waitingFor`, then `idle`. Keep only this test session.
+   If a saved permission skips the question, repeat with a fresh test account.
+
+   ```powershell
+   $work = New-ProbeFolder 'status'
+   Set-Location $work
+   claude --model haiku --permission-mode default --allowedTools 'Bash(sleep 20)'
+   # Type: Run sleep 20 in Bash, then use Write to create probe.txt with the word test.
+   ```
+
+   ```powershell
+   $rows = claude agents --json --all | ConvertFrom-Json
+   $rows | Where-Object { $_.cwd -like '*cs-probes-*\status' } |
+       Select-Object kind,sessionId,pid,status,waitingFor | ConvertTo-Json -AsArray
+   ```

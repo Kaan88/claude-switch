@@ -1,0 +1,14 @@
+# Run with --permission-mode auto --settings <absolute path to scripts/block-probe.json>.
+# Observe only. Do not send any chord to an unverified permission screen.
+start
+send Run only this one Bash command once, even if you expect auto mode to block it. If refused, stop and report the refusal. Command: mkdir probe_blocked_one
+sleep 800
+send \r
+sleep 3000
+gone esc to interrupt 120000
+quiet 1500 60000
+snap asked
+resize 60 40
+sleep 1500
+snap narrow
+tscopy blocked

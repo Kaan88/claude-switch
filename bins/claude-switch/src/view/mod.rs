@@ -992,6 +992,7 @@ impl AppState {
             }
             if let Some(side) = pane.ui.detail_side() {
                 let area = pane.ui.session_details_area(rects.2);
+                pane.chat.details.panels = false;
                 hits = pane.chat.details.draw(
                     p,
                     pal,

@@ -30,6 +30,7 @@ const CLI_COMMANDS: &[&str] = &[
     "background",
     "branch",
     "cd",
+    "changelog",
     "chrome",
     "clear",
     "color",
@@ -135,6 +136,8 @@ const PANELS: &[&str] = &[
     "sandbox",
     "statusline",
     "rate-limit-options",
+    "changelog",
+    "workflows",
 ];
 
 /// The command a typed name stands for: its alias resolved, in lower case.
@@ -777,6 +780,18 @@ fn discover(account: Option<&Path>, primary: Option<&Path>, cwd: &Path) -> Vec<C
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changelog_and_workflows_are_terminal_panels() {
+        let picker = Picker::default();
+        for name in ["changelog", "workflows"] {
+            let line = format!("/{name}");
+            assert!(picker.matches(&line, &[]).iter().any(|&i| picker.catalog[i].name == name));
+            assert!(opens_panel(&line));
+            assert_eq!(json_command(name, Some(&[])), Some(JsonCommand::Refused(name)));
+            assert!(!opens_panel(&format!("{line}-notes")));
+        }
+    }
 
     #[test]
     fn a_json_tab_lists_only_what_its_version_offers_less_the_terminal_ones() {
