@@ -4760,8 +4760,8 @@ What it lists, in groups:
   its `.git` file can be removed. The row offers **Open folder** (on Windows) and **Copy path** for manual inspection.
 - **Handover notes**: each saved note (`handover/<id>-<stamp>.md`) has a size,
   a copyable path and an unopened-marker status. A marker is shown even when it is a dangling
-  link. An absent marker leaves delivery unconfirmed, since some save paths store a note before
-  attempting delivery.
+  link. `compact --open` marks its note too, until the window has delivered it. An absent marker leaves
+  delivery unconfirmed (`--save` and older versions mark nothing), and the row says so.
 - **Session marks**: a count of saved `marks.json` entries whose session is absent from the
   session list and whose transcript was not found at its recorded path, in configured or
   retained accounts, or in the saved Import sessions source. The section lists each session's

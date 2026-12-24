@@ -518,14 +518,17 @@ fn handover_group(found: &Found) -> Group {
     }
 }
 
+/// Without a mark a note was opened, was saved for the user alone or is an older version's.
+const UNTOLD: &str = "Switch cannot tell whether it was opened";
+
 fn note_item(note: &HandoverNote, in_use: bool) -> ReportItem {
     let (safety, summary) = match note.marker {
         HandoverMarker::Unopened => (Safety::Keep, "Marked unopened — saved handover note".into()),
         HandoverMarker::Absent if in_use => {
-            (Safety::Keep, "Saved handover note  ·  new, or its session is open".into())
+            (Safety::Keep, format!("Saved handover note  ·  new, or its session is open  ·  {UNTOLD}"))
         }
         HandoverMarker::Absent => {
-            (Safety::LikelySafe, "Saved handover note  ·  older than a day, session closed".into())
+            (Safety::LikelySafe, format!("Saved handover note  ·  older than a day, session closed  ·  {UNTOLD}"))
         }
         HandoverMarker::Unreadable => {
             (Safety::Unknown, "Saved handover note  ·  unopened marker could not be checked".into())
@@ -848,6 +851,16 @@ mod tests {
         assert_eq!((absent.safety, absent.removal.is_ok()), (Safety::LikelySafe, true));
         assert!(unopened.removal.is_err() && unk.removal.is_err() && gl.removal.is_err() && g.removal.is_err());
         assert!(empty_loose.removal.is_ok() && files_loose.removal.is_err());
+    }
+
+    #[test]
+    fn an_unmarked_note_says_that_nothing_tells_whether_it_was_opened() {
+        let says = |marker, in_use| {
+            let note = HandoverNote { path: "/h/a.md".into(), size: 10, marker };
+            note_item(&note, in_use).summary.contains("cannot tell whether it was opened")
+        };
+        assert!(says(HandoverMarker::Absent, true) && says(HandoverMarker::Absent, false));
+        assert!(!says(HandoverMarker::Unopened, true));
     }
 
     #[test]

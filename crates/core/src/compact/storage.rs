@@ -845,8 +845,8 @@ pub struct HandoverNote {
     pub marker: HandoverMarker,
 }
 
-/// Finds saved handover notes independently of transcript discovery. An absent marker can
-/// suggest delivery, but the CLI also saves unmarked notes before attempting delivery.
+/// Finds saved handover notes independently of transcript discovery. An absent marker can suggest
+/// delivery, but `compact --save` marks nothing, and older versions did not mark what `--open` saved.
 pub fn stored_notes(roots: &Roots) -> io::Result<Vec<HandoverNote>> {
     let dir = match directory(roots, false) {
         Ok(dir) => dir,
