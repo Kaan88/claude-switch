@@ -308,10 +308,12 @@ impl BackgroundWatch {
 
 impl Work {
     fn record(&mut self, kind: LineKind, record: &Value, monitor_only: bool) {
-        if let Some(payload) = incoming::task_payload(kind, record) {
+        let mut delivery = false;
+        for payload in incoming::task_payloads(kind, record) {
+            delivery = true;
             if let Some(id) = super::expired_monitor(payload) {
                 self.monitors.finish(id, super::ShellStatus::Finished(None), time(record));
-                return;
+                continue;
             }
             let header = super::delivery_header(payload);
             let field = |name| incoming::field(header, name);
@@ -325,6 +327,8 @@ impl Work {
                     self.report(field("task-id"), field("tool-use-id"), time(record));
                 }
             }
+        }
+        if delivery {
             return;
         }
         if kind == LineKind::System && record["subtype"] == "task_notification" {

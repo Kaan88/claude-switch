@@ -114,7 +114,10 @@ impl Pieces {
     /// Keeps what `entry` says, if `keep`, and gives back what the summary is made from.
     pub fn take(&mut self, at: u64, entry: Entry, keep: bool) -> Option<Entry> {
         if !keep {
-            return Some(entry);
+            return Some(match entry {
+                Entry::Came(Who::User, text) => Entry::Prompt(None, text),
+                entry => entry,
+            });
         }
         let mut add = |kind, head: String, body: Body, tool: String| {
             if !matches!(&body, Body::Text(text) if text.trim().is_empty()) {
@@ -134,11 +137,12 @@ impl Pieces {
                     Who::Queued => (Kind::Said, "Still queued when this was written (it may arrive again)"),
                     Who::Program => (Kind::Program, "From Claude Code, not from the user"),
                 };
+                let prompt = (who == Who::User).then(|| Entry::Prompt(None, text.clone()));
                 add(kind, head.into(), Body::Text(text), String::new());
                 if let Some(piece) = self.0.last_mut().filter(|p| p.at == at) {
                     piece.prompt = who == Who::User;
                 }
-                None
+                prompt
             }
             Entry::Result { id, failed, bytes, text } => {
                 let head = if failed { "Failed tool result" } else { "Tool result" };
@@ -164,14 +168,28 @@ impl Pieces {
             Entry::Assistant(text) => {
                 let said = super::without_reminders(&text);
                 let kind = if rollover::marker(&said).is_some() { Kind::Note } else { Kind::Said };
-                add(kind, "Assistant".into(), Body::Text(said), String::new());
-                if let Some(piece) = self.0.last_mut().filter(|p| p.at == at) {
-                    piece.agent = true;
+                if !said.trim().is_empty() {
+                    add(kind, "Assistant".into(), Body::Text(said), String::new());
+                    self.0.last_mut().expect("added the answer").agent = true;
                 }
                 Some(Entry::Assistant(text))
             }
             entry => Some(entry),
         }
+    }
+
+    /// A rewritten file can have a different answer at exactly the old offset.
+    pub fn current_note(&self, at: u64, note: &str) -> bool {
+        !self.user_since(at)
+            && self.0.iter().any(|p| {
+                if !p.agent || p.at != at {
+                    return false;
+                }
+                let text = p.text();
+                rollover::marker(text)
+                    .map_or_else(|| rollover::note(text), |m| m.note)
+                    .is_some_and(|part| rollover::holds_note(note, &part))
+            })
     }
 
     pub fn user_since(&self, at: u64) -> bool {
@@ -217,6 +235,9 @@ impl Pieces {
     /// Keeps the session's current rollover note ([`rollover::current`]) and drops the earlier ones it
     /// replaced; the ones the handover already has on top are only pointed at.
     fn one_note(&mut self, on_top: Option<&str>) {
+        if let Some(last) = self.0.iter().rev().find(|p| p.prompt).map(|p| p.at) {
+            self.0.retain(|p| p.kind != Kind::Note || p.at > last);
+        }
         let notes: Vec<_> = self.0.iter().filter(|p| p.kind == Kind::Note).map(Piece::text).collect();
         let keep = rollover::current(&notes).start;
         let mut seen = 0;
@@ -269,6 +290,10 @@ fn shortened(unit: &[Piece], room: usize) -> String {
     let (said, work) = unit.split_at(unit.iter().take_while(|p| !p.work()).count());
     let mut out = String::new();
     for piece in said {
+        if piece.prompt {
+            out.push_str("[See the user prompts above.]\n\n");
+            continue;
+        }
         // The heading and the fences around it.
         let frame = piece.head.len() + 64;
         out.push_str(&piece.cut((room / 2).max(room.saturating_sub(work.len() * RESULT_SHORT)).saturating_sub(frame)));
@@ -682,11 +707,19 @@ mod tests {
         let since = chat.end();
         chat.add(&[report("the first report")]);
         let big = "x".repeat(12 * 1024 * 1024);
-        let results: Vec<_> = (0..4).map(|n| result(&n.to_string(), &big)).collect();
+        let mut results: Vec<_> = (0..4).map(|n| result(&n.to_string(), &big)).collect();
+        results[0]["message"]["content"][0]["content"] = json!(format!("First diagnostic. PASSWORD=example123 {big}"));
+        results[0]["message"]["content"][0]["is_error"] = json!(true);
+        results[1]["message"]["content"][0]["content"] = json!(format!("Unanswered. {}", &big[12..]));
         chat.add(&results);
         let made = chat.newest(since, 1_000, 60_000, None);
         assert!(made.text.contains("the first report") && made.added < 60_000);
         assert!(made.text.contains("Tool result: [12582912 bytes, in the transcript]"));
+        assert!(
+            made.text.contains("First diagnostic.")
+                && made.text.contains("Unanswered.")
+                && !made.text.contains("example123")
+        );
     }
 
     #[test]

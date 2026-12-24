@@ -89,9 +89,15 @@ fn secret(word: &str, value: &str) -> bool {
     if !ends_with(word, LOOSE) {
         return true;
     }
-    let bare = LOOSE.iter().any(|name| word.trim_start_matches('-').eq_ignore_ascii_case(name));
-    let digits = value.contains(|c: char| c.is_ascii_digit());
-    !value.bytes().all(|b| b.is_ascii_digit()) && (!bare || digits || value.len() >= 20)
+    // Token counts and a parser's token kinds are common diagnostics. A qualified
+    // credential name (ACCESS_TOKEN, refreshToken, ...) is neither.
+    if word.eq_ignore_ascii_case("max_token") && value.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    !(word.eq_ignore_ascii_case("token")
+        && value.len() < 12
+        && value.starts_with(|c: char| c.is_ascii_uppercase())
+        && value.bytes().all(|b| b.is_ascii_alphabetic()))
 }
 
 /// Where the value after the name `word` lies in `rest`, if one is there.
@@ -125,17 +131,22 @@ fn value(word: &str, rest: &str) -> Option<Range<usize>> {
     }
     // Without quotes a word after a colon or a spaced `=` can be code (`token: CancelToken`).
     let bare = close.is_none() && !assigned && !schemed && !flag;
-    let loose = ends_with(word, LOOSE) && !found.contains(|c: char| c.is_ascii_digit());
+    let loose =
+        LOOSE.iter().any(|name| word.eq_ignore_ascii_case(name)) && !found.contains(|c: char| c.is_ascii_digit());
     let code = bare && (loose || found.contains(['(', '<', '[']) || found.contains("::"));
     let from = rest.len() - text.len();
     (secret(word, found) && !code).then(|| from..from + found.len())
 }
 
 /// The password of `user:password` at the start of `text`, which ends before `end`.
-fn user_password(text: &str, end: impl Fn(char) -> bool) -> Option<Range<usize>> {
-    let user = text.find(':').filter(|n| *n > 0)?;
-    let from = user + 1;
-    let to = text.find(end).unwrap_or(text.len());
+fn user_password(text: &str) -> Option<Range<usize>> {
+    let close = text.chars().next().filter(|c| matches!(c, '"' | '\''));
+    let to = match close {
+        Some(quote) => text[1..].find([quote, '\n']).map(|n| n + 1),
+        None => text.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\')),
+    }
+    .unwrap_or(text.len());
+    let from = text[..to].find(':').filter(|n| *n > 0)? + 1;
     let value = text.get(from..to)?;
     (value.len() >= SHORTEST && !stands_for(value) && !value.starts_with("//")).then_some(from..to)
 }
@@ -157,6 +168,9 @@ fn key_body(text: &str) -> Range<usize> {
     let near = &text[..text.floor_char_boundary(KEY_ROOM)];
     let line = |s: &str| {
         let s = s.trim();
+        let after = s.trim_start_matches(|c: char| c.is_ascii_digit());
+        let s =
+            if after.len() < s.len() { after.strip_prefix([':', '|', '→', '\t']).map_or(s, str::trim) } else { s };
         s.contains(": ")
             || s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'\\' | b' '))
     };
@@ -175,7 +189,7 @@ fn key_body(text: &str) -> Range<usize> {
 }
 
 /// `text` with what looks like a credential marked as withheld.
-pub(super) fn text(text: &str) -> String {
+pub(crate) fn text(text: &str) -> String {
     const FRAME: &str = "PRIVATE KEY-----";
     let mut out = String::with_capacity(text.len());
     // Everything before `done` is in `out`; `at` is where the next word is looked for.
@@ -193,13 +207,15 @@ pub(super) fn text(text: &str) -> String {
         } else if let Some(address_at) = rest.strip_prefix("://") {
             address(address_at).map(|span| moved(end + 3, span))
         } else if matches!(word, "-u" | "--user" | "--proxy-user") && rest.starts_with([' ', '=']) {
-            let quoted = rest[1..].trim_start_matches(['"', '\'', '\\']);
-            let from = text.len() - quoted.len();
-            user_password(quoted, |c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\')).map(|span| moved(from, span))
+            let arg = rest[1..].trim_start_matches([' ', '\t', '\\']);
+            user_password(arg).map(|span| moved(text.len() - arg.len(), span))
         } else if ends_with(word, &["cookie"])
             && let Some(cookies) = rest.strip_prefix(':')
         {
-            let to = cookies.find(['\n', '"', '\'', '\\']).unwrap_or(cookies.len());
+            // Stop at the end of the outer shell argument. Quotes *inside* a
+            // cookie delimit a value and are part of what must be removed.
+            let outer = text[..start].chars().next_back().filter(|c| matches!(c, '"' | '\''));
+            let to = cookies.find(|c| c == '\n' || Some(c) == outer).unwrap_or(cookies.len());
             cookies[..to].contains('=').then(|| {
                 let from = end + 1 + cookies.len() - cookies.trim_start_matches(' ').len();
                 from..end + 1 + to
@@ -210,9 +226,8 @@ pub(super) fn text(text: &str) -> String {
             let value = rest.trim_start_matches([' ', '\t']);
             let from = text.len() - value.len();
             let to = from + value.find(char::is_whitespace).unwrap_or(value.len());
-            (before.contains("machine ") && before.contains("login ")).then_some(from..to)
-        } else if named(word) {
-            value(word, rest).map(|span| moved(end, span))
+            (!value.starts_with(['=', ':']) && before.contains("machine ") && before.contains("login "))
+                .then_some(from..to)
         } else if word.eq_ignore_ascii_case("bearer") && rest.starts_with(' ') {
             let token = rest[1..].find(char::is_whitespace).map_or(&rest[1..], |n| &rest[1..1 + n]);
             let token = token.split(['"', '\'', '\\', '`']).next().unwrap_or("");
@@ -225,6 +240,8 @@ pub(super) fn text(text: &str) -> String {
             let key = word.len() >= 20 && word.contains(|c: char| c.is_ascii_digit());
             (key && PREFIXES.iter().any(|prefix| word.starts_with(prefix))).then_some(start..end)
         };
+        // A special spelling that did not match must not shadow an ordinary assignment.
+        let gone = gone.or_else(|| if named(word) { value(word, rest).map(|span| moved(end, span)) } else { None });
         at = end;
         if let Some(gone) = gone {
             out.push_str(&text[done..gone.start]);
@@ -245,6 +262,9 @@ pub(super) fn json(value: &mut Value) {
             for (name, value) in fields.iter_mut() {
                 match value {
                     Value::String(s) if named(name) && secret(name, s) => *s = GONE.into(),
+                    Value::Number(n) if named(name) && secret(name, &n.to_string()) => {
+                        *value = Value::String(GONE.into())
+                    }
                     _ => json(value),
                 }
             }

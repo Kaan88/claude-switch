@@ -12,7 +12,7 @@ mod focus;
 mod newest;
 mod parts;
 mod storage;
-mod withheld;
+pub(crate) mod withheld;
 pub use finished::{Finished, Fit};
 pub use focus::{FOCUS_MAX, FocusKind, clean_focus};
 pub use newest::Newest;
@@ -319,6 +319,11 @@ impl Handover {
     /// before Claude Code's last compaction.
     pub fn gone(&self, at: u64) -> bool {
         self.read.gone(at)
+    }
+
+    /// Whether this answer is still on the active branch and no later instruction superseded it.
+    pub fn current_note(&self, at: u64, note: &str) -> bool {
+        !self.gone(at) && self.pieces.current_note(at, note)
     }
 
     /// Whether the user wrote a message at or past `at`. For [`Self::read_since`].

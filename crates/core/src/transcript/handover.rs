@@ -155,15 +155,24 @@ impl Steps {
             self.held_bytes -= bytes;
             match &mut self.all[old].1 {
                 Step::Show(Entry::Tool { input, .. }) => *input = None,
-                Step::Show(Entry::Result { text, .. }) => *text = None,
+                Step::Show(Entry::Result { text: Some(text), bytes, .. }) => {
+                    // A result might still be needed. Mask before cutting away a credential name.
+                    let safe = crate::compact::withheld::text(text);
+                    *text = format!(
+                        "Tool result: [{bytes} bytes, in the transcript]\n{}",
+                        crate::compact::excerpt(&safe, 400)
+                    );
+                }
                 _ => {}
             }
         }
     }
 
     fn came(&mut self, at: u64, from: Who, task: Option<String>, text: String) {
-        if self.newest && !text.trim().is_empty() {
-            self.reports.push((task, self.all.len()));
+        if (self.newest || from == Who::User) && !text.trim().is_empty() {
+            if matches!(from, Who::Agent | Who::Report) {
+                self.reports.push((task, self.all.len()));
+            }
             self.show(at, Entry::Came(from, text));
         }
     }
@@ -178,36 +187,54 @@ impl Steps {
 
     /// Drops each second record of a report that is there itself, and keeps the ones whose report
     /// is nowhere to be found: what one of those says would otherwise be lost.
-    fn settle(&mut self, gone: impl Fn(u64) -> bool) {
-        let mirrors: Vec<_> = (0..self.all.len()).filter(|i| matches!(self.all[*i].1, Step::Mirror { .. })).collect();
-        if mirrors.is_empty() {
+    fn settle(&mut self, gone: impl Fn(u64) -> bool, cancelled: &impl Fn() -> bool) {
+        if !self.all.iter().any(|(_, step)| matches!(step, Step::Mirror { .. })) {
             return;
         }
         let squash = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-        let there: Vec<_> = std::mem::take(&mut self.reports)
-            .into_iter()
-            .filter_map(|(task, i)| match &self.all[i] {
-                (at, Step::Show(Entry::Came(_, text))) if !gone(*at) => Some((task, squash(text))),
-                _ => None,
-            })
-            .collect();
-        for i in mirrors {
-            let step = std::mem::replace(&mut self.all[i].1, Step::Results(Vec::new()));
-            let Step::Mirror { from, notified } = step else { continue };
+        let mut reports = HashSet::new();
+        let mut senders = HashSet::new();
+        for (task, i) in std::mem::take(&mut self.reports) {
+            if cancelled() {
+                return;
+            }
+            let (at, Step::Show(Entry::Came(who, text))) = &self.all[i] else { continue };
+            if gone(*at) {
+                continue;
+            }
+            let report = if *who == Who::Agent
+                && let Some(body) = incoming::handback_body(text)
+            {
+                if let Some(id) = task.as_ref() {
+                    senders.insert(id.clone());
+                }
+                body
+            } else {
+                incoming::reported(text)
+            };
+            reports.insert((task, squash(report)));
+        }
+        for (_, step) in &mut self.all {
+            if cancelled() {
+                return;
+            }
+            if !matches!(step, Step::Mirror { .. }) {
+                continue;
+            }
+            let Step::Mirror { from, notified } = std::mem::replace(step, Step::Results(Vec::new())) else {
+                unreachable!()
+            };
             let (found, text) = match notified {
                 Notified::Pointer { task, sender, text } => {
-                    let of = |of: &Option<String>| of.is_some() && (*of == task || of.as_ref() == Some(&sender));
-                    (there.iter().any(|(task, _)| of(task)), text)
+                    (senders.contains(&sender) || task.is_some_and(|t| senders.contains(&t)), text)
                 }
                 Notified::Report { task, text } => {
                     let said = squash(incoming::reported(&text));
-                    // The same task first: nearly all are found there.
-                    let same = there.iter().filter(|(of, _)| of.is_some() && *of == task);
-                    (same.chain(&there).any(|(_, text)| text.contains(&said)), text)
+                    ((task.is_some() || said.len() >= 32) && reports.contains(&(task, said)), text)
                 }
             };
             if !found {
-                self.all[i].1 = Step::Show(Entry::Came(from, text));
+                *step = Step::Show(Entry::Came(from, text));
             }
         }
     }
@@ -556,7 +583,7 @@ fn texts(content: &Value) -> String {
 fn queue(waiting: &mut VecDeque<String>, record: &Value) {
     let content = record["content"].as_str();
     match record["operation"].as_str() {
-        Some("enqueue") => waiting.extend(content.filter(|text| !text.trim().is_empty()).map(str::to_owned)),
+        Some("enqueue") => waiting.push_back(content.unwrap_or_default().to_owned()),
         Some("remove") => {
             let place = waiting.iter().position(|text| Some(text.as_str()) == content).unwrap_or(0);
             waiting.remove(place);
@@ -566,8 +593,8 @@ fn queue(waiting: &mut VecDeque<String>, record: &Value) {
     }
 }
 
-/// What one record says, added to `steps`. `size` is the record's length.
-fn record(steps: &mut Steps, unread: &mut Notices, notices: bool, at: u64, size: usize, kind: LineKind, value: &Value) {
+/// What one record says, added to the pending steps.
+fn record(steps: &mut Steps, unread: &mut Notices, notices: bool, at: u64, kind: LineKind, value: &Value) {
     if flag(value, "isSidechain") || flag(value, "isApiErrorMessage") || !value["parent_tool_use_id"].is_null() {
         return;
     }
@@ -610,7 +637,7 @@ fn record(steps: &mut Steps, unread: &mut Notices, notices: bool, at: u64, size:
                             .collect::<Vec<_>>()
                             .join("\n"),
                     };
-                    if let Some(text) = failure_excerpt(&text) {
+                    if let Some(text) = failure_excerpt(&crate::compact::withheld::text(&text)) {
                         steps.show(at, Entry::Failed { id: id.clone(), text });
                     }
                 }
@@ -704,6 +731,7 @@ fn record(steps: &mut Steps, unread: &mut Notices, notices: bool, at: u64, size:
                     };
                     let (id, name) = (id.to_owned(), name.to_owned());
                     if steps.newest {
+                        let size = input.to_string().len();
                         let input = Some(input.clone());
                         steps.hold(at, Entry::Tool { id, kind, path, command, name, input }, size);
                     } else {
@@ -712,7 +740,7 @@ fn record(steps: &mut Steps, unread: &mut Notices, notices: bool, at: u64, size:
                 }
             }
         }
-        LineKind::Attachment if steps.newest && !delivered && value["attachment"]["type"] == "queued_command" => {
+        LineKind::Attachment if !delivered && value["attachment"]["type"] == "queued_command" => {
             let sent = &value["attachment"];
             if let Some(prompt) = crate::prompt_clean::queued_human(value) {
                 let text = texts(prompt);
@@ -792,21 +820,27 @@ pub(crate) fn read(
         // Keep the ordinary transcript cap for every other record.
         if oversized {
             use std::io::{Seek, SeekFrom};
-            let mut source = File::open(path)?;
+            // Revisit this same file, even if its path now names another one.
+            // Restore the position behind the buffered bytes before resuming the digest.
+            let source = reader.get_mut().inner.get_mut();
+            let resume = source.stream_position()?;
             source.seek(SeekFrom::Start(start))?;
-            if without_pictures(&mut source, count, &mut line)? {
+            if without_pictures(source, count, &mut line)? {
                 oversized = false;
             } else {
                 line.clear();
                 source.seek(SeekFrom::Start(start))?;
-                let mut source = source.take(count);
+                let mut source = (&mut *source).take(count);
                 (&mut source).take(4096).read_to_end(&mut line)?;
                 // Sorted keys can put the conversation before the type.
-                if !line.windows(14).any(|w| w == b"\"native-agent\"" || w == b"\"conversation\"") {
+                if count > (MAX_LINE as u64) * 2
+                    || !line.windows(14).any(|w| w == b"\"native-agent\"" || w == b"\"conversation\"")
+                {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "A transcript record exceeds 48 MiB"));
                 }
                 source.read_to_end(&mut line)?;
             }
+            source.seek(SeekFrom::Start(resume))?;
         }
         if (oversized || line.windows(14).any(|w| w == b"\"native-agent\""))
             && let Ok(value) = serde_json::from_slice::<Value>(&line)
@@ -876,7 +910,14 @@ pub(crate) fn read(
             }
             continue;
         }
-        let Some((kind, value)) = message_line_with_meta(&line) else { continue };
+        let Some((kind, value)) = message_line_with_meta(&line) else {
+            if want.newest.is_some() {
+                let kind =
+                    if line.ends_with(b"\n") { io::ErrorKind::InvalidData } else { io::ErrorKind::UnexpectedEof };
+                return Err(io::Error::new(kind, format!("Unreadable transcript record at byte {start}")));
+            }
+            continue;
+        };
         if value["native"].is_object() || !records.is_empty() {
             if !flag(&value, "isMeta") {
                 retain_record(&mut records, kind, value);
@@ -888,14 +929,14 @@ pub(crate) fn read(
             let (delivery, notice) = incoming::delivery(kind, &value, task);
             active.value(start, &value, delivery, notice.is_some());
         }
-        record(&mut steps, &mut unread, want.notices, start, line.len(), kind, &value);
+        record(&mut steps, &mut unread, want.notices, start, kind, &value);
     }
     drop(line);
     for (kind, value) in records {
         if cancelled() {
             return Err(stop());
         }
-        record(&mut steps, &mut unread, want.notices, size, 0, kind, &value);
+        record(&mut steps, &mut unread, want.notices, size, kind, &value);
     }
     unread.flush(size, &mut steps);
     for text in waiting {
@@ -910,7 +951,10 @@ pub(crate) fn read(
     }
     active.finish();
     let hides = |at: u64| active.hides(at);
-    steps.settle(hides);
+    steps.settle(hides, &cancelled);
+    if cancelled() {
+        return Err(stop());
+    }
     let (hashed, digest, then) = reader.into_inner().finish();
     let undone = before.is_some_and(|before| {
         let since = want.newest.unwrap_or(0);
@@ -922,6 +966,9 @@ pub(crate) fn read(
     let mut native_is_latest = false;
     let mut compacted = None;
     for (at, step) in steps.all {
+        if cancelled() {
+            return Err(stop());
+        }
         if hides(at) {
             continue;
         }

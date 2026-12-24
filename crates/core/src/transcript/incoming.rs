@@ -25,6 +25,10 @@ pub(super) fn delivery(kind: LineKind, value: &Value, task: Option<&str>) -> (bo
 /// accompanies a human prompt, Claude Code can wrap it in a system reminder or keep it in
 /// `renderedInHumanTurn`; neither wrapper is part of the notice.
 pub(super) fn task_payload(kind: LineKind, value: &Value) -> Option<&str> {
+    task_payloads(kind, value).next()
+}
+
+pub(super) fn task_payloads(kind: LineKind, value: &Value) -> impl Iterator<Item = &str> {
     let content = match kind {
         LineKind::User | LineKind::System => &value["message"]["content"],
         LineKind::Attachment
@@ -34,15 +38,16 @@ pub(super) fn task_payload(kind: LineKind, value: &Value) -> Option<&str> {
         {
             &value["attachment"]["prompt"]
         }
-        _ => return None,
+        _ => &Value::Null,
     };
     let wrapped = kind == LineKind::Attachment || value["origin"]["kind"] == "task-notification";
     // Without delivery metadata, only the legacy stand-alone notification counts, never a
     // notification quoted in one of several user content blocks.
-    if !wrapped && content.as_array().is_some_and(|bs| bs.len() != 1) {
-        return None;
-    }
-    texts(content).find_map(|text| {
+    let allowed = wrapped || content.as_array().is_none_or(|bs| bs.len() == 1);
+    texts(content).filter_map(move |text| {
+        if !allowed {
+            return None;
+        }
         // Claude Code puts this banner before a notification delivered to an agent; one delivered
         // to the session the same way must still end the agent it names (owner, 2026-12-09).
         let text = text.trim_start();
@@ -126,6 +131,16 @@ pub(crate) fn notified_in(text: &str) -> Vec<Notified> {
         found.push(Notified::Report { task, text });
     }
     found
+}
+
+/// Compare the actual report inside Claude Code's hand-back envelope.
+pub(super) fn handback_body(text: &str) -> Option<&str> {
+    let body = if text.starts_with("<agent-message ") {
+        text.split_once('>')?.1.strip_suffix("</agent-message>")?
+    } else {
+        text
+    };
+    Some(body.strip_prefix(HAND_BACK)?.split_once('\n')?.1.trim())
 }
 
 /// What a notification reports, without its frame: to find the same report elsewhere.

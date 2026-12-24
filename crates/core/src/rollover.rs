@@ -277,6 +277,11 @@ impl Chain {
         times.iter().filter(|t| now.saturating_duration_since(**t) < CHAIN_SPAN).count()
     }
 
+    /// Whether another automatic step may be taken before consulting the user.
+    pub fn may_continue(&self, session: &str, now: Instant) -> bool {
+        self.recent(session, now) < CHAIN_MAX
+    }
+
     /// Whether a marker of `session` at `context` may count: the session grew enough since it
     /// followed a rollover (always, for a session no rollover started).
     pub fn grown(&self, session: &str, context: u64) -> bool {
@@ -341,7 +346,7 @@ pub fn decide(f: &Facts<'_>, chain: &Chain, now: Instant) -> Decision {
         }
         Mode::Agent if !f.ended => {
             // A turn is not stopped for a handover that would only be asked about.
-            if f.context >= f.band.force && chain.recent(f.session, now) < CHAIN_MAX {
+            if f.context >= f.band.force && chain.may_continue(f.session, now) {
                 Decision::Force { percent }
             } else {
                 Decision::Wait
@@ -353,7 +358,7 @@ pub fn decide(f: &Facts<'_>, chain: &Chain, now: Instant) -> Decision {
             if f.context < f.band.at && marked.is_none() && !(in_window && f.note_received) {
                 return Decision::Wait;
             }
-            if chain.recent(f.session, now) >= CHAIN_MAX {
+            if !chain.may_continue(f.session, now) {
                 return Decision::AskUser { percent };
             }
             match marked {
@@ -537,7 +542,7 @@ pub fn idle_offer(f: &IdleFacts<'_>, chain: &Chain, now: Instant) -> Option<Idle
     if !f.enabled || !f.ended || f.busy || f.context < f.threshold {
         return None;
     }
-    if chain.recent(f.session, now) >= CHAIN_MAX || !chain.grown(f.session, f.context) {
+    if !chain.may_continue(f.session, now) || !chain.grown(f.session, f.context) {
         return None;
     }
     if f.dismissed.is_some_and(|(s, ms)| s.eq_ignore_ascii_case(f.session) && ms == f.usage_ms) {

@@ -244,6 +244,7 @@ impl Active {
             }
             // Up through the parents to the chain, the start or the slice's edge.
             let mut path = vec![uuid.as_str()];
+            let mut visiting = HashSet::from([uuid.as_str()]);
             let verdict = loop {
                 let here = path[path.len() - 1];
                 if let Some(&known) = verdicts.get(here) {
@@ -266,7 +267,7 @@ impl Active {
                     Some(parent) if chain.contains_key(parent) => {
                         break if replaced(chain[parent]) { Verdict::Hide } else { Verdict::Keep };
                     }
-                    Some(parent) if self.nodes.contains_key(parent) && !path.contains(&parent) => path.push(parent),
+                    Some(parent) if self.nodes.contains_key(parent) && visiting.insert(parent) => path.push(parent),
                     Some(_) => break Verdict::Keep,
                     // A first prompt replaced by a rewind to the start of the conversation.
                     None => break if start.is_some_and(replaced) { Verdict::Hide } else { Verdict::Keep },

@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime};
 const EXTENSION: &str = "summary";
 /// One no window came back for: its session was closed or went on by hand.
 const LEFT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const VERSION: u32 = 3;
 const LIMIT: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,6 +24,7 @@ pub struct Finished {
     pub basis: u64,
     /// The agent's rollover note it was made with.
     pub note: Option<String>,
+    pub note_at: Option<u64>,
     /// The digest of those bytes.
     mark: String,
 }
@@ -42,7 +44,7 @@ impl Finished {
     /// that a transcript rewritten meanwhile does not pass for the one it read.
     pub fn of(data: &super::Handover, note: Option<String>) -> Self {
         let (session, mark) = (data.session.id.clone(), data.read.digest.clone());
-        Self { session, body: String::new(), basis: data.basis(), note, mark }
+        Self { session, body: String::new(), basis: data.basis(), note, note_at: None, mark }
     }
     pub fn with_body(self, body: String) -> Self {
         Self { body, ..self }
@@ -68,8 +70,8 @@ impl Finished {
                 let _ = fs::remove_file(old.path());
             }
         }
-        let value = json!({"version": 2, "session": self.session, "basis": self.basis, "mark": self.mark,
-            "note": self.note, "body": self.body});
+        let value = json!({"version": VERSION, "session": self.session, "basis": self.basis, "mark": self.mark,
+            "note": self.note, "note_at":self.note_at, "body": self.body});
         crate::util::write_private(&path, value.to_string().as_bytes()).map_err(|e| io::Error::other(e.to_string()))
     }
 
@@ -90,12 +92,13 @@ impl Finished {
     fn parse(bytes: &[u8], session: &str) -> Option<Self> {
         let value: Value = serde_json::from_slice(bytes).ok()?;
         let text = |key: &str| value[key].as_str().map(str::to_owned);
-        (value["version"] == 2 && value["session"] == session).then_some(())?;
+        (value["version"] == VERSION && value["session"] == session).then_some(())?;
         Some(Self {
             session: session.to_owned(),
             body: text("body")?,
             basis: value["basis"].as_u64()?,
             note: text("note"),
+            note_at: value["note_at"].as_u64(),
             mark: text("mark")?,
         })
     }
@@ -138,7 +141,14 @@ mod tests {
     fn a_summary_nobody_came_back_for_in_a_week_is_not_loaded() {
         let dir = TempDir::new("finished-left");
         let roots = Roots { home: dir.0.join("home"), appdata: dir.0.join("appdata") };
-        let kept = Finished { session: S.into(), body: "## Goal".into(), basis: 3, note: None, mark: "m".into() };
+        let kept = Finished {
+            session: S.into(),
+            body: "## Goal".into(),
+            basis: 3,
+            note: None,
+            note_at: None,
+            mark: "m".into(),
+        };
         kept.save(&roots).unwrap();
         assert_eq!(Finished::load(&roots, S).unwrap(), Some(kept));
         let file = fs::File::options().write(true).open(path(&roots, S, false).unwrap()).unwrap();
