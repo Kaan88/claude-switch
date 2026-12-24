@@ -1,7 +1,8 @@
 # Cloud work for Claude Switch
 
-You are an unattended session. The text that started you names **one track** from the table below. Do that track, all of
-it, and nothing of another track. If no track is named, do track 1.
+You are an unattended session. The text that started you names **one track or several** from the table below. Do every
+point of the tracks named, and nothing of another track. If none is named, do track 1. With several: one after the other in the
+order given, each on a branch and in a pull request of its own, green before the next one begins.
 
 **Goal:** one DRAFT pull request to `main` for your track, with CI green on its newest commit.
 
@@ -38,7 +39,7 @@ and say so at the top of your pull request. If there is neither, stop, and repor
 
 ## How it works here
 
-**Start.** This branch is `main` 2c5f3d03 plus pull request #217 ("m7", b867a7eb), this file and `cloud-notes/`. #217 passed
+**Start.** This branch is `main` eeb54692 (with pull request #217, "m7", b867a7eb, merged), this file and `cloud-notes/`. #217 passed
 CI on Windows and Linux on that commit. Work on a branch of your own that starts at the commit your start text names. Merge
 `origin/main` in first. If your track starts from an older branch, merge that in too: every one of them conflicts with today's
 code in one to eight files. `CHANGELOG.md` conflicts always: keep the lines of both sides. After a merge check that nothing
@@ -179,6 +180,21 @@ In this order, one commit or more each.
 13. Two tests on `main` that fail at random because they do not wait for what they check:
     `model_switch_via_composer_succeeds_while_background_mcp_call_runs_...` (macOS; the wait must include `meter.jobs`) and
     `undo_history_scroll_find_panel_and_cost_survive_model_change_and_reopen` (waits for the cost, not for the end of the turn).
+14. **Signing in to ChatGPT with another account or workspace is refused.** OpenAI's page says "This app is only available to members
+    of its workspace. Sign in with an account in that workspace or ask the app owner for access." Code: `sign_in` and `sign_out` in
+    `dialogs/settings/native_page.rs`, `chatgpt_login.rs`, `crates/agent/src/chatgpt.rs`.
+    - Sure, read in the code: "Sign in again" sends the saved `client_id`, which OpenAI binds to one user and workspace, so any other
+      account is refused. OpenCode had the same fault (anomalyco/opencode, issue 56298, fixed by its #64945).
+    - **Not explained:** the owner met it after pressing Sign out first. The saved sign-in was really gone, so the next request should
+      have carried `dynamic_agent_client`. Guesses: a browser page opened before the sign-out was used; OpenAI's page took another
+      workspace; the `ext_agent_host_id`, which stays the same, still leads to the old registration. Show by test which `client_id` goes
+      out after a sign-out, a failed sign-in and a restart. Do not present a guess as the cause.
+    - Build it as OpenAI's guide says (https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions): keep the
+      registration of each account apart; offer "Sign in again" for the same account and "Use another account", which registers anew;
+      replace the working sign-in only once the new one is complete and checked. Sign out ends the session at OpenAI before the
+      tokens go, and says so if that is not confirmed. Two endpoints with two accounts do not touch each other.
+    - The refusal stays on OpenAI's page and Switch only waits: while it waits, say what to do about this message, with a Cancel.
+    - No real account here: say in the pull request that the owner has to try it with two accounts.
 
 ## 2. Remove the OpenCode tabs
 
