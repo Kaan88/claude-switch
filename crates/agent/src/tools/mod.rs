@@ -71,6 +71,9 @@ pub struct Context {
     session_id: String,
     /// True when this tool context belongs to a subagent; restricts shell access to own entries.
     child: bool,
+    /// A subagent that has `BashOutput` and so can wait for its background commands. Known once its
+    /// tools are ([`Tools::settled`]).
+    can_wait: std::sync::atomic::AtomicBool,
     pub(crate) bash_approvals: Option<Arc<std::sync::Mutex<crate::bash_approval::Approvals>>>,
     pub(crate) bash_rules: Option<crate::rules::SharedRules>,
     /// Write and Edit calls a rule let run unasked, by call id: checked again just before they
@@ -172,6 +175,7 @@ impl Context {
             child_call: Mutex::default(),
             session_id: String::new(),
             child: false,
+            can_wait: Default::default(),
             bash_approvals: None,
             bash_rules: None,
             folder_calls: Arc::default(),
@@ -236,6 +240,11 @@ impl Context {
 
     pub(crate) fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    /// Whether this is a subagent that can wait with `BashOutput`.
+    pub(crate) fn can_wait(&self) -> bool {
+        self.can_wait.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Filter for shell ledger queries: `None` on a parent (sees all entries including children),
@@ -739,11 +748,10 @@ impl Tools {
             .collect();
         if shell.is_some() {
             let Value::Object(schema) = bash::schema(cx.wake) else { unreachable!() };
-            let mut description = bash::description(cx.wake, !cx.unattended);
-            if cx.child && definitions.iter().any(|t| t.name == shells::OUTPUT) {
-                description.push_str(shells::CHILD_NOTE);
-            }
-            definitions.insert(3.min(definitions.len()), Tool::new(bash::NAME, description, Arc::new(schema)));
+            definitions.insert(
+                3.min(definitions.len()),
+                Tool::new(bash::NAME, bash::description(cx.wake, !cx.unattended), Arc::new(schema)),
+            );
         }
         Tools {
             cx,
@@ -1055,6 +1063,30 @@ impl Tools {
         self
     }
 
+    /// Called when no tool is added or taken away any more: a subagent is told to wait with
+    /// `BashOutput` only if it has it.
+    pub(crate) fn settled(mut self) -> Tools {
+        if self.cx.child && self.definitions.iter().any(|t| t.name == shells::OUTPUT) {
+            self.cx.can_wait.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(bash) = self.definitions.iter_mut().find(|t| t.name == bash::NAME) {
+                let told = bash.description.take().unwrap_or_default().into_owned() + shells::CHILD_NOTE;
+                bash.description = Some(told.into());
+            }
+        }
+        self
+    }
+
+    /// Why this Bash call is not run and what to do instead, if it only waits in the foreground
+    /// where there is another way to wait.
+    pub(crate) fn sleep_refusal(&self, input: &JsonObject) -> Option<String> {
+        let child = self.cx.can_wait();
+        if self.shell.is_none() || !(self.cx.wake || child) || flag(input, "run_in_background") == Some(true) {
+            return None;
+        }
+        let command = string(input, "command")?;
+        sleeping::refusal(crate::command_safety::Shell::here(), command, number(input, "timeout"), child)
+    }
+
     pub fn context(&self) -> &Arc<Context> {
         &self.cx
     }
@@ -1161,17 +1193,6 @@ impl Tools {
             && let Some(env_remove) = &self.shell
         {
             let input = call.arguments.unwrap_or_default();
-            // Only where there is another way to wait.
-            let child = self.cx.child && self.definitions.iter().any(|t| t.name == shells::OUTPUT);
-            if (self.cx.wake || child)
-                && flag(&input, "run_in_background") != Some(true)
-                && let Some(why) = string(&input, "command").and_then(|command| {
-                    let shell = crate::command_safety::Shell::here();
-                    sleeping::refusal(shell, command, number(&input, "timeout"), child)
-                })
-            {
-                return Ok(CallToolResult::error(vec![ContentBlock::text(why)]));
-            }
             // Whether the folder answers at all, asked where Stop is heard.
             let cwd = self.cx.cwd.clone();
             if let Err(why) = crate::runtime::on_disk(move || drop(cwd.canonicalize())).await {

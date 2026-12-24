@@ -3,7 +3,8 @@
 //! there is a better way to wait, such a command is refused and the model is told of it: the main
 //! chat hears of the end of background work, a subagent waits with `BashOutput`.
 //!
-//! What cannot be read (a duration from a variable, a script that does not parse) runs as before.
+//! What cannot be read (a script that does not parse) runs as before, and a duration that is not
+//! written out counts as nothing: only a loop with a long time limit is refused then.
 
 use crate::command_safety::{Shell, analyze};
 
@@ -23,7 +24,7 @@ pub(super) fn refusal(shell: Shell, command: &str, timeout_ms: Option<u64>, chil
     let why = if sleeps.iter().map(|(_, s)| s).sum::<f64>() > LONGEST {
         "it sleeps for more than 30 seconds"
     } else if timeout_ms.is_some_and(|ms| ms > LOOP_LIMIT_MS) && sleeps.iter().any(|(i, _)| script.looped.contains(i)) {
-        "it sleeps in a loop, for up to more than 2 minutes"
+        "it has a loop that sleeps and a time limit of more than 2 minutes,"
     } else {
         return None;
     };
@@ -69,7 +70,7 @@ fn powershell(args: &[String]) -> f64 {
         if let Some(flag) = arg.strip_prefix('-') {
             let (flag, given) = flag.split_once(':').unwrap_or((flag, ""));
             let flag = flag.to_ascii_lowercase();
-            unit = if flag == "ms" || "milliseconds".starts_with(&flag) { 0.001 } else { 1.0 };
+            unit = if flag == "ms" || (!flag.is_empty() && "milliseconds".starts_with(&flag)) { 0.001 } else { 1.0 };
             value = given;
         }
         if let Ok(number) = value.parse::<f64>() {

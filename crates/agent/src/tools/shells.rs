@@ -2055,7 +2055,7 @@ impl Shells {
         };
         let hear = if cx.wake {
             format!(" {WILL_HEAR}")
-        } else if cx.child {
+        } else if cx.can_wait() {
             " To wait for its end, call BashOutput with wait_seconds.".to_owned()
         } else {
             String::new()
@@ -2514,7 +2514,7 @@ impl BashOutput {
     /// Waits for the work to end, as long as a subagent's call asks for. False when it was stopped.
     pub(crate) async fn wait(cx: &Context, input: &JsonObject, cancel: &CancellationToken) -> bool {
         let seconds = super::number(input, "wait_seconds").unwrap_or(0).min(LONGEST_WAIT);
-        if seconds == 0 || !cx.child {
+        if seconds == 0 || !cx.can_wait() {
             return true;
         }
         let shell = string(input, "bash_id").and_then(|id| cx.shells.find_for(id, cx.shell_owner_filter()));

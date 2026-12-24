@@ -1840,7 +1840,39 @@ fn a_subagent_waits_for_its_command_with_bash_output_and_not_by_sleeping() {
     assert!(last(4).contains("finished, exit code 0") && last(4).contains("BUILT_IT"), "{}", last(4));
 }
 
-/// The main chat is told of the end, so its long sleep is refused too; a short one runs.
+/// An agent whose file leaves BashOutput out is not told to wait with it, and may sleep: it has no
+/// other way.
+#[test]
+fn a_subagent_without_bash_output_is_not_told_to_wait_with_it() {
+    let (held, looped) = if cfg!(windows) {
+        ("Start-Sleep 5", "foreach ($i in 1..2) { Start-Sleep 1 }; Write-Output ('SLEPT_' + 'IT')")
+    } else {
+        ("sleep 5", "for i in 1 2; do sleep 1; done; printf 'SLEPT_%s\\n' IT")
+    };
+    let model = FakeModel::start(vec![
+        turn_of(Call("t1", "Task", json!({"description": "Run", "prompt": "Run it", "subagent_type": "runner"}))),
+        turn_of(Call("start", "Bash", json!({"command": held, "run_in_background": true}))),
+        turn_of(Call("loop", "Bash", json!({"command": looped, "timeout": 200_000}))),
+        fake::anthropic_turn(&["It ran."], &[], Tokens::default()),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open_with(&model, "nowait", |config| {
+        let file = config.cwd.join(".claude/agents/runner.md");
+        std::fs::write(file, "---\nname: runner\ndescription: Runs\ntools: Read, Bash\n---\nYou run things.\n")
+            .unwrap();
+    });
+    s.send("run");
+    allowing(&s, &wake, "it ran", idle);
+    let r: Vec<_> = model.model_requests().iter().map(|r| r.json()).collect();
+    assert_eq!(tool_names(&r[1]), ["Read", "Bash"]);
+    let last = |i: usize| r[i]["messages"].as_array().unwrap().last().unwrap().to_string();
+    assert!(last(2).contains("bash_1"), "{}", last(2));
+    assert!(last(3).contains("SLEPT_IT"), "{}", last(3));
+    assert!(r[1..4].iter().all(|body| !body.to_string().contains("wait_seconds")));
+}
+
+/// The main chat is told of the end, so its long sleep is refused too, before the user is asked
+/// about it; a short one runs.
 #[test]
 fn the_main_chat_may_sleep_only_shortly() {
     let command = |seconds: u32| {
@@ -1869,6 +1901,9 @@ fn the_main_chat_may_sleep_only_shortly() {
     };
     let (long, error) = result("long");
     assert!(error && long.contains("you are told when it ends") && !long.contains("wait_seconds"), "{long}");
+    let asked: Vec<_> =
+        events.iter().filter_map(|e| if let Event::Ask { id, .. } = e { Some(id) } else { None }).collect();
+    assert_eq!(asked, ["short"]);
     let (short, error) = result("short");
     assert!(!error && short.contains("SLEPT_IT"), "{short}");
 }
