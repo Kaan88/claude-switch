@@ -6,11 +6,11 @@
 //! Nothing here writes the bridge's files; Cancel ends the worker's process tree after a confirm,
 //! only while the pid its file names is still the job's.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use claude_switch_agent::redact::Redactor;
 use claude_switch_core::bridge::{self, Ended, Job as BridgeJob, Refused, Scanner, log};
@@ -60,10 +60,66 @@ fn mask_job(job: &mut BridgeJob, masks: &Redactor) {
     }
     if let Some(review) = &mut job.review {
         for line in &mut Arc::make_mut(review).lines {
-            line.text = masks.text(&line.text).into_owned();
-            line.evidence = masks.text(&line.evidence).into_owned();
+            // A text is cut to its length before it comes here, perhaps inside a key.
+            line.text = masks.ended_text(&masks.text(&line.text));
+            line.evidence = masks.ended_text(&masks.text(&line.evidence));
         }
     }
+}
+
+/// How long until keys that could not be read are asked for again: the system may ask the user.
+const KEYS_AGAIN: Duration = Duration::from_secs(60);
+
+/// The keys to take out of the jobs' texts: the open tabs', and those saved in Settings.
+#[derive(Default)]
+struct Keys {
+    /// Those known so far; a closed tab's stay.
+    masks: Redactor,
+    /// The lists of findings that were there when the saved keys were last read.
+    seen: HashSet<(JobKey, Option<u64>)>,
+    /// When the saved keys could not be read.
+    failed: Option<Instant>,
+}
+
+impl Keys {
+    /// Hides the keys in `jobs`. `saved` reads those of Settings; it is asked when there is a list
+    /// not seen before. While that fails the list is left out, so that it is not saved with a key.
+    fn hide(&mut self, jobs: &mut [BridgeJob], open: &Redactor, saved: impl FnOnce() -> Result<Redactor, String>) {
+        self.masks.also(open);
+        let list = |job: &BridgeJob| job.review.is_some().then(|| (key(job), job.finished_ms));
+        if self.failed.is_none_or(|at| at.elapsed() >= KEYS_AGAIN)
+            && jobs.iter().filter_map(list).any(|l| !self.seen.contains(&l))
+        {
+            match saved() {
+                Ok(saved) => {
+                    self.masks.also(&saved);
+                    self.seen = jobs.iter().filter_map(list).collect();
+                    self.failed = None;
+                }
+                Err(e) => {
+                    eprintln!("claude-switch: a review's findings are not saved: {e}");
+                    self.failed = Some(Instant::now());
+                }
+            }
+        }
+        for job in jobs {
+            if list(job).is_some_and(|l| !self.seen.contains(&l)) {
+                job.review = None;
+            }
+            if !self.masks.is_empty() {
+                mask_job(job, &self.masks);
+            }
+        }
+    }
+}
+
+/// The keys saved in Settings, by any window.
+fn saved_keys(roots: &claude_switch_core::Roots) -> Result<Redactor, String> {
+    let (config, damaged) = claude_switch_core::config::load_checked(roots);
+    if damaged {
+        return Err("The settings could not be read.".into());
+    }
+    claude_switch_agent::keys::stored(roots, &config.native_agent)
 }
 
 #[derive(Default)]
@@ -85,6 +141,9 @@ pub struct WorkersTab {
     all: Arc<Vec<BridgeJob>>,
     usage: usage_view::Reads,
     masks: Redactor,
+    keys: Arc<Mutex<Keys>>,
+    /// Whose saved keys are hidden too; the demo has none.
+    roots: Option<claude_switch_core::Roots>,
     /// The folder was read at least once.
     pub scanned: bool,
     pub error: Option<String>,
@@ -358,7 +417,7 @@ impl WorkersTab {
         if self.scan.is_none() {
             let (dirs, configured) = (self.dirs.clone(), self.configured);
             let (scanners, demo) = (self.scanners.clone(), self.demo.is_some());
-            let masks = self.masks.clone();
+            let (masks, keys, roots) = (self.masks.clone(), self.keys.clone(), self.roots.clone());
             self.scan = Job::start(wake.clone(), move |_, _| {
                 let dirs = if configured { crate::bridge_folders::dirs() } else { dirs };
                 let present = dirs.iter().any(|d| d.is_dir());
@@ -370,11 +429,8 @@ impl WorkersTab {
                 };
                 // The pending ones come first.
                 let jobs = jobs.map(|mut all| {
-                    if !masks.is_empty() {
-                        for job in &mut all {
-                            mask_job(job, &masks);
-                        }
-                    }
+                    let mut keys = keys.lock().unwrap_or_else(|e| e.into_inner());
+                    keys.hide(&mut all, &masks, || roots.as_ref().map_or_else(|| Ok(Redactor::default()), saved_keys));
                     let pending = all.iter().take_while(|j| j.pending()).count();
                     let listed = all.iter().take(pending + ENDED).cloned().collect();
                     (Arc::new(all), listed)
@@ -723,6 +779,9 @@ impl AppState {
         if let Some(roots) = self.source.roots().cloned() {
             self.workers = WorkersTab::configured();
             self.workers.usage = usage_view::Reads::kept_in(bridge::ledger::path(&roots));
+            self.workers.roots = Some(roots);
+            // The plans are read from the folders these files set.
+            self.set_bridge_files();
             crate::workers_page::start_read(self);
         }
         self.check_workers_folder();

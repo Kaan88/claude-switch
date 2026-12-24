@@ -378,7 +378,7 @@ impl Redactor {
     /// For text that will not grow. A few last letters that could begin a key are kept; a part of
     /// a key long enough to be one, left by a turn that was stopped inside it or by a tool that cut
     /// its text there, is not.
-    pub(crate) fn ended_text(&self, text: &str) -> String {
+    pub fn ended_text(&self, text: &str) -> String {
         let mut out = text.to_owned();
         if self.is_empty() {
             return out;

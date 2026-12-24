@@ -21,7 +21,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 use super::ledger::{Key, key, read_file};
-use super::{Job, State, protected};
+use super::{GONE, Job, State, protected};
 use crate::Refusal;
 
 /// The most lines of one list.
@@ -171,6 +171,67 @@ pub struct Pass {
     pub model: Option<String>,
     pub directory: PathBuf,
     pub review: Review,
+}
+
+/// Whether `text` says nothing that `other` does not: the pieces around its removed keys stand in
+/// `other` in their order.
+fn hides_as_much(text: &str, other: &str) -> bool {
+    let Some((head, rest)) = text.split_once(GONE) else { return text == other };
+    let Some(mut left) = other.strip_prefix(head) else { return false };
+    let (between, tail) = rest.rsplit_once(GONE).map_or((None, rest), |(between, tail)| (Some(between), tail));
+    for piece in between.into_iter().flat_map(|b| b.split(GONE)) {
+        let Some(at) = left.find(piece) else { return false };
+        left = &left[at + piece.len()..];
+    }
+    left.ends_with(tail)
+}
+
+/// One text read twice, with the keys known each time taken out: the reading that hides more, and
+/// nothing of it when each hides something the other shows.
+fn more_hidden(old: &str, new: String) -> String {
+    if hides_as_much(&new, old) {
+        new
+    } else if hides_as_much(old, &new) {
+        old.to_owned()
+    } else {
+        GONE.into()
+    }
+}
+
+impl Pass {
+    /// This list, read again as `new`, perhaps by a window that knows fewer keys: what either
+    /// reading hides stays hidden. A list of another time is another job's and stands as it is.
+    fn read_again(&self, mut new: Self) -> Self {
+        if new.finished_ms != self.finished_ms {
+            return new;
+        }
+        let known = |old: &Option<String>, new: Option<String>| new.filter(|_| old.is_some());
+        new.session = known(&self.session, new.session);
+        new.worker = known(&self.worker, new.worker);
+        new.model = known(&self.model, new.model);
+        let (old, lines) = (&self.review.lines, &mut new.review.lines);
+        let same = old.len() == lines.len()
+            && old.iter().zip(lines.iter()).all(|(a, b)| (a.number, a.status) == (b.number, b.status));
+        if same {
+            for (old, line) in old.iter().zip(lines) {
+                line.text = more_hidden(&old.text, std::mem::take(&mut line.text));
+                line.evidence = more_hidden(&old.evidence, std::mem::take(&mut line.evidence));
+            }
+        } else if old.iter().any(|l| l.text.contains(GONE) || l.evidence.contains(GONE)) {
+            // Another version read other lines: there is no telling which text hid the key.
+            return self.clone();
+        }
+        new
+    }
+}
+
+/// Puts `new` in `passes`, hiding what is hidden there already.
+fn put_in(passes: &mut Passes, key: Key, new: Pass) {
+    let new = match passes.get(&key) {
+        Some(old) => old.read_again(new),
+        None => new,
+    };
+    passes.insert(key, new);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -354,7 +415,7 @@ fn trimmed(all: &Passes, most: usize, most_bytes: usize) -> Vec<Entry> {
 fn save(path: &Path, mine: Passes) -> Result<Passes, Refusal> {
     let _lock = crate::util::lock_beside(path)?;
     let mut all = load(path)?;
-    all.extend(mine);
+    mine.into_iter().for_each(|(key, pass)| put_in(&mut all, key, pass));
     let file = File { version: 1, passes: trimmed(&all, KEPT, KEPT_BYTES) };
     let bytes = serde_json::to_vec(&file).map_err(|e| crate::util::io_refusal("encode", path, &e))?;
     if bytes.len() > crate::APP_FILE_LIMIT {
@@ -371,6 +432,8 @@ pub struct Store {
     /// `None` keeps them in memory (the demo).
     path: Option<PathBuf>,
     stamp: Option<(u64, SystemTime)>,
+    /// The file is there and cannot be read.
+    damaged: bool,
     passes: Passes,
     /// Passes not saved yet.
     dirty: BTreeSet<Key>,
@@ -379,6 +442,10 @@ pub struct Store {
 impl Store {
     pub fn new(path: Option<PathBuf>) -> Self {
         Self { path, ..Self::default() }
+    }
+
+    pub fn damaged(&self) -> bool {
+        self.damaged
     }
 
     /// Takes in the lists of `jobs`, and writes down those that are new.
@@ -397,11 +464,11 @@ impl Store {
                 directory: job.directory.clone(),
                 review: Review::clone(review),
             };
-            if self.passes.get(&key) == Some(&pass) {
-                continue;
+            let before = self.passes.get(&key).cloned();
+            put_in(&mut self.passes, key.clone(), pass);
+            if self.passes.get(&key) != before.as_ref() {
+                self.dirty.insert(key);
             }
-            self.passes.insert(key.clone(), pass);
-            self.dirty.insert(key);
         }
         let Some(path) = self.path.as_ref().filter(|_| !self.dirty.is_empty()) else { return };
         let mine = self.dirty.iter().filter_map(|k| Some((k.clone(), self.passes.get(k)?.clone()))).collect();
@@ -419,11 +486,19 @@ impl Store {
         let Some(path) = &self.path else { return };
         let stamp = std::fs::metadata(path).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
         if stamp.is_none() || stamp == self.stamp {
+            self.damaged = false;
             return;
         }
-        if let Ok(disk) = load(path) {
+        let disk = load(path);
+        self.damaged = disk.is_err();
+        if let Ok(disk) = disk {
             for (key, pass) in disk {
-                self.passes.entry(key).or_insert(pass);
+                // One of another time is an older job's, or one this window has yet to read.
+                let pass = match self.passes.get(&key) {
+                    Some(mine) => pass.read_again(mine.clone()),
+                    None => pass,
+                };
+                self.passes.insert(key, pass);
             }
             self.stamp = stamp;
         }

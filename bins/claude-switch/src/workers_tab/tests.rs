@@ -750,6 +750,42 @@ fn worker_usage_shots() {
 }
 
 #[test]
+fn a_reviews_list_waits_for_the_saved_keys_and_stays_hidden_when_a_tab_closes() {
+    let scratch = crate::testing::Scratch::created("cs-workers-saved-keys");
+    let state = usage_jobs(&scratch);
+    let read = || {
+        let mut jobs = Scanner::default().scan(&state, usize::MAX, |_, _| true).unwrap();
+        jobs.retain(|j| j.review.is_some());
+        jobs
+    };
+    let first = |jobs: &[BridgeJob]| jobs[0].review.as_ref().map(|r| r.lines[0].text.clone());
+    let redactor = |key: &str| Redactor::new(&claude_switch_agent::Secret::new(key));
+    let (mut keys, none) = (Keys::default(), Redactor::default());
+    // They cannot be read: the list is left out, and they are not asked for again each second.
+    let mut jobs = read();
+    keys.hide(&mut jobs, &none, || Err("locked".into()));
+    assert_eq!(first(&jobs), None);
+    let mut jobs = read();
+    keys.hide(&mut jobs, &none, || panic!("asked too soon"));
+    assert_eq!(first(&jobs), None);
+    keys.failed = None;
+    let mut jobs = read();
+    keys.hide(&mut jobs, &redactor("Two threads"), || Ok(redactor("the same tile")));
+    let hidden = "[key removed] can drop [key removed], and the map then shows a hole";
+    assert_eq!(first(&jobs).as_deref(), Some(hidden));
+    // The tab is closed; the list was seen, so the saved keys are not read again.
+    let mut jobs = read();
+    keys.hide(&mut jobs, &none, || panic!("nothing new"));
+    assert_eq!(first(&jobs).as_deref(), Some(hidden));
+    // A key the text was cut in.
+    let mut jobs = read();
+    let review = Arc::make_mut(jobs[0].review.as_mut().unwrap());
+    review.lines[0].text = "It logs long-fixtu\u{2026}".into();
+    keys.hide(&mut jobs, &redactor("long-fixture-key"), || panic!("nothing new"));
+    assert!(!first(&jobs).unwrap().contains("long-fix"), "{:?}", first(&jobs));
+}
+
+#[test]
 fn the_review_and_brief_use_the_open_tabs_masks() {
     let scratch = crate::testing::Scratch::created("cs-workers-review-masks");
     let mut workers = WorkersTab::new(usage_jobs(&scratch));

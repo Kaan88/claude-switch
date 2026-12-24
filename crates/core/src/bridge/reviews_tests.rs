@@ -184,6 +184,65 @@ fn findings_outlive_the_bridges_jobs_and_a_damaged_file_is_not_written_over() {
 }
 
 #[test]
+fn a_saved_list_never_loses_a_mask_to_a_window_that_knows_fewer_keys() {
+    let dir = TempDir::new("reviews-masks");
+    let (state, file) = (dir.0.join("state"), dir.0.join("worker-reviews.json"));
+    job(&state, "job_r_1", "done", "s1", 10, &list("REVIEW", A, &["new | open | It logs KEY-ONE and KEY-TWO | a"]));
+    let plain = read(&state);
+    let without = |keys: &[&str]| {
+        let mut jobs = read(&state);
+        for line in &mut std::sync::Arc::make_mut(jobs[0].review.as_mut().unwrap()).lines {
+            keys.iter().for_each(|key| line.text = line.text.replace(key, GONE));
+        }
+        jobs
+    };
+    let saved = || load(&file).unwrap().into_values().next().unwrap().review.lines[0].text.clone();
+    let mut window = Store::new(Some(file.clone()));
+    window.refresh(&without(&["KEY-ONE"]));
+    assert_eq!(saved(), "It logs [key removed] and KEY-TWO");
+    // The tab that knew the key is closed; then another window, which never knew it.
+    window.refresh(&plain);
+    assert_eq!(saved(), "It logs [key removed] and KEY-TWO");
+    let mut other = Store::new(Some(file.clone()));
+    other.refresh(&plain);
+    assert_eq!(saved(), "It logs [key removed] and KEY-TWO");
+    assert_eq!(other.change("chg_a_1", None).findings[0].text, saved());
+    // One that knows more keys hides more.
+    window.refresh(&without(&["KEY-ONE", "KEY-TWO"]));
+    assert_eq!(saved(), "It logs [key removed] and [key removed]");
+    other.refresh(&plain);
+    assert_eq!(other.change("chg_a_1", None).findings[0].text, "It logs [key removed] and [key removed]");
+    // A window that had its own reading before the file had a masked one.
+    std::fs::remove_file(&file).unwrap();
+    let mut first = Store::new(None);
+    first.refresh(&plain);
+    first.path = Some(file.clone());
+    Store::new(Some(file.clone())).refresh(&without(&["KEY-TWO"]));
+    first.refresh(&plain);
+    assert_eq!(first.change("chg_a_1", None).findings[0].text, "It logs KEY-ONE and [key removed]");
+
+    // An id used again is another job: its list stands.
+    job(&state, "job_r_1", "done", "s1", 20, &list("REVIEW", A, &["new | open | Another | a"]));
+    window.refresh(&read(&state));
+    assert_eq!(saved(), "Another");
+}
+
+#[test]
+fn of_two_readings_the_one_that_hides_more_is_kept() {
+    let more = |a: &str, b: &str| more_hidden(a, b.to_owned());
+    for (a, b, kept) in [
+        ("a KEY b", "a KEY b", "a KEY b"),
+        ("a [key removed] b", "a KEY b", "a [key removed] b"),
+        ("[key removed]", "a KEY b", "[key removed]"),
+        ("[key removed] x [key removed] y", "K1 x K2 y", "[key removed] x [key removed] y"),
+        ("a [key removed] b K2 c", "a K1 b [key removed] c", "[key removed]"),
+        ("a [key removed]", "b KEY", "[key removed]"),
+    ] {
+        assert_eq!((more(a, b).as_str(), more(b, a).as_str()), (kept, kept), "{a} / {b}");
+    }
+}
+
+#[test]
 fn a_change_is_kept_or_dropped_whole() {
     let review = Review::parse(&list("REVIEW", A, &["new | open | One | a"]), true).unwrap();
     let mut all = Passes::new();
