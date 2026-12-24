@@ -3995,7 +3995,7 @@ fn same_tab_handover_carries_active_goal_reviews_and_continues_next_round() {
     assert!(first_review_idx > handover_turn_idx, "goal review must run only after handover in the new session");
     assert!(next_round_idx > first_review_idx, "continuation round must follow the first goal review");
     assert_eq!(f.st.marks.goal(&old_session_id), Some("Finish all steps"), "original session keeps its saved goal");
-    assert_eq!(f.st.marks.goal(&new_session_id), Some("Finish all steps"), "new session records the carried goal");
+    assert_eq!(f.st.marks.goal(&new_session_id), None, "the met goal cannot restart on reopen");
 }
 
 #[test]
