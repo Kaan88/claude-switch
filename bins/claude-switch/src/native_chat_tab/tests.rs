@@ -700,6 +700,13 @@ fn a_repaired_tool_result_allows_switching_compacting_and_handover_even_after_re
             id = st.open_native_agent_tab(&folder, Some(before.clone()), None).unwrap();
             opened(&mut st, id);
         }
+        assert!(
+            st.native_session(id)
+                .unwrap()
+                .shown()
+                .iter()
+                .any(|s| matches!(s.kind, claude_switch_agent::shown::ShownKind::Tool { exit_code: Some(1), .. }))
+        );
         st.config.native_agent.endpoints.iter_mut().find(|e| e.name == provider).unwrap().models.push(NativeModel {
             id: "haiku".into(),
             context_window: Some(200_000),
