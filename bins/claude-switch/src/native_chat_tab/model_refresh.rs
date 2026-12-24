@@ -304,7 +304,11 @@ impl AppState {
             let endpoint = &mut self.config.native_agent.endpoints[index];
             match finished.result {
                 Some(Ok(read)) if !read.fallback && !read.models.is_empty() => {
-                    let merged = crate::dialogs::merge_native_models(endpoint, read.models);
+                    let merged = crate::dialogs::merge_native_models(
+                        endpoint,
+                        &self.config.native_agent.unlisted_windows,
+                        read.models,
+                    );
                     if endpoint.models != merged {
                         self.config.native_agent.replace_models(index, merged);
                         config_changed = true;
@@ -682,6 +686,26 @@ mod tests {
         assert_eq!(st.config.native_agent.endpoints[0].models, expected);
         assert_eq!(claude_switch_core::config::load(&roots).native_agent.endpoints[0].models, expected);
         assert!(st.info.is_none(), "no error dialog on startup refresh");
+    }
+
+    #[test]
+    fn readding_a_catalogued_model_on_refresh_prefers_saved_then_live_sizes() {
+        let fake = FakeModel::start(Vec::new());
+        let id = "claude-opus-5-5";
+        let ep = gateway(
+            &unique_name("returning"),
+            &fake.url,
+            vec![NativeModel { id: id.into(), context_window: Some(98_000), ..NativeModel::default() }],
+        );
+        let (mut st, _, _scratch) = real_app("returning", vec![ep]);
+        for (reported, expected) in [(None, 98_000), (Some(64_000), 64_000)] {
+            st.config.native_agent.replace_models(0, vec![NativeModel { id: "other".into(), ..Default::default() }]);
+            fake.set_models(200, serde_json::json!({"data":[{"id":id, "context_window": reported}]}));
+            st.refresh_native_models_on_start();
+            assert_eq!(st.native_model_refresh.in_flight(), 1);
+            wait_refreshes(&mut st, Instant::now());
+            assert_eq!(st.config.native_agent.endpoints[0].window_of(id), Some(expected));
+        }
     }
 
     #[test]

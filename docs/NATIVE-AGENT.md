@@ -106,7 +106,11 @@ goes before you type it. Some entries carry headers oi-kit's makers agreed with 
   deployment aliases and exact OpenRouter variants. Switch checks models added by name first and
   keeps a previously read window if it gets only a fallback. A window you type takes precedence. Clear it to use the
   larger of the typed size and the catalogue size while Switch checks the endpoint in the background.
-  A live size wins, even if smaller. A catalogue fallback keeps the saved model list. After changing
+  For an effort suffix such as `-high`, Switch looks up the full name first. If the catalogue has no size
+  for it, Switch uses the base model’s saved size at this endpoint, then its catalogue size if necessary.
+  A live size wins, even if smaller. Automatic reads keep the entire saved list on a catalogue fallback
+  or an empty reply. When a model returns in a refresh or through **Models by name**, its last saved
+  size takes precedence over a catalogue estimate. After changing
   the address for a key from a variable, use **Read models** or **Test** to verify it before automatic
   checks can resume. Settings shows the size in use. Chats and their subagents keep known sizes across
   restarts and edits to **Models by name**. Accounts sharing an address can list different models. A different address or model has its own size. A model with no known window still

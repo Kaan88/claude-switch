@@ -277,7 +277,7 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
 
 ## Completed follow-ups
 
-- Context window resets use a larger catalogue size until the endpoint responds. Automatic reads respect address verification and keep saved lists on fallback. Tests cover two accounts at one address and removing and restoring a named deployment. Live provider accounts were not exercised.
+- Context window resets use a larger catalogue size until the endpoint responds. Effort variants also check the base model. Automatic reads respect address verification and keep saved lists on fallback or empty results. Tests cover two accounts at one address and restoring known models by name or refresh. Live provider accounts were not exercised.
 - Summary records require evidence that git worktree add succeeded. Tested single commands, sequences, alternatives and pipes with both shell parsers. No live Windows shell session was used.
 - ChatGPT handovers keep the first send through account loading. Local tests cover delivery, failure, closing and folder modes. No live two-window sign-in was tried.
 - Native window settings, chats and subagents keep known sizes through incomplete reads. A repeated summary stop saves the answer and closes unused calls. Tested with local endpoints, restarts and a turn at 305,000 tokens. The original settings edits and live Windows behaviour are unverified.

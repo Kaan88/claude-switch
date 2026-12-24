@@ -1541,19 +1541,14 @@ impl AppState {
             else {
                 continue;
             };
-            if let Some(m) = endpoint.models.iter_mut().find(|m| m.id == model) {
-                // Only release a typed override this way. A later catalogue
-                // fallback must not undo a smaller live window.
+            if let Some(index) = endpoint.models.iter().position(|m| m.id == model) {
+                let m = &endpoint.models[index];
                 let size = if window.is_none() && m.manual_window {
-                    let catalogue = match (&endpoint.provider, endpoint.format) {
-                        (Some(p), _) => p.id.as_str(),
-                        (None, NativeFormat::Anthropic) => "anthropic",
-                        (None, _) => "openai",
-                    };
-                    m.context_window.max(claude_switch_agent::providers::listed(catalogue, &model).window)
+                    native_providers::released_window(endpoint, m, &self.config.native_agent.unlisted_windows)
                 } else {
                     window.or(m.context_window)
                 };
+                let m = &mut endpoint.models[index];
                 changed |= m.context_window != size || m.manual_window != window.is_some();
                 m.context_window = size;
                 m.manual_window = window.is_some();
@@ -1823,11 +1818,17 @@ fn take_endpoint_job(st: &mut AppState) -> bool {
     let endpoints = st.config.native_agent.endpoints.clone();
     let mut models = true;
     let note = match result {
-        Some(Done::Models(Ok(read))) if reset && read.fallback => "Models not updated".to_owned(),
+        Some(Done::Models(Ok(read))) if reset && (read.fallback || read.models.is_empty()) => {
+            "Models not updated".to_owned()
+        }
         Some(Done::Models(Ok(read))) => {
             if let Some(index) = st.config.native_agent.endpoints.iter().position(|e| e.name == name) {
                 let found = read.models.len();
-                let list = native_providers::read_again(&st.config.native_agent.endpoints[index], read.models);
+                let list = native_providers::read_again(
+                    &st.config.native_agent.endpoints[index],
+                    &st.config.native_agent.unlisted_windows,
+                    read.models,
+                );
                 st.config.native_agent.replace_models(index, list);
                 let e = &mut st.config.native_agent.endpoints[index];
                 // The list came from the built-in catalogue when the address did not answer.
@@ -2606,6 +2607,62 @@ mod tests {
         }
     }
 
+    #[test]
+    fn clearing_an_effort_window_uses_the_saved_base_or_its_catalogue_across_restart() {
+        use claude_switch_agent::fake::FakeModel;
+        use serde_json::json;
+        const BASE: &str = "claude-opus-5-5";
+        const HIGH: &str = "claude-opus-5-5-high";
+        let known = claude_switch_agent::providers::listed("anthropic", BASE).window.unwrap();
+        assert!(known > 320_000);
+        for (base, typed, live, expected) in [
+            (Some(320_000), 32_000, None, 320_000),
+            (None, 32_000, None, known),
+            (Some(128_000), 200_000, None, 200_000),
+            (Some(320_000), 32_000, Some(64_000), 64_000),
+        ] {
+            let server = FakeModel::start(vec![]);
+            server.set_models(200, json!({"data":[{"id":BASE},{"id":HIGH,"context_window":live}]}));
+            let (mut st, _) = real_state("reset-effort", &server);
+            st.config.native_agent.endpoints[0].models = vec![
+                NativeModel { id: BASE.into(), context_window: base, ..Default::default() },
+                NativeModel { id: HIGH.into(), ..Default::default() },
+            ];
+            for text in [typed.to_string(), String::new()] {
+                apply(&mut st, id(0, MODEL + 1), Some(Value::Text(text)));
+                st.flush_native_window_edits();
+            }
+            let before = &st.config.native_agent.endpoints[0];
+            assert_eq!(before.window_of(HIGH), Some(typed.max(base.unwrap_or(known))));
+            finish_reset(&mut st);
+            let endpoint = &st.config.native_agent.endpoints[0];
+            assert_eq!(endpoint.window_of(HIGH), Some(expected));
+            assert!(!endpoint.models.iter().find(|m| m.id == HIGH).unwrap().manual_window);
+            let Source::Real(roots) = &st.source else { unreachable!() };
+            let mut file = claude_switch_core::config::load(roots);
+            file.native_agent = st.config.native_agent.clone();
+            claude_switch_core::config::save(roots, &file).unwrap();
+            assert_eq!(
+                claude_switch_core::config::load(roots).native_agent.endpoints[0].window_of(HIGH),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn a_window_reset_ignores_an_empty_live_list() {
+        let server = claude_switch_agent::fake::FakeModel::start(vec![]);
+        server.set_models(200, serde_json::json!({"data":[]}));
+        let (mut st, _) = real_state("reset-empty", &server);
+        st.config.native_agent.endpoints[0].models.push(NativeModel { id: "other".into(), ..Default::default() });
+        apply(&mut st, id(0, MODEL), Some(Value::Text(String::new())));
+        st.flush_native_window_edits();
+        let before = st.config.native_agent.endpoints[0].models.clone();
+        assert!(st.native_page.job.is_some());
+        finish_reset(&mut st);
+        assert_eq!(st.config.native_agent.endpoints[0].models, before);
+    }
+
     fn finish_reset(st: &mut AppState) {
         let deadline = Instant::now() + Duration::from_secs(20);
         while st.native_page.job.is_some() {
@@ -2686,6 +2743,29 @@ mod tests {
             let id = reopened.tabs.list[0].id;
             opened(&mut reopened, &[id]);
             assert_eq!(reopened.native_meter(id).unwrap().session().unwrap().effective_window(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn changing_format_or_removing_the_endpoint_discards_its_windows() {
+        let mut st = demo();
+        add_one(&mut st, "Claude", "http://gw", 1);
+        for action in [FORMAT, REMOVE] {
+            let cfg = &mut st.config.native_agent;
+            let model = NativeModel { id: "saved".into(), context_window: Some(250_000), ..Default::default() };
+            cfg.endpoints[0].models = vec![model.clone()];
+            cfg.replace_models(0, vec![NativeModel { id: "active".into(), ..model }]);
+            assert_eq!(cfg.unlisted_windows.len(), 1);
+            let ep = cfg.endpoints[0].clone();
+            assert!(cfg.set_learned_window(&ep, "active", 100_000));
+            apply(&mut st, id(0, action), (action == FORMAT).then_some(Value::Choice(2)));
+            let cfg = &st.config.native_agent;
+            assert!(cfg.unlisted_windows.is_empty() && cfg.learned_windows.is_empty());
+            if action == FORMAT {
+                assert_eq!(cfg.endpoints[0].window_of("active"), None);
+            } else {
+                assert!(cfg.endpoints.is_empty());
+            }
         }
     }
 

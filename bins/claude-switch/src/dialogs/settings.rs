@@ -50,9 +50,10 @@ pub(crate) fn refresh_native_page(st: &mut AppState) {
 
 pub(crate) fn merge_native_models(
     endpoint: &claude_switch_core::config::Endpoint,
+    unlisted: &[claude_switch_core::config::LearnedWindow],
     listed: Vec<claude_switch_agent::probe::Listed>,
 ) -> Vec<claude_switch_core::config::NativeModel> {
-    native_providers::read_again(endpoint, listed)
+    native_providers::read_again(endpoint, unlisted, listed)
 }
 
 #[cfg(test)]
