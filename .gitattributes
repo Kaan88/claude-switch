@@ -9,3 +9,5 @@ crates/core/src/transcript/fixtures/** -text
 crates/stream/fixtures/** -text
 # Anthropic's signature covers the manifest's exact bytes.
 bins/claude-switch/src/cc_update/fixtures/** -text
+# Run by bash, also in a Windows checkout (the recorder's tests).
+tools/compat-autofix/*.sh text eol=lf

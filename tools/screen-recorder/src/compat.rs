@@ -2225,6 +2225,16 @@ mod tests {
     /// What the first job's choice of code says for a run (`GITHUB_REF`, the `ref` input), with a
     /// stand-in `gh` that names `latest` as the newest release: its outputs, or None when it failed.
     fn target(github_ref: &str, input: &str, latest: &str) -> Option<std::collections::BTreeMap<String, String>> {
+        target_with_tests(github_ref, input, "", latest)
+    }
+
+    /// As `target`, with the `tests` input.
+    fn target_with_tests(
+        github_ref: &str,
+        input: &str,
+        tests: &str,
+        latest: &str,
+    ) -> Option<std::collections::BTreeMap<String, String>> {
         let text = workflow();
         let step = steps(&text).into_iter().find(|s| s.contains("name: Which Switch to check")).expect("the step");
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
@@ -2244,6 +2254,7 @@ mod tests {
             .env("GITHUB_REF", github_ref)
             .env("GITHUB_SHA", "0123abc")
             .env("REF", input)
+            .env("TESTS", tests)
             .env("FAKE_LATEST", latest)
             .output()
             .expect("bash runs the step");
@@ -3212,6 +3223,198 @@ withdrawn: 2.1.334
             up.contains("withdrawn: 2.1.333") && up.contains("withdrawn: 2.1.334") && !up.contains("ok: 2."),
             "{up}"
         );
+    }
+
+    fn autofix() -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/compat-autofix.yml");
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    }
+
+    /// A new empty folder of this test run.
+    fn scratch(name: &str) -> PathBuf {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("rec-{name}-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The released Switch is checked with main's scripts and expectations; another branch's can be
+    /// tried, and that publishes nothing.
+    #[test]
+    fn the_release_is_checked_with_mains_tests_and_a_branchs_tests_publish_nothing() {
+        let main = target("refs/heads/main", "", "v0.1.14").expect("a run on main");
+        assert_eq!((main["tests"].as_str(), main["publish"].as_str()), ("0123abc", "true"));
+        let tried = target_with_tests("refs/heads/main", "", "compat/x-1", "v0.1.14").expect("a branch's tests");
+        assert_eq!(tried["ref"], "refs/tags/v0.1.14");
+        assert_eq!(
+            (tried["tests"].as_str(), tried["publish"].as_str(), tried["tag"].as_str()),
+            ("compat/x-1", "false", "")
+        );
+        // Other code is checked with its own tests.
+        assert!(!target("refs/heads/main", "main", "v0.1.14").unwrap().contains_key("tests"));
+        assert!(!target("refs/heads/fix", "", "v0.1.14").unwrap().contains_key("tests"));
+        // Only with the newest release, and only a ref.
+        assert!(target_with_tests("refs/heads/main", "main", "x", "v0.1.14").is_none());
+        assert!(target_with_tests("refs/heads/fix", "", "x", "v0.1.14").is_none());
+        assert!(target_with_tests("refs/heads/main", "", "x\npublish=true", "v0.1.14").is_none());
+        // Such a run fails when a screen does not match: compat-autofix.yml reads its result.
+        let text = workflow();
+        let fail = steps(&text).into_iter().find(|s| s.contains("name: Fail when the tests asked for")).unwrap();
+        assert!(fail.contains("if: always() && inputs.tests != '' && steps.run.outputs.result != 'ok'"), "{fail}");
+        assert!(fail.contains("exit 1"));
+    }
+
+    /// Main's tests replace the release's own; one the release does not have is left out, and so is
+    /// everything that is no script or expectation.
+    #[test]
+    fn only_tests_the_release_has_are_replaced() {
+        let dir = scratch("tests");
+        let write = |path: &str, text: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let ours = "tools/screen-recorder";
+        for (path, text) in [("scripts/a.txt", "old"), ("scripts/a.json", "old"), ("expect/a.expect", "old")] {
+            write(&format!("{ours}/{path}"), text);
+        }
+        for path in ["scripts/a.txt", "scripts/a.json", "scripts/new.txt", "expect/a.expect", "expect/new.expect"] {
+            write(&format!("compat-tests/{ours}/{path}"), "new");
+        }
+        git(&dir, &["init", "-q"]);
+        let text = workflow();
+        let step = steps(&text).into_iter().find(|s| s.contains("name: Use the current scripts")).expect("the step");
+        assert!(step.contains("if: needs.version.outputs.tests != ''"));
+        let file = dir.join("step.ps1");
+        std::fs::write(&file, "$ErrorActionPreference = 'Stop'\n".to_owned() + &script(step)).unwrap();
+        let out = Command::new("pwsh")
+            .args(["-NoProfile", "-NonInteractive", "-File"])
+            .arg(&file)
+            .current_dir(&dir)
+            .output()
+            .expect("pwsh runs the step");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let read = |path: &str| std::fs::read_to_string(dir.join(ours).join(path)).ok();
+        assert_eq!(read("scripts/a.txt").as_deref(), Some("new"));
+        assert_eq!(read("expect/a.expect").as_deref(), Some("new"));
+        assert_eq!(read("scripts/a.json").as_deref(), Some("old"));
+        assert_eq!((read("scripts/new.txt"), read("expect/new.expect")), (None, None));
+        assert!(!dir.join("compat-tests").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Whether tools/compat-autofix/guard.sh takes a change, when only the script `steer` failed.
+    fn guard(change: impl Fn(&Path)) -> (bool, String) {
+        let dir = scratch("guard");
+        let repo = dir.join("repo");
+        let write = |path: &str, text: &str| {
+            let path = repo.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("tools/screen-recorder/scripts/steer.txt", "#: args --model haiku\n#: seconds 30\nsend one\n");
+        write("tools/screen-recorder/expect/steer.expect", "[one]\nkind = idle\n");
+        write("tools/screen-recorder/scripts/other.txt", "send two\n");
+        write("bins/app.rs", "fn main() {}\n");
+        let commit = || {
+            git(&repo, &["add", "-A"]);
+            git(
+                &repo,
+                &["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "x", "--allow-empty"],
+            );
+            git(&repo, &["rev-parse", "HEAD"]).trim().to_owned()
+        };
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "core.autocrlf", "false"]);
+        let base = commit();
+        change(&repo);
+        let head = commit();
+        std::fs::write(dir.join("failed.txt"), "steer\n").unwrap();
+        let guard = Path::new(env!("CARGO_MANIFEST_DIR")).join("../compat-autofix/guard.sh");
+        let out = Command::new(git_bash())
+            .arg(guard)
+            .args(["../failed.txt", &base, &head])
+            .current_dir(&repo)
+            .output()
+            .expect("bash runs the guard");
+        let _ = std::fs::remove_dir_all(&dir);
+        let said = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+        (out.status.success(), said)
+    }
+
+    #[test]
+    fn an_automatic_fix_changes_only_the_tests_that_failed() {
+        let scripts = "tools/screen-recorder/scripts";
+        let put = |path: String, text: &'static str| move |repo: &Path| std::fs::write(repo.join(&path), text).unwrap();
+        let steer = format!("{scripts}/steer.txt");
+        let (ok, said) = guard(|repo| {
+            std::fs::write(repo.join(&steer), "#: args --model haiku\n#: seconds 45\nsend one\nwait 2\n").unwrap();
+            std::fs::write(repo.join("tools/screen-recorder/expect/steer.expect"), "[one]\nkind = working\n").unwrap();
+        });
+        assert!(ok, "{said}");
+        let refused = |change: &dyn Fn(&Path), why: &str| {
+            let (ok, said) = guard(change);
+            assert!(!ok && said.contains(why), "{why}: {said}");
+        };
+        refused(&|_| {}, "changes nothing");
+        refused(&put("bins/app.rs".into(), "fn main() { }\n"), "Not a compatibility script");
+        refused(&put(format!("{scripts}/other.txt"), "send three\n"), "did not fail");
+        refused(&put(format!("{scripts}/more.txt"), "send one\n"), "Only existing test files");
+        refused(&|repo| std::fs::remove_file(repo.join(&steer)).unwrap(), "Only existing test files");
+        // How Claude Code is started stays: changed, added or taken out.
+        for header in ["#: args --model opus\n#: seconds 30\n", "#: seconds 30\n"] {
+            let text = format!("{header}send one\n");
+            refused(&|repo| std::fs::write(repo.join(&steer), &text).unwrap(), "how a script starts Claude Code");
+        }
+        let env = "#: args --model haiku\n#: env A=1\n#: seconds 30\nsend one\n";
+        refused(&put(steer.clone(), env), "how a script starts Claude Code");
+        let long = "#: args --model haiku\n#: seconds 30\n".to_owned() + &"send one\n".repeat(400);
+        refused(&|repo| std::fs::write(repo.join(&steer), &long).unwrap(), "at most 300");
+    }
+
+    /// The model's part has no write access, main's own rules judge the change, and nothing is
+    /// merged without CI, the real check and the review.
+    #[test]
+    fn an_automatic_fix_is_merged_only_after_the_guard_the_checks_and_an_approval() {
+        let text = autofix();
+        let job = |name: &str| {
+            let from = &text[text.find(&format!("\n  {name}:\n")).unwrap_or_else(|| panic!("{name}")) + 1..];
+            let end = from
+                .match_indices("\n  ")
+                .find(|(at, _)| from[at + 3..].starts_with(|c: char| c.is_ascii_lowercase()))
+                .map_or(from.len(), |(at, _)| at);
+            &from[..end]
+        };
+        // Whoever holds the sign-in, or reads the recordings, can write nothing to GitHub.
+        for name in ["propose", "review"] {
+            assert!(!job(name).contains(": write"), "{name}");
+            assert_eq!(job(name).matches("${{ secrets.").count(), 1, "{name}");
+            assert!(job(name).contains("persist-credentials: false"), "{name}");
+        }
+        for name in ["open", "verify", "merge", "report"] {
+            assert!(!job(name).contains("secrets."), "{name}");
+        }
+        assert!(job("propose").contains("if: github.ref == 'refs/heads/main'"));
+        assert!(job("review").contains("Read,Grep,Glob \"$RUNNER_TEMP/answer.json\" --model opus --effort high"));
+        // The rules are copied before anything of the change is in the folder.
+        let open = job("open");
+        let at = |what: &str| open.find(what).unwrap_or_else(|| panic!("{what}"));
+        assert!(at("cp tools/compat-autofix/guard.sh") < at("git apply"));
+        assert!(
+            at("git apply") < at("bash \"$RUNNER_TEMP/guard.sh\"")
+                && at("bash \"$RUNNER_TEMP/guard.sh\"") < at("git push")
+        );
+        assert!(open.contains("if: needs.propose.outputs.kind == 'tests'"));
+        let merge = job("merge");
+        assert!(merge.contains("needs: [propose, open, verify, review]"));
+        assert!(merge.contains("if: needs.review.outputs.verdict == 'approve'"));
+        assert!(merge.contains("ref: ${{ github.sha }}"), "main's guard");
+        assert!(merge.find("guard.sh").unwrap() < merge.find("gh pr merge").unwrap());
+        assert!(merge.contains("--match-head-commit \"$SHA\""));
+        // Only the daily run asks for a fix, so a fix that does not help starts no other.
+        let check = workflow();
+        let fix = &check[check.find("\n  fix:").expect("the fix job")..];
+        assert!(fix.contains("if: github.event_name == 'schedule'") && fix.contains("compat-autofix.yml --ref main"));
     }
 
     #[test]

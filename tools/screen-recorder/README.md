@@ -428,6 +428,33 @@ the window is short, but it is not closed (the scrub cannot wait for processes t
 longer knows about). So the uploaded artifact holds no secret even if Claude Code or a tool
 printed it.
 
+The daily run checks the newest release's code with the scripts and expectations of `main`: they
+are not part of what users run, so a test that a new Claude Code made out of date is put right
+without a release of Switch. A file the release does not have yet is not used. The input `tests`
+tries those of another branch; such a run publishes nothing and is red when a screen does not match.
+
+### Fixed without a person
+
+When the daily run finds screens that do not read as expected, it starts
+`.github/workflows/compat-autofix.yml`, once per version (by hand: "Run workflow" with the number
+of the failed run):
+
+1. Opus reads the recordings, those of the version before and the released readers, and says whether
+   the tests are out of date, Switch needs a fix, or neither is clear. Only in the first case it
+   changes the tests.
+2. `tools/compat-autofix/guard.sh` takes only changes to existing scripts and expectations of the
+   scripts that failed, at most 300 lines, and none to how a script starts Claude Code.
+3. The change becomes a pull request. CI (Windows and Linux) and the changed scripts, recorded again
+   with the real Claude Code, must pass.
+4. A second Opus session, on high effort and without the first one's words, reviews it.
+5. Approved, it is merged and the version is checked whole again. That check alone approves the
+   version for users, and closes its issue.
+
+In every other case nothing is merged, the version stays unapproved and the issue says why. Neither
+session can run commands, reach the web or write to GitHub. Both use `CLAUDE_CODE_OAUTH_TOKEN`, so
+they count against the plan's usage. The repository must let workflows open pull requests: Settings
+> Actions > General > "Allow GitHub Actions to create and approve pull requests".
+
 ### What a run costs
 
 The scripts make about 32 model requests (15 of the 17 scripts talk to the model; a failed script
