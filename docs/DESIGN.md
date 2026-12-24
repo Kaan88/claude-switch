@@ -378,7 +378,7 @@ a figure (`—`, not reported). We interpret the undocumented field as a share o
 not a share of the usage so far; Switch does not substitute a differently named measure.
 
 `%APPDATA%\claude-switch\usage.json` keeps limit labels, slots, percentages, normalized reset times,
-severity, the displayed breakdown and the reading time by account. It is replaced via a separate
+severity, the displayed breakdown, whether paid extra usage is left and the reading time by account. It is replaced via a separate
 temporary file and rename. Old readings still load. A failed write leaves the snapshot unsaved and
 retries after 5, 10, 20 and 40 seconds; a new reading can start another attempt after that.
 The plan name
@@ -2012,7 +2012,7 @@ meanwhile, is tried again by itself (see "How it lands" below). If its transcrip
 all, the notice says why and that tab is watched again, asking with the dialog from then on instead
 of trying by itself. When the tab's account is known to be out of usage (the
 tab stopped on its limit, its usage reads 100% for the session or week, or Claude refused a summary
-for it), nothing is tried on it (`auto_handover/usage.rs`): the dialog opens with the signed-in
+for it; with paid extra usage left, 100% says nothing and only Claude's refusal counts), nothing is tried on it (`auto_handover/usage.rs`): the dialog opens with the signed-in
 account that has the most usage left, and only that one writes. An account known to be out is never
 chosen. With none left the handover waits. When a writer preparing a summary ahead of time
 reports a limit, Switch remembers it for the writer's account. The question waits until the
@@ -2167,7 +2167,8 @@ however much came in, and a turn that runs on is stopped although its note is al
 the writer fails, the last summary goes with all that came in since; without one, and after three
 failures at the hard limit, the same local facts and newest messages go without a summary, under the
 agent's note if there is one. A try that failed before anything was paid for waits as long as one
-that was. A transcript that cannot be read (a record over 48 MB), or any failure left after that at
+that was. A damaged record is left out once another record follows it, and `handover-starts.log` gets a
+`damaged records left out` line. A transcript that cannot be read (its last record is damaged, or one is over 48 MB), or any failure left after that at
 the hard limit, is not tried again: the notice says why, and Switch asks with the dialog. After a restart the
 kept summary, and the note it was made with when the chat is past its point, are read back by the
 polling worker, both only if the transcript still begins as the summary read it (a digest of all of
@@ -4951,11 +4952,13 @@ itself (`records::own_context`), the session's name (`custom-title`), and the re
 whose own message the same transcript holds. Each queued prompt needs a later prompt of its own with the same
 text, so one that was never sent is compared, also when the same words were sent before. A last prompt must be that of the
 prompt right before or after it. Links
-to these records are followed to the nearest compared one. Seven top-level fields that only say which run
-wrote a record are not compared either (`RUN_FIELDS`: `requestSessionId`, `promptId`, `slug`, `forkedFrom`,
+to these records are followed to the nearest compared one. Seven more top-level fields that only say which run
+wrote a record are not compared either (`PER_COPY_FIELDS`: `requestSessionId`, `promptId`, `slug`, `forkedFrom`,
 `turnAttributionKey`, `entrypoint`, `sessionKind`): in the owner's sessions they are what differs between the same
-message, under the same UUID, in a session and its fork. The same names inside a message count, every other field
-counts, and the check of an account copy still compares all seven. Each transcript's whole-file SHA-256 digest
+message, under the same UUID, in a session and its fork. The same names inside a message count, and so does every
+other field. Undo of an account copy and the check that a copy is whole, before its original is deleted, use the same
+list but compare UUIDs and links as they are. The second also uses the same rule for queued and last prompts, and
+still needs the session's name and the context records in the copy. Each transcript's whole-file SHA-256 digest
 is recorded during the scan.
 
 Three kinds are listed, each under its own heading:
