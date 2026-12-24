@@ -104,17 +104,23 @@ goes before you type it. Some entries carry headers oi-kit's makers agreed with 
   most), else oi-kit's. **Models by name** adds any other, and they stay when the list is read again.
   **Read models** refreshes discovered context windows, including the windows of Azure and Databricks
   deployment aliases and exact OpenRouter variants. Switch checks models added by name first and
-  keeps a previously read window if it gets only a fallback. A window you type takes precedence. Clear it to use the
-  larger of the typed size and the catalogue size while Switch checks the endpoint in the background.
-  For an effort suffix such as `-high`, Switch looks up the full name first. If the catalogue has no size
-  for it, Switch uses the base model’s saved size at this endpoint, then its catalogue size if necessary.
-  A live size wins, even if smaller. Automatic reads keep the entire saved list on a catalogue fallback
-  or an empty reply. When a model returns in a refresh or through **Models by name**, its last saved
-  size takes precedence over a catalogue estimate. After changing
-  the address for a key from a variable, use **Read models** or **Test** to verify it before automatic
-  checks can resume. Settings shows the size in use. Chats and their subagents keep known sizes across
-  restarts and edits to **Models by name**. Accounts sharing an address can list different models. A different address or model has its own size. A model with no known window still
-  shows a warning. Older saved limits with no source recorded are treated as manual limits.
+  keeps a previously read window if it gets only a fallback.
+- **Context windows.** Settings shows the size in use. A size you type takes precedence. Switch
+  remembers the last size the endpoint reported for that exact name even while you have an override.
+  Clearing the field restores that report and checks the endpoint again in the background. A new
+  report can be smaller. Editing a different size does not cancel the check.
+  Without a report, Switch uses the larger of the cleared size and the catalogue size. If the catalogue
+  has no size for an effort name such as `claude-opus-5-5-high`, Switch looks up its base model at
+  this endpoint each time. An override on the base therefore lasts only until you clear it.
+  A lower limit learned from a refusal still caps the result until you reset or override it.
+  A model with no known size still shows a warning.
+- **Model list changes.** Chats and subagents use the same rules after restart or after a model
+  disappears and returns through **Read models** or **Models by name**. Accounts sharing an
+  address can list different models. Changing the address starts a separate history. Automatic
+  reads keep the saved list on a fallback or empty reply. After changing the address for a key from
+  a variable, use **Read models** or **Test** to verify it before automatic checks can resume.
+  Switch preserves older settings with no source flag as manual sizes. Older automatic sizes have
+  no record of how they were obtained, so Switch keeps them as the last report until updated.
 - **Ollama** runs a model with a window of its own choosing, often a small one. Type a context window
   for the model, and Switch asks Ollama for that.
 - **Effort** levels are offered for the models that take them. oi-kit has one level above high, so
