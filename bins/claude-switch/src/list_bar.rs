@@ -98,6 +98,53 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_switch_lets_go_of_the_lists_scrollbar_and_splitter() {
+        use mdshared_ui::splitter::Axis;
+        let mut st = app();
+        let tab = crate::tabs::NewTab { label: "t".into(), color: [0; 3], account: None, session: None };
+        let id = st.tabs.open_background(tab, crate::term::Term::empty((10, 3)));
+        let (track, thumb) = st.list_scroll_track.unwrap();
+        assert!(st.list_bar_press(track.cx(), thumb.cy(), Instant::now()));
+        let area = Rect::new(0.0, 40.0, 1200.0, 600.0);
+        let grip = st.splitter.rects(area, Axis::Horizontal).1;
+        assert!(st.splitter.press(area, Axis::Horizontal, grip.cx(), grip.cy()));
+        st.show_tab(id);
+        assert!(st.list_bar.held().is_none(), "the scrollbar");
+        assert!(!st.splitter.dragging(), "the splitter");
+    }
+
+    /// A button of Sessions or Workers held over Ctrl+Tab there and back does nothing when it is let
+    /// go. One of the window, as the tab strip's, still does.
+    #[test]
+    fn a_tab_switch_lets_go_of_the_buttons_of_sessions_and_workers() {
+        use crate::state::Target;
+        use mdshared_ui::host::{Button, Event};
+        for (from, target, kept) in [
+            (crate::tabs::SESSIONS, Target::OpenCopy, false),
+            (crate::tabs::WORKERS, Target::WorkerCancel, false),
+            (crate::tabs::SESSIONS, Target::MenuButton, true),
+        ] {
+            let mut st = app();
+            let tab = crate::tabs::NewTab { label: "t".into(), color: [0; 3], account: None, session: None };
+            let id = st.tabs.open_background(tab, crate::term::Term::empty((10, 3)));
+            st.show_tab(from);
+            st.list_scroll_track = None;
+            let (x, y) = (900.0, 300.0);
+            st.hits.push((Rect::new(x - 20.0, y - 10.0, 40.0, 20.0), target));
+            let size = (1200.0, 700.0);
+            st.offscreen_mouse(size, Event::Press { x, y, button: Button::Left, clicks: 1 });
+            assert_eq!(st.pressed, Some(target));
+            st.show_tab(id);
+            st.show_tab(from);
+            assert_eq!(st.pressed, kept.then_some(target));
+            if !kept {
+                // An action would come back from this as one to run, which it refuses.
+                st.offscreen_mouse(size, Event::Release { x, y, button: Button::Left });
+            }
+        }
+    }
+
+    #[test]
     fn the_bar_widens_while_the_pointer_is_over_it_not_only_while_pressed() {
         let mut st = app();
         let (track, thumb) = st.list_scroll_track.unwrap();

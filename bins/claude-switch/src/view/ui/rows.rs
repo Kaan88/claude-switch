@@ -1234,7 +1234,7 @@ impl Rows<'_> {
                 } else {
                     ("API error", Tone::Warning)
                 };
-                let stamp = local_hms(item.timestamp.as_deref());
+                let stamp = item.timestamp.as_deref().and_then(crate::local_clock::time_of_day).unwrap_or_default();
                 self.card(Id::Message(id), title, &stamp, text, tone, files)
             }
             ItemKind::Notice { kind, text } => self.notice(id, *kind, text, line, files),
@@ -1533,20 +1533,6 @@ impl TurnFiles {
     }
 }
 
-/// Formats an ISO-8601 UTC timestamp as local `HH:MM:SS` for notice/error cards.
-fn local_hms(timestamp: Option<&str>) -> String {
-    local_hms_with(timestamp, crate::local_clock::at)
-}
-
-fn local_hms_with(timestamp: Option<&str>, clock: impl Fn(i64) -> mdshared_app::fmt::Civil) -> String {
-    let Some(s) = timestamp else { return String::new() };
-    if let Some(ms) = timestamp_ms(s) {
-        let c = clock(ms.div_euclid(1000));
-        return format!("{:02}:{:02}:{:02}", c.hour, c.minute, c.second);
-    }
-    s.get(11..19).unwrap_or("").to_owned()
-}
-
 #[cfg(test)]
 mod tests;
 
@@ -1554,13 +1540,12 @@ mod tests;
 #[test]
 fn error_card_time_is_formatted_in_local_time_not_utc() {
     // 2026-06-15T10:15:30.000Z in UTC+3 (180 min) is 13:15:30 local, NOT the raw UTC slice 10:15:30.
-    let utc = Some("2026-06-15T10:15:30.000Z");
-    let formatted = local_hms_with(utc, |secs| mdshared_app::fmt::Civil::from_unix(secs, 180));
-    assert_eq!(formatted, "13:15:30");
+    let clock = |stamp, offset| {
+        crate::local_clock::time_of_day_by(stamp, |secs| mdshared_app::fmt::Civil::from_unix(secs, offset)).unwrap()
+    };
+    assert_eq!(clock("2026-06-15T10:15:30.000Z", 180), "13:15:30");
     // In UTC-5 (-300 min), 2026-06-15T02:05:09.000Z wraps to 21:05:09 the previous local day.
-    let wrapped =
-        local_hms_with(Some("2026-06-15T02:05:09.000Z"), |secs| mdshared_app::fmt::Civil::from_unix(secs, -300));
-    assert_eq!(wrapped, "21:05:09");
+    assert_eq!(clock("2026-06-15T02:05:09.000Z", -300), "21:05:09");
     // Real card builder uses local_clock::at rather than the raw UTC slice.
     let item = Item {
         kind: ItemKind::Notice { kind: NoticeKind::ApiError, text: "503".into() },

@@ -63,6 +63,12 @@ pub(super) fn load(file: &Path) -> io::Result<(String, super::pictures::Files)> 
     let text = expand(file, raw(file)?)?;
     validate(&text)?;
     let pictures = super::pictures::restore(file, &text)?;
+    // Another window's save removes the pictures of the one it replaces: read that one instead.
+    if super::pictures::missing(&text, &pictures)
+        && raw(file).and_then(|head| expand(file, head)).map_err(io::Error::other)? != text
+    {
+        return Err(io::Error::other("Saved tabs changed during the read"));
+    }
     Ok((text, pictures))
 }
 

@@ -245,7 +245,7 @@ impl AppState {
         self.grouping.projects.get(&folder_key(&self.sessions.get(i)?.cwd))
     }
 
-    pub(crate) fn project_heading_summary(&self, group: &ViewGroup, now: u64, offset: i32) -> Option<String> {
+    pub(crate) fn project_heading_summary(&self, group: &ViewGroup, now: u64) -> Option<String> {
         let counts = self.grouping.project_summary.get(&group.key)?;
         let i = *group.rows.first()?;
         let newest = if let Some(s) = self.sessions.get(i) {
@@ -253,7 +253,7 @@ impl AppState {
         } else {
             self.oc_history.rows.get(i - self.sessions.len())?.0.updated
         };
-        Some(format!("{} · {counts}", crate::list::ago_at(now, newest, offset)))
+        Some(format!("{} · {counts}", crate::list::ago(now, newest)))
     }
 
     fn cluster_rows(&mut self, rows: Vec<usize>, offset: i32) -> Vec<usize> {

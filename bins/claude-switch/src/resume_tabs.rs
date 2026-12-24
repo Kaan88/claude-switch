@@ -2054,6 +2054,7 @@ impl AppState {
             return;
         }
         let file = path(&self.source);
+        let mut picture_missing = false;
         if self.win_file.restore_tabs == RestoreTabs::Never && !self.restore.after_update {
             // Only failed update-forced reopens are offered for manual recovery in this mode.
             if let Some(text) = self.restore.baseline.as_deref() {
@@ -2110,6 +2111,7 @@ impl AppState {
         {
             // Without the rows that were offered and ignored often enough, and at most so many.
             let answered = std::mem::take(&mut self.restore.answered_unread);
+            picture_missing |= pictures::missing(text, &self.restore.pictures);
             let rows = decode_with(text, &self.restore.pictures)
                 .into_iter()
                 .filter(|r| !answered.contains(&r.answer_key()))
@@ -2127,9 +2129,17 @@ impl AppState {
                 left.remove();
                 continue;
             }
+            picture_missing |= pictures::missing(&text, &pictures);
             self.restore.pending =
                 autosave::union(std::mem::take(&mut self.restore.pending).into(), decode_with(&text, &pictures)).into();
             self.autosave.adopt(left);
+        }
+        if picture_missing {
+            self.warn(
+                "A saved picture is missing",
+                "Its file is gone or damaged. The tabs and their text are kept; add the picture again before you send."
+                    .into(),
+            );
         }
         let pending = std::mem::take(&mut self.restore.pending);
         let pending = self.restore.without_paused(pending.into());

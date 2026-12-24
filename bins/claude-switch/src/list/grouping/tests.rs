@@ -35,7 +35,7 @@ fn project_rows_and_heading_use_current_time_and_the_newest_row_even_with_scramb
     assert!(times.len() > 3 && times.windows(2).all(|w| w[0] >= w[1]));
     for minutes in [3, 8] {
         let now = times[0] + minutes * 60_000;
-        assert!(st.project_heading_summary(group, now, 0).unwrap().starts_with(&format!("{minutes} min ago")));
+        assert!(st.project_heading_summary(group, now).unwrap().starts_with(&format!("{minutes} min ago")));
     }
 }
 

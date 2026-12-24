@@ -2818,6 +2818,12 @@ impl Chat {
                         Some("Check the conversation and take back the command before running it again.".to_owned());
                     return;
                 }
+                if self.outbox.entries.iter().any(|e| e.id == id && e.text.unavailable) {
+                    let why = crate::opencode_chat::types::PICTURE_GONE;
+                    self.notice = Some(why.to_owned());
+                    self.send_now_warning = Some((why, vec![id]));
+                    return;
+                }
                 if let Some(reason) = self.sending_blocked_reason() {
                     self.notice = Some(reason);
                     return;
@@ -3708,7 +3714,11 @@ impl Chat {
             next_prompt: None,
             native_switch_waiting: false,
             native_sends_waiting: Vec::new(),
+            native_sends_redo: Vec::new(),
+            native_line: Vec::new(),
             native_handover_waiting: false,
+            native_handover_writing: false,
+            native_writing: false,
             native_model_unlisted: false,
             native_models_note: None,
             native_busy: None,

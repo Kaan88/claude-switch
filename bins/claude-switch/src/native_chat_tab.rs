@@ -111,7 +111,10 @@ pub(crate) struct Live {
     offered: bool,
     /// The handover summary being written, and the session's version it is written from.
     handover: Option<SummaryJob>,
-    /// True when a requested handover is waiting for active subagents to finish.
+    /// Ends the running request of that summary; dropping the job alone only stops the next one.
+    handover_cancel: Option<claude_switch_agent::CancellationToken>,
+    /// True when a requested handover is waiting: for the turn, for active subagents, or for
+    /// messages sent before it.
     handover_waiting: bool,
     /// The compaction summary being written (M5 L1), and the session's version it is written from.
     compaction: Option<SummaryJob>,
@@ -175,6 +178,7 @@ impl Live {
             rules: session.rules().clone(),
             offered: false,
             handover: None,
+            handover_cancel: None,
             handover_waiting: false,
             compaction: None,
             compaction_point: None,
@@ -203,6 +207,7 @@ impl Live {
             rules,
             offered: false,
             handover: None,
+            handover_cancel: None,
             handover_waiting: false,
             compaction: None,
             compaction_point: None,
@@ -219,6 +224,13 @@ impl Live {
 
     pub(crate) fn writing(&self) -> bool {
         self.writing_summary() || self.handover_waiting
+    }
+
+    /// Tells the port what is being written or waits, which it shows and holds automatic work for.
+    fn publish(&self) {
+        self.meter.writing.store(self.writing_summary(), Ordering::Release);
+        self.meter.handover_writing.store(self.handover.is_some(), Ordering::Release);
+        self.meter.handover_waiting.store(self.handover_waiting, Ordering::Release);
     }
 
     fn compaction_failed(&mut self, point: CompactionPoint, now: Instant, refused: bool) {
@@ -1228,6 +1240,7 @@ impl AppState {
                 rules: _,            // dropped: new Live builds fresh SharedRules from Settings
                 offered: _,          // dropped: handover point re-evaluated for the new model/session
                 handover,            // waited for on switches/handovers; dropped on Clear
+                handover_cancel: _,  // the closed session ends the request on Clear
                 handover_waiting,    // waited for on switches/handovers; dropped on Clear
                 compaction,          // waited for on switches/handovers; dropped on Clear
                 compaction_point: _, // waited for: only Some while compaction is writing
@@ -1272,10 +1285,17 @@ impl AppState {
         }
         let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;
         if keep_ui_state {
+            let had_draft = tab.opencode_chat.as_ref().is_some_and(|old| old.draft().is_some());
             let mut ui_state = tab.opencode_chat.as_mut().and_then(|old| old.take_ui_state());
             let anchor = ui_state.as_mut().and_then(|u| u.anchor.take()).or_else(|| tab.chat_anchor.take());
             if let Some(ui_state) = ui_state {
+                // The box is kept as it was. One that was empty has nothing to do with the draft the
+                // new pane took from the outgoing list: that goes back to the list.
+                let from_list = pane.draft().filter(|_| !had_draft);
                 pane.restore_ui_state(ui_state, true);
+                if let Some(draft) = from_list {
+                    pane.hold_native_messages(vec![crate::opencode_chat::types::Unsent::draft(draft.prompt)]);
+                }
             }
             tab.chat_anchor = anchor;
             pane.restore_anchor(&mut tab.chat_anchor);
@@ -1388,22 +1408,40 @@ impl AppState {
         self.opencode_chat_wake()();
     }
 
-    /// Cancels a requested handover that is waiting for active subagents to finish.
+    /// Cancels a requested handover that waits or is being written.
     pub(crate) fn cancel_native_handover(&mut self, id: u64) {
         if let Some(live) = self.native_lives.get_mut(&id) {
             live.handover_waiting = false;
-            live.meter.handover_waiting.store(false, Ordering::Release);
-            // Dropping the Job cancels its worker token and prevents take_written_native_handovers
-            // from opening a new session after the user cancelled.
+            // Dropping the Job prevents take_written_native_handovers from opening a new session
+            // after the user cancelled; the token ends the request that runs.
             let _ = live.handover.take();
+            if let Some(request) = live.handover_cancel.take() {
+                request.cancel();
+            }
             live.handover_changed = None;
-            live.meter.writing.store(live.writing_summary(), Ordering::Release);
+            live.publish();
         }
         if let Some(session) = self.native_session(id) {
             session.handing_over(false);
         }
         self.switch_native_models();
         self.opencode_chat_wake()();
+    }
+
+    /// The user's Stop ends a handover that waits or is being written: it would open the new session
+    /// and send its first message by itself.
+    fn end_stopped_handovers(&mut self) {
+        let mut stopped = Vec::new();
+        for (id, live) in &self.native_lives {
+            if live.meter.stop_asked.swap(false, Ordering::AcqRel) && (live.handover_waiting || live.handover.is_some())
+            {
+                stopped.push(*id);
+            }
+        }
+        for id in stopped {
+            self.cancel_native_handover(id);
+            self.toast("The handover was cancelled by Stop.".into(), Instant::now());
+        }
     }
 
     /// Settings' MCP list starts as a copy of OpenCode's local servers, once (E5); after that
@@ -1933,6 +1971,11 @@ impl AppState {
         Err("Send at least one turn before handing over this native session.".into())
     }
 
+    /// Why no handover of native tab `id` may begin now ([`crate::native_chat::Meter::handover_refused`]).
+    pub(crate) fn native_handover_refused(&self, id: u64) -> Option<&'static str> {
+        self.native_lives.get(&id)?.meter.handover_refused()
+    }
+
     /// Verifies that the handover source (Claude tab or native session) is still valid and
     /// ready before sending text to any summary writer (B12).
     pub(crate) fn verify_handover_source(
@@ -1950,6 +1993,9 @@ impl AppState {
                 };
                 if native.session != id {
                     return Err("The tab's session changed. Nothing was sent.".into());
+                }
+                if let Some(why) = self.native_handover_refused(tid) {
+                    return Err(why.into());
                 }
                 if let Some(live) = self.native_lives.get(&tid)
                     && let Some(session) = live.meter.session()
@@ -3413,7 +3459,7 @@ impl AppState {
         let tab_alive = self.tabs.get(tab_id).is_some();
         // B3: take the live placeholder composer's current state (including newly typed text,
         // attachments, picture error notice, or an intentional clear) ONCE before handling ANY outcome.
-        let (draft, unsent, opening_notice) = self.capture_opening_work(tab_id, draft, unsent, opening_notice);
+        let (draft, mut unsent, opening_notice) = self.capture_opening_work(tab_id, draft, unsent, opening_notice);
         if let Some(entry) = restore_entry.as_mut() {
             entry.set_native_work(draft.clone(), unsent.clone());
         }
@@ -3531,6 +3577,10 @@ impl AppState {
                         || resolved.stamp.is_some()
                         || session.version() > 0;
                 let keep_composer = draft.is_none() && !unsent.iter().any(|u| u.is_draft());
+                // As a tab opened at once does (`native_pane_full_mode`): a draft fills an empty box.
+                let draft = draft
+                    .filter(DraftText::has_content)
+                    .or_else(|| crate::opencode_chat::types::Unsent::take_draft(&mut unsent));
                 let live = Live::from_session(&session, meter.clone(), Some(endpoint.clone()), saved_key, None);
                 let port = crate::native_chat::NativePort::new(session, model, window, meter.clone(), wake.clone())
                     .with_unsent(unsent)
@@ -4529,7 +4579,7 @@ impl AppState {
             if session.shells().iter().any(|s| s.ended.is_none()) {
                 return true;
             }
-            if session.children().iter().any(|c| c.ended_ms.is_none()) {
+            if session.has_active_children() {
                 return true;
             }
         }
@@ -4807,7 +4857,12 @@ impl AppState {
     /// handover writer in Settings, as Claude tabs' handovers: the chosen OpenCode model, then
     /// Claude (Haiku) on the current account. When neither writes it (no Claude account in Switch,
     /// no Claude Code), the tab's own model does; its endpoint already has the conversation.
-    fn native_summary_job(&self, id: u64, in_place: bool, automatic: bool) -> Result<Option<SummaryJob>, String> {
+    fn native_summary_job(
+        &self,
+        id: u64,
+        in_place: bool,
+        automatic: bool,
+    ) -> Result<Option<(SummaryJob, claude_switch_agent::CancellationToken)>, String> {
         let _tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let crate::source::Source::Real(roots) = &self.source else {
             return Err("The demo writes no summary.".into());
@@ -4825,15 +4880,15 @@ impl AppState {
         }
         let writer = Self::native_writer(roots, automatic, live.meter.clone());
         let variable = self.bound_endpoint(live)?.key_env.clone();
-        // Automatic summaries cancel on both Stop and Session::close; manual requested handovers
-        // survive Stop (`stop_blocks_automatic_summaries_and_a_requested_handover_goes_on`) and
-        // cancel on close. A message ends every compaction in place: it could not land after it.
+        // Automatic summaries cancel on both Stop and Session::close. A requested handover ends with
+        // the user's Stop too, through `end_stopped_handovers`, which cancels its token. A message
+        // ends every compaction in place: it could not land after it.
         let signal = match (automatic, in_place) {
             (true, _) => owner.idle_summary_cancel(),
             (false, true) => owner.asked_summary_cancel(),
             (false, false) => owner.handover_cancel(),
         };
-        let guard = signal.clone();
+        let (guard, request) = (signal.clone(), signal.clone());
         // Policy checks this immediately before each request, including retries.
         let writer = writer.while_current(move || !guard.is_cancelled());
         let job = Job::start(self.wake_fn(), move |cancel, _| {
@@ -4879,13 +4934,14 @@ impl AppState {
             }
         })
         .map_err(|e| e.to_string())?;
-        Ok(Some((job, basis)))
+        Ok(Some(((job, basis), request)))
     }
 
     /// Writes the handover of native tab `id` with the handover writer in Settings, off the window
     /// thread; it continues in the same tab once written ([`Self::take_native_handovers`]).
     /// If the session is not yet at rest (parent running, permission ask open, or subagent active),
-    /// queues `handover_waiting` until `session_at_rest()` really succeeds or the user cancels.
+    /// or a message sent before still waits to go in, queues `handover_waiting` until neither is so
+    /// or the user cancels.
     pub(crate) fn start_native_handover(&mut self, id: u64) {
         if self.native_lives.get(&id).is_some_and(Live::writing) {
             return;
@@ -4905,16 +4961,30 @@ impl AppState {
             self.toast("Nothing to hand over yet.".into(), Instant::now());
             return;
         }
+        if let Some(why) = self.native_handover_refused(id) {
+            self.toast(why.into(), Instant::now());
+            return;
+        }
+        // Asked for after an earlier Stop.
+        if let Some(live) = self.native_lives.get(&id) {
+            live.meter.stop_asked.store(false, Ordering::Release);
+        }
         let not_at_rest = !self.native_lives.get(&id).is_some_and(|l| l.meter.session_at_rest());
-        if not_at_rest && let Some(s) = self.native_session(id) {
-            s.handing_over(true);
+        let sends_wait = self.native_lives.get(&id).is_some_and(|l| l.meter.sends_wait.load(Ordering::Acquire));
+        if (not_at_rest || sends_wait)
+            && let Some(s) = self.native_session(id)
+        {
+            // The port holds the session once the messages have gone: a goal they wait for starts first.
+            s.handing_over(!sends_wait);
             let has_children = s.has_active_children();
             let Some(live) = self.native_lives.get_mut(&id) else {
                 return;
             };
             live.handover_waiting = true;
             live.meter.handover_waiting.store(true, Ordering::Release);
-            let msg = if has_children {
+            let msg = if sends_wait {
+                crate::native_chat::HANDOVER_WAITS_FOR_SENDS
+            } else if has_children {
                 crate::native_chat::HANDOVER_WAITS_FOR_CHILDREN
             } else {
                 crate::native_chat::HANDOVER_WAITS_FOR_TURN
@@ -4933,7 +5003,16 @@ impl AppState {
         if self.native_lives.get(&id).is_some_and(|l| l.meter.is_selection_invalid()) {
             return;
         }
-        if !self.native_lives.get(&id).is_some_and(|l| l.meter.session_at_rest()) {
+        if let Some(why) = self.native_handover_refused(id) {
+            self.cancel_native_handover(id);
+            self.toast(why.into(), Instant::now());
+            return;
+        }
+        if !self
+            .native_lives
+            .get(&id)
+            .is_some_and(|l| l.meter.session_at_rest() && !l.meter.sends_wait.load(Ordering::Acquire))
+        {
             return;
         }
         if self.native_session(id).is_some_and(|s| s.staged().is_some()) {
@@ -4952,7 +5031,7 @@ impl AppState {
                     s.handing_over(false);
                 }
             }
-            Ok(Some(summary)) => {
+            Ok(Some((summary, request))) => {
                 if let Some(s) = self.native_session(id) {
                     s.handing_over(true);
                 }
@@ -4960,11 +5039,12 @@ impl AppState {
                     return;
                 };
                 live.handover_waiting = false;
-                live.meter.handover_waiting.store(false, Ordering::Release);
                 live.handover_changed = Some(Arc::default());
                 live.handover = Some(summary);
-                live.meter.writing.store(true, Ordering::Release);
+                live.handover_cancel = Some(request);
+                live.publish();
                 self.toast("Writing the handover…".into(), Instant::now());
+                self.opencode_chat_wake()();
             }
             Err(why) => {
                 // If a turn, ask, child, or staged undo raced with our check, keep the requested
@@ -5039,13 +5119,14 @@ impl AppState {
         }
         match self.native_summary_job(id, true, point.is_some()) {
             Ok(None) => {}
-            Ok(Some(summary)) => {
+            Ok(Some((summary, _))) => {
                 let Some(live) = self.native_lives.get_mut(&id) else {
                     return;
                 };
                 live.compaction = Some(summary);
                 live.compaction_point = point;
-                live.meter.writing.store(true, Ordering::Release);
+                live.publish();
+                self.opencode_chat_wake()();
                 if point.is_none() {
                     self.toast("Compacting this conversation…".into(), now);
                 }
@@ -5096,7 +5177,7 @@ impl AppState {
         for id in &compacted {
             let Some(live) = self.native_lives.get_mut(id) else { continue };
             let Some((job, basis)) = live.compaction.take() else { continue };
-            live.meter.writing.store(live.writing_summary(), Ordering::Release);
+            live.publish();
             let result = match job.take() {
                 Some(Ok(text)) => Ok((text, basis)),
                 Some(Err(why)) => Err(format!("The conversation was not compacted: {why}")),
@@ -5127,6 +5208,7 @@ impl AppState {
             }
             self.check_native_points(now);
         }
+        self.end_stopped_handovers();
         let handovers = self.take_written_native_handovers();
         if handovers {
             let now = Instant::now();
@@ -5154,7 +5236,8 @@ impl AppState {
         for id in &done {
             let Some((job, basis)) = self.native_lives.get_mut(id).and_then(|l| {
                 let taken = l.handover.take();
-                l.meter.writing.store(l.writing_summary(), Ordering::Release);
+                l.handover_cancel = None;
+                l.publish();
                 taken
             }) else {
                 continue;
@@ -5167,11 +5250,17 @@ impl AppState {
                 continue;
             }
             // The conversation must be as it was when the summary was started, and at rest: a
-            // message sent meanwhile would be in neither the summary nor the new session.
-            let still_current = self.native_session(*id).is_some_and(|session| {
-                session.prepare_history_read().ok() == Some(basis)
-                    && session.history_file().is_some_and(|history| history.is_current().unwrap_or(false))
-            });
+            // message sent meanwhile would be in neither the summary nor the new session. One that
+            // still waits to go in counts too: it goes in here, by itself, as its row says.
+            let overtakes = self
+                .native_lives
+                .get(id)
+                .is_some_and(|l| l.meter.sends_wait.load(Ordering::Acquire) || l.meter.handover_refused().is_some());
+            let still_current = !overtakes
+                && self.native_session(*id).is_some_and(|session| {
+                    session.prepare_history_read().ok() == Some(basis)
+                        && session.history_file().is_some_and(|history| history.is_current().unwrap_or(false))
+                });
             if !still_current {
                 if let Some(s) = source {
                     s.handing_over(false);
@@ -5180,9 +5269,12 @@ impl AppState {
                     live.offered = false;
                 }
                 self.toast(
-                    "The handover waits: the conversation moved on while it was written.".into(),
+                    "The handover was given up: the conversation moved on while it was written. Ask for it again."
+                        .into(),
                     Instant::now(),
                 );
+                // What the summary held up goes on.
+                self.opencode_chat_wake()();
                 continue;
             }
             match job.take() {
@@ -5411,14 +5503,15 @@ impl AppState {
         self.remember_native_modes();
         self.say_open_mode();
         self.settle_native_handover_sends();
+        self.end_stopped_handovers();
         let mut ready_handovers = Vec::new();
         for (id, live) in &self.native_lives {
-            live.meter.writing.store(live.writing_summary(), Ordering::Release);
-            live.meter.handover_waiting.store(live.handover_waiting, Ordering::Release);
+            live.publish();
             if live.handover_waiting
                 && !live.writing_summary()
                 && !live.meter.is_selection_invalid()
                 && live.meter.session_at_rest()
+                && !live.meter.sends_wait.load(Ordering::Acquire)
                 && !live.meter.session().is_some_and(|s| s.staged().is_some())
             {
                 ready_handovers.push(*id);

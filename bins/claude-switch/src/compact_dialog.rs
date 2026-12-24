@@ -470,6 +470,10 @@ impl AppState {
             self.warn("Handover not started", why);
             return;
         }
+        if !history && let Some(why) = source_tab.and_then(|tab| self.native_handover_refused(tab)) {
+            self.warn("Handover not started", why.into());
+            return;
+        }
         if let Source::Real(roots) = &self.source {
             // A different window may have saved the default since this window opened.
             self.config.compact = claude_switch_core::config::load(roots).compact;

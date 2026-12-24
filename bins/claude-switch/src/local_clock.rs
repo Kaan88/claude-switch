@@ -1,4 +1,5 @@
-//! Local wall time for an instant, including the Windows zone's rules for that date.
+//! Local wall time for an instant, by the rules the system's time zone has for that date
+//! (daylight saving included), on Windows, Linux and macOS.
 use mdshared_app::fmt::Civil;
 
 pub fn at(secs: i64) -> Civil {
@@ -6,7 +7,48 @@ pub fn at(secs: i64) -> Civil {
     if let Some(local) = windows_time(secs, None) {
         return local;
     }
+    #[cfg(unix)]
+    if let Some(local) = unix_time(secs) {
+        return local;
+    }
     Civil::from_unix(secs, claude_switch_core::clock::local_offset_minutes())
+}
+
+/// The day of a clock's reading, "2026-11-24".
+pub fn date(c: Civil) -> String {
+    format!("{:04}-{:02}-{:02}", c.year, c.month, c.day)
+}
+
+/// The local day and minute of an instant, "2026-11-24 14:03".
+pub fn date_time(secs: i64) -> String {
+    let c = at(secs);
+    format!("{} {:02}:{:02}", date(c), c.hour, c.minute)
+}
+
+/// The local time of day of a transcript's timestamp, "14:03:09".
+pub fn time_of_day(timestamp: &str) -> Option<String> {
+    time_of_day_by(timestamp, at)
+}
+
+/// [`time_of_day`] by `clock`, which gives the local time of an instant.
+pub(crate) fn time_of_day_by(timestamp: &str, clock: impl Fn(i64) -> Civil) -> Option<String> {
+    let ms = claude_switch_core::transcript::timestamp_ms(timestamp)?;
+    let Civil { hour, minute, second, .. } = clock(ms.div_euclid(1000));
+    Some(format!("{hour:02}:{minute:02}:{second:02}"))
+}
+
+#[cfg(unix)]
+fn unix_time(secs: i64) -> Option<Civil> {
+    let out = claude_switch_core::clock::unix_local(secs)?;
+    Some(Civil {
+        year: i64::from(out.tm_year) + 1900,
+        month: (out.tm_mon + 1) as u8,
+        day: out.tm_mday as u8,
+        hour: out.tm_hour as u8,
+        minute: out.tm_min as u8,
+        second: out.tm_sec as u8,
+        weekday: ((out.tm_wday + 6) % 7) as u8,
+    })
 }
 
 #[cfg(windows)]
@@ -66,4 +108,46 @@ fn a_messages_own_instant_selects_the_windows_daylight_saving_offset() {
     assert_eq!(clock("2026-03-08T07:00:00Z"), (3, 0));
     assert_eq!(clock("2026-11-01T05:30:00Z"), (1, 30));
     assert_eq!(clock("2026-11-01T06:30:00Z"), (1, 30));
+}
+
+/// The zone is the process's own, so each one is tried in a child process: setting `TZ` here
+/// would change the clock under the tests that run beside this one.
+#[cfg(all(unix, test))]
+#[test]
+fn a_messages_own_instant_is_told_by_the_unix_zones_rules_for_that_date() {
+    const CHILD: &str = "CLAUDE_SWITCH_TEST_LOCAL_CLOCK";
+    if let Ok(cases) = std::env::var(CHILD) {
+        for case in cases.split(';') {
+            let (stamp, want) = case.split_once('=').unwrap();
+            let secs = claude_switch_core::transcript::timestamp_ms(stamp).unwrap() / 1000;
+            let Civil { year, month, day, weekday, .. } = at(secs);
+            let time = time_of_day(stamp).unwrap();
+            assert_eq!(format!("{year:04}-{month:02}-{day:02} {time} {weekday}"), want, "{stamp}");
+            assert_eq!(date_time(secs), want[..16], "{stamp}");
+        }
+        // The zone changes while the program runs. This process runs no other test.
+        unsafe { std::env::set_var("TZ", "XXX-7") };
+        assert_eq!(date_time(0), "1970-01-01 07:00");
+        return;
+    }
+    // The rules are written out, so no zone database is needed. Weekdays count from Monday, 0.
+    for (zone, cases) in [
+        // Central Europe: an hour ahead in winter, two in summer.
+        (
+            "CET-1CEST,M3.5.0,M10.5.0/3",
+            "2026-01-15T23:30:05Z=2026-01-16 00:30:05 4;2026-07-01T22:30:05Z=2026-07-02 00:30:05 3;\
+             2026-03-29T00:59:00Z=2026-03-29 01:59:00 6;2026-03-29T01:00:00Z=2026-03-29 03:00:00 6",
+        ),
+        // Nepal: 5 hours 45 minutes ahead.
+        ("<+0545>-5:45", "2026-12-22T12:05:00Z=2026-12-22 17:50:00 1"),
+    ] {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "local_clock::a_messages_own_instant_is_told_by_the_unix_zones_rules_for_that_date"])
+            .env("TZ", zone)
+            .env(CHILD, cases)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{zone}: {said}");
+    }
 }

@@ -1,5 +1,6 @@
 mod mouse;
 mod native_composer;
+mod native_work;
 mod send_now;
 
 use std::collections::VecDeque;
@@ -29,6 +30,7 @@ struct PortInner {
     updates: VecDeque<Update>,
     commands: Vec<Command>,
     reject_sends: bool,
+    held_back: Vec<String>,
     endpoint: Option<claude_switch_core::config::Endpoint>,
 }
 
@@ -75,6 +77,10 @@ impl Port for FakePort {
 
     fn drain(&self) -> Vec<Update> {
         self.inner.lock().unwrap().updates.drain(..).collect()
+    }
+
+    fn hold_back(&self, id: &str) {
+        self.inner.lock().unwrap().held_back.push(id.into());
     }
 
     fn native_target(&self, _pending: bool) -> Option<crate::opencode_chat::types::SendTarget> {
@@ -339,6 +345,58 @@ fn undo_return_removes_only_its_pictures_and_redo_restores_them() {
     assert_eq!(pane.composer.prompt(), original);
     pane.key(Some(&KeyName::Char('y')), ctrl, None, false, now);
     assert_eq!(pane.composer.prompt(), both);
+}
+
+/// A picture that comes back without a caption is an undo step of its own, between the text before
+/// it and the text typed after it.
+#[test]
+fn undo_takes_back_a_returned_picture_without_a_caption() {
+    use crate::opencode_chat::types::PromptText;
+    let ctrl = Mods { ctrl: true, ..Default::default() };
+    for unavailable in [false, true] {
+        let now = Instant::now();
+        let mut pane = OpenCodePane::new(Box::new(FakePort::new()), PathBuf::from("/repo"), String::new());
+        pane.text("before", now);
+        let before = pane.composer.prompt();
+        let pictures = if unavailable { vec![] } else { vec![sample_picture()] };
+        pane.composer.put_back(&PromptText { pictures: pictures.into(), unavailable, ..Default::default() });
+        let returned = pane.composer.prompt();
+        assert_ne!(returned, before);
+        pane.text(" after", now);
+        let all = pane.composer.prompt();
+        for (key, want) in
+            [('z', &returned), ('z', &before), ('y', &returned), ('y', &all), ('z', &returned), ('z', &before)]
+        {
+            pane.key(Some(&KeyName::Char(key)), ctrl, None, false, now);
+            assert_eq!(&pane.composer.prompt(), want, "{key}, unavailable: {unavailable}");
+        }
+        pane.key(Some(&KeyName::Char('z')), ctrl, None, false, now);
+        assert_eq!(pane.composer.prompt().full, "", "then the text before it");
+    }
+}
+
+#[test]
+fn undo_return_removes_the_chip_of_its_missing_picture_and_redo_restores_it() {
+    use crate::opencode_chat::types::PromptText;
+    for pictures in [vec![], vec![sample_picture()]] {
+        let port = FakePort::new();
+        port.push_status(ready_status());
+        let mut pane = OpenCodePane::new(Box::new(port), PathBuf::from("/repo"), "another draft".into());
+        let now = Instant::now();
+        draw_frame(&mut pane, &dark_pal(), 900., 700., 1., now);
+        let original = pane.composer.prompt();
+        let returned =
+            PromptText { full: "caption".into(), pictures: pictures.into(), unavailable: true, ..Default::default() };
+        pane.composer.put_back(&returned);
+        let both = pane.composer.prompt();
+        assert!(both.unavailable && pane.composer.picture_issue().is_some());
+        let ctrl = Mods { ctrl: true, ..Default::default() };
+        pane.key(Some(&KeyName::Char('z')), ctrl, None, false, now);
+        assert_eq!(pane.composer.prompt(), original);
+        assert_eq!(pane.composer.picture_issue(), None, "the draft can be sent again");
+        pane.key(Some(&KeyName::Char('y')), ctrl, None, false, now);
+        assert_eq!(pane.composer.prompt(), both);
+    }
 }
 
 #[test]
@@ -2614,6 +2672,7 @@ fn only_operations_covered_by_a_save_leave_the_pending_queue() {
         pane.pending_ops.push(StagedOp {
             destination: None,
             checkpoint_gen: None,
+            stopped: false,
             kind: StagedOpKind::Send {
                 record: a.clone(),
                 cleanup: crate::view::opencode::composer::DraftCleanup::FullDraft,
@@ -2623,6 +2682,7 @@ fn only_operations_covered_by_a_save_leave_the_pending_queue() {
         pane.pending_ops.push(StagedOp {
             destination: None,
             checkpoint_gen: None,
+            stopped: false,
             kind: StagedOpKind::TakeBack(b.clone()),
         });
 
@@ -2680,6 +2740,7 @@ fn old_take_back_ack_cannot_retire_a_retry_and_put_back_retires_it_without_statu
         pane.pending_ops.push(StagedOp {
             destination: None,
             checkpoint_gen: Some(generation),
+            stopped: false,
             kind: StagedOpKind::TakeBack(request.clone()),
         });
         assert!(pane.dispatch_staged_ops(generation));

@@ -353,6 +353,61 @@ mod tests {
     }
 
     #[test]
+    fn a_selection_ends_when_sessions_gives_way_to_workers() {
+        use crate::actions::{NEXT_TAB, PREV_TAB};
+        let mut app = crate::state::AppState::new(crate::source::Source::Demo, Some(false), Default::default());
+        app.apply_scan(crate::demo::scan(&app.config));
+        app.select_first();
+        app.start_demo_workers();
+        app.show_tab(crate::tabs::SESSIONS);
+        let pal = mdshared_ui::tokens::Tokens::new(false).palette;
+        let (mut gfx, mut bmp) = (Gfx::new(), Bitmap::new(420, 260));
+        let area = Rect::new(0.0, 0.0, 420.0, 260.0);
+        let diff = super::super::look::Diff::from_ansi(&[pal.accent; 16]);
+        let reader = app.shown_reader().unwrap();
+        read(reader);
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        reader.draw(&mut p, &pal, (area, area), diff, (-1.0, -1.0), Instant::now(), false);
+        let selected = |app: &mut crate::state::AppState| {
+            app.shown_reader().unwrap().ui.selected_text().filter(|text| !text.is_empty())
+        };
+        // A drag along the first line of text there is, the button still down.
+        let (from, to, back) = (60.0, 200.0, 110.0);
+        let y = (10..250)
+            .map(|y| y as f32)
+            .find(|&y| {
+                assert!(app.session_press(area.w, Mods::default(), from, y, 1));
+                app.session_move(to, y);
+                selected(&mut app).is_some()
+            })
+            .expect("text to select");
+        for stepped in [true, false] {
+            assert!(app.session_press(area.w, Mods::default(), from, y, 1));
+            app.session_move(back, y);
+            let held = selected(&mut app);
+            assert!(held.is_some());
+            app.session_move(to, y);
+            assert_ne!(selected(&mut app), held, "the drag follows the pointer");
+            app.session_move(back, y);
+
+            // There and back the same way: the other way back would let go of it too.
+            if stepped {
+                app.command(Instant::now(), NEXT_TAB, None);
+                assert!(app.tabs.workers_shown());
+                app.command(Instant::now(), PREV_TAB, None);
+            } else {
+                app.show_tab(crate::tabs::WORKERS);
+                assert!(app.tabs.workers_shown());
+                app.show_tab(crate::tabs::SESSIONS);
+            }
+            assert!(!app.tabs.workers_shown());
+            app.session_move(to, y);
+            assert_eq!(selected(&mut app), held, "stepped {stepped}: no button is down, the selection is kept");
+            assert!(!app.shown_reader().unwrap().pressed);
+        }
+    }
+
+    #[test]
     fn the_demo_conversation_lives_in_a_temporary_folder_of_its_own() {
         let pastes = std::sync::Arc::new(std::sync::Mutex::new(Default::default()));
         let reader = Reader::demo("x", Path::new("x.jsonl"), "Fix the scan", pastes, || {}).unwrap();

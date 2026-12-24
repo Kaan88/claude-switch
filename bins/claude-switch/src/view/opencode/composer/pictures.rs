@@ -81,6 +81,13 @@ pub(super) struct Chip {
     state: State,
 }
 
+impl Chip {
+    /// Whether it came back with the message or pictures that `group` stands for.
+    pub(super) fn in_group(&self, group: &std::sync::Arc<()>) -> bool {
+        self.returned.as_ref().is_some_and(|g| std::sync::Arc::ptr_eq(g, group))
+    }
+}
+
 enum Classified {
     Picture(Picture, Thumbnail),
     File(PathBuf),

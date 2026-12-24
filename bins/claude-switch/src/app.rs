@@ -36,6 +36,19 @@ pub(crate) enum PressOwner {
     OpenCode(Option<u64>),
     Terminal(Option<u64>),
     Session(Option<u64>),
+    /// Another button of what the tab shows.
+    Content(Option<u64>),
+}
+
+impl PressOwner {
+    /// Whether the press is on what tab `id` shows (`None` for Sessions and Workers).
+    pub(crate) fn in_tab(&self, id: Option<u64>) -> bool {
+        matches!(
+            self,
+            Self::Chat(tab) | Self::OpenCode(tab) | Self::Terminal(tab) | Self::Session(tab) | Self::Content(tab)
+                if *tab == id
+        )
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -887,7 +900,12 @@ impl AppState {
                     self.command(cx.now, action, None);
                 }
             }
-            Some(t) => self.pressed = Some(t),
+            Some(t) => {
+                if t.in_tab_content() {
+                    self.capture(Button::Left, PressOwner::Content(self.tabs.active));
+                }
+                self.pressed = Some(t);
+            }
             None => {}
         }
         MouseAction::Done
@@ -950,6 +968,14 @@ impl AppState {
                     return MouseAction::Activate(t, x);
                 }
             }
+            PressOwner::Content(tab) => {
+                if let Some(t) = self.pressed.take()
+                    && self.tabs.active == tab
+                    && self.hit(x, y) == Some(t)
+                {
+                    return MouseAction::Activate(t, x);
+                }
+            }
             PressOwner::Window => {
                 if self.field_release(x, y, cx.now)
                     || self.folder_scroll_release(x, y)
@@ -984,21 +1010,9 @@ impl AppState {
         self.pressed = None;
         self.field_mouse.cancel();
         self.folder_scroll_cancel();
-        self.list_bar.cancel();
         self.tabs.drag = None;
-        self.chat_end_drag(None);
         self.opencode_chat_press_lost();
-        if self.splitter.release() {
-            self.save_window();
-        }
         self.session_pointer_lost();
-        self.release_divider();
-        if let Some(tab) = self.tabs.shown_mut() {
-            tab.term.stop_pointer();
-            for (_, term) in &mut tab.panes.extra {
-                term.stop_pointer();
-            }
-        }
         if let Some(p) = &mut self.palette {
             p.cancel();
         }

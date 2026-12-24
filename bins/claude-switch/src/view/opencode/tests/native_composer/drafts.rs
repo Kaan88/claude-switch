@@ -271,7 +271,7 @@ mod model {
         pub base: Names,
         pub steps: Vec<Names>,
         pub done: usize,
-        /// Pictures and dropped files, which are no steps.
+        /// Dropped files, which are no steps.
         pub loose: Names,
     }
 
@@ -324,7 +324,9 @@ mod model {
         pub fn come_back(&mut self, text: Names, picture: Option<String>) {
             self.old = None;
             if text.is_empty() {
-                self.draft.loose.extend(picture);
+                // The text did not change: what Redo had, it still has.
+                self.draft.steps.insert(self.draft.done, picture.into_iter().collect());
+                self.draft.done += 1;
             } else {
                 self.step(text.into_iter().chain(picture).collect());
             }
@@ -514,7 +516,8 @@ fn drafts_run(seed: u64, dir: &std::path::Path) {
                     let (pics, text): (Names, Names) = had.into_iter().partition(|n| n.starts_with('p'));
                     assert_eq!(pics.len(), sent.pictures.len());
                     if text.is_empty() {
-                        model.draft.loose.extend(pics);
+                        model.draft.steps.push(pics);
+                        model.draft.done += 1;
                     } else {
                         model.step(text.into_iter().chain(pics).collect());
                     }

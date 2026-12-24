@@ -132,6 +132,9 @@ pub struct Attach {
 
 pub const MAX_PROMPT_BYTES: usize = 1024 * 1024;
 pub const MAX_PASTES: usize = 64;
+/// Why a waiting message whose picture is gone ([`PromptText::unavailable`]) is not sent.
+pub const PICTURE_GONE: &str =
+    "A picture of this message is missing. Take the message back and add the picture again before you send it.";
 
 /// The TUI expands its editor marks before submission. Keep the same single text
 /// field and remember our card boundaries in optional user metadata (UTF-8 bytes).
@@ -435,6 +438,9 @@ impl Unsent {
     }
 }
 
+/// Why a native tab sends no older message again yet.
+pub(crate) const EARLIER_SAVING: &str = "Wait until the message you sent before it has gone.";
+
 /// Slash commands and compaction have no caller-supplied server message ID. A restored
 /// checkpoint can offer their text back for review but cannot safely resend it as a prompt.
 pub(crate) const ACTION_ID_PREFIX: &str = "cs_action_";
@@ -735,8 +741,16 @@ pub struct Status {
     pub(crate) native_switch_waiting: bool,
     /// The held messages that go by themselves once the pending model change is done.
     pub(crate) native_sends_waiting: Vec<String>,
+    /// The held messages that go once a staged undo is redone. Send now makes the undo final instead.
+    pub(crate) native_sends_redo: Vec<String>,
+    /// The other messages that go by themselves, each with what it waits for.
+    pub(crate) native_line: Vec<(String, &'static str)>,
     /// A requested handover is waiting for running subagents to finish.
     pub(crate) native_handover_waiting: bool,
+    /// The summary of a requested handover is being written.
+    pub(crate) native_handover_writing: bool,
+    /// A summary is being written, a handover's or a compaction's.
+    pub(crate) native_writing: bool,
     /// The tab's current model is no longer listed on its endpoint.
     pub(crate) native_model_unlisted: bool,
     /// Small note shown in the model picker when a background refresh failed.
@@ -1039,6 +1053,11 @@ pub trait Port: Send {
     /// Updates a native port's context window limit and percentage when idle.
     fn update_native_context_window(&self, _window: Option<u64>) {}
 
+    /// Why a native tab takes no other model or effort now, for when [`Port::send`] refused one.
+    fn change_refused(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Queues `command` for the chat. Returns `false` if it could not be accepted (queue full or
     /// hub gone).
     #[must_use]
@@ -1058,6 +1077,14 @@ pub trait Port: Send {
     fn drain_with_switch_blocked(&self, _blocked: &dyn Fn() -> bool) -> Vec<Update> {
         self.drain()
     }
+
+    /// The submissions the pane still saves before it sends them. A native tab starts nothing by
+    /// itself before they have gone.
+    fn submitting(&self, _ids: &[String]) {}
+
+    /// The user pressed Take back on the message, which the pane still saves: a native tab does not
+    /// send it by itself meanwhile.
+    fn hold_back(&self, _id: &str) {}
 
     /// Unsent messages held inside the port itself (including restored prompts not yet drained to
     /// the pane during a deferred startup switch).

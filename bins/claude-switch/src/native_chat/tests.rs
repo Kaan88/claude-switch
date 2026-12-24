@@ -173,7 +173,7 @@ fn an_open_reader_holds_its_prompt_then_takes_over_without_reopening() {
     assert_eq!(model.model_requests().len(), 1);
 }
 
-fn answer(text: &str) -> Reply {
+pub(super) fn answer(text: &str) -> Reply {
     fake::anthropic_turn(&[text], &[], Tokens { input: 100, output: 5, ..Tokens::default() })
 }
 
@@ -247,6 +247,57 @@ fn a_taken_back_native_prompt_leaves_the_saved_outbox() {
     crate::opencode_chat_tab::ChatPane::drain(&mut pane, Instant::now());
     assert!(pane.attach().unsent.is_empty());
     assert_eq!(crate::opencode_chat_tab::ChatPane::draft(&pane).unwrap().prompt.full, "Take this back");
+}
+
+#[test]
+fn a_held_message_whose_picture_is_gone_is_not_sent_and_comes_back_whole() {
+    let dir = tempfile_dir("picture-gone");
+    let model = FakeModel::start(vec![answer("Sent.")]);
+    let mut pane = open(&model, &dir);
+    let kept = claude_switch_core::transcript::Picture::inline("image/png", vec![1]);
+    let text = |pictures: Vec<_>| PromptText {
+        full: "Compare these two".into(),
+        pictures: Arc::new(pictures),
+        unavailable: true,
+        ..Default::default()
+    };
+    let unsent = |id: &str, text| Unsent { id: id.into(), text, cancelling: false };
+    let saved = [unsent("some", text(vec![kept])), unsent("all", text(vec![]))];
+    // Never sent, so the notice does not speak of it.
+    let untouched = unsent("untouched", text(vec![]));
+    let adopted = saved.iter().cloned().chain([untouched]).collect();
+    assert!(pane.port.send(Command::Adopt { operation: 1, unsent: adopted }));
+    for Unsent { id, text, .. } in &saved {
+        for command in [Command::SendNow { id: id.clone() }, Command::Resend { operation: 2, id: id.clone() }] {
+            assert!(pane.port.send(command));
+            pane.drain();
+            let row = pane.status.outgoing.iter().find(|o| o.id == *id).expect("kept");
+            assert_eq!(row.state, SendState::Failed(crate::opencode_chat::types::PICTURE_GONE.into()));
+            assert_eq!(row.text, *text);
+            assert_eq!(pane.status.notice.as_deref(), Some(crate::opencode_chat::types::PICTURE_GONE));
+            assert_eq!(pane.status.run, RunState::Idle);
+        }
+    }
+    let notices = [Some(crate::opencode_chat::types::PICTURE_GONE), None];
+    for (Unsent { id, text, .. }, notice) in saved.into_iter().zip(notices) {
+        assert!(pane.port.send(Command::TakeBack { operation: 3, id: id.clone() }));
+        let mut back = None;
+        for update in pane.port.drain() {
+            match update {
+                Update::PutBack { id: from, text } if from == id => back = Some(text),
+                Update::Status(status) => pane.status = *status,
+                _ => {}
+            }
+        }
+        assert_eq!(back, Some(text), "its words, the picture that is left, and the mark");
+        assert_eq!(pane.status.notice.as_deref(), notice, "it goes with the last message it speaks of: {id}");
+    }
+    assert_eq!(pane.status.outgoing.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["untouched"]);
+    assert!(model.requests().is_empty(), "nothing went to the model");
+    // Sent from the box without the mark, it goes.
+    pane.send(4, "again", "Compare these two");
+    pane.until("sent", |p| p.status.run == RunState::Idle && p.status.outgoing.len() == 1);
+    assert_eq!(model.model_requests().len(), 1);
 }
 
 #[test]
@@ -1062,7 +1113,8 @@ fn stop_ends_the_turn_and_a_queued_message_is_held() {
     meter.tokens.store(250_000, std::sync::atomic::Ordering::Relaxed);
     meter.compact.store(true, std::sync::atomic::Ordering::Relaxed);
     pane.send(1, "msg-1", "Take your time");
-    pane.drain();
+    // Stopped before it is in the conversation, the first message would come back too.
+    pane.until("the first message went in", |p| p.status.outgoing.is_empty());
     assert_eq!(pane.status.run, RunState::Running);
     pane.send(2, "msg-2", "And then this");
     pane.drain();
@@ -1627,15 +1679,420 @@ fn a_picture_waits_for_model_support_and_stays_unsent_on_timeout() {
     assert!(!inner.session.is_running());
     inner.picture_wait = Some(mdshared_app::job::Job::start(|| {}, |_, _| {}).unwrap());
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !inner.waiting_for_pictures.is_empty() {
+    while !inner.line.is_empty() {
         assert!(Instant::now() < deadline);
-        inner.finish_picture_wait();
+        inner.advance_line();
         std::thread::yield_now();
     }
     assert_eq!(inner.status.outgoing[0].state, SendState::Failed(PICTURES_UNKNOWN.into()));
     assert_eq!(inner.status.outgoing[0].text.pictures.len(), 1);
     assert!(model.requests().is_empty());
     release.send(()).unwrap();
+}
+
+/// A pane whose message "picture" waits for the model's picture check, until the sender is used.
+fn waiting_for_the_picture_check(model: &FakeModel, dir: &std::path::Path) -> (Pane, mpsc::Sender<()>) {
+    let mut pane = open(model, dir);
+    let (release, blocked) = mpsc::channel();
+    {
+        let mut inner = pane.port.inner.lock().unwrap();
+        let mut models = inner.status.models.clone();
+        models[0].images = Some(true);
+        let wake = inner.wake.clone();
+        inner.model_lookup = Some(
+            ModelLookup::start(
+                move || wake(),
+                move |_, _| {
+                    let _ = blocked.recv();
+                    models
+                },
+            )
+            .unwrap(),
+        );
+        // The check has its own time limit. It must not end the wait before the test does.
+        inner.picture_wait =
+            Some(mdshared_app::job::Job::start(|| {}, |_, _| std::thread::sleep(Duration::from_secs(60))).unwrap());
+    }
+    let text = PromptText {
+        full: "Look at this".into(),
+        pictures: Arc::new(vec![claude_switch_core::transcript::Picture::inline("image/png", vec![1])]),
+        ..Default::default()
+    };
+    assert!(pane.port.send(Command::Send { operation: 1, id: "picture".into(), text }));
+    pane.drain();
+    assert_eq!(pane.status.outgoing[0].state, SendState::Held);
+    (pane, release)
+}
+
+pub(super) fn with_picture(text: &str) -> PromptText {
+    PromptText {
+        full: text.into(),
+        pictures: Arc::new(vec![claude_switch_core::transcript::Picture::inline("image/png", vec![1])]),
+        ..Default::default()
+    }
+}
+
+/// The model's picture support is looked up from now on, until the answer is sent.
+pub(super) fn blocked_lookup(port: &NativePort) -> mpsc::Sender<bool> {
+    let (answer, blocked) = mpsc::channel();
+    let mut inner = port.inner.lock().unwrap();
+    inner.status.models[0].images = None;
+    let mut models = inner.status.models.clone();
+    let wake = inner.wake.clone();
+    let lookup = ModelLookup::start(
+        move || wake(),
+        move |_, _| {
+            models[0].images = blocked.recv().ok();
+            models
+        },
+    );
+    inner.model_lookup = Some(lookup.unwrap());
+    answer
+}
+
+/// A pane whose turn "First" runs until the sender is used or dropped.
+fn with_a_running_turn(name: &str) -> (FakeModel, Pane, mpsc::Sender<()>) {
+    let (finish, gate) = mpsc::channel();
+    let mut replies = vec![Reply::Gate(gate, Box::new(answer("First done.")))];
+    replies.extend((0..6).map(|_| answer("Done.")));
+    let model = FakeModel::start(replies);
+    let mut pane = open(&model, &tempfile_dir(name));
+    pane.send(1, "first", "First");
+    pane.until("the turn runs", |_| model.model_requests().len() == 1);
+    (model, pane, finish)
+}
+
+/// Long enough for anything that would still send by itself.
+fn settle(pane: &mut Pane) {
+    for _ in 0..15 {
+        pane.drain();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn held(pane: &Pane) -> Vec<&str> {
+    pane.status.outgoing.iter().filter(|o| o.state == SendState::Held).map(|o| o.id.as_str()).collect()
+}
+
+#[test]
+fn nothing_goes_after_stop_whatever_the_picture_check_says_later() {
+    let (model, mut pane, _finish) = with_a_running_turn("stop-picture");
+    let lookup = blocked_lookup(&pane.port);
+    assert!(pane.port.send(Command::Send { operation: 2, id: "picture".into(), text: with_picture("Look") }));
+    pane.send(3, "later", "Then this");
+    pane.drain();
+    let line = |why: [&'static str; 2]| vec![("picture".to_owned(), why[0]), ("later".to_owned(), why[1])];
+    assert_eq!(pane.status.native_line, line([AFTER_CHECK, AFTER_EARLIER]), "each row says that it goes by itself");
+    assert!(pane.port.send(Command::Stop));
+    lookup.send(true).unwrap();
+    pane.until("stopped", |p| p.status.run == RunState::Idle);
+    settle(&mut pane);
+    assert_eq!(model.model_requests().len(), 1, "nothing goes without a new press");
+    assert_eq!(held(&pane), ["picture", "later"]);
+    assert!(pane.status.native_line.is_empty());
+    // "First" is in the conversation without an answer, and there is no row that says so.
+    assert_eq!(pane.status.notice.as_deref(), Some(STOPPED_UNANSWERED));
+}
+
+#[test]
+fn stop_and_send_now_sends_its_batch_and_nothing_behind_it() {
+    for answered_first in [false, true] {
+        let (model, mut pane, _finish) = with_a_running_turn("stop-batch");
+        pane.send(2, "queued", "Queued one");
+        let lookup = blocked_lookup(&pane.port);
+        assert!(pane.port.send(Command::Send { operation: 3, id: "picture".into(), text: with_picture("Look") }));
+        pane.send(4, "later", "Then this");
+        pane.drain();
+        if answered_first {
+            lookup.send(true).unwrap();
+        }
+        assert!(pane.port.send(Command::SendNow { id: "queued".into() }));
+        if !answered_first {
+            lookup.send(true).unwrap();
+        }
+        pane.until("the batch sent", |p| p.status.run == RunState::Idle && model.model_requests().len() == 2);
+        settle(&mut pane);
+        let requests = model.model_requests();
+        let last = requests.last().unwrap().json()["messages"].to_string();
+        assert_eq!(requests.len(), 2);
+        assert!(last.contains("Queued one") && !last.contains("Look") && !last.contains("Then this"), "{last}");
+        assert_eq!(held(&pane), ["picture", "later"], "answered first: {answered_first}");
+    }
+}
+
+/// Send now on an older row sends it after what was sent before the press, also in the batch.
+#[test]
+fn stop_and_send_now_keeps_the_order_of_the_presses() {
+    let (_first, first) = mpsc::channel::<()>();
+    let (_second, second) = mpsc::channel::<()>();
+    let mut replies = vec![
+        Reply::Gate(first, Box::new(answer("First done."))),
+        Reply::Gate(second, Box::new(answer("Second done."))),
+    ];
+    replies.extend((0..6).map(|_| answer("Done.")));
+    let model = FakeModel::start(replies);
+    let mut pane = open(&model, &tempfile_dir("batch-order"));
+    pane.send(1, "first", "First");
+    pane.until("the turn runs", |_| model.model_requests().len() == 1);
+    pane.send(2, "older", "The older row");
+    assert!(pane.port.send(Command::Stop));
+    pane.until("stopped", |p| p.status.run == RunState::Idle);
+    let lookup = blocked_lookup(&pane.port);
+    assert!(pane.port.send(Command::Send { operation: 3, id: "picture".into(), text: with_picture("Look") }));
+    pane.send(4, "newer", "The newer row");
+    assert!(pane.port.send(Command::SendNow { id: "older".into() }));
+    lookup.send(true).unwrap();
+    pane.until("the picture's turn runs", |_| model.model_requests().len() == 2);
+    assert!(pane.port.send(Command::SendNow { id: "newer".into() }));
+    let last = || model.model_requests().last().map(|r| r.json()["messages"].to_string()).unwrap_or_default();
+    pane.until("both sent", |p| {
+        p.status.outgoing.is_empty() && last().contains("The older row") && last().contains("The newer row")
+    });
+    let last = last();
+    assert!(last.find("The newer row") < last.find("The older row"), "{last}");
+}
+/// Queued messages the turn did not take get a turn each, which the session starts by itself.
+#[test]
+fn stop_is_there_for_the_turn_of_a_queued_message() {
+    let (finish, gate) = mpsc::channel();
+    let (_second, second) = mpsc::channel::<()>();
+    let model = FakeModel::start(vec![
+        Reply::Gate(gate, Box::new(answer("First done."))),
+        Reply::Gate(second, Box::new(answer("Second done."))),
+        answer("Third done."),
+    ]);
+    let mut pane = open(&model, &tempfile_dir("queued-turn"));
+    pane.send(1, "first", "First");
+    pane.until("the turn runs", |_| model.model_requests().len() == 1);
+    pane.send(2, "second", "Second");
+    pane.send(3, "third", "Third");
+    finish.send(()).unwrap();
+    pane.until("the second turn runs", |_| model.model_requests().len() == 2);
+    settle(&mut pane);
+    assert_eq!(pane.status.run, RunState::Running);
+    assert!(pane.port.send(Command::Stop));
+    pane.until("stopped", |p| p.status.run == RunState::Idle);
+    settle(&mut pane);
+    assert_eq!((model.model_requests().len(), held(&pane)), (2, vec!["third"]));
+}
+
+/// A message sent while the stopped turn still ends has its own press: it goes once that is over.
+#[test]
+fn a_message_sent_while_the_turn_stops_goes_after_it() {
+    let (model, mut pane, _finish) = with_a_running_turn("stop-then-send");
+    pane.send(2, "queued", "Queued one");
+    assert!(pane.port.send(Command::SendNow { id: "queued".into() }));
+    pane.send(3, "new", "And a new one");
+    let last = || model.model_requests().last().map(|r| r.json()["messages"].to_string()).unwrap_or_default();
+    pane.until("both sent", |p| {
+        p.status.outgoing.is_empty() && last().contains("Queued one") && last().contains("And a new one")
+    });
+    let last = last();
+    assert!(last.find("Queued one") < last.find("And a new one"), "{last}");
+}
+
+#[test]
+fn a_goal_and_a_message_go_in_the_order_they_were_sent() {
+    let model = FakeModel::start((0..6).map(|_| answer("Done.")).collect());
+    // The message first: the goal waits while the pane still saves it.
+    let mut pane = open(&model, &tempfile_dir("goal-saving"));
+    pane.port.submitting(&["message".into()]);
+    start_goal(&pane, "reviewer", 1);
+    settle(&mut pane);
+    assert!(model.model_requests().is_empty(), "the goal does not overtake a message that is being saved");
+    pane.send(1, "message", "Before the goal");
+    pane.until("the goal follows", |_| model.model_requests().iter().any(|r| r.json().to_string().contains("Verify")));
+    let first = model.model_requests()[0].json()["messages"].to_string();
+    assert!(first.contains("Before the goal") && !first.contains("Verify changes"), "{first}");
+
+    // The goal first: a message sent before it could start does not overtake it.
+    let (model, mut pane, finish) = with_a_running_turn("goal-first");
+    start_goal(&pane, "reviewer", 1);
+    pane.port.submitting(&["message".into()]);
+    pane.send(2, "message", "After the goal");
+    pane.drain();
+    assert_eq!(pane.status.native_line, [("message".to_owned(), AFTER_GOAL)]);
+    finish.send(()).unwrap();
+    let last = || model.model_requests().last().map(|r| r.json()["messages"].to_string()).unwrap_or_default();
+    pane.until("the message sent", |_| last().contains("After the goal"));
+    let last = last();
+    assert!(last.find("Verify changes").is_some_and(|goal| Some(goal) < last.find("After the goal")), "{last}");
+}
+
+/// A turn that fails gives its queued message back. One sent later, which waited for a goal, is held
+/// behind it: it does not go in alone, into the same failure.
+#[test]
+fn a_message_behind_a_goal_is_held_when_the_turn_fails() {
+    let (finish, gate) = mpsc::channel();
+    let refused = claude_switch_agent::fake::error(true, 401, "authentication_error", "invalid key");
+    let model = FakeModel::start(vec![Reply::Gate(gate, Box::new(refused)), answer("Must not be asked.")]);
+    let mut pane = open(&model, &tempfile_dir("failed-line"));
+    pane.send(1, "first", "First");
+    pane.until("the turn runs", |_| model.model_requests().len() == 1);
+    pane.send(2, "earlier", "Earlier");
+    start_goal(&pane, "reviewer", 1);
+    pane.send(3, "later", "Later");
+    pane.drain();
+    assert_eq!(pane.status.native_line, [("later".to_owned(), AFTER_GOAL)]);
+    finish.send(()).unwrap();
+    pane.until("the turn failed", |p| p.status.run == RunState::Idle);
+    settle(&mut pane);
+    assert_eq!((model.model_requests().len(), held(&pane)), (1, vec!["earlier", "later"]));
+    assert!(pane.status.native_line.is_empty());
+}
+
+/// The end of the stopped turn is not the end of a goal that was set after Stop.
+#[test]
+fn a_goal_set_while_the_turn_stops_starts_after_it() {
+    let (model, mut pane, _finish) = with_a_running_turn("stop-then-goal");
+    assert!(pane.port.send(Command::Stop));
+    // As the command does: the user's press lets the session go on.
+    assert!(pane.port.inner.lock().unwrap().session.request_goal(false));
+    start_goal(&pane, "reviewer", 1);
+    pane.until("the goal starts", |_| model.model_requests().iter().any(|r| r.json().to_string().contains("Verify")));
+}
+
+/// The window restarts a tab's session, for an MCP server the user allowed, only while it is idle.
+#[test]
+fn a_tab_is_not_idle_while_a_message_goes_by_itself() {
+    let model = FakeModel::start(vec![answer("Done.")]);
+    let mut pane = open(&model, &tempfile_dir("line-idle"));
+    let meter = pane.port.inner.lock().unwrap().meter.clone();
+    let idle = || meter.idle.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(idle());
+    let lookup = blocked_lookup(&pane.port);
+    assert!(pane.port.send(Command::Send { operation: 1, id: "picture".into(), text: with_picture("Look") }));
+    assert!(!idle(), "at once, before the next drain");
+    pane.drain();
+    assert!(!idle());
+    lookup.send(true).unwrap();
+    pane.until("sent", |p| p.status.outgoing.is_empty() && p.status.run == RunState::Idle);
+    assert!(idle());
+}
+
+/// Send now gives a waiting message to the model change. Cancelled, the change does not give it back
+/// to the picture check.
+#[test]
+fn a_cancelled_model_change_revives_no_earlier_sending() {
+    use claude_switch_core::config::{Endpoint, NativeFormat};
+    let endpoint = Endpoint {
+        name: "Claude".into(),
+        format: NativeFormat::Anthropic,
+        base_url: "http://a".into(),
+        ..Default::default()
+    };
+    let model = FakeModel::start(vec![answer("Done.")]);
+    let mut pane = open(&model, &tempfile_dir("cancelled-change"));
+    let meter = pane.port.inner.lock().unwrap().meter.clone();
+    *meter.destinations.lock().unwrap() = vec![endpoint];
+    let here = pane.status.model.clone().unwrap();
+    let lookup = blocked_lookup(&pane.port);
+    assert!(pane.port.send(Command::Send { operation: 1, id: "picture".into(), text: with_picture("Look") }));
+    assert!(pane.port.send(Command::Model(ModelRef { id: "opus".into(), ..here.clone() })));
+    assert!(pane.port.send(Command::SendNow { id: "picture".into() }));
+    assert_eq!(meter.switch_sends.lock().unwrap().len(), 1);
+    assert!(pane.port.send(Command::Model(here)));
+    lookup.send(true).unwrap();
+    settle(&mut pane);
+    assert!(model.model_requests().is_empty());
+    assert_eq!(held(&pane), ["picture"]);
+}
+
+/// Cancelled by the bar, the change ends without a drain: the next message must not take what was
+/// sent for the other model along.
+#[test]
+fn a_message_for_a_cancelled_model_change_does_not_go_with_the_next_one() {
+    use claude_switch_core::config::{Endpoint, NativeFormat};
+    let endpoint = Endpoint {
+        name: "Claude".into(),
+        format: NativeFormat::Anthropic,
+        base_url: "http://a".into(),
+        ..Default::default()
+    };
+    let model = FakeModel::start(vec![answer("Done.")]);
+    let mut pane = open(&model, &tempfile_dir("cancelled-by-bar"));
+    let meter = pane.port.inner.lock().unwrap().meter.clone();
+    *meter.destinations.lock().unwrap() = vec![endpoint];
+    let here = pane.status.model.clone().unwrap();
+    assert!(pane.port.send(Command::Model(ModelRef { id: "opus".into(), ..here })));
+    pane.send(1, "other", "For the other model");
+    assert_eq!(meter.switch_sends.lock().unwrap().len(), 1);
+    // As `cancel_native_switch` does.
+    *meter.switch.lock().unwrap() = None;
+    meter.session().unwrap().switching(false);
+    pane.send(2, "here", "For this model");
+    pane.until("sent", |p| p.status.run == RunState::Idle && model.model_requests().len() == 1);
+    settle(&mut pane);
+    let requests = model.model_requests();
+    let said = requests.iter().map(|r| r.json()["messages"].to_string()).collect::<String>();
+    assert!(said.contains("For this model") && !said.contains("For the other model"), "{said}");
+    assert_eq!(held(&pane), ["other"]);
+}
+
+#[test]
+fn a_message_being_taken_back_is_not_sent_meanwhile() {
+    let model = FakeModel::start(vec![answer("Done.")]);
+    let mut pane = open(&model, &tempfile_dir("taking-back"));
+    let lookup = blocked_lookup(&pane.port);
+    assert!(pane.port.send(Command::Send { operation: 1, id: "picture".into(), text: with_picture("Look") }));
+    pane.drain();
+    pane.port.hold_back("picture");
+    lookup.send(true).unwrap();
+    settle(&mut pane);
+    assert!(model.model_requests().is_empty());
+    assert_eq!(held(&pane), ["picture"], "kept until the taking back is saved");
+    assert!(pane.port.send(Command::TakeBack { operation: 2, id: "picture".into() }));
+    pane.drain();
+    assert!(pane.status.outgoing.is_empty());
+}
+
+#[test]
+fn a_message_sent_after_a_waiting_picture_goes_after_it() {
+    let dir = tempfile_dir("picture-order");
+    let model = FakeModel::start((0..3).map(|_| answer("Done.")).collect());
+    let (mut pane, release) = waiting_for_the_picture_check(&model, &dir);
+    pane.send(2, "later", "Then this");
+    pane.send(3, "last", "And this");
+    pane.drain();
+    assert!(!pane.port.inner.lock().unwrap().session.is_running(), "nothing overtakes the picture");
+    assert!(pane.status.outgoing.iter().all(|o| o.state == SendState::Held));
+    release.send(()).unwrap();
+    let last = || model.model_requests().last().map(|r| r.json()["messages"].to_string()).unwrap_or_default();
+    pane.until("all sent", |_| last().contains("And this"));
+    let last = last();
+    let at = |text: &str| last.find(text).unwrap_or_else(|| panic!("{text}: {last}"));
+    assert!(at("image/png") < at("Then this") && at("Then this") < at("And this"), "{last}");
+}
+
+#[test]
+fn a_message_behind_a_waiting_picture_goes_once_the_picture_is_taken_back() {
+    let dir = tempfile_dir("picture-order-back");
+    let model = FakeModel::start(vec![answer("Done.")]);
+    let (mut pane, _release) = waiting_for_the_picture_check(&model, &dir);
+    pane.send(2, "later", "Then this");
+    assert!(pane.port.send(Command::TakeBack { operation: 3, id: "picture".into() }));
+    pane.until("the other one sent", |p| p.status.run == RunState::Idle && p.status.outgoing.is_empty());
+    assert_eq!(pane.put_back, ["Look at this"]);
+    assert_eq!(pane.status.notice, None, "no picture is checked any more");
+    let sent = model.model_requests()[0].json()["messages"].to_string();
+    assert!(sent.contains("Then this") && !sent.contains("image/png"), "{sent}");
+}
+
+#[test]
+fn a_goal_waits_for_a_picture_message_sent_before_it() {
+    let dir = tempfile_dir("picture-goal");
+    let model = FakeModel::start(vec![answer("Done.")]);
+    let (mut pane, release) = waiting_for_the_picture_check(&model, &dir);
+    let reviewer = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    let meter = pane.port.inner.lock().unwrap().meter.clone();
+    *meter.goal.lock().unwrap() = Some(super::goal::Goal::start("Ship it", 3, reviewer));
+    pane.drain();
+    assert!(!pane.port.inner.lock().unwrap().session.is_running(), "the goal's prompt does not overtake it");
+    release.send(()).unwrap();
+    pane.until("the picture sent", |_| !model.model_requests().is_empty());
+    *meter.goal.lock().unwrap() = None;
+    let first = model.model_requests()[0].json()["messages"].to_string();
+    assert!(first.contains("image/png") && !first.contains("Ship it"), "{first}");
 }
 
 /// An undo confirmed with a message that has a picture: the message waits for the model's
@@ -1897,7 +2354,7 @@ fn commands_only_opencode_has_are_refused_with_their_text_put_back() {
     assert!(model.model_requests().is_empty());
 }
 
-fn tempfile_dir(name: &str) -> std::path::PathBuf {
+pub(super) fn tempfile_dir(name: &str) -> std::path::PathBuf {
     let scratch = crate::testing::Scratch::created(&format!("cs-native-chat-{name}"));
     let dir = scratch.join("work");
     std::fs::create_dir_all(&dir).unwrap();
@@ -2027,6 +2484,7 @@ fn a_workers_run_call_shows_its_job_and_a_failed_or_other_call_does_not() {
         },
         pictures: Vec::new(),
         pastes: Vec::new(),
+        subagent: None,
     };
     let shown = vec![
         tool(1, "c1", "mcp__cliworkers__run", Some(("started job_gew_1-lint-all on worker codex (gpt).", false))),
@@ -2931,6 +3389,7 @@ fn the_call_limit_is_not_shown_as_an_api_error() {
             kind,
             pictures: vec![],
             pastes: vec![],
+            subagent: None,
         };
         item(&shown, false).kind
     };
@@ -3112,14 +3571,152 @@ fn failed_handover_client_build_holds_the_original_submission_without_taking_it(
         Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
     pane.drain();
     assert!(pane.port.send(Command::Handover { operation: 1, id: record.id.clone(), text: record.text.clone() }));
+    // The message comes back just before the turn says why it ended.
     pane.until("held after client failure", |p| {
-        p.status.outgoing.iter().any(|o| o.id == record.id && o.state == SendState::Held)
+        p.status.run == RunState::Idle
+            && p.status.outgoing.iter().any(|o| o.id == record.id && o.state == SendState::Held)
     });
     assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 1);
     assert!(pane.status.notice.as_deref().is_some_and(|s| s.contains("model client")));
     let inner = pane.port.inner.lock().unwrap();
     assert!(!inner.session.has_submission(&record.id));
     assert!(inner.session.conversation().messages().is_empty());
+}
+
+/// The stopped turn gives the summary back, and it goes again with its batch.
+#[test]
+fn stop_and_send_now_sends_a_queued_summary_and_what_is_behind_it() {
+    use crate::opencode_chat::types::Unsent;
+    let (_finish, gate) = mpsc::channel();
+    let mut replies = vec![claude_switch_agent::fake::Reply::Gate(gate, Box::new(answer("Never.")))];
+    replies.extend((0..4).map(|_| answer("Done.")));
+    let model = FakeModel::start(replies);
+    let mut pane = open(&model, &tempfile_dir("stop-summary-batch"));
+    pane.send(1, "first", "First");
+    pane.until("the turn runs", |_| model.model_requests().len() == 1);
+    let summary = Unsent::handover("checkpoint");
+    let id = summary.id.clone();
+    assert!(pane.port.send(Command::Handover { operation: 2, id: id.clone(), text: summary.text }));
+    pane.send(3, "after", "Behind it");
+    pane.until("both queued", |p| p.status.outgoing.iter().filter(|o| o.state == SendState::Queued).count() == 2);
+    assert!(pane.port.send(Command::SendNow { id }));
+    pane.until("both sent", |p| p.status.outgoing.is_empty() && p.status.run == RunState::Idle);
+    let said = model.model_requests().iter().map(|r| r.json()["messages"].to_string()).collect::<String>();
+    assert!(said.contains("checkpoint") && said.contains("Behind it"), "{said}");
+}
+
+/// What the user sent behind a handover's summary speaks of what only the summary tells.
+#[test]
+fn a_message_saved_behind_a_summary_that_stayed_here_waits_for_a_press() {
+    use crate::opencode_chat::types::Unsent;
+    // The summary's own save failed, or its destination changed.
+    for saved in [false, true] {
+        let model = FakeModel::start(vec![answer("Done.")]);
+        let mut pane = open(&model, &tempfile_dir("behind-summary"));
+        let summary = Unsent::handover("checkpoint");
+        let session = pane.port.inner.lock().unwrap().session.clone();
+        session.bind_handover(summary.id.clone(), &"checkpoint".into(), |_| false);
+        pane.port.submitting(&[summary.id.clone(), "after".into()]);
+        start_goal(&pane, "sonnet", 3);
+        assert!(pane.port.send(if saved {
+            Command::Handover { operation: 1, id: summary.id.clone(), text: summary.text.clone() }
+        } else {
+            Command::Adopt { operation: 1, unsent: vec![summary.clone()] }
+        }));
+        pane.until("the summary stays", |p| held(p) == [summary.id.as_str()] && p.status.run == RunState::Idle);
+        pane.send(2, "after", "Apply what we agreed on");
+        settle(&mut pane);
+        assert_eq!(held(&pane), [summary.id.as_str(), "after"], "saved: {saved}");
+        assert!(pane.status.native_goal.as_ref().is_some_and(|goal| !goal.active), "nor does the goal: {saved}");
+        assert!(model.model_requests().is_empty(), "saved: {saved}");
+        // A new press sends it.
+        pane.port.submitting(&[]);
+        assert!(pane.port.send(Command::SendNow { id: "after".into() }));
+        pane.until("sent", |p| p.status.run == RunState::Idle && !model.model_requests().is_empty());
+        assert_eq!(held(&pane), [summary.id.as_str()]);
+    }
+}
+
+/// A summary that stayed is sent again by hand while the model changes: it stays, and what the user
+/// had already sent for the next model still goes.
+#[test]
+fn a_held_summary_sent_during_a_model_change_holds_up_nothing_sent_before() {
+    use crate::opencode_chat::types::Unsent;
+    let model = FakeModel::start(Vec::new());
+    let (port, _wake) = open_port(&model, &tempfile_dir("held-summary-change"));
+    let on = port.inner.lock().unwrap().status.model.clone().unwrap();
+    let endpoint = claude_switch_core::config::Endpoint { name: on.provider.clone(), ..Default::default() };
+    port.inner.lock().unwrap().meter.destinations.lock().unwrap().push(endpoint);
+    let summary = Unsent::handover("checkpoint");
+    assert!(port.send(Command::Adopt { operation: 1, unsent: vec![summary.clone()] }));
+    assert!(port.send(Command::Model(ModelRef { id: "next".into(), ..on })));
+    assert!(port.send(Command::Send { operation: 2, id: "for-next".into(), text: "Go on".into() }));
+    let waiting = || port.inner.lock().unwrap().meter.switch_sends.lock().unwrap().len();
+    assert_eq!(waiting(), 1);
+    assert!(port.send(Command::SendNow { id: summary.id.clone() }));
+    assert_eq!(waiting(), 1, "it still goes to the next model");
+    // Nor when the pane hands over a summary the port already holds.
+    assert!(port.send(Command::Adopt { operation: 3, unsent: vec![summary] }));
+    assert_eq!(waiting(), 1);
+}
+
+/// A pick takes back what was to go by itself, also when the next one undoes it before the window has
+/// looked.
+#[test]
+fn two_quick_picks_leave_a_message_that_waits_for_the_picture_check_held() {
+    let model = FakeModel::start(vec![answer("Seen.")]);
+    let mut pane = open(&model, &tempfile_dir("two-picks"));
+    let here = pane.port.inner.lock().unwrap().status.model.clone().unwrap();
+    let lookup = blocked_lookup(&pane.port);
+    assert!(pane.port.send(Command::Send { operation: 1, id: "seen".into(), text: with_picture("Look") }));
+    pane.drain();
+    assert_eq!(pane.status.native_line.len(), 1);
+    assert!(pane.port.send(Command::Model(ModelRef { id: "two".into(), ..here.clone() })));
+    assert!(pane.port.send(Command::Model(here)));
+    {
+        let inner = pane.port.inner.lock().unwrap();
+        assert!(inner.line.is_empty() && inner.picture_wait.is_none());
+        assert!(!inner.meter.sends_wait.load(std::sync::atomic::Ordering::Acquire));
+    }
+    lookup.send(true).unwrap();
+    let until = std::time::Instant::now() + Duration::from_millis(500);
+    while std::time::Instant::now() < until {
+        pane.drain();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(model.requests().is_empty(), "it went without a press");
+    assert!(pane.status.native_line.is_empty());
+    assert!(matches!(&pane.status.outgoing[..], [o] if o.id == "seen" && o.state == SendState::Held));
+    assert!(pane.port.send(Command::SendNow { id: "seen".into() }));
+    pane.until("sent by hand", |p| p.status.run == RunState::Idle && p.status.outgoing.is_empty());
+}
+
+/// What waited behind a turn that failed comes back. A message sent after it does not pass it.
+#[test]
+fn a_message_that_waits_for_the_picture_check_does_not_pass_those_a_failed_turn_gave_back() {
+    let (release, gate) = mpsc::channel();
+    let refused = claude_switch_agent::fake::error(true, 401, "authentication_error", "invalid key");
+    let model = FakeModel::start(vec![Reply::Gate(gate, Box::new(refused)), answer("Too early.")]);
+    let mut pane = open(&model, &tempfile_dir("failed-gives-back"));
+    pane.send(1, "first", "Go on");
+    pane.until("the first message went in", |p| p.status.outgoing.is_empty());
+    pane.send(2, "second", "And then this");
+    let lookup = blocked_lookup(&pane.port);
+    assert!(pane.port.send(Command::Send { operation: 3, id: "third".into(), text: with_picture("Look") }));
+    pane.drain();
+    assert_eq!(pane.status.native_line.len(), 1);
+    release.send(()).unwrap();
+    pane.until("failed", |p| p.status.run == RunState::Idle);
+    lookup.send(true).unwrap();
+    let until = std::time::Instant::now() + Duration::from_millis(500);
+    while std::time::Instant::now() < until {
+        pane.drain();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let rows: Vec<_> = pane.status.outgoing.iter().map(|o| (o.id.as_str(), o.state.clone())).collect();
+    assert_eq!(rows, [("second", SendState::Held), ("third", SendState::Held)]);
+    assert!(pane.status.native_line.is_empty());
+    assert_eq!(model.requests().len(), 1);
 }
 
 #[test]

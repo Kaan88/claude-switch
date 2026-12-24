@@ -5,6 +5,7 @@ use crate::tabs::NewTab;
 use crate::term::Term;
 use crate::view::chat::{Gate, QUIET, Reason};
 use claude_switch_core::transcript::{AgentEnd, EndSource, Item, QuestionOption};
+use mdshared_ui::host::KeyPress;
 
 const AT: u64 = 100;
 const FINISHED: (AgentEnd, EndSource) = (AgentEnd::Finished, EndSource::Sidecar);
@@ -309,6 +310,61 @@ fn the_other_field_menu_takes_the_keyboard_from_the_open_drawer() {
     f.app.menu = None;
     assert!(!f.chat().drawer_focus);
     assert_eq!(f.app.focused_field(), Some(FieldId::QuestionForm(0)));
+}
+
+/// A question card with its answer field drawn at the rectangle returned.
+fn with_field() -> (Fixture, Rect, Instant) {
+    let mut f = Fixture::new(vec![question(false)]);
+    f.sync();
+    let frame = Rect::new(10.0, 10.0, 200.0, 30.0);
+    f.chat().question.rect = Rect::new(0.0, 0.0, 400.0, 300.0);
+    f.chat().question.hit = Some(FieldHit { area: frame.inset(6.0), face: Face::Ui, size: 12.0, scale: 1.0 });
+    f.app.hits = vec![(frame, Target::Chat(Control::Question(Hit::Field)))];
+    (f, frame, Instant::now() + Duration::from_secs(5))
+}
+
+#[test]
+fn a_drag_in_the_answer_field_ends_when_the_tab_is_switched_from_the_keyboard() {
+    use crate::fieldmouse::FieldId;
+    let (mut f, frame, now) = with_field();
+    let first = f.tab;
+    let new = NewTab { label: "Q2".into(), color: [0; 3], session: None, account: None };
+    let other = f.app.tabs.open(new, Term::empty((70, 24)));
+    f.app.tabs.active = Some(first);
+    assert!(f.app.field_press(frame.x + 8.0, frame.cy(), Mods::default(), now));
+    assert_eq!(f.app.field_mouse.held(), Some(FieldId::Question));
+    f.app.show_tab(other);
+    assert_eq!(f.app.field_mouse.held(), None, "else it goes on in the next tab's field");
+}
+
+#[test]
+fn a_drag_in_the_answer_field_ends_when_its_tab_is_closed() {
+    use crate::fieldmouse::FieldId;
+    let (mut f, frame, now) = with_field();
+    assert!(f.app.field_press(frame.x + 8.0, frame.cy(), Mods::default(), now));
+    assert_eq!(f.app.field_mouse.held(), Some(FieldId::Question));
+    f.app.close_tab_now(f.tab);
+    assert_eq!(f.app.field_mouse.held(), None);
+}
+
+#[test]
+fn the_answer_field_menu_takes_the_keyboard_from_the_find_bar() {
+    use crate::fieldmouse::FieldId;
+    let (mut f, frame, now) = with_field();
+    f.app.open_find();
+    assert!(f.app.find_focused());
+    assert!(f.app.field_menu(frame.x + 8.0, frame.cy(), now));
+    f.app.menu = None;
+    assert!(!f.app.find_focused());
+    assert_eq!(f.app.focused_field(), Some(FieldId::Question));
+}
+
+#[test]
+fn the_answer_field_menu_lets_go_of_keys_held_for_a_shell() {
+    let (mut f, frame, now) = with_field();
+    f.chat().shell_keys_held = Some(false);
+    assert!(f.app.field_menu(frame.x + 8.0, frame.cy(), now));
+    assert!(!f.chat().hold_shell_key(), "typing goes to the field");
 }
 
 #[test]
@@ -2794,6 +2850,171 @@ fn open_terminal_on_a_card_gives_the_terminal_the_keyboard() {
         chat.question_failed("The question changed.");
         assert!(chat.drawer == Drawer::Manual && !chat.drawer_focus);
     }
+}
+
+/// The Space that opens the terminal also types a space beside its press, and so does its repeat.
+#[test]
+fn space_held_on_open_terminal_types_nothing_there() {
+    let mut f = Fixture::new(vec![question(false)]);
+    f.sync();
+    let now = Instant::now() + Duration::from_secs(5);
+    f.chat().question.focus_target = Some(Hit::Open);
+    assert!(key(f.tab(), now, &KeyName::Space, Mods::default(), None));
+    let before = f.chat().last_input;
+    let mut space = KeyPress { name: Some(KeyName::Space), mods: Mods::default(), text: None, repeat: true };
+    f.app.term_text(" ");
+    f.app.term_key(now, &space);
+    f.app.term_text(" ");
+    assert_eq!(f.chat().last_input, before, "the held key types nothing");
+    space.repeat = false;
+    f.app.term_key(now, &space);
+    f.app.term_text(" ");
+    assert_ne!(f.chat().last_input, before, "pressed again, it is the terminal's");
+}
+
+/// What was typed for one card is never sent as the answer to the next.
+#[test]
+fn text_typed_for_a_card_goes_when_another_call_takes_its_place() {
+    let now = Instant::now();
+    for next in [None, Some("cargo publish")] {
+        let mut f = Fixture::new(vec![question(false)]);
+        f.screen(&menu(0, None), now);
+        f.sync();
+        f.chat().question.field.set_text("use staging instead");
+        f.screen(&menu(1, None), now);
+        f.sync();
+        assert_eq!(f.chat().question.field.text(), "use staging instead", "the same call, drawn again");
+        let model = &mut f.tab().pane.as_mut().unwrap().model;
+        let first = model.items.values().next().unwrap().kind.clone();
+        let kind = next.map_or(first, |command| shell("toolu_2", command));
+        model.items.insert(ItemId { offset: AT + 100, block: 0 }, Item { kind, timestamp: None });
+        model.chat.pending = Some(AT + 100);
+        f.sync();
+        assert_eq!(f.chat().question.field.text(), "", "next: {next:?}");
+    }
+}
+
+/// The screen may show a question before the transcript has its call: the text typed meanwhile stays.
+#[test]
+fn text_typed_for_a_question_on_the_screen_stays_when_its_call_arrives() {
+    let mut f = Fixture::new(vec![question(false)]);
+    f.tab().pane.as_mut().unwrap().model.chat.pending = None;
+    f.screen(&menu(0, None), Instant::now());
+    f.sync();
+    assert!(f.chat().question.item.is_none() && f.chat().question.menu.is_some());
+    f.chat().question.field.set_text("Both of us");
+    f.tab().pane.as_mut().unwrap().model.chat.pending = Some(AT);
+    f.sync();
+    assert!(f.chat().question.item.is_some());
+    assert_eq!(f.chat().question.field.text(), "Both of us");
+}
+
+/// Another question in the same words is not the one the text was typed for.
+#[test]
+fn text_typed_for_a_question_on_the_screen_goes_when_the_call_asks_another() {
+    type Change = fn(&mut Vec<Question>);
+    let changes: [(&str, Change); 5] = [
+        ("choices", |q| q[0].options[1].label = "Nobody".into()),
+        ("fewer choices", |q| drop(q[0].options.pop())),
+        ("subject", |q| q[0].header = "Deploy".into()),
+        ("several answers", |q| q[0].multi_select = true),
+        ("a form", |q| {
+            let more = Question { question: "And who tests it?".into(), ..q[0].clone() };
+            q.push(more);
+        }),
+    ];
+    for (what, change) in changes {
+        let mut questions = vec![question(false)];
+        change(&mut questions);
+        let mut f = Fixture::new(questions);
+        f.tab().pane.as_mut().unwrap().model.chat.pending = None;
+        f.screen(&menu(0, None), Instant::now());
+        f.sync();
+        assert!(f.chat().question.menu.is_some());
+        f.chat().question.field.set_text("Both of us");
+        f.tab().pane.as_mut().unwrap().model.chat.pending = Some(AT);
+        f.sync();
+        assert!(f.chat().question.item.is_some());
+        assert_eq!(f.chat().question.field.text(), "", "{what}");
+    }
+}
+
+/// One label can be the start of another. The same choice stays the same however the screen draws it.
+#[test]
+fn text_typed_for_a_question_on_the_screen_stays_only_for_the_very_same_choices() {
+    let long = "Production in the European region";
+    // The first choice's rows on the screen, the call's label, and whether they are the same.
+    let cases = [
+        ("Production servers Europe\r\n     I write it", "Production servers", false),
+        ("Production servers\r\n     I write it", "Production servers Europe", false),
+        ("Production servers\r\n     Another description", "Production servers", false),
+        ("Production servers\r\n     I write it", "Production servers", true),
+        ("Production servers", "Production servers", true),
+        ("Production servers I write it", "Production servers", true),
+        ("Production in the\r\n     European region\r\n     I write it", long, true),
+        ("Production in the\r\n     European region\r\n     I write it", "Production in the", false),
+        ("Production servers\r\n     I wri…", "Production servers", true),
+        ("Production ser…", "Production servers", false),
+    ];
+    for (rows, label, same) in cases {
+        let mut asked = question(false);
+        asked.options[0].label = label.into();
+        let mut f = Fixture::new(vec![asked]);
+        f.tab().pane.as_mut().unwrap().model.chat.pending = None;
+        f.screen(&menu(0, None).replace("Me\r\n     I write it", rows), Instant::now());
+        f.sync();
+        assert!(f.chat().question.menu.is_some(), "{rows:?}");
+        f.chat().question.field.set_text("Both of us");
+        f.tab().pane.as_mut().unwrap().model.chat.pending = Some(AT);
+        f.sync();
+        assert!(f.chat().question.item.is_some());
+        assert_eq!(f.chat().question.field.text(), if same { "Both of us" } else { "" }, "{rows:?} for {label:?}");
+    }
+}
+
+/// A description can start with the character that marks the highlighted row.
+#[test]
+fn text_typed_for_a_question_stays_when_a_description_starts_with_a_selection_mark() {
+    for (shown, told, same) in [
+        ("> 500 ms latency", "> 500 ms latency", true),
+        ("❯ 500 ms latency", "❯ 500 ms latency", true),
+        ("Slow:\r\n     > 500 ms latency", "Slow: > 500 ms latency", true),
+        ("> 500 ms latency", "500 ms latency", false),
+    ] {
+        let mut asked = question(false);
+        asked.options[0].description = told.into();
+        let mut f = Fixture::new(vec![asked]);
+        f.tab().pane.as_mut().unwrap().model.chat.pending = None;
+        f.screen(&menu(0, None).replace("I write it", shown), Instant::now());
+        f.sync();
+        assert!(f.chat().question.menu.is_some(), "{shown:?}");
+        f.chat().question.field.set_text("Both of us");
+        f.tab().pane.as_mut().unwrap().model.chat.pending = Some(AT);
+        f.sync();
+        assert!(f.chat().question.item.is_some());
+        assert_eq!(f.chat().question.field.text(), if same { "Both of us" } else { "" }, "{shown:?} for {told:?}");
+    }
+}
+
+#[test]
+fn enter_held_on_open_terminal_answers_nothing_there() {
+    let mut f = Fixture::new(vec![question(false)]);
+    f.sync();
+    f.app.usage.demo_echo = true;
+    let now = Instant::now() + Duration::from_secs(5);
+    f.chat().question.focus_target = Some(Hit::Open);
+    assert!(key(f.tab(), now, &KeyName::Enter, Mods::default(), None));
+    assert!(!f.app.chat_takes_input(), "the terminal has the keyboard");
+    let mut enter = KeyPress { name: Some(KeyName::Enter), mods: Mods::default(), text: None, repeat: true };
+    f.app.term_key(now, &enter);
+    f.app.term_key(now, &enter);
+    assert!(f.app.usage.demo_keys.is_empty(), "the held key goes nowhere");
+    enter.repeat = false;
+    f.app.term_key(now, &enter);
+    assert_eq!(f.app.usage.demo_keys, b"\r", "pressed again, it is the terminal's");
+    enter.repeat = true;
+    f.app.term_key(now, &enter);
+    assert_eq!(f.app.usage.demo_keys, b"\r\r", "and so is its repeat");
 }
 
 #[test]

@@ -121,14 +121,15 @@ impl Port for Preparing {
         self.models.lock().unwrap().pending_window = Some(window);
     }
 
+    fn change_refused(&self) -> Option<&'static str> {
+        self.meter.change_refused()
+    }
+
     fn send(&self, command: Command) -> bool {
         let mut state = self.state.lock().unwrap();
         match (&*state, command) {
             (State::Ready(port), command) => port.send(command),
-            (_, Command::Model(model)) => {
-                self.meter.pick_before_ready(model);
-                true
-            }
+            (_, Command::Model(model)) => self.meter.pick_before_ready(model),
             (State::Failed, Command::RetryHistory) => match Self::job(self.wake.clone(), self.open.clone()) {
                 Ok(job) => {
                     *state = State::Opening(job, true);
@@ -210,6 +211,18 @@ impl Port for Preparing {
             out.extend(port.drain());
         }
         out
+    }
+
+    fn submitting(&self, ids: &[String]) {
+        if let State::Ready(port) = &*self.state.lock().unwrap() {
+            port.submitting(ids);
+        }
+    }
+
+    fn hold_back(&self, id: &str) {
+        if let State::Ready(port) = &*self.state.lock().unwrap() {
+            port.hold_back(id);
+        }
     }
 
     fn native_unsent(&self) -> Vec<Unsent> {

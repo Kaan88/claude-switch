@@ -236,6 +236,13 @@ impl AppState {
 
     /// Puts the keyboard on field `id`, as its owner does for a click.
     fn focus_field(&mut self, id: FieldId) {
+        if matches!(id, FieldId::Question | FieldId::QuestionForm(_)) && self.dialog.is_none() {
+            // From whatever has the keyboard: the find bar, or keys held for a shell the drawer showed.
+            self.blur_chat_find();
+            if let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) {
+                pane.chat.release_shell_keys();
+            }
+        }
         match (id, &mut self.dialog) {
             (FieldId::Search, None) => self.focus = Focus::Search,
             (FieldId::TermFind, None) => self.find_press(crate::termfind::FindControl::Text),

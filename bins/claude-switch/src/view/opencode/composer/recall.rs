@@ -40,7 +40,12 @@ const KEPT_DRAFTS: usize = 32;
 
 fn keep(drafts: &mut Vec<SavedDraft>, draft: SavedDraft) {
     // Text that was taken out again is still in the editor's own steps.
-    if draft.durable.has_content() || !draft.pictures.is_empty() || draft.editor.can_undo() || draft.editor.can_redo() {
+    if draft.durable.has_content()
+        || !draft.pictures.is_empty()
+        || draft.cards.redoes_pictures()
+        || draft.editor.can_undo()
+        || draft.editor.can_redo()
+    {
         drafts.push(draft);
     }
 }
@@ -349,15 +354,22 @@ impl Composer {
     /// Whether Undo and Redo go to a draft that a recalled prompt set aside: the editor has no
     /// step of its own left.
     pub(super) fn undoes_recall(&self) -> (bool, bool) {
+        let pictures = self.undoes_pictures();
         let back = self.recall.active() || !self.recall.before.is_empty();
         // Not while an old prompt is shown: what Redo put in its place would be dropped with it.
         let forth = !self.recall.active() && !self.recall.after.is_empty();
-        (self.native && back && !self.editor.can_undo(), self.native && forth && !self.editor.can_redo())
+        (
+            pictures.0 || self.native && back && !self.editor.can_undo(),
+            pictures.1 || self.native && forth && !self.editor.can_redo(),
+        )
     }
 
     /// A recalled prompt took the place of a draft: Undo brings that draft back whole, with its
     /// own steps, cards, files and pictures, and Redo what stood in the box then, just as whole.
     pub(super) fn undo_recall(&mut self, back: bool) -> bool {
+        if self.undo_pictures(back) {
+            return true;
+        }
         let (undoes, redoes) = self.undoes_recall();
         if !(if back { undoes } else { redoes }) {
             return false;

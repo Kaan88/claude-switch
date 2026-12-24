@@ -2746,6 +2746,368 @@ fn native_goal_default_reviewer_uses_the_live_connection() {
     assert!(changed.model_requests().is_empty());
 }
 
+/// A tab whose goal's every answer meets it, about to move from sonnet to opus.
+fn goal_tab_with_two_models(name: &str) -> (AppState, u64, FakeModel) {
+    let verdict = r#"{"verdict":"met","changed":true,"reason":"done"}"#;
+    let model = FakeModel::start((0..8).map(|_| fake::anthropic_turn(&[verdict], &[], Tokens::default())).collect());
+    let (mut st, id, _) = tab_with_history(name, &model);
+    st.config.native_agent.endpoints[0].models.push(NativeModel {
+        id: "opus".into(),
+        context_window: None,
+        manual_window: false,
+        efforts: vec![],
+        default_effort: None,
+    });
+    (st, id, model)
+}
+
+/// The user's order: a goal, a message, the handover. The message waits for the goal, and the handover
+/// for both: a goal must be able to start while a handover waits.
+#[test]
+fn a_handover_goes_after_the_goal_and_the_message_sent_before_it() {
+    let all_in_one = r#"{"verdict":"met","changed":true,"reason":"done","goal":"finish it"}"#;
+    let say = || fake::anthropic_turn(&[all_in_one], &[], Tokens::default());
+    let (finish, gate) = std::sync::mpsc::channel();
+    let mut replies = vec![fake::Reply::Gate(gate, Box::new(say()))];
+    replies.extend((0..12).map(|_| say()));
+    let model = FakeModel::start(replies);
+    let (mut st, id, _) = tab_with_history("handover-after-goal", &model);
+    stage_send(&mut st, id, "First");
+    dispatch_send(&mut st, id);
+    wait(&mut st, "the turn runs", |_| model.model_requests().len() == 1);
+    let old = st.tabs.get(id).unwrap().native.clone().unwrap().session;
+    st.set_goal(Instant::now(), id, "work");
+    stage_send(&mut st, id, "After the goal");
+    dispatch_send(&mut st, id);
+    st.start_native_handover(id);
+    assert!(st.native_lives[&id].handover_waiting && st.native_lives[&id].handover.is_none());
+    finish.send(()).unwrap();
+    wait(&mut st, "the new session", |st| st.tabs.get(id).unwrap().native.as_ref().unwrap().session != old);
+    let requests: Vec<_> = model.model_requests().iter().map(|r| r.json().to_string()).collect();
+    let summary = requests.iter().position(|r| r.contains("Write a checkpoint")).expect("a summary");
+    let sent = requests.iter().position(|r| r.contains("After the goal")).expect("the message went in");
+    assert!(sent < summary, "{sent} {summary}");
+    assert!(requests[summary].contains("After the goal"), "and the summary knows it");
+    let unsent = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attach().unsent;
+    assert!(unsent.iter().all(|u| u.text.full != "After the goal"), "{unsent:?}");
+}
+
+/// Asked for in the tab, a handover ends with the user's Stop, also while its summary is written.
+#[test]
+fn stop_ends_a_requested_handover() {
+    let (_release, gate) = std::sync::mpsc::channel();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+        fake::Reply::Gate(gate, Box::new(fake::anthropic_turn(&[r#"{"goal":"work"}"#], &[], Tokens::default()))),
+    ]);
+    let (mut st, id, _, saved, _) = tab_with_a_turn("stop-ends-handover", &model, "work");
+    st.start_native_handover(id);
+    wait(&mut st, "the summary is asked for", |_| model.model_requests().len() == 2);
+    let request = st.native_lives[&id].handover_cancel.clone().unwrap();
+    st.native_lives[&id].meter.stop_asked.store(true, Ordering::Release);
+    st.take_native_handovers();
+    assert!(!st.native_writing(id) && request.is_cancelled());
+    assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().session, saved.session);
+}
+
+/// A tab on sonnet whose endpoint has opus too, with one turn in it. The next request waits for the
+/// sender, and those after it are answered at once.
+fn tab_with_a_held_reply(name: &str, held: &str) -> (AppState, u64, FakeModel, std::sync::mpsc::Sender<()>) {
+    use claude_switch_agent::fake::Reply;
+    let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let (finish, gate) = std::sync::mpsc::channel();
+    let mut replies = vec![say("Seeded."), Reply::Gate(gate, Box::new(say(held)))];
+    replies.extend((0..8).map(|_| say("Done.")));
+    let model = FakeModel::start(replies);
+    let (mut st, id, _) = tab_with_history(name, &model);
+    seed_turn(&mut st, id, "Earlier work");
+    let sonnet = st.config.native_agent.endpoints[0].models[0].clone();
+    st.config.native_agent.endpoints[0].models.push(NativeModel { id: "opus".into(), ..sonnet });
+    st.sync_native_tab_models(id);
+    st.drain_opencode_chats(Instant::now());
+    (st, id, model, finish)
+}
+
+fn picked(st: &AppState, id: u64) -> Option<String> {
+    st.native_lives[&id].meter.switch.lock().unwrap().as_ref().map(|m| m.id.clone())
+}
+
+/// Together, each would wait for the other: the first one asked for goes on, and says so.
+#[test]
+fn a_handover_is_refused_while_a_model_change_waits() {
+    let (mut st, id, model, finish) = tab_with_a_held_reply("handover-after-pick", "Done.");
+    let session = st.tabs.get(id).unwrap().native.clone().unwrap().session;
+    stage_send(&mut st, id, "First");
+    dispatch_send(&mut st, id);
+    wait(&mut st, "the turn runs", |_| model.model_requests().len() == 2);
+    let pick = ModelRef { provider: "Claude".into(), id: "opus".into(), variant: None };
+    st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(pick);
+    assert_eq!(picked(&st, id).as_deref(), Some("opus"));
+    // Nothing waits for the change yet; then a message that is still being saved does.
+    for saving in [false, true] {
+        if saving {
+            stage_send(&mut st, id, "For opus");
+        }
+        st.toasts.clear();
+        st.start_native_handover(id);
+        assert!(!st.native_writing(id), "saving: {saving}");
+        assert!(st.toasts.find(|t| t.contains("once the model has changed")).is_some(), "saving: {saving}");
+    }
+    dispatch_send(&mut st, id);
+    finish.send(()).unwrap();
+    wait(&mut st, "the message went in", |_| {
+        model.model_requests().iter().any(|r| r.json().to_string().contains("For opus"))
+    });
+    let native = st.tabs.get(id).unwrap().native.clone().unwrap();
+    assert_eq!((native.model.as_str(), native.session), ("opus", session));
+    let requests: Vec<_> = model.model_requests().iter().map(|r| r.json()).collect();
+    assert!(requests.iter().filter(|r| r.to_string().contains("For opus")).all(|r| r["model"] == "opus"));
+    assert!(requests.iter().all(|r| !r.to_string().contains("Write a checkpoint")), "no summary was written");
+}
+
+#[test]
+fn a_model_change_is_refused_while_a_handover_waits_or_is_written() {
+    use mdshared_ui::host::KeyPress;
+    use mdshared_ui::keys::{KeyName, Mods};
+    let enter = KeyPress { name: Some(KeyName::Enter), mods: Mods::default(), text: None, repeat: false };
+    for writing in [false, true] {
+        let (mut st, id, model, _finish) = tab_with_a_held_reply("pick-during-handover", r#"{"goal":"work"}"#);
+        if !writing {
+            stage_send(&mut st, id, "First");
+            dispatch_send(&mut st, id);
+            wait(&mut st, "the turn runs", |_| model.model_requests().len() == 2);
+        }
+        st.start_native_handover(id);
+        assert_eq!(st.native_lives[&id].handover.is_some(), writing);
+        assert_eq!(st.native_lives[&id].handover_waiting, !writing);
+        let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
+        pane.paste(Instant::now(), "/model opus", None);
+        pane.key(Instant::now(), &enter);
+        assert_eq!(picked(&st, id), None, "writing: {writing}");
+        assert!(st.native_writing(id), "the handover goes on");
+        let boxed = |st: &AppState| {
+            let draft = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().draft();
+            draft.map(|d| d.prompt.full)
+        };
+        assert_eq!(boxed(&st).as_deref(), Some("/model opus"), "nothing typed is lost, writing: {writing}");
+
+        let said = |st: &AppState| {
+            let said = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().composer_notice();
+            said.is_some_and(|said| said == crate::native_chat::CHANGE_AFTER_HANDOVER)
+        };
+        st.drain_opencode_chats(Instant::now());
+        assert!(said(&st), "while it holds, writing: {writing}");
+        st.cancel_native_handover(id);
+        st.drain_opencode_chats(Instant::now());
+        assert!(!said(&st), "it goes with the handover, writing: {writing}");
+        st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().key(Instant::now(), &enter);
+        assert_eq!(picked(&st, id).as_deref(), Some("opus"), "writing: {writing}");
+        assert_eq!(boxed(&st), None);
+    }
+}
+
+/// A change that turned up in spite of the refusals ends a handover that waits, before its summary
+/// is asked for, and one that is written, before it is used.
+#[test]
+fn a_model_change_beside_a_handover_ends_the_handover() {
+    for writing in [false, true] {
+        let (mut st, id, model, finish) = tab_with_a_held_reply("change-beside-handover", r#"{"goal":"work"}"#);
+        let session = st.tabs.get(id).unwrap().native.clone().unwrap().session;
+        if !writing {
+            stage_send(&mut st, id, "First");
+            dispatch_send(&mut st, id);
+        }
+        st.start_native_handover(id);
+        wait(&mut st, "the request", |_| model.model_requests().len() == 2);
+        assert_eq!(st.native_lives[&id].handover_waiting, !writing);
+        pick_opus(&st, id);
+        st.toasts.clear();
+        finish.send(()).unwrap();
+        wait(&mut st, "the handover ended", |st| !st.native_writing(id));
+        let said = if writing { "given up" } else { "once the model has changed" };
+        assert!(st.toasts.find(|t| t.contains(said)).is_some(), "writing: {writing}");
+        wait(&mut st, "the change is made", |st| st.tabs.get(id).unwrap().native.as_ref().unwrap().model == "opus");
+        assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().session, session, "writing: {writing}");
+        let summaries = model.model_requests().iter().filter(|r| r.json().to_string().contains("checkpoint")).count();
+        assert_eq!(summaries, usize::from(writing));
+    }
+}
+
+/// The dialog of the toolbar and of "Hand over as..." is another way to a handover.
+#[test]
+fn the_handover_dialog_is_refused_while_a_model_change_waits() {
+    use crate::dialogs::Dialog;
+    let (mut st, id, _model, _finish) = tab_with_a_held_reply("dialog-after-pick", "Done.");
+    let session = st.tabs.get(id).unwrap().native.clone().unwrap().session;
+    pick_opus(&st, id);
+    // A copy of the conversation is no handover.
+    let (source, ..) = st.prepare_native_handover_source(&session, Some(id), None).unwrap();
+    for from_tab in [true, false] {
+        if from_tab {
+            st.ask_tab_compact(id, None)
+        } else {
+            st.ask_compact_for(source.clone(), None, false)
+        }
+        assert!(st.dialog.is_none(), "from the tab: {from_tab}");
+        assert!(st.info.take().is_some_and(|i| i.message().contains("once the model has changed")));
+    }
+    // Picked while the dialog is open.
+    *st.native_lives[&id].meter.switch.lock().unwrap() = None;
+    st.ask_tab_compact(id, None);
+    let Some(Dialog::Compact(mut dialog)) = st.dialog.take() else { panic!("the dialog opens") };
+    pick_opus(&st, id);
+    dialog.make_with_claude(&mut st);
+    assert!(dialog.error_message().is_some_and(|why| why.contains("once the model has changed")));
+}
+
+/// What the dialog wrote is of the conversation as it was: still good after a change of the model
+/// alone, and outdated by a message sent after it, however alike the two turns are.
+#[test]
+fn a_dialogs_handover_is_outdated_by_a_message_after_a_model_change_not_by_the_change() {
+    let (mut st, id, _model, finish) = tab_with_a_held_reply("dialog-then-pick", "Done.");
+    finish.send(()).unwrap();
+    let session = st.tabs.get(id).unwrap().native.clone().unwrap().session;
+    let change = |st: &mut AppState, to: &str| {
+        let to = ModelRef { provider: "Claude".into(), id: to.into(), variant: None };
+        st.switch_native_model(id, to).unwrap();
+        opened(st, id);
+    };
+    // Each session of the tab has one turn, so that their own counts are the same.
+    change(&mut st, "opus");
+    seed_turn(&mut st, id, "Work on opus");
+    let (.., version) = st.prepare_native_handover_source(&session, Some(id), None).unwrap();
+    assert!(version.is_some_and(|v| v > 0));
+    change(&mut st, "sonnet");
+    assert_eq!(st.verify_handover_source(Some(id), &session, version, true), Ok(()));
+    seed_turn(&mut st, id, "Work on sonnet");
+    let why = st.verify_handover_source(Some(id), &session, version, true).unwrap_err();
+    assert!(why.contains("changed after handover preparation"), "{why}");
+}
+
+/// The picture of another message has nothing to do with a summary that the program wrote.
+#[test]
+fn a_summary_goes_in_beside_a_missing_picture_in_the_box() {
+    let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let model = FakeModel::start(vec![say("Done."), say(r#"{"goal":"finish the parser"}"#), say("Going on.")]);
+    let mut draft = DraftText::from("Compare these");
+    draft.prompt.unavailable = true;
+    let (mut st, id, _) = tab_with_endpoint_and_draft("summary-chip", endpoint(&model.url), Some(draft.clone()));
+    seed_turn(&mut st, id, "Fix the parser please");
+    st.start_native_handover(id);
+    wait(&mut st, "the summary went in", |_| model.model_requests().len() >= 3);
+    let first = model.model_requests()[2].json()["messages"].to_string();
+    assert!(first.contains("finish the parser") && !first.contains("Compare these"), "{first}");
+    assert_eq!(st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().draft().unwrap().prompt, draft.prompt);
+}
+
+#[test]
+fn a_handover_overtaken_by_a_message_says_that_it_was_given_up() {
+    let (mut st, id, model, finish) = tab_with_a_held_reply("handover-given-up", r#"{"goal":"work"}"#);
+    let session = st.tabs.get(id).unwrap().native.clone().unwrap().session;
+    st.start_native_handover(id);
+    wait(&mut st, "the summary is asked for", |_| model.model_requests().len() == 2);
+    stage_send(&mut st, id, "One more thing");
+    st.toasts.clear();
+    finish.send(()).unwrap();
+    wait(&mut st, "the handover ended", |st| !st.native_writing(id));
+    assert!(st.toasts.find(|t| t.contains("given up") && t.contains("Ask for it again")).is_some());
+    dispatch_send(&mut st, id);
+    wait(&mut st, "the message went in", |_| model.model_requests().len() >= 3);
+    assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().session, session);
+    assert!(!st.native_writing(id));
+}
+
+/// A draft that waits above the box, and what is in the box, both stay in every change of the tab.
+#[test]
+fn a_waiting_draft_and_the_box_both_survive_a_model_change_and_a_reopen() {
+    use crate::opencode_chat::types::Unsent;
+    let waiting = Unsent::draft(typed_picture_draft().prompt);
+    for typed in [None, Some("Typed since")] {
+        let model = FakeModel::start(Vec::new());
+        let (mut st, mut id, _) = tab_with_history("waiting-draft", &model);
+        let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
+        // The draft waits in the list and leaves the box as it is.
+        if let Some(typed) = typed {
+            let _ = pane.paste(Instant::now(), typed, None);
+        }
+        pane.hold_native_messages(vec![waiting.clone()]);
+        pane.drain(Instant::now());
+        assert_eq!(pane.draft().map(|d| d.prompt.full), typed.map(str::to_owned));
+        // Everything the user wrote, wherever it stands.
+        let kept = |st: &AppState, id: u64| {
+            let pane = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap();
+            let mut all: Vec<_> = pane.attach().unsent.into_iter().map(|u| u.text).collect();
+            all.extend(pane.draft().map(|d| d.prompt));
+            all.into_iter().map(|p| (p.full.clone(), p.pictures.len())).collect::<std::collections::BTreeSet<_>>()
+        };
+        let mut want = std::collections::BTreeSet::from([(waiting.text.full.clone(), 1)]);
+        want.extend(typed.map(|t| (t.to_owned(), 0)));
+        assert_eq!(kept(&st, id), want, "before, typed: {typed:?}");
+
+        let native = st.tabs.get(id).unwrap().native.clone().unwrap();
+        st.switch_native_model(id, ModelRef { provider: native.endpoint, id: native.model, variant: None }).unwrap();
+        st.drain_opencode_chats(Instant::now());
+        assert_eq!(kept(&st, id), want, "after a model change, typed: {typed:?}");
+
+        let restore = crate::resume_tabs::native_resume_snapshot(&st.tabs);
+        st.close_tab_now(id);
+        restore(&mut st);
+        id = st.tabs.list.iter().find(|t| t.native.is_some()).unwrap().id;
+        opened(&mut st, id);
+        assert_eq!(kept(&st, id), want, "after a reopen, typed: {typed:?}");
+        let boxed = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().draft().unwrap().prompt.full;
+        assert_eq!(boxed, typed.unwrap_or(&waiting.text.full), "an empty box takes the draft up");
+    }
+}
+
+fn pick_opus(st: &AppState, id: u64) {
+    *st.native_lives[&id].meter.switch.lock().unwrap() =
+        Some(ModelRef { provider: "Claude".into(), id: "opus".into(), variant: None });
+}
+
+#[test]
+fn a_refused_message_without_its_picture_holds_up_no_model_change_message_or_goal() {
+    use crate::opencode_chat::types::{PICTURE_GONE, PromptText, SendState, Unsent};
+    let (mut st, id, model) = goal_tab_with_two_models("picture-gone-switch");
+    let text = PromptText { full: "Compare these".into(), unavailable: true, ..Default::default() };
+    let damaged = Unsent { id: "damaged".into(), text, cancelling: false };
+    let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
+    pane.adopt_native_work(None, vec![damaged.clone()]);
+    pane.send_held_now(damaged.id.clone());
+    pane.drain(Instant::now());
+    let row = pane.attention_status().unwrap().outgoing.iter().find(|o| o.id == damaged.id).unwrap();
+    assert_eq!(row.state, SendState::Failed(PICTURE_GONE.into()));
+
+    pick_opus(&st, id);
+    stage_send(&mut st, id, "A whole message");
+    st.set_goal(Instant::now(), id, "work");
+    dispatch_send(&mut st, id);
+    wait(&mut st, "the message and the goal", |st| !st.native_goal_active(id));
+    assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().model, "opus");
+    let requests: Vec<_> = model.model_requests().iter().map(|r| r.json()).collect();
+    assert!(requests.iter().all(|r| r["model"] == "opus"));
+    assert!(requests.iter().any(|r| r.to_string().contains("A whole message")));
+    assert!(requests.iter().all(|r| !r.to_string().contains("Compare these")), "never sent");
+    assert_eq!(st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attach().unsent, [damaged], "nor lost");
+}
+
+#[test]
+fn a_missing_pictures_chip_in_the_box_goes_along_to_another_model() {
+    use crate::opencode_chat::types::PromptText;
+    let (mut st, id, model) = goal_tab_with_two_models("picture-chip-switch");
+    let prompt = PromptText { full: "Compare these".into(), unavailable: true, ..Default::default() };
+    let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
+    pane.adopt_native_work(Some(DraftText { prompt: prompt.clone(), ..Default::default() }), vec![]);
+    assert_eq!(pane.draft().unwrap().prompt, prompt);
+    pick_opus(&st, id);
+    st.set_goal(Instant::now(), id, "work");
+    wait(&mut st, "the goal", |st| !st.native_goal_active(id));
+    assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().model, "opus");
+    assert!(model.model_requests().iter().all(|r| !r.json().to_string().contains("Compare these")), "never sent");
+    let draft = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().draft();
+    assert_eq!(draft.unwrap().prompt, prompt, "nor lost");
+}
+
 #[test]
 fn native_goal_switch_precedes_the_next_round() {
     let model = FakeModel::start(
@@ -3300,8 +3662,10 @@ fn an_automatic_summary_refused_for_good_waits_for_the_conversation_to_change() 
     });
 }
 
+/// The session's own stop, which is not the user's: that one ends a requested handover too
+/// (`stop_ends_a_requested_handover`).
 #[test]
-fn stop_blocks_automatic_summaries_and_a_requested_handover_goes_on() {
+fn a_stopped_session_writes_no_automatic_summary_but_a_requested_handover_goes_on() {
     for handover in [false, true] {
         let model = FakeModel::start(vec![
             fake::anthropic_turn(&["done"], &[], Tokens::default()),
@@ -3535,7 +3899,7 @@ fn a_changed_endpoint_blocks_the_thin_retry_and_bounds_writer_reselection() {
         pause();
     }
     session.drain();
-    let (job, _) = st.native_summary_job(id, true, false).unwrap().unwrap();
+    let ((job, _), _) = st.native_summary_job(id, true, false).unwrap().unwrap();
     while model.model_requests().len() < 2 {
         pause();
     }

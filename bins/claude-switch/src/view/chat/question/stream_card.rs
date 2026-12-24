@@ -435,6 +435,8 @@ fn changed(card: &mut Card, reset_form: bool) {
         card.well_rect = None;
         card.well_over = 0.0;
         card.form = Default::default();
+        // Typed for the request that is gone: never the start of the next one's answer.
+        card.field = Default::default();
     }
 }
 
@@ -520,7 +522,6 @@ pub(in crate::view::chat) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> boo
     };
     if sent {
         st.flush();
-        card.field = Default::default();
         card.focus = false;
         card.focus_target = None;
         let _ = now;
@@ -910,6 +911,33 @@ mod tests {
         let (id, input) = allowed(&fake).expect("the answer");
         assert_eq!((id.as_str(), &input["answers"]), ("q2", &serde_json::json!({"Later?": "Tomorrow"})));
         assert_eq!(input["questions"][0]["question"], "Later?", "the request's own input, kept");
+    }
+
+    #[test]
+    fn text_typed_for_a_withdrawn_question_is_not_in_the_next_ones_field() {
+        let (mut app, tab, fake) = app(vec![]);
+        app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().model.chat.pending = None;
+        feed(&mut app, tab, &fake, READY);
+        let ask = |id: &str, question: &str| {
+            format!(
+                r#"{{"type":"control_request","request_id":"{id}","request":{{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{{"questions":[{{"question":"{question}","header":"H","options":[{{"label":"Today","description":""}},{{"label":"Tomorrow","description":""}}],"multiSelect":false}}]}},"tool_use_id":"toolu_{id}"}}}}"#
+            )
+        };
+        feed(&mut app, tab, &fake, &ask("a", "When?"));
+        let field = |app: &mut AppState| {
+            let chat = &mut app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().chat;
+            chat.question.field.text().to_owned()
+        };
+        app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().chat.question.field.set_text("Next week");
+        // The same request read again keeps what is typed.
+        feed(&mut app, tab, &fake, r#"{"type":"keep_alive"}"#);
+        assert_eq!(field(&mut app), "Next week");
+        feed(&mut app, tab, &fake, r#"{"type":"control_cancel_request","request_id":"a"}"#);
+        feed(&mut app, tab, &fake, &ask("b", "Delete it?"));
+        assert!(card(&app, tab).answerable.is_some());
+        assert_eq!(field(&mut app), "");
+        press_on(&mut app, tab, Hit::Answer);
+        assert!(allowed(&fake).is_none(), "the old text answers nothing");
     }
 
     #[test]

@@ -1349,6 +1349,8 @@ fn run_sequence_inner(
                 .find(|t| {
                     let low = t.to_ascii_lowercase();
                     low.contains("handover waits")
+                        || low.contains("given up")
+                        || low.contains("cancelled by stop")
                         || low.contains("nothing to hand over")
                         || low.contains("handover held")
                         || low.contains("destination")
@@ -1887,6 +1889,20 @@ fn run_sequence_inner(
                     }));
                 }
             }
+            EventKind::ModelSwitch if st.native_meter(id).is_some_and(|m| m.change_refused().is_some()) => {
+                // Never both: the pick leaves the handover and the model as they are.
+                if let Some(pane) = st.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut()) {
+                    pane.pick_native_model(ModelRef {
+                        provider: pool.c_name.clone(),
+                        id: "refused".into(),
+                        variant: None,
+                    });
+                }
+                if st.native_meter(id).is_some_and(|m| m.switch.lock().unwrap().is_some()) {
+                    fail("a model change waits beside a handover", &trace);
+                }
+                tick(&mut st);
+            }
             EventKind::ModelSwitch => {
                 let targets = [(&pool.a_name, "sonnet"), (&pool.b_name, "sonnet"), (&pool.c_name, "opus")];
                 let mut target = targets[rng.range(0, targets.len())];
@@ -2007,7 +2023,8 @@ fn run_sequence_inner(
                 let invalid_now = st.native_meter(id).is_some_and(|m| m.is_selection_invalid());
                 let empty_idle =
                     st.native_session(id).is_some_and(|s| s.conversation().messages().is_empty() && !s.is_running());
-                let is_empty_or_refused = staged_undo || invalid_now || empty_idle;
+                let changing = st.native_meter(id).is_some_and(|m| m.handover_refused().is_some());
+                let is_empty_or_refused = staged_undo || invalid_now || empty_idle || changing;
                 st.toasts.clear();
                 st.info = None;
                 st.start_native_handover(id);
@@ -2025,7 +2042,7 @@ fn run_sequence_inner(
                         if !visible_reason {
                             fail(
                                 &format!(
-                                    "Rule 5: refused handover (staged_undo={staged_undo}, invalid={invalid_now}, empty={empty_idle}) showed no visible reason"
+                                    "Rule 5: refused handover (staged_undo={staged_undo}, invalid={invalid_now}, empty={empty_idle}, model change={changing}) showed no visible reason"
                                 ),
                                 &trace,
                             );
@@ -2645,6 +2662,12 @@ fn run_sequence_inner(
         }
     }
     if selection_invalid {
+        if st.native_meter(id).is_some_and(|m| m.change_refused().is_some()) {
+            st.cancel_native_handover(id);
+            for h in handovers.iter_mut().filter(|h| **h == HandoverState::Pending) {
+                *h = HandoverState::Cancelled;
+            }
+        }
         if let Some(pane) = st.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut()) {
             pane.pick_native_model(ModelRef { provider: pool.a_name.clone(), id: "sonnet".into(), variant: None });
         }

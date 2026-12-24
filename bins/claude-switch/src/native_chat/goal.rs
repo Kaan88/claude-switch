@@ -24,6 +24,8 @@ pub(crate) struct Line {
     pub title: String,
     pub detail: String,
     pub active: bool,
+    /// The reviewer reads the answer now.
+    pub checking: bool,
     pub exhausted: bool,
 }
 
@@ -102,6 +104,8 @@ struct Answered {
 }
 
 pub(crate) struct Goal {
+    /// Tells this goal from the one set before or after it with the same words.
+    serial: u64,
     pub text: String,
     pub active: bool,
     round: u8,
@@ -171,7 +175,9 @@ const CHILD: &str = "child:";
 
 impl Goal {
     pub fn restored(text: &str) -> Self {
+        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
+            serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             text: text.into(),
             active: false,
             round: 0,
@@ -309,6 +315,11 @@ impl Goal {
         }
     }
 
+    /// The goal's serial while its first prompt has not gone yet.
+    pub fn unstarted(&self) -> Option<u64> {
+        (self.active && self.round == 0).then_some(self.serial)
+    }
+
     pub fn exhausted(&self) -> bool {
         self.needs_budget
     }
@@ -335,7 +346,8 @@ impl Goal {
         } else {
             format!("Goal · {} of {}", self.round, self.limit)
         };
-        Line { title, detail: self.text.clone(), active: self.active, exhausted: self.exhausted() }
+        let checking = self.active && self.review.is_some();
+        Line { title, detail: self.text.clone(), active: self.active, checking, exhausted: self.exhausted() }
     }
 
     fn check(&mut self, session: &Session, wake: Wake) {

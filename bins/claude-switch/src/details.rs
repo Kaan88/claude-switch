@@ -75,11 +75,7 @@ pub fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {
     // The facts.
     let last = st.last_account.as_ref().filter(|(id, _)| *id == s.id).map(|(_, a)| a.clone());
     let now = now_ms();
-    let when = format!(
-        "{}  ({})",
-        ago(now, s.last_active_ms),
-        local_date_time(s.last_active_ms, claude_switch_core::clock::local_offset_minutes())
-    );
+    let when = format!("{}  ({})", ago(now, s.last_active_ms), local_date_time(s.last_active_ms));
     let mut facts: Vec<(&str, String)> = if s.is_native() {
         let live_tab = st.native_tab_of(&s.id).and_then(|t| t.native.as_ref());
         let model = live_tab.map(|n| n.model.as_str()).or(s.model.as_deref()).unwrap_or("Unknown").to_owned();
@@ -402,9 +398,9 @@ fn related(st: &mut AppState, p: &mut Painter, view: Rect, r: Rect) -> f32 {
     y + 22.0
 }
 
-/// The day and minute of a time in ms since 1970, on a clock `offset` minutes east of UTC.
-pub fn local_date_time(ms: u64, offset: i32) -> String {
-    mdshared_app::fmt::date_time((ms / 1000) as i64, offset)
+/// The day and minute of a time in ms since 1970, on the local clock as it was then.
+pub fn local_date_time(ms: u64) -> String {
+    crate::local_clock::date_time((ms / 1000) as i64)
 }
 
 #[cfg(test)]
@@ -434,14 +430,5 @@ mod tests {
     fn related_rows_never_include_the_selected_session_even_with_different_id_case() {
         assert!(!related_candidate(Some("A-123"), "a-123"));
         assert!(related_candidate(Some("A-123"), "A-124"));
-    }
-
-    #[test]
-    fn the_time_is_shown_on_the_local_clock() {
-        let at = 1_764_191_400_000; // 2025-11-26 21:10 UTC
-        assert_eq!(local_date_time(at, 0), "2025-11-26 21:10");
-        assert_eq!(local_date_time(at, 60), "2025-11-26 22:10");
-        assert_eq!(local_date_time(at, 180), "2025-11-27 00:10");
-        assert_eq!(local_date_time(at, -300), "2025-11-26 16:10");
     }
 }

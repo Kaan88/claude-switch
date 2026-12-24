@@ -102,10 +102,7 @@ impl Details {
             let meta = if shell.is_monitor()
                 && let Some(start) = shell.start_ms
             {
-                let start = mdshared_app::fmt::date_time(
-                    start.div_euclid(1000),
-                    claude_switch_core::clock::local_offset_minutes(),
-                );
+                let start = crate::local_clock::date_time(start.div_euclid(1000));
                 format!("{state} · Started {start}")
             } else {
                 format!("{} · {state}", shell.id)
@@ -160,10 +157,9 @@ pub(super) fn mcp_text(task: &McpTask, running: bool) -> String {
     }
     let status = crate::view::agent_card::mcp_status(task, running);
     text.push_str(&format!("\nStatus · {}", status.word));
-    let offset = claude_switch_core::clock::local_offset_minutes();
     for (label, time) in [("Started", task.start_ms), ("Ended", task.end_ms)] {
         if let Some(ms) = time {
-            text.push_str(&format!("\n{label} · {}", mdshared_app::fmt::date_time(ms.div_euclid(1000), offset)));
+            text.push_str(&format!("\n{label} · {}", crate::local_clock::date_time(ms.div_euclid(1000))));
         }
     }
     if let Some(ms) = task.start_ms.zip(task.end_ms).and_then(|(a, b)| b.checked_sub(a)).filter(|&ms| ms >= 0) {

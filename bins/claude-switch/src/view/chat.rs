@@ -373,6 +373,8 @@ pub struct Chat {
     drawer_height: Option<f32>,
     resizing: Option<(f32, f32)>,
     drawer_focus: bool,
+    /// The drawer was just opened, and the key that did it may still be down (`drops_held_key`).
+    drawer_key_held: bool,
     /// A panel command typed with the drawer open (`shortcuts::prepare_slash`): the keyboard goes
     /// to the drawer only once the command was entered, as the gate writes only while Chat has it.
     focus_after_command: bool,
@@ -1280,6 +1282,19 @@ impl Chat {
         self.drawer_back_to_claude();
         self.drawer = Drawer::Manual;
         self.drawer_focus = true;
+        self.drawer_key_held = true;
+    }
+
+    /// Whether a key for the terminal is only the repeat of the one that opened the drawer (Enter
+    /// held down on "Open terminal"): it would answer what the terminal highlights.
+    pub(crate) fn drops_held_key(&mut self, repeat: bool) -> bool {
+        self.drawer_key_held &= repeat;
+        self.drawer_key_held
+    }
+
+    /// The same for the text such a key types beside its press: Space opens the drawer too.
+    pub(crate) fn drops_held_text(&self, text: &str) -> bool {
+        self.drawer_key_held && text == " "
     }
 
     pub(super) fn shell_manager_focus(&mut self) -> bool {

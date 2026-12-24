@@ -335,11 +335,10 @@ impl AppState {
         }
         self.clear_session_text_focus();
         let at = Instant::now();
+        self.tab_pointer_lost(before);
         if let Some(tab) = before.and_then(|id| self.tabs.get_mut(id)) {
-            tab.focused_term_mut().stop_pointer();
             if let Some(pane) = &mut tab.pane {
                 pane.ui.suspend_motion();
-                pane.chat.end_drag(None);
             }
             if let Some(chat) = &mut tab.opencode_chat {
                 chat.leave_tab();
@@ -368,8 +367,11 @@ impl AppState {
 
     /// Shows a tab ([`SESSIONS`] for the list).
     pub fn show_tab(&mut self, id: u64) {
-        let before = self.tabs.active;
+        let (before, shown) = (self.tabs.active, self.tabs.shown_id());
         if self.tabs.activate(id) {
+            if self.tabs.shown_id() != shown {
+                self.tab_pointer_lost(before);
+            }
             self.report_switch(before);
             self.see_shown();
             if !self.terminal_shown() {
@@ -380,8 +382,11 @@ impl AppState {
     }
 
     pub fn step_tab(&mut self, forward: bool) {
-        let before = self.tabs.active;
+        let (before, shown) = (self.tabs.active, self.tabs.shown_id());
         self.tabs.step(forward);
+        if self.tabs.shown_id() != shown {
+            self.tab_pointer_lost(before);
+        }
         self.report_switch(before);
         self.see_shown();
         if !self.terminal_shown() {
@@ -499,6 +504,7 @@ impl AppState {
         self.delete_after_dropped(id);
         let before = self.tabs.active;
         if before == Some(id) {
+            self.tab_pointer_lost(before);
             self.tabs.close(id);
             let now = self.tabs.active;
             if let Some(tab) = now.and_then(|n| self.tabs.get_mut(n)) {
@@ -686,6 +692,11 @@ impl AppState {
 
     /// A key press while a terminal tab is shown and nothing is over it.
     pub fn term_key(&mut self, now: Instant, k: &KeyPress) {
+        if let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut())
+            && pane.chat.drops_held_key(k.repeat)
+        {
+            return;
+        }
         let Some(tab) = self.tabs.shown() else { return };
         let id = tab.id;
         let pane = tab.focused_pane();
@@ -757,8 +768,11 @@ impl AppState {
         }
     }
 
-    /// Text an input method committed.
+    /// Text an input method committed, or a key typed beside its press.
     pub fn term_text(&mut self, text: &str) {
+        if self.tabs.shown().and_then(|tab| tab.pane.as_ref()).is_some_and(|pane| pane.chat.drops_held_text(text)) {
+            return;
+        }
         self.typing.frame = crate::typing::KeyFrame::Terminal;
         crate::keytrace::to_terminal();
         self.note_chat_terminal_input();

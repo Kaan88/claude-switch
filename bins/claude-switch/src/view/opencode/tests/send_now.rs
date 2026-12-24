@@ -41,6 +41,10 @@ fn a_native_held_row_describes_sending_only_that_message() {
         send_now_button(&pane.send_now_gate(), &RunState::Idle, &SendState::Held),
         (true, "Start a new turn with this message."),
     );
+    // One that a staged undo holds up goes with Redo too.
+    pane.status.native_sends_redo = vec![pane.status.outgoing[0].id.clone()];
+    let rows = pane.measure_outgoing(&mut painter, 600.0);
+    assert_eq!(rows[0].note, "Goes in after Redo, or when you choose Send now.");
 }
 
 /// The composer's "not sent" stays while any message is held, and goes with the last one.
@@ -80,7 +84,135 @@ fn a_held_row_that_waits_for_a_model_change_says_that_it_goes_by_itself() {
     let rows = pane.measure_outgoing(&mut painter, 600.0);
     assert_eq!(rows[0].note, "Goes in once the model has changed.");
     draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
-    assert!(pane.outgoing_disabled.iter().any(|(_, hit)| *hit == send_now(&id)), "Send now is not offered");
+    let drawn = pane.outgoing_hits.iter().chain(&pane.outgoing_disabled);
+    assert!(drawn.clone().all(|(_, hit)| *hit != send_now(&id)), "Send now is not offered");
+    assert!(drawn.clone().any(|(_, hit)| *hit == OutgoingHit::TakeBack(id.clone())));
+}
+
+/// So does one that waits in this session's own line, whatever its state says.
+#[test]
+fn a_row_in_the_line_says_what_it_waits_for_and_offers_only_take_back() {
+    let now = Instant::now();
+    let mut status = queued(RunState::Idle, false);
+    status.outgoing[0].state = SendState::Held;
+    status.native_line = vec![("q1".into(), "Goes in once the picture check is done."), ("q2".into(), "Second.")];
+    let (mut pane, port) = pane_with(status, now);
+    pane.set_native();
+    let mut gfx = Gfx::new();
+    let mut bmp = Bitmap::new(900, 700);
+    let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+    for (row, note) in
+        pane.measure_outgoing(&mut painter, 600.0).iter().zip(["Goes in once the picture check is done.", "Second."])
+    {
+        assert_eq!((row.note.as_str(), row.strip_label), (note, Some("Waiting")));
+        assert_eq!(row.buttons.iter().map(|b| b.label).collect::<Vec<_>>(), ["Take back"]);
+    }
+    pane.activate_outgoing(send_now("q1"), now);
+    assert!(port.take_commands().is_empty(), "nor by a key pressed on an older frame");
+}
+
+/// What is still being saved when the user presses Stop is kept, and not sent once it is saved. A
+/// command goes back into the box: it has no form that waits.
+#[test]
+fn stop_holds_what_is_still_being_saved() {
+    use crate::opencode_chat_tab::ChatPane;
+    use mdshared_ui::host::KeyPress;
+    let now = Instant::now();
+    for send_now_instead in [false, true] {
+        let (mut pane, port) = pane_with(queued(RunState::Running, false), now);
+        pane.set_native();
+        port.set_native_endpoint(claude_switch_core::config::Endpoint { name: "gw".into(), ..Default::default() });
+        let _ = pane.paste("Being saved", None, now);
+        let enter = KeyPress { name: Some(KeyName::Enter), mods: Mods::default(), text: None, repeat: false };
+        assert!(ChatPane::key(&mut pane, now, &enter).checkpoint_send);
+        pane.defer_checkpoint = true;
+        pane.stage_send(StagedOpKind::Compact {
+            record: Unsent::new("cmd", "/compact"),
+            cleanup: crate::view::opencode::composer::DraftCleanup::FullDraft,
+        });
+        pane.defer_checkpoint = false;
+        pane.tag_staged_ops(1);
+        if send_now_instead {
+            pane.activate_outgoing(send_now("q1"), now);
+        } else {
+            pane.send_stop();
+        }
+        let sent = port.take_commands();
+        assert!(matches!(&sent[..], [Command::Stop | Command::SendNow { .. }]), "{sent:?}");
+        pane.dispatch_staged_ops(1);
+        let commands = port.take_commands();
+        assert!(
+            matches!(&commands[..], [Command::Adopt { unsent, .. }] if unsent[0].text.full == "Being saved"),
+            "{commands:?}"
+        );
+        assert_eq!(pane.composer.text(), "/compact");
+    }
+}
+
+/// Send again has no saving to wait for: it would pass the message sent before it.
+#[test]
+fn send_again_waits_until_an_earlier_message_is_saved() {
+    let now = Instant::now();
+    let mut status = queued(RunState::Idle, false);
+    status.outgoing.truncate(1);
+    status.outgoing[0].state = SendState::Failed("No pictures".into());
+    let (mut pane, port) = pane_with(status, now);
+    pane.set_native();
+    port.set_native_endpoint(claude_switch_core::config::Endpoint { name: "gw".into(), ..Default::default() });
+    let _ = pane.paste("Being saved", None, now);
+    let enter =
+        mdshared_ui::host::KeyPress { name: Some(KeyName::Enter), mods: Mods::default(), text: None, repeat: false };
+    assert!(crate::opencode_chat_tab::ChatPane::key(&mut pane, now, &enter).checkpoint_send);
+    pane.tag_staged_ops(1);
+    draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+    let again = OutgoingHit::Resend("q1".into());
+    assert!(pane.outgoing_hit_rect(&again).is_none(), "shown, and takes no press");
+    pane.activate_outgoing(again.clone(), now);
+    assert!(port.take_commands().is_empty(), "nor by a key pressed on an older frame");
+    pane.dispatch_staged_ops(1);
+    assert!(matches!(&port.take_commands()[..], [Command::Send { .. }]));
+}
+
+/// Take back is saved first. Until then the message must not go by itself.
+#[test]
+fn take_back_holds_the_message_before_it_is_saved() {
+    let now = Instant::now();
+    let mut status = queued(RunState::Idle, false);
+    status.outgoing[0].state = SendState::Held;
+    status.native_line = vec![("q1".into(), "Goes in once the picture check is done.")];
+    let (mut pane, port) = pane_with(status, now);
+    pane.set_native();
+    pane.defer_checkpoint = true;
+    pane.activate_outgoing(OutgoingHit::TakeBack("q1".into()), now);
+    assert_eq!(port.inner.lock().unwrap().held_back, ["q1"]);
+    assert!(port.take_commands().is_empty(), "taken back once it is saved");
+}
+
+/// Work that goes on after the turn: the tab must not look idle, and a handover can be cancelled.
+#[test]
+fn a_summary_or_a_goals_check_shows_as_work() {
+    use crate::opencode_chat_tab::ChatPane;
+    let now = Instant::now();
+    let base = || Status { outgoing: Vec::new(), ..queued(RunState::Idle, false) };
+    let goal = |checking| crate::native_chat::goal::Line {
+        title: "Goal".into(),
+        detail: "work".into(),
+        active: true,
+        checking,
+        exhausted: false,
+    };
+    for (status, works) in [
+        (Status { native_goal: Some(goal(false)), ..base() }, false),
+        (Status { native_goal: Some(goal(true)), ..base() }, true),
+        (Status { native_writing: true, ..base() }, true),
+    ] {
+        let (mut pane, _) = pane_with(status, now);
+        pane.set_native();
+        assert_eq!(pane.background_running(), works);
+    }
+    let writing = Status { native_writing: true, native_handover_writing: true, ..base() };
+    let bar = crate::view::opencode::composer::state_infobar(&writing, true).expect("the handover's bar");
+    assert!(format!("{bar:?}").contains("Cancel"));
 }
 
 fn tip_rect(pane: &OpenCodePane, id: &str) -> Rect {
@@ -267,4 +399,44 @@ fn an_idle_send_now_says_it_is_sending_not_stopping() {
     let mut bmp = Bitmap::new(900, 700);
     let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
     assert_eq!(pane.measure_outgoing(&mut p, 600.0)[0].note, HELD_SENDING_NOTE);
+}
+
+#[test]
+fn a_waiting_message_whose_picture_is_gone_is_marked_and_comes_back_to_the_box_with_its_text() {
+    use crate::opencode_chat::types::PromptText;
+    let now = Instant::now();
+    let text = |pictures: Vec<claude_switch_core::transcript::Picture>| PromptText {
+        full: "Compare these".into(),
+        pictures: pictures.into(),
+        unavailable: true,
+        ..Default::default()
+    };
+    for (text, row) in [
+        (text(vec![]), "[Picture unavailable] Compare these"),
+        (text(vec![sample_picture()]), "[Picture unavailable] [Picture] Compare these"),
+    ] {
+        let mut st = queued(RunState::Idle, false);
+        st.outgoing = vec![Outgoing { id: "q1".into(), text: text.clone(), state: SendState::Held }];
+        let (mut pane, port) = pane_with(st, now);
+        let (mut gfx, mut bmp) = (Gfx::new(), Bitmap::new(900, 700));
+        let rows = pane.measure_outgoing(&mut Painter::new(&mut bmp, &mut gfx, 1.0), 600.0);
+        assert_eq!((rows[0].bubble_text.as_str(), rows[0].first_line.as_str()), (row, row));
+
+        let take = pane.outgoing_hit_rect(&OutgoingHit::TakeBack("q1".into())).expect("Take back");
+        click(&mut pane, take, now);
+        assert!(matches!(&port.take_commands()[..], [Command::TakeBack { id, .. }] if id == "q1"));
+        port.push(Update::PutBack { id: "q1".into(), text: text.clone() });
+        pane.drain();
+        assert_eq!(pane.composer.prompt(), text, "its words, the picture that is left, and the mark");
+        draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+        pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+        assert!(port.take_commands().is_empty(), "nor does the box send it with a picture missing");
+
+        draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+        let remove = pane.composer.hit_rect(ToolbarHit::RemovePicture(0)).expect("the missing picture's chip");
+        click(&mut pane, remove, now);
+        pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+        let Some(Command::Send { text: sent, .. }) = port.take_commands().pop() else { panic!("sent") };
+        assert_eq!(sent, PromptText { unavailable: false, ..text });
+    }
 }

@@ -4,7 +4,7 @@
 /// The system's current offset from UTC in minutes, positive east of Greenwich (Berlin in
 /// winter is 60, New York in summer is -240), with daylight saving time counted while it is in
 /// force. Read again on every call, so a change of the time zone or of daylight time shows at
-/// once. 0 where it cannot be read, and on systems other than Windows.
+/// once. 0 where it cannot be read.
 pub fn local_offset_minutes() -> i32 {
     imp::offset()
 }
@@ -37,11 +37,31 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 mod imp {
     pub(super) fn offset() -> i32 {
-        0
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        super::unix_local(now.as_secs() as i64).map_or(0, |tm| (tm.tm_gmtoff / 60) as i32)
     }
+}
+
+/// Local wall time of `secs` since 1970 by the system's time zone, looked up again on every call:
+/// `localtime_r` alone keeps the zone the program started with.
+#[cfg(unix)]
+pub fn unix_local(secs: i64) -> Option<libc::tm> {
+    // The libc crate has it for Windows only.
+    unsafe extern "C" {
+        fn tzset();
+    }
+    // SAFETY: an all-zero `tm` is a valid value of this plain C struct (numbers and a null name).
+    let mut out: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `tzset` takes nothing and locks the C library's zone itself. Both pointers are to
+    // distinct live values; the call keeps neither.
+    let read = unsafe {
+        tzset();
+        !libc::localtime_r(&secs, &mut out).is_null()
+    };
+    read.then_some(out)
 }
 
 #[cfg(test)]

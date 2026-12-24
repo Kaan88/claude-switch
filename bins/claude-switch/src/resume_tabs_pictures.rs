@@ -32,7 +32,7 @@ fn path(file: &Path, hash: &str) -> PathBuf {
 }
 
 fn visit<E>(rows: &mut [Value], mut picture: impl FnMut(&mut Value) -> Result<(), E>) -> Result<(), E> {
-    for row in rows.iter_mut().filter(|r| r["kind"] == "opencode") {
+    for row in rows.iter_mut().filter(|r| r["kind"] == "opencode" || r["kind"] == "native") {
         let chat = if row["mode"] == "terminal" {
             let Some(parked) = row.get_mut("parkedChat") else { continue };
             parked
@@ -79,24 +79,31 @@ pub(super) fn resolve(prompt: &mut PromptText, items: &Value, files: &Files) {
         prompt.load_files(items, true);
         return;
     }
-    let resolved: Option<Vec<Picture>> = parts
+    let resolved: Vec<Picture> = parts
         .iter()
-        .map(|item| {
+        .filter_map(|item| {
             let mut pic = files.get(item["pictureSha256"].as_str()?)?.clone();
             pic.media_type = item["mime"].as_str()?.to_owned();
             Some(pic)
         })
         .collect();
-    if let Some(resolved) = resolved {
-        prompt.pictures = resolved.into();
-    } else {
-        prompt.unavailable = true;
-    }
+    prompt.unavailable = resolved.len() < parts.len();
+    prompt.pictures = resolved.into();
+}
+
+/// Whether `text` names a picture [`restore`] left out.
+pub(super) fn missing(text: &str, files: &Files) -> bool {
+    let mut missing = false;
+    let _ = check(text, |hash, _| {
+        missing |= !files.contains_key(hash);
+        Ok(0)
+    });
+    missing
 }
 
 // Both directions charge every reference, even if multiple tabs share a file.
 // Finish validation before creating files or replacing the previous snapshot.
-fn check(text: &str, mut size: impl FnMut(&str, &str, usize) -> io::Result<usize>) -> io::Result<()> {
+fn check(text: &str, mut size: impl FnMut(&str, &str) -> io::Result<usize>) -> io::Result<()> {
     if !text.contains("\"pictureSha256\"") {
         return Ok(());
     }
@@ -107,7 +114,7 @@ fn check(text: &str, mut size: impl FnMut(&str, &str, usize) -> io::Result<usize
         let Some(hash) = item.get("pictureSha256") else { return Ok(()) };
         let hash = hash.as_str().filter(|s| valid(s)).ok_or_else(bad)?;
         let mime = item["mime"].as_str().filter(|s| s.starts_with("image/") && s.len() <= 128).ok_or_else(bad)?;
-        let len = size(hash, mime, room.min(MAX_FILE))?;
+        let len = size(hash, mime)?;
         if len > MAX_FILE {
             return Err(bad());
         }
@@ -120,7 +127,7 @@ fn check(text: &str, mut size: impl FnMut(&str, &str, usize) -> io::Result<usize
 
 pub(super) fn stage(file: &Path, text: &str, files: &Files) -> Result<BTreeSet<String>, Refusal> {
     let mut keep = BTreeSet::new();
-    check(text, |hash, _, _| {
+    check(text, |hash, _| {
         let bytes =
             files.get(hash).and_then(Picture::bytes).ok_or_else(|| io::Error::other("Missing saved picture"))?;
         keep.insert(hash.to_owned());
@@ -139,21 +146,28 @@ pub(super) fn stage(file: &Path, text: &str, files: &Files) -> Result<BTreeSet<S
     Ok(keep)
 }
 
+/// The saved pictures, without one whose file is gone or damaged: its draft or message comes
+/// back with its text and says that a picture is missing ([`resolve`]). A file that is there but
+/// cannot be read just now is an error, so the load is tried again: saved over without it, it
+/// would be removed.
 pub(super) fn restore(file: &Path, text: &str) -> io::Result<Files> {
     let mut files = Files::new();
-    check(text, |hash, mime, limit| {
+    check(text, |hash, mime| {
         if let Some(pic) = files.get(hash) {
             return Ok(pic.bytes().unwrap().len());
         }
         let p = path(file, hash);
-        if !fs::symlink_metadata(&p).map_err(io::Error::other)?.is_file() {
-            return Err(io::Error::other("Invalid saved picture"));
+        match fs::symlink_metadata(&p) {
+            Ok(meta) if meta.is_file() && meta.len() <= MAX_FILE as u64 => {}
+            Ok(_) => return Ok(0),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(io::Error::other(e)),
         }
-        let bytes = read_bounded(&p, limit).map_err(io::Error::other)?;
+        let bytes = read_bounded(&p, MAX_FILE).map_err(io::Error::other)?;
         let len = bytes.len();
         let pic = Picture::inline(mime, bytes);
         if key(&pic) != hash {
-            return Err(io::Error::other("Saved picture changed"));
+            return Ok(0);
         }
         files.insert(hash.to_owned(), pic);
         Ok(len)
@@ -241,11 +255,93 @@ mod tests {
             disk::write(f, &text, None, &files).unwrap();
         }
         let blob = path(&file, &key(&pic));
+        let blank = |files: &Files| {
+            let rows = crate::resume_tabs::decode_with(&text, files);
+            let draft = rows[0].saved_chat().unwrap().1.unwrap().prompt;
+            assert!(draft.unavailable && draft.pictures.is_empty());
+            let queued = rows[1].parked().unwrap().0.unsent;
+            assert_eq!(queued[0].text.full, "another tab");
+            assert!(queued[0].text.unavailable && queued[0].text.pictures.is_empty());
+        };
         fs::write(&blob, b"b").unwrap();
-        assert!(disk::load(&file).is_err());
+        blank(&disk::load(&file).unwrap().1);
         fs::remove_file(&blob).unwrap();
-        assert_ne!(disk::load(&file).unwrap_err().kind(), io::ErrorKind::NotFound);
+        let (saved, images) = disk::load(&file).unwrap();
+        assert_eq!(saved, text);
+        assert!(missing(&saved, &images));
+        blank(&images);
         disk::remove_parts(&file);
-        assert_eq!(disk::read(&other).unwrap(), text);
+        let (saved, images) = disk::load(&other).unwrap();
+        assert_eq!(saved, text);
+        assert!(!missing(&saved, &images));
+    }
+
+    #[test]
+    fn a_damaged_picture_larger_than_the_room_left_is_left_out_and_the_rest_loads() {
+        let dir = crate::testing::Scratch::created("oc-picture-room");
+        let file = dir.join("tabs.json");
+        let large = Picture::inline("image/png", vec![42; 20 * 1024 * 1024]);
+        let damaged = Picture::inline("image/png", vec![7]);
+        for pic in [&large, &damaged] {
+            fs::write(path(&file, &key(pic)), pic.bytes().unwrap()).unwrap();
+        }
+        // 51 of 20 MiB leave 4 MiB of the total.
+        let mut pictures = vec![large.clone(); 51];
+        pictures.push(damaged.clone());
+        let mut files = Files::new();
+        let text = json!([{"kind": "native", "draftFiles": references(&pictures, &mut files)}]).to_string();
+        assert_eq!(restore(&file, &text).unwrap(), files);
+        fs::write(path(&file, &key(&damaged)), vec![0; 6 * 1024 * 1024]).unwrap();
+        let restored = restore(&file, &text).unwrap();
+        assert_eq!(restored.keys().collect::<Vec<_>>(), [&key(&large)]);
+        assert!(missing(&text, &restored));
+    }
+
+    #[test]
+    fn one_missing_picture_leaves_the_others_and_the_text_of_its_draft() {
+        use crate::opencode_chat::types::DraftText;
+        use crate::resume_tabs::{Entry, decode_with, encode_with, read_chat};
+        let dir = crate::testing::Scratch::created("oc-picture-one-missing");
+        let file = dir.join("tabs.json");
+        let (gone, kept) = (Picture::inline("image/png", vec![1]), Picture::inline("image/png", vec![2]));
+        let mut files = Files::new();
+        let mut chat = read_chat(&json!({}), &files);
+        let mut prompt = PromptText::from("compare these");
+        prompt.pictures = vec![gone.clone(), kept.clone()].into();
+        chat.draft = Some(DraftText { prompt, ..Default::default() });
+        let text = encode_with([Entry::opencode_chat(dir.to_path_buf(), true, chat, 0)], &mut files);
+        disk::write(&file, &text, None, &files).unwrap();
+        fs::remove_file(path(&file, &key(&gone))).unwrap();
+        let (saved, images) = disk::load(&file).unwrap();
+        let rows = decode_with(&saved, &images);
+        let draft = rows[0].saved_chat().unwrap().1.unwrap().prompt;
+        assert_eq!(draft.full, "compare these");
+        assert_eq!(*draft.pictures, [kept]);
+        assert!(draft.unavailable, "the draft says that one is missing");
+    }
+
+    #[test]
+    fn pictures_of_a_native_tabs_draft_are_saved_with_it() {
+        use crate::opencode_chat::types::DraftText;
+        use crate::resume_tabs::{decode_with, encode_with, native_of, read_chat};
+        let dir = crate::testing::Scratch::created("native-picture-save");
+        let file = dir.join("tabs.json");
+        let pic = Picture::inline("image/png", vec![7; 64]);
+        let row = json!({"kind": "native", "folder": dir.to_str().unwrap(), "active": true, "mode": "open",
+            "session": "0f8fad5b-d9cb-469f-a165-70867728950e", "endpoint": "Claude", "model": "sonnet"});
+        let mut files = Files::new();
+        let mut entry = native_of(&row, &files).expect("a native row");
+        let mut chat = read_chat(&json!({}), &files);
+        let mut prompt = PromptText::from("what is this?");
+        prompt.pictures = vec![pic.clone()].into();
+        chat.draft = Some(DraftText { prompt, ..Default::default() });
+        entry.opencode_chat = Some(chat);
+        let text = encode_with([entry], &mut files);
+        disk::write(&file, &text, None, &files).unwrap();
+        let (saved, images) = disk::load(&file).unwrap();
+        let rows = decode_with(&saved, &images);
+        let draft = &rows[0].opencode_chat.as_ref().unwrap().draft.as_ref().unwrap().prompt;
+        assert!(!draft.unavailable, "the picture is there after a restart");
+        assert_eq!(*draft.pictures, [pic]);
     }
 }

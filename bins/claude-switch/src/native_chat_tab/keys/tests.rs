@@ -284,7 +284,7 @@ fn after(change: Change) -> (Option<&'static str>, Option<&'static str>, bool) {
 impl Fixture {
     /// The tab's summary, written to its end.
     fn summary(&mut self) -> Result<String, String> {
-        let (job, _basis) = self.st.native_summary_job(self.id, false, false)?.expect("a summary is started");
+        let ((job, _basis), _) = self.st.native_summary_job(self.id, false, false)?.expect("a summary is started");
         let deadline = Instant::now() + Duration::from_secs(40);
         while job.running() {
             assert!(Instant::now() < deadline, "the summary did not end");
@@ -749,6 +749,58 @@ fn check_handover(case: &str, send_now: bool) {
         );
         assert!(shows_old.reads() > 0, "the store was not read while it showed the old key");
     }
+}
+
+/// The summary's key is refused after the user picked another model and sent a message for it: the
+/// change is made, and the message does not go into the empty conversation.
+#[test]
+fn a_message_for_the_next_model_waits_when_the_summary_before_it_is_refused() {
+    use super::super::tests::{dispatch_send, stage_send};
+    use crate::opencode_chat::types::SendState;
+    let (release, gate) = std::sync::mpsc::channel();
+    let reply = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let summary = fake::Reply::Gate(gate, Box::new(reply(r#"{"goal":"continue-fixture"}"#)));
+    let mut f = fixture_with("late-refusal", vec![reply("Original answer."), summary], script("."), &|_, _| {});
+    let id = f.id;
+    let source = f.st.native_session(id).unwrap();
+    source.send("Original prompt");
+    // Not drained by the window, which would ask for a title.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while source.is_running() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    source.drain();
+    f.st.start_native_handover(id);
+    wait(&mut f, "summary request", |f| f.asked() >= 2);
+    let (started, reading) = std::sync::mpsc::channel();
+    let (refuse, gate) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Mutex::new(gate);
+    super::NEXT_LOADER.set(Some(Box::new(move || {
+        let _ = started.send(());
+        let _ = gate.lock().unwrap().recv();
+        Err("Fixture key unavailable".into())
+    })));
+    release.send(()).unwrap();
+    wait(&mut f, "the summary's key is read", |_| reading.try_recv().is_ok());
+    let status =
+        |f: &Fixture| f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().clone();
+    wait(&mut f, "the summary is on its way", |f| status(f).outgoing.iter().any(|o| o.state == SendState::Sending));
+    let pick = ModelRef { provider: f.b_name.clone(), id: "sonnet".into(), variant: None };
+    f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(pick);
+    stage_send(&mut f.st, id, "Apply what we agreed on");
+    dispatch_send(&mut f.st, id);
+    assert_eq!(f.st.native_meter(id).unwrap().switch_sends.lock().unwrap().len(), 1, "it waits for the change");
+    drop(refuse);
+    wait(&mut f, "the tab is on B", |f| {
+        f.st.tabs.get(id).unwrap().native.as_ref().unwrap().endpoint == f.b_name && f.ready(id)
+    });
+    f.turn_ends(id);
+    assert!(f.b.model_requests().is_empty(), "nothing goes without the summary");
+    let status = status(&f);
+    assert_eq!(status.outgoing.len(), 2);
+    assert!(status.outgoing.iter().all(|o| o.state == SendState::Held), "{:?}", status.outgoing);
+    assert!(status.outgoing[0].text.handover && status.native_sends_waiting.is_empty());
 }
 
 #[test]
@@ -1486,8 +1538,7 @@ fn background_completion_wakes_once_after_model_switch_and_mcp_restart() {
 }
 
 #[test]
-fn model_switch_and_mcp_restart_wait_for_in_flight_handover() {
-    use crate::opencode_chat::types::SendState;
+fn an_in_flight_handover_refuses_a_model_switch_and_holds_an_mcp_restart() {
     for mode in ["switch-succeeded", "switch-failed", "mcp-waits"] {
         let (release, gate) = std::sync::mpsc::channel();
         let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
@@ -1529,6 +1580,7 @@ fn model_switch_and_mcp_restart_wait_for_in_flight_handover() {
             f.st.native_meter(id).unwrap().allow_mcp.lock().unwrap().push((server.name, mark));
         } else {
             pick(&mut f, b.clone());
+            assert!(f.st.native_meter(id).unwrap().switch.lock().unwrap().is_none(), "{mode}: refused");
         }
         for _ in 0..5 {
             f.st.drain_opencode_chats(Instant::now());
@@ -1544,27 +1596,23 @@ fn model_switch_and_mcp_restart_wait_for_in_flight_handover() {
         wait(&mut f, "handover finished", |f| !f.st.native_writing(id));
         match mode {
             "switch-succeeded" => {
-                wait(&mut f, "switched to B after handover", |f| {
-                    f.st.native_lives[&id].endpoint.as_ref().is_some_and(|e| e.base_url == f.b.url)
-                });
-                let new_session_id = f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session.clone();
-                assert_ne!(new_session_id, old_session_id, "handover must open a new session");
-                let status = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
-                assert!(
-                    status
-                        .outgoing
+                wait(&mut f, "the summary went in on A", |f| {
+                    f.a.model_requests()
                         .iter()
-                        .any(|o| o.state == SendState::Held && o.text.full.contains("Keep this handover summary")),
-                    "handover summary must be kept held, never silently dropped: {:?}",
-                    status.outgoing
-                );
-                assert!(f.b.model_requests().is_empty(), "held handover must wait for user review on B");
+                        .skip(3)
+                        .any(|r| r.json().to_string().contains("Keep this handover summary"))
+                });
+                let native = f.st.tabs.get(id).unwrap().native.clone().unwrap();
+                assert_ne!(native.session, old_session_id, "handover must open a new session");
+                assert_eq!(native.endpoint, f.a_name);
+                assert!(f.b.model_requests().is_empty());
             }
             "switch-failed" => {
-                wait(&mut f, "failed handover releases switch to B", |f| {
+                assert_eq!(f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session, old_session_id);
+                pick(&mut f, b.clone());
+                wait(&mut f, "a pick is taken again", |f| {
                     f.st.native_lives[&id].endpoint.as_ref().is_some_and(|e| e.base_url == f.b.url)
                 });
-                assert_eq!(f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session, old_session_id);
             }
             "mcp-waits" => {
                 wait(&mut f, "new session opened with MCP applied", |f| {
@@ -1791,7 +1839,6 @@ fn switch_waiting_for_summary_shows_composer_bar_and_cancels() {
         say("Initial."),
         say("Title"),
         fake::Reply::Gate(gate, Box::new(say(r#"{"goal":"Summary done"}"#))),
-        say("Continued on A."),
         say("Title 2"),
     ];
     let mut f = fixture_with("switch-summary-cancel", a_replies, script("B"), &|_, _| {});
@@ -1801,7 +1848,8 @@ fn switch_waiting_for_summary_shows_composer_bar_and_cancels() {
     f.turn_ends(id);
     wait(&mut f, "title settled", |f| f.st.native_session(id).is_some_and(|s| s.title().is_some()));
 
-    f.st.start_native_handover(id);
+    // A compaction's summary: a handover would refuse the pick.
+    f.st.ask_native_compaction(id);
     wait(&mut f, "summary in flight", |f| f.a.model_requests().len() >= 3);
     f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
         provider: b,
@@ -1813,7 +1861,7 @@ fn switch_waiting_for_summary_shows_composer_bar_and_cancels() {
     assert!(status.native_switch_waiting, "composer must show that the model switch is waiting for the summary");
     assert_eq!(status.notice.as_deref(), Some(crate::native_chat::WAITS_FOR_SUMMARY));
 
-    // Cancel from the composer action: pending switch is cleared and tab stays on A after handover.
+    // Cancel from the composer action: pending switch is cleared and tab stays on A after it.
     f.st.cancel_native_switch(id);
     f.st.drain_opencode_chats(Instant::now());
     let status = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
@@ -1821,7 +1869,7 @@ fn switch_waiting_for_summary_shows_composer_bar_and_cancels() {
     assert!(f.st.native_meter(id).unwrap().switch.lock().unwrap().is_none());
 
     release.send(()).unwrap();
-    wait(&mut f, "handover finished", |f| !f.st.native_writing(id));
+    wait(&mut f, "summary finished", |f| !f.st.native_writing(id));
     assert_eq!(f.st.tabs.get(id).unwrap().native.as_ref().unwrap().endpoint, f.a_name);
     assert!(f.b.model_requests().is_empty());
 }
@@ -3204,26 +3252,14 @@ fn handover_does_not_start_while_selection_is_invalid() {
     let id = f.id;
     let old_sid = f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session.clone();
 
-    // Start a turn on A, pick B, queue a handover while A runs, then invalidate B in Settings.
+    // Start a turn on A and queue a handover while A runs; then the selection becomes invalid.
     f.say(id, "Run on A");
     wait(&mut f, "turn on A in flight", |f| {
         f.a.model_requests().len() == 1 && f.st.native_session(id).is_some_and(|s| s.is_running())
     });
-    f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
-        provider: f.b_name.clone(),
-        id: "sonnet".into(),
-        variant: None,
-    });
-    f.st.switch_native_models();
     f.st.start_native_handover(id);
     assert!(f.st.native_lives[&id].handover_waiting);
-
-    // Replace B in Settings so the pending selection becomes invalid while A is still running.
-    f.keys.remove_queued("Keys fixture B").unwrap();
-    f.keys.save_at("Keys fixture B", Some(&f.origin_a), KA2).unwrap();
-    f.st.config.native_agent.endpoints[1].base_url = f.a.url.clone();
-    f.st.save_config();
-    f.st.check_native_points(Instant::now());
+    f.st.native_meter(id).unwrap().invalidate_selection();
     assert!(f.st.native_meter(id).unwrap().is_selection_invalid());
 
     // Let A finish. Neither the waiting handover nor a fresh start_native_handover may fire while invalid.
@@ -3238,7 +3274,7 @@ fn handover_does_not_start_while_selection_is_invalid() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(!f.st.native_lives[&id].writing_summary(), "handover must not start writing while selection is invalid");
-    assert!(f.st.native_lives[&id].handover_waiting, "handover stays waiting until a valid pick is made");
+    assert!(f.st.native_lives[&id].handover_waiting, "the handover waits until it is cancelled");
     assert_eq!(f.a.model_requests().len(), 1, "no summary request may be sent to A while selection is invalid");
     assert_eq!(f.b.model_requests().len(), 0);
     assert_eq!(f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session, old_sid);
@@ -3293,7 +3329,7 @@ fn model_switch_succeeds_during_staged_undo_and_routes_next_prompt_to_picked_end
 }
 
 #[test]
-fn handover_completion_does_not_bypass_pending_switch_invalidation() {
+fn a_pick_refused_during_a_handover_is_not_made_once_it_ends() {
     let (release_summary, summary_gate) = std::sync::mpsc::channel();
     let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
     let c = FakeModel::start(vec![say("Unexpected reply on C.")]);
@@ -3310,7 +3346,7 @@ fn handover_completion_does_not_bypass_pending_switch_invalidation() {
     f.turn_ends(id);
     wait(&mut f, "title settled", |f| f.st.native_session(id).is_some_and(|s| s.title().is_some()));
 
-    // Start a handover summary on A; while it writes, pick B (which waits for the handover).
+    // Start a handover summary on A; while it writes, pick B.
     f.st.start_native_handover(id);
     wait(&mut f, "summary in flight", |f| f.a.model_requests().len() >= 3);
     f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
@@ -3318,11 +3354,9 @@ fn handover_completion_does_not_bypass_pending_switch_invalidation() {
         id: "sonnet".into(),
         variant: None,
     });
-    assert!(f.st.native_meter(id).unwrap().switch.lock().unwrap().is_some());
+    assert!(f.st.native_meter(id).unwrap().switch.lock().unwrap().is_none());
 
-    // Replace B in Settings with C, then let the handover finish and run take_native_handovers()
-    // BEFORE switch_native_models() (exact tick order). The carried pending pick must still be
-    // invalidated rather than silently switching to C.
+    // Replace B in Settings with C, then let the handover finish: the tab goes on where it was.
     f.keys.remove_queued("Keys fixture B").unwrap();
     f.keys.save_at("Keys fixture B", Some(&origin_c), KB2).unwrap();
     f.st.config.native_agent.endpoints[1].base_url = c.url.clone();
@@ -3337,15 +3371,8 @@ fn handover_completion_does_not_bypass_pending_switch_invalidation() {
     f.st.check_native_points(Instant::now());
     f.st.drain_opencode_chats(Instant::now());
 
-    assert!(
-        f.st.native_meter(id).unwrap().is_selection_invalid(),
-        "pending switch to replaced B carried across handover must be invalidated"
-    );
-    assert_ne!(
-        f.st.native_lives[&id].endpoint.as_ref().map(|e| e.base_url.as_str()),
-        Some(c.url.as_str()),
-        "tab must not silently switch to replaced server C"
-    );
+    assert!(!f.st.native_meter(id).unwrap().is_selection_invalid());
+    assert_eq!(f.st.native_lives[&id].endpoint.as_ref().map(|e| e.base_url.as_str()), Some(f.a.url.as_str()));
     assert!(c.model_requests().is_empty(), "replaced server C must receive zero requests");
 }
 
@@ -3564,8 +3591,21 @@ fn cancel_native_handover_stops_in_flight_handover_summary() {
     f.st.start_native_handover(id);
     wait(&mut f, "handover summary in flight", |f| f.a.model_requests().len() >= 3 && f.st.native_lives[&id].writing());
 
-    // Cancel while the handover summary is actively writing.
+    f.st.drain_opencode_chats(Instant::now());
+    let shown = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+    assert!(shown.native_handover_writing && shown.native_writing, "the tab says so");
+
+    // Cancel while the handover summary is actively writing. Its worker holds the session: it ends
+    // although the model still has not answered.
+    let session = f.st.native_session(id).unwrap();
+    let holders = std::sync::Arc::strong_count(&session);
     f.st.cancel_native_handover(id);
+    let until = Instant::now() + Duration::from_secs(10);
+    while std::sync::Arc::strong_count(&session) >= holders {
+        assert!(Instant::now() < until, "the running request goes on after Cancel");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(session);
     assert!(!f.st.native_lives[&id].writing(), "cancel must drop in-flight handover job");
     assert!(!f.st.native_lives[&id].handover_waiting);
 

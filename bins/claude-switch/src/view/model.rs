@@ -1,6 +1,7 @@
 //! Asynchronous session reader. The selected conversation uses stable item IDs
 //! until `generation` changes. Agents and tasks always describe the root.
 mod file_refs;
+mod memory_files;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -259,7 +260,8 @@ enum Command {
     Select(Option<String>),
     Picture(u64, Key, Picture),
     Open(u64, Picture),
-    Markdown(u64, u64, NamedFile),
+    /// Items of a conversation held in memory wait to be looked at (`memory_files::Links`).
+    Items,
     ShellTail(u64, ItemId),
     /// The workflow runs whose agents are read (the ones expanded in the panel).
     Watch(BTreeSet<String>),
@@ -311,11 +313,25 @@ enum Event {
     Update(Box<Update>),
     Picture(u64, Key, io::Result<Arc<Image>>),
     Markdown(u64, u64, io::Result<Document>),
+    /// The files of a conversation held in memory whose links changed (`memory_files`).
+    Files(u64, Vec<(ItemId, Files)>),
     ShellTail(u64, ItemId, Option<Vec<String>>),
     Error(Option<String>),
     /// A poll failed: the carried monitors may never settle (other commands' errors say nothing
     /// about them).
     PollFailed,
+}
+
+/// Why a file named here is not opened or read any more.
+pub(super) const REFUSED: &str = "The change that allowed this file was undone.";
+
+/// A click whose file is being checked. Another click, an undo or the end of the tab lets it go.
+struct Opening(NamedFile, links::Click);
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        self.1.let_go();
+    }
 }
 
 /// What the task row can say about a recorded plan in this session.
@@ -459,12 +475,20 @@ pub struct Model {
     tail_requested: BTreeSet<ItemId>,
     markdown_ticket: u64,
     markdown: Option<io::Result<Document>>,
+    /// The file being read for the viewer.
+    reading: Option<NamedFile>,
+    /// The click whose file is being checked, to open it in its app or in Explorer.
+    opening: Option<Opening>,
+    /// How an answer from another thread gets here; `None` where no file is ever named.
+    answers: Option<(mpsc::Sender<Event>, super::Wake)>,
     /// True when items are pushed in memory instead of read from a Claude transcript file.
     pub(super) compact: Option<std::sync::Arc<Vec<crate::opencode_chat::panels::Child>>>,
     /// Only native tabs promote delivered `TaskNotification` notices into top-level compact rows;
     /// OpenCode, whose finished subagents have a row of their own, shows nothing for them.
     pub(super) compact_task_notifications: bool,
     in_memory: bool,
+    /// The links of a conversation in memory; `None` where there are none (an OpenCode chat).
+    links: Option<memory_files::Links>,
     pub(super) streaming: BTreeSet<ItemId>,
     // Keep invisible parts out of grouping and newest-answer selection. A
     // pending prefix may need to reappear when only the stream status changes.
@@ -513,6 +537,9 @@ impl Model {
         let (events, rx) = mpsc::channel();
         let polling = Arc::new(AtomicBool::new(false));
         let queued = polling.clone();
+        let wake = std::sync::Mutex::new(wake);
+        let wake: super::Wake = Arc::new(move || (wake.lock().unwrap_or_else(|e| e.into_inner()))());
+        let (answers, woken) = (events.clone(), wake.clone());
         std::thread::spawn(move || {
             let mut worker = Worker {
                 source,
@@ -572,7 +599,7 @@ impl Model {
                     changed = true;
                 }
                 if changed {
-                    wake();
+                    woken();
                 }
             }
         });
@@ -614,9 +641,13 @@ impl Model {
             tail_requested: Default::default(),
             markdown_ticket: 0,
             markdown: None,
+            reading: None,
+            opening: None,
+            answers: Some((answers, wake)),
             compact: None,
             compact_task_notifications: false,
             in_memory: false,
+            links: None,
             streaming: Default::default(),
             hidden_replies: Default::default(),
             tag_slots: Default::default(),
@@ -684,6 +715,7 @@ impl Model {
                         self.shell_tails.clear();
                         self.tail_requested.clear();
                         self.cancel_markdown();
+                        self.opening = None;
                         self.cache.remove_where(|_| true);
                         self.requested.clear();
                         self.failed.clear();
@@ -721,13 +753,7 @@ impl Model {
                         self.refresh_running_shells();
                         self.shell_tails.retain(|id, _| self.shells.iter().any(|s| s.tool == *id));
                     }
-                    for (id, files) in u.files {
-                        if files.is_empty() {
-                            self.files.remove(&id);
-                        } else {
-                            self.files.insert(id, files);
-                        }
-                    }
+                    self.take_files(u.files);
                     let regroup = u.reset || !u.items.is_empty();
                     for (id, item) in u.items {
                         let changed_pictures = self.items.get(&id).is_some_and(|old| refs(old) != refs(&item));
@@ -776,9 +802,15 @@ impl Model {
                 }
                 Event::Picture(..) => continue,
                 Event::Markdown(g, ticket, result) if g == self.generation && ticket == self.markdown_ticket => {
+                    self.reading = None;
                     self.markdown = Some(result);
                 }
                 Event::Markdown(..) => continue,
+                Event::Files(view, files) if self.links.as_ref().is_some_and(|l| l.view == view) => {
+                    self.take_files(files);
+                    self.revision += 1;
+                }
+                Event::Files(..) => continue,
                 Event::ShellTail(g, id, lines) if g == self.generation => {
                     self.tail_requested.remove(&id);
                     if self.shell_tails.get(&id) == Some(&lines) {
@@ -803,6 +835,79 @@ impl Model {
         }
         changed
     }
+    fn take_files(&mut self, changed: Vec<(ItemId, Files)>) {
+        for (id, files) in changed {
+            if files.is_empty() {
+                self.files.remove(&id);
+            } else {
+                self.files.insert(id, files);
+            }
+        }
+    }
+
+    /// Links the paths named in this conversation held in memory, as a transcript's are linked:
+    /// relative ones are of `cwd`, and `wake` is called when links changed or a file was read.
+    pub(super) fn link_files(&mut self, cwd: PathBuf, wake: super::Wake) {
+        if !self.in_memory {
+            return;
+        }
+        let (tx, commands) = mpsc::channel();
+        let (events, rx) = mpsc::channel();
+        self.polling = Arc::new(AtomicBool::new(false));
+        self.answers = Some((events.clone(), wake.clone()));
+        self.links = Some(memory_files::Links::start(cwd, commands, events, self.polling.clone(), wake));
+        (self.tx, self.rx) = (tx, rx);
+        self.refer_all();
+    }
+
+    /// Another conversation, or this one afresh: its links are found again.
+    fn refer_all(&mut self) {
+        let Some(links) = &mut self.links else { return };
+        self.files.clear();
+        self.opening = None;
+        if links.replace(&self.items) {
+            let _ = self.tx.send(Command::Items);
+        }
+        self.drop_refused();
+    }
+
+    /// One item is new or changed; without an item it is gone, and what it granted with it.
+    fn refer(&mut self, id: ItemId, item: Option<Item>) {
+        let Some(links) = &mut self.links else { return };
+        if links.change(id, item) {
+            let _ = self.tx.send(Command::Items);
+        }
+        self.drop_refused();
+    }
+
+    /// Whether `file` may still be opened or read here. The links found for an answer can be
+    /// older than an undo, so this asks what the conversation grants now.
+    fn allows(&self, file: &NamedFile) -> bool {
+        self.links.as_ref().is_none_or(|links| links.allows(file))
+    }
+
+    /// An undo took back what allowed the file of a click under way: it neither opens nor shows.
+    fn drop_refused(&mut self) {
+        if self.opening.as_ref().is_some_and(|o| !self.allows(&o.0)) {
+            self.opening = None;
+        }
+        if self.reading.as_ref().is_some_and(|file| !self.allows(file)) {
+            self.cancel_markdown();
+            self.markdown = Some(Err(io::Error::other(REFUSED)));
+        }
+    }
+
+    /// Opens `file` in its app, or with `reveal` shows it in Explorer, once its drive answered and
+    /// if no other click came before that. False when the conversation does not allow it any more.
+    pub(super) fn open_file(&mut self, file: &NamedFile, reveal: bool) -> bool {
+        self.opening = None;
+        if !self.allows(file) {
+            return false;
+        }
+        self.opening = Some(Opening(file.clone(), file.open(reveal)));
+        true
+    }
+
     /// What Chat says about an agent: see `agent_status`.
     pub fn agent_status(&self, agent: &Subagent) -> Status {
         Status::with_floor(agent, self.listed_state(agent), self.parent, self.request_floor)
@@ -1021,9 +1126,13 @@ impl Model {
             tail_requested: Default::default(),
             markdown_ticket: 0,
             markdown: None,
+            reading: None,
+            opening: None,
+            answers: None,
             compact: None,
             compact_task_notifications: false,
             in_memory: true,
+            links: None,
             streaming: Default::default(),
             hidden_replies: Default::default(),
             tag_slots: Default::default(),
@@ -1051,6 +1160,7 @@ impl Model {
         self.hidden_replies.clear();
         self.tag_slots.clear();
         self.items = items.into_iter().filter_map(|(id, item)| self.visible_item(id, item)).collect();
+        self.refer_all();
         self.groups = group(&self.items);
         self.revision += 1;
     }
@@ -1107,6 +1217,7 @@ impl Model {
         }
         let Some((_, item)) = self.visible_item(id, item) else {
             if self.items.remove(&id).is_some() {
+                self.refer(id, None);
                 self.groups = group(&self.items);
                 self.revision += 1;
             }
@@ -1119,6 +1230,9 @@ impl Model {
             self.forget_pictures(id);
         }
         let same_slot = self.items.get(&id).is_some_and(|old| grouped(old) == grouped(&item));
+        if self.links.is_some() {
+            self.refer(id, Some(item.clone()));
+        }
         self.items.insert(id, item);
         if !same_slot {
             self.groups = group(&self.items);
@@ -1132,6 +1246,7 @@ impl Model {
         self.hidden_replies.remove(&id);
         self.tag_slots.remove(&id);
         let removed = self.items.remove(&id)?;
+        self.refer(id, None);
         if !refs(&removed).is_empty() {
             self.forget_pictures(id);
         }
@@ -1247,9 +1362,21 @@ impl Model {
 
     pub fn request_markdown(&mut self, file: NamedFile) {
         self.cancel_markdown();
-        if self.tx.send(Command::Markdown(self.generation, self.markdown_ticket, file)).is_err() {
-            self.markdown = Some(Err(io::Error::other("The transcript worker is no longer available.")));
+        self.opening = None;
+        if !self.allows(&file) {
+            self.markdown = Some(Err(io::Error::other(REFUSED)));
+            return;
         }
+        let Some((events, wake)) = self.answers.clone() else { return };
+        let (generation, ticket) = (self.generation, self.markdown_ticket);
+        self.reading = Some(file.clone());
+        links::read_in_time(
+            move || documents::read(&file),
+            move |answer| {
+                let _ = events.send(Event::Markdown(generation, ticket, answer));
+                wake();
+            },
+        );
     }
 
     pub(super) fn take_markdown(&mut self) -> Option<io::Result<Document>> {
@@ -1351,6 +1478,7 @@ impl Model {
     fn cancel_markdown(&mut self) {
         self.markdown_ticket = self.markdown_ticket.wrapping_add(1);
         self.markdown = None;
+        self.reading = None;
     }
 }
 
@@ -1544,9 +1672,6 @@ impl Worker {
                 super::pictures::open(reader, &pic)?;
                 return Ok(None);
             }
-            Command::Markdown(g, ticket, file) if g == self.generation => {
-                return Ok(Some(Event::Markdown(g, ticket, documents::read(&file))));
-            }
             Command::ShellTail(g, id) if g == self.generation => {
                 let lines = self
                     .shells
@@ -1597,13 +1722,14 @@ impl Worker {
             u.items =
                 change.added.union(&change.updated).filter_map(|&id| Some((id, reader.item(id)?.clone()))).collect();
         }
-        u.files = self.refs.update(rebuild, &u.items, &self.cwd, |id| match reader.item(id).map(|item| &item.kind) {
+        let saved = |id| match reader.item(id).map(|item| &item.kind) {
             Some(ItemKind::Tool { state: claude_switch_core::transcript::ToolState::Ok, .. }) => reader
                 .result_details(id)
                 .map(|result| result.saved_paths().map(str::to_owned).collect())
                 .unwrap_or_default(),
             _ => Vec::new(),
-        });
+        };
+        u.files = self.refs.update(rebuild, &u.items, &self.cwd, saved, file_refs::RECHECK);
         let ids = u.items.iter().map(|(id, _)| *id).chain(u.files.iter().map(|(id, _)| *id)).collect::<BTreeSet<_>>();
         u.outputs = ids
             .into_iter()
@@ -1810,7 +1936,9 @@ mod tests {
         };
         let cwd = crate::testing::Scratch::created("cs-tool-row-cwd");
         let mut refs = file_refs::FileRefs::default();
-        let (_, files) = refs.update(true, &[(ItemId { offset: 0, block: 0 }, item)], &cwd, |_| Vec::new()).remove(0);
+        let (_, files) = refs
+            .update(true, &[(ItemId { offset: 0, block: 0 }, item)], &cwd, |_| Vec::new(), file_refs::RECHECK)
+            .remove(0);
         assert!(files.get(&there).is_some_and(|f| f.available() && !f.supports_default_app()), "{files:?}");
         assert!(!files.contains_key(&gone));
     }

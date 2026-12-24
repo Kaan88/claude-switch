@@ -1165,7 +1165,7 @@ impl AppState {
             self.share_markdown_panel(panel);
         }
         match action {
-            ui::Release::ViewChild(_) | ui::Release::Miss => false,
+            ui::Release::ViewChild(_) | ui::Release::RunningWork(_) | ui::Release::Miss => false,
             ui::Release::Handled => true,
             ui::Release::ClipboardError(error) => {
                 self.toast(error.into(), cx.now());
@@ -1206,13 +1206,40 @@ impl AppState {
     /// selection in hand ends where it got to, and a divider that moved is kept as a release
     /// keeps it.
     pub fn session_pointer_lost(&mut self) {
+        self.tab_pointer_lost(self.tabs.active);
+    }
+
+    /// What the mouse holds in tab `id` (`None` for Sessions and Workers) ends where it got to, as
+    /// the tab leaves the front with the button down (Ctrl+Tab): the release goes to the tab shown
+    /// then, or to none.
+    pub(crate) fn tab_pointer_lost(&mut self, id: Option<u64>) {
         if let Some(reader) = &mut self.details_reader {
             reader.pointer_lost();
         }
-        if self.session_view.splitter.release() {
+        // A card's field and the find bar have the same name in every tab: the drag would go on in
+        // the next one's.
+        self.field_mouse.cancel();
+        // Back in this tab with the button still down, the release would act on what was pressed
+        // before. A press on the window's own controls, such as the tab clicked, goes on.
+        let before = self.mouse_presses.len();
+        self.mouse_presses.retain(|(_, owner)| !owner.in_tab(id));
+        if self.mouse_presses.len() != before {
+            self.pressed = None;
+            self.chat_press_subject = None;
+        }
+        self.list_bar.cancel();
+        // Both: `|` and not `||`.
+        if self.session_view.splitter.release() | self.splitter.release() {
             self.save_window();
         }
-        let panel = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()).and_then(|pane| {
+        let Some(tab) = id.and_then(|id| self.tabs.get_mut(id)) else { return };
+        tab.panes.drag = None;
+        tab.term.stop_pointer();
+        for (_, term) in &mut tab.panes.extra {
+            term.stop_pointer();
+        }
+        let panel = tab.pane.as_mut().and_then(|pane| {
+            pane.chat.end_drag(None);
             pane.ui.pointer_lost();
             pane.ui.take_panel_change()
         });
