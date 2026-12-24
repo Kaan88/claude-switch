@@ -358,7 +358,11 @@ fn bug5_continue_in_folder_on_open_native_tab_stays_native() {
         name: "TestGW".into(),
         base_url: "http://127.0.0.1:9".into(),
         format: NativeFormat::Anthropic,
-        models: vec![NativeModel { id: "test-model".into(), context_window: Some(128_000), ..Default::default() }],
+        models: vec![NativeModel {
+            id: "test-model".into(),
+            window: claude_switch_core::config::ModelWindow { reported: Some(128_000), ..Default::default() },
+            ..Default::default()
+        }],
         ..Default::default()
     });
     let old_file = write_production_native_transcript_for(
@@ -559,7 +563,11 @@ fn cold_handover(case: &str) {
         Box::new(fake::responses_turn(&["Received"], &[], Default::default())),
     )]);
     let name = secret::testing::Keys::new(&roots).endpoint("handover");
-    let model = NativeModel { id: "test-model".into(), context_window: Some(128_000), ..Default::default() };
+    let model = NativeModel {
+        id: "test-model".into(),
+        window: claude_switch_core::config::ModelWindow { reported: Some(128_000), ..Default::default() },
+        ..Default::default()
+    };
     let ep = Endpoint {
         name: "Source".into(),
         base_url: format!("{}/v1", source.url),
@@ -663,7 +671,11 @@ fn native_handover_archives_reversibly_only_on_delivery_and_never_deletes() {
         name: "TestGW".into(),
         base_url: format!("{}/v1", fake.url),
         format: NativeFormat::Anthropic,
-        models: vec![NativeModel { id: "test-model".into(), context_window: Some(128_000), ..Default::default() }],
+        models: vec![NativeModel {
+            id: "test-model".into(),
+            window: claude_switch_core::config::ModelWindow { reported: Some(128_000), ..Default::default() },
+            ..Default::default()
+        }],
         ..Default::default()
     });
     let src_file = write_production_native_transcript_for(
@@ -956,8 +968,16 @@ fn render_native_parity_shots(out_dir: Option<&Path>) {
             base_url: "http://127.0.0.1:9".into(),
             format: NativeFormat::Anthropic,
             models: vec![
-                NativeModel { id: "claude-sonnet-4-6".into(), context_window: Some(200_000), ..Default::default() },
-                NativeModel { id: "gpt-5.4".into(), context_window: Some(128_000), ..Default::default() },
+                NativeModel {
+                    id: "claude-sonnet-4-6".into(),
+                    window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
+                    ..Default::default()
+                },
+                NativeModel {
+                    id: "gpt-5.4".into(),
+                    window: claude_switch_core::config::ModelWindow { reported: Some(128_000), ..Default::default() },
+                    ..Default::default()
+                },
             ],
             ..Default::default()
         });
@@ -965,7 +985,11 @@ fn render_native_parity_shots(out_dir: Option<&Path>) {
             name: "ChatGPT".into(),
             base_url: "http://127.0.0.1:9".into(),
             format: NativeFormat::Responses,
-            models: vec![NativeModel { id: "gpt-5.4".into(), context_window: Some(128_000), ..Default::default() }],
+            models: vec![NativeModel {
+                id: "gpt-5.4".into(),
+                window: claude_switch_core::config::ModelWindow { reported: Some(128_000), ..Default::default() },
+                ..Default::default()
+            }],
             ..Default::default()
         });
         let native = st.sessions.iter().find(|s| s.is_native()).expect("demo native session").clone();
@@ -2355,7 +2379,7 @@ fn l10_native_compaction_point_menu_uses_native_threshold_for_custom_window() {
         format: config::NativeFormat::Anthropic,
         models: vec![config::NativeModel {
             id: "custom-128k".into(),
-            context_window: Some(128_000),
+            window: claude_switch_core::config::ModelWindow { reported: Some(128_000), ..Default::default() },
             ..Default::default()
         }],
         ..Default::default()

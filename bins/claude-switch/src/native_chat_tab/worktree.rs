@@ -113,8 +113,7 @@ fn native_worktree_shots() {
                 cold_minutes: None,
                 models: vec![NativeModel {
                     id: "fixture".into(),
-                    context_window: None,
-                    manual_window: false,
+                    window: Default::default(),
                     efforts: Vec::new(),
                     default_effort: None,
                 }],

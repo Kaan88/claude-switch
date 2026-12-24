@@ -434,10 +434,10 @@ pub(crate) fn agent_config_at(
     };
     c.endpoint_name = Some(e.name.clone());
     c.endpoint_id = Some(e.identity_fingerprint());
-    c.context_window = e.window_of(model);
+    c.context_window = claude_switch_agent::providers::model_window(None, e, model);
     // A subagent may run on another model of the same endpoint (E10).
     c.subagent_models = e.models.iter().map(|m| m.id.clone()).collect();
-    c.subagent_windows = e.other_windows(model);
+    c.subagent_windows = claude_switch_agent::providers::other_model_windows(None, e, model);
     c.subagent_efforts = e.efforts();
     c.effort = effort.and_then(claude_switch_agent::Effort::from_wire);
     c.default_efforts = e
@@ -4184,12 +4184,18 @@ impl AppState {
                     models: vec![
                         claude_switch_core::config::NativeModel {
                             id: "claude-sonnet-4-6".into(),
-                            context_window: Some(200_000),
+                            window: claude_switch_core::config::ModelWindow {
+                                reported: Some(200_000),
+                                ..Default::default()
+                            },
                             ..Default::default()
                         },
                         claude_switch_core::config::NativeModel {
                             id: "gpt-5.4".into(),
-                            context_window: Some(272_000),
+                            window: claude_switch_core::config::ModelWindow {
+                                reported: Some(272_000),
+                                ..Default::default()
+                            },
                             ..Default::default()
                         },
                     ],
@@ -5818,14 +5824,25 @@ impl AppState {
             }
             for endpoint in &self.config.native_agent.endpoints {
                 let Some(old) = before.iter().find(|old| old.fits(endpoint)) else { continue };
-                for m in &endpoint.models {
-                    if m.context_window.is_some() && m.context_window != old.window_of(&m.id) {
-                        self.sync_native_model_window(endpoint, &m.id, self.effective_window_for(endpoint, &m.id));
-                    }
-                }
+                self.sync_changed_native_windows(old, endpoint);
             }
             self.sync_open_native_models();
             self.check_native_points(Instant::now());
+        }
+    }
+
+    // An edit to the base can affect an open effort variant even if it
+    // no longer appears in the endpoint's model picker.
+    pub(crate) fn sync_changed_native_windows(&self, old: &Endpoint, endpoint: &Endpoint) {
+        for id in self.native_lives.keys() {
+            let Some(native) = self.tabs.get(*id).and_then(|t| t.native.as_ref()) else { continue };
+            if native.endpoint != endpoint.name {
+                continue;
+            }
+            let size = self.effective_window_for(endpoint, &native.model);
+            if size != self.effective_window_for(old, &native.model) {
+                self.sync_native_model_window(endpoint, &native.model, size);
+            }
         }
     }
 
@@ -5926,7 +5943,7 @@ impl AppState {
 
     /// Remembers any lower effective context window learned from a provider context-too-long
     /// refusal for that endpoint's stable identity and model, keeping provider-discovered
-    /// `Model.context_window` intact and ignoring stale events from before a newer user edit.
+    /// `Model.window.reported` intact and ignoring stale events from before a newer user edit.
     fn record_lowered_windows(&mut self) {
         let mut lowered = Vec::new();
         for (id, live) in &self.native_lives {
@@ -5957,7 +5974,7 @@ impl AppState {
                 continue;
             };
             // Never overwrite an explicit manual window set by the user.
-            if current.models.iter().any(|m| m.id == model_id && m.manual_window) {
+            if current.models.iter().any(|m| m.id == model_id && m.window.typed.is_some()) {
                 continue;
             }
             if self.config.native_agent.set_learned_window(&current, &model_id, window) {
@@ -6078,21 +6095,7 @@ fn effective_window_from(
     endpoint: &Endpoint,
     model: &str,
 ) -> Option<u64> {
-    let entry = |id: &str| endpoint.models.iter().find(|m| m.id == id);
-    if let Some(typed) = entry(model).filter(|m| m.manual_window) {
-        return typed.context_window;
-    }
-    let configured = endpoint.window_of(model).or_else(|| {
-        let identity = endpoint.window_identity();
-        cfg.unlisted_windows.iter().find(|w| w.endpoint_identity == identity && w.model == model).map(|w| w.window)
-    });
-    let learned = cfg.learned_window(endpoint, model);
-    match (configured, learned) {
-        (Some(c), Some(l)) => Some(c.min(l)),
-        (Some(c), None) => Some(c),
-        (None, Some(l)) => Some(l),
-        (None, None) => None,
-    }
+    claude_switch_agent::providers::model_window(Some(cfg), endpoint, model)
 }
 
 /// Unlisted models stay out of the picker. A resumed child still needs its last window.
@@ -6101,16 +6104,7 @@ fn subagent_windows(
     endpoint: &Endpoint,
     model: &str,
 ) -> std::collections::HashMap<String, u64> {
-    let identity = endpoint.window_identity();
-    let unlisted = cfg.unlisted_windows.iter().filter(|w| w.endpoint_identity == identity).map(|w| &w.model);
-    endpoint
-        .models
-        .iter()
-        .map(|m| &m.id)
-        .chain(unlisted)
-        .filter(|id| *id != model)
-        .filter_map(|id| Some((id.clone(), effective_window_from(cfg, endpoint, id)?)))
-        .collect()
+    claude_switch_agent::providers::other_model_windows(Some(cfg), endpoint, model)
 }
 
 fn auto_menu(

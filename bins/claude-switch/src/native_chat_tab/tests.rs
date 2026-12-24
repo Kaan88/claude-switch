@@ -190,8 +190,7 @@ fn endpoint(url: &str) -> Endpoint {
         chatgpt: false,
         models: vec![NativeModel {
             id: "sonnet".into(),
-            context_window: Some(200_000),
-            manual_window: true,
+            window: claude_switch_core::config::ModelWindow { typed: Some(200_000), ..Default::default() },
             efforts: Vec::new(),
             default_effort: None,
         }],
@@ -447,7 +446,7 @@ fn task_lists_the_current_model_and_uses_its_window_and_effort_after_switching()
     let mut ep = endpoint(&model.url);
     ep.models.push(NativeModel {
         id: "opus".into(),
-        context_window: Some(96_000),
+        window: claude_switch_core::config::ModelWindow { reported: Some(96_000), ..Default::default() },
         efforts: vec!["high".into()],
         ..NativeModel::default()
     });
@@ -784,8 +783,7 @@ fn a_repaired_tool_result_allows_switching_compacting_and_handover_even_after_re
         );
         st.config.native_agent.endpoints.iter_mut().find(|e| e.name == provider).unwrap().models.push(NativeModel {
             id: "haiku".into(),
-            context_window: Some(200_000),
-            manual_window: false,
+            window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
             efforts: Vec::new(),
             default_effort: None,
         });
@@ -1543,8 +1541,7 @@ fn held_open_with(fake: FakeModel, fail_first: bool, handover: bool, restore: Op
     let mut endpoint = endpoint(&fake.url);
     endpoint.models.push(NativeModel {
         id: "opus".into(),
-        context_window: None,
-        manual_window: false,
+        window: Default::default(),
         efforts: Vec::new(),
         default_effort: None,
     });
@@ -1883,8 +1880,7 @@ fn restored_held_messages_survive_model_pick_while_reopened_tab_connects() {
     let mut ep = endpoint(&fake.url);
     ep.models.push(NativeModel {
         id: "opus".into(),
-        context_window: None,
-        manual_window: false,
+        window: Default::default(),
         efforts: Vec::new(),
         default_effort: None,
     });
@@ -1985,8 +1981,7 @@ fn a_model_picked_while_a_handover_tab_opens_takes_its_first_message_with_its_ow
         chatgpt: false,
         models: vec![NativeModel {
             id: "sonnet".into(),
-            context_window: None,
-            manual_window: false,
+            window: Default::default(),
             efforts: Vec::new(),
             default_effort: None,
         }],
@@ -2171,8 +2166,7 @@ fn the_picker_moves_the_tab_to_another_model_and_effort_once_idle() {
     let (mut st, id, file) = tab_with_history("switch", &model);
     st.config.native_agent.endpoints[0].models.push(NativeModel {
         id: "opus".into(),
-        context_window: None,
-        manual_window: false,
+        window: Default::default(),
         efforts: vec!["high".into(), "max".into()],
         default_effort: Some("high".into()),
     });
@@ -2262,8 +2256,7 @@ fn a_side_question_survives_a_native_tab_model_switch() {
     let (mut st, id, _) = tab_with_history("side-model-switch", &model);
     st.config.native_agent.endpoints[0].models.push(NativeModel {
         id: "opus".into(),
-        context_window: Some(200_000),
-        manual_window: false,
+        window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
         efforts: Vec::new(),
         default_effort: None,
     });
@@ -2835,8 +2828,7 @@ fn goal_tab_with_two_models(name: &str) -> (AppState, u64, FakeModel) {
     let (mut st, id, _) = tab_with_history(name, &model);
     st.config.native_agent.endpoints[0].models.push(NativeModel {
         id: "opus".into(),
-        context_window: None,
-        manual_window: false,
+        window: Default::default(),
         efforts: vec![],
         default_effort: None,
     });
@@ -3202,8 +3194,7 @@ fn native_goal_switch_precedes_the_next_round() {
     let (mut st, id, _) = tab_with_history("goal-switch", &model);
     st.config.native_agent.endpoints[0].models.push(NativeModel {
         id: "opus".into(),
-        context_window: None,
-        manual_window: false,
+        window: Default::default(),
         efforts: vec![],
         default_effort: None,
     });
@@ -3266,7 +3257,7 @@ fn a_tab_moved_to_another_endpoint_keeps_its_tokens_and_idle_time_and_waits_that
     long.cold_minutes = Some(90);
     let mut small = endpoint(&model.url);
     small.name = "Claude small".into();
-    small.models[0].context_window = Some(94_000);
+    small.models[0].window.typed = Some(94_000);
     st.config.native_agent.endpoints.push(short);
     st.config.native_agent.endpoints.push(long);
     st.config.native_agent.endpoints.push(small);
@@ -4020,8 +4011,8 @@ fn prompt_too_long_refusal_remembers_lower_window_for_endpoint_and_model_and_not
         ),
     ]);
     let mut ep = endpoint(&model.url);
-    ep.models[0].context_window = Some(1_000_000);
-    ep.models[0].manual_window = false;
+    ep.models[0].window.reported = Some(1_000_000);
+    ep.models[0].window.typed = None;
     let (mut st, id, _) = tab_with_endpoint("bug20-overflow", ep);
     let folder = st.tabs.get(id).unwrap().folder.clone().unwrap();
     let session = st.native_session(id).unwrap();
@@ -4041,8 +4032,8 @@ fn prompt_too_long_refusal_remembers_lower_window_for_endpoint_and_model_and_not
         .learned_window(&ep, &model_id)
         .expect("lowered effective window remembered separately for endpoint identity and model");
     assert!((1_024..180_000).contains(&learned), "learned={learned}");
-    // Provider-reported Model.context_window stays untouched; learned limit is stored separately.
-    assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, Some(1_000_000));
+    // Provider-reported Model.window.reported stays untouched; learned limit is stored separately.
+    assert_eq!(st.config.native_agent.endpoints[0].models[0].window.reported, Some(1_000_000));
     let notice = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().notice.clone();
     assert!(
         notice
@@ -4073,8 +4064,8 @@ fn a_request_too_large_answer_saves_no_lower_window() {
         fake::anthropic_turn(&["All done."], &[], Tokens { input: 8_000, output: 40, ..Default::default() }),
     ]);
     let mut ep = endpoint(&model.url);
-    ep.models[0].context_window = Some(200_000);
-    ep.models[0].manual_window = false;
+    ep.models[0].window.reported = Some(200_000);
+    ep.models[0].window.typed = None;
     let (mut st, id, _) = tab_with_endpoint("http-413", ep);
     st.native_session(id).unwrap().send("Look at the screenshot.");
     wait(&mut st, "summary and retry", |st| {
@@ -4833,8 +4824,7 @@ fn model_switch_succeeds_while_background_call_runs_and_new_model_receives_compl
     let mut ep = endpoint(&model.url);
     ep.models.push(NativeModel {
         id: "opus".into(),
-        context_window: None,
-        manual_window: false,
+        window: Default::default(),
         efforts: Vec::new(),
         default_effort: None,
     });
@@ -4900,15 +4890,13 @@ fn undo_history_scroll_find_panel_and_cost_survive_model_change_and_reopen() {
     ep.models = vec![
         NativeModel {
             id: "claude-sonnet-4-5".into(),
-            context_window: None,
-            manual_window: false,
+            window: Default::default(),
             efforts: Vec::new(),
             default_effort: None,
         },
         NativeModel {
             id: "claude-opus-4-6".into(),
-            context_window: None,
-            manual_window: false,
+            window: Default::default(),
             efforts: Vec::new(),
             default_effort: None,
         },
@@ -5295,8 +5283,7 @@ fn model_switch_during_inflight_goal_review_keeps_valid_review_without_duplicate
     let mut ep = endpoint(&model.url);
     ep.models.push(NativeModel {
         id: "opus".into(),
-        context_window: None,
-        manual_window: false,
+        window: Default::default(),
         efforts: Vec::new(),
         default_effort: None,
     });
@@ -5432,8 +5419,7 @@ fn model_switch_via_composer_succeeds_while_background_mcp_call_runs_and_new_mod
     let mut ep = endpoint(&model.url);
     ep.models.push(NativeModel {
         id: "opus".into(),
-        context_window: None,
-        manual_window: false,
+        window: Default::default(),
         efforts: Vec::new(),
         default_effort: None,
     });
@@ -5727,8 +5713,7 @@ fn b4_reopen_via_worker_reconciles_learned_window_mcp_search_suggestions_ui_memo
         key_env: Some("CS_B4_REOPEN_KEY".into()),
         models: vec![NativeModel {
             id: "claude-sonnet-4-5".into(),
-            context_window: Some(1_000_000),
-            manual_window: false,
+            window: claude_switch_core::config::ModelWindow { reported: Some(1_000_000), ..Default::default() },
             efforts: Vec::new(),
             default_effort: None,
         }],
@@ -5877,8 +5862,7 @@ fn renamed_folder_with_same_identity_asks_again_for_project_mcp_on_both_open_pat
         key_env: Some("CS_MCP_RENAME_KEY".into()),
         models: vec![NativeModel {
             id: "claude-sonnet-4-5".into(),
-            context_window: Some(200_000),
-            manual_window: false,
+            window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
             efforts: Vec::new(),
             default_effort: None,
         }],

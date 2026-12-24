@@ -92,16 +92,18 @@ fn efforts(preset: &Preset, model: &str) -> Vec<String> {
         .collect()
 }
 
-fn window(preset: &Preset, model: &str) -> Option<u64> {
+pub(super) fn window(preset: &Preset, model: &str) -> Option<u64> {
+    // Ollama chooses its own window at runtime.
+    if preset.family == Family::Ollama {
+        return None;
+    }
     let declared = declared(preset, model).and_then(|m| m.context_limit).filter(|w| *w > 0);
     declared.or_else(|| Some(known(&preset.id, model)?.limit.context)).map(|w| w as u64)
 }
 
 /// What Settings keeps of a model named `id`.
 pub(crate) fn listed(preset: &Preset, id: String) -> Listed {
-    // Ollama runs a model with a window of its own choosing, not the model's largest: left for
-    // the user to set (it is then asked for).
-    let window = if preset.family == Family::Ollama { None } else { window(preset, &id) };
+    let window = window(preset, &id);
     Listed { window, live_window: false, efforts: efforts(preset, &id), default_effort: None, id }
 }
 

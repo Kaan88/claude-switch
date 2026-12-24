@@ -284,8 +284,7 @@ fn native_clear_asks_before_stopping_work_and_starts_fresh_session() {
         base_url: "http://127.0.0.1:1".into(),
         models: vec![claude_switch_core::config::NativeModel {
             id: "claude-sonnet-5-5".into(),
-            context_window: Some(200_000),
-            manual_window: false,
+            window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
             efforts: vec!["low".into(), "medium".into(), "high".into()],
             default_effort: None,
         }],
@@ -850,8 +849,7 @@ fn the_mode_button_says_when_a_rule_allows_everything() {
         base_url: "http://127.0.0.1:1".into(),
         models: vec![NativeModel {
             id: "sonnet".into(),
-            context_window: Some(200_000),
-            manual_window: false,
+            window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
             efforts: Vec::new(),
             default_effort: None,
         }],
@@ -1354,8 +1352,7 @@ fn native_goal_commands_in_composer_context_menu_and_command_palette() {
         base_url: "http://127.0.0.1:1".into(),
         models: vec![NativeModel {
             id: "claude-sonnet-5-5".into(),
-            context_window: Some(200_000),
-            manual_window: false,
+            window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
             efforts: vec!["low".into(), "medium".into(), "high".into()],
             default_effort: None,
         }],
@@ -1418,8 +1415,7 @@ fn native_pasted_text_cards_survive_sending_and_reopen() {
             base_url: format!("{}/v1", server.url),
             models: vec![claude_switch_core::config::NativeModel {
                 id: "sonnet".into(),
-                context_window: Some(200_000),
-                manual_window: false,
+                window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
                 efforts: Vec::new(),
                 default_effort: None,
             }],
@@ -2321,8 +2317,7 @@ fn native_clear_warns_on_attachments_pending_pictures_unfinished_answers_and_rec
         base_url: "http://127.0.0.1:1".into(),
         models: vec![NativeModel {
             id: "claude-sonnet-5-5".into(),
-            context_window: Some(200_000),
-            manual_window: false,
+            window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
             efforts: vec!["medium".into()],
             default_effort: None,
         }],

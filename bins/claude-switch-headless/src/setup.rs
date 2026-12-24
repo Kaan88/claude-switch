@@ -71,7 +71,7 @@ pub fn endpoint(args: &Args, roots: Option<&Roots>) -> Result<Endpoint, Stop> {
     if damaged {
         return Err(Stop::start("Claude Switch's settings cannot be read."));
     }
-    let all = config.native_agent.endpoints;
+    let all = &config.native_agent.endpoints;
     let Some(e) = all.iter().find(|e| e.name == *name) else {
         let names: Vec<&str> = all.iter().map(|e| e.name.as_str()).collect();
         return Err(Stop::start(if names.is_empty() {
@@ -108,9 +108,11 @@ pub fn endpoint(args: &Args, roots: Option<&Roots>) -> Result<Endpoint, Stop> {
         base_url: e.base_url.clone(),
         key: Some(key),
         compact: config.compact,
-        context_window: args.context_window.or_else(|| e.window_of(&args.model)),
+        context_window: args
+            .context_window
+            .or_else(|| claude_switch_agent::providers::model_window(Some(&config.native_agent), e, &args.model)),
         models: e.models.iter().map(|m| m.id.clone()).collect(),
-        windows: e.other_windows(&args.model),
+        windows: claude_switch_agent::providers::other_model_windows(Some(&config.native_agent), e, &args.model),
         efforts: e.efforts(),
         variables: e.key_env.iter().cloned().collect(),
     })

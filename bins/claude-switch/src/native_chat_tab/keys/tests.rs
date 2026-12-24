@@ -46,8 +46,7 @@ struct Fixture {
 fn model(id: &str) -> NativeModel {
     NativeModel {
         id: id.into(),
-        context_window: Some(200_000),
-        manual_window: true,
+        window: claude_switch_core::config::ModelWindow { typed: Some(200_000), ..Default::default() },
         efforts: Vec::new(),
         default_effort: None,
     }
