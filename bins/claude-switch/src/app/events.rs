@@ -586,6 +586,7 @@ impl AppState {
                     | time("take_new_session_job", || self.take_new_session_job(cx.now()))
                     | time("take_codex_openings", || self.take_codex_openings(cx.now()))
                     | time("take_duplicates_jobs", || self.take_duplicates_jobs(cx.now()))
+                    | time("take_housekeeping_jobs", || self.take_housekeeping_jobs(cx.now()))
                     | time("take_delete_jobs", || self.take_delete_jobs(cx.now()))
                     | time("take_claude_code_jobs", || crate::dialogs::take_claude_code_jobs(self))
                     | time("take_native_handovers", || self.take_native_handovers())
@@ -768,7 +769,7 @@ impl AppState {
             opening.job.cancel();
         }
         self.duplicates.cancel_scan();
-        if self.duplicates.changing() {
+        if self.duplicates.changing() | self.housekeeping_holds_close(cx.now()) {
             return true;
         }
         self.finish_exit(cx);

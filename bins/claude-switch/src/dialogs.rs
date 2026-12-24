@@ -238,6 +238,8 @@ pub enum Pending {
     RemoveHidden {
         records: Vec<claude_switch_core::duplicates::hidden::Record>,
     },
+    /// Move the rows chosen in Housekeeping to the Recycle Bin; the page comes back after it.
+    Housekeeping(crate::housekeeping::Asked),
 }
 
 impl Pending {
@@ -1048,6 +1050,7 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
             (OK, then @ Pending::Copy { .. }) => st.run_folder_pending(now, then),
             (OK, Pending::Delete { target, permanent }) => st.delete_confirmed(now, target, permanent),
             (OK, Pending::RemoveHidden { records }) => st.start_remove_hidden(now, records),
+            (id, Pending::Housekeeping(asked)) => st.housekeeping_answered(now, asked, id == OK),
             (OK, Pending::CloseTab(tab)) => st.close_tab_now(tab),
             (OK, Pending::ClosePane(tab, pane)) => st.close_pane_now(tab, pane),
             (OK, Pending::CancelWorker(target)) => st.cancel_worker(target),
@@ -1158,11 +1161,7 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
                 st.open_next_import();
             }
         }
-        Dialog::Housekeeping(mut d) => {
-            if d.click(st, id) {
-                st.dialog = Some(Dialog::Housekeeping(d));
-            }
-        }
+        Dialog::Housekeeping(d) => d.pressed(st, id),
         Dialog::ArchiveReport(report) => report.click(st, id),
         Dialog::Duplicates(d) => d.click(st, now, id),
         Dialog::Session(panel) => panel.click(st, now, id, false),
@@ -1430,7 +1429,7 @@ pub fn key(st: &mut AppState, now: Instant, k: &KeyName, mods: Mods, text: Optio
         Dialog::FolderOpen(editor) => editor.key(k),
         Dialog::Archive(archive) => archive.key(st, k),
         Dialog::Duplicates(d) => {
-            if d.key(k) {
+            if d.key(k, mods) {
                 st.dialog = Some(dialog);
                 return true;
             }
@@ -1443,8 +1442,13 @@ pub fn key(st: &mut AppState, now: Instant, k: &KeyName, mods: Mods, text: Optio
         }
         Dialog::Housekeeping(d) => {
             if !matches!(k, KeyName::Escape) {
+                if matches!(k, KeyName::Delete) {
+                    st.dialog = Some(dialog);
+                    click(st, now, crate::housekeeping::REMOVE, 0.0);
+                    return true;
+                }
                 // Its own Enter: Remove is never the default.
-                if d.key(st, k) {
+                if d.key(st, k, mods) {
                     st.dialog = Some(dialog);
                 }
                 return true;

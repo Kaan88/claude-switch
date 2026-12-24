@@ -460,6 +460,8 @@ pub struct AppState {
     pub dialog: Option<Dialog>,
     /// Generation counter for housekeeping scans so stale results are dropped.
     pub housekeeping_gen: u64,
+    /// Rows of Housekeeping on their way to the Recycle Bin.
+    pub housekeeping_work: Option<crate::housekeeping::Work>,
     pub(crate) housekeeping_clipboard: Option<std::sync::mpsc::Sender<crate::housekeeping::ClipboardJob>>,
     pub settings_category: Option<&'static str>,
     /// What Settings › Claude Code › Advanced read, and its search and account.
@@ -706,6 +708,7 @@ impl AppState {
             info_over_dialog: Default::default(),
             dialog: None,
             housekeeping_gen: 0,
+            housekeeping_work: None,
             housekeeping_clipboard: None,
             settings_category: None,
             cc_page: Default::default(),

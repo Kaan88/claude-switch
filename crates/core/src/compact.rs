@@ -15,8 +15,8 @@ pub use parts::{PARTS_BUSY, forget_parts_since};
 pub use storage::{
     AUTO_PERCENT, AUTO_TOKENS, AutoHandover, ContinueIn, DEFAULT_IDLE_TOKENS, DEFAULT_TOKENS, HandoverMarker,
     HandoverNote, HardPoint, IDLE_TOKENS, Preferences, discard_unopened, export, list, mark_opened, mark_unopened,
-    provider, release_owner, save, save_unopened, save_unopened_replacing, settle_opened, stored_notes, unopened,
-    unopened_left,
+    note_in_use, provider, recycle_note, release_owner, save, save_unopened, save_unopened_replacing, settle_opened,
+    stored_notes, unopened, unopened_left,
 };
 
 /// A native marker whose writer supplied no useful facts even on retry.

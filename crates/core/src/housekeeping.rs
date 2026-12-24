@@ -3,7 +3,7 @@
 //! [`scan`] only reads: the git worktrees of the session folders' repositories, folders that once
 //! were worktrees and are no longer registered, cargo build output (in the folders the owner named,
 //! the session folders' `target` folders and the `target-dir` cargo is told to use) with the free
-//! space of each drive, and saved handover notes. These inventories are list-only.
+//! space of each drive, and saved handover notes. [`remove`] moves what the user chose of it.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
@@ -14,7 +14,9 @@ use crate::delete::{is_link, size_of};
 use crate::{Config, Roots};
 
 mod disk;
+pub mod remove;
 mod report;
+mod timed;
 mod worktree_add;
 pub use disk::{Drive, drive_of, space};
 pub use report::{
@@ -26,6 +28,8 @@ pub use worktree_add::{CreatedWorktree, add_worktree, check_worktree_name};
 /// Where to look.
 #[derive(Clone, Debug, Default)]
 pub struct Places {
+    /// Sessions (lower case) that run or are open, and those they were handed over from.
+    pub active: HashSet<String>,
     /// The session folders (each session's `cwd`), repeats allowed.
     pub folders: Vec<PathBuf>,
     /// Folders a running session or an open tab works in.
@@ -35,6 +39,10 @@ pub struct Places {
     pub build_roots: Vec<PathBuf>,
     /// The target directory override from Cargo's environment, relative to each invocation folder.
     pub cargo_target_dir: Option<PathBuf>,
+    /// The build directory override from Cargo's environment, likewise.
+    pub cargo_build_dir: Option<PathBuf>,
+    /// The headless program's own folder, where a running agent's lock lies.
+    pub headless: Option<PathBuf>,
     /// The `CARGO_HOME` override, relative to each invocation folder if it isn't absolute.
     pub cargo_home: Option<PathBuf>,
     /// Optional boundary for ancestor config discovery in isolated inventories.
@@ -47,6 +55,8 @@ impl Places {
     /// The folders this process would look in, from its environment, besides the given ones.
     pub fn with_environment(mut self, home: &Path) -> Self {
         self.cargo_target_dir = environment_target(|key| std::env::var_os(key));
+        self.cargo_build_dir = std::env::var_os("CARGO_BUILD_BUILD_DIR").map(PathBuf::from);
+        self.headless = crate::native_lock::headless_folder();
         self.cargo_home = std::env::var_os("CARGO_HOME").filter(|path| !path.is_empty()).map(PathBuf::from);
         self.home = Some(home.to_owned());
         self
@@ -92,6 +102,8 @@ pub struct Loose {
 /// A folder of cargo's build output.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Build {
+    /// Why it stays, in one sentence, when something speaks against removing it.
+    pub kept: Option<String>,
     pub path: PathBuf,
     pub size: u64,
     /// The drive it is on ([`drive_of`]).
@@ -111,6 +123,8 @@ pub struct Found {
     /// The drives of the build output and of the named build folders, with their free space.
     pub drives: Vec<Drive>,
     pub notes: Vec<crate::compact::HandoverNote>,
+    /// Notes that are too new, or whose session runs, is open or went on in one that is.
+    pub notes_in_use: HashSet<PathBuf>,
     /// The session ids with a transcript (lower case): the ones the window knows and the ones on disk.
     pub present: HashSet<String>,
     /// True when every account's `projects` folder was read without error.
@@ -226,7 +240,8 @@ pub fn scan(places: &Places, roots: &Roots, config: &Config, known: &HashSet<Str
             size: size_of(&path),
             error: former_contents(&path).err().map(|e| e.to_string()),
             repo,
-            path,
+            // Beside a worktree the path begins as Git prints it, which the shell does not take.
+            path: canonical(&path).unwrap_or(path),
         })
         .collect();
 
@@ -298,6 +313,7 @@ pub fn scan(places: &Places, roots: &Roots, config: &Config, known: &HashSet<Str
             Err(error) => found.problems.push(format!("Cargo home: build output not checked ({error})")),
         }
     }
+    let outputs = remove::outputs_in_use(places);
     let mut seen = HashSet::new();
     for path in builds {
         if !is_target(&path) || holds_home(&path, home) || !seen.insert(key(&path)) {
@@ -305,7 +321,14 @@ pub fn scan(places: &Places, roots: &Roots, config: &Config, known: &HashSet<Str
         }
         // The verified path has no links, so use its canonical spelling for display and copying.
         let Some(path) = canonical(&path) else { continue };
-        found.builds.push(Build { size: size_of(&path), drive: drive_of(&path), path });
+        let kept = if cfg!(windows) {
+            remove::build_may_go(&path, places, outputs.as_deref())
+                .and_then(|()| remove::stands_alone(&path, &|| false))
+                .err()
+        } else {
+            Some(remove::ONLY_ON_WINDOWS.to_owned())
+        };
+        found.builds.push(Build { size: size_of(&path), drive: drive_of(&path), path, kept });
     }
     let mut drives: Vec<PathBuf> =
         found.builds.iter().map(|b| b.drive.clone()).chain(places.build_roots.iter().map(|r| drive_of(r))).collect();
@@ -314,7 +337,12 @@ pub fn scan(places: &Places, roots: &Roots, config: &Config, known: &HashSet<Str
     found.drives = drives.into_iter().filter_map(|root| space(&root)).collect();
 
     match crate::compact::stored_notes(roots) {
-        Ok(notes) => found.notes = notes,
+        Ok(notes) => {
+            let active = |id: &str| places.active.contains(&id.to_ascii_lowercase());
+            let kept = notes.iter().filter(|n| crate::compact::note_in_use(roots, &n.path, &active).is_some());
+            found.notes_in_use = kept.map(|n| n.path.clone()).collect();
+            found.notes = notes;
+        }
         Err(e) => found.problems.push(format!("Handover notes: {e}")),
     }
     found
@@ -503,6 +531,8 @@ fn git_command() -> Command {
     command
         .args(["--no-lazy-fetch", "-c", "core.fsmonitor=false", "-c", "credential.helper="])
         .env("GIT_TERMINAL_PROMPT", "0")
+        // Its messages are read ("not a git repository") and shown: always in English.
+        .env("LC_ALL", "C")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
         // Trace2 initializes before Git processes its command-line configuration.
@@ -551,7 +581,7 @@ fn supports_git(output: &str) -> bool {
 }
 
 fn git_output(command: &mut Command) -> io::Result<String> {
-    let out = command.output()?;
+    let out = timed::output(command, timed::GIT_LIMIT)?;
     if out.status.success() && out.stderr.is_empty() {
         String::from_utf8(out.stdout).map_err(io::Error::other)
     } else {
@@ -662,8 +692,7 @@ fn is_ancestor(repo: &Path, head: &str, base: &str) -> io::Result<bool> {
     let base = format!("refs/heads/{base}");
     let mut command = git_command();
     command.arg("-C").arg(repo).args(["merge-base", "--is-ancestor", head, &base]);
-    command.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    match command.status()?.code() {
+    match timed::output(&mut command, timed::GIT_LIMIT)?.status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
         _ => Err(io::Error::other(format!("{base} could not be compared"))),
@@ -744,15 +773,52 @@ enum CargoTarget {
     Includes,
 }
 
-fn configured_target(folder: &Path, places: &Places) -> io::Result<CargoTarget> {
-    let configs = folder
+/// The folders whose Cargo configuration holds in `folder`, nearest first.
+fn config_dirs<'a>(folder: &'a Path, places: &'a Places) -> impl Iterator<Item = PathBuf> + 'a {
+    folder
         .ancestors()
         .take_while(|ancestor| places.cargo_config_root.as_ref().is_none_or(|root| ancestor.starts_with(root)))
         .map(|ancestor| ancestor.join(".cargo"))
-        .chain(cargo_home(places).map(|home| folder.join(home)));
+        .chain(cargo_home(places).map(|home| folder.join(home)))
+}
+
+/// Every folder that a build started in `folder` may write to besides its own `target`, by any
+/// configuration around it or by this process's environment. `None` when that cannot be told.
+fn outputs(folder: &Path, places: &Places) -> io::Result<Option<Vec<PathBuf>>> {
+    let mut all = Vec::new();
+    for config in config_dirs(folder, places) {
+        let Some(text) = config_text(&config)? else { continue };
+        let read = toml_edit::Document::parse(text.as_str()).map_err(io::Error::other)?;
+        if read.get("include").is_some() {
+            return Ok(None);
+        }
+        for name in ["target-dir", "build-dir"] {
+            if let Some(dir) = build_dir_in(&read, name)? {
+                let Some(dir) = before_template(&dir) else { return Ok(None) };
+                all.push(config.parent().unwrap_or(&config).join(dir));
+            }
+        }
+    }
+    for dir in [&places.cargo_target_dir, &places.cargo_build_dir].into_iter().flatten() {
+        if !dir.as_os_str().is_empty() {
+            let Some(dir) = before_template(dir) else { return Ok(None) };
+            all.push(folder.join(dir));
+        }
+    }
+    Ok(Some(all))
+}
+
+/// The folder that a path with a template (`D:/build/{workspace-path-hash}`) lies in for certain.
+fn before_template(dir: &Path) -> Option<PathBuf> {
+    let text = dir.to_string_lossy();
+    let Some((fixed, _)) = text.split_once('{') else { return Some(dir.to_owned()) };
+    fixed.rfind(['/', '\\']).map(|end| PathBuf::from(&fixed[..=end]))
+}
+
+fn configured_target(folder: &Path, places: &Places) -> io::Result<CargoTarget> {
     let mut nearest = CargoTarget::Default;
     let mut unreadable = None;
-    for config in configs {
+    for config in config_dirs(folder, places) {
         match target_from_config(&config) {
             Ok(CargoTarget::Includes) => return Ok(CargoTarget::Includes),
             Ok(path @ CargoTarget::Path(_)) if matches!(nearest, CargoTarget::Default) => nearest = path,
@@ -772,37 +838,37 @@ fn configured_target(folder: &Path, places: &Places) -> io::Result<CargoTarget> 
     }
 }
 
-/// Cargo selects the extensionless file first and resolves paths from the config directory's parent.
-fn target_from_config(config_dir: &Path) -> io::Result<CargoTarget> {
-    let legacy = config_dir.join("config");
-    let bytes = match crate::read_bounded(&legacy, 256 * 1024) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            match crate::read_bounded(&config_dir.join("config.toml"), 256 * 1024) {
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(CargoTarget::Default),
-                Err(error) => return Err(error),
-            }
+/// Cargo selects the extensionless file first.
+fn config_text(config_dir: &Path) -> io::Result<Option<String>> {
+    for name in ["config", "config.toml"] {
+        match crate::read_bounded(&config_dir.join(name), 256 * 1024) {
+            Ok(bytes) => return String::from_utf8(bytes).map(Some).map_err(io::Error::other),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
-        Err(error) => return Err(error),
-    };
-    let text = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
-    let config = toml_edit::Document::parse(text).map_err(io::Error::other)?;
+    }
+    Ok(None)
+}
+
+/// Cargo resolves paths from the config directory's parent.
+fn target_from_config(config_dir: &Path) -> io::Result<CargoTarget> {
+    let Some(text) = config_text(config_dir)? else { return Ok(CargoTarget::Default) };
+    let config = toml_edit::Document::parse(text.as_str()).map_err(io::Error::other)?;
     if config.get("include").is_some() {
         return Ok(CargoTarget::Includes);
     }
-    Ok(match target_dir_in(&config)? {
+    Ok(match build_dir_in(&config, "target-dir")? {
         Some(target) => CargoTarget::Path(config_dir.parent().unwrap_or(config_dir).join(target)),
         None => CargoTarget::Default,
     })
 }
 
-fn target_dir_in(config: &toml_edit::Document<&str>) -> io::Result<Option<PathBuf>> {
-    let Some(target) = config.get("build").and_then(|build| build.get("target-dir")) else { return Ok(None) };
-    let path = target
+fn build_dir_in(config: &toml_edit::Document<&str>, name: &str) -> io::Result<Option<PathBuf>> {
+    let Some(dir) = config.get("build").and_then(|build| build.get(name)) else { return Ok(None) };
+    let path = dir
         .as_str()
         .filter(|path| !path.is_empty())
-        .ok_or_else(|| io::Error::other("invalid Cargo build.target-dir"))?;
+        .ok_or_else(|| io::Error::other(format!("invalid Cargo build.{name}")))?;
     Ok(Some(PathBuf::from(path)))
 }
 

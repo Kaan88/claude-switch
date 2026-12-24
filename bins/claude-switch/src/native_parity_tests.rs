@@ -3261,6 +3261,13 @@ fn step2_blocker3_deleted_saved_tab_never_recreates_blank_history_and_keeps_draf
     let fresh_tab = st.open_native_agent_tab(&project, None, None).unwrap();
     let fresh_id = st.tabs.get(fresh_tab).unwrap().native.as_ref().unwrap().session.clone();
     st.tabs.get_mut(fresh_tab).unwrap().opencode_chat.as_mut().unwrap().text(Instant::now(), "Brand new unsent draft");
+    // The session opens on a worker. Closed before it is there, no close is registered for the
+    // restore to wait for, and the restore can meet the lock without a history file.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while st.native_session(fresh_tab).is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(st.native_session(fresh_tab).is_some(), "the new tab's session opened");
     let unwritten_saved = crate::resume_tabs::saved_text(&st.tabs);
     assert!(
         unwritten_saved.contains("\"hasHistory\":false"),
