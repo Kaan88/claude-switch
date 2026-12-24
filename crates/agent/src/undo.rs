@@ -1804,6 +1804,26 @@ pub(crate) mod tests {
     }
 
     /// Write and Edit change the file a link leads to, and Undo and Redo that same file. The link stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_non_utf8_name_does_not_break_undo() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link");
+        let target = dir.path().join(std::ffi::OsStr::from_bytes(b"target-\xff"));
+        assert!(file_link(&link, &target));
+        let cx = tools(dir.path(), 0);
+        let why = call(&cx, false, &link, "", "agent").unwrap_err();
+        assert!(why.contains("UTF-8"), "{why}");
+        assert!(is_link(&link));
+        assert!(!target.try_exists().unwrap());
+
+        let other = dir.path().join("other");
+        call(&cx, false, &other, "", "agent").unwrap();
+        cx.undo.as_ref().unwrap().stage("A", &["A".into()], true).unwrap();
+        assert!(!other.try_exists().unwrap());
+    }
+
     #[test]
     fn a_write_through_a_file_link_changes_its_target() {
         for (edit, dangling) in [(false, false), (true, false), (false, true)] {
