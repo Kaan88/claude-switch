@@ -228,11 +228,7 @@ impl AppState {
         let tab = self.tabs.shown_mut()?;
         let pane = tab.pane.as_mut()?;
         // Chat's panel shows every section: a target says which it belongs to.
-        let side = if pane.chat.enabled {
-            hit.side()
-        } else {
-            pane.ui.detail_side()?
-        };
+        let side = if pane.chat.enabled { hit.side() } else { pane.ui.detail_side()? };
         match super::side::activate(pane, tab.id, side, hit) {
             super::side::Activated::None => {}
             super::side::Activated::Focus => self.session_view.text_focus = true,
