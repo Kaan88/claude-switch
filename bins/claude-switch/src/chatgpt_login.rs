@@ -264,6 +264,10 @@ pub(crate) fn login(
 /// Stop requests and finish a rotating refresh before revoking the newest token.
 /// Keep the registration for later verification, even on an unconfirmed sign-out.
 pub(crate) fn logout(roots: &Roots, name: &str) -> Result<bool, String> {
+    logout_with(roots, name, revoke)
+}
+
+fn logout_with(roots: &Roots, name: &str, revoke: impl FnOnce(&Stored) -> bool) -> Result<bool, String> {
     let slot = slot(name);
     let mut live = slot.lock().unwrap();
     let mut accounts = Accounts::load(roots, name)?;
@@ -305,10 +309,15 @@ mod tests {
             revoke: None,
         };
         let host = chatgpt::new_host_id();
-        let first = stored("app_first").json().to_string();
-        let second = stored("app_second").json().to_string();
-        let try_login = |saved: Option<&str>, another: bool, expected: &str| {
-            let active = saved.and_then(Stored::from_json);
+        let scratch = crate::testing::Scratch::created("cs-login-restart");
+        let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+        let keys = secret::testing::Keys::new(&roots);
+        let first = keys.endpoint("one");
+        let second = keys.endpoint("two");
+        let try_login = |name: &str, another: bool, expected: &str| {
+            // A new attempt after a restart reads only the endpoint's saved credentials.
+            let active = read(&roots, name).unwrap();
             let pending = authorize(&endpoints, active.as_ref(), another, &host).unwrap();
             let url = reqwest::Url::parse(pending.url()).unwrap();
             let get = |key: &str| url.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.into_owned());
@@ -318,11 +327,29 @@ mod tests {
             assert_eq!(get("id_token_hint").is_some(), expected != chatgpt::DYNAMIC);
             assert!(pending.finish_until(std::time::Duration::from_secs(30), || true).is_err());
         };
-        try_login(None, false, chatgpt::DYNAMIC);
-        try_login(Some(&first), true, chatgpt::DYNAMIC);
-        try_login(Some(&first), false, "app_first");
-        try_login(Some(&second), false, "app_second");
-        try_login(None, false, chatgpt::DYNAMIC);
+        try_login(&first, false, chatgpt::DYNAMIC);
+        for (name, client) in [(&first, "app_first"), (&second, "app_second")] {
+            let mut accounts = Accounts::default();
+            accounts.select(stored(client), client.into(), true).unwrap();
+            accounts.save(&roots, name).unwrap();
+        }
+        try_login(&first, true, chatgpt::DYNAMIC);
+        try_login(&first, false, "app_first");
+        try_login(&second, false, "app_second");
+        for (name, confirmed) in [(&first, true), (&second, false)] {
+            let result = logout_with(&roots, name, |current| {
+                let saved = read(&roots, name).unwrap().unwrap();
+                assert_eq!(current.grant.client_id, saved.grant.client_id);
+                confirmed
+            });
+            assert_eq!(result.unwrap(), confirmed);
+            try_login(name, false, chatgpt::DYNAMIC);
+            assert_eq!(Accounts::load(&roots, name).unwrap().registrations.len(), 1);
+            if confirmed {
+                try_login(&second, false, "app_second");
+            }
+            secret::remove_long(&roots, &chatgpt_secret(name)).unwrap();
+        }
     }
 
     #[test]
