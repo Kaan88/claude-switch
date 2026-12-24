@@ -44,9 +44,6 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
 
 ### Bugs
 
-- **A command that ran and returned a code other than 0 is shown as failed** (native tabs; owner, 2026-12-24). Show a neutral
-  "Exit code N" instead, and keep "Failed" for a command that could not run. #216 went another way and was closed.
-
 - **Findings of the later reviews of the native composer (#203) and Undo (#202)** that are not fixed yet. Check each against the
   code first; the change that holds messages in one line (#207) may have ended some:
   - A very long chat cannot be shortened: the limit of 24 requests in `compaction/evidence.rs` also counts the first request of
@@ -324,6 +321,8 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
 - claude-workers items (2026-12-14): closing lost jobs and cancelling a queued job are done there; the concurrency limit, a shared MCP bridge, same-account jobs as subagents (on hold for anthropics/claude-code#97074) and `codexCommand`'s labels are tracked in claude-workers' own `docs/TODO.md` (4b8a170). A queued job can be cancelled by writing `<WORKERS_STATE_DIR>/<job id>.cancel`.
 
 ## Completed follow-ups
+- Native tabs show a command’s nonzero exit code without marking the command as failed. Covered by automated tests. No Windows window check.
+
 - A pending model change stays visible with Cancel. On the same endpoint, the current model can hear about completed work while other subagents are still running. Covered by automated tests. No Windows window check.
 
 

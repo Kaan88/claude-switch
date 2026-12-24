@@ -626,7 +626,7 @@ fn worker_runs_of(
     use crate::opencode_chat::session::worker_runs::started_jobs;
     let mut runs: Vec<WorkerRun> = Vec::new();
     for s in shown.iter().filter(|s| !s.inherited && undone.is_none_or(|at| s.message < at)) {
-        let ShownKind::Tool { id, name, input, result: Some((text, false)) } = &s.kind else { continue };
+        let ShownKind::Tool { id, name, input, result: Some((text, false)), .. } = &s.kind else { continue };
         if !(name.starts_with(claude_switch_agent::mcp::PREFIX) && name.ends_with("__run")) {
             continue;
         }
@@ -4161,7 +4161,7 @@ fn item(s: &Shown, running: bool) -> Item {
         ShownKind::Error(text) => ItemKind::Notice { kind: NoticeKind::ApiError, text: text.clone() },
         ShownKind::Background(text) => ItemKind::Notice { kind: NoticeKind::TaskNotification, text: text.clone() },
         ShownKind::Compacted(text) => ItemKind::Notice { kind: NoticeKind::Compaction, text: text.clone() },
-        ShownKind::Tool { id, name, input, result } => {
+        ShownKind::Tool { id, name, input, result, exit_code } => {
             let summary = claude_switch_core::transcript::tool_summary(name, input);
             let lines =
                 |text: &str| -> Vec<String> { text.lines().take(10).map(|l| l.chars().take(180).collect()).collect() };
@@ -4176,7 +4176,7 @@ fn item(s: &Shown, running: bool) -> Item {
                 (None, _) => None,
             };
             let state = match result {
-                Some((_, true)) => ToolState::Failed,
+                Some((_, true)) => exit_code.map_or(ToolState::Failed, ToolState::Exit),
                 Some((_, false)) => ToolState::Ok,
                 // A call with no result once the turn is over was stopped or refused.
                 None if running => ToolState::Running,
@@ -4197,7 +4197,7 @@ fn item(s: &Shown, running: bool) -> Item {
                 card,
                 denial: result
                     .as_ref()
-                    .filter(|(_, failed)| *failed)
+                    .filter(|(_, failed)| *failed && exit_code.is_none())
                     .and_then(|(text, _)| claude_switch_agent::was_unanswered(text))
                     .map(|question| {
                         let reason = if question { "The agent chose by itself." } else { "The call was not made." };

@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- Native tabs show a command’s nonzero exit code without marking the command as failed.
+
 - A pending model change stays visible with Cancel. On the same endpoint, the current model can hear about completed work while other subagents are still running.
 
 

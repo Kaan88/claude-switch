@@ -4191,3 +4191,28 @@ fn duplicate_pending_ask_for_same_tool_call_is_only_shown_once() {
         assert_eq!(inner.forms.len(), 1);
     }
 }
+
+#[test]
+fn shell_exit_is_neutral_only_when_the_process_returned_a_code() {
+    for (command, code) in [("echo 'Exit code 1'", 0), ("echo 'Exit code 1'; exit 7", 7)] {
+        let dir = tempfile_dir("exit");
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(&[], &[Call("shell", "Bash", json!({"command":command}))], Tokens::default()),
+            answer("Done."),
+        ]);
+        let mut pane = open(&model, &dir);
+        pane.send(1, "msg-1", "Run");
+        pane.until("asked", |p| !p.status.asks.is_empty());
+        let Ask::Permission(ask) = &pane.status.asks[0] else { panic!() };
+        assert!(pane.port.send(Command::Permission { key: ask.key.clone(), decision: Decision::Once, message: None }));
+        pane.until("finished", |p| p.status.run == RunState::Idle);
+        let request = model.model_requests()[1].json();
+        let result = &request["messages"][2]["content"][0];
+        assert!(result.get("is_error").is_none(), "{result}");
+        assert_eq!(result["content"].as_str().unwrap().contains("Exit code 7"), code == 7);
+        assert!(!request.to_string().contains("switch/exitCode"));
+        assert!(pane.kinds().iter().any(
+            |k| matches!(k,ItemKind::Tool{state,..} if *state==if code==0 {ToolState::Ok} else {ToolState::Exit(code)})
+        ));
+    }
+}

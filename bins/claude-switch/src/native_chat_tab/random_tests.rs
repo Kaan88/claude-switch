@@ -873,7 +873,7 @@ fn snapshot_shown(session: &Session) -> Vec<ShownItem> {
             ShownKind::Prompt(p) => ShownItem { kind: "prompt".into(), text: p },
             ShownKind::Answer(a) => ShownItem { kind: "answer".into(), text: a },
             ShownKind::Thought(t) => ShownItem { kind: "thought".into(), text: t },
-            ShownKind::Tool { id, name, input, result } => {
+            ShownKind::Tool { id, name, input, result, .. } => {
                 let res = result.map(|(t, err)| format!("{err}:{t}")).unwrap_or_default();
                 ShownItem { kind: format!("tool:{name}:{id}"), text: format!("in={input}|out={res}") }
             }

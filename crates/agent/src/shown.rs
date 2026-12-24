@@ -5,6 +5,8 @@ use oi_kit_provider_types::conversation::Conversation;
 use oi_kit_provider_types::conversation::message::MessageContent;
 use rmcp::model::Role;
 
+pub(crate) const EXIT_CODE: &str = "switch/exitCode";
+
 /// One shown piece of the conversation. `message` is its message's place in the conversation and
 /// `block` its place in that message, so the pair stays the same while the message grows.
 #[derive(Debug, Clone, PartialEq)]
@@ -36,7 +38,7 @@ pub enum ShownKind {
     /// The model's reasoning, when the provider sends it.
     Thought(String),
     /// A tool call, with its result once there is one: the text and whether it failed.
-    Tool { id: String, name: String, input: serde_json::Value, result: Option<(String, bool)> },
+    Tool { id: String, name: String, input: serde_json::Value, result: Option<(String, bool)>, exit_code: Option<i32> },
     /// A failed model call, in words for the user.
     Error(String),
     /// The conversation was compacted here (roadmap M5 L1): the summary the model goes on from.
@@ -74,7 +76,13 @@ pub(crate) fn shown_with_pictures(conversation: &Conversation, include_pictures:
                     ),
                     Err(e) => (e.to_string(), true),
                 };
-                results.insert((request, r.id.as_str()), result);
+                let code = r
+                    .tool_result
+                    .as_ref()
+                    .ok()
+                    .and_then(|r| r.meta.as_ref()?.0.get(EXIT_CODE)?.as_i64())
+                    .and_then(|n| i32::try_from(n).ok());
+                results.insert((request, r.id.as_str()), (result, code));
             }
         }
     }
@@ -161,7 +169,9 @@ pub(crate) fn shown_with_pictures(conversation: &Conversation, include_pictures:
                         ),
                         Err(e) => (String::new(), serde_json::Value::String(e.to_string())),
                     };
-                    ShownKind::Tool { id: r.id.clone(), name, input, result: results.get(&(i, r.id.as_str())).cloned() }
+                    let (result, code) = results.get(&(i, r.id.as_str())).cloned().unzip();
+                    let exit_code = if name == crate::tools::bash::NAME { code.flatten() } else { None };
+                    ShownKind::Tool { id: r.id.clone(), name, input, result, exit_code }
                 }
                 MessageContent::Error(e) => ShownKind::Error(e.message.clone()),
                 _ => continue,

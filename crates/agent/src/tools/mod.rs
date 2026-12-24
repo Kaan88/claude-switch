@@ -1161,21 +1161,27 @@ impl Tools {
             if let Err(why) = crate::runtime::on_disk(move || drop(cwd.canonicalize())).await {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(why)]));
             }
-            return Ok(
-                match bash::run_in_step(
-                    &self.cx,
-                    request_id,
-                    &input,
-                    env_remove,
-                    Some(session),
-                    Some(emit.cancel_token()),
-                )
-                .await
-                {
-                    Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
-                    Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
-                },
-            );
+            let mut exit_code = None;
+            let mut result = match bash::run_in_step(
+                &self.cx,
+                request_id,
+                &input,
+                env_remove,
+                Some(session),
+                Some(emit.cancel_token()),
+                &mut exit_code,
+            )
+            .await
+            {
+                Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+                Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
+            };
+            // Native history preserves result metadata. Providers still receive the original
+            // error flag and text, including any text the command printed itself.
+            if let Some(code) = exit_code {
+                result.meta.get_or_insert_default().0.insert(crate::shown::EXIT_CODE.into(), code.into());
+            }
+            return Ok(result);
         }
         if call.name.starts_with(crate::mcp::PREFIX)
             && let Some(mcp) = &self.mcp
