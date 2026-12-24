@@ -3264,8 +3264,8 @@ withdrawn: 2.1.334
         assert!(fail.contains("exit 1"));
     }
 
-    /// Main's tests replace the release's own; one the release does not have is left out, and so is
-    /// everything that is no script or expectation.
+    /// Main's tests replace the release's own, but not one the release does not have, not one that
+    /// changed together with the app since, and nothing that is no script or expectation.
     #[test]
     fn only_tests_the_release_has_are_replaced() {
         let dir = scratch("tests");
@@ -3275,13 +3275,33 @@ withdrawn: 2.1.334
             std::fs::write(path, text).unwrap();
         };
         let ours = "tools/screen-recorder";
-        for (path, text) in [("scripts/a.txt", "old"), ("scripts/a.json", "old"), ("expect/a.expect", "old")] {
-            write(&format!("{ours}/{path}"), text);
+        for path in ["scripts/a.txt", "scripts/a.json", "expect/a.expect", "scripts/b.txt", "expect/b.expect"] {
+            write(&format!("{ours}/{path}"), "old");
+            write(&format!("compat-tests/{ours}/{path}"), "old");
         }
+        git(&dir, &["init", "-q"]);
+        let main = dir.join("compat-tests");
+        let commit = || {
+            git(&main, &["add", "-A"]);
+            git(&main, &["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "x"]);
+        };
+        git(&main, &["init", "-q"]);
+        commit();
+        git(&main, &["tag", "v1"]);
         for path in ["scripts/a.txt", "scripts/a.json", "scripts/new.txt", "expect/a.expect", "expect/new.expect"] {
             write(&format!("compat-tests/{ours}/{path}"), "new");
         }
-        git(&dir, &["init", "-q"]);
+        commit();
+        // One merge with the app's change and the test's in commits of their own.
+        git(&main, &["switch", "-qc", "side"]);
+        write("compat-tests/bins/reader.rs", "new");
+        commit();
+        write(&format!("compat-tests/{ours}/expect/b.expect"), "new");
+        commit();
+        git(&main, &["switch", "-q", "-"]);
+        let merge =
+            ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "merge", "-q", "--no-ff", "-m", "x", "side"];
+        git(&main, &merge);
         let text = workflow();
         let step = steps(&text).into_iter().find(|s| s.contains("name: Use the current scripts")).expect("the step");
         assert!(step.contains("if: needs.version.outputs.tests != ''"));
@@ -3291,6 +3311,7 @@ withdrawn: 2.1.334
             .args(["-NoProfile", "-NonInteractive", "-File"])
             .arg(&file)
             .current_dir(&dir)
+            .env("CODE", "refs/tags/v1")
             .output()
             .expect("pwsh runs the step");
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -3298,6 +3319,7 @@ withdrawn: 2.1.334
         assert_eq!(read("scripts/a.txt").as_deref(), Some("new"));
         assert_eq!(read("expect/a.expect").as_deref(), Some("new"));
         assert_eq!(read("scripts/a.json").as_deref(), Some("old"));
+        assert_eq!((read("scripts/b.txt").as_deref(), read("expect/b.expect").as_deref()), (Some("old"), Some("old")));
         assert_eq!((read("scripts/new.txt"), read("expect/new.expect")), (None, None));
         assert!(!dir.join("compat-tests").exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -3348,7 +3370,7 @@ withdrawn: 2.1.334
         let put = |path: String, text: &'static str| move |repo: &Path| std::fs::write(repo.join(&path), text).unwrap();
         let steer = format!("{scripts}/steer.txt");
         let (ok, said) = guard(|repo| {
-            std::fs::write(repo.join(&steer), "#: args --model haiku\n#: seconds 45\nsend one\nwait 2\n").unwrap();
+            std::fs::write(repo.join(&steer), "#: args --model haiku\n#: seconds 45\nsend one\n# Esc ends it.\nsleep 200\nsend \\e\\r\nwait back again 900\n").unwrap();
             std::fs::write(repo.join("tools/screen-recorder/expect/steer.expect"), "[one]\nkind = working\n").unwrap();
         });
         assert!(ok, "{said}");
@@ -3368,6 +3390,16 @@ withdrawn: 2.1.334
         }
         let env = "#: args --model haiku\n#: env A=1\n#: seconds 30\nsend one\n";
         refused(&put(steer.clone(), env), "how a script starts Claude Code");
+        // What it types is what it typed before: nothing new reaches Claude Code or its shell mode.
+        for typed in
+            ["send !dir", "send \\x21dir", "send Run mkdir x", "send one\\r", "longpaste 900 one", "handover x one"]
+        {
+            let text = format!("#: args --model haiku\n#: seconds 30\nsend one\n{typed}\n");
+            refused(&|repo| std::fs::write(repo.join(&steer), &text).unwrap(), "types or runs something new");
+        }
+        // Git shows a file with a NUL as binary, without its lines.
+        let nul = "#: args --model opus\n#: seconds 30\nsend one\n# \0\n";
+        refused(&put(steer.clone(), nul), "control character");
         let long = "#: args --model haiku\n#: seconds 30\n".to_owned() + &"send one\n".repeat(400);
         refused(&|repo| std::fs::write(repo.join(&steer), &long).unwrap(), "at most 300");
     }
@@ -3400,6 +3432,11 @@ withdrawn: 2.1.334
         let open = job("open");
         let at = |what: &str| open.find(what).unwrap_or_else(|| panic!("{what}"));
         assert!(at("cp tools/compat-autofix/guard.sh") < at("git apply"));
+        // The failed scripts' names come from the job's output, not from a file the session can edit.
+        for name in ["propose", "open", "merge"] {
+            assert!(job(name).contains("tr ',' '\\n' <<< \"$SCRIPTS\" > \"$RUNNER_TEMP/failed.txt\""), "{name}");
+            assert!(job(name).contains("guard.sh\" \"$RUNNER_TEMP/failed.txt\"") || name == "merge", "{name}");
+        }
         assert!(
             at("git apply") < at("bash \"$RUNNER_TEMP/guard.sh\"")
                 && at("bash \"$RUNNER_TEMP/guard.sh\"") < at("git push")
@@ -3411,10 +3448,17 @@ withdrawn: 2.1.334
         assert!(merge.contains("ref: ${{ github.sha }}"), "main's guard");
         assert!(merge.find("guard.sh").unwrap() < merge.find("gh pr merge").unwrap());
         assert!(merge.contains("--match-head-commit \"$SHA\""));
-        // Only the daily run asks for a fix, so a fix that does not help starts no other.
+        // Merged is not the end: only a published version counts, and everything else is reported.
+        assert!(job("recheck").contains("needs: merge") && job("recheck").contains("Publish the passed version"));
+        assert!(workflow().contains("\n    name: Publish the passed version\n"));
+        assert!(job("report").contains("needs.recheck.result != 'success'"));
+        // Only a version's first whole run asks for a fix, so a fix that does not help starts no other.
         let check = workflow();
         let fix = &check[check.find("\n  fix:").expect("the fix job")..];
-        assert!(fix.contains("if: github.event_name == 'schedule'") && fix.contains("compat-autofix.yml --ref main"));
+        assert!(
+            fix.contains("if: needs.check.outputs.seen != 'true' && inputs.only == ''")
+                && fix.contains("compat-autofix.yml --ref main")
+        );
     }
 
     #[test]

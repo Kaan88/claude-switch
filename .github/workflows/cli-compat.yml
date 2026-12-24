@@ -28,8 +28,9 @@ name: Claude Code compatibility
 # The scripts and expectations (tools/screen-recorder/scripts and expect) are main's also when the
 # released Switch is checked: they say what is asked of its readers and are not part of what users
 # run, so a test that a new Claude Code made out of date is put right without a release. `tests`
-# tries those of another branch and publishes nothing. When the daily run finds screens that do not
-# read as expected, it starts compat-autofix.yml, once per version.
+# tries those of another branch and publishes nothing. A test that changed together with the app
+# waits for the release that has both. When the first whole run of a version finds screens that do
+# not read as expected, it starts compat-autofix.yml.
 
 run-name: ${{ inputs.tests && format('Claude Code compatibility{0} tests of {1}', ':', inputs.tests) || 'Claude Code compatibility' }}
 
@@ -181,6 +182,8 @@ jobs:
       installed: ${{ steps.installed.outputs.version }}
       # Whether it was recorded: not when the installed version was already checked.
       recorded: ${{ steps.decide.outputs.record }}
+      # `true` when a run before this one had checked it already.
+      seen: ${{ steps.seen.outputs.cache-hit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -191,21 +194,33 @@ jobs:
         with:
           ref: ${{ needs.version.outputs.tests }}
           path: compat-tests
+          fetch-depth: 0
           sparse-checkout: |
             tools/screen-recorder/scripts
             tools/screen-recorder/expect
           persist-credentials: false
-      # Only tests the release has too: a newer one may ask for something its recorder or its
-      # readers do not know yet.
+      # Only tests the release has too, and none that changed since the release together with the
+      # app (one merge into main counts as one change): such a test may ask for something the
+      # released recorder or readers do not know yet, or no longer ask for what they need.
       - name: Use the current scripts and expectations
         if: needs.version.outputs.tests != ''
+        env:
+          CODE: ${{ needs.version.outputs.ref }}
         run: |
+          $log = git -C compat-tests log --first-parent --diff-merges=first-parent --no-renames --format=tformat:commit --name-only "$env:CODE..HEAD"
+          if ($LASTEXITCODE -ne 0) { throw 'The changes since the release could not be read.' }
+          $held = @{}
+          foreach ($change in (($log -join "`n") -split '(?m)^commit$')) {
+            if ($change -notmatch '(?m)^(bins|crates)/') { continue }
+            foreach ($m in [regex]::Matches($change, '(?m)^tools/screen-recorder/(?:scripts|expect)/([a-z0-9-]+)\.(?:txt|expect)$')) { $held[$m.Groups[1].Value] = $true }
+          }
           $from = 'compat-tests\tools\screen-recorder'
           $files = @(Get-ChildItem -File "$from\scripts\*.txt", "$from\expect\*.expect")
           if (!$files.Count) { throw 'No scripts or expectations were found.' }
           foreach ($file in $files) {
             $to = Join-Path "tools\screen-recorder\$($file.Directory.Name)" $file.Name
-            if (Test-Path -LiteralPath $to) { Copy-Item -LiteralPath $file.FullName -Destination $to -Force }
+            if ($held[$file.BaseName]) { "::notice::$($file.Directory.Name)/$($file.Name) changed together with the app since the release: the release's own is used." }
+            elseif (Test-Path -LiteralPath $to) { Copy-Item -LiteralPath $file.FullName -Destination $to -Force }
             else { "::notice::$($file.Directory.Name)/$($file.Name) is newer than the release: not used." }
           }
           Remove-Item -Recurse -Force compat-tests
@@ -841,11 +856,12 @@ jobs:
             gh issue close $issue.number --comment "Claude Code $env:VERSION passed the whole check and is approved: $env:RUN_URL"
           }
 
-  # Once per version: only the daily run starts it, and that run marks the version as checked.
+  # Once per version: only the first whole run that checked it starts it (the daily one, or one
+  # started by hand), and that run marks the version as checked.
   fix:
     name: Have the tests looked at
     needs: [version, check]
-    if: github.event_name == 'schedule' && needs.version.outputs.publish == 'true' && needs.check.result == 'success' && needs.check.outputs.recorded == 'true' && needs.check.outputs.result == 'mismatch' && needs.check.outputs.overall == 'mismatch'
+    if: needs.check.outputs.seen != 'true' && inputs.only == '' && needs.version.outputs.publish == 'true' && needs.check.result == 'success' && needs.check.outputs.recorded == 'true' && needs.check.outputs.result == 'mismatch' && needs.check.outputs.overall == 'mismatch'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

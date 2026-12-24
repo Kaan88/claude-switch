@@ -32,6 +32,10 @@ Rules for a fix:
 
 - Edit only the two files of scripts named in `failed.txt`. Add, delete and rename no file, and
   leave the `#:` header lines alone, except `#: seconds`.
+- A script may type only text that the same file typed before (the exact `send` line; the number
+  after `ping -n` may change) and bare keys such as `\r`, `\e`, `\e[A`, `\x03`. Waits, pauses and
+  snapshots are free. A change that needs a new prompt or command is refused: then answer `unclear`,
+  change nothing and describe the change a person should make.
 - The test must go on proving what its comments and the README say it proves. If it checks that a
   message waits in the queue, make the script bring about that situation again in the new version;
   do not expect that nothing waits. Remove or widen an expectation only when the thing it checks

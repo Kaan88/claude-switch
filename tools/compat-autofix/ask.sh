@@ -15,8 +15,8 @@ raw="$(mktemp)"
 trap 'rm -f "$raw"' EXIT
 code=0
 # --restricted: no tool that runs commands, no web access, no project settings, and the file tools
-# stay inside this folder.
-claude -p --restricted --strict-mcp-config --no-session-persistence --permission-mode acceptEdits \
+# stay inside this folder. The budget is counted at API prices, also with a subscription's token.
+claude -p --max-budget-usd 15 --restricted --strict-mcp-config --no-session-persistence --permission-mode acceptEdits \
   --tools "$tools" --output-format json --json-schema "$schema" "$@" < "$prompt" > "$raw" 2> /dev/null || code=$?
 if ((code != 0)) || ! jq -e '.is_error == false and (.structured_output | type == "object")' "$raw" > /dev/null 2>&1; then
   echo "::error::Claude Code gave no usable answer (exit $code, $(jq -r '.subtype // "no result"' "$raw" 2> /dev/null | tr -cd 'a-z_ ' | head -c 60))."

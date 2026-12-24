@@ -430,12 +430,14 @@ printed it.
 
 The daily run checks the newest release's code with the scripts and expectations of `main`: they
 are not part of what users run, so a test that a new Claude Code made out of date is put right
-without a release of Switch. A file the release does not have yet is not used. The input `tests`
+without a release of Switch. A file the release does not have yet is not used, nor one that changed
+together with the app since (one merge into `main` counts as one change): it waits for the release
+that has both. The input `tests`
 tries those of another branch; such a run publishes nothing and is red when a screen does not match.
 
 ### Fixed without a person
 
-When the daily run finds screens that do not read as expected, it starts
+When the first whole run of a version finds screens that do not read as expected, it starts
 `.github/workflows/compat-autofix.yml`, once per version (by hand: "Run workflow" with the number
 of the failed run):
 
@@ -443,14 +445,16 @@ of the failed run):
    the tests are out of date, Switch needs a fix, or neither is clear. Only in the first case it
    changes the tests.
 2. `tools/compat-autofix/guard.sh` takes only changes to existing scripts and expectations of the
-   scripts that failed, at most 300 lines, and none to how a script starts Claude Code.
+   scripts that failed, at most 300 lines, and none to how a script starts Claude Code. A script may
+   type only what it typed before and bare keys, since it runs before anyone has read it.
 3. The change becomes a pull request. CI (Windows and Linux) and the changed scripts, recorded again
    with the real Claude Code, must pass.
 4. A second Opus session, on high effort and without the first one's words, reviews it.
 5. Approved, it is merged and the version is checked whole again. That check alone approves the
    version for users, and closes its issue.
 
-In every other case nothing is merged, the version stays unapproved and the issue says why. Neither
+In every other case the version stays unapproved and its issue says why; nothing is merged unless only
+the last check failed. Each session stops at $15 of API prices. Neither
 session can run commands, reach the web or write to GitHub. Both use `CLAUDE_CODE_OAUTH_TOKEN`, so
 they count against the plan's usage. The repository must let workflows open pull requests: Settings
 > Actions > General > "Allow GitHub Actions to create and approve pull requests".
