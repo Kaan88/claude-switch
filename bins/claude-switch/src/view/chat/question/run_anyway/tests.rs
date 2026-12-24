@@ -164,3 +164,67 @@ fn the_prompt_marks_the_tab_and_the_same_words_elsewhere_do_not() {
     let rule = "─".repeat(100);
     assert!(!marks(&format!("cursor 2 2\n@size 100 24\n● Done.\n{rule}\n❯ {TITLE}\n  {HINTS}\n{rule}")));
 }
+
+#[test]
+fn an_unverified_retry_holds_messages_and_leaves_the_keys_to_the_terminal() {
+    use crate::view::chat::{Gate, Reason};
+    let mut f = blocked();
+    f.show(&prompt("ctrl+x y to something new"));
+    assert_eq!(f.pass(Duration::from_secs(1)), (Gate::Check, Some(Reason::Approval)));
+    f.send("continue");
+    assert!(f.writes().is_empty());
+    f.app.config.chat.answer_menus = false;
+    assert_eq!(f.pass(TICK), (Gate::Check, Some(Reason::Permission)));
+    assert!(f.writes().is_empty());
+}
+
+#[test]
+fn a_different_command_or_a_reason_quoting_it_is_never_a_match() {
+    for rows in [
+        vec![TITLE, "gitpush origin main", HINTS],
+        vec![TITLE, "git push  origin main", HINTS],
+        vec![TITLE, "other command", COMMAND, HINTS],
+        vec![TITLE, COMMAND, "ctrl-x y to something new", HINTS],
+    ] {
+        let mut f = blocked();
+        f.show(&over_input(&rows));
+        f.pass(TICK);
+        assert_eq!(answers(&mut f), Some(vec![]), "{rows:?}");
+    }
+}
+
+#[test]
+fn a_returning_prompt_has_to_be_seen_again() {
+    let mut f = blocked();
+    f.show(&prompt(HINTS));
+    f.pass(TICK);
+    f.paint(1000.0, 900.0);
+    f.pass(prompt::SEEN);
+    f.show(&over_input(&[]));
+    f.pass(TICK);
+    f.show(&prompt(HINTS));
+    f.pass(TICK);
+    f.paint(1000.0, 900.0);
+    f.click(Hit::RunAnyway(Answer::Always));
+    assert!(f.writes().is_empty());
+}
+
+#[test]
+fn another_block_or_a_clipped_card_keeps_approval_in_the_terminal() {
+    let mut f = blocked();
+    f.denied(21, "Bash", "another command", DenialKind::AutoMode);
+    f.show(&prompt(HINTS));
+    f.pass(TICK);
+    assert_eq!(answers(&mut f), Some(vec![]));
+
+    let mut f = blocked();
+    let mut rows = vec![TITLE, COMMAND];
+    rows.extend(["a line of the explanation"; 9]);
+    rows.push(HINTS);
+    f.show(&over_input(&rows));
+    f.pass(TICK);
+    f.paint(500.0, 350.0);
+    f.pass(prompt::SEEN);
+    f.click(Hit::RunAnyway(Answer::Once));
+    assert!(f.writes().is_empty());
+}

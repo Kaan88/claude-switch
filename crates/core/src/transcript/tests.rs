@@ -1886,6 +1886,8 @@ fn a_code_mode_script_shows_its_real_calls_and_waits_for_nobody() {
     let (info, tools) = read(&rows);
     let row = |name: &str, summary: &str, hunks| (name.to_owned(), summary.to_owned(), ToolState::Ok, hunks);
     assert_eq!(tools, [row("REPL", "Rename it", 0), row("Edit", "a.rs", 1), row("Bash", "cargo test", 0)]);
+    let session = crate::sessions::read_transcript(&path).unwrap();
+    assert_eq!(session.model.as_deref(), Some("claude-opus-5-5"));
     // Claude waits for its script: no call is pending, and the turn goes on.
     assert!(info.polling && info.pending.is_none());
     assert_eq!(info.latest.map(|(_, phase)| phase), Some(ChatPhase::Active));

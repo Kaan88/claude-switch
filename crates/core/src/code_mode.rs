@@ -88,6 +88,13 @@ mod tests {
     }
 
     #[test]
+    fn the_newest_boolean_mode_wins_even_after_a_large_first_record() {
+        let long = format!(r#"{{"type":"user","message":{{"content":"{}"}}}}"#, "x".repeat(BLOCK as usize));
+        assert!(on(&[&long, ON, PROMPT]));
+        assert!(on(&[ON, PROMPT, r#"{"type":"repl-mode"}"#]));
+    }
+
+    #[test]
     fn words_in_the_conversation_are_no_record() {
         let quoted = r#"{"type":"user","message":{"content":"{\"type\":\"repl-mode\",\"replMode\":true}"}}"#;
         let nested = r#"{"type":"user","toolUseResult":{"type":"repl-mode","replMode":true}}"#;

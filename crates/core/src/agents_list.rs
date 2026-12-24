@@ -64,4 +64,15 @@ mod tests {
         }
         assert_eq!(status("error: unknown option", "a"), None);
     }
+
+    #[test]
+    fn a_missing_session_or_a_background_entry_does_not_hide_the_question() {
+        let list = r#"[{"sessionId":"a","pid":0,"kind":"interactive","status":"busy"},
+                   {"sessionId":"b","pid":9,"kind":"background","status":"busy"},
+                   {"sessionId":"c","pid":8,"kind":"interactive","status":"busy"},
+                   {"sessionId":"c","pid":9,"kind":"interactive","status":"busy"}]"#;
+        for id in ["a", "b", "c"] {
+            assert_eq!(status(list, id), None);
+        }
+    }
 }
