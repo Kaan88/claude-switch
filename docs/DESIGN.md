@@ -615,6 +615,47 @@ job of the folder it was listed from.
   answer appears once when it matches the last streamed message.
   The output follows its end until scrolled back; the details around it scroll when the window is
   too short for both.
+- **Usage** reads the selected job's log from byte zero independently of the output pane. A background
+  reader works in 1 MiB steps, then reads related jobs, including those below the list's 150-job cutoff.
+  Jobs are identified by state folder and ID. Switch keeps up to 2,000 recent job records in
+  `worker-usage.json` under its own settings folder. This lets it retain counts after the bridge clears old
+  logs. A changed stream identity, length or modification time invalidates a finished count. The ledger
+  holds counts and job metadata. It stores no prompts or answer text.
+  - Codex app-server reports give the change in a session balance during turns the job started. The
+    opening balance on resume belongs to the earlier work. Repeated balances add nothing. The reader
+    records each turn's contribution under a digest of its thread and turn IDs so replayed turns count
+    once across jobs. When the counter falls or lacks a baseline, the last request is a fallback and
+    the result is marked uncertain. The counter excludes Codex compaction requests. Each sub-agent is a
+    thread with a counter of its own, counted the same way and added to the job. A line over 4 MB is
+    not read; it marks the count uncertain only when its first fields do not rule out a usage report.
+  - Antigravity step updates replace earlier counts for the same step. OpenCode step completions count
+    once per part. Unsupported logs leave blanks. Reasoning is included in output. A session uses its
+    reported balance when consistent with known jobs, otherwise Switch shows their sum and indicates
+    disagreement. A branch counts the known jobs in that repository and branch lifetime. Switch reads
+    the checkout's local Git history without starting Git. Missing history, detached HEAD and a
+    `.claude/worktrees` folder that lost its `.git` leave the branch column blank. The ledger records the
+    worktree and starting revision where known. Begin a job's label with `task:tiles`, for example, to
+    see the total for that tag across working folders.
+  - From 200,000 input tokens in the last request, a completed session offers **Copy to continue** and
+    **Copy a fresh brief**. The hint includes cache share. Stopped work, incomplete counters, compaction
+    since that request or a later job in the same session suppress it. Copying leaves the session alone.
+- **Reviews and fixes** groups findings only when the reviewer's reply explicitly names the change ID
+  in the copied brief. The last `REVIEW` or `CHECK` block supplies the revision range, findings and
+  evidence. A check refers to findings by number. Missing findings stay open, incomplete replies cannot
+  close them, and a later check can reopen one. Switch flags gaps in reviewed commits and suggests
+  resolving disagreement after two unsuccessful checks. A clean list grants no permission to merge.
+  The private `worker-reviews.json` keeps recent changes together, including reviewer session IDs and
+  the structured findings. Both files use locked updates shared by windows. One that is damaged is left
+  as it is and named under Usage. The keys of open tabs and all keys saved in Settings are taken out of
+  the findings first. While the saved ones cannot be read, a new list is not kept. A list read again never
+  shows what the saved one hides.
+- **Settings › Workers** suggests effort and a worker for a routine build or review. It uses the existing
+  Claude reading for a known account and, for Codex and Antigravity, the newest reading in the
+  `quota.json` of the bridge's state folders.
+  An expired window no longer applies. A reading over an hour old cannot establish spare capacity.
+  With no reading, an optional estimate lasts until the page is reopened. At 60%, 80% and 95% used,
+  the suggestions are to finish open work, run one job at a time or hold new jobs. These are local
+  guidelines. The suggestions never request a reading, contact a server, launch a worker or switch accounts.
 - **Cancel** (after a confirm whose Enter is Cancel): carries the confirmed job id, `owner` pid,
   `childPid` and worker process start time through the confirmation dialog; reads the job's file
   again (bounded, single non-link regular-file handle, as for scans and log reads), and refuses

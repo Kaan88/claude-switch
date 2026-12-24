@@ -134,23 +134,9 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
   read-only review can be enforced. Then all Sol, Astra and Neon jobs (Neon: owner, 2026-12-22). The bridge is switched off for
   native tabs only when nothing needs it; Claude Code and OpenCode have their own entries, which stay.
 
-- **Spending limits well: six changes** (partly built on `feat/usage-facts`) (owner, 2026-12-20). From a study of the owner's own jobs; the full plans with risks and
-  tests are on the owner's PC in `Desktop\temp_claude\usage-guide-2026-12-20` (`SWITCH-IDEAS.md`, `METHOD.md`). In this order:
-  1. **What a job, a session and a branch really used.** A worker's final counter covers its whole session, so a reused session
-     shows many times the job's own use. Show this job, session and branch apart, with fresh input, cached input, output, model
-     and effort, and say when the data are incomplete. Count each response once and only turns this job started.
-     `crates/core/src/bridge.rs:211` `Job::parse`, `:323` `scan_all`; `bridge/log/codex.rs:17` `observe`; `worker_calls.rs:87`
-     `fill`; `workers_tab.rs:866` `detail_facts`, `:977` `draw_details`.
-  2. **One current note per handover.** Part of the first bug and of the Claude tabs' handovers above.
-  3. **Reviews and fixes as one list.** Per change: the findings, their evidence, what the reviewer said to each fix, the reviewed
-     commit; two ready briefs (full review, check of the fixes), and "Resolve disagreement" after two failed passes. A clean
-     reply alone never allows a merge. Needs 1.
-  4. **Suggest a plan and effort before a job starts,** from the usage readings Switch already has; never switch by itself.
-     `crates/core/src/workers.rs:126` `bills`, `:199` `job_effort`; `workers_page.rs`, `usage.rs`, `usage_warnings.rs`.
-  5. **Workers' routine reports in one digest** (about every five minutes); failures, questions and blockers at once. Needs the
-     worker bridge: hiding rows in the app does not stop a turn. No report may get lost, a handover included.
-  6. **"Continue" or "Fresh with a brief"** before a large session goes on, from the last request's size, not the lifetime count.
-     A hint only, and a small fix usually belongs in the same session. Needs 1.
+- **Spending limits well, two items left from the study of 2026-12-20.** Keep one current note on handover
+  (see the automatic handover bug above). Group routine reports in the workers bridge. Failures, questions
+  and blockers still need immediate delivery, including during a handover.
 
 - **Go over Settings as a whole with the owner** (layout A picked by the owner, 2026-12-22; to be built after the OpenCode tabs are gone) (owner, 2026-12-20): "it probably needs reorganization and redesign." Not to be
   started alone. Bring an inventory of every page and setting, and a proposal with pictures. To look at: what applies to Claude
@@ -268,6 +254,10 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
   share `rules` and can sync notification previews. The recorded second form page (`ask340_form_page2.ansi`) now accepts
   a typed answer after its exact echo. See `tools/screen-recorder/README.md` for the three checks still needing a real
   CLI on the owner's PC. The retry prompt, Code Mode and live agent list have no new recordings. No Windows window test.
+- **Worker usage and suggestions** (study items 1, 3, 4 and 6). Workers shows the job, session and branch
+  separately, tracks review findings per change and offers continuation briefs. Settings suggests workers and
+  effort from local readings or a temporary estimate. Nobody checked this with a live bridge, compared savings
+  on real jobs or tried it in a running Windows window.
 
 - Context windows keep overrides, endpoint reports and cleared bounds separately. Settings, chats and
   subagents look up catalogue and base values when needed. Tests cover both kinds of names through

@@ -7,7 +7,8 @@
 //! The state's fields, as the bridge writes them: `id`, `owner` (the pid of the server instance
 //! that runs it), `status` (`queued`, `running`, `done`, `failed`, `cancelled`, `timeout`),
 //! `started`, `running` and `finished` (ms since 1970), `directory`, `label`, `worker`, `model`,
-//! `effort` (optional, from bridge 4.5.1 when the run passed one or the worker defines one;
+//! `session` (the worker's own, empty until known), `effort` (optional, from bridge 4.5.1 when
+//! the run passed one or the worker defines one;
 //! bridge 0.6.0 also writes it for a runner default alongside `effortDefault: true`),
 //! `lastTool`, `inFlight` (`{label, since}` or null), `waiting` (why it is queued), `childPid` (the
 //! worker process it started), `lastEvent`. A job whose owner has exited stays `running` or
@@ -17,10 +18,14 @@
 //! `cliworkers` server does): [`folders`] finds every folder the configs set, and the jobs of all
 //! of them are read together, each known by its folder and id ([`scan_all`], [`Watch`]).
 
+pub mod branch;
 pub mod calls;
 pub mod folders;
+pub mod ledger;
 pub mod log;
 pub mod process;
+pub mod reviews;
+pub mod usage;
 
 use std::collections::HashMap;
 use std::io;
@@ -180,6 +185,8 @@ pub struct Job {
     /// than set on the call or worker.
     pub effort_default: bool,
     pub directory: PathBuf,
+    /// The worker's own session, which later jobs may go on with. Empty in the file until known.
+    pub session: Option<String>,
     /// The state folder the file was read from: with the id, what tells one job from another.
     pub dir: PathBuf,
     pub state: State,
@@ -201,6 +208,8 @@ pub struct Job {
     pub saved_ms: u64,
     /// The job's event stream: `<id>.jsonl` beside the state, never a path the file names.
     pub log: PathBuf,
+    /// The list of findings its reply ends with, when it reviewed a change.
+    pub review: Option<std::sync::Arc<reviews::Review>>,
 }
 
 impl Job {
@@ -244,17 +253,22 @@ impl Job {
         }
         let ms = |key: &str| v.get(key).and_then(Value::as_u64).filter(|&t| t > 0);
         let pid = |key: &str| v.get(key).and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok()).filter(|&p| p > 0);
-        let text = |key: &str| str_field(&v, key).map(|s| plain(s, 200)).filter(|s| !s.is_empty());
+        let text = |key: &str| str_field(&v, key).map(|s| protected(s, 200)).filter(|s| !s.is_empty());
+        // Display names can be clipped. A changed session id could join unrelated jobs.
+        let session = text("session").filter(|s| str_field(&v, "session") == Some(s.as_str()));
+        let state = State::parse(str_field(&v, "status").unwrap_or(""));
         Some(Self {
             id: id.to_owned(),
+            review: reviews::in_reply(str_field(&v, "reply"), &state),
             label: text("label"),
             worker: text("worker"),
             model: text("model"),
             effort: text("effort"),
             effort_default: v.get("effortDefault").and_then(Value::as_bool).unwrap_or(false),
             directory: str_field(&v, "directory").map(|s| PathBuf::from(plain(s, MAX_PATH))).unwrap_or_default(),
+            session,
             dir: dir.to_path_buf(),
-            state: State::parse(str_field(&v, "status").unwrap_or("")),
+            state,
             owner_gone: false,
             started_ms: ms("started").unwrap_or(saved_ms),
             running_ms: ms("running"),
@@ -282,6 +296,50 @@ impl Job {
 
 /// The longest folder shown: Windows' long-path limit.
 const MAX_PATH: usize = 1024;
+
+/// What stands where a key was, here and where the agent's `Redactor` took one out.
+const GONE: &str = "[key removed]";
+
+/// Whether `text`, which names a key from `start` to `end`, goes on with that key's value. In doubt
+/// it does: with anything after a `=`, `:` or `>` or a command's option, and with a word that looks
+/// random.
+fn value_follows(text: &str, start: usize, end: usize) -> bool {
+    let rest = &text[end..];
+    let is_word = |c: char| c.is_ascii_alphanumeric() || "_-+/=.~".contains(c);
+    // The name's own end (`api_key_2`), and what closes it.
+    let after = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+    let after = after.trim_start_matches(|c: char| c.is_whitespace() || "\"'`\\])*".contains(c));
+    let option = text[..start].rsplit(|c: char| !is_word(c)).next().is_some_and(|word| word.starts_with("--"));
+    if (option || after.starts_with(['=', ':', '>'])) && after.contains(char::is_alphanumeric) {
+        return true;
+    }
+    rest.split(|c: char| !is_word(c)).filter(|word| !word.is_empty()).enumerate().any(|(i, word)| {
+        let mixed = word.contains(|c: char| c.is_ascii_digit()) && word.contains(|c: char| c.is_ascii_alphabetic());
+        let one_run = word.bytes().all(|b| b.is_ascii_alphanumeric());
+        (mixed && (word.len() >= 16 || (i < 4 && word.len() >= 8))) || (one_run && word.len() >= 20)
+    })
+}
+
+/// A worker may quote provider credentials in a finding or its evidence. Drop the entire
+/// field before clipping or storing any part of it, even when no native tab holds that key.
+fn protected(text: &str, max: usize) -> String {
+    let lower = text.to_ascii_lowercase();
+    let sensitive = ["authorization:", "bearer ", "password=", "github_pat_", "ghp_", "gho_", "-----begin "];
+    // A finding may be about these: naming one gives nothing away.
+    let names = ["api_key", "apikey", "api-key", "access_token", "refresh_token"];
+    let given = |name: &&str| lower.match_indices(*name).any(|(at, _)| value_follows(text, at, at + name.len()));
+    let key = lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .any(|word| (word.starts_with("sk-") || word.starts_with("aiza")) && word.len() >= 8);
+    if key
+        || sensitive.iter().any(|needle| lower.contains(needle))
+        || names.iter().any(given)
+        || lower.split_whitespace().any(|w| w.contains("://") && w.contains('@'))
+    {
+        return GONE.into();
+    }
+    plain(text, max)
+}
 
 /// A text of the job file as the window may draw it: one line, no control characters, at most
 /// `max` characters.

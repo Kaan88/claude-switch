@@ -194,7 +194,13 @@ impl AppState {
                 self.request_window_close(cx);
             }
             Target::TabClose(id) => self.ask_close_tab(id),
-            Target::Worker(_) | Target::WorkerCancel | Target::WorkerCopy => self.workers_activate(t),
+            Target::Worker(_)
+            | Target::WorkerCancel
+            | Target::WorkerCopy
+            | Target::WorkerContinue
+            | Target::WorkerFresh
+            | Target::WorkerReview
+            | Target::WorkerCheck => self.workers_activate(t),
             Target::RestoreTabs => self.begin_tab_restore(now),
             Target::RestoreOpenCode { chat } => self.restore_with_opencode(now, chat),
             Target::DismissTabs => self.dismiss_tab_restore(),
