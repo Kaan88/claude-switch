@@ -439,6 +439,24 @@ pub struct Reading {
     pub extra: bool,
 }
 
+impl Reading {
+    /// The session or week is used up and has not reset by `now` (ms). Without a reset time only a
+    /// reading of the last minutes tells.
+    pub fn full(&self, now: u64) -> bool {
+        let fresh = now.saturating_sub(self.read_at) <= 300_000;
+        self.limits.iter().any(|l| {
+            matches!(l.slot, Slot::Session | Slot::Week)
+                && l.used >= 100.0
+                && l.reset.map_or(fresh, |at| at > (now / 1000) as i64)
+        })
+    }
+
+    /// The account still answers, but only for money: Switch never picks it by itself.
+    pub fn only_paid(&self, now: u64) -> bool {
+        self.extra && self.full(now)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Breakdown {
     pub label: String,

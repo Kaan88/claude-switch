@@ -181,6 +181,85 @@ fn with_paid_extra_usage_left_only_a_refusal_says_that_an_account_is_out() {
     assert!(!st.tab_out_of_usage(tab));
 }
 
+fn paid() -> Reading {
+    Reading { extra: true, ..reading(100.0, HOUR) }
+}
+
+fn dialog(st: &mut AppState) -> &mut crate::compact_dialog::Compact {
+    let Some(Dialog::Compact(dialog)) = &mut st.dialog else { panic!("no dialog") };
+    dialog
+}
+
+#[test]
+fn an_account_with_only_paid_extra_usage_left_is_never_the_other_account() {
+    // By itself the handover waits, as with no account left at all.
+    let (mut st, tab, session) = window();
+    st.usage.set_reading("work", Some(paid()));
+    st.auto_handover_due(tab, &session, 96, false);
+    assert!(st.dialog.is_none() && st.compact.auto.making.is_none());
+    assert!(st.tabs.get(tab).unwrap().auto.blocked.as_ref().is_some_and(|(_, why)| *why == NOWHERE));
+    // Taken up by the user on the idle offer: said, and nothing opens.
+    assert!(st.idle_out_of_usage(Instant::now(), tab, (&session, 1)));
+    assert!(st.dialog.is_none() && st.toasts.find(|t| t.contains(NOWHERE)).is_some());
+    // Where Switch asks first, the dialog opens with no account chosen, and nothing can be written.
+    st.config.compact.auto = AutoHandover::Ask;
+    st.tabs.get_mut(tab).unwrap().auto.stamp = Some(Stamp(std::time::UNIX_EPOCH, 1));
+    st.auto_handover_due(tab, &session, 96, false);
+    let writers = |st: &AppState| match &st.dialog {
+        Some(Dialog::Compact(d)) => d.writers(st).into_iter().map(|a| a.slug).collect::<Vec<_>>(),
+        _ => panic!("no dialog"),
+    };
+    let notice = "Main is out of usage, and no other account has included usage left. Choose an account.";
+    let open = dialog(&mut st);
+    assert_eq!((open.account_slug(), open.notice_text()), (None, Some(notice)));
+    assert!(writers(&st).is_empty());
+    // One that was never read comes before it.
+    let mut account = st.config.accounts[1].clone();
+    account.slug = "third".into();
+    st.config.accounts.push(account);
+    let status = st.statuses["work"].clone();
+    st.statuses.insert("third".into(), status);
+    assert_eq!(st.account_with_usage("main").map(|to| (to.slug, to.known)), Some(("third".into(), false)));
+}
+
+#[test]
+fn the_dialog_does_not_start_with_paid_extra_usage_and_names_it_in_the_accounts_row() {
+    let (mut st, tab, _) = window();
+    let session = st.sessions.iter().find(|s| s.desktop_id.is_none()).unwrap().clone();
+    st.usage.set_reading("main", Some(paid()));
+    // No account named: the current one is passed over.
+    st.ask_compact_session(session.clone(), false);
+    assert_eq!(chosen(&st), Some(("work", "Main has only paid extra usage left. Continue as Work.")));
+    st.dialog = None;
+    st.usage.set_reading("work", Some(paid()));
+    st.ask_compact_session(session, false);
+    let notice =
+        "Main has only paid extra usage left, and no other account has included usage left. Choose an account.";
+    let open = dialog(&mut st);
+    assert_eq!((open.account_slug(), open.notice_text()), (None, Some(notice)));
+    assert_eq!(open.account_label(usize::MAX), "Choose an account");
+    assert_eq!(open.account_label(1), "Work (uses paid extra usage)");
+    let Some(Dialog::Compact(mut open)) = st.dialog.take() else { panic!("no dialog") };
+    open.make_with_claude(&mut st);
+    assert!(!open.is_review() && open.notice_text() == Some("Choose an account."), "nothing is written");
+    // Chosen by hand it is used.
+    open.choose_account_for_test(&mut st, 1);
+    assert_eq!(open.account_slug(), Some("work"));
+    assert_eq!(open.writers(&st).into_iter().map(|a| a.slug).collect::<Vec<_>>(), ["work"]);
+    // The account the tab is on already stays chosen.
+    st.ask_tab_compact(tab, None);
+    assert_eq!(dialog(&mut st).account_slug(), Some("main"));
+    assert_eq!(dialog(&mut st).account_label(0), "Main (uses paid extra usage)");
+}
+
+#[test]
+fn a_question_before_claude_is_asked_says_when_it_costs_extra() {
+    let (mut st, _, _) = window();
+    assert_eq!(st.paid_note("main"), "");
+    st.usage.set_reading("main", Some(paid()));
+    assert_eq!(st.paid_note("main"), "\n\nMain has only paid extra usage left, so this costs extra.");
+}
+
 #[test]
 fn a_limit_refusal_at_landing_opens_the_other_account_without_a_retry() {
     use crate::auto_handover::landing::{Failure, Found};

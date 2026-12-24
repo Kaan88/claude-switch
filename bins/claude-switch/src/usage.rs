@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use claude_switch_core::Roots;
 use claude_switch_core::usage::{
-    Attempt, Breakdown, CACHE_NAME, Cache, Demand, Error, Limit, Reading, Slot, load_cache, now_ms, save_cache,
+    Attempt, Breakdown, CACHE_NAME, Cache, Demand, Error, Limit, Reading, load_cache, now_ms, save_cache,
 };
 use mdshared_app::job::Job;
 
@@ -141,16 +141,16 @@ impl Usage {
         let open = |until: i64| until > (now / 1000) as i64;
         let refused = self.refused.get(slug).filter(|(_, until)| open(*until)).map(|(at, _)| *at);
         let Some(r) = self.readings.get(slug) else { return refused };
-        // Without a reset time only a reading of the last minutes tells.
-        let fresh = now.saturating_sub(r.read_at) <= 300_000;
-        let full = r
-            .limits
-            .iter()
-            .any(|l| matches!(l.slot, Slot::Session | Slot::Week) && l.used >= 100.0 && l.reset.map_or(fresh, open));
+        let full = r.full(now);
         match refused {
             Some(at) if r.read_at <= at || full && r.extra => Some(at),
             _ => (full && !r.extra).then_some(r.read_at),
         }
+    }
+
+    /// `slug` has only paid extra usage left ([`Reading::only_paid`]).
+    pub(crate) fn only_paid(&self, slug: &str) -> bool {
+        self.reading(slug).is_some_and(|r| r.only_paid(now_ms()))
     }
 
     #[cfg(test)]

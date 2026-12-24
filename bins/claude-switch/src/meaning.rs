@@ -200,6 +200,13 @@ impl AppState {
         self.meaning_engine().label(&naming::worker_account(&self.config).name)
     }
 
+    fn meaning_paid_note(&self) -> String {
+        match self.meaning_engine() {
+            Engine::Claude => self.paid_note(&naming::worker_account(&self.config).slug),
+            _ => String::new(),
+        }
+    }
+
     fn meaning_ready(&mut self) -> bool {
         if !self.config.meaning.on() {
             self.warn(
@@ -261,9 +268,10 @@ impl AppState {
                  names; hidden sessions are never sent. Existing subject labels go along so groups stay stable.\n\n\
                  Each answer (a one-line summary, keywords and a subject) is kept on this computer in \
                  meaning.json beside the settings. Search and grouping then run locally; a session is sent again \
-                 only when its prompts change. At most {} sessions per run.",
+                 only when its prompts change. At most {} sessions per run.{}",
                 meaning::BATCH,
-                meaning::RUN_LIMIT
+                meaning::RUN_LIMIT,
+                self.meaning_paid_note()
             )
         };
         self.confirm_scroll = 0.0;
@@ -457,7 +465,8 @@ impl AppState {
                 "Send your question and the kept one-line summaries, keywords and subjects of {count} sessions \
                  (made earlier from their first and recent prompts) to {model}. No prompts, folder names or \
                  dates are sent. The answer is kept on this computer, so asking the same again sends nothing.\n\n\
-                 Question: {question}"
+                 Question: {question}{}",
+                self.meaning_paid_note()
             )
         };
         self.confirm_scroll = 0.0;

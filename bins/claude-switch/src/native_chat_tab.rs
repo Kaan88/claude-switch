@@ -4888,6 +4888,24 @@ impl AppState {
             .while_current(move || !live.endpoint_changed.load(Ordering::Acquire))
     }
 
+    /// The Claude account that writes a native tab's summary: the current one, but nobody chose it for
+    /// this, so not while only paid extra usage is left there.
+    fn summary_owners(
+        roots: &claude_switch_core::Roots,
+        settings: &claude_switch_core::Config,
+    ) -> Vec<claude_switch_core::Account> {
+        use claude_switch_core::usage;
+        if settings.accounts.is_empty() {
+            return Vec::new();
+        }
+        let readings = usage::load_cache(&roots.config_file().with_file_name(usage::CACHE_NAME));
+        claude_switch_core::helpers::writer_accounts(settings, None, &settings.current)
+            .into_iter()
+            .filter(|a| !readings.get(&a.slug).is_some_and(|r| r.only_paid(usage::now_ms())))
+            .cloned()
+            .collect()
+    }
+
     fn resolve_writer(
         roots: &claude_switch_core::Roots,
         automatic: bool,
@@ -4906,14 +4924,7 @@ impl AppState {
             Writer::Claude => None,
         });
         // Tests never start this machine's Claude Code.
-        let owners: Vec<claude_switch_core::Account> = if settings.accounts.is_empty() || cfg!(test) {
-            Vec::new()
-        } else {
-            claude_switch_core::helpers::writer_accounts(&settings, None, &settings.current)
-                .into_iter()
-                .cloned()
-                .collect()
-        };
+        let owners = if cfg!(test) { Vec::new() } else { Self::summary_owners(&roots, &settings) };
         let background = opencode_model.is_some() || !owners.is_empty();
         let policy = claude_switch_agent::compaction::Policy::new(
             prefs.auto_point,
@@ -4972,8 +4983,9 @@ impl AppState {
 
     /// Starts writing a summary of native tab `id`'s conversation off the window thread, with the
     /// handover writer in Settings, as Claude tabs' handovers: the chosen OpenCode model, then
-    /// Claude (Haiku) on the current account. When neither writes it (no Claude account in Switch,
-    /// no Claude Code), the tab's own model does; its endpoint already has the conversation.
+    /// Claude (Haiku) on the current account. When neither writes it (no Claude account in Switch or
+    /// only paid extra usage left on it, no Claude Code), the tab's own model does; its endpoint
+    /// already has the conversation.
     fn native_summary_job(
         &self,
         id: u64,

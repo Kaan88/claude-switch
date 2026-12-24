@@ -11,7 +11,7 @@ use crate::dialogs::Dialog;
 use crate::source::Source;
 use crate::state::AppState;
 
-const NOWHERE: &str = "its account is out of usage, and no other account has any left";
+const NOWHERE: &str = "its account is out of usage, and no other account has included usage left";
 /// What a failed summary says before the account's name and Claude's own words (`compact_runner`).
 const WRITER_FAILED: &str = "Claude did not write the summary on ";
 
@@ -37,14 +37,15 @@ impl AppState {
     }
 
     /// The account with the most usage left. One whose usage was never read comes after those that
-    /// are known to have some; one known to be out, or signed in as `out` too, is never taken.
+    /// are known to have some; one known to be out or to have only paid extra usage left, or signed
+    /// in as `out` too, is never taken.
     fn account_with_usage(&self, out: &str) -> Option<Elsewhere> {
         let clock = now_ms();
         let login = |slug: &str| self.statuses.get(slug).and_then(|s| s.account_uuid.as_deref());
         let mut found: Vec<_> = (self.config.accounts.iter())
             .filter(|a| a.slug != out && self.statuses.get(&a.slug).is_none_or(|s| s.cli_logged_in))
             .filter(|a| login(&a.slug).is_none() || login(&a.slug) != login(out))
-            .filter(|a| self.usage.out_since(&a.slug, clock).is_none())
+            .filter(|a| self.usage.out_since(&a.slug, clock).is_none() && !self.usage.only_paid(&a.slug))
             .map(|a| {
                 let used = self.usage.reading(&a.slug).and_then(|r| {
                     let open = |l: &&claude_switch_core::usage::Limit| {
@@ -59,16 +60,49 @@ impl AppState {
         found.into_iter().next().map(|(used, slug)| Elsewhere { slug, known: used.is_some() })
     }
 
-    /// The handover dialog for `tab`, with the other account chosen.
-    fn ask_elsewhere(&mut self, tab: u64, to: &Elsewhere) {
-        let out = self.tabs.get(tab).and_then(|t| t.account.as_deref()).map(|a| self.account_name(a));
-        self.ask_tab_compact(tab, Some(&to.slug));
-        if !matches!(self.dialog, Some(Dialog::Compact(_))) {
-            return;
+    /// The account a handover starts with when nobody named one: the current one, or while that has
+    /// only paid extra usage left another one or none, with what to tell the user.
+    pub(crate) fn account_to_start(&self) -> (Option<String>, Option<String>) {
+        let current = &self.current().slug;
+        if !self.usage.only_paid(current) {
+            return (Some(current.clone()), None);
         }
+        let to = self.account_with_usage(current);
+        let notice = self.go_on_as(&format!("{} has only paid extra usage left", self.account_name(current)), &to);
+        (to.map(|to| to.slug), Some(notice))
+    }
+
+    /// For a question before Claude is asked on `slug`: that it costs extra, if it does.
+    pub(crate) fn paid_note(&self, slug: &str) -> String {
+        if !self.usage.only_paid(slug) {
+            return String::new();
+        }
+        format!("\n\n{} has only paid extra usage left, so this costs extra.", self.account_name(slug))
+    }
+
+    /// Why another account is chosen, or that none is.
+    fn go_on_as(&self, why: &str, to: &Option<Elsewhere>) -> String {
+        let Some(to) = to else {
+            return format!("{why}, and no other account has included usage left. Choose an account.");
+        };
         let name = self.account_name(&to.slug);
         let unread = if to.known { String::new() } else { format!(" How much {name} has left is not known.") };
-        self.compact_notice(format!("{} is out of usage. Continue as {name}.{unread}", out.unwrap_or_default()));
+        format!("{why}. Continue as {name}.{unread}")
+    }
+
+    /// The handover dialog for `tab`, with the other account chosen, or none when there is none.
+    fn ask_elsewhere(&mut self, tab: u64, to: &Option<Elsewhere>) {
+        let out = self.tabs.get(tab).and_then(|t| t.account.as_deref()).map(|a| self.account_name(a));
+        let why = format!("{} is out of usage", out.unwrap_or_default());
+        self.ask_tab_compact(tab, to.as_ref().map(|to| to.slug.as_str()));
+        let Some(Dialog::Compact(mut dialog)) = self.dialog.take_if(|d| matches!(d, Dialog::Compact(_))) else {
+            return;
+        };
+        if to.is_none() {
+            dialog.choose_no_account(self);
+        }
+        self.dialog = Some(Dialog::Compact(dialog));
+        self.compact_notice(self.go_on_as(&why, to));
     }
 
     /// A handover of `session` is due while its account is out of usage. True when it was dealt
@@ -78,13 +112,12 @@ impl AppState {
             return false;
         }
         let Some(account) = self.tabs.get(tab).and_then(|t| t.account.clone()) else { return false };
-        let Some(to) = self.account_with_usage(&account) else {
-            // Asking is still right where the user is asked anyway; by itself nothing can run now.
-            if automatic {
-                self.auto_wait_blocked(tab, session, NOWHERE);
-            }
-            return automatic;
-        };
+        let to = self.account_with_usage(&account);
+        // Asking is still right where the user is asked anyway; by itself nothing can run now.
+        if to.is_none() && automatic {
+            self.auto_wait_blocked(tab, session, NOWHERE);
+            return true;
+        }
         let covered = !self.nothing_over();
         let Some(t) = self.tabs.get_mut(tab) else { return false };
         if covered {
@@ -114,7 +147,7 @@ impl AppState {
 
     /// Opens the dialog and watches the tab again once its context has grown: the user may close
     /// the dialog and go on here after the reset.
-    fn go_elsewhere(&mut self, tab: u64, session: &str, to: &Elsewhere) {
+    fn go_elsewhere(&mut self, tab: u64, session: &str, to: &Option<Elsewhere>) {
         if let Some(t) = self.tabs.get_mut(tab) {
             t.auto.note = None;
         }
@@ -130,14 +163,13 @@ impl AppState {
             return false;
         }
         let to = self.tabs.get(tab).and_then(|t| t.account.clone()).and_then(|a| self.account_with_usage(&a));
-        match to {
-            Some(to) => {
-                if let Some(t) = self.tabs.get_mut(tab) {
-                    t.auto.idle_dismissed = Some((offer.0.to_owned(), offer.1));
-                }
-                self.ask_elsewhere(tab, &to);
+        if to.is_some() {
+            if let Some(t) = self.tabs.get_mut(tab) {
+                t.auto.idle_dismissed = Some((offer.0.to_owned(), offer.1));
             }
-            None => self.toast(format!("Cannot start handover yet: {NOWHERE}."), now),
+            self.ask_elsewhere(tab, &to);
+        } else {
+            self.toast(format!("Cannot start handover yet: {NOWHERE}."), now);
         }
         true
     }

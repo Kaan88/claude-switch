@@ -122,7 +122,7 @@ impl Compact {
             d.footer(p, footer, &[("‹ Back", false, if self.choice == Some(Choice::Model) { MODEL } else { ACCOUNT })]);
             return;
         }
-        let account = self.accounts.get(self.account).map_or("No account", |a| a.1.as_str());
+        let account = self.account_label(self.account).into_owned();
         if self.compact_in_place {
             let y = body.y + 54.0;
             p.text(Face::Ui, FONT, body.x, y - 13.0, "Open as", d.pal.muted, body.w);
@@ -162,7 +162,7 @@ impl Compact {
             d.button(p, Rect::new(body.x + half + 16.0, y, half, 32.0), &format!("{account}   ▾"), false, ACCOUNT);
         } else {
             p.text(Face::Ui, FONT, body.x, y + 16.0, &model, d.pal.muted, half);
-            p.text(Face::Ui, FONT, body.x + half + 16.0, y + 16.0, account, d.pal.muted, half);
+            p.text(Face::Ui, FONT, body.x + half + 16.0, y + 16.0, &account, d.pal.muted, half);
         }
         p.text(Face::Semibold, 13.0, body.x, body.y + 115.0, &self.focus_label(), d.pal.text, body.w);
         let blocked = self.make_blocked();
@@ -234,7 +234,10 @@ impl Compact {
             return;
         }
         let (chars, tokens) = compact::size(&self.preview.text);
-        let account = self.accounts.get(self.account).map_or("no account", |a| a.1.as_str());
+        let account = match self.accounts.get(self.account) {
+            Some(_) => format!("Open as: {}", self.account_label(self.account)),
+            None => self.account_label(self.account).into_owned(),
+        };
         p.text(
             Face::Ui,
             FONT,
@@ -246,7 +249,7 @@ impl Compact {
         );
         let half = (body.w - 12.0) / 2.0;
         let y = body.y + 47.0;
-        d.button(p, Rect::new(body.x, y, half, 28.0), &format!("Open as: {account}   ▾"), false, ACCOUNT);
+        d.button(p, Rect::new(body.x, y, half, 28.0), &format!("{account}   ▾"), false, ACCOUNT);
         d.button(
             p,
             Rect::new(body.x + half + 12.0, y, half, 28.0),
@@ -385,7 +388,7 @@ impl Compact {
             }
             let (label, selected) = match self.choice {
                 Some(Choice::Model) => (self.writer(i), self.model == i),
-                Some(Choice::Account) => (self.accounts[i].1.as_str().into(), self.account == i),
+                Some(Choice::Account) => (self.account_label(i), self.account == i),
                 Some(Choice::NativeTarget) => {
                     let (ep, model) = &self.native_targets[i];
                     (format!("{model} · {ep}").into(), self.native_target_focus == i)
