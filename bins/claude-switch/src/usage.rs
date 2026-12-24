@@ -111,6 +111,7 @@ impl Usage {
                         Breakdown { label: "Cowork".into(), percent: None },
                         Breakdown { label: "Other".into(), percent: None },
                     ],
+                    extra: false,
                 };
                 let mut work = Attempt::default();
                 work.finish(Instant::now(), Err(Error::Expired));
@@ -134,27 +135,22 @@ impl Usage {
     }
 
     /// When it was learnt (ms) that `slug` has used up its session or week, unless that has reset
-    /// since. The newer of its reading and Claude's own refusal counts.
+    /// since. The newer of its reading and Claude's own refusal counts. With paid extra usage left
+    /// a full reading tells nothing, and only a refusal counts.
     pub(crate) fn out_since(&self, slug: &str, now: u64) -> Option<u64> {
         let open = |until: i64| until > (now / 1000) as i64;
-        let reading = self.readings.get(slug);
-        if let Some(&(at, until)) = self.refused.get(slug)
-            && open(until)
-            && reading.is_none_or(|r| r.read_at <= at)
-        {
-            return Some(at);
-        }
+        let refused = self.refused.get(slug).filter(|(_, until)| open(*until)).map(|(at, _)| *at);
+        let Some(r) = self.readings.get(slug) else { return refused };
         // Without a reset time only a reading of the last minutes tells.
-        let fresh = |r: &Reading| now.saturating_sub(r.read_at) <= 300_000;
-        reading
-            .filter(|r| {
-                r.limits.iter().any(|l| {
-                    matches!(l.slot, Slot::Session | Slot::Week)
-                        && l.used >= 100.0
-                        && l.reset.map_or_else(|| fresh(r), open)
-                })
-            })
-            .map(|r| r.read_at)
+        let fresh = now.saturating_sub(r.read_at) <= 300_000;
+        let full = r
+            .limits
+            .iter()
+            .any(|l| matches!(l.slot, Slot::Session | Slot::Week) && l.used >= 100.0 && l.reset.map_or(fresh, open));
+        match refused {
+            Some(at) if r.read_at <= at || full && r.extra => Some(at),
+            _ => (full && !r.extra).then_some(r.read_at),
+        }
     }
 
     #[cfg(test)]
@@ -177,6 +173,7 @@ impl Usage {
                     limit("seven_day_opus", opus, 72),
                 ],
                 breakdown: vec![],
+                extra: false,
             };
             self.readings.insert(slug.into(), reading);
         }
@@ -516,7 +513,7 @@ mod tests {
             move || {
                 let _ = wake.send(());
             },
-            |_, _| Ok(Reading { read_at: 42, limits: vec![], breakdown: vec![] }),
+            |_, _| Ok(Reading { read_at: 42, limits: vec![], breakdown: vec![], extra: false }),
         )
         .unwrap();
         completed.recv_timeout(Duration::from_secs(5)).unwrap();

@@ -439,7 +439,7 @@ mod tests {
         .into_iter()
         .map(|(key, used)| Limit::legacy(key, used, None))
         .collect();
-        let reading = Reading { read_at: 0, limits, breakdown: vec![] };
+        let reading = Reading { read_at: 0, limits, breakdown: vec![], extra: false };
         assert_eq!(
             hairlines(Some(&reading)).iter().map(|l| l.label.as_str()).collect::<Vec<_>>(),
             ["Session", "Week", "Week, Sonnet"]
@@ -449,7 +449,12 @@ mod tests {
 
     #[test]
     fn missing_session_is_explained_after_a_read_and_missing_app_values_are_not_zero() {
-        let only_week = Reading { read_at: 0, limits: vec![Limit::legacy("seven_day", 69.0, None)], breakdown: vec![] };
+        let only_week = Reading {
+            read_at: 0,
+            limits: vec![Limit::legacy("seven_day", 69.0, None)],
+            breakdown: vec![],
+            extra: false,
+        };
         assert!(missing_session(Some(&only_week)));
         let mut with_session = only_week;
         with_session.limits.push(Limit::legacy("five_hour", 0.0, None));
@@ -481,7 +486,7 @@ mod tests {
         assert_eq!(reset_at(None, 0, local), "reset time unavailable");
         let mut attempt = Attempt::default();
         attempt.finish(Instant::now(), Err(Error::Expired));
-        let reading = Reading { read_at: 0, limits: vec![], breakdown: vec![] };
+        let reading = Reading { read_at: 0, limits: vec![], breakdown: vec![], extra: false };
         assert_eq!(
             state(Some(&reading), Some(&attempt), Some(true), 180_000),
             "Read 3 min ago · Login expired. Open a session in this account to refresh it."

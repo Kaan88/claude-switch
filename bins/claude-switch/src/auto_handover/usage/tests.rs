@@ -14,7 +14,7 @@ fn reading(week: f64, resets_in: i64) -> Reading {
     let now = now_ms();
     let reset = Some((now / 1000) as i64 + resets_in);
     let limits = vec![Limit::legacy("five_hour", 20.0, reset), Limit::legacy("seven_day", week, reset)];
-    Reading { read_at: now, limits, breakdown: Vec::new() }
+    Reading { read_at: now, limits, breakdown: Vec::new(), extra: false }
 }
 
 /// The demo's accounts Main and Work, and a tab of Main that hands over by itself.
@@ -155,11 +155,30 @@ fn the_newer_of_a_reading_and_a_refusal_counts() {
         read_at: now - age,
         limits: vec![Limit::legacy("seven_day", 100.0, None)],
         breakdown: Vec::new(),
+        extra: false,
     };
     st.usage.set_reading("work", Some(unknown(1000)));
     assert!(st.usage.out_since("work", now).is_some());
     st.usage.set_reading("work", Some(unknown(600_000)));
     assert!(st.usage.out_since("work", now).is_none(), "too old to tell without a reset time");
+}
+
+#[test]
+fn with_paid_extra_usage_left_only_a_refusal_says_that_an_account_is_out() {
+    let (mut st, tab, session) = window();
+    let now = now_ms();
+    let paid = |age: u64| Reading { extra: true, read_at: now - age, ..reading(100.0, HOUR) };
+    st.usage.set_reading("main", Some(paid(2000)));
+    assert!(!st.tab_out_of_usage(tab));
+    st.auto_handover_due(tab, &session, 96, false);
+    assert!(st.dialog.is_none(), "the tab hands over by itself");
+    // Refused all the same: a later reading at the limit does not take that back, one below it does.
+    st.usage.refused("main", now - 1000, None);
+    assert_eq!(st.usage.out_since("main", now), Some(now - 1000));
+    st.usage.set_reading("main", Some(paid(0)));
+    assert!(st.tab_out_of_usage(tab));
+    st.usage.set_reading("main", Some(Reading { extra: true, ..reading(50.0, HOUR) }));
+    assert!(!st.tab_out_of_usage(tab));
 }
 
 #[test]

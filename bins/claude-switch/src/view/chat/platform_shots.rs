@@ -78,7 +78,8 @@ fn account_note_frames() {
         for (slug, used) in [("main", 100.0), ("work", 30.0)] {
             let reset = Some((clock / 1000) as i64 + 7200);
             let limits = vec![claude_switch_core::usage::Limit::legacy("seven_day", used, reset)];
-            let reading = claude_switch_core::usage::Reading { read_at: clock, limits, breakdown: Vec::new() };
+            let reading =
+                claude_switch_core::usage::Reading { read_at: clock, limits, breakdown: Vec::new(), extra: false };
             st.usage.set_reading(slug, Some(reading));
         }
         st.config.compact.auto = claude_switch_core::compact::AutoHandover::Automatic;

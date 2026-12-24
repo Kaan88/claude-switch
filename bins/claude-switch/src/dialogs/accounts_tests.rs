@@ -28,6 +28,7 @@ fn both_accounts_get_a_complete_refresh_target_when_scrolled_into_view_at_minimu
             claude_switch_core::usage::Breakdown { label: "Claude Code".into(), percent: Some(27.0) },
             claude_switch_core::usage::Breakdown { label: "Chats".into(), percent: None },
         ],
+        extra: false,
     };
     let usages: Vec<_> = (0..2)
         .map(|i| AccountUsage {

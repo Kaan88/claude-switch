@@ -23,7 +23,8 @@ struct Elsewhere {
 
 impl AppState {
     /// The tab's account has used up its session or week, as far as is known: the tab stopped on
-    /// that limit, or the account's usage says so and the tab got no answer since.
+    /// that limit, or the account's usage says so (with paid extra usage left: Claude refused it) and
+    /// the tab got no answer since.
     pub(crate) fn tab_out_of_usage(&self, tab: u64) -> bool {
         let Some(t) = self.tabs.get(tab) else { return false };
         let Some(account) = t.account.as_deref() else { return false };
