@@ -156,6 +156,7 @@ pub(crate) struct Read {
     pub(super) origin_binding_failed: bool,
     next_endpoint_slot: usize,
     window_edits: WindowEdits,
+    window_reads: Vec<Endpoint>,
     shown_models: std::cell::RefCell<ShownModels>,
     /// Typed keys not saved yet, by their name in the credential store ([`Endpoint::secret`]).
     /// Never shown back, never written anywhere else.
@@ -431,9 +432,10 @@ pub(super) fn model_rows(st: &AppState, i: usize, e: &Endpoint) -> Vec<Row> {
         let help = if m.manual_window {
             "Context window (manual override).".to_owned()
         } else if let Some(w) = learned {
-            format!("Context window (learned limit: {w}).")
-        } else if m.context_window.is_some() {
-            "Context window (from provider).".to_owned()
+            let used = st.effective_window_for(e, &m.id).unwrap_or(w);
+            format!("Using {used} tokens. Learned limit: {w}.")
+        } else if let Some(window) = e.window_of(&m.id) {
+            format!("Using the last known window of {window} tokens. Read models to update it.")
         } else {
             "Context window in tokens.".to_owned()
         };
@@ -459,6 +461,11 @@ pub(super) fn model_rows(st: &AppState, i: usize, e: &Endpoint) -> Vec<Row> {
                 "Reset",
             ));
         }
+    }
+    let identity = e.window_identity();
+    for w in st.config.native_agent.unlisted_windows.iter().filter(|w| w.endpoint_identity == identity) {
+        let used = st.effective_window_for(e, &w.model).unwrap_or(w.window);
+        rows.push(Row::header(format!("{} is no longer listed. Using {used} tokens.", w.model)));
     }
     let test = page.notes.get(&e.name).cloned().unwrap_or_else(|| match e.models.first() {
         Some(m) => format!("Test with {}", m.id),
@@ -1323,6 +1330,19 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
     refresh(st);
 }
 
+pub(super) fn reset_changed_windows(st: &mut AppState, i: usize, old: &str) {
+    let endpoint = &mut st.config.native_agent.endpoints[i];
+    if endpoint.window_identity() != old {
+        for model in &mut endpoint.models {
+            model.context_window = None;
+            model.manual_window = false;
+        }
+        let slot = st.native_page.endpoint_slots[&endpoint.name];
+        st.native_page.window_edits.retain(|(index, _), _| *index != slot);
+        st.config.native_agent.prune_learned_windows();
+    }
+}
+
 /// One endpoint's change. False when the page needs no rebuild (typing).
 fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>) -> bool {
     if let Some(rebuild) = native_providers::change(st, i, part, &value) {
@@ -1332,8 +1352,9 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
     let secret = st.config.native_agent.endpoints[i].secret();
     match (part, value) {
         (FORMAT, Some(Value::Choice(c))) => {
+            let old = st.config.native_agent.endpoints[i].window_identity();
             st.config.native_agent.endpoints[i].format = format_of(c);
-            st.config.native_agent.prune_learned_windows();
+            reset_changed_windows(st, i, &old);
             st.bump_native_endpoint_generation(&name);
             save(st);
         }
@@ -1343,8 +1364,9 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
             if !t.is_empty() && !st.native_page.origin_binding_failed {
                 let origin = claude_switch_agent::providers::origin;
                 let changed = origin(t) != origin(&st.config.native_agent.endpoints[i].base_url);
+                let old = st.config.native_agent.endpoints[i].window_identity();
                 st.config.native_agent.endpoints[i].base_url = t.to_owned();
-                st.config.native_agent.prune_learned_windows();
+                reset_changed_windows(st, i, &old);
                 if changed {
                     if st.config.native_agent.endpoints[i].key_env.is_some() {
                         st.config.native_agent.endpoints[i].env_origin_unverified = true;
@@ -1513,21 +1535,38 @@ impl AppState {
                 continue;
             };
             if let Some(m) = endpoint.models.iter_mut().find(|m| m.id == model) {
-                changed |= m.context_window != window || m.manual_window != window.is_some();
-                m.context_window = window;
+                changed |= window.is_some() && m.context_window != window || m.manual_window != window.is_some();
+                m.context_window = window.or(m.context_window);
                 m.manual_window = window.is_some();
+                if window.is_none() && !self.native_page.window_reads.iter().any(|e| e.fits(endpoint)) {
+                    self.native_page.window_reads.push(endpoint.clone());
+                }
                 let ep = endpoint.clone();
                 updated.push((ep, model));
             }
         }
         for (endpoint, model) in updated {
-            changed |= self.config.native_agent.clear_learned_window(&endpoint, &model);
-            // Cleared, a model with an effort in its id has the window of the one without it.
+            if endpoint.models.iter().any(|m| m.id == model && m.manual_window) {
+                changed |= self.config.native_agent.clear_learned_window(&endpoint, &model);
+            }
             let window = self.effective_window_for(&endpoint, &model);
             self.sync_native_model_window(&endpoint, &model, window);
         }
         if changed {
             save(self);
+        }
+        self.read_reset_windows();
+    }
+
+    // Share the Settings worker with Read models. A second endpoint or
+    // an edit during a read waits until the previous result was handled.
+    fn read_reset_windows(&mut self) {
+        while self.native_page.job.is_none() && !self.native_page.window_reads.is_empty() {
+            let next = self.native_page.window_reads.remove(0);
+            if let Some(i) = self.config.native_agent.endpoints.iter().position(|e| e.fits(&next)) {
+                start(self, i, true);
+                refresh(self);
+            }
         }
     }
 
@@ -1671,7 +1710,9 @@ pub(crate) fn take_job(st: &mut AppState) -> bool {
         refresh(st);
         revoked = true;
     }
-    revoked | key_jobs::take(st) | take_endpoint_job(st) | take_auto_check_job(st)
+    let changed = revoked | key_jobs::take(st) | take_endpoint_job(st) | take_auto_check_job(st);
+    st.read_reset_windows();
+    changed
 }
 
 pub(crate) fn refresh_open(st: &mut AppState) {
@@ -1756,9 +1797,11 @@ fn take_endpoint_job(st: &mut AppState) -> bool {
     let mut models = true;
     let note = match result {
         Some(Done::Models(Ok(read))) => {
-            if let Some(e) = st.config.native_agent.endpoints.iter_mut().find(|e| e.name == name) {
+            if let Some(index) = st.config.native_agent.endpoints.iter().position(|e| e.name == name) {
                 let found = read.models.len();
-                e.models = native_providers::read_again(e, read.models);
+                let list = native_providers::read_again(&st.config.native_agent.endpoints[index], read.models);
+                st.config.native_agent.replace_models(index, list);
+                let e = &mut st.config.native_agent.endpoints[index];
                 // The list came from the built-in catalogue when the address did not answer.
                 e.env_origin_unverified &= read.fallback;
                 let n = e.models.len();
@@ -2513,6 +2556,59 @@ mod tests {
     }
 
     #[test]
+    fn clearing_a_window_reads_again_and_keeps_the_last_size_across_restarts() {
+        use serde_json::json;
+        for (status, body, expected) in [
+            (500, json!({}), 200_000),
+            (200, json!({"data":[{"id":"sonnet"}]}), 200_000),
+            (200, json!({"data":[{"id":"different"}]}), 200_000),
+            (200, json!({"data":[{"id":"sonnet","context_window":95000}]}), 95_000),
+        ] {
+            let model = claude_switch_agent::fake::FakeModel::start(vec![]);
+            model.set_models(status, body);
+            let (mut st, dir) = real_state("clear-window", &model);
+            let tab = st.open_native_agent_tab(&dir, None, None).unwrap();
+            opened(&mut st, &[tab]);
+            let saved = crate::resume_tabs::saved_text(&st.tabs);
+            let session = st.native_meter(tab).unwrap().session().unwrap();
+            for _ in 0..2 {
+                apply(&mut st, id(0, MODEL), Some(Value::Text(String::new())));
+                st.flush_native_window_edits();
+                assert_eq!(session.effective_window(), Some(200_000));
+                assert!(!st.config.native_agent.endpoints[0].models[0].manual_window);
+            }
+            assert!(st.native_page.job.is_some());
+            let deadline = Instant::now() + std::time::Duration::from_secs(20);
+            while st.native_page.job.is_some() {
+                take_job(&mut st);
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            st.check_native_points(Instant::now());
+            assert_eq!(session.effective_window(), Some(expected));
+            drop(session);
+            st.close_tab_now(tab);
+            let Source::Real(roots) = st.source.clone() else { unreachable!() };
+            let mut file = claude_switch_core::config::load(&roots);
+            file.native_agent = st.config.native_agent.clone();
+            claude_switch_core::config::save(&roots, &file).unwrap();
+            let mut reopened = AppState::new(Source::Real(roots), None, Default::default());
+            crate::resume_tabs::restore_native_rows(&mut reopened, &saved);
+            let id = reopened.tabs.list[0].id;
+            opened(&mut reopened, &[id]);
+            assert_eq!(reopened.native_meter(id).unwrap().session().unwrap().effective_window(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn a_changed_address_does_not_keep_the_previous_window() {
+        let model = claude_switch_agent::fake::FakeModel::start(vec![]);
+        let (mut st, _) = real_state("address-window", &model);
+        apply(&mut st, id(0, URL), Some(Value::Text("http://localhost:7123/v1".into())));
+        assert_eq!(st.config.native_agent.endpoints[0].window_of("sonnet"), None);
+    }
+
+    #[test]
     fn context_windows_take_numbers_and_empty() {
         let mut st = demo();
         add_one(&mut st, "Claude", "http://gw", 1);
@@ -2531,7 +2627,7 @@ mod tests {
         assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, Some(1_000_000), "too small");
         apply(&mut st, id(0, MODEL), Some(Value::Text(String::new())));
         st.check_native_points(st.native_window_edit_deadline().unwrap());
-        assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, None);
+        assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, Some(1_000_000));
         assert!(!st.config.native_agent.endpoints[0].models[0].manual_window);
     }
 
@@ -2643,12 +2739,11 @@ mod tests {
         assert_eq!(st.native_meter(tab).unwrap().session().unwrap().effective_window(), Some(200_000));
         assert_eq!(st.config.native_agent.learned_window(&ep, &model_id), None);
 
-        // Clearing the window in Settings genuinely sets effective_window to None in the open tab
-        // (never resurrecting the initial config window).
+        // Clearing releases the override and keeps the last size while the endpoint is read.
         apply(&mut st, id(0, MODEL), Some(Value::Text(String::new())));
         st.flush_native_window_edits();
-        assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, None);
-        assert_eq!(st.native_meter(tab).unwrap().session().unwrap().effective_window(), None);
+        assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, Some(200_000));
+        assert_eq!(st.native_meter(tab).unwrap().session().unwrap().effective_window(), Some(200_000));
 
         // A learned limit is dropped when the endpoint's address changes under the same display name.
         assert!(st.config.native_agent.set_learned_window(&ep, &model_id, 150_000));

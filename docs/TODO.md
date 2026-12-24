@@ -277,6 +277,8 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
 
 ## Completed follow-ups
 
+- Native window settings, chats and subagents keep known sizes through incomplete reads. A repeated summary stop saves the answer and closes unused calls. Tested with local endpoints, restarts and a turn at 305,000 tokens. The original settings edits and live Windows behaviour are unverified.
+
 - Native tab review of #218. Covered concurrent ChatGPT reads, damaged credentials, long browser addresses
   and failed launches with test credentials. No live browser or account check.
 - Covered goal order at the final answer, visible controls with pending reports, writes from kept turns,

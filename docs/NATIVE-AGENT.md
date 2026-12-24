@@ -43,7 +43,7 @@ Settings › Native agent lists the endpoints. Each one has:
   is saved. If any of those change, enter the key again. The first start binds legacy keys to the addresses the old version already used them with,
   because Switch cannot tell which addresses the keys were originally entered for. A variable name can stand in for a saved key.
 - **Models:** **Read models** asks the endpoint for its list, with the effort levels each one has.
-  A context window can be set per model; empty uses oi-kit's catalogue.
+  Set a context window per model or clear it to ask the endpoint again.
 - **Test** sends one short request.
 
 **Sign in with ChatGPT** adds an endpoint that uses your ChatGPT Plus or Pro plan through
@@ -104,9 +104,11 @@ goes before you type it. Some entries carry headers oi-kit's makers agreed with 
   most), else oi-kit's. **Models by name** adds any other, and they stay when the list is read again.
   **Read models** refreshes discovered context windows, including the windows of Azure and Databricks
   deployment aliases and exact OpenRouter variants. Switch checks models added by name first and
-  keeps a previously read window if it gets only a fallback. A window you type takes precedence. Clear it
-  and read the models again to use a discovered value. Older saved limits with no source recorded
-  are treated as manual limits.
+  keeps a previously read window if it gets only a fallback. A window you type takes precedence. Clear it to read the
+  endpoint in the background. Settings shows the last known size. Chats and their subagents keep it
+  across restarts, failed reads and incomplete lists until the endpoint supplies a new size, even
+  a smaller one. A different address or model has its own size. A model with no known window still
+  shows a warning. Older saved limits with no source recorded are treated as manual limits.
 - **Ollama** runs a model with a window of its own choosing, often a small one. Type a context window
   for the model, and Switch asks Ollama for that.
 - **Effort** levels are offered for the models that take them. oi-kit has one level above high, so
@@ -676,7 +678,9 @@ can still read older sessions with large replacement records.
 A turn allows 1,000 ordinary model calls by default, including rejected calls. Summary requests are separate.
 When usage is zero, Switch estimates the projected messages, instructions and tool definitions.
 Two consecutive summaries that leave more than three quarters of the point in use stop further
-automatic work with an explanation. A completed final answer is shown and saved.
+automatic work if the model asks to run more tools. Switch saves the answer and marks those calls
+as skipped. The explanation stays in the chat after reopening. Shorten the instructions or results,
+or choose a larger window, then send another message. A completed final answer is shown and saved.
 Background preparation leaves the last call for
 the turn. The turn does not wait for it: a part that is still written when the turn ends is saved for the
 next summary. One owner in the session (`compaction/preparation.rs`) says when a writer may start and what ends

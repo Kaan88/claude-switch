@@ -3242,7 +3242,7 @@ impl AppState {
                 }
             };
             config.context_window = effective_window_from(&native_agent_cfg, &endpoint, &nat.model);
-            config.subagent_windows = subagent_windows(&native_agent_cfg, &endpoint, None, &nat.model);
+            config.subagent_windows = subagent_windows(&native_agent_cfg, &endpoint, &nat.model);
             config.cwd = resolved.folder.clone();
             let (built_rules, uncertain_rules) =
                 Self::build_native_rules_from(&native_agent_cfg, &resolved.folder, &nat, &private_folders);
@@ -4323,7 +4323,7 @@ impl AppState {
             window_config(&self.source, &endpoint, &native.model, native.effort.as_deref())?
         };
         config.context_window = self.effective_window_for(&endpoint, &native.model);
-        config.subagent_windows = subagent_windows(&self.config.native_agent, &endpoint, None, &native.model);
+        config.subagent_windows = subagent_windows(&self.config.native_agent, &endpoint, &native.model);
         config.cwd = folder.to_path_buf();
         #[cfg(test)]
         {
@@ -5607,12 +5607,12 @@ impl AppState {
             }
             let Some(tab) = self.tabs.get(*id) else { continue };
             let Some(native) = &tab.native else { continue };
-            let window =
-                effective_context_window(&self.config.native_agent, endpoint, live.endpoint.as_ref(), &native.model);
+            let window = endpoint
+                .and_then(|e| effective_window_from(&self.config.native_agent, e, &native.model))
+                .or_else(|| live.meter.session()?.effective_window());
             // A busy tab too: the subagents it starts from now on run with what Settings says now.
             if let (Some(endpoint), Some(session)) = (endpoint, live.meter.session()) {
-                let others =
-                    subagent_windows(&self.config.native_agent, endpoint, live.endpoint.as_ref(), &native.model);
+                let others = subagent_windows(&self.config.native_agent, endpoint, &native.model);
                 session.set_subagent_windows(window, others);
             }
             if live.writing()
@@ -5775,6 +5775,14 @@ impl AppState {
             if self.config.native_agent.prune_learned_windows() && !self.config_damaged {
                 self.save_config();
             }
+            for endpoint in &self.config.native_agent.endpoints {
+                let Some(old) = before.iter().find(|old| old.fits(endpoint)) else { continue };
+                for m in &endpoint.models {
+                    if m.context_window.is_some() && m.context_window != old.window_of(&m.id) {
+                        self.sync_native_model_window(endpoint, &m.id, self.effective_window_for(endpoint, &m.id));
+                    }
+                }
+            }
             self.sync_open_native_models();
             self.check_native_points(Instant::now());
         }
@@ -5842,6 +5850,9 @@ impl AppState {
     /// endpoint destination and model, bumping its window version so stale refusal events cannot
     /// overwrite this explicit user/Settings update.
     pub(crate) fn sync_native_model_window(&self, endpoint: &Endpoint, model: &str, window: Option<u64>) {
+        if window.is_none() {
+            return;
+        }
         let target_id = endpoint.window_identity();
         for (id, live) in &self.native_lives {
             let Some(native) = self.tabs.get(*id).and_then(|t| t.native.as_ref()) else { continue };
@@ -6030,7 +6041,10 @@ fn effective_window_from(
     if let Some(typed) = entry(model).filter(|m| m.manual_window) {
         return typed.context_window;
     }
-    let configured = endpoint.window_of(model);
+    let configured = endpoint.window_of(model).or_else(|| {
+        let identity = endpoint.window_identity();
+        cfg.unlisted_windows.iter().find(|w| w.endpoint_identity == identity && w.model == model).map(|w| w.window)
+    });
     let learned = cfg.learned_window(endpoint, model);
     match (configured, learned) {
         (Some(c), Some(l)) => Some(c.min(l)),
@@ -6040,24 +6054,21 @@ fn effective_window_from(
     }
 }
 
-/// The windows of `endpoint`'s models other than `model`, for the subagents that run on them. A
-/// model the list leaves out for a while keeps the window the tab `opened` with, as the tab's own
-/// model does.
+/// Unlisted models stay out of the picker. A resumed child still needs its last window.
 fn subagent_windows(
     cfg: &claude_switch_core::config::NativeAgent,
     endpoint: &Endpoint,
-    opened: Option<&Endpoint>,
     model: &str,
 ) -> std::collections::HashMap<String, u64> {
-    let listed = |id: &str| endpoint.models.iter().any(|m| m.id == id);
-    let now = endpoint.models.iter().map(|m| (endpoint, &m.id));
-    let gone = opened.into_iter().flat_map(|e| e.models.iter().map(move |m| (e, &m.id))).filter(|(_, id)| !listed(id));
-    now.chain(gone)
-        .filter(|(_, id)| *id != model)
-        .filter_map(|(from, id)| {
-            let from = if endpoint.window_of(id).is_some() { endpoint } else { from };
-            Some((id.clone(), effective_window_from(cfg, from, id)?))
-        })
+    let identity = endpoint.window_identity();
+    let unlisted = cfg.unlisted_windows.iter().filter(|w| w.endpoint_identity == identity).map(|w| &w.model);
+    endpoint
+        .models
+        .iter()
+        .map(|m| &m.id)
+        .chain(unlisted)
+        .filter(|id| *id != model)
+        .filter_map(|id| Some((id.clone(), effective_window_from(cfg, endpoint, id)?)))
         .collect()
 }
 
@@ -6113,18 +6124,16 @@ fn auto_menu(
     items
 }
 
-/// Effective context window for `model`: when `model` is still listed on `endpoint`, uses its
-/// live value (including `None` when cleared on purpose); falls back to `live_endpoint`'s window
-/// only when `model` itself disappeared from `endpoint`. A limit learned from a refusal caps both
-/// ([`effective_window_from`]).
+/// An opening job can finish after a refresh. Keep its window if the list lost the size.
 fn effective_context_window(
     cfg: &claude_switch_core::config::NativeAgent,
     endpoint: Option<&Endpoint>,
     live_endpoint: Option<&Endpoint>,
     model: &str,
 ) -> Option<u64> {
-    let listed = endpoint.filter(|e| e.models.iter().any(|m| m.id == model));
-    listed.or(live_endpoint).and_then(|e| effective_window_from(cfg, e, model))
+    endpoint
+        .and_then(|e| effective_window_from(cfg, e, model))
+        .or_else(|| live_endpoint.and_then(|e| effective_window_from(cfg, e, model)))
 }
 
 /// The tokens at `point` in a window of `window` tokens; `None` when the point needs the window

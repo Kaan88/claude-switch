@@ -513,6 +513,8 @@ pub struct NativeAgent {
     pub endpoints: Vec<Endpoint>,
     /// Context limits learned from provider refusals, stored apart from `Model.context_window`.
     pub learned_windows: Vec<LearnedWindow>,
+    /// Last known sizes for models omitted by a list read. These are not refusal limits.
+    pub unlisted_windows: Vec<LearnedWindow>,
     pub rules: Vec<Rule>,
     /// Separate saved rules allowing specific non-shell command prefixes outside auto mode's sandbox.
     pub outside_sandbox_rules: Vec<OutsideRule>,
@@ -883,23 +885,26 @@ impl NativeAgent {
         }
         let search_default =
             v["searchDefault"].as_str().map(str::to_owned).filter(|d| search.iter().any(|p| &p.name == d));
-        let mut learned_windows: Vec<LearnedWindow> = Vec::new();
-        for lw in v["learnedWindows"].as_array().into_iter().flatten().take(MAX_RULES) {
-            let (Some(endpoint_identity), Some(model), Some(window)) = (
-                lw["endpointIdentity"].as_str().map(str::trim).filter(|s| !s.is_empty()),
-                lw["model"].as_str().map(str::trim).filter(|s| !s.is_empty()),
-                lw["window"].as_u64().filter(|w| (1_024..=MAX_WINDOW).contains(w)),
-            ) else {
-                continue;
-            };
-            if !learned_windows.iter().any(|x| x.endpoint_identity == endpoint_identity && x.model == model) {
-                learned_windows.push(LearnedWindow {
-                    endpoint_identity: endpoint_identity.to_owned(),
-                    model: model.to_owned(),
-                    window,
-                });
+        let windows = |key: &str| {
+            let mut learned_windows: Vec<LearnedWindow> = Vec::new();
+            for lw in v[key].as_array().into_iter().flatten().take(MAX_RULES) {
+                let (Some(endpoint_identity), Some(model), Some(window)) = (
+                    lw["endpointIdentity"].as_str().map(str::trim).filter(|s| !s.is_empty()),
+                    lw["model"].as_str().map(str::trim).filter(|s| !s.is_empty()),
+                    lw["window"].as_u64().filter(|w| (1_024..=MAX_WINDOW).contains(w)),
+                ) else {
+                    continue;
+                };
+                if !learned_windows.iter().any(|x| x.endpoint_identity == endpoint_identity && x.model == model) {
+                    learned_windows.push(LearnedWindow {
+                        endpoint_identity: endpoint_identity.to_owned(),
+                        model: model.to_owned(),
+                        window,
+                    });
+                }
             }
-        }
+            learned_windows
+        };
         let mut auto_writable: Vec<String> = Vec::new();
         for f in v["autoWritable"].as_array().into_iter().flatten().take(64) {
             let Some(raw) = f.as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= MAX_PATTERN) else {
@@ -932,7 +937,8 @@ impl NativeAgent {
         }
         NativeAgent {
             endpoints,
-            learned_windows,
+            learned_windows: windows("learnedWindows"),
+            unlisted_windows: windows("unlistedWindows"),
             rules,
             outside_sandbox_rules,
             auto_writable,
@@ -948,6 +954,31 @@ impl NativeAgent {
                 .zip(v["goalReviewer"][1].as_str())
                 .map(|(e, m)| (e.into(), m.into())),
         }
+    }
+
+    /// Keep an absent model out of the picker without forgetting its window on restart.
+    pub fn replace_models(&mut self, index: usize, mut list: Vec<Model>) {
+        let endpoint = &mut self.endpoints[index];
+        let identity = endpoint.window_identity();
+        let saved = &mut self.unlisted_windows;
+        for m in &mut list {
+            if let Some(i) = saved.iter().position(|w| w.endpoint_identity == identity && w.model == m.id) {
+                let old = saved.remove(i);
+                m.context_window.get_or_insert(old.window);
+            }
+        }
+        for m in &endpoint.models {
+            if !list.iter().any(|next| next.id == m.id)
+                && let Some(window) = endpoint.window_of(&m.id)
+            {
+                saved.retain(|w| w.endpoint_identity != identity || w.model != m.id);
+                if saved.len() >= MAX_RULES {
+                    saved.remove(0);
+                }
+                saved.push(LearnedWindow { endpoint_identity: identity.clone(), model: m.id.clone(), window });
+            }
+        }
+        endpoint.models = list;
     }
 
     /// Learned lower context limit for `model` on `endpoint` (by stable destination identity).
@@ -986,9 +1017,13 @@ impl NativeAgent {
     /// address, wire format, or provider change, or endpoint removal). Returns true when any dropped.
     pub fn prune_learned_windows(&mut self) -> bool {
         let live: Vec<String> = self.endpoints.iter().map(Endpoint::window_identity).collect();
-        let before = self.learned_windows.len();
-        self.learned_windows.retain(|l| live.iter().any(|id| id == &l.endpoint_identity));
-        self.learned_windows.len() != before
+        let mut changed = false;
+        for rows in [&mut self.learned_windows, &mut self.unlisted_windows] {
+            let before = rows.len();
+            rows.retain(|l| live.contains(&l.endpoint_identity));
+            changed |= rows.len() != before;
+        }
+        changed
     }
 
     /// The provider WebSearch uses: the default one, else the first; none when the list is empty.
@@ -1189,11 +1224,11 @@ impl NativeAgent {
                 obj
             })
             .collect();
-        let learned: Vec<Value> = self
-            .learned_windows
-            .iter()
-            .map(|l| json!({"endpointIdentity": l.endpoint_identity, "model": l.model, "window": l.window}))
-            .collect();
+        let windows = |rows: &[LearnedWindow]| {
+            rows.iter()
+                .map(|l| json!({"endpointIdentity": l.endpoint_identity, "model": l.model, "window": l.window}))
+                .collect::<Vec<Value>>()
+        };
         let search: Vec<Value> = self
             .search
             .iter()
@@ -1202,7 +1237,7 @@ impl NativeAgent {
         let outside_rules: Vec<Value> =
             self.outside_sandbox_rules.iter().map(|r| json!({"folder": r.folder, "pattern": r.pattern})).collect();
         json!({
-            "endpoints": endpoints, "learnedWindows": learned, "rules": rules,
+            "endpoints": endpoints, "learnedWindows": windows(&self.learned_windows), "unlistedWindows": windows(&self.unlisted_windows), "rules": rules,
             "outsideSandboxRules": outside_rules, "autoWritable": self.auto_writable, "mcp": mcp,
             "mcpImported": self.mcp_imported, "openNotice": self.open_notice, "mcpAllowed": allowed,
             "chatgptHostId": self.chatgpt_host_id,

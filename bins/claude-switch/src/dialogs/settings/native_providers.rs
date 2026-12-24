@@ -353,6 +353,7 @@ pub(super) fn rows(st: &AppState, i: usize, e: &Endpoint, p: &Provider) -> Vec<R
 /// rebuild (typing).
 pub(super) fn change(st: &mut AppState, i: usize, part: u32, value: &Option<Value>) -> Option<bool> {
     let e = &mut st.config.native_agent.endpoints[i];
+    let old_identity = e.window_identity();
     let p = e.provider.as_mut()?;
     let preset = providers::find(&p.id)?;
     match (part, value) {
@@ -398,6 +399,7 @@ pub(super) fn change(st: &mut AppState, i: usize, part: u32, value: &Option<Valu
                 if origin_changed && e.key_env.is_some() {
                     e.env_origin_unverified = true;
                 }
+                super::native_page::reset_changed_windows(st, i, &old_identity);
                 let slot = st.native_page.endpoint_slots[&ep_name];
                 if origin_changed {
                     super::native_page::forget_key_draft(st, i);
@@ -415,7 +417,8 @@ pub(super) fn change(st: &mut AppState, i: usize, part: u32, value: &Option<Valu
 fn model(l: Listed, old: &[NativeModel]) -> NativeModel {
     let previous = old.iter().find(|m| m.id == l.id);
     let manual_window = previous.is_some_and(|m| m.manual_window);
-    let kept = previous.filter(|m| m.manual_window || !l.live_window).and_then(|m| m.context_window);
+    let kept =
+        previous.filter(|m| m.manual_window || !l.live_window || l.window.is_none()).and_then(|m| m.context_window);
     NativeModel {
         context_window: kept.or(l.window),
         manual_window,

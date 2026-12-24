@@ -306,9 +306,10 @@ impl AppState {
                 Some(Ok(read)) if !read.fallback && !read.models.is_empty() => {
                     let merged = crate::dialogs::merge_native_models(endpoint, read.models);
                     if endpoint.models != merged {
-                        endpoint.models = merged;
+                        self.config.native_agent.replace_models(index, merged);
                         config_changed = true;
                     }
+                    let endpoint = &self.config.native_agent.endpoints[index];
                     let cleared_fail = self.native_model_refresh.failed.remove(&endpoint.name).is_some();
                     self.native_model_refresh.last_read.insert(endpoint.name.clone(), (finished.at, current_gen));
                     state_changed |= cleared_fail;
@@ -1382,22 +1383,21 @@ mod tests {
             st.config.compact.auto_point,
         );
 
-        // Clearing the listed model's window on purpose (`None`) must NOT fall back to 100_000.
+        // Missing reports keep the most recent sizes, including after the model disappears.
         st.config.native_agent.endpoints[0].models[0].context_window = None;
         st.check_native_points(Instant::now());
-        assert_eq!(session.effective_window(), None);
+        assert_eq!(session.effective_window(), Some(40_000));
         let ctx = &st.tabs.get(tab).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().panels.context;
-        assert_eq!(ctx.limit, None);
-        assert_eq!(ctx.percent, None);
+        assert_eq!(ctx.limit, Some(40_000));
+        assert!(ctx.percent.is_some());
 
-        // Only when the model itself vanishes from the endpoint does it fall back to the opened window.
         st.config.native_agent.endpoints[0].models.retain(|m| m.id == "helper-model-high");
         st.check_native_points(Instant::now());
-        assert_eq!(session.effective_window(), Some(100_000));
-        assert_eq!(session.subagent_window("helper-model"), Some(50_000), "a subagent's model too");
+        assert_eq!(session.effective_window(), Some(40_000));
+        assert_eq!(session.subagent_window("helper-model"), Some(120_000), "a subagent's model too");
         assert_eq!(
             st.tabs.get(tab).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().panels.context.limit,
-            Some(100_000)
+            Some(40_000)
         );
     }
 
