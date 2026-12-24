@@ -57,6 +57,18 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
 - **OpenCode 2.6.6 and 2.6.7 fail the compatibility check** (issues #181 and #190, since 2026-12-20). Find out whether anything breaks for a user.
   OpenCode tabs are only kept working until they are removed.
 
+- **ChatGPT's models stay in the picker after signing out** (native tabs; owner, 2026-12-25, with a picture; seen in m7, not for
+  the exe being built then). Sign out deletes the sign-in, but the endpoint and its saved models stay in the settings. The picker
+  lists them without asking whether anyone is signed in, and its refresh ends in "Couldn't refresh models (ChatGPT)"
+  (`native_page.rs` `sign_out`, `native_chat_tab/model_refresh.rs`). To do:
+  - While signed out, show one line "Sign in to ChatGPT" in place of the models and the note, and start no refresh.
+  - Keep the endpoint in Settings, so that signing in again brings the models back.
+  - Test: sign out, open the picker; sign in again, open it.
+
+- **A removed ChatGPT endpoint was there again later** (owner, 2026-12-25: sure that he had removed it all before; a second
+  Remove worked). Cause not found and not reproduced. To look at: Remove returns early when the saved key entry cannot be cleared
+  (`native_page.rs`, `REMOVE` and `remove_own_key`), and whether a refused or older settings save, another window or a model
+  refresh can write the endpoint back. A Remove that fails has to say so.
 - **The `/subagents` limit is lost when a chat is closed** (native tabs; owner, 2026-12-24). To see it: set `/subagents 10`,
   close the chat and open it again: the limit is 4. Cause: only the command calls `set_subagent_limit` (`native_chat.rs`), and
   every session starts at `DEFAULT_LIMIT` (`crates/agent/src/subagents.rs`). To do:
