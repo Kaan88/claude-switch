@@ -333,6 +333,7 @@ fn a_copy_without_the_whole_history_or_the_folder_keeps_its_original() {
     let last = |id: &str| turn(id, "turn-last", Some("turn-first"));
     for (name, copied, why) in [
         ("copy-short", last(NEW), "whole conversation"),
+        ("copy-wrong-id", first(ID) + &last(NEW), "whole conversation"),
         ("copy-no-folder", first(NEW) + &last(NEW), "saved tool outputs"),
     ] {
         let mut r = real(name);
