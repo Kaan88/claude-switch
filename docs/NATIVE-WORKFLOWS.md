@@ -1,0 +1,231 @@
+# Workflows in native tabs
+
+A workflow is a plan of steps that Switch runs in the background of a native tab. The agent writes
+the plan as JSON and calls the `Workflow` tool with it; the engine (`crates/agent/src/workflows.rs`)
+runs the steps, starts the agents the plan asks for, and gives the chat only the result of one step.
+What the other steps gave stays out of the conversation and can be read on demand.
+
+It is Switch's answer to Claude Code's dynamic workflows ("ultracode"), built to cost less: low
+usage was a requirement, not an extra.
+
+## What was looked at
+
+**Claude Code** (its documentation, December 2026). The model writes a JavaScript script with
+`agent()`, `pipeline()`, `parallel()` and `phase()`; a runtime runs it outside the conversation and
+only the script's return value comes back.
+
+- Good: the plan is code, so loops, branches and intermediate results cost the conversation
+  nothing; a run can be paused, stopped and resumed with finished agents' results kept; agents of a
+  fan-out share a prompt prefix, and all but the first are held until the first one's answer begins
+  so that they read it from the cache.
+- What costs usage: every agent is a full subagent with the whole system prompt and tool list; the
+  script has no access to files or commands, so even "list the files" is an agent; agents read the
+  files themselves, each in its own tool rounds. Its own documentation says a run "can use
+  meaningfully more tokens" than the conversation would, and that with ultracode on "each request
+  uses more tokens and takes longer".
+- Rigid or loose: the size guideline (5, 10 or 50 agents) is advice to the model and the "large
+  workflow" warning (25 agents, 1.5 million tokens) does not stop a run; the hard limits are 16
+  agents at once by default and 1,000 agent calls per run. There is no token limit and no estimate
+  before the start.
+
+**Others.** Codex and Gemini CLI have subagents that the model itself starts and collects, as the
+Task tool does here; Codex's documentation states that this "consume[s] more tokens than comparable
+single-agent runs". Neither moves the plan out of the conversation.
+
+## What was measured
+
+One task on this repository: four source files of `crates/agent` (about 500 lines) with eight
+faults planted, two in each; find them. Same files, model (Claude Haiku 5.5 through a saved
+gateway endpoint), effort (low) and commit for every row, one run each, with the headless program.
+Tokens are what the session files record.
+
+| How | Model calls | Input, not cached | Input, cached | Output | Time | Faults found |
+| :- | -: | -: | -: | -: | -: | -: |
+| One chat, reading the files itself | 3 | 11,617 | 32,414 | 1,805 | 10 s | 6 of 8 |
+| Task: one subagent for each file | 10 | 53,134 | 61,066 | 4,082 | 14 s | 7 of 8 |
+| Lean agents, the file in the prompt, no tools (prototype of a workflow's fan-out) | 4 | 12,888 | 3,424 | 3,052 | 14 s | 8 of 8 |
+| The Workflow tool itself, chat included | WF_CALLS | WF_UNCACHED | WF_CACHED | WF_OUTPUT | WF_TIME | WF_FOUND |
+
+What the rows say, and what they do not:
+
+- Against **subagents** the fan-out costs about a quarter of the input (12,888 against 53,134
+  tokens not read from a cache): a Task child carries the tab's whole fixed part, about 10,000
+  tokens here (tools 6,000, instruction files 3,000, the prompt 1,500) and far more in a chat with
+  many MCP tools, and then reads its file in a second model call that sends all of it again.
+- Against **one chat** it is not cheaper on a task this small. The chat read four files in one
+  step and paid for its fixed part once, mostly from the cache. A workflow starts to win when the
+  material no longer fits one context comfortably, or when the per-item work is independent and
+  wide; below that the tool's own description tells the model to do the work in the chat.
+- "Faults found" is one run per row: the direction is plausible (an agent with one file and
+  nothing else looks harder at it), the numbers are not a result.
+
+Each saving that could be isolated, with four agents and a shared part of about 10,700 tokens:
+
+| Tried | Result |
+| :- | :- |
+| The shared part in the instructions, the first agent alone, then the rest | Measured: the three others read 10,732 tokens each from the cache and sent about 715 new ones; 13,596 tokens not cached in all. |
+| The same, all four started at once | Measured: nothing was read from the cache; 45,786 tokens not cached. |
+| The shared part at the head of the user message instead | Measured: never cached, alone or at once (this endpoint caches instructions and tools). |
+| Only the tools a step needs | Measured: the fixed part is 10,787 tokens with everything, 2,976 with three reading tools and no instruction files, 1,565 with no tools. |
+| The files given already read | Measured in the first table: one model call for an agent in place of two or three. |
+| Steps without a model, the result filtered in code | Not measured separately: such a step makes no request at all. |
+
+## The plan
+
+Plain JSON, checked whole before anything runs (`workflows/plan.rs`).
+
+```json
+{"name": "review", "budget": {"agents": 6, "tokens": 150000},
+ "steps": [
+  {"id": "files", "glob": "crates/agent/src/tools/*.rs", "limit": 6},
+  {"id": "src", "read": "files"},
+  {"id": "review", "agents": {"each": "src", "model": "claude-haiku-5-5", "effort": "low",
+     "prompt": "Find real bugs. One line each: HIGH or LOW, file:line, what is wrong.\n{{item}}"}},
+  {"id": "high", "lines": {"from": "review", "match": "^HIGH", "unique": true}},
+  {"id": "check", "if": "high", "agent": {"prompt": "Which of these are real?\n{{high}}\n\n{{src}}"}}
+ ],
+ "result": "check"}
+```
+
+- **Steps without a model:** `glob`, `grep` and `read` (through the tools' own code and checks),
+  `list`, `text`, and `lines` (filter by pattern, drop doubles, sort, cut). They cost nothing.
+  Paths come out relative to the chat's folder, which is shorter in every prompt and names an
+  agent's row by its file; `read` takes paths or the hits of a `grep`, each file once.
+- **Steps with a model:** `agent` (one) and `agents` (one for each item of a list, at most `max`).
+  Each takes `prompt`, and optionally `model`, `effort`, `tools` and `max_calls`.
+- **Order and dependence:** steps run in order; a list of steps inside `steps` runs at the same
+  time. `{{id}}` puts an earlier step's output into a prompt or text. `"if": "id"` and
+  `"unless": "id"` run a step only when that step gave something, or nothing.
+- **Loops:** `{"repeat": {"max": 3, "until": "id", "steps": [...]}}` runs its steps again until the
+  named step gives nothing, five rounds at most, not nested.
+- **Saved workflows:** `.claude/switch-workflows/NAME.json` in the project or the user's Claude
+  folder, run with `{"saved": "NAME", "args": {...}}`; `{{arg.NAME}}` takes an argument.
+
+The other calls of the tool: `{"help": true}` (the form above, with the endpoint's models and the
+saved workflows), `{"plan": ..., "dry_run": true}` (checks, runs the steps without a model and says
+what each agent step would start and cost), and `{"id": ..., "action": ...}` with `status`, `read`
+(a step's whole output), `stop`, `pause` and `resume`.
+
+## The engine
+
+- **Lean agents.** An agent is a subagent with five lines of instructions in place of the tab's
+  prompt, no instruction files, and only the tools its step names (none by default). It sees its
+  prompt and nothing of the conversation. Task and Workflow are never among its tools.
+- **Shared part first.** In an `agents` step, the lines before the one with `{{item}}` are what
+  the agents share. From 4,000 characters (about the size from which providers cache a prefix)
+  they go into the instructions, identical for every agent of the step; a shorter part stays in
+  each agent's message, as written. From 16,000 characters the first agent runs alone until its
+  first model call ends, and the others then read the shared part from the cache. (Claude Code
+  releases them when the first answer begins; that was not measured here.)
+- **One place for agents.** Workflow agents are the tab's subagents: they wait for the same places
+  as Task children (`/subagents N`), count towards the tab's 1,000 model calls, and are listed and
+  opened like them. A workflow runs at most `budget.parallel` of its own at once (4).
+- **Quick runs answer in the call.** The call waits up to 30 seconds. A run that ends in that time
+  is the call's result; a longer one goes on in the background and wakes the chat with a task
+  notification when it ends, as a background subagent does. The result goes one way or the other,
+  decided under one lock: never both, never neither.
+- **Results.** The chat gets one line of what the run used, what failed, and the result step's
+  output up to 8,000 characters; a reply is kept up to 24,000.
+
+## Limits
+
+Enforced in code, per workflow:
+
+| Limit | Default | Most |
+| :- | -: | -: |
+| Agents started (`budget.agents`) | 6 | 24 |
+| Tokens: input not read from a cache, plus output (`budget.tokens`) | 150,000 | 2,000,000 |
+| Agents of one workflow at once (`budget.parallel`) | 4 | 16, and never more than the tab's subagent limit |
+| Model calls of one agent (`max_calls`) | 8 | 40 |
+
+A plan has at most 40 steps, a loop 5 rounds and a list 200 items; a `read` keeps 60,000 characters
+of a file unless the step says otherwise.
+
+- A plan that could start more agents than its limit is refused before it starts.
+- Before an agent step starts, its cost is estimated from the size of what it sends; a step that
+  does not fit what is left of the token limit is not started.
+- Every model call of an agent is admitted before it is sent. When a call takes the run over its
+  limit, no further agent starts and no agent makes another call; the calls under way end and
+  their replies count, since they are paid for either way. The run then ends as **limit reached**
+  with what it has. The most a run can overshoot is the calls in flight at that moment.
+- The model's own `resume` goes on within what the limits have left, and is refused once the run
+  ended at one. **Resume** on the card is the user's word and gives the run its limits again, so a
+  run that was stopped or cut off with all its agents started goes on at the first click.
+
+What the tool adds to every request of every native chat: its description and schema, about 550
+characters with workflows off and 660 with them on (WF_TOOL_TOKENS). The plan's form, about 2,800
+characters (700 tokens), is sent only when the model asks for it.
+
+## States and what ends a run
+
+A run is running, paused, done, failed, stopped, at its limit, or interrupted. All but done can go
+on: agents whose prompt, model, effort and tools are unchanged keep their replies and are not run
+again.
+
+| What happens | Outcome |
+| :- | :- |
+| **Stop** (the user's) | Every run and its agents stop. Nothing is told to the model, and nothing starts until the user's next message. |
+| Stop or pause on the card, or by the tool | That run stops, or starts no new agent; it can go on. |
+| The tab or the app closes, or crashes | The run is **interrupted**. Its state file has every finished reply, and in the reopened chat nothing runs by itself. **Resume** on the card goes on and tells the chat the result when it ends; otherwise the model hears with the next message that the run was cut off and can go on. Usage of agents cut off by a crash is not counted. |
+| **Undo** of the turn that started it | The run ends and is taken out with its agents; Redo brings it back, stopped. When the undo becomes final its state file is deleted. |
+| A summary (`/compact`) while it runs | The run goes on, and its result is told after the summary. An automatic summary waits for it. |
+| A model or effort change | Waits for the run, as for subagents. The new session reads the run from its file. |
+| An agent's request is refused or rate limited, or it ends without a reply | That agent gives nothing and is named in the result; the others count. If no agent of a step answers, the run fails and can go on later. |
+| An agent wants more model calls than `max_calls` | The next call is not sent. The agent counts as failed, with what it had. |
+
+## Files
+
+- `<session>.agents/flow_<id>.json`: the plan, the state, what the limits counted, and every
+  finished agent's reply. Written at the start, when an agent starts or answers, and at the end.
+- `<session>.agents/workflows-mode.json`: whether the user turned workflows on for the chat.
+- The session file gets no new kind of record. The call and its result are an ordinary tool
+  exchange, each agent a `native-child` record, and a background run an entry of the work ledger
+  (`flow_<id>`), so that its end is told once.
+
+An older Switch shows the call as a tool it does not know, lists the agents as subagents, ignores
+the two files, and offers no Workflow tool; a run that was cut off is told to the model as
+background work that was lost.
+
+## Permissions
+
+A plan is no way around the rules. A step without a model can only find, search and read, through
+the same checks as the agent's own Read, Grep and Glob, and it never asks: a file that would need
+the user's leave (a `.env`, a path outside the folder in a mode that asks) is refused with the
+reason. A plan has no step that runs a command or changes a file. Agents get tools only by name,
+and every call they make goes through the tab's permission mode, rules, sandbox and cards exactly
+as a Task child's does; an agent never has more rights than the chat. Their Write and Edit calls
+are undone with the turn.
+
+## In the tab
+
+- The effort menu's last entry, **Workflows**, lets the agent start workflows by itself for this
+  chat; the effort chip turns purple, as a Claude tab's does for Ultracode. Off (the default), the
+  tool's description tells the model to use it only when the user asks. The change costs one
+  uncached request, since the tool list is part of the cached prefix.
+- The Agents tab lists a workflow as a card of the kind Claude tabs show for Claude Code's
+  workflows (`view/agent_card.rs`, `view/chat/side/workflows.rs`: the same card, phase headings,
+  agent rows and buttons, drawn by shared code). The card has the state, tokens against the limit,
+  agents against the limit and the id; opened, it shows every step with where it stands, each
+  agent (a click opens its conversation), why the run ended, and **Pause**, **Resume** and **Stop**.
+
+## Choices that were rejected
+
+- **A JavaScript script, as Claude Code has.** It needs an embedded interpreter (a large new
+  dependency) and a sandbox for it, and a script can hide work in loops that no check sees before
+  the start. A declarative plan can be read whole: the most agents it can start is known before it
+  runs, which is what makes a hard limit and an estimate possible.
+- **A small language of our own.** Models write JSON reliably and nothing else has to be taught;
+  the whole form fits in 700 tokens.
+- **Command steps.** A `run` step would need the approval cards and the sandbox outside a model's
+  tool call. An agent with the Bash tool does the same under the existing rules.
+- **Letting the model lift a limit.** A limit the model can reset by resuming is no limit.
+- **Structured output with a schema.** Providers differ; a fixed line format and a `lines` step do
+  the same job without a model and without retries.
+- **Resuming by itself after a restart.** Nothing starts without the user in a reopened chat.
+
+## Not built
+
+- Waiting out a usage limit and going on by itself (Claude Code does this on its own plans): a
+  rate-limited agent fails and the run can be resumed.
+- Saving a run's plan as a saved workflow from the card; restarting or stopping a single agent.
+- A view of a step's output in the window (the model can read it with the tool).

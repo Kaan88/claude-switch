@@ -247,8 +247,7 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
 - **Subagents** (owner, 2026-12-22 and 23), not started: message a running subagent, which reads it after its current step; stop one;
   message another open tab. With no free place a new subagent is refused at once instead of waiting in a queue
   (`crates/agent/src/subagents.rs`).
-- **Plan mode with a plan both sides can edit, and workflows ("ultracode")** (owner, 2026-12-22), not started. Workflows begin with
-  a measurement: one real task in a single chat, with subagents and as a workflow. Low usage is a requirement.
+- **Plan mode with a plan both sides can edit** (owner, 2026-12-22), not started.
 - **Pictures through the gateway, and models that take none:** #186.
 - **Remote mode: native tabs from the phone. PUT OFF by the owner** (2026-12-24: "it's pretty useless right now ... defer this
   feature"). Start nothing here until he asks. R1, read only, is in main (#201), off by default. #213 with six more fixes stays an
@@ -285,6 +284,11 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
 
 ## Completed follow-ups
 
+- **Workflows in native tabs** (owner, 2026-12-22 and 24; `feat/workflows`): the Workflow tool, its engine, limits, progress in
+  the Agents tab, pause, stop and resume, and the **Workflows** choice in the effort menu ([NATIVE-WORKFLOWS.md](NATIVE-WORKFLOWS.md),
+  with the measurement it began with). Tested against the fake endpoint (`crates/agent/tests/workflows.rs`) and measured with the
+  headless program on a real endpoint. Not tried in a running window. Left out on purpose, listed in the document: waiting out a
+  usage limit, saving a run's plan from its card, stopping a single agent.
 - Context windows keep overrides, endpoint reports and cleared bounds separately. Settings, chats and
   subagents look up catalogue and base values when needed. Tests cover both kinds of names through
   edits, removal, refresh and restart, concurrent edits, shared destinations and unverified addresses.

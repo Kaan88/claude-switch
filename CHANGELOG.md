@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Native tabs can run workflows. The agent writes a plan of steps, Switch runs it in the background, and only the result comes back into the chat. Finding, searching, reading and filtering need no model, and each agent gets a few lines of instructions and only the tools its step names, so wide work costs about a quarter of the same work with subagents. Every workflow has a limit of agents and tokens that ends it with what it has. The Agents tab shows its steps, agents and usage with Pause, Resume and Stop, and a run that was cut off goes on without repeating finished agents. Turn on Workflows at the end of the effort menu to let the agent start them by itself; otherwise it starts one only when you ask.
 - New Claude Code versions can be approved sooner: when a version fails the daily check only because the check's own tests are out of date, the tests are now corrected, checked against the real Claude Code, reviewed and merged automatically, without a new release of Switch. A version that needs a fix in Switch still waits for one.
 - A native tab no longer stops after 40 steps when a finished background job set it to work, which could end a goal in the middle of the night. Only the limit of 1,000 model calls since your last message is left.
 - A successful command after a failed Git worktree creation no longer makes the summary say the worktree was created.

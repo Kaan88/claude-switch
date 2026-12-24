@@ -6292,6 +6292,14 @@ Everything comes from files Claude Code already writes
   stale only with its run. MCP rows keep their indices.
 - Not on disk, so not shown: `log()` lines, `phase()` calls of a phase that starts no agent, and how many
   agents are still to come; the row is sparser than the desktop app's, which reads the live run.
+- **A native tab's own workflows** ([NATIVE-WORKFLOWS.md](NATIVE-WORKFLOWS.md)) are listed in its Agents
+  tab with the same card and rows. `native_chat/flows.rs` turns the engine's state into a
+  `WorkflowRun` with one phase for each step of the plan, and both kinds of tab draw it with the
+  same functions of `view/chat/side/workflows.rs` (`paint_phase`, `paint_agent`, `paint_action`,
+  `phase_note`, `agent_mark`, `agent_note`) and `Card::flow`. What differs: the state comes from the
+  running engine and not from files, a step without a model shows where it stands in place of
+  agent counts, and the card adds tokens and agents against the run's limits with **Pause**,
+  **Resume** and **Stop**.
 - **Launches long ago** (owner, 2026-12-02: a run launched 790 KB before the end of a 10 MB
   transcript vanished while it ran, once the tab was read afresh from its last 256 KB). When a tab's
   transcript is opened or read afresh after it was replaced, the history before that tail (at most
