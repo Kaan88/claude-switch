@@ -162,6 +162,8 @@ impl FileChange {
 /// An undo waiting for Redo or for the next prompt, which makes it final.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Staged {
+    /// Include even turns whose first write is still waiting for the edits lock.
+    anchors: Vec<String>,
     /// The prompt undone to: it and everything after it are hidden.
     pub message_id: String,
     pub files: Vec<StagedFile>,
@@ -207,6 +209,8 @@ struct State {
     /// entry names may go.
     whole: bool,
     staged: Option<Staged>,
+    /// Workers from discarded turns can still be waiting for the edits lock after commit.
+    discarded: std::collections::HashSet<String>,
     owed: Option<Owed>,
     next_blob: u64,
 }
@@ -332,7 +336,8 @@ impl Undo {
                 })
                 .collect();
             let unfinished = v["unfinished"].as_bool().unwrap_or(false);
-            state.staged = Some(Staged { message_id: message_id.to_owned(), files, unfinished });
+            let anchors = serde_json::from_value(v["anchors"].clone()).unwrap_or_else(|_| vec![message_id.to_owned()]);
+            state.staged = Some(Staged { anchors, message_id: message_id.to_owned(), files, unfinished });
         }
         // Above the names in use too: a copy that was lost must not come back as another file's.
         let there = std::fs::read_dir(dir.join("blobs")).into_iter().flatten().flatten();
@@ -439,8 +444,9 @@ impl Undo {
         let file = place.leads;
         let mut state = self.state.lock().unwrap();
         // A child may already be waiting for edits when its parent undoes the turn.
-        // No tool may write until Redo or a new prompt resolves the staged boundary.
-        if state.staged.is_some() {
+        if state.discarded.contains(anchor)
+            || state.staged.as_ref().is_some_and(|s| s.anchors.iter().any(|a| a == anchor))
+        {
             return Err("The chat has a pending undo. No file was changed.".into());
         }
         if let Some(entry) = state.entries.iter_mut().find(|e| e.anchor == anchor && e.file() == file) {
@@ -593,6 +599,7 @@ impl Undo {
             }
         }
         let mut staged = Staged {
+            anchors: anchors.to_vec(),
             message_id: message_id.to_owned(),
             files: plan.iter().map(|(f, _)| f.clone()).collect(),
             unfinished: plan.iter().any(|(_, change)| change.is_some()),
@@ -703,7 +710,8 @@ impl Undo {
                 })
             })
             .collect();
-        let plan = json!({"message_id": s.message_id, "files": files, "unfinished": s.unfinished});
+        let plan =
+            json!({"message_id": s.message_id, "anchors": s.anchors, "files": files, "unfinished": s.unfinished});
         crate::tools::write_atomic(&path, plan.to_string().as_bytes())
     }
 
@@ -788,6 +796,7 @@ impl Undo {
         }
         state.entries.retain(|e| !undone.contains(&e.anchor));
         self.save_staged(None)?;
+        state.discarded.extend(undone.iter().cloned());
         state.staged = None;
         state.owed = None;
         prune_blobs(&self.dir, &state);
@@ -1007,6 +1016,22 @@ pub(crate) mod tests {
         undo.before_change(anchor, path).unwrap();
         std::fs::write(path, text).unwrap();
         undo.after_change(anchor, path, text.as_bytes());
+    }
+
+    #[test]
+    fn only_undone_children_lose_write_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let undo = Undo::open(dir.path().join("u"));
+        let file = dir.path().join("file");
+        agent(&undo, "kept", &file, "first");
+        let anchors = ["cut".into(), "later".into()];
+        undo.stage("cut", &anchors, true).unwrap();
+        agent(&undo, "kept", &file, "still working");
+        assert!(undo.before_change("later", &file).is_err());
+        undo.commit(&anchors).unwrap();
+        assert!(undo.before_change("cut", &file).is_err());
+        assert!(undo.before_change("later", &file).is_err());
+        agent(&undo, "new", &file, "new turn");
     }
 
     #[test]
