@@ -22,10 +22,8 @@ use crate::usage_ui::AccountUsage;
 
 #[path = "newsession.rs"]
 mod newsession;
-mod opencode_rows;
 mod settings;
 mod terminal_appearance;
-pub(crate) use opencode_rows::update_opencode_rows;
 pub(crate) use settings::cc_updates::refresh as refresh_updates;
 pub(crate) use settings::peek::{PEEK_TIP, PeekInput};
 pub(crate) use settings::{
@@ -51,10 +49,11 @@ pub(crate) const KEEP_SEPARATE: u32 = 8;
 pub(crate) const OPEN_AS_FALLBACK: u32 = 10;
 /// "Open as…" when a session's owner matches no current account ([`Pending::UnknownOwner`]).
 pub(crate) const OPEN_AS_OTHER: u32 = 11;
-pub(crate) const NEW_CHAT_DRAFT: u32 = 12;
 pub(crate) const CLOSE_REVIEW_TAB: u32 = 13;
 pub(crate) const DISCARD_ANSWERS: u32 = 14;
 pub(crate) const OPEN_OWNER: u32 = 15;
+pub(crate) const COPY_RETIRED: u32 = 16;
+pub(crate) const FORGET_RETIRED: u32 = 17;
 pub const FIELD: u32 = 4;
 pub const ADD: u32 = 5;
 /// An account's buttons: `ACCOUNT + index * 10 + one of the `ACT_` numbers.
@@ -87,6 +86,10 @@ pub enum Pending {
         review: Box<crate::view::opencode::ReviewDraft>,
     },
     DiscardOpenCodeAnswers(u64),
+    /// The notice about saved OpenCode tabs (`resume_tabs::retired`), with or without unsent text.
+    RetiredTabs {
+        drafts: bool,
+    },
     Open {
         id: String,
         account: String,
@@ -210,16 +213,6 @@ pub enum Pending {
         piece: crate::helpers_offer::Piece,
         yes_then: Option<&'static str>,
     },
-    OpenHistory(crate::list::opencode::Choice),
-    RestartOpenCode(crate::opencode_status::Restart),
-    ReopenOpencodeTerminal(u64),
-    /// Open an OpenCode chat session in a companion terminal tab after the one-time server warning.
-    OpenOpencodeTerminal {
-        replace: bool,
-        tab: u64,
-        session: String,
-        folder: std::path::PathBuf,
-    },
     ManageShell {
         tab: u64,
         generation: u64,
@@ -258,6 +251,7 @@ impl Pending {
                 | Pending::UnknownOwner { .. }
                 | Pending::SwitchTerminal { .. }
                 | Pending::FolderGone(_)
+                | Pending::RetiredTabs { .. }
         )
     }
 }
@@ -330,11 +324,6 @@ pub fn accounts(st: &mut AppState, now: Instant) -> Dialog {
         (Vec::new(), mdshared_app::job::Job::start(st.wake_fn(), move |_, _| read()).ok())
     };
     Dialog::Accounts { scroll: 0.0, shares, reading }
-}
-
-/// The New session picker for a folder only, starting an OpenCode tab.
-pub(crate) fn new_opencode_dialog(st: &AppState) -> Dialog {
-    Dialog::NewSession(Box::new(newsession::NewSession::folder_only(st, newsession::FolderOnly::OpenCode)))
 }
 
 /// The New session picker for a folder only, starting a native agent tab.
@@ -620,7 +609,10 @@ pub fn draw_with(
             let stop = matches!(then, Pending::SwitchTerminal { turn: Some(_), .. });
             let width: f32 = if matches!(
                 then,
-                Pending::UnknownOwner { .. } | Pending::ReviewOpenCode { .. } | Pending::AccountCopy(_)
+                Pending::UnknownOwner { .. }
+                    | Pending::ReviewOpenCode { .. }
+                    | Pending::RetiredTabs { drafts: true }
+                    | Pending::AccountCopy(_)
             ) {
                 580.0
             } else if stop {
@@ -769,13 +761,22 @@ pub fn draw_with(
 pub(crate) fn confirm_buttons<'a>(ok: &'a str, then: &'a Pending) -> Vec<(&'a str, bool, u32)> {
     let primary = then.ok_is_primary();
     let mut buttons = vec![(ok, primary, OK)];
+    if let Pending::RetiredTabs { drafts } = then {
+        if *drafts {
+            buttons.extend([
+                ("Copy", false, COPY_RETIRED),
+                ("Discard", false, FORGET_RETIRED),
+                ("Later", false, CANCEL),
+            ]);
+        }
+        return buttons;
+    }
     if let Pending::AccountCopy(copy) = then
         && let Some((_, label)) = &copy.owner
     {
         buttons.push((label, false, OPEN_OWNER));
     }
     if let Pending::ReviewOpenCode { answers, .. } = then {
-        buttons.push(("Copy to new chat", false, NEW_CHAT_DRAFT));
         if *answers {
             buttons.push(("Discard answers…", false, DISCARD_ANSWERS));
         } else {
@@ -1034,14 +1035,17 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
                     st.toast("Could not copy. Your unfinished work is still available.".into(), now);
                 }
             }
-            (NEW_CHAT_DRAFT, Pending::ReviewOpenCode { tab, review, .. }) => {
-                st.copy_work_to_new_chat(tab, review.draft)
-            }
             (CLOSE_REVIEW_TAB, Pending::ReviewOpenCode { tab, answers: false, .. }) => st.ask_close_tab(tab),
             (DISCARD_ANSWERS, Pending::ReviewOpenCode { tab, answers: true, .. }) => {
                 st.ask_discard_opencode_answers(tab)
             }
             (OK, Pending::DiscardOpenCodeAnswers(tab)) => st.discard_opencode_answers(tab, &text),
+            (OK, Pending::RetiredTabs { drafts: true }) => st.open_retired_drafts(now),
+            (COPY_RETIRED, Pending::RetiredTabs { .. }) => st.copy_retired_tabs(&text, now),
+            // Nothing unsent to lose: closing the notice in any way has read it.
+            (FORGET_RETIRED, Pending::RetiredTabs { .. }) | (_, Pending::RetiredTabs { drafts: false }) => {
+                st.forget_retired_tabs(now)
+            }
             (OPEN_OWNER, Pending::AccountCopy(copy)) if copy.restoring => {
                 if let Some((slug, _)) = copy.owner {
                     st.restore_as_owner(now, slug);
@@ -1095,15 +1099,6 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
             (OK, Pending::MeaningAsk { question }) => st.start_meaning_question(question),
             (OK, Pending::UnarchiveAll) => st.unarchive(now, None),
             (OK | CANCEL, Pending::UseHelper { piece, yes_then }) => st.answer_helper(piece, id == OK, yes_then),
-            (OK | CANCEL, Pending::RestartOpenCode(request)) => st.confirm_restart_opencode(request, id == OK),
-            (OK, Pending::OpenHistory(choice)) => {
-                st.opencode_terminal_warned = true;
-                st.verify_history(choice, false);
-            }
-            (OK, Pending::ReopenOpencodeTerminal(tab)) => st.confirm_reopen_opencode_terminal(tab),
-            (OK, Pending::OpenOpencodeTerminal { tab, session, folder, replace }) => {
-                st.confirm_open_opencode_terminal(tab, session, folder, replace);
-            }
             (OK, Pending::SignIn { slug }) => {
                 sign_in(st, now, &slug);
             }

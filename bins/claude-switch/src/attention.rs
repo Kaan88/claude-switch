@@ -63,12 +63,6 @@ impl Default for TabAttention {
 }
 
 impl TabAttention {
-    #[cfg(test)]
-    pub(crate) fn observe_chat(&mut self, status: &Status, visible: bool) -> bool {
-        self.chat_status(status, visible);
-        self.observe(None, visible, Attention::ToastAndMark)
-    }
-
     pub(crate) fn pending_signal(&self) -> bool {
         self.bell.is_some() || self.opencode.as_ref().is_some_and(|o| o.restore_mark)
     }
@@ -659,10 +653,6 @@ impl AppState {
                 Some((sample.stamp.map_or(0, FileStamp::millis), sample.activity))
             });
             let before = tab.attention.marked;
-            if tab.opencode.is_some() && !tab.is_opencode_chat() {
-                // No transcript to re-arm it. Coalesce bells until seen.
-                tab.attention.consumed = tab.attention.marked;
-            }
             if visible && tab.attention.bell.is_some() {
                 tab.attention.bell = Some(true);
             }
@@ -944,29 +934,6 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         let missing = watch(stamp).sample(|_| panic!("read missing transcript")).unwrap();
         assert!(missing.stamp.is_none() && missing.activity == TurnActivity::default());
-    }
-
-    #[test]
-    fn opencode_attention_terminal_uses_only_bells_and_clears_when_seen() {
-        let mut st = AppState::new(crate::source::Source::Demo, Some(true), Default::default());
-        let id = st.tabs.open(
-            NewTab { label: "OpenCode".into(), color: [0; 3], session: None, account: None },
-            crate::term::Term::empty(st.grid),
-        );
-        let tab = st.tabs.get_mut(id).unwrap();
-        tab.opencode = Some("repo".into());
-        tab.term.feed(b"Do you want to proceed?\r\n1. Yes\r\n2. No\r\nEsc to cancel");
-        st.tabs.active = None;
-        st.pump_terms();
-        let tab = st.tabs.get_mut(id).unwrap();
-        assert!(tab.attention.bell.is_none());
-        tab.term.feed(b"\x07");
-        st.pump_terms();
-        let a = &mut st.tabs.get_mut(id).unwrap().attention;
-        assert!(a.observe(None, false, Attention::ToastAndMark));
-        assert!(a.marked);
-        assert!(!a.observe(None, true, Attention::ToastAndMark));
-        assert!(!a.marked);
     }
 
     #[test]

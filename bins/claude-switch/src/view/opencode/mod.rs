@@ -305,8 +305,6 @@ pub struct OpenCodePane {
     composer: Composer,
     handover: Option<(Unsent, bool)>,
     browse_on_ready: bool,
-    terminal_picker: bool,
-    started_with: Option<String>,
     asks: Asks,
     panel: SidePanel,
     revert: RevertCard,
@@ -430,8 +428,6 @@ impl OpenCodePane {
             composer: Composer::new(draft),
             handover: None,
             browse_on_ready: false,
-            terminal_picker: false,
-            started_with: None,
             asks: Asks::default(),
             panel: SidePanel::default(),
             revert: RevertCard::default(),
@@ -1466,8 +1462,9 @@ impl OpenCodePane {
                 panel_room,
                 side_w > 0.0,
             );
-        } // A terminal opens a new chat with the picker. Wait for both
-        // a live link and the toolbar anchor, and never interrupt a draft begun meanwhile.
+        }
+        // A session that is not in this folder opens the picker. Wait for both a live link and the
+        // toolbar anchor, and never interrupt a draft begun meanwhile.
         if self.model.agent.is_none() && self.browse_on_ready && matches!(self.status.link, LinkState::Ready { .. }) {
             self.browse_on_ready = false;
             if !self.popup_open()
@@ -2442,7 +2439,6 @@ impl OpenCodePane {
                 Some(PaneEvent::Redraw)
             }
             ComposerAction::ListSessions(request) => {
-                self.composer.mark_started_with(self.started_with.clone());
                 if !self.port.send(Command::ListSessions { request }) {
                     let list = crate::opencode_chat::types::SessionList {
                         request,
@@ -3221,7 +3217,7 @@ impl OpenCodePane {
             }
             return Some(PaneEvent::Redraw);
         }
-        // 0. Panel modal overlays (diff viewer / Magic Context detail popup).
+        // 0. Panel modal overlays (diff viewer).
         if self.panel.overlay_open() {
             let ev = self.panel.pointer_press(x, y, button, mods).unwrap_or(PanelEvent::Redraw);
             return self.handle_panel_event(ev);
@@ -4351,9 +4347,6 @@ impl ChatPane for OpenCodePane {
         Some(&self.status)
     }
 
-    fn session_missing(&self) -> bool {
-        self.status.session_missing
-    }
     fn attached(&self) -> bool {
         matches!(self.status.link, LinkState::Ready { .. })
             && !self.status.wrong_location
@@ -4453,12 +4446,6 @@ impl ChatPane for OpenCodePane {
 
     fn asks_mut(&mut self) -> Option<&mut Asks> {
         Some(&mut self.asks)
-    }
-
-    fn browse_sessions_when_ready(&mut self, started_with: Option<String>) {
-        self.terminal_picker = true;
-        self.started_with = started_with;
-        self.browse_on_ready = true;
     }
 
     fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect, ctx: DrawCtx) -> bool {
@@ -4563,10 +4550,8 @@ impl ChatPane for OpenCodePane {
     fn leave_tab(&mut self) {
         self.ui.suspend_motion();
         self.lost_press();
-        self.composer.leave_tab(self.terminal_picker);
-        if !self.terminal_picker {
-            self.browse_on_ready = false;
-        }
+        self.composer.leave_tab();
+        self.browse_on_ready = false;
     }
 
     fn shown_changed(&mut self, shown: bool, now: i64) {
@@ -4586,9 +4571,7 @@ impl ChatPane for OpenCodePane {
     }
 
     fn session_chosen(&mut self) {
-        self.terminal_picker = false;
         self.browse_on_ready = false;
-        self.started_with = None;
     }
 
     fn press_lost(&mut self) {
@@ -4759,16 +4742,8 @@ impl OpenCodePane {
         self.ui.working_label().map(str::to_owned)
     }
 
-    pub fn model_items(&self) -> Vec<&claude_switch_core::transcript::Item> {
-        self.model.items.values().collect()
-    }
-
     pub fn stop_button_rect(&self) -> Option<Rect> {
         self.composer.hit_rect(composer::ToolbarHit::Stop)
-    }
-
-    pub fn start_server_rect(&self, p: &mut Painter) -> Option<Rect> {
-        self.composer.notice_action_rect(p, composer::TEST_START_SERVER_ID)
     }
 
     pub fn redo_button_rect(&self, p: &mut Painter) -> Option<Rect> {
@@ -4797,10 +4772,6 @@ impl OpenCodePane {
 
     pub fn open_diff_overlay(&mut self, index: usize) {
         self.panel.open_diff(index);
-    }
-
-    pub fn open_magic_popup(&mut self) {
-        self.panel.open_magic_popup();
     }
 
     pub fn panel_is_open(&self) -> bool {

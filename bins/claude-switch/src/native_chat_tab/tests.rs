@@ -226,7 +226,7 @@ fn a_native_tab_opens_on_the_first_endpoint_and_is_saved_as_its_own_row() {
     let tab = st.tabs.get(id).unwrap();
     let native = tab.native.clone().unwrap();
     assert_eq!((native.endpoint.as_str(), native.model.as_str()), ("Claude", "sonnet"));
-    assert!(tab.opencode_chat.is_some() && tab.opencode.is_none());
+    assert!(tab.opencode_chat.is_some());
     assert_eq!(tab.folder.as_deref(), Some(dir.as_path()));
 
     let text = crate::resume_tabs::saved_text(&st.tabs);
@@ -2276,20 +2276,6 @@ fn a_side_question_survives_a_native_tab_model_switch() {
         answered
     });
     assert_eq!(model.model_requests().len(), 1);
-}
-
-#[test]
-fn the_palette_offers_no_opencode_terminal_for_a_native_tab() {
-    let model = FakeModel::start(Vec::new());
-    let mut st = AppState::new(Source::Demo, None, Default::default());
-    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
-    let id = st.open_native_agent_tab(&folder("palette"), None, None).unwrap();
-    st.show_tab(id);
-    st.open_palette();
-    let palette = st.palette.take().unwrap();
-    assert_eq!(palette.label_of(crate::actions::PASTE), Some("Paste"), "the tab's own entries are listed");
-    assert_eq!(palette.label_of(crate::actions::OPEN_OPENCODE_TERMINAL), None);
-    assert_eq!(palette.label_of(crate::actions::FLIP_OPENCODE), None);
 }
 
 #[test]

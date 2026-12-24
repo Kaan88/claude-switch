@@ -1349,7 +1349,7 @@ impl AppState {
             }
         }
         if let Some(folder) = moved_folder {
-            tab.label = crate::opencode_tab::label(&folder);
+            tab.label = format!("Native agent · {}", claude_switch_core::sessions::folder_name(&folder));
             tab.native_folder_id = claude_switch_core::config::permission_folder_key(&folder);
             tab.folder = Some(folder);
         }
@@ -6089,7 +6089,7 @@ impl AppState {
         self.native_lives.get(&id).is_some_and(Live::writing)
     }
 
-    fn show_native_tab(&mut self, folder: PathBuf, pane: Box<dyn ChatPane>, native: NativeTab) -> u64 {
+    pub(crate) fn show_native_tab(&mut self, folder: PathBuf, pane: Box<dyn ChatPane>, native: NativeTab) -> u64 {
         let label = self
             .by_id
             .get(&native.session)

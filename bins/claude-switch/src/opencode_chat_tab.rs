@@ -1,19 +1,15 @@
-//! Native OpenCode chat tabs: the small boundary (`ChatPane`) between the window/tab host and
-//! the chat pane, plus tab opening, drawing/input routing, and the companion terminal launch.
-//!
-//! The real pane (`view::opencode::OpenCodePane`) plugs into [`make_pane`] in the joining stage;
-//! until then (and always in demo mode), [`StubPane`] stands in without starting any server or
-//! subprocess.
+//! The small boundary (`ChatPane`) between the window's tabs and the chat pane of a native tab,
+//! `view::opencode::OpenCodePane`: drawing and input routing, and what the pane asks of the window.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mdshared_ui::chrome::TITLE_H;
 use mdshared_ui::cursor::Cursor;
-use mdshared_ui::gfx::{Face, Painter, Rect};
+use mdshared_ui::gfx::{Painter, Rect};
 use mdshared_ui::host::{Button, Cx, KeyPress};
-use mdshared_ui::keys::{KeyName, Mods};
+use mdshared_ui::keys::Mods;
 use mdshared_ui::platform;
 use mdshared_ui::termview::Scheme;
 use mdshared_ui::theme::Palette;
@@ -21,21 +17,13 @@ use mdshared_ui::theme::Palette;
 use crate::dialogs::{Dialog, Pending};
 use crate::opencode_chat::types::{Attach, DraftText, Unsent};
 use crate::state::{AppState, Msg};
-use crate::tabs::NewTab;
-use crate::term::Term;
 use crate::view::{Reading, look};
 
 /// Maximum byte length of an OpenCode session, project, or message id we persist or pass to CLI.
 pub const MAX_ID_LEN: usize = 256;
 
-/// Confirmation text shown once before the first `opencode --session` terminal launch.
-pub const TERMINAL_WARNING: &str = "Opening the terminal can restart OpenCode's background server if its version differs. Anything OpenCode is doing could be interrupted.";
-
 /// Wake callback that notifies the window loop via [`Msg::OpenCode`].
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
-
-/// Test/joining hook that constructs a [`ChatPane`] for a newly opened or restored chat tab.
-pub type PaneFactory = Box<dyn FnMut(Attach, Option<DraftText>, Wake) -> Box<dyn ChatPane>>;
 
 /// Frame context passed when drawing a [`ChatPane`], matching what `view::Pane` reads from the host.
 #[derive(Clone, Copy)]
@@ -108,6 +96,7 @@ impl InputOutcome {
         Self::default()
     }
 
+    #[cfg(test)]
     pub fn handled(redraw: bool) -> Self {
         Self { handled: true, redraw, save: false, checkpoint_send: false, actions: Vec::new() }
     }
@@ -201,9 +190,6 @@ pub trait ChatPane {
     ) -> Result<(), String> {
         Err("The diff is unavailable.".into())
     }
-    fn session_missing(&self) -> bool {
-        false
-    }
     fn attached(&self) -> bool {
         true
     }
@@ -245,8 +231,6 @@ pub trait ChatPane {
     /// Returns true while animating (requests another frame).
     fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect, ctx: DrawCtx) -> bool;
 
-    /// A terminal's launch argument is only a hint. The TUI can change sessions internally.
-    fn browse_sessions_when_ready(&mut self, _started_with: Option<String>) {}
     fn session_chosen(&mut self) {}
 
     fn leave_tab(&mut self) {
@@ -402,220 +386,14 @@ pub fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_ID_LEN && !id.starts_with('-') && !id.chars().any(char::is_control)
 }
 
-/// Plain stand-in [`ChatPane`] used in demo mode and until the real pane joins.
-pub struct StubPane {
-    pub attach: Attach,
-    pub draft: DraftText,
-    pub title: Option<String>,
-    pub running: bool,
-    /// See [`ChatPane::background_running`].
-    pub background: bool,
-    pub demo: bool,
-    pub focused: bool,
-    pub pressed: bool,
-}
-
-impl StubPane {
-    pub fn new(attach: Attach, draft: Option<DraftText>, demo: bool) -> Self {
-        Self {
-            attach,
-            draft: draft.unwrap_or_default(),
-            title: None,
-            running: false,
-            background: false,
-            demo,
-            focused: false,
-            pressed: false,
-        }
-    }
-}
-
-impl ChatPane for StubPane {
-    fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect, _ctx: DrawCtx) -> bool {
-        p.fill(area, pal.page);
-        let pad = 20.0;
-        let width = (area.w - 2.0 * pad).max(0.0);
-        let heading = self.title.as_deref().unwrap_or("OpenCode chat");
-        p.text(Face::Semibold, 15.0, area.x + pad, area.y + pad + 10.0, heading, pal.text, width);
-        let sub = if self.demo {
-            format!("Demo OpenCode chat in {} — nothing started", self.attach.folder.display())
-        } else {
-            format!("OpenCode chat in {}", self.attach.folder.display())
-        };
-        p.text(Face::Ui, 12.5, area.x + pad, area.y + pad + 34.0, &sub, pal.muted, width);
-        if let Some(session) = &self.attach.session {
-            let line = format!("Session: {session}");
-            p.text(Face::Ui, 12.0, area.x + pad, area.y + pad + 56.0, &line, pal.muted, width);
-        }
-        if !self.draft.is_empty() {
-            let line = format!("Draft: {}", self.draft.prompt.full);
-            p.text(Face::Ui, 13.0, area.x + pad, area.y + pad + 82.0, &line, pal.text, width);
-        }
-        false
-    }
-
-    fn key(&mut self, _now: Instant, key: &KeyPress) -> InputOutcome {
-        let mut out = InputOutcome::handled(false);
-        match key.name {
-            Some(KeyName::Backspace) if !key.mods.ctrl && !key.mods.alt => {
-                if self.draft.prompt.full.pop().is_some() {
-                    let end = self.draft.prompt.full.len();
-                    self.draft.prompt.pastes.retain(|r| r.end <= end);
-                    self.draft.shown.retain(|r| r.end <= end);
-                    out.redraw = true;
-                    out.save = true;
-                }
-            }
-            Some(KeyName::Enter) if key.mods.shift => {
-                self.draft.prompt.full.push('\n');
-                out.redraw = true;
-                out.save = true;
-            }
-            _ if !key.mods.ctrl && !key.mods.alt => {
-                if let Some(text) = key.text.as_deref().filter(|t| !t.is_empty() && !t.chars().any(char::is_control)) {
-                    self.draft.prompt.full.push_str(text);
-                    out.redraw = true;
-                    out.save = true;
-                }
-            }
-            _ => {}
-        }
-        out
-    }
-
-    fn paste(&mut self, _now: Instant, text: &str, _html: Option<&str>) -> InputOutcome {
-        if text.is_empty() {
-            return InputOutcome::handled(false);
-        }
-        self.draft.prompt.full.push_str(text);
-        InputOutcome { handled: true, redraw: true, save: true, checkpoint_send: false, actions: Vec::new() }
-    }
-
-    fn pointer_press(
-        &mut self,
-        _now: Instant,
-        _x: f32,
-        _y: f32,
-        button: Button,
-        _clicks: u32,
-        _mods: Mods,
-    ) -> InputOutcome {
-        if button == Button::Left {
-            self.pressed = true;
-        }
-        InputOutcome::handled(false)
-    }
-
-    fn pointer_move(&mut self, _now: Instant, _x: f32, _y: f32, _mods: Mods) -> InputOutcome {
-        InputOutcome::ignored()
-    }
-
-    fn pointer_release(&mut self, _now: Instant, _x: f32, _y: f32, button: Button, _mods: Mods) -> InputOutcome {
-        if button == Button::Left && self.pressed {
-            self.pressed = false;
-            return InputOutcome::handled(false);
-        }
-        InputOutcome::ignored()
-    }
-
-    fn wheel(&mut self, _now: Instant, _x: f32, _y: f32, _dx: f32, _dy: f32, _precise: bool) -> bool {
-        true
-    }
-
-    fn focus(&mut self, _now: Instant, focused: bool) -> bool {
-        let changed = self.focused != focused;
-        self.focused = focused;
-        changed
-    }
-
-    fn press_lost(&mut self) {
-        self.pressed = false;
-    }
-
-    fn tick(&mut self, _now: Instant) -> InputOutcome {
-        InputOutcome::ignored()
-    }
-
-    fn deadline(&self) -> Option<Instant> {
-        None
-    }
-
-    fn drain(&mut self, _now: Instant) -> Drained {
-        Drained::default()
-    }
-
-    fn title(&self) -> Option<&str> {
-        self.title.as_deref()
-    }
-
-    fn draft(&self) -> Option<DraftText> {
-        (!self.draft.is_empty()).then(|| self.draft.clone())
-    }
-
-    fn attach(&self) -> Attach {
-        self.attach.clone()
-    }
-
-    fn running(&self) -> bool {
-        self.running
-    }
-
-    fn background_running(&self) -> bool {
-        self.background
-    }
-}
-
-/// Constructs the pane for an OpenCode chat tab. Demo mode starts nothing and never touches the hub.
-pub fn make_pane(mut attach: Attach, draft: Option<DraftText>, wake: Wake, demo: bool) -> Box<dyn ChatPane> {
-    if attach.session.is_none() && attach.planned_session.is_none() {
-        attach.planned_session = Some(crate::opencode_chat::new_session_id());
-    }
-    if demo {
-        return Box::new(StubPane::new(attach, draft, true));
-    }
-    let pane_attach = attach.clone();
-    let pictures = wake.clone();
-    let port = crate::opencode_chat::hub::open(
-        attach.clone(),
-        Box::new(crate::opencode_chat::session::Chat::new(attach)),
-        move || wake(),
-    );
-    let mut pane = crate::view::opencode::OpenCodePane::with_attach(port, pane_attach, draft.unwrap_or_default());
-    pane.set_picture_wake(pictures);
-    Box::new(pane)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Transition {
-    Picking,
-    Attaching,
-}
-
 impl crate::tabs::Tab {
-    /// Exactly one owner: while attaching, edits belong to the new pane;
-    /// during lookup, in the terminal and in the picker they belong to the tab.
-    pub(crate) fn parked_work(&self) -> Option<(Attach, Option<DraftText>)> {
-        if self.flipping == Some(Transition::Attaching) {
-            let pane = self.opencode_chat.as_ref()?;
-            Some((pane.attach(), pane.draft()))
-        } else {
-            self.parked_chat.clone()
-        }
-    }
-
     pub(crate) fn can_review_work(&self) -> bool {
         let work = self.opencode_work();
-        work.parked || work.answers || (work.any() && self.opencode_chat.as_ref().is_some_and(|pane| !pane.attached()))
+        work.answers || (work.any() && self.opencode_chat.as_ref().is_some_and(|pane| !pane.attached()))
     }
 
     fn review_draft(&self) -> DraftText {
-        let (attach, draft) = self
-            .parked_work()
-            .or_else(|| {
-                let pane = self.opencode_chat.as_ref()?;
-                Some((pane.attach(), pane.draft()))
-            })
-            .unwrap_or_default();
+        let (attach, draft) = self.opencode_chat.as_ref().map(|pane| (pane.attach(), pane.draft())).unwrap_or_default();
         let mut draft = draft.unwrap_or_default();
         let prompt = &mut draft.prompt;
         for message in attach.unsent {
@@ -639,20 +417,12 @@ impl crate::tabs::Tab {
     }
 
     fn review_answers(&self) -> Vec<String> {
-        self.parked_answers
-            .as_deref()
+        self.opencode_chat
+            .as_ref()
+            .and_then(|pane| pane.answers())
             .into_iter()
-            .chain(self.opencode_chat.as_ref().and_then(|pane| pane.answers()))
             .flat_map(crate::view::opencode::Asks::review_drafts)
             .collect()
-    }
-
-    fn park_answers(&mut self) {
-        if let Some(old) = self.opencode_chat.as_mut().and_then(|pane| pane.asks_mut())
-            && old.has_drafts()
-        {
-            self.parked_answers.get_or_insert_with(Default::default).inherit_drafts(old);
-        }
     }
 }
 
@@ -677,9 +447,8 @@ impl AppState {
             text.insert_str(0, "[Pictures unavailable]\n");
         }
         self.confirm_scroll = 0.0;
-        let title = if tab.is_native() { "Unfinished native agent work" } else { "Unfinished OpenCode work" };
         self.dialog = Some(Dialog::Confirm {
-            title: title.into(),
+            title: "Unfinished native agent work".into(),
             text,
             ok: "Copy".into(),
             then: Pending::ReviewOpenCode {
@@ -711,194 +480,9 @@ impl AppState {
             self.toast("Answers changed. Review them again before discarding.".into(), Instant::now());
             return;
         }
-        tab.parked_answers = None;
         if let Some(asks) = tab.opencode_chat.as_mut().and_then(|pane| pane.asks_mut()) {
             asks.discard_drafts();
         }
-    }
-
-    pub(crate) fn copy_work_to_new_chat(&mut self, id: u64, draft: DraftText) {
-        let Some(folder) = self.tabs.get(id).and_then(|tab| tab.opencode.clone()) else { return };
-        // A new draft only. Never transfer message IDs, replies or send intent.
-        if let Err(e) = self.open_opencode_chat_tab(Attach { folder, ..Default::default() }, Some(draft)) {
-            self.error("Could not open a new chat. Your original work is still available", e);
-        }
-    }
-
-    pub(crate) fn flip_opencode(&mut self, id: u64) {
-        let Some(tab) = self.tabs.get(id) else { return };
-        let Some(folder) = tab.opencode.clone() else { return };
-        if matches!(tab.opencode_lookup, Some(crate::resume_tabs::TerminalLookup::Chat)) {
-            if !self.source.is_demo() && !folder.is_dir() {
-                self.review_opencode_work(id);
-                return;
-            }
-            if tab.pending_opencode.is_none() {
-                // Native chat restored while its directory was unavailable.
-                let Some((attach, draft)) = tab.parked_work() else { return };
-                if let Some(sid) = attach.session.as_ref().or(attach.planned_session.as_ref())
-                    && let Some(owner) = self.tabs.list.iter().find(|t| t.owns_opencode_chat(sid))
-                {
-                    self.show_tab(owner.id);
-                    self.toast(
-                        "Session already open. Your saved work stays in the original tab.".into(),
-                        Instant::now(),
-                    );
-                    return;
-                }
-                let mut pane = self.new_chat_pane(attach, draft);
-                pane.focus(Instant::now(), self.window_focused && self.tabs.active == Some(id));
-                let tab = self.tabs.get_mut(id).unwrap();
-                tab.opencode_lookup = None;
-                tab.parked_chat = None;
-                tab.opencode_chat = Some(pane);
-                tab.term = Term::empty(self.grid);
-                self.autosave_soon(Instant::now());
-                return;
-            }
-        }
-        if let Some(pane) = &tab.opencode_chat {
-            if pane.switching_blocked() {
-                self.toast(
-                    "Send or Take Back unconfirmed. Check the message in chat before switching.".into(),
-                    Instant::now(),
-                );
-                return;
-            }
-            if tab.flipping.is_some() {
-                let tab = self.tabs.get_mut(id).unwrap();
-                if tab.flipping == Some(Transition::Attaching) {
-                    tab.park_answers();
-                    tab.parked_chat = tab.parked_work();
-                }
-                tab.opencode_chat = None;
-                tab.flipping = None;
-                if tab.pending_opencode.is_some() {
-                    self.resume_from_picker(id);
-                }
-                self.autosave_soon(Instant::now());
-            } else if pane.attach().session.is_some() {
-                self.ask_terminal(id, true);
-            } else {
-                self.replace_chat(id, None);
-            }
-            return;
-        }
-        let hint = if tab.opencode_lookup.is_some() {
-            self.pick_instead_of_lookup(id)
-        } else {
-            tab.opencode_companion.clone()
-        };
-        let mut pane = self.new_chat_pane(Attach { folder, ..Default::default() }, None);
-        pane.browse_sessions_when_ready(hint);
-        pane.focus(Instant::now(), self.window_focused && self.tabs.active == Some(id));
-        let tab = self.tabs.get_mut(id).unwrap();
-        tab.focused_term_mut().stop_pointer();
-        tab.opencode_chat = Some(pane);
-        tab.flipping = Some(Transition::Picking);
-        if tab.opencode_work().parked {
-            self.toast("Session missing? Choose Review unfinished work from the tab menu.".into(), Instant::now());
-        }
-    }
-
-    fn new_chat_pane(&mut self, mut attach: Attach, draft: Option<DraftText>) -> Box<dyn ChatPane> {
-        if attach.session.is_none() && attach.planned_session.is_none() {
-            attach.planned_session = Some(crate::opencode_chat::new_session_id());
-        }
-        let wake = self.opencode_chat_wake();
-        match &mut self.opencode_pane_factory {
-            Some(factory) => factory(attach, draft, wake),
-            None => make_pane(attach, draft, wake, self.source.is_demo()),
-        }
-    }
-
-    fn replace_chat(&mut self, id: u64, session: Option<String>) {
-        let Some(pane) = self.tabs.get(id).and_then(|t| t.opencode_chat.as_ref()) else { return };
-        let attach = pane.attach();
-        if attach.session != session || pane.switching_blocked() {
-            self.toast("Wait for the send or Take Back to finish, then switch again.".into(), Instant::now());
-            return;
-        }
-        let draft = pane.draft();
-        let session = session.filter(|_| !pane.session_missing());
-        let anchor = pane.anchor();
-        let start = session.clone().map_or(crate::opencode_tab::Start::Fresh, crate::opencode_tab::Start::Session);
-        match self.opencode_term(&attach.folder, &start) {
-            Ok(term) => {
-                let tab = self.tabs.get_mut(id).unwrap();
-                tab.term = term;
-                tab.chat_anchor = anchor;
-                // Park request identities, without carrying a running turn into the terminal.
-                tab.attention.restore_requests(tab.attention.request_marks());
-                tab.park_answers();
-                tab.opencode_chat = None;
-                tab.pending_opencode = None;
-                tab.opencode_companion = session;
-                tab.parked_chat = Some((attach, draft));
-                self.autosave_soon(Instant::now());
-            }
-            Err(e) => self.error("Could not open OpenCode in terminal", e),
-        }
-    }
-
-    fn choose_flip(&mut self, id: u64, mut attach: Attach) {
-        let tab = self.tabs.get(id).unwrap();
-        let old = tab.opencode_chat.as_ref().unwrap();
-        if old.switching_blocked() || (tab.flipping == Some(Transition::Picking) && old.draft().is_some()) {
-            self.toast("Finish or clear the message before choosing a session.".into(), Instant::now());
-            return;
-        }
-        let mut separate = false;
-        let saved = tab.parked_work();
-        let mut draft = None;
-        let same_session = saved.as_ref().is_some_and(|(a, _)| a.session == attach.session);
-        if let Some((saved, text)) = saved {
-            if saved.session == attach.session {
-                // Restore the work only. The previous planned ID may already
-                // exist on the server after a lost creation reply.
-                attach.unsent = saved.unsent;
-                draft = text;
-            } else {
-                separate = tab.opencode_work().any();
-            }
-        }
-        if let Some(sid) = attach.session.as_ref().or(attach.planned_session.as_ref())
-            && let Some(owner) = self.tabs.list.iter().find(|t| t.id != id && t.owns_opencode_chat(sid))
-        {
-            self.show_tab(owner.id);
-            self.toast("This session is already open. Your original tab is unchanged.".into(), Instant::now());
-            return;
-        }
-        if separate {
-            match self.open_opencode_chat_tab(attach, None) {
-                Ok(_) => self.toast(
-                    "Opened separately to keep your unfinished work in the original tab.".into(),
-                    Instant::now(),
-                ),
-                Err(e) => self.error("Could not open a separate chat", e),
-            }
-            return;
-        }
-        let tab = self.tabs.get_mut(id).unwrap();
-        if tab.flipping == Some(Transition::Attaching) {
-            tab.park_answers();
-        }
-        if !same_session {
-            tab.attention.restore_requests(Default::default());
-        }
-        let mut pane = self.new_chat_pane(attach, draft);
-        pane.focus(Instant::now(), self.window_focused && self.tabs.active == Some(id));
-        let tab = self.tabs.get_mut(id).unwrap();
-        tab.parked_chat = None;
-        if let Some(mut answers) = tab.parked_answers.take()
-            && let Some(new) = pane.asks_mut()
-        {
-            new.inherit_drafts(&mut answers);
-        }
-        tab.opencode_chat = Some(pane);
-        tab.flipping = Some(Transition::Attaching);
-        self.advance_chat(id, Instant::now());
-        self.autosave_soon(Instant::now());
     }
 
     fn advance_chat(&mut self, id: u64, now: Instant) {
@@ -908,26 +492,9 @@ impl AppState {
             self.checkpoint_opencode(id, now);
             return;
         }
-        if tab.flipping == Some(Transition::Picking) || !pane.attached() {
-            return;
+        if pane.attached() {
+            pane.restore_anchor(&mut tab.chat_anchor);
         }
-        pane.restore_anchor(&mut tab.chat_anchor);
-        if tab.flipping != Some(Transition::Attaching) {
-            return;
-        }
-        tab.flipping = None;
-        tab.pending_opencode = None;
-        tab.term = Term::empty(self.grid);
-        tab.program_title.clear();
-        tab.opencode_companion = None;
-        let panes = std::mem::take(&mut tab.panes);
-        for (pid, term) in panes.extra {
-            let folder = panes.folders.iter().find(|(p, _)| *p == pid).map(|(_, f)| f.clone());
-            let label = folder.as_ref().map_or_else(|| "Shell".into(), |f| claude_switch_core::launch::shell(f).label);
-            let shell = self.open_started(label, self.pal().muted, term, false);
-            self.tabs.get_mut(shell).unwrap().folder = folder;
-        }
-        self.autosave_soon(now);
     }
 
     pub(crate) fn opencode_chat_wake(&self) -> Wake {
@@ -944,188 +511,6 @@ impl AppState {
     /// True when the currently shown tab is an OpenCode chat tab.
     pub fn opencode_chat_active(&self) -> bool {
         self.tabs.shown().is_some_and(crate::tabs::Tab::is_opencode_chat)
-    }
-
-    /// Opens an OpenCode chat tab for `attach` (with optional restored `draft`) and shows it.
-    /// Uses an empty terminal (no subprocess); demo mode starts nothing.
-    pub fn open_opencode_chat_tab(&mut self, attach: Attach, draft: Option<DraftText>) -> Result<u64, String> {
-        self.open_native_chat(attach, draft, false)
-    }
-
-    pub(crate) fn open_native_chat(
-        &mut self,
-        mut attach: Attach,
-        mut draft: Option<DraftText>,
-        verified_choice: bool,
-    ) -> Result<u64, String> {
-        let mut moved = None;
-        // A planned id can already have appeared in the server's list while the first
-        // send is still being acknowledged. Treat it as the same tab, case sensitively.
-        if let Some(sid) = attach.session.as_ref().or(attach.planned_session.as_ref())
-            && let Some(tab) = self.tabs.list.iter().find(|t| t.owns_opencode_chat(sid))
-        {
-            let pane = tab.opencode_chat.as_ref().unwrap();
-            let old = pane.attach();
-            let different_folder = !crate::opencode_chat::session::listing::same_folder(&old.folder, &attach.folder);
-            let different_project = old.project.as_ref().zip(attach.project.as_ref()).is_some_and(|(a, b)| a != b);
-            if different_folder || different_project {
-                // Only a picker result verified against current server metadata can
-                // relocate a tab. Saved rows alone cannot establish a new location.
-                if !verified_choice {
-                    return Err("This session is already open in another project.".into());
-                }
-                if pane.unsaved_pictures() {
-                    return Err("Wait for pictures to load or remove failed pictures before moving this tab.".into());
-                }
-                if pane.awaiting_checkpoint() {
-                    return Err(
-                        "This tab is saving a message. Wait for the save to finish, then select the session again."
-                            .into(),
-                    );
-                }
-                moved = Some(tab.id);
-                draft = pane.draft();
-                attach.unsent = old.unsent;
-            } else {
-                if draft.is_some() || !attach.unsent.is_empty() {
-                    return Err("This session is already open. Close its tab before restoring saved work.".into());
-                }
-                let id = tab.id;
-                self.show_tab(id);
-                return Ok(id);
-            }
-        }
-        if !self.source.is_demo() && !attach.folder.is_dir() {
-            return Err(format!("{} is not an available folder.", attach.folder.display()));
-        }
-        let folder = attach.folder.clone();
-        let mut pane = self.new_chat_pane(attach, draft);
-        if self.window_focused {
-            pane.focus(Instant::now(), true);
-        }
-        if let Some(id) = moved {
-            // Same session and tab, fresh port. Reconcile unsent records exactly
-            // as on restart, without submitting the draft or resending anything.
-            let tab = self.tabs.get_mut(id).unwrap();
-            if let Some(old) = tab.opencode_chat.as_mut().and_then(|p| p.asks_mut())
-                && let Some(new) = pane.asks_mut()
-            {
-                new.inherit_drafts(old);
-            }
-            tab.label = crate::opencode_tab::label(&folder);
-            tab.folder = Some(folder.clone());
-            tab.opencode = Some(folder);
-            tab.opencode_chat = Some(pane);
-            let now = Instant::now();
-            self.show_tab(id);
-            self.autosave_soon(now);
-            self.toast("This session moved. Its tab and draft now use the selected project.".into(), now);
-            return Ok(id);
-        }
-        Ok(self.show_new_chat(folder, pane))
-    }
-
-    fn show_new_chat(&mut self, folder: PathBuf, pane: Box<dyn ChatPane>) -> u64 {
-        let label = crate::opencode_tab::label(&folder);
-        let color = self.pal().muted;
-        let before = self.tabs.active;
-        let new = NewTab { label, color, session: None, account: None };
-        let id = self.tabs.open(new, Term::empty(self.grid));
-        let tab = self.tabs.get_mut(id).unwrap();
-        tab.opencode = Some(folder.clone());
-        tab.folder = Some(folder);
-        tab.opencode_chat = Some(pane);
-        self.report_switch(before);
-        self.see_shown();
-        id
-    }
-
-    /// A live or saved terminal's launch ID is a hint until the user confirms it.
-    pub(crate) fn browse_project_chat(&mut self, folder: PathBuf, started_with: Option<String>) -> Result<u64, String> {
-        let id = self.open_opencode_chat_tab(Attach { folder, ..Attach::default() }, None)?;
-        if let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut()) {
-            pane.browse_sessions_when_ready(started_with);
-        }
-        Ok(id)
-    }
-
-    pub(crate) fn open_terminal_in_chat(&mut self, id: u64) {
-        let Some(tab) = self.tabs.get(id).filter(|t| !t.is_opencode_chat()) else { return };
-        let Some(folder) = tab.opencode.clone() else { return };
-        let started_with = tab.opencode_companion.clone();
-        if let Err(e) = self.browse_project_chat(folder, started_with) {
-            self.error("Could not open OpenCode chat", e);
-        }
-    }
-
-    /// "Open in terminal" for an OpenCode chat tab: off without a session, asks once before the
-    /// first launch because `opencode --session` can replace a running server of another version.
-    pub fn ask_open_opencode_terminal(&mut self, id: u64) {
-        self.ask_terminal(id, false);
-    }
-    fn ask_terminal(&mut self, id: u64, replace: bool) {
-        let Some((session, folder)) = self.tabs.get(id).and_then(|tab| {
-            let pane = tab.opencode_chat.as_ref()?;
-            let attach = pane.attach();
-            let session = attach.session.filter(|s| valid_id(s))?;
-            Some((session, attach.folder))
-        }) else {
-            return;
-        };
-        if !self.opencode_terminal_warned {
-            self.warn_opencode_launch(id, Pending::OpenOpencodeTerminal { tab: id, session, folder, replace });
-            return;
-        }
-        if replace {
-            self.replace_chat(id, Some(session));
-        } else {
-            self.open_opencode_terminal_now(id, &session, &folder);
-        }
-    }
-
-    pub(crate) fn warn_opencode_launch(&mut self, id: u64, then: Pending) {
-        self.show_tab(id);
-        self.confirm_scroll = 0.0;
-        self.dialog = Some(Dialog::Confirm {
-            title: "Open in terminal?".into(),
-            text: TERMINAL_WARNING.into(),
-            ok: "Open".into(),
-            then,
-        });
-    }
-
-    /// Called when the user confirms the one-time server-restart warning.
-    pub(crate) fn confirm_open_opencode_terminal(&mut self, tab: u64, session: String, folder: PathBuf, replace: bool) {
-        self.opencode_terminal_warned = true;
-        if replace {
-            self.replace_chat(tab, Some(session));
-        } else {
-            self.open_opencode_terminal_now(tab, &session, &folder);
-        }
-    }
-
-    /// Opens a companion `opencode --session <id> <folder>` terminal tab beside `chat_tab`.
-    pub(crate) fn open_opencode_terminal_now(&mut self, chat_tab: u64, session: &str, folder: &Path) {
-        if !valid_id(session) {
-            self.error("Could not open OpenCode in terminal", "The session id is not valid.".into());
-            return;
-        }
-        let missing = self
-            .tabs
-            .get(chat_tab)
-            .and_then(|tab| tab.opencode_chat.as_ref())
-            .is_some_and(|pane| pane.session_missing());
-        let start = if missing {
-            crate::opencode_tab::Start::Fresh
-        } else {
-            crate::opencode_tab::Start::Session(session.to_owned())
-        };
-        match self.open_opencode_tab(folder, start) {
-            Ok(new_id) => {
-                self.tabs.place_after(new_id, chat_tab);
-            }
-            Err(e) => self.error("Could not open OpenCode in terminal", e),
-        }
     }
 
     pub fn draw_opencode_chat(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, area: Rect, pal: &Palette) {
@@ -1393,7 +778,7 @@ impl AppState {
                 save |= tab.attention.chat_status(status, attended);
                 strip_changed |= marked != tab.attention.marked;
             }
-            advance.push((tab.id, d.save && tab.flipping == Some(Transition::Picking)));
+            advance.push(tab.id);
             if d.changed && active == Some(tab.id) {
                 shown_changed = true;
             }
@@ -1404,10 +789,7 @@ impl AppState {
                 pending_actions.push((tab.id, d.actions));
             }
         }
-        for (id, saved_while_picking) in advance {
-            if saved_while_picking {
-                self.start_draft_from_picker(id, now, false);
-            }
+        for id in advance {
             self.advance_chat(id, now);
         }
         for (tab_id, actions) in pending_actions {
@@ -1423,40 +805,7 @@ impl AppState {
         (shown_changed, strip_changed)
     }
 
-    fn start_draft_from_picker(&mut self, mut tab_id: u64, now: Instant, checkpoint: bool) -> u64 {
-        // Dismissing the picker and writing in its empty box starts a new chat.
-        // Keep any earlier work in its own tab before the first checkpoint.
-        if let Some(tab) = self.tabs.get(tab_id)
-            && tab.flipping == Some(Transition::Picking)
-            && (checkpoint || tab.opencode_chat.as_ref().is_some_and(|p| p.draft().is_some()))
-        {
-            if tab.opencode_work().parked {
-                // Move the edited pane itself, including any staged send. Neither
-                // preserving it nor retaining the old work needs folder access.
-                let tab = self.tabs.get_mut(tab_id).unwrap();
-                let mut pane = tab.opencode_chat.take().unwrap();
-                pane.session_chosen();
-                let folder = pane.attach().folder;
-                tab.flipping = None;
-                if tab.pending_opencode.is_some() {
-                    self.park_lookup_after_picker(tab_id);
-                }
-                tab_id = self.show_new_chat(folder, pane);
-                self.toast("Started a separate chat. Your earlier work stays in the original tab.".into(), now);
-            } else {
-                let tab = self.tabs.get_mut(tab_id).unwrap();
-                tab.parked_chat = None;
-                tab.flipping = Some(Transition::Attaching);
-                self.advance_chat(tab_id, now);
-            }
-        }
-        tab_id
-    }
-
-    pub(crate) fn finish_opencode_input(&mut self, mut tab_id: u64, now: Instant, out: InputOutcome) {
-        if out.save || out.checkpoint_send {
-            tab_id = self.start_draft_from_picker(tab_id, now, out.checkpoint_send);
-        }
+    pub(crate) fn finish_opencode_input(&mut self, tab_id: u64, now: Instant, out: InputOutcome) {
         if out.checkpoint_send {
             // Persist the staged Send / TakeBack record to disk BEFORE dispatching it over the
             // port. If another save is already in progress, this queues dispatch behind that
@@ -1491,29 +840,7 @@ impl AppState {
         for action in actions {
             match action {
                 HostAction::Checkpoint => self.checkpoint_input(now),
-                HostAction::OpenSession(target) if self.tabs.get(tab_id).is_some_and(|t| t.is_native()) => {
-                    self.open_from_native_picker(tab_id, target);
-                }
-                HostAction::OpenSession(target) => {
-                    let (session, project) = target.map_or((None, None), |t| (Some(t.id), t.project));
-                    let Some(folder) = self.tabs.get(tab_id).and_then(|t| t.opencode.clone()) else { continue };
-                    if self.tabs.get(tab_id).is_some_and(|t| t.flipping.is_some()) {
-                        self.choose_flip(tab_id, Attach { folder, session, project, ..Default::default() });
-                        continue;
-                    }
-                    if let Err(e) =
-                        self.open_native_chat(Attach { folder, session, project, ..Default::default() }, None, true)
-                    {
-                        self.error("Could not open OpenCode chat", e);
-                    } else if let Some(source) = self.tabs.get_mut(tab_id) {
-                        if let Some(pane) = &mut source.opencode_chat {
-                            pane.session_chosen();
-                        }
-                        if source.pending_opencode.take().is_some() {
-                            self.autosave_soon(now);
-                        }
-                    }
-                }
+                HostAction::OpenSession(target) => self.open_from_native_picker(tab_id, target),
                 HostAction::NativeAction(item) if item == crate::native_chat::CANCEL_SWITCH => {
                     self.cancel_native_switch(tab_id);
                 }
@@ -1539,11 +866,10 @@ impl AppState {
                 }
                 HostAction::ChoosePictures => {
                     if self.tabs.active == Some(tab_id) {
-                        let cwd = self.tabs.get(tab_id).and_then(|t| t.opencode.as_deref());
-                        self.attach_picker(cwd, true);
+                        self.attach_picker(None, true);
                     }
                 }
-                HostAction::OpenTerminal => self.ask_open_opencode_terminal(tab_id),
+                HostAction::OpenTerminal => {}
                 HostAction::DiffComment(comment) => {
                     self.dialog = Some(crate::dialogs::name_dialog(
                         "Comment on diff lines",
@@ -1610,6 +936,9 @@ impl AppState {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) mod stub;
 
 #[cfg(test)]
 mod tests;

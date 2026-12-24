@@ -29,11 +29,6 @@ const GOAL_END: u32 = GOAL + 8;
 const COPY_PROTOCOL: u32 = 100_020;
 /// Per-tab automatic handover point override (`tab_handover_point_menu`).
 pub(crate) const HANDOVER_POINT: u32 = 100_021;
-/// Open an OpenCode chat tab's session in a companion terminal tab (`opencode --session`).
-const OPEN_IN_TERMINAL: u32 = 100_022;
-const OPEN_IN_CHAT: u32 = 100_023;
-const RETRY_OPENCODE: u32 = 100_024;
-const FLIP_OPENCODE: u32 = 100_025;
 pub(crate) const REVIEW_OPENCODE: u32 = 100_026;
 /// Non-selectable heading row in the per-tab handover menu.
 const HANDOVER_MENU_HEADING: u32 = u32::MAX;
@@ -158,23 +153,6 @@ impl AppState {
             self.menu = Some((MenuKind::Tab(id), Menu::new(items, 0.0, 0.0, false).around(anchor)));
             return;
         }
-        if tab.is_opencode_chat() {
-            let folder = self.tab_folder(id).is_some();
-            let has_session = tab.opencode_chat_session().is_some();
-            let mut items = vec![
-                Item::new(FLIP_OPENCODE, tab.flip_label()),
-                Item::new(OPEN_IN_TERMINAL, "Open in terminal").enabled(has_session),
-                Item::new(OPEN_FOLDER, "Open working folder").enabled(folder),
-                Item::new(RENAME, "Rename tab…").sep(),
-                Item::new(CLOSE, "Close").text_hint("session stays running"),
-                Item::new(CLOSE_OTHERS, "Close others").enabled(self.tabs.list.len() > 1),
-            ];
-            if tab.can_review_work() {
-                items.insert(0, Item::new(REVIEW_OPENCODE, "Review unfinished work…"));
-            }
-            self.menu = Some((MenuKind::Tab(id), Menu::new(items, 0.0, 0.0, false).around(anchor)));
-            return;
-        }
         let can_copy = tab.resume_id.as_ref().is_some_and(|id| self.by_id.contains_key(id));
         let mut items: Vec<_> = self
             .config
@@ -186,21 +164,7 @@ impl AppState {
             })
             .collect();
         let folder = self.tab_folder(id).is_some();
-        if let Some(label) = tab.opencode_chat_action() {
-            items.insert(0, Item::new(OPEN_IN_CHAT, label));
-            items.insert(0, Item::new(FLIP_OPENCODE, tab.flip_label()));
-        }
-        if matches!(tab.opencode_lookup, Some(crate::resume_tabs::TerminalLookup::Chat)) {
-            items.insert(0, Item::new(RETRY_OPENCODE, "Retry opening chat"));
-        } else if matches!(tab.opencode_lookup, Some(crate::resume_tabs::TerminalLookup::Confirm)) {
-            items.insert(0, Item::new(RETRY_OPENCODE, "Reopen session in OpenCode"));
-        } else if matches!(tab.opencode_lookup, Some(crate::resume_tabs::TerminalLookup::Retry)) {
-            items.insert(0, Item::new(RETRY_OPENCODE, "Retry session lookup"));
-        }
-        if tab.can_review_work() {
-            items.insert(0, Item::new(REVIEW_OPENCODE, "Review unfinished work…"));
-        }
-        // A goal is a Claude session's: a shell or OpenCode tab has no such entries.
+        // A goal is a Claude session's: a shell tab has no such entries.
         let mut goal = if tab.pane.is_some() { self.goal_tab_items(id, GOAL) } else { Vec::new() };
         if let Some(first) = goal.first_mut() {
             first.separator_before = true;
@@ -276,10 +240,6 @@ impl AppState {
                 self.dialog = Some(dialogs::name_dialog("Rename tab", title, NameFor::Tab(id)));
             }
             REVIEW_OPENCODE => self.review_opencode_work(id),
-            FLIP_OPENCODE => self.flip_opencode(id),
-            RETRY_OPENCODE => self.retry_opencode_lookup(id),
-            OPEN_IN_CHAT => self.open_terminal_in_chat(id),
-            OPEN_IN_TERMINAL => self.ask_open_opencode_terminal(id),
             CLOSE => self.ask_close_tab(id),
             FIND => {
                 self.show_tab(id);
@@ -316,22 +276,14 @@ impl AppState {
                 let running = self.tabs.list.iter().any(|tab| tab.id != id && tab.any_running());
                 let (native_live, native_active_tabs) =
                     self.native_work_total(self.tabs.list.iter().filter(|t| t.id != id));
-                let work = crate::tabs::OpenCodeWork::total(
-                    self.tabs.list.iter().filter(|t| t.id != id && t.native.is_none()),
-                );
-                let native_work = crate::tabs::OpenCodeWork::total(
-                    self.tabs.list.iter().filter(|t| t.id != id && t.native.is_some()),
-                );
-                if running || native_live.any() || work.any() || native_work.any() {
+                let native_work = crate::tabs::OpenCodeWork::total(self.tabs.list.iter().filter(|t| t.id != id));
+                if running || native_live.any() || native_work.any() {
                     let mut parts = Vec::new();
                     if running {
                         parts.push("Their running programs will end.".to_owned());
                     }
                     if native_live.any() {
                         parts.push(native_live.close_others_warning(native_active_tabs));
-                    }
-                    if work.any() {
-                        parts.push(work.close_warning());
                     }
                     if native_work.any() {
                         parts.push(native_work.native_close_warning());

@@ -484,19 +484,10 @@ fn tab_working_inner(
             )
         });
     }
-    let work = tab.opencode_work();
-    if work.any() {
-        let hint = if work.answers {
-            " Use Review unfinished work in the tab menu to check answers or rejection reasons before restarting."
-        } else {
-            ""
-        };
-        return Some(format!("Tab \"{}\" has unfinished OpenCode work.{hint}", tab.title()));
-    }
     if !tab.any_running() {
         return None;
     }
-    let claude = tab.pane.is_some() && tab.panes.extra.is_empty() && tab.opencode.is_none();
+    let claude = tab.pane.is_some() && tab.panes.extra.is_empty();
     if claude {
         // Without a verified transcript the sleep test cannot read the session ("the transcript
         // is not read" would hold for ever; review 3). Such a tab holds only for what it can
@@ -587,11 +578,8 @@ impl AppState {
     /// program runs (release review of 0.1.17, 5).
     fn restart_busy(&self) -> Option<String> {
         let now = std::time::Instant::now();
-        if let Some(why) = self
-            .tabs
-            .list
-            .iter()
-            .find_map(|t| tab_working_inner(t, t.native.is_some().then(|| self.native_work(t)), now))
+        if let Some(why) =
+            self.tabs.list.iter().find_map(|t| tab_working_inner(t, t.is_native().then(|| self.native_work(t)), now))
         {
             return Some(why);
         }
@@ -615,8 +603,6 @@ impl AppState {
             "A branch is still being made."
         } else if !self.codex_openings.is_empty() {
             "A Codex tab is still starting."
-        } else if self.opencode.job_pending() {
-            "OpenCode is still being checked."
         } else if self.native_page.saves_key() {
             "An API key is still being saved."
         } else if self.mcp_servers.changing() {

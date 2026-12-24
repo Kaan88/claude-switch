@@ -1,9 +1,8 @@
-//! OpenCode chat side panel. Context, optional Magic Context and MCP sit above
+//! OpenCode chat side panel. Context and MCP sit above
 //! the Tasks, Agents, Shells and Files tabs. Details and cards scroll independently
 //! around the fixed tabs, sharing a scrollbar only in exceptionally short panels.
 
 mod diff_view;
-mod magic_popup;
 mod order;
 #[cfg(test)]
 mod shots;
@@ -15,17 +14,15 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use mdshared_ui::cursor::Cursor;
-use mdshared_ui::gfx::{Face, Painter, Rect, Rgb, mix, rgb};
+use mdshared_ui::gfx::{Face, Painter, Rect, Rgb, mix};
 use mdshared_ui::glyph;
 use mdshared_ui::host::Button;
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::theme::Palette;
 
-use crate::opencode_chat::magic_context::SidebarSnapshot;
 use crate::opencode_chat::panels::ChildState;
 use crate::opencode_chat::panels::{
-    ContextUsage, DiffLoadState, FileDiffStatus, MagicContextSidebarState, McpLoadState, McpStatus, PanelSnapshot,
-    TodoStatus, WorkerRun,
+    ContextUsage, DiffLoadState, FileDiffStatus, McpLoadState, McpStatus, PanelSnapshot, TodoStatus, WorkerRun,
 };
 use crate::opencode_chat::types::Command;
 use crate::view::look;
@@ -38,7 +35,6 @@ use crate::view::{
 };
 
 use self::diff_view::DiffOverlay;
-use self::magic_popup::{MagicContextPopup, PopupAction};
 
 const HEADER_H: f32 = 34.0;
 const SECTION_H: f32 = 30.0;
@@ -48,30 +44,9 @@ const CHIP_H: f32 = 24.0;
 const CHILD_H: f32 = agent_card::HEAD + agent_card::BOTTOM + 60.;
 const DIVIDER_H: f32 = 11.;
 
-/// Exact category palette shared with Magic Context's TUI sidebar and status dialog
-/// (`src/tui/slots/sidebar-content.tsx` & `src/shared/status-view.ts`).
-pub(super) const MC_COLOR_SYSTEM: Rgb = rgb(0xc084fc);
-pub(super) const MC_COLOR_DOCS: Rgb = rgb(0x22d3ee);
-pub(super) const MC_COLOR_COMPARTMENTS: Rgb = rgb(0x60a5fa);
-pub(super) const MC_COLOR_FACTS: Rgb = rgb(0xfbbf24);
-pub(super) const MC_COLOR_MEMORIES: Rgb = rgb(0x34d399);
-pub(super) const MC_COLOR_PROFILE: Rgb = rgb(0xa3e635);
-pub(super) const MC_COLOR_CONVERSATION: Rgb = rgb(0xf87171);
-pub(super) const MC_COLOR_TOOL_CALLS: Rgb = rgb(0xfb923c);
-pub(super) const MC_COLOR_TOOL_DEFS: Rgb = rgb(0xf472b6);
-
-#[derive(Clone, Copy)]
-pub(super) struct CategorySegment {
-    pub label: &'static str,
-    pub tokens: u64,
-    pub color: Rgb,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Section {
     Context,
-    MagicContext,
-
     Mcp,
 }
 
@@ -96,10 +71,6 @@ enum PanelHit {
     Worker(String),
     Todo(usize),
     File(usize),
-    RefreshDiff,
-    RefreshMcp,
-    MagicDetails,
-    MagicRefresh,
     DetailsScroll,
     CardsScroll,
 }
@@ -178,7 +149,6 @@ pub(super) struct SidePanel {
     hover: Option<PanelHit>,
     pressed: Option<PanelHit>,
     diff_overlay: DiffOverlay,
-    magic_popup: MagicContextPopup,
 }
 
 fn status(s: ChildState, finished: &'static str, native: bool) -> agent_status::Status {
@@ -308,7 +278,7 @@ impl SidePanel {
     }
 
     pub fn overlay_open(&self) -> bool {
-        self.diff_overlay.is_open() || self.magic_popup.open
+        self.diff_overlay.is_open()
     }
 
     #[cfg(test)]
@@ -324,11 +294,6 @@ impl SidePanel {
     #[cfg(test)]
     pub fn open_diff(&mut self, index: usize) {
         self.diff_overlay.open(index);
-    }
-
-    #[cfg(test)]
-    pub fn open_magic_popup(&mut self) {
-        self.magic_popup.open();
     }
 
     #[cfg(test)]
@@ -354,28 +319,17 @@ impl SidePanel {
         self.hits.iter().rev().find_map(|(r, h)| (*h == PanelHit::File(index)).then_some(*r))
     }
 
-    #[cfg(test)]
-    pub fn magic_details_rect(&self) -> Option<Rect> {
-        self.hits.iter().rev().find_map(|(r, h)| (*h == PanelHit::MagicDetails).then_some(*r))
-    }
-
     pub fn scroll_tick(&mut self, now: Instant) -> bool {
         let rail = self.details.visibility.expire(now) | self.cards.visibility.expire(now);
         let diff = self.diff_overlay.visibility.expire(now);
-        let popup = self.magic_popup.visibility.expire(now);
-        rail || diff || popup
+        rail || diff
     }
 
     pub fn deadline(&self) -> Option<Instant> {
-        [
-            self.details.visibility.deadline(),
-            self.cards.visibility.deadline(),
-            self.diff_overlay.deadline(),
-            self.magic_popup.deadline(),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
+        [self.details.visibility.deadline(), self.cards.visibility.deadline(), self.diff_overlay.deadline()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     pub fn cancel(&mut self) -> bool {
@@ -383,7 +337,6 @@ impl SidePanel {
         changed |= self.details.grab.take().is_some();
         changed |= self.cards.grab.take().is_some();
         changed |= self.diff_overlay.cancel();
-        changed |= self.magic_popup.cancel();
         changed
     }
 
@@ -400,9 +353,6 @@ impl SidePanel {
     pub fn cursor(&self, x: f32, y: f32) -> Option<Cursor> {
         if self.diff_overlay.is_open() {
             return Some(self.diff_overlay.cursor(x, y));
-        }
-        if self.magic_popup.open {
-            return Some(self.magic_popup.cursor(x, y));
         }
         if let Some(h) = self.hit(x, y) {
             return Some(if matches!(h, PanelHit::DetailsScroll | PanelHit::CardsScroll) {
@@ -425,9 +375,6 @@ impl SidePanel {
         if self.diff_overlay.is_open() {
             return if self.diff_overlay.pointer_move(x, y) { PanelEvent::Redraw } else { PanelEvent::None };
         }
-        if self.magic_popup.open {
-            return if self.magic_popup.pointer_move(x, y) { PanelEvent::Redraw } else { PanelEvent::None };
-        }
         for region in [&mut self.details, &mut self.cards] {
             if let (Some(bar), Some(grab)) = (region.bar, region.grab) {
                 return region.scroll_to(bar.drag(y, grab));
@@ -445,13 +392,6 @@ impl SidePanel {
         if self.diff_overlay.is_open() {
             let _ = self.diff_overlay.pointer_press(x, y, button, mods);
             return Some(PanelEvent::Redraw);
-        }
-        if self.magic_popup.open {
-            return Some(match self.magic_popup.pointer_press(x, y, button) {
-                PopupAction::Refresh => PanelEvent::Command(Command::OpenMagicContextDetail),
-                PopupAction::Redraw => PanelEvent::Redraw,
-                PopupAction::None => PanelEvent::None,
-            });
         }
         if !self.contains_point(x, y) {
             return None;
@@ -488,13 +428,6 @@ impl SidePanel {
                     .pointer_release(x, y, button, count)
                     .map_or(PanelEvent::Redraw, PanelEvent::DiffComment),
             );
-        }
-        if self.magic_popup.open {
-            return Some(match self.magic_popup.pointer_release(x, y, button) {
-                PopupAction::Refresh => PanelEvent::Command(Command::OpenMagicContextDetail),
-                PopupAction::Redraw => PanelEvent::Redraw,
-                PopupAction::None => PanelEvent::None,
-            });
         }
         if button != Button::Left {
             return None;
@@ -547,13 +480,6 @@ impl SidePanel {
                 self.diff_overlay.open(idx);
                 Some(PanelEvent::Redraw)
             }
-            PanelHit::RefreshDiff => Some(PanelEvent::Command(Command::RefreshDiff)),
-            PanelHit::RefreshMcp => Some(PanelEvent::Command(Command::RefreshMcp)),
-            PanelHit::MagicDetails => {
-                self.magic_popup.open();
-                Some(PanelEvent::Command(Command::OpenMagicContextDetail))
-            }
-            PanelHit::MagicRefresh => Some(PanelEvent::Command(Command::RefreshMagicContext)),
             PanelHit::DetailsScroll | PanelHit::CardsScroll => Some(PanelEvent::Redraw),
         }
     }
@@ -561,9 +487,6 @@ impl SidePanel {
     pub fn wheel(&mut self, x: f32, y: f32, dy: f32) -> Option<PanelEvent> {
         if self.diff_overlay.is_open() {
             return Some(if self.diff_overlay.wheel(dy) { PanelEvent::Redraw } else { PanelEvent::None });
-        }
-        if self.magic_popup.open {
-            return Some(if self.magic_popup.wheel(dy) { PanelEvent::Redraw } else { PanelEvent::None });
         }
         if self.rail_rect.w > 0.0 && self.rail_rect.contains(x, y) {
             for region in [&mut self.details, &mut self.cards] {
@@ -583,13 +506,6 @@ impl SidePanel {
                 _ => 0,
             };
             return Some(self.diff_overlay.key(name, mods, count).map_or(PanelEvent::Redraw, PanelEvent::DiffComment));
-        }
-        if self.magic_popup.open {
-            return Some(match self.magic_popup.key(name, mods) {
-                PopupAction::Refresh => PanelEvent::Command(Command::OpenMagicContextDetail),
-                PopupAction::Redraw => PanelEvent::Redraw,
-                PopupAction::None => PanelEvent::None,
-            });
         }
         None
     }
@@ -679,7 +595,6 @@ impl SidePanel {
         let files = match &panels.diff {
             DiffLoadState::Ready(files) => count(0, files.len()),
             DiffLoadState::Idle => count(0, 0),
-            _ => None,
         };
         let tabs = [
             (Side::Tasks, Segment::new(p, "Tasks", count(0, panels.todos.len()))),
@@ -703,7 +618,7 @@ impl SidePanel {
             return;
         }
         let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
-        let details = self.build_details(p, panels, width, now_ms);
+        let details = self.build_details(p, panels, width);
         let ordered = self.ordered_cards(panels, now_ms);
         let other;
         let cards = if let Some(rows) = &ordered {
@@ -881,32 +796,6 @@ impl SidePanel {
                     p.icon(glyph::WARN, 11.0, r.x + 12.0, r.y + 9.0, color);
                     p.paragraph(Face::Ui, 11.0, r.x + 22.0, r.y + 2.0, (r.w - 28.0).max(20.0), text, color);
                 }
-                RailRow::MagicBar(segments) => {
-                    draw_stacked_bar(p, pal, Rect::new(r.x + 6.0, r.y + 2.0, (r.w - 12.0).max(0.0), 8.0), segments);
-                }
-                RailRow::MagicCategory { color, label, value } => {
-                    p.rbox(Rect::new(r.x + 6.0, r.cy() - 4.0, 8.0, 8.0), 4.0, *color);
-                    let vw = p.text_right(Face::Ui, 11.0, r.right() - 6.0, r.cy(), value, pal.muted);
-                    p.text(Face::Ui, 11.5, r.x + 20.0, r.cy(), label, pal.text, (r.w - vw - 28.0).max(0.0));
-                }
-                RailRow::MagicActions => {
-                    let det_label = "Status details";
-                    let det_w = (p.measure(Face::Semibold, 11.0, det_label) + 16.0).ceil();
-                    let ref_label = "Refresh";
-                    let ref_w = (p.measure(Face::Semibold, 11.0, ref_label) + 14.0).ceil();
-                    let det_r = Rect::new(r.x + 6.0, r.y + 2.0, det_w.min((r.w - 12.0).max(0.0)), 22.0);
-                    let det_hot = add_hit(det_r, PanelHit::MagicDetails);
-                    p.frame(det_r, 5.0, if det_hot { pal.hover } else { pal.bar }, look::edge(pal));
-                    p.text_center(Face::Semibold, 11.0, det_r, det_label, pal.text);
-
-                    let rx = det_r.right() + 6.0;
-                    if rx + ref_w <= r.right() - 4.0 {
-                        let ref_r = Rect::new(rx, r.y + 2.0, ref_w, 22.0);
-                        let ref_hot = add_hit(ref_r, PanelHit::MagicRefresh);
-                        p.frame(ref_r, 5.0, if ref_hot { pal.hover } else { pal.bar }, look::edge(pal));
-                        p.text_center(Face::Semibold, 11.0, ref_r, ref_label, pal.muted);
-                    }
-                }
                 RailRow::Child(i) => {
                     let c = &panels.children[*i];
                     let hot = add_hit(r, PanelHit::Child(c.id.clone())) || panels.viewing.as_ref() == Some(&c.id);
@@ -1064,18 +953,11 @@ impl SidePanel {
                     let sw = p.text_right(Face::Ui, 11.0, r.right() - 6.0, r.cy(), status_label, pal.muted);
                     p.text(Face::Ui, 12.0, r.x + 22.0, r.cy(), name, pal.text, (r.w - sw - 30.0).max(0.0));
                 }
-                RailRow::RetryButton { label, hit } => {
-                    let bw = (p.measure(Face::Semibold, 11.0, label) + 16.0).ceil();
-                    let br = Rect::new(r.x + 6.0, r.y + 2.0, bw.min((r.w - 12.0).max(0.0)), 22.0);
-                    let hot = add_hit(br, hit.clone());
-                    p.frame(br, 5.0, if hot { pal.hover } else { pal.bar }, look::edge(pal));
-                    p.text_center(Face::Semibold, 11.0, br, label, pal.text);
-                }
             }
         }
         p.restore(body_clip);
     }
-    /// Draws any open modal overlay (Diff View or Magic Context Status Popup) over the whole pane.
+    /// Draws any open modal overlay (Diff View) over the whole pane.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_overlays(
         &mut self,
@@ -1093,9 +975,6 @@ impl SidePanel {
                 _ => &[],
             };
             self.diff_overlay.draw(p, pal, area, files, diff_colours, now, motion);
-        }
-        if self.magic_popup.open {
-            self.magic_popup.draw(p, pal, area, &panels.magic_detail, now, motion);
         }
     }
 
@@ -1176,7 +1055,6 @@ impl SidePanel {
     fn build_cards(&self, p: &mut Painter, panels: &PanelSnapshot, width: f32) -> RailRows {
         let mut out = RailRows::default();
         let text_w = (width - 12.0).max(40.0);
-        let warn_w = (width - 28.0).max(40.0);
         let side = self.selected(panels);
         if side == Side::Tasks && !panels.todos.is_empty() {
             let done = panels.todos.iter().filter(|t| t.status == TodoStatus::Completed).count();
@@ -1201,14 +1079,6 @@ impl SidePanel {
             match &panels.diff {
                 DiffLoadState::Idle => {
                     out.push(20.0, RailRow::MutedNote("No changes yet.".to_owned()));
-                }
-                DiffLoadState::Loading => {
-                    out.push(20.0, RailRow::MutedNote("Loading turn diff…".to_owned()));
-                }
-                DiffLoadState::Error(why) => {
-                    let h = p.paragraph_height(Face::Ui, 11.0, warn_w, why) + 6.0;
-                    out.push(h, RailRow::WarningLine { text: why.clone(), danger: false });
-                    out.push(26.0, RailRow::RetryButton { label: "Retry", hit: PanelHit::RefreshDiff });
                 }
                 DiffLoadState::Ready(files) if files.is_empty() => {
                     out.push(20.0, RailRow::MutedNote("No file changes in latest turn.".to_owned()));
@@ -1246,7 +1116,7 @@ impl SidePanel {
         }
         out
     }
-    fn build_details(&self, p: &mut Painter, panels: &PanelSnapshot, width: f32, now_ms: i64) -> RailRows {
+    fn build_details(&self, p: &mut Painter, panels: &PanelSnapshot, width: f32) -> RailRows {
         let mut out = RailRows::default();
         let text_w = (width - 12.0).max(40.0);
         let warn_w = (width - 28.0).max(40.0);
@@ -1356,204 +1226,9 @@ impl SidePanel {
             }
         }
 
-        // 2. Magic Context section (hidden completely when plugin not present)
-        match &panels.magic_sidebar {
-            MagicContextSidebarState::Hidden => {}
-            MagicContextSidebarState::Unavailable(reason) => {
-                if push_section(&mut out, Section::MagicContext, "Magic Context", "Unavailable".to_owned()) {
-                    let msg = reason.summary();
-                    let h = p.paragraph_height(Face::Ui, 11.0, warn_w, &msg) + 8.0;
-                    out.push(h, RailRow::WarningLine { text: msg, danger: false });
-                    out.push(28.0, RailRow::MagicActions);
-                }
-            }
-            MagicContextSidebarState::Ready(snap) => {
-                let compaction_off = snap.compaction_enabled == Some(false);
-                let note = if compaction_off {
-                    if snap.context_limit > 0 {
-                        let pct = ((snap.input_tokens as f64 / snap.context_limit as f64) * 1000.0).round() as u32;
-                        format_tenths_pct(pct)
-                    } else {
-                        "native".to_owned()
-                    }
-                } else {
-                    format_tenths_pct(snap.usage_pct_tenths)
-                };
-                if push_section(&mut out, Section::MagicContext, "Magic Context", note) {
-                    if let Some(err) = &snap.last_transform_error {
-                        let h = p.paragraph_height(Face::Ui, 11.0, warn_w, err) + 6.0;
-                        out.push(h, RailRow::WarningLine { text: err.clone(), danger: true });
-                    }
-                    if let Some(warn) = &snap.project_binding_warning {
-                        let h = p.paragraph_height(Face::Ui, 11.0, warn_w, warn) + 6.0;
-                        out.push(h, RailRow::WarningLine { text: warn.clone(), danger: false });
-                    }
-                    if snap.fork_history_gap {
-                        let msg = "Fork history gap — rebuild needed".to_owned();
-                        let h = p.paragraph_height(Face::Ui, 11.0, warn_w, &msg) + 6.0;
-                        out.push(h, RailRow::WarningLine { text: msg, danger: false });
-                    }
-                    if snap.input_tokens > 0 {
-                        let left = if compaction_off {
-                            "Native compaction".to_owned()
-                        } else {
-                            format!(
-                                "{} / {}{}",
-                                format_tenths_pct(snap.usage_pct_tenths),
-                                format_tenths_pct(snap.execute_threshold_tenths),
-                                if snap.execute_threshold_clamped { "*" } else { "" }
-                            )
-                        };
-                        let right = format!(
-                            "{} / {}",
-                            format_compact_tokens(snap.input_tokens),
-                            if snap.context_limit > 0 { format_compact_tokens(snap.context_limit) } else { "?".into() }
-                        );
-                        let tone = if compaction_off {
-                            StatTone::Accent
-                        } else if snap.usage_pct_tenths >= 800 {
-                            StatTone::Danger
-                        } else if snap.usage_pct_tenths >= 650 {
-                            StatTone::Warn
-                        } else {
-                            StatTone::Accent
-                        };
-                        out.push(20.0, RailRow::Stat { label: Cow::Owned(left), value: right, tone });
-                    }
-                    let segments = magic_segments(snap);
-                    if !segments.is_empty() {
-                        out.push(14.0, RailRow::MagicBar(segments.clone()));
-                        let total = snap.input_tokens.max(1) as f64;
-                        for seg in &segments {
-                            let pct = ((seg.tokens as f64 / total) * 100.0).round() as u32;
-                            out.push(
-                                19.0,
-                                RailRow::MagicCategory {
-                                    color: seg.color,
-                                    label: seg.label,
-                                    value: format!("{} ({pct}%)", format_compact_tokens(seg.tokens)),
-                                },
-                            );
-                        }
-                    }
-                    if let Some(h) = &snap.tail_hygiene {
-                        let sev = h.severity_bps as f64 / 100.0;
-                        let val = format!(
-                            "{sev:.1}% · {}/{}",
-                            format_compact_tokens(h.u_tokens),
-                            format_compact_tokens(h.t_tokens)
-                        );
-                        out.push(
-                            ROW_H,
-                            RailRow::Stat {
-                                label: Cow::Borrowed("Hygiene"),
-                                value: val,
-                                tone: if h.evaluable { StatTone::Normal } else { StatTone::Warn },
-                            },
-                        );
-                    }
-                    if !compaction_off {
-                        out.push(
-                            ROW_H,
-                            RailRow::Stat {
-                                label: Cow::Borrowed("Historian"),
-                                value: if snap.historian_running {
-                                    format!("running · C:{}", snap.compartment_count)
-                                } else {
-                                    format!("idle · C:{}", snap.compartment_count)
-                                },
-                                tone: if snap.historian_running { StatTone::Warn } else { StatTone::Muted },
-                            },
-                        );
-                    }
-                    if let Some(recomp) = &snap.recomp_progress {
-                        let frac = if recomp.total_messages > 0 {
-                            recomp.processed_messages as f32 / recomp.total_messages as f32
-                        } else {
-                            0.0
-                        };
-                        let label = format!(
-                            "{} ({}) {}/{}",
-                            recomp.kind, recomp.phase, recomp.processed_messages, recomp.total_messages
-                        );
-                        out.push(
-                            ROW_H,
-                            RailRow::Stat { label: Cow::Borrowed("Recomp"), value: label, tone: StatTone::Warn },
-                        );
-                        if recomp.total_messages > 0 {
-                            out.push(
-                                10.0,
-                                RailRow::ProgressBar { marker: None, fraction: frac, tone: BarTone::Accent },
-                            );
-                        }
-                    }
-                    let mem_val = if snap.memory_block_count > 0 {
-                        format!("{}/{}", snap.memory_block_count, snap.memory_count)
-                    } else {
-                        snap.memory_count.to_string()
-                    };
-                    out.push(
-                        ROW_H,
-                        RailRow::Stat { label: Cow::Borrowed("Memories"), value: mem_val, tone: StatTone::Accent },
-                    );
-                    if snap.pending_ops_count > 0 {
-                        out.push(
-                            ROW_H,
-                            RailRow::Stat {
-                                label: Cow::Borrowed("Queue"),
-                                value: format!("{} pending", snap.pending_ops_count),
-                                tone: StatTone::Warn,
-                            },
-                        );
-                    }
-                    if snap.session_note_count > 0 {
-                        out.push(
-                            ROW_H,
-                            RailRow::Stat {
-                                label: Cow::Borrowed("Notes"),
-                                value: snap.session_note_count.to_string(),
-                                tone: StatTone::Muted,
-                            },
-                        );
-                    }
-                    if snap.ready_smart_note_count > 0 {
-                        out.push(
-                            ROW_H,
-                            RailRow::Stat {
-                                label: Cow::Borrowed("Smart Notes"),
-                                value: format!("{} ready", snap.ready_smart_note_count),
-                                tone: StatTone::Accent,
-                            },
-                        );
-                    }
-                    if let Some(dp) = &snap.dreamer_progress {
-                        out.push(
-                            ROW_H,
-                            RailRow::Stat {
-                                label: Cow::Borrowed("Dreamer"),
-                                value: format!("{} {}/{}", dp.task, dp.processed, dp.total),
-                                tone: StatTone::Warn,
-                            },
-                        );
-                    } else if let Some(ts) = snap.last_dreamer_run_at {
-                        out.push(
-                            ROW_H,
-                            RailRow::Stat {
-                                label: Cow::Borrowed("Dreamer"),
-                                value: format!("last {}", format_relative_ms(ts, now_ms)),
-                                tone: StatTone::Muted,
-                            },
-                        );
-                    }
-                    out.push(28.0, RailRow::MagicActions);
-                }
-            }
-        }
-
-        // 3. MCP servers (status only; loading, empty, failed, needs-auth all visible)
+        // 2. MCP servers (status only; loading, empty, failed, needs-auth all visible)
         let mcp_note = match &panels.mcp {
             McpLoadState::Loading => "…".to_owned(),
-            McpLoadState::Error(_) => "!".to_owned(),
             McpLoadState::Ready(list) => {
                 if list.is_empty() {
                     "0".to_owned()
@@ -1567,11 +1242,6 @@ impl SidePanel {
             match &panels.mcp {
                 McpLoadState::Loading => {
                     out.push(20.0, RailRow::MutedNote("Loading MCP servers…".to_owned()));
-                }
-                McpLoadState::Error(why) => {
-                    let h = p.paragraph_height(Face::Ui, 11.0, warn_w, why) + 6.0;
-                    out.push(h, RailRow::WarningLine { text: why.clone(), danger: false });
-                    out.push(26.0, RailRow::RetryButton { label: "Retry", hit: PanelHit::RefreshMcp });
                 }
                 McpLoadState::Ready(list) if list.is_empty() => {
                     out.push(20.0, RailRow::MutedNote("No MCP servers configured.".to_owned()));
@@ -1648,9 +1318,6 @@ impl BarTone {
 enum StatTone {
     Normal,
     Muted,
-    Accent,
-    Warn,
-    Danger,
 }
 
 impl StatTone {
@@ -1658,9 +1325,6 @@ impl StatTone {
         match self {
             StatTone::Normal => pal.text,
             StatTone::Muted => pal.muted,
-            StatTone::Accent => pal.accent,
-            StatTone::Warn => pal.warn,
-            StatTone::Danger => pal.danger,
         }
     }
 }
@@ -1697,13 +1361,6 @@ enum RailRow {
         text: String,
         danger: bool,
     },
-    MagicBar(Vec<CategorySegment>),
-    MagicCategory {
-        color: Rgb,
-        label: &'static str,
-        value: String,
-    },
-    MagicActions,
     Child(usize),
     /// A worker job's card, by its place in `PanelSnapshot::workers`.
     Worker(usize),
@@ -1726,79 +1383,9 @@ enum RailRow {
         status_label: String,
         dot_tone: McpDotTone,
     },
-    RetryButton {
-        label: &'static str,
-        hit: PanelHit,
-    },
 }
 
 // ---- shared formatting & bar painting helpers -----------------------------------------------
-
-pub(super) fn magic_segments(s: &SidebarSnapshot) -> Vec<CategorySegment> {
-    let mut out = Vec::new();
-    let mut push = |label: &'static str, tokens: u64, color: Rgb, always: bool| {
-        if always || tokens > 0 {
-            out.push(CategorySegment { label, tokens, color });
-        }
-    };
-    push("System", s.system_prompt_tokens, MC_COLOR_SYSTEM, false);
-    push("Docs", s.docs_tokens, MC_COLOR_DOCS, false);
-    if s.compaction_enabled != Some(false) {
-        push("Compartments", s.compartment_tokens, MC_COLOR_COMPARTMENTS, false);
-    }
-    push("Facts", s.fact_tokens, MC_COLOR_FACTS, false);
-    push("Memories", s.memory_tokens, MC_COLOR_MEMORIES, false);
-    push("User Profile", s.profile_tokens, MC_COLOR_PROFILE, false);
-    push("Conversation", s.conversation_tokens, MC_COLOR_CONVERSATION, s.input_tokens > 0);
-    push("Tool Calls", s.tool_call_tokens, MC_COLOR_TOOL_CALLS, false);
-    push("Tool Defs", s.tool_definition_tokens, MC_COLOR_TOOL_DEFS, false);
-    out
-}
-
-pub(super) fn draw_stacked_bar(p: &mut Painter, pal: &Palette, bar: Rect, segments: &[CategorySegment]) {
-    if bar.w <= 0.0 || bar.h <= 0.0 {
-        return;
-    }
-    p.rbox(bar, bar.h * 0.5, pal.line);
-    let active: Vec<&CategorySegment> = segments.iter().filter(|s| s.tokens > 0).collect();
-    if active.is_empty() {
-        return;
-    }
-    let total: u64 = active.iter().map(|s| s.tokens).sum();
-    if total == 0 {
-        return;
-    }
-    let clip = p.clip(bar);
-    let min_px = 2.0_f32.min(bar.w / active.len() as f32);
-    let flex_w = (bar.w - min_px * active.len() as f32).max(0.0);
-    let mut x = bar.x;
-    for (i, seg) in active.iter().enumerate() {
-        let w = if i + 1 == active.len() {
-            (bar.right() - x).max(0.0)
-        } else {
-            (min_px + flex_w * (seg.tokens as f64 / total as f64) as f32).round().max(min_px)
-        };
-        if w > 0.0 {
-            p.fill(Rect::new(x, bar.y, w, bar.h), seg.color);
-            x += w;
-        }
-    }
-    p.restore(clip);
-}
-
-pub(super) fn pressure_color(pal: &Palette, pct_tenths: u32) -> Rgb {
-    if pct_tenths >= 800 {
-        pal.danger
-    } else if pct_tenths >= 650 {
-        pal.warn
-    } else {
-        pal.accent
-    }
-}
-
-pub(super) fn format_tenths_pct(tenths: u32) -> String {
-    if tenths.is_multiple_of(10) { format!("{}%", tenths / 10) } else { format!("{}.{}%", tenths / 10, tenths % 10) }
-}
 
 pub(super) fn compaction_note(
     mode: claude_switch_core::compact::AutoHandover,
@@ -1866,42 +1453,6 @@ pub(super) fn format_usd(cost: f64) -> String {
         format!("${cost:.4}")
     } else {
         format!("${cost:.2}")
-    }
-}
-
-pub(super) fn format_bytes(bytes: u64) -> String {
-    if bytes >= 1_048_576 {
-        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
-    } else if bytes >= 1_024 {
-        format!("{} KB", (bytes as f64 / 1_024.0).round() as u64)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
-pub(super) fn format_relative_ms(ts_ms: i64, now_ms: i64) -> String {
-    let diff = now_ms.saturating_sub(ts_ms);
-    if diff < 60_000 {
-        "just now".to_owned()
-    } else if diff < 3_600_000 {
-        format!("{}m ago", diff / 60_000)
-    } else if diff < 86_400_000 {
-        format!("{}h ago", diff / 3_600_000)
-    } else {
-        format!("{}d ago", diff / 86_400_000)
-    }
-}
-
-pub(super) fn format_remaining_ms(ms: i64) -> String {
-    let total_secs = (ms.max(0) as f64 / 1000.0).round() as u64;
-    let mins = total_secs / 60;
-    let secs = total_secs % 60;
-    if mins == 0 {
-        format!("{secs}s")
-    } else if mins < 60 {
-        format!("{mins}m {secs}s")
-    } else {
-        format!("{}h {}m", mins / 60, mins % 60)
     }
 }
 

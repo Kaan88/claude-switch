@@ -3,7 +3,6 @@
 
 use std::ops::Range;
 use std::path::PathBuf;
-use std::time::Instant;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use claude_switch_core::transcript::{Item, ItemId, Picture};
@@ -60,9 +59,11 @@ pub struct CommandInfo {
 pub enum CompactionState {
     #[default]
     Idle,
-    /// `POST /compact` is in flight or accepted, awaiting `session.compaction.started`.
-    Requested,
     /// `session.compaction.started` arrived; `preview` holds bounded streamed `.delta` text.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only the pane's tests make it; goes when the shared pane is cleaned up")
+    )]
     Running { reason: Option<String>, preview: String },
 }
 
@@ -120,10 +121,6 @@ pub(crate) const REVERT_CHANGED: &str = "The staged undo changed. Review it and 
 pub enum RevertBusy {
     /// Interrupting a running turn and waiting for idle before staging the revert.
     Interrupting { message_id: String },
-    /// `POST /revert/stage` is in flight.
-    Staging { message_id: String },
-    /// `DELETE /revert` is in flight.
-    Clearing,
 }
 
 /// What a tab starts its chat with, and what its saved row keeps.
@@ -177,26 +174,12 @@ impl PromptText {
         if self.pictures.is_empty() {
             return None;
         }
-        // OpenCode 2.5.1 SessionPrompt.materializeAttachment checks the
-        // unencoded size before normalizing the picture.
+        // The unencoded size.
         if self.pictures.iter().any(|p| p.bytes().is_none_or(|b| b.len() > PICTURE_LIMIT)) {
-            return Some("OpenCode accepts up to 20 MiB per picture. Remove or resize the larger picture.");
+            return Some("A picture can have up to 20 MiB. Remove or resize the larger picture.");
         }
         (image_support(model, models) == Some(false))
             .then_some("This model can’t take pictures. Choose an image model or remove the pictures.")
-    }
-
-    pub fn files(&self) -> Value {
-        Value::Array(
-            self.pictures
-                .iter()
-                .map(|pic| {
-                    let mut uri = format!("data:{};base64,", pic.media_type);
-                    STANDARD.encode_string(pic.bytes().expect("OpenCode pictures are inline"), &mut uri);
-                    serde_json::json!({"uri": uri})
-                })
-                .collect(),
-        )
     }
 
     // The request (also our checkpoint) has data URLs. Inbox events
@@ -248,34 +231,6 @@ impl PromptText {
         self.unavailable = true;
     }
 
-    /// Only the projected row gets a placeholder. An Undo must either
-    /// recover the real attachment or leave the conversation untouched.
-    pub(super) fn display_text(&self) -> String {
-        if !self.unavailable {
-            return self.full.clone();
-        }
-        format!(
-            "{}{}[Pictures unavailable or too large to show]",
-            self.full,
-            if self.full.is_empty() { "" } else { "\n" }
-        )
-    }
-
-    pub(super) fn recover(&self) -> std::io::Result<Self> {
-        if self.unavailable {
-            return Err(std::io::Error::other("Pictures unavailable"));
-        }
-        let mut prompt = self.clone();
-        if self.pictures.iter().any(|p| p.bytes().is_none()) {
-            prompt.pictures = self.pictures.iter().map(Picture::resident).collect::<std::io::Result<Vec<_>>>()?.into();
-        }
-        Ok(prompt)
-    }
-
-    pub(super) fn picture_bytes(&self) -> usize {
-        self.pictures.iter().filter_map(Picture::bytes).map(<[u8]>::len).sum()
-    }
-
     /// Other clients can edit the text without replacing our metadata. Bind the
     /// entire range list to the original bytes, including the surrounding text.
     pub(super) fn paste_hash(text: &str, ranges: &[Range<usize>]) -> String {
@@ -316,13 +271,6 @@ impl PromptText {
         .then_some(ranges)
     }
 
-    pub fn read(value: &Value) -> Self {
-        let mut prompt = Self::from_parts(value["text"].as_str().unwrap_or_default(), &value["metadata"]);
-        prompt.load_files(&value["files"], false);
-        prompt.unavailable |= value["picturesUnavailable"] == true;
-        prompt
-    }
-
     pub fn from_parts(text: &str, metadata: &Value) -> Self {
         let pastes = Self::read_pastes(text, metadata).unwrap_or_default();
         Self { full: text.to_owned(), pastes, ..Default::default() }
@@ -337,17 +285,6 @@ impl PromptText {
             }));
         }
         None
-    }
-
-    pub fn payload(&self, id: &str) -> Value {
-        let mut body = serde_json::json!({ "id": id, "text": self.full });
-        if !self.pictures.is_empty() {
-            body["files"] = self.files();
-        }
-        if let Some(metadata) = self.metadata() {
-            body["metadata"] = metadata;
-        }
-        body
     }
 }
 
@@ -466,14 +403,26 @@ pub enum LinkState {
     Connecting,
     /// No server runs. The pane offers to start one; nothing starts by itself.
     /// `why` explains a failed start or a malformed `service.json`, when known.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only the pane's tests make it; goes when the shared pane is cleaned up")
+    )]
     NoServer {
         why: Option<String>,
     },
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only the pane's tests make it; goes when the shared pane is cleaned up")
+    )]
     Starting,
     Ready {
         version: String,
     },
     /// The connection was lost and is being tried again.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only the pane's tests make it; goes when the shared pane is cleaned up")
+    )]
     Lost,
     /// A version or an answer this chat does not know: reading may work, sending is off.
     Unsupported {
@@ -490,6 +439,10 @@ pub enum RunState {
     /// Stop was pressed and not yet confirmed.
     Stopping,
     /// The server went away in the middle of a turn and the turn did not go on. The pane says so.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only the pane's tests make it; goes when the shared pane is cleaned up")
+    )]
     Broken,
 }
 
@@ -507,6 +460,10 @@ pub enum SendState {
     /// cancellation is confirmed so the window can persist it.
     Cancelling,
     /// Take Back intent is still saved, but confirmation needs another check.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only the pane's tests make it; goes when the shared pane is cleaned up")
+    )]
     CancelUnconfirmed,
     /// The answer to the send was lost, and the id is in neither the messages nor the inbox (or
     /// that could not be asked yet). The user sends it again or takes it back.
@@ -599,6 +556,10 @@ pub struct Choice {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FieldKind {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only the pane's tests make it; goes when the shared pane is cleaned up")
+    )]
     Text,
     /// One of `options`, or with `custom` the user's own text.
     One {
@@ -609,6 +570,10 @@ pub enum FieldKind {
         options: Vec<Choice>,
         custom: bool,
     },
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only the pane's tests make it; goes when the shared pane is cleaned up")
+    )]
     YesNo,
 }
 
@@ -711,9 +676,25 @@ pub struct AnswerProgress {
 /// How a request ended, independent of who answered it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RequestOutcome {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only the pane's tests make it; goes when the shared pane is cleaned up")
+    )]
     Answered,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only the pane's tests make it; goes when the shared pane is cleaned up")
+    )]
     Cancelled,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only the pane's tests make it; goes when the shared pane is cleaned up")
+    )]
     Rejected,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only the pane's tests make it; goes when the shared pane is cleaned up")
+    )]
     Expired,
     Closed,
 }
@@ -822,7 +803,7 @@ pub struct Status {
     pub notice: Option<String>,
     /// Last recovery operation processed on this port. Commands are consumed in port order.
     pub acknowledged_operation: u64,
-    /// Side-panel data (context usage, MCP servers, to-dos, turn diff, Magic Context).
+    /// Side-panel data (context usage, MCP servers, to-dos, turn diff).
     pub panels: crate::opencode_chat::panels::PanelSnapshot,
     /// What a working turn does now (empty while nothing works).
     pub activity: Activity,
@@ -852,7 +833,15 @@ pub struct Step {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StepKind {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only the pane's tests make it; goes when the shared pane is cleaned up")
+    )]
     Command,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only the pane's tests make it; goes when the shared pane is cleaned up")
+    )]
     Script,
     /// A tool by its shown name ("Read", "Grep", an MCP tool's name).
     Tool(String),
@@ -959,19 +948,11 @@ pub enum Command {
     },
     /// The user asked for the server to be started.
     StartServer,
-    /// Explicitly refresh the latest-turn diff list.
-    RefreshDiff,
     /// The tab with its cards is on screen: ones that came back with the conversation start their
     /// time (native agent).
     AsksShown,
     /// The user is at a card (types, picks, scrolls): every card starts its time again (native agent).
     KeepAsks,
-    /// Explicitly refresh the MCP server roster.
-    RefreshMcp,
-    /// Explicitly refresh the Magic Context sidebar snapshot.
-    RefreshMagicContext,
-    /// Fetch `/rpc/status-detail` for the Magic Context status popup.
-    OpenMagicContextDetail,
     /// Runs a server slash command (`POST /api/session/{id}/command`). `raw` is kept so it can be
     /// put back into the box if refused or not sent.
     Slash {
@@ -1109,278 +1090,5 @@ pub trait Port: Send {
     /// Whether `id` is already held (or a draft) inside the port itself.
     fn native_is_held(&self, _id: &str) -> bool {
         false
-    }
-}
-
-// ---- a chat's state and the connection ------------------------------------------------------
-
-/// Requests of the server's API; `link` knows their paths. Sessions are named in each, as a
-/// subagent's permission is answered on the subagent's session.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Request {
-    AllSessions {
-        cursor: Option<String>,
-    },
-    Sessions {
-        folder: PathBuf,
-        cursor: Option<String>,
-    },
-    CreateSession {
-        id: String,
-        folder: PathBuf,
-        agent: Option<String>,
-        model: Option<ModelRef>,
-    },
-    Session {
-        session: String,
-    },
-    /// Newest first; `cursor` from the page before.
-    Messages {
-        session: String,
-        cursor: Option<String>,
-    },
-    Message {
-        session: String,
-        id: String,
-    },
-    Inbox {
-        session: String,
-    },
-    /// OpenCode's running shells and scripts of a session (`GET /api/experimental/job`).
-    Jobs {
-        session: String,
-    },
-    Active,
-    /// `delivery` is left out (OpenCode's default, "steer").
-    Prompt {
-        session: String,
-        id: String,
-        text: PromptText,
-    },
-    CancelInbox {
-        session: String,
-        id: String,
-    },
-    Interrupt {
-        session: String,
-    },
-    /// Interrupt with `resume=true`: the step ends as with [`Request::Interrupt`] and OpenCode
-    /// starts the next turn with what waits in the inbox, each item delivered once.
-    InterruptResume {
-        session: String,
-    },
-    Agents {
-        folder: PathBuf,
-    },
-    Models {
-        folder: PathBuf,
-    },
-    SetAgent {
-        session: String,
-        agent: String,
-    },
-    SetModel {
-        session: String,
-        model: ModelRef,
-    },
-    Permissions {
-        session: String,
-    },
-    PermissionReply {
-        session: String,
-        id: String,
-        decision: Decision,
-        message: Option<String>,
-    },
-    Forms {
-        session: String,
-    },
-    FormReply {
-        session: String,
-        id: String,
-        answer: serde_json::Map<String, Value>,
-    },
-    FormCancel {
-        session: String,
-        id: String,
-    },
-    Children {
-        parent: String,
-    },
-    ChildrenPage {
-        parent: String,
-        cursor: String,
-    },
-    Mcp {
-        folder: PathBuf,
-    },
-    SessionDiff {
-        session: String,
-    },
-    Commands {
-        folder: PathBuf,
-    },
-    RunCommand {
-        session: String,
-        name: String,
-        text: String,
-    },
-    Compact {
-        session: String,
-    },
-    RevertStage {
-        session: String,
-        message_id: String,
-        files: bool,
-    },
-    RevertClear {
-        session: String,
-        expected: RevertInfo,
-    },
-    CommitRevertPrompt {
-        session: String,
-        id: String,
-        text: PromptText,
-        expected: RevertInfo,
-    },
-}
-
-/// Revert-state requirement for a request that can admit a new turn or resolve an undo.
-#[derive(Clone, Copy)]
-pub(crate) enum RevertPrecondition<'a> {
-    /// Undo can move an existing boundary. It still needs verified session metadata.
-    Stage,
-    Unstaged,
-    Confirmed(&'a RevertInfo),
-}
-
-impl RevertPrecondition<'_> {
-    pub(crate) fn check(self, staged: Option<&RevertInfo>) -> Result<(), RequestError> {
-        match (self, staged) {
-            (Self::Stage, _) | (Self::Unstaged, None) => Ok(()),
-            (Self::Unstaged, Some(_)) => Err(RevertWriteBlock::Staged.error()),
-            (Self::Confirmed(expected), Some(current)) if current.same_boundary(expected) => Ok(()),
-            (Self::Confirmed(_), _) => Err(RevertWriteBlock::Changed.error()),
-        }
-    }
-}
-
-impl Request {
-    pub(crate) fn revert_precondition(&self) -> Option<(&str, RevertPrecondition<'_>)> {
-        match self {
-            Self::RevertStage { session, .. } => Some((session, RevertPrecondition::Stage)),
-            Self::Prompt { session, .. }
-            | Self::RunCommand { session, .. }
-            | Self::Compact { session }
-            | Self::InterruptResume { session } => Some((session, RevertPrecondition::Unstaged)),
-            Self::CommitRevertPrompt { session, expected, .. } | Self::RevertClear { session, expected } => {
-                Some((session, RevertPrecondition::Confirmed(expected)))
-            }
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum RevertWriteBlock {
-    Unverified,
-    Staged,
-    Changed,
-}
-
-impl RevertWriteBlock {
-    fn tag(self) -> &'static str {
-        match self {
-            Self::Unverified => "SessionNotVerified",
-            Self::Staged => "RevertStaged",
-            Self::Changed => "RevertChanged",
-        }
-    }
-
-    pub(crate) fn from_tag(tag: &str) -> Option<Self> {
-        [Self::Unverified, Self::Staged, Self::Changed].into_iter().find(|reason| reason.tag() == tag)
-    }
-
-    pub(crate) fn message(self) -> &'static str {
-        match self {
-            Self::Unverified => "Waiting for OpenCode to synchronize the session and staged undo.",
-            Self::Staged => "An undo is staged. Review it before sending, or Redo to restore the hidden messages.",
-            Self::Changed => REVERT_CHANGED,
-        }
-    }
-
-    pub(crate) fn error(self) -> RequestError {
-        RequestError::Refused { status: 409, tag: self.tag().into(), message: self.message().into() }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RequestError {
-    /// It never left this computer: it can be made again.
-    NotSent,
-    /// It may have reached the server; the answer did not come.
-    Lost,
-    /// The server said no: the HTTP status, OpenCode's `_tag` and its message (bounded).
-    Refused { status: u16, tag: String, message: String },
-    /// An answer that is too large or not what was expected.
-    Unreadable(String),
-}
-
-/// What a chat's state hears.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Input {
-    /// The event stream is open and buffers from here on; snapshots asked for now miss nothing.
-    /// `generation` rises with every connection.
-    Connected {
-        generation: u64,
-        version: String,
-    },
-    Link(LinkState),
-    /// One event of the stream, whole. The state picks what concerns it.
-    Event {
-        generation: u64,
-        event: Value,
-    },
-    /// The answer to [`Effect::Call`] with this ticket: the JSON body (`Null` for an empty one).
-    Reply {
-        ticket: u64,
-        result: Result<Value, RequestError>,
-    },
-    Command(Command),
-    /// The time asked for with [`Effect::WakeAt`] came.
-    Tick,
-    /// Previous updates were dropped (e.g. UI queue overflow): re-emit the full transcript
-    /// (`reset: true`) and full [`Status`].
-    Resync,
-    /// Reply from the standalone Magic Context RPC adapter, tagged with its request sequence.
-    MagicContextReply {
-        seq: u64,
-        reply: crate::opencode_chat::panels::MagicContextReply,
-    },
-}
-
-/// What a chat's state wants done, in this order.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Effect {
-    Call { ticket: u64, request: Request },
-    MagicContext { seq: u64, request: crate::opencode_chat::panels::MagicContextRequest },
-    Update(Update),
-    WakeAt(Instant),
-    CancelWake,
-    StartServer,
-}
-
-/// One chat's state. `now` is passed in, so tests need no clock.
-pub trait Machine: Send {
-    fn handle(&mut self, now: Instant, input: Input) -> Vec<Effect>;
-
-    /// Expected location for the HTTP worker's last metadata read before a turn write.
-    fn write_location(&self) -> Option<(PathBuf, Option<String>)> {
-        None
-    }
-
-    /// Recheck ordered writes against state that may have changed since their effects were emitted.
-    fn validate_dispatch(&self, _ticket: u64, _request: &Request) -> Result<(), RequestError> {
-        Ok(())
     }
 }

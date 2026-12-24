@@ -39,7 +39,7 @@ prompts and menus from cards, and rewind to an earlier prompt. Every key Chat se
 against the terminal screen first, and the CLI keeps running in a drawer underneath.
 
 **🧳 Hand over instead of compacting.** When a session gets long, Claude (Haiku, on the
-session's own account) writes an editable handover, or OpenCode if you chose it. It continues in the same tab, in a new one, as another account, or in OpenCode, Codex CLI or the ChatGPT app.
+session's own account) writes an editable handover, or OpenCode if you chose it. It continues in the same tab, in a new one, as another account, or in a native tab, Codex CLI or the ChatGPT app.
 It can also start by itself when the context fills up, from Chat's Handover chip, or from
 `/switch-compact` inside Claude Code.
 
@@ -47,7 +47,7 @@ It can also start by itself when the context fills up, from Chat's Handover chip
 the Recycle Bin. Switch works with Claude Code alone: OpenCode and claude-workers are used only
 after you say yes once, and are tested before use. There is no telemetry.
 
-**🖥️ A proper terminal, too.** Tabs for Claude Code, OpenCode and plain shells, with Windows
+**🖥️ A proper terminal, too.** Tabs for Claude Code, Codex CLI and plain shells, with Windows
 Terminal mouse behaviour, Shift+Enter for new lines, your own themes, Mica and Acrylic
 transparency, and tabs that reopen after a restart.
 
@@ -60,7 +60,7 @@ transparency, and tabs that reopen after a restart.
 </tr>
 <tr>
 <td width="50%"><img src="docs/screenshots/handover.png" alt="Reviewing a handover before it opens a new session"><br>
-<sub><b>Handover.</b> Read and edit it, then open it as any account, or in OpenCode, Codex CLI or the ChatGPT app.</sub></td>
+<sub><b>Handover.</b> Read and edit it, then open it as any account, or in Codex CLI or the ChatGPT app.</sub></td>
 <td width="50%"><img src="docs/screenshots/settings-appearance.png" alt="Settings, Appearance: the dark and light palettes"><br>
 <sub><b>Appearance.</b> Dark and light palettes, Mica and Acrylic, your own accent.</sub></td>
 </tr>
@@ -91,7 +91,7 @@ The [guide](https://github.com/Kaan88/claude-switch/wiki) covers everything in d
 | [Sessions](https://github.com/Kaan88/claude-switch/wiki/Sessions) | Search, filters, grouping, pins, archive, delete, search by meaning |
 | [Chat view](https://github.com/Kaan88/claude-switch/wiki/Chat-view) | The composer, cards, rewind, the details panel |
 | [Handover and compact](https://github.com/Kaan88/claude-switch/wiki/Handover-and-compact) | Handovers, automatic handover, `/switch-compact`, the command line |
-| [Terminal tabs](https://github.com/Kaan88/claude-switch/wiki/Terminal-tabs) | Tabs, mouse, OpenCode tabs, reopening tabs |
+| [Terminal tabs](https://github.com/Kaan88/claude-switch/wiki/Terminal-tabs) | Tabs, mouse, reopening tabs |
 | [Accounts and usage](https://github.com/Kaan88/claude-switch/wiki/Accounts-and-usage) | Adding accounts, what is shared, usage warnings |
 | [Settings](https://github.com/Kaan88/claude-switch/wiki/Settings) | Every setting, themes, quick commands |
 | [Keyboard shortcuts](https://github.com/Kaan88/claude-switch/wiki/Keyboard-shortcuts) | All shortcuts in one place |
@@ -101,7 +101,7 @@ The [guide](https://github.com/Kaan88/claude-switch/wiki) covers everything in d
 
 **New native agent tab…** in the ⋯ menu opens a coding agent built into Claude Switch, with no
 Node or Bun process behind it. It talks to a model endpoint you add in Settings › Native agent,
-such as a gateway, or your ChatGPT plan through OpenAI's sign-in. OpenCode tabs stay as they are.
+such as a gateway, or your ChatGPT plan through OpenAI's sign-in. It replaced the OpenCode tabs.
 [docs/NATIVE-AGENT.md](docs/NATIVE-AGENT.md) covers its tools, settings and what it sends where.
 [docs/REMOTE.md](docs/REMOTE.md) shows how to read these tabs on your phone (off by default).
 

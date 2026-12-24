@@ -369,7 +369,6 @@ pub fn tip_of(t: Target) -> Option<&'static str> {
         Target::Refresh => "Read the sessions again (F5)",
         Target::MenuButton => "Accounts, settings and more",
         Target::NewSession => "Choose a folder, account and app for a new session (Ctrl+N)",
-        Target::OpenCodeSessions => crate::list::opencode::LABEL,
         Target::ArchiveMenu => "Archive older sessions or manage the archive",
         Target::ArchivePick(_) => "Select this archived session for unarchiving",
         Target::SearchClear => "Clear the search",
@@ -387,7 +386,6 @@ pub fn tip_of(t: Target) -> Option<&'static str> {
         }
         Target::ListFilter(Filter::Archived) => "Sessions archived in Switch, not the Desktop app's archive",
         Target::Account => "The account sessions are opened as",
-        Target::FlipOpenCode(_) => "Switch this OpenCode tab between chat and terminal",
         Target::SessionToggle => "Toggle session view (Ctrl+Shift+E)",
         Target::Find(control) => return crate::termfind::tip_of(control),
         _ => return None,

@@ -230,9 +230,9 @@ mod tests {
         assert_eq!(saved, text);
         assert_eq!(images, files);
         let rows = crate::resume_tabs::decode_with(&saved, &images);
-        let draft = rows[0].saved_chat().unwrap().1.unwrap();
+        let draft = rows[0].opencode_chat.as_ref().unwrap().draft.as_ref().unwrap();
         assert_eq!(draft.prompt.pictures.len(), 5);
-        let queued = rows[1].parked().unwrap().0.unsent;
+        let queued = &rows[1].parked_chat.as_ref().unwrap().unsent;
         assert_eq!(queued[0].text.pictures[0], pic);
         // 51 draft references and one queued reference exceed 1 GiB.
         let (huge, files) = plan(&pic, 51);

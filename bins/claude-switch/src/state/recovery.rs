@@ -146,7 +146,6 @@ impl AppState {
     }
 
     fn config_applied(&mut self, sent: &Config, done: Option<ConfigResult>) {
-        let showed_history = self.config.show_opencode_sessions;
         let remote = self.config.remote.clone();
         let endpoints = self.config.native_agent.endpoints.clone();
         let done = match done {
@@ -234,9 +233,6 @@ impl AppState {
         }
         if self.config_job.is_none() {
             self.apply_pending_native_model_refreshes();
-        }
-        if showed_history != self.config.show_opencode_sessions {
-            self.set_opencode_sessions(self.config.show_opencode_sessions);
         }
     }
 

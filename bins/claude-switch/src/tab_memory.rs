@@ -326,7 +326,7 @@ impl AppState {
         }
         let session = tab.resume_id.as_deref().filter(|id| tab.session.as_deref() == Some(*id));
         let Some(session) = session else { return Some("its session is not verified") };
-        if tab.account.is_none() || tab.cwd.is_none() || tab.signing_in || tab.opencode.is_some() {
+        if tab.account.is_none() || tab.cwd.is_none() || tab.signing_in {
             return Some("not a session tab");
         }
         if tab.pane.as_ref().is_some_and(|pane| pane.chat.identity_unverified || pane.chat.awaiting_transcript) {

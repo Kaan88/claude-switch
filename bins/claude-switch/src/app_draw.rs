@@ -113,18 +113,6 @@ pub fn draw(st: &mut AppState, cx: &mut Cx<'_, Msg>, p: &mut Painter) {
     st.draw_session_overlay(p, &pal, window);
     windowlook::draw_overlays(st, cx, p, window);
     topbar::draw_info_over_dialog(st, p, w);
-    if st.oc_history.pending() {
-        let notice = Rect::new(window.cx() - 196., window.cy() - 22., 392., 44.);
-        st.animation.overlay(notice);
-        p.frame(notice, 8., pal.bar, pal.line);
-        p.text_center(
-            mdshared_ui::gfx::Face::Semibold,
-            13.,
-            notice,
-            "Checking OpenCode session…   Esc to cancel",
-            pal.text,
-        );
-    }
     st.usage.repaint_at = if st.config.show_usage
         && (st.usage.popup.open || matches!(st.dialog, Some(crate::dialogs::Dialog::Accounts { .. })))
     {

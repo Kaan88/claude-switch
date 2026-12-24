@@ -98,8 +98,8 @@ pub fn list(d: &Detected) -> Vec<Piece> {
         piece(
             "OpenCode",
             &d.opencode,
-            "OpenCode tabs and handover notes by a model of your choice.",
-            "Optional: no OpenCode tabs; handover notes are written by Claude.",
+            "Handover notes by a model of your choice.",
+            "Optional: handover notes are written by Claude.",
         ),
         piece("claude-workers", &d.workers, "Workers and the Workers tab.", "Optional: no Workers tab and no workers."),
         piece("Node.js", &d.node, "Runs claude-workers.", "Needed by claude-workers only: workers cannot run."),

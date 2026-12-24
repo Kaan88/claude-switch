@@ -665,17 +665,6 @@ impl AppState {
         true
     }
 
-    /// At the quit, past the saves: whether this is the last Switch window. A second window that
-    /// could not take the first window's place, a pending update restart of another process, and
-    /// a second window still running all say no; their server must not go with this window.
-    pub(crate) fn last_switch_window(&self) -> bool {
-        let Some(file) = path(&self.source) else { return false };
-        !self.source.is_demo()
-            && !self.restore.second_window
-            && !self.restart_pending_elsewhere()
-            && !super::side::others_running(&file, self.autosave.side.as_ref().map(|s| s.file.as_path()))
-    }
-
     /// The saved tabs as they would be written now; `None` when this window must not write them.
     fn tabs_to_save(&self, pictures: &mut Files) -> Option<String> {
         // A second window never replaces the first window's tabs; an unreadable file is kept. A
@@ -698,11 +687,9 @@ impl AppState {
         if !self.autosave.carried.is_empty() {
             let open: std::collections::HashSet<String> =
                 self.tabs.list.iter().filter_map(|t| saved_id(t, true)).map(|id| id.to_ascii_lowercase()).collect();
-            let open_oc: std::collections::HashSet<String> =
-                self.tabs.list.iter().filter_map(crate::tabs::Tab::opencode_chat_session).collect();
             self.autosave.carried.retain(|row| {
-                if let Some(oc) = &row.opencode_chat {
-                    return row.has_saved_draft() || oc.session.as_deref().is_none_or(|sid| !open_oc.contains(sid));
+                if row.opencode_chat.is_some() {
+                    return true;
                 }
                 row.draft.is_some() || row.id.is_empty() || !open.contains(&row.id.to_ascii_lowercase())
             });

@@ -114,9 +114,8 @@ pub(super) fn partition(rows: Vec<Entry>, deferred: &mut std::collections::VecDe
 
 impl AppState {
     pub(super) fn update_retry_rows(&self) -> Vec<Entry> {
-        // Both an unresolved terminal and an unconfirmed picker still own the offer.
-        let pending = self.tabs.list.iter().filter_map(|tab| tab.pending_terminal_row()).collect();
-        self.rows_to_save(pending).into_iter().filter(|row| row.offered == UPDATE_RETRY).collect()
+        let keeps = |row: &Entry| row.offered == UPDATE_RETRY || row.retired();
+        self.rows_to_save(Vec::new()).into_iter().filter(keeps).collect()
     }
 
     /// The offer is on screen and waits for an answer.
@@ -160,6 +159,7 @@ impl AppState {
             .iter()
             .chain(&self.restore.kept)
             .chain(&self.restore.deferred)
+            .chain(&self.restore.retired)
             .chain(self.autosave.carried())
             .cloned()
             .chain(self.pending_native_endpoints.iter().filter_map(|p| p.save_entry()))

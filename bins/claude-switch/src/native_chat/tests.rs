@@ -415,13 +415,16 @@ fn the_context_counts_cached_tokens_once_and_one_call_at_a_time() {
     ]);
     let mut pane = open(&model, &dir);
     let meter = pane.port.inner.lock().unwrap().meter.clone();
+    let total = |b: crate::opencode_chat::panels::TokenBreakdown| {
+        b.input + b.output + b.reasoning + b.cache_read + b.cache_write
+    };
     let tokens =
         |pane: &Pane| (pane.status.panels.context.tokens, meter.tokens.load(std::sync::atomic::Ordering::Relaxed));
     pane.send(1, "msg-1", "First");
     pane.until("answered", |p| p.status.run == RunState::Idle && p.status.panels.context.tokens.is_some());
     assert_eq!(tokens(&pane), (Some(63_500), 63_500));
     let b = pane.status.panels.context.step_breakdown.unwrap();
-    assert_eq!((b.input, b.cache_read, b.total()), (2_000, 61_000, 63_500));
+    assert_eq!((b.input, b.cache_read, total(b)), (2_000, 61_000, 63_500));
     pane.send(2, "msg-2", "Second");
     pane.until("answered again", |p| {
         let b = p.status.panels.context.step_breakdown.unwrap_or_default();
@@ -430,7 +433,7 @@ fn the_context_counts_cached_tokens_once_and_one_call_at_a_time() {
     assert_eq!(tokens(&pane), (Some(65_500), 65_500), "half of the two calls' sum, not 131000");
     // The breakdown is of one call too, and adds up to the context: not the turn's whole beside it.
     let b = pane.status.panels.context.step_breakdown.unwrap();
-    assert_eq!((b.input, b.cache_read, b.output, b.total()), (4_000, 61_000, 500, 65_500));
+    assert_eq!((b.input, b.cache_read, b.output, total(b)), (4_000, 61_000, 500, 65_500));
 }
 
 /// An undo takes the undone turns out of the conversation, and the context with them: a later
