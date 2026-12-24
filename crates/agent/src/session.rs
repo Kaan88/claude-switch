@@ -499,6 +499,8 @@ struct State {
     /// for a later step, so the model does not read it as part of them.
     answered: bool,
     reverting: bool,
+    /// The tab has requested file work but the worker may not yet have started.
+    revert_pending: bool,
     /// The window moves the tab to another model. Only same-endpoint reports may start.
     switching: bool,
     report_before_switch: bool,
@@ -507,6 +509,21 @@ struct State {
     /// A pending model pick was invalidated: the session stays suspended for automatic and new
     /// requests until the window clears it on a valid choice.
     selection_invalid: bool,
+}
+
+/// Blocks new turns from the request through publication of the worker result.
+/// The session may close before the window sees that result.
+pub struct PendingRevert(std::sync::Weak<Inner>);
+
+impl Drop for PendingRevert {
+    fn drop(&mut self) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.state.lock().unwrap().revert_pending = false;
+            if inner.undo.staged_message_id().is_none() {
+                inner.wake_soon();
+            }
+        }
+    }
 }
 
 /// Excludes turns and replacement without holding the session lock over file I/O.
@@ -529,7 +546,7 @@ impl Drop for Reverting<'_> {
 impl State {
     /// Automatic work waits while a model switch is pending or an invalidated pick awaits a choice.
     pub(super) fn suspended(&self) -> bool {
-        self.reverting || self.switching || self.selection_invalid
+        self.revert_pending || self.reverting || self.switching || self.selection_invalid
     }
 
     fn writes_summary(&self) -> bool {
@@ -1240,8 +1257,12 @@ impl Session {
     // All entry points that write or prepare to write use this guard. A stale reader becomes
     // current, but the action it confirmed against the old view is refused.
     fn action_state(&self) -> Result<(MutexGuard<'_, State>, bool), ActionError> {
+        self.action_state_for(false)
+    }
+
+    fn action_state_for(&self, revert: bool) -> Result<(MutexGuard<'_, State>, bool), ActionError> {
         let mut state = self.inner.state.lock().unwrap();
-        if state.reverting {
+        if state.reverting || (state.revert_pending && !revert) {
             return Err(ActionError::Changed("Wait for Undo or Redo to finish."));
         }
         let before = self.writer_status().is_err().then(|| (self.conversation(), self.staged()));
@@ -1747,10 +1768,15 @@ impl Session {
         Some(prompts[at..].to_vec())
     }
 
+    pub fn reserve_revert(&self) -> PendingRevert {
+        self.inner.state.lock().unwrap().revert_pending = true;
+        PendingRevert(Arc::downgrade(&self.inner))
+    }
+
     /// Undoes to prompt `message_id`: it and what follows are to be hidden, and with `files` the
     /// files Write and Edit changed since go back. Not while a turn runs.
     pub fn stage_undo(&self, message_id: &str, files: bool) -> Result<crate::undo::Staged, String> {
-        let (state, _) = self.action_state().map_err(|e| e.to_string())?;
+        let (state, _) = self.action_state_for(true).map_err(|e| e.to_string())?;
         if state.running || !state.asking.is_empty() {
             return Err("Stop the turn before undoing.".into());
         }
@@ -1789,7 +1815,7 @@ impl Session {
         restore_files: bool,
         confirmed: impl FnOnce(Option<&crate::undo::Staged>) -> Result<(), String>,
     ) -> Result<Vec<std::path::PathBuf>, String> {
-        let (state, _) = self.action_state().map_err(|e| e.to_string())?;
+        let (state, _) = self.action_state_for(true).map_err(|e| e.to_string())?;
         if state.running || !state.asking.is_empty() {
             return Err("Stop the turn before redoing.".into());
         }
@@ -2281,9 +2307,10 @@ impl Session {
             pending_goals: _,        // the tab transfers the goal to the replacement
             report_before_switch: _, // recomputed for the destination
             wake_refusal: _,         // the replacement rechecks its ledger
-            reverting: _,            // action_state excludes an undo or redo
-            switching: _,            // carried by window's Meter::transfer_to into replacement
-            selection_invalid: _,    // carried by window's Meter::transfer_to into replacement
+            revert_pending: _,
+            reverting: _,         // action_state excludes an undo or redo
+            switching: _,         // carried by window's Meter::transfer_to into replacement
+            selection_invalid: _, // carried by window's Meter::transfer_to into replacement
         } = &*state;
         if *running || !asking.is_empty() {
             return Err("Wait for the turn to finish.".into());
@@ -3002,6 +3029,9 @@ impl Session {
     fn finish_card(&self, id: &str, policy: Option<&str>, answer: Answer, by: By, on_answer: impl FnOnce()) -> bool {
         let mut by_rule = by == By::Rule;
         let mut state = self.inner.state.lock().unwrap();
+        if state.revert_pending {
+            return false;
+        }
         let Some(at) = state.asking.iter().position(|a| a == id) else { return false };
         if by_rule && state.recovered.contains(id) {
             return false;
@@ -4461,6 +4491,7 @@ impl Inner {
                 let mut unsent: Vec<_> = self.events.steering.lock().unwrap().drain(..).collect();
                 if !unsent.is_empty()
                     || cancel.is_cancelled()
+                    || state.revert_pending
                     || end.gives_back()
                     || state.selection_invalid
                     || self.store.has_unsaved_results()
@@ -4617,7 +4648,7 @@ impl Inner {
             }
             let keys = session.redactor();
             let state = &mut *state.lock().unwrap();
-            if state.selection_invalid {
+            if state.selection_invalid || state.revert_pending {
                 return Vec::new();
             }
             // A queued handover must pass through enter's destination check.

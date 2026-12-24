@@ -687,6 +687,9 @@ enum Reverted {
 }
 
 struct Inner {
+    #[cfg(test)]
+    revert_gate: Option<std::sync::mpsc::Receiver<()>>,
+    revert_hold: Option<claude_switch_agent::session::PendingRevert>,
     reverting: Option<mdshared_app::job::Job<Result<Reverted, String>>>,
     session: Arc<Session>,
     model_lookup: Option<ModelLookup>,
@@ -1067,6 +1070,9 @@ impl NativePort {
             meter,
             pages: 1,
             pending_undo: None,
+            #[cfg(test)]
+            revert_gate: None,
+            revert_hold: None,
             reverting: None,
             mask_revision: 0,
             mcp_waiting: Vec::new(),
@@ -1396,6 +1402,9 @@ impl Inner {
 
     /// Whether the message may go now, were it the first of the line.
     fn turn_of(&mut self, message: &Waiting, text: &PromptText) -> Turn {
+        if self.revert_hold.is_some() {
+            return Turn::Wait("Waiting for Undo or Redo");
+        }
         if self.stopping {
             if self.session.is_running() || self.status.run != RunState::Idle {
                 return Turn::Wait(AFTER_STOP);
@@ -1458,6 +1467,9 @@ impl Inner {
     /// Sends the line's messages from the front until one has to wait, and says for each that
     /// waits what it waits for.
     fn advance_line(&mut self) {
+        if self.revert_hold.is_some() {
+            return;
+        }
         if self.changing_target() {
             self.leave_target();
         }
@@ -2376,6 +2388,9 @@ impl Inner {
             }
             Command::RevertStage { message_id, files } => self.stage_undo(message_id, files),
             Command::RevertClear { expected, restore_files } => {
+                if self.revert_hold.is_some() {
+                    return;
+                }
                 self.revert_job(RevertBusy::Clearing, move |session| {
                     session
                         .redo_if(restore_files, |staged| confirmed_undo(staged, &expected, session))
@@ -3382,7 +3397,7 @@ impl Inner {
         }
         let own_idle = self.status.run == RunState::Idle && self.status.asks.is_empty();
         let children = self.status.panels.children.iter().any(|c| c.state.active());
-        let idle = own_idle && !children && self.reverting.is_none();
+        let idle = own_idle && !children && self.revert_hold.is_none();
         let switching = self.meter.switch.lock().unwrap().is_some();
         let reports = self.session.waiting_reports();
         if self.status.native_reports != reports {
@@ -3523,6 +3538,7 @@ impl Inner {
         if self.reverting.is_some() {
             return;
         }
+        self.reserve_revert();
         self.meter.limit.lock().unwrap().clear();
         if let Some(goal) = self.meter.goal.lock().unwrap().as_mut() {
             goal.pause("Paused");
@@ -3539,6 +3555,24 @@ impl Inner {
         });
     }
 
+    fn reserve_revert(&mut self) {
+        self.revert_hold.get_or_insert_with(|| self.session.reserve_revert());
+        self.meter.idle.store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    // Undo changes which conversation a pending send would go to. Keep the
+    // outgoing text for the user, even if the file worker could not start.
+    fn release_revert(&mut self, staged_or_failed: bool) {
+        if staged_or_failed {
+            self.line.clear();
+            self.status.native_line.clear();
+            self.meter.switch_sends.lock().unwrap().clear();
+            self.end_picture_check();
+            self.note_waits();
+        }
+        self.revert_hold = None;
+    }
+
     fn revert_job(
         &mut self,
         busy: RevertBusy,
@@ -3547,16 +3581,29 @@ impl Inner {
         if self.reverting.is_some() {
             return;
         }
+        self.reserve_revert();
         let session = self.session.clone();
         let wake = self.wake.clone();
         self.status_changed = true;
-        match mdshared_app::job::Job::start(move || wake(), move |_, _| run(&session)) {
+        #[cfg(test)]
+        let gate = self.revert_gate.take();
+        match mdshared_app::job::Job::start(
+            move || wake(),
+            move |_, _| {
+                #[cfg(test)]
+                if let Some(gate) = gate {
+                    let _ = gate.recv();
+                }
+                run(&session)
+            },
+        ) {
             Ok(job) => {
                 self.reverting = Some(job);
                 self.meter.idle.store(false, std::sync::atomic::Ordering::Relaxed);
                 self.status.revert_busy = Some(busy);
             }
             Err(e) => {
+                self.release_revert(true);
                 self.status.revert_busy = None;
                 self.notice(&e.to_string());
             }
@@ -3568,6 +3615,7 @@ impl Inner {
         self.reverting = None;
         self.status.revert_busy = None;
         self.status_changed = true;
+        self.release_revert(!matches!(result, Some(Ok(Reverted::Redone(_)))));
         match result.unwrap_or_else(|| Err("Undo or Redo was interrupted.".into())) {
             Ok(Reverted::Redone(left)) => {
                 self.status.revert = None;

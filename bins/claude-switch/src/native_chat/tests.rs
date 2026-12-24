@@ -4355,3 +4355,49 @@ fn native_alerts_show_the_command_and_plain_answer_unless_hidden() {
     pane.port.inner.lock().unwrap().session.protect_key(&Secret::new("the file"));
     assert!(!pane.alert(true).contains("the file"));
 }
+
+#[test]
+fn undo_reserves_idle_before_the_file_worker_runs() {
+    for fail in [false, true] {
+        let (_keep, gate) = mpsc::channel();
+        let model =
+            FakeModel::start(vec![answer("First."), Reply::Gate(gate, Box::new(answer("Wait"))), answer("Unexpected")]);
+        let mut pane = open(&model, &tempfile_dir("undo-worker-gate"));
+        pane.send(1, "first", "First prompt");
+        pane.until("first turn", |p| p.status.run == RunState::Idle && p.status.outgoing.is_empty());
+        pane.send(2, "running", "Running prompt");
+        pane.until("second call", |_| model.model_requests().len() == 2);
+        pane.send(3, "queued", "Queued prompt");
+        let session = pane.port.inner.lock().unwrap().session.clone();
+        assert!(pane.port.send(Command::SendNow { id: "queued".into() }));
+        // The turn has stopped but its Idle event hasn't reached the window.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while session.is_running() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let (release, gate) = mpsc::channel();
+        pane.port.inner.lock().unwrap().revert_gate = Some(gate);
+        let message_id = if fail { "not-a-prompt" } else { "first" };
+        assert!(pane.port.send(Command::RevertStage { message_id: message_id.into(), files: false }));
+        pane.drain();
+        assert!(!session.is_running(), "the line started a turn before the Undo worker");
+        assert!(session.is_suspended());
+        release.send(()).unwrap();
+        pane.until("worker finished", |p| p.status.revert_busy.is_none());
+        assert_eq!(pane.status.revert.is_none(), fail);
+        assert_eq!(pane.status.outgoing[0].state, SendState::Held);
+        assert_eq!(model.model_requests().len(), 2);
+        if let Some(expected) = pane.status.revert.clone() {
+            let (release, gate) = mpsc::channel();
+            pane.port.inner.lock().unwrap().revert_gate = Some(gate);
+            assert!(pane.port.send(Command::RevertClear { expected, restore_files: false }));
+            pane.drain();
+            assert!(session.is_suspended());
+            release.send(()).unwrap();
+            pane.until("redo", |p| p.status.revert.is_none());
+            assert_eq!(pane.status.outgoing[0].state, SendState::Held);
+            assert!(!session.is_suspended());
+        }
+    }
+}
