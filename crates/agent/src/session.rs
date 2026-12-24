@@ -1242,7 +1242,7 @@ impl Session {
     fn action_state(&self) -> Result<(MutexGuard<'_, State>, bool), ActionError> {
         let mut state = self.inner.state.lock().unwrap();
         if state.reverting {
-            return Err(ActionError::Changed("Wait for Undo or Redo to finish.".into()));
+            return Err(ActionError::Changed("Wait for Undo or Redo to finish."));
         }
         let before = self.writer_status().is_err().then(|| (self.conversation(), self.staged()));
         let taken = self.take_writer(&mut state).map_err(|e| ActionError::Writer(e.to_string()))?;
