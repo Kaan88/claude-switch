@@ -3713,6 +3713,8 @@ impl Chat {
             native_goal: None,
             next_prompt: None,
             native_switch_waiting: false,
+            native_reports: None,
+            native_alert: None,
             native_sends_waiting: Vec::new(),
             native_sends_redo: Vec::new(),
             native_line: Vec::new(),

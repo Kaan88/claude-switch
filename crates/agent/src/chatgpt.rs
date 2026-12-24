@@ -88,6 +88,12 @@ impl Grant {
         })
     }
 
+    /// Comparison with a previously stored sign-in only. New sign-ins must
+    /// verify the token with the issuer before trusting this identity.
+    pub fn subject(&self) -> Option<String> {
+        claims(self.id_token.as_deref()?)["sub"].as_str().map(str::to_owned)
+    }
+
     /// Whether the user let Switch use their plan.
     pub fn uses_plan(&self) -> bool {
         self.scope.split_whitespace().any(|s| s == PLAN_SCOPE)
@@ -112,6 +118,11 @@ fn client() -> Result<reqwest::Client, String> {
 /// Reads the sign-in server's endpoints from its discovery document. Only https addresses are
 /// taken, except from a stand-in server on this computer.
 pub fn discover(issuer: &str) -> Result<Endpoints, String> {
+    discovery(issuer).map(|(endpoints, _)| endpoints)
+}
+
+/// The account picker also verifies the ID token against this issuer's published keys.
+pub fn discovery(issuer: &str) -> Result<(Endpoints, Option<String>), String> {
     let url = format!("{}/.well-known/openid-configuration", issuer.trim_end_matches('/'));
     let client = client()?;
     let v: Value = crate::runtime::get().block_on(async {
@@ -125,11 +136,14 @@ pub fn discover(issuer: &str) -> Result<Endpoints, String> {
     let local = issuer.starts_with(LOCAL);
     let safe = |u: &&str| u.starts_with("https://") || (local && u.starts_with(LOCAL));
     let s = |k: &str| v[k].as_str().filter(safe).map(str::to_owned);
-    Ok(Endpoints {
-        authorize: s("authorization_endpoint").ok_or("OpenAI's sign-in names no authorization address")?,
-        token: s("token_endpoint").ok_or("OpenAI's sign-in names no token address")?,
-        revoke: s("revocation_endpoint"),
-    })
+    Ok((
+        Endpoints {
+            authorize: s("authorization_endpoint").ok_or("OpenAI's sign-in names no authorization address")?,
+            token: s("token_endpoint").ok_or("OpenAI's sign-in names no token address")?,
+            revoke: s("revocation_endpoint"),
+        },
+        s("jwks_uri"),
+    ))
 }
 
 fn random(bytes: usize) -> Result<String, String> {
@@ -238,6 +252,20 @@ impl Pending {
     /// The address to open in the browser.
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    /// Only for reauthorization of the registration that issued this token.
+    pub fn hint(&mut self, token: &str) {
+        if self.client_id != DYNAMIC
+            && let Ok(mut url) = url::Url::parse(&self.url)
+        {
+            url.query_pairs_mut().append_pair("id_token_hint", token);
+            // Keep the complete encoded address below the Windows shell limit.
+            // The hint is optional. Never truncate the token or the authorization URL.
+            if url.as_str().len() < 2080 {
+                self.url = url.into();
+            }
+        }
     }
 
     /// Waits up to `limit` for the browser to come back, then exchanges the code for tokens.
@@ -443,19 +471,34 @@ pub fn refresh_checked(token_url: &str, grant: &Grant) -> Result<Grant, TokenErr
 
 /// Ends the sign-in at OpenAI: the refresh token stops working.
 pub fn revoke(revoke_url: &str, grant: &Grant) -> Result<(), String> {
-    revoke_with_timeout(revoke_url, grant, HTTP_LIMIT)
+    // Retry only transport errors and server failures. Never include the request in diagnostics.
+    for delay in [0, 250, 1000] {
+        if delay != 0 {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+        match revoke_once(revoke_url, grant, HTTP_LIMIT) {
+            Ok(()) => return Ok(()),
+            Err(false) => break,
+            Err(true) => {}
+        }
+    }
+    Err("OpenAI did not confirm sign-out.".into())
 }
 
 pub fn revoke_with_timeout(revoke_url: &str, grant: &Grant, timeout: Duration) -> Result<(), String> {
-    let client = client()?;
+    revoke_once(revoke_url, grant, timeout).map_err(|_| "OpenAI did not confirm sign-out.".to_string())
+}
+
+fn revoke_once(revoke_url: &str, grant: &Grant, timeout: Duration) -> Result<(), bool> {
+    let client = client().map_err(|_| false)?;
     let form = [
         ("token", grant.refresh.as_str()),
         ("token_type_hint", "refresh_token"),
         ("client_id", grant.client_id.as_str()),
     ];
     crate::runtime::get().block_on(async {
-        let r = client.post(revoke_url).timeout(timeout).form(&form).send().await.map_err(|e| e.to_string())?;
-        if r.status().is_success() { Ok(()) } else { Err(format!("OpenAI answered {}", r.status())) }
+        let r = client.post(revoke_url).timeout(timeout).form(&form).send().await.map_err(|_| true)?;
+        if r.status() == reqwest::StatusCode::OK { Ok(()) } else { Err(r.status().is_server_error()) }
     })
 }
 
@@ -570,6 +613,15 @@ impl Signed {
         })
         .await
         .map_err(|_| "The refresh failed")?
+    }
+
+    /// Called by the credential worker. Serialize a replacement with refresh,
+    /// keeping the working grant live if the new one cannot be stored.
+    pub fn replace_after(&self, save: impl FnOnce() -> Result<(), String>) -> Result<Grant, String> {
+        let grant = self.grant.blocking_lock();
+        save()?;
+        self.end();
+        Ok(grant.clone())
     }
 
     /// Wait for any rotating refresh, then prevent new requests and return the latest grant.

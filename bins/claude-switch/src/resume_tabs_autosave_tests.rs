@@ -176,8 +176,7 @@ fn restoring_private_and_owner_native_rows_keeps_both_drafts_and_each_held_messa
         cold_minutes: None,
         models: vec![NativeModel {
             id: "sonnet".into(),
-            context_window: None,
-            manual_window: false,
+            window: Default::default(),
             efforts: Vec::new(),
             default_effort: None,
         }],

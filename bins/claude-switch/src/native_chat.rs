@@ -328,12 +328,12 @@ impl Meter {
             next.selection_invalid.store(invalid, Ordering::Release);
             slot.upgrade()
         };
-        if let Some(session) = next_session {
+        if let Some(session) = next_session.as_ref() {
             if invalid {
                 session.selection_invalid(true);
             }
-            if pending_switch.is_some() {
-                session.switching(true);
+            if let Some(pick) = pending_switch.as_ref() {
+                next.hold_switch(session, pick);
             }
         }
 
@@ -356,7 +356,7 @@ impl Meter {
         match kind {
             ReplaceKind::ModelSwitch { reviewer } => {
                 if let Some(mut g) = goal.lock().unwrap().take() {
-                    g.switched(reviewer.map(|c| *c));
+                    g.switched(next_session.as_deref(), reviewer.map(|c| *c));
                     *next.goal.lock().unwrap() = Some(g);
                 }
                 *next.switch_sends.lock().unwrap() = std::mem::take(&mut *switch_sends.lock().unwrap());
@@ -374,7 +374,7 @@ impl Meter {
             ReplaceKind::McpRestart | ReplaceKind::FolderMove { .. } => {
                 *next.limit.lock().unwrap() = std::mem::take(&mut *limit.lock().unwrap());
                 if let Some(mut g) = goal.lock().unwrap().take() {
-                    g.switched(None);
+                    g.switched(next_session.as_deref(), None);
                     *next.goal.lock().unwrap() = Some(g);
                 }
                 *next.switch_sends.lock().unwrap() = std::mem::take(&mut *switch_sends.lock().unwrap());
@@ -435,6 +435,16 @@ impl Meter {
         (self.handover_waiting.load(Acquire) || self.handover_writing.load(Acquire)).then_some(CHANGE_AFTER_HANDOVER)
     }
 
+    fn hold_switch(&self, session: &Session, pick: &ModelRef) {
+        if self.opened.as_ref().is_some_and(|on| on.model.provider == pick.provider)
+            && !self.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            session.switching_on_endpoint();
+        } else {
+            session.switching(true);
+        }
+    }
+
     /// False if the pick is refused.
     pub(crate) fn pick_before_ready(&self, model: ModelRef) -> bool {
         if self.change_refused().is_some() {
@@ -443,12 +453,12 @@ impl Meter {
         let session = {
             let mut switch = self.switch.lock().unwrap();
             let slot = self.session.lock().unwrap();
-            *switch = Some(model);
+            *switch = Some(model.clone());
             self.selection_invalid.store(false, std::sync::atomic::Ordering::Release);
             slot.upgrade()
         };
         if let Some(session) = session {
-            session.switching(true);
+            self.hold_switch(&session, &model);
             session.selection_invalid(false);
         }
         true
@@ -526,8 +536,7 @@ impl Meter {
     }
 
     pub(crate) fn session_at_rest(&self) -> bool {
-        self.session()
-            .is_some_and(|session| !session.is_running() && !session.is_asking() && !session.has_active_children())
+        self.session().is_some_and(|session| session.is_at_rest() && !session.has_active_children())
     }
 
     /// Authoritative check for running background MCP/worker calls: reads the live session's
@@ -626,7 +635,7 @@ fn worker_runs_of(
     use crate::opencode_chat::session::worker_runs::started_jobs;
     let mut runs: Vec<WorkerRun> = Vec::new();
     for s in shown.iter().filter(|s| !s.inherited && undone.is_none_or(|at| s.message < at)) {
-        let ShownKind::Tool { id, name, input, result: Some((text, false)) } = &s.kind else { continue };
+        let ShownKind::Tool { id, name, input, result: Some((text, false)), .. } = &s.kind else { continue };
         if !(name.starts_with(claude_switch_agent::mcp::PREFIX) && name.ends_with("__run")) {
             continue;
         }
@@ -671,7 +680,16 @@ pub struct NativePort {
     wake: Wake,
 }
 
+enum Reverted {
+    Staged(Staged, bool),
+    Redone(Vec<PathBuf>),
+}
+
 struct Inner {
+    #[cfg(test)]
+    revert_gate: Option<std::sync::mpsc::Receiver<()>>,
+    revert_hold: Option<claude_switch_agent::session::PendingRevert>,
+    reverting: Option<mdshared_app::job::Job<Result<Reverted, String>>>,
     session: Arc<Session>,
     model_lookup: Option<ModelLookup>,
     /// The time limit of the picture check the line waits for.
@@ -684,9 +702,9 @@ struct Inner {
     stopping: bool,
     /// Submissions the pane still saves before it sends them, each with the goal it stands behind.
     submitting: Vec<(String, Option<u64>)>,
-    /// Those that were being saved behind a handover's summary that then stayed here: they speak of
-    /// what only the summary tells, so they are held with it.
-    without_summary: Vec<String>,
+    /// The pane was still saving these when a handover stayed here or Undo changed
+    /// the conversation. Keep them held even if the operation failed.
+    hold_after_save: Vec<String>,
     /// The messages the notice of a missing picture speaks of.
     refused_without_picture: Vec<String>,
     status: Status,
@@ -977,8 +995,8 @@ impl NativePort {
             if meter.selection_invalid.load(std::sync::atomic::Ordering::Acquire) {
                 session.selection_invalid(true);
             }
-            if switch.is_some() {
-                session.switching(true);
+            if let Some(pick) = switch.as_ref() {
+                meter.hold_switch(&session, pick);
             }
             *slot = Arc::downgrade(&session);
         }
@@ -1020,7 +1038,7 @@ impl NativePort {
             line: Vec::new(),
             stopping: false,
             submitting: Vec::new(),
-            without_summary: Vec::new(),
+            hold_after_save: Vec::new(),
             refused_without_picture: Vec::new(),
             status,
             status_changed: true,
@@ -1051,6 +1069,10 @@ impl NativePort {
             meter,
             pages: 1,
             pending_undo: None,
+            #[cfg(test)]
+            revert_gate: None,
+            revert_hold: None,
+            reverting: None,
             mask_revision: 0,
             mcp_waiting: Vec::new(),
             viewing: None,
@@ -1236,6 +1258,7 @@ impl Inner {
     fn start_turn(&mut self) {
         if self.status.run != RunState::Running {
             self.status.run = RunState::Running;
+            self.status.native_alert = None;
             self.status.turn_number += 1;
             self.status_changed = true;
         }
@@ -1274,8 +1297,8 @@ impl Inner {
 
     fn send_text(&mut self, id: String, text: PromptText, expected: Option<&RevertInfo>) -> bool {
         let behind = self.sent_behind(&id);
-        if let Some(i) = self.without_summary.iter().position(|w| *w == id) {
-            self.without_summary.remove(i);
+        if let Some(i) = self.hold_after_save.iter().position(|w| *w == id) {
+            self.hold_after_save.remove(i);
             self.set_outgoing(&id, text, SendState::Held);
             return true;
         }
@@ -1321,7 +1344,11 @@ impl Inner {
         if let Some(goal) = self.meter.goal.lock().unwrap().as_mut().filter(|goal| goal.unstarted().is_some()) {
             goal.pause("Paused");
         }
-        self.without_summary = self.submitting.iter().map(|(id, _)| id.clone()).collect();
+        self.hold_submitting();
+    }
+
+    fn hold_submitting(&mut self) {
+        self.hold_after_save = self.submitting.iter().map(|(id, _)| id.clone()).collect();
     }
 
     /// Sends the message now if nothing sent before it still waits, else at the end of the line.
@@ -1336,7 +1363,7 @@ impl Inner {
         self.take_switch_sends();
         if self.line.is_empty() {
             match self.turn_of(&message, &text) {
-                Turn::Go => return self.deliver(message.id, text, message.expected.as_ref()),
+                Turn::Go => return self.deliver(message, text),
                 Turn::Unsent(why) => {
                     self.picture_unsent(&message.id, text, why);
                     return true;
@@ -1378,6 +1405,9 @@ impl Inner {
 
     /// Whether the message may go now, were it the first of the line.
     fn turn_of(&mut self, message: &Waiting, text: &PromptText) -> Turn {
+        if self.revert_hold.is_some() {
+            return Turn::Wait("Waiting for Undo or Redo");
+        }
         if self.stopping {
             if self.session.is_running() || self.status.run != RunState::Idle {
                 return Turn::Wait(AFTER_STOP);
@@ -1385,7 +1415,13 @@ impl Inner {
             self.stopping = false;
         }
         // A goal waits for a staged undo itself: the message says so then, instead of waiting too.
-        if message.behind.is_some() && message.behind == self.goal_first() && self.session.staged().is_none() {
+        // Only idle submissions compete with the goal for a new turn.
+        // A running turn takes steering at its next step.
+        if message.behind.is_some()
+            && (text.handover || !self.session.is_running())
+            && message.behind == self.goal_first()
+            && self.session.staged().is_none()
+        {
             return Turn::Wait(AFTER_GOAL);
         }
         if text.pictures.is_empty() {
@@ -1434,6 +1470,9 @@ impl Inner {
     /// Sends the line's messages from the front until one has to wait, and says for each that
     /// waits what it waits for.
     fn advance_line(&mut self) {
+        if self.revert_hold.is_some() {
+            return;
+        }
         if self.changing_target() {
             self.leave_target();
         }
@@ -1455,7 +1494,7 @@ impl Inner {
                     }
                     Turn::Go => {
                         self.line.remove(0);
-                        if !self.deliver(head.id, outgoing.text, head.expected.as_ref()) {
+                        if !self.deliver(head, outgoing.text) {
                             // Nothing may overtake it: the ones behind it stay held too.
                             self.line.clear();
                         }
@@ -1523,7 +1562,9 @@ impl Inner {
 
     /// Gives the message to the session, whose endpoint, model and effort never change. Only for a
     /// message whose target was found to be this session's right before.
-    fn deliver(&mut self, id: String, text: PromptText, expected: Option<&RevertInfo>) -> bool {
+    fn deliver(&mut self, message: Waiting, text: PromptText) -> bool {
+        let id = message.id.clone();
+        let expected = message.expected.as_ref();
         use claude_switch_agent::session::ActionError;
 
         let outgoing = self.status.outgoing.iter().any(|o| o.id == id);
@@ -1543,6 +1584,17 @@ impl Inner {
                     .map_err(ActionError::Undo)?;
                 self.send_as(&id, prompt, pastes, boundary.as_ref(), text.handover)
             })
+        } else if let Some(goal) = message.behind.filter(|g| Some(*g) == self.goal_first() && !text.handover) {
+            match self.session.steer_before_idle(id.clone(), prompt, pastes, goal) {
+                Ok(None) => {
+                    self.set_outgoing(&id, text, SendState::Held);
+                    self.line.insert(0, message);
+                    self.note_waits();
+                    return true;
+                }
+                Ok(Some(sent)) => Ok(sent),
+                Err(e) => Err(e),
+            }
         } else {
             self.send_as(&id, prompt, pastes, None, text.handover)
         };
@@ -2115,7 +2167,7 @@ impl Inner {
                 text.handover |= handover;
                 // The pane found it bound to this session's model: a pick on the same endpoint
                 // waits until it is through.
-                if handover && !self.changing_endpoint() {
+                if handover && !self.hold_after_save.contains(&id) && !self.changing_endpoint() {
                     self.meter.limit.lock().unwrap().clear();
                     let behind = self.sent_behind(&id);
                     self.submit(Waiting { id, expected: None, behind }, text);
@@ -2140,7 +2192,12 @@ impl Inner {
                         .filter(|o| o.state == SendState::Queued)
                         .map(|o| Waiting { id: o.id.clone(), expected: None, behind: None })
                         .collect();
-                    self.stop_all();
+                    if !self.session.stop_if_queued(Some(&id)) {
+                        self.notice(WENT_IN);
+                        return;
+                    }
+                    self.stop_requested();
+                    self.stopped(true);
                     // Only what the session's queue gives back: what waited behind it stays held.
                     self.line = batch;
                 }
@@ -2179,7 +2236,7 @@ impl Inner {
                     let known = self.status.outgoing.iter().any(|o| o.id == u.id);
                     let summary = u.text.handover && !known && !self.session.has_submission(&u.id);
                     self.sent_behind(&u.id);
-                    self.without_summary.retain(|id| *id != u.id);
+                    self.hold_after_save.retain(|id| *id != u.id);
                     self.adopt(u);
                     if summary {
                         self.summary_stays();
@@ -2347,28 +2404,21 @@ impl Inner {
             }
             Command::RevertStage { message_id, files } => self.stage_undo(message_id, files),
             Command::RevertClear { expected, restore_files } => {
-                match self.session.redo_if(restore_files, |staged| confirmed_undo(staged, &expected, &self.session)) {
-                    Ok(left) => {
-                        self.status.revert = None;
-                        self.built = self.built.map(|_| u64::MAX);
-                        self.turn_diff();
-                        self.status_changed = true;
-                        if !left.is_empty() {
-                            self.notice(&format!(
-                                "{} changed after the undo and {} left as {}.",
-                                files_named(&left, self.session.cwd()),
-                                if left.len() == 1 { "was" } else { "were" },
-                                if left.len() == 1 { "it is" } else { "they are" },
-                            ));
-                        }
-                    }
-                    Err(e) => self.notice(&e),
+                if self.revert_hold.is_some() {
+                    return;
                 }
+                self.revert_job(RevertBusy::Clearing, move |session| {
+                    session
+                        .redo_if(restore_files, |staged| confirmed_undo(staged, &expected, session))
+                        .map(Reverted::Redone)
+                });
             }
             Command::Model(m) => {
                 const WAIT: &str = "The model changes once this turn is over.";
                 let shown = self.status.model.as_ref() == Some(&m);
                 let rebinding = self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed);
+                let same_endpoint =
+                    !rebinding && self.status.model.as_ref().is_some_and(|old| old.provider == m.provider);
                 let queued = {
                     let mut pending = self.meter.switch.lock().unwrap();
                     if pending.as_ref().is_some_and(|old| old.provider != m.provider) {
@@ -2385,7 +2435,11 @@ impl Inner {
                 };
                 if queued {
                     self.meter.limit.lock().unwrap().clear();
-                    self.session.switching(true);
+                    if same_endpoint {
+                        self.session.switching_on_endpoint();
+                    } else {
+                        self.session.switching(true);
+                    }
                     self.meter.selection_invalid.store(false, std::sync::atomic::Ordering::Release);
                     self.session.selection_invalid(false);
                     if self.session.is_running() || self.session.is_asking() {
@@ -2525,13 +2579,23 @@ impl Inner {
 
     /// The user's Stop: also a compaction or a handover asked for earlier starts no more.
     fn stop_all(&mut self) {
+        self.stop_requested();
+        self.stop();
+    }
+
+    fn stop_requested(&self) {
         self.meter.compact.store(false, std::sync::atomic::Ordering::Relaxed);
         self.meter.stop_asked.store(true, std::sync::atomic::Ordering::Release);
-        self.stop();
     }
 
     /// Ends the turn and everything that would send by itself. The messages stay, held.
     fn stop(&mut self) {
+        let active = self.session.is_running() || self.session.is_asking();
+        self.session.stop();
+        self.stopped(active);
+    }
+
+    fn stopped(&mut self, active: bool) {
         self.meter.switch_sends.lock().unwrap().clear();
         self.line.clear();
         self.end_picture_check();
@@ -2548,8 +2612,6 @@ impl Inner {
         if self.status.next_prompt.take().is_some() {
             self.status_changed = true;
         }
-        let active = self.session.is_running() || self.session.is_asking();
-        self.session.stop();
         if self.status.retry.take().is_some() {
             self.status_changed = true;
         }
@@ -2797,6 +2859,16 @@ impl Inner {
                 }
             }
             Event::Idle(end) => {
+                // Steering not taken by the final step belongs back in the
+                // line ahead of later sends. A Stop or failure returns it
+                // through Unsent instead.
+                for (id, behind) in self.session.take_deferred_steering().into_iter().rev() {
+                    if let Some(o) = self.status.outgoing.iter_mut().find(|o| o.id == id) {
+                        o.state = SendState::Held;
+                        self.line.insert(0, Waiting { id, behind, expected: None });
+                        self.status_changed = true;
+                    }
+                }
                 if self.status.retry.take().is_some() {
                     self.status_changed = true;
                 }
@@ -2867,6 +2939,16 @@ impl Inner {
                 } else {
                     Vec::new()
                 };
+                self.status.native_alert = match &end {
+                    End::Done => self.session.conversation().last().map(|m| {
+                        let answer = self.session.mask_ended_text(&m.as_concat_text());
+                        let plain = crate::remote::plain_markdown(&answer.chars().take(4096).collect::<String>());
+                        self.session.mask_ended_text(&plain).chars().take(300).collect()
+                    }),
+                    End::Stopped => Some("Stopped".into()),
+                    End::TurnLimit => Some(self.session.budget_notice().to_string()),
+                    End::Failed { .. } => None,
+                };
                 let reason = match end {
                     End::Done => {
                         if let Some(window) = self.pending_overflow_notice.take() {
@@ -2911,6 +2993,7 @@ impl Inner {
                     }
                 };
                 if let Some(reason) = &reason {
+                    self.status.native_alert = Some(reason.clone());
                     self.notice(reason);
                     // A full conversation stays full until it is compacted.
                     self.failure_notice = self.status.notice.clone().filter(|_| reason != CONTEXT_FULL);
@@ -3139,6 +3222,7 @@ impl Inner {
     }
 
     fn drain(&mut self) -> Vec<Update> {
+        self.finish_revert();
         let revision = self.session.mask_revision();
         if revision != self.mask_revision {
             self.mask_revision = revision;
@@ -3339,16 +3423,14 @@ impl Inner {
         }
         let own_idle = self.status.run == RunState::Idle && self.status.asks.is_empty();
         let children = self.status.panels.children.iter().any(|c| c.state.active());
-        let idle = own_idle && !children;
+        let idle = own_idle && !children && self.revert_hold.is_none();
         let switching = self.meter.switch.lock().unwrap().is_some();
-        let waiting_for_summary = switching && self.meter.writing.load(std::sync::atomic::Ordering::Acquire);
-        let waiting_for_children = switching
-            && !waiting_for_summary
-            && !self.session.is_running()
-            && !self.session.is_asking()
-            && !self.meter.has_running_calls()
-            && self.session.has_active_children();
-        let switch_waiting = waiting_for_summary || waiting_for_children;
+        let reports = self.session.waiting_reports();
+        if self.status.native_reports != reports {
+            self.status.native_reports = reports;
+            self.status_changed = true;
+        }
+        let switch_waiting = switching;
         if self.status.native_switch_waiting != switch_waiting {
             self.status.native_switch_waiting = switch_waiting;
             if !switch_waiting && matches!(self.status.notice.as_deref(), Some(WAITS_FOR_SUMMARY | WAITS_FOR_CHILDREN))
@@ -3479,6 +3561,10 @@ impl Inner {
     /// Undo to prompt `message_id`: a turn that runs is stopped first, and the undo is staged
     /// once it is over.
     fn stage_undo(&mut self, message_id: String, files: bool) {
+        if self.reverting.is_some() {
+            return;
+        }
+        self.reserve_revert();
         self.meter.limit.lock().unwrap().clear();
         if let Some(goal) = self.meter.goal.lock().unwrap().as_mut() {
             goal.pause("Paused");
@@ -3490,10 +3576,89 @@ impl Inner {
             self.stop();
             return;
         }
+        self.revert_job(RevertBusy::Staging { message_id: message_id.clone() }, move |session| {
+            session.stage_undo(&message_id, files).map(|staged| Reverted::Staged(staged, files))
+        });
+    }
+
+    fn reserve_revert(&mut self) {
+        self.revert_hold.get_or_insert_with(|| self.session.reserve_revert());
+        self.meter.idle.store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    // Undo changes which conversation a pending send would go to. Keep the
+    // outgoing text for the user, even if the file worker could not start.
+    fn release_revert(&mut self, staged_or_failed: bool) {
+        if staged_or_failed {
+            self.hold_submitting();
+            self.line.clear();
+            self.status.native_line.clear();
+            self.meter.switch_sends.lock().unwrap().clear();
+            self.end_picture_check();
+            self.note_waits();
+        }
+        self.revert_hold = None;
+    }
+
+    fn revert_job(
+        &mut self,
+        busy: RevertBusy,
+        run: impl FnOnce(&Session) -> Result<Reverted, String> + Send + 'static,
+    ) {
+        if self.reverting.is_some() {
+            return;
+        }
+        self.reserve_revert();
+        let session = self.session.clone();
+        let wake = self.wake.clone();
+        self.status_changed = true;
+        #[cfg(test)]
+        let gate = self.revert_gate.take();
+        match mdshared_app::job::Job::start(
+            move || wake(),
+            move |_, _| {
+                #[cfg(test)]
+                if let Some(gate) = gate {
+                    let _ = gate.recv();
+                }
+                run(&session)
+            },
+        ) {
+            Ok(job) => {
+                self.reverting = Some(job);
+                self.meter.idle.store(false, std::sync::atomic::Ordering::Relaxed);
+                self.status.revert_busy = Some(busy);
+            }
+            Err(e) => {
+                self.release_revert(true);
+                self.status.revert_busy = None;
+                self.notice(&e.to_string());
+            }
+        }
+    }
+
+    fn finish_revert(&mut self) {
+        let Some(result) = self.reverting.as_ref().and_then(|job| job.finished()) else { return };
+        self.reverting = None;
         self.status.revert_busy = None;
         self.status_changed = true;
-        match self.session.stage_undo(&message_id, files) {
-            Ok(staged) => {
+        self.release_revert(!matches!(result, Some(Ok(Reverted::Redone(_)))));
+        match result.unwrap_or_else(|| Err("Undo or Redo was interrupted.".into())) {
+            Ok(Reverted::Redone(left)) => {
+                self.status.revert = None;
+                self.built = self.built.map(|_| u64::MAX);
+                self.turn_diff();
+                self.status_changed = true;
+                if !left.is_empty() {
+                    self.notice(&format!(
+                        "{} changed after the undo and {} left as {}.",
+                        files_named(&left, self.session.cwd()),
+                        if left.len() == 1 { "was" } else { "were" },
+                        if left.len() == 1 { "it is" } else { "they are" },
+                    ));
+                }
+            }
+            Ok(Reverted::Staged(staged, files)) => {
                 let cwd = self.session.cwd().to_path_buf();
                 self.status.revert = Some(revert_info(&staged, &cwd, self.session.version()));
                 self.built = self.built.map(|_| u64::MAX);
@@ -4157,7 +4322,7 @@ fn item(s: &Shown, running: bool) -> Item {
         ShownKind::Error(text) => ItemKind::Notice { kind: NoticeKind::ApiError, text: text.clone() },
         ShownKind::Background(text) => ItemKind::Notice { kind: NoticeKind::TaskNotification, text: text.clone() },
         ShownKind::Compacted(text) => ItemKind::Notice { kind: NoticeKind::Compaction, text: text.clone() },
-        ShownKind::Tool { id, name, input, result } => {
+        ShownKind::Tool { id, name, input, result, exit_code } => {
             let summary = claude_switch_core::transcript::tool_summary(name, input);
             let lines =
                 |text: &str| -> Vec<String> { text.lines().take(10).map(|l| l.chars().take(180).collect()).collect() };
@@ -4172,7 +4337,7 @@ fn item(s: &Shown, running: bool) -> Item {
                 (None, _) => None,
             };
             let state = match result {
-                Some((_, true)) => ToolState::Failed,
+                Some((_, true)) => exit_code.map_or(ToolState::Failed, ToolState::Exit),
                 Some((_, false)) => ToolState::Ok,
                 // A call with no result once the turn is over was stopped or refused.
                 None if running => ToolState::Running,
@@ -4193,7 +4358,7 @@ fn item(s: &Shown, running: bool) -> Item {
                 card,
                 denial: result
                     .as_ref()
-                    .filter(|(_, failed)| *failed)
+                    .filter(|(_, failed)| *failed && exit_code.is_none())
                     .and_then(|(text, _)| claude_switch_agent::was_unanswered(text))
                     .map(|question| {
                         let reason = if question { "The agent chose by itself." } else { "The call was not made." };

@@ -2776,3 +2776,27 @@ fn asks_set_deduplicates_duplicate_prompts_for_one_call() {
     let ids: Vec<&str> = asks.asks.iter().map(Ask::id).collect();
     assert_eq!(ids, vec!["call-1", "call-2"]);
 }
+
+#[test]
+fn a_long_subagent_title_can_be_read_before_allowing() {
+    let now = Instant::now();
+    let mut asks = Asks::default();
+    let Ask::Permission(mut request) = sample_permission("long-title", vec![]) else { unreachable!() };
+    request.subagent = Some("Inspect all the files in this directory. ".repeat(25));
+    asks.set(&[Ask::Permission(request)]);
+    let area = Rect::new(0., 0., 420., 245.);
+    paint_asks(&mut asks, area, now);
+    let end = asks.painted.card_over;
+    assert!(end > 0.);
+    asks.card_scroll = end;
+    paint_asks(&mut asks, area, now);
+    assert!(!asks.visible_hit(Hit::AllowOnce));
+    for step in 0..=(end / 50.).ceil() as u32 {
+        asks.card_scroll = (step as f32 * 50.).min(end);
+        paint_asks(&mut asks, area, now);
+        if asks.visible_hit(Hit::AllowOnce) {
+            return;
+        }
+    }
+    panic!("the whole title was visible while scrolling");
+}

@@ -3532,6 +3532,7 @@ mod tests {
             &[],
             None,
             Some(&cancel),
+            &mut None,
         ));
         let took = started.elapsed();
         bash::HOLD.set(None);
@@ -3596,6 +3597,7 @@ mod tests {
                     &[],
                     None,
                     Some(&cancel_bg),
+                    &mut None,
                 ))
             });
             entered_rx.recv().unwrap();
@@ -3636,6 +3638,7 @@ mod tests {
                     &[],
                     None,
                     Some(&cancel_fg),
+                    &mut None,
                 ))
             });
             entered_rx.recv().unwrap();

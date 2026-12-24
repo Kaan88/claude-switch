@@ -367,6 +367,7 @@ pub(crate) fn launch(m: &Message) -> Option<String> {
 #[derive(Default, Clone)]
 pub(crate) struct Scan {
     pub last_notice: bool,
+    pub last_reports: usize,
     pub told: HashSet<String>,
     pub calls: HashSet<String>,
     pub launches: HashSet<String>,
@@ -430,6 +431,10 @@ fn delivery(c: &Conversation, mut visible: bool, recent: usize) -> Scan {
     let messages = c.messages();
     let mut scan = Scan {
         last_notice: messages.last().is_some_and(|m| !crate::history::inherited(m) && is_news(m)),
+        last_reports: messages
+            .last()
+            .filter(|m| !crate::history::inherited(m) && is_news(m))
+            .map_or(0, |m| note(m, "ids").map_or(1, |ids| ids.len().max(1))),
         ..Scan::default()
     };
     let mut answered = false;

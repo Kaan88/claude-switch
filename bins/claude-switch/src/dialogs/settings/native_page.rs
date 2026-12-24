@@ -54,6 +54,8 @@ const KEY_ENV: u32 = 9;
 /// A ChatGPT endpoint's sign-in, sign-out and usage page.
 const SIGN_IN: u32 = 10;
 const SIGN_OUT: u32 = 11;
+const ANOTHER: u32 = 14;
+const CANCEL_LOGIN: u32 = 15;
 const USAGE: u32 = 12;
 /// The endpoint's cold wait: how long a tab on it waits for its cache to go cold (M5 L1).
 const COLD: u32 = 13;
@@ -110,7 +112,7 @@ const SEARCH_KINDS: [&str; 4] = ["SearXNG", "Brave Search", "Tavily", "Exa"];
 pub(super) enum Done {
     Models(Result<claude_switch_agent::probe::ModelRead, String>),
     Test(Result<String, String>),
-    SignIn(Result<crate::chatgpt_login::Stored, String>),
+    SignIn(Result<crate::chatgpt_login::Login, String>),
 }
 
 /// Either a Settings-owned worker job or a reused background model-refresh job.
@@ -154,6 +156,8 @@ pub(crate) struct Read {
     pub(super) origin_binding_failed: bool,
     next_endpoint_slot: usize,
     window_edits: WindowEdits,
+    window_reads: Vec<Endpoint>,
+    reading_reset_window: bool,
     shown_models: std::cell::RefCell<ShownModels>,
     /// Typed keys not saved yet, by their name in the credential store ([`Endpoint::secret`]).
     /// Never shown back, never written anywhere else.
@@ -179,7 +183,7 @@ pub(crate) struct Read {
     mcp_note: Option<String>,
     /// The ChatGPT endpoints signed in, with the account's email when known (read when the page
     /// opens and after a sign-in or sign-out).
-    signed_in: HashMap<String, Option<String>>,
+    signed_in: HashMap<String, AccountState>,
     /// The new search provider's fields as typed.
     new_search_name: String,
     new_search_kind: usize,
@@ -193,7 +197,8 @@ pub(crate) struct Read {
     /// Background auto-mode availability and folder preflight check (tied to tab + folder; B7).
     pub(crate) auto_check: Option<AutoCheckJob>,
     pub(crate) auto_check_generation: u64,
-    revoking: Vec<Job<Result<(), String>>>,
+    signing_in: Option<String>,
+    revoking: Vec<(String, Job<Result<bool, String>>)>,
     model_job_endpoint: Option<(Endpoint, usize, u64)>,
     credentials: key_jobs::Queue,
 }
@@ -424,28 +429,22 @@ pub(super) fn model_rows(st: &AppState, i: usize, e: &Endpoint) -> Vec<Row> {
     rows.push(Row::action(id(i, READ_MODELS), models, "Read models"));
     for (k, m) in e.models.iter().enumerate().take(64) {
         page.shown_models.borrow_mut().insert(id(i, MODEL + k as u32), m.id.clone());
-        let learned = (!m.manual_window).then(|| st.config.native_agent.learned_window(e, &m.id)).flatten();
-        let help = if m.manual_window {
-            "Context window (manual override).".to_owned()
-        } else if let Some(w) = learned {
-            format!("Context window (learned limit: {w}).")
-        } else if m.context_window.is_some() {
-            "Context window (from provider).".to_owned()
-        } else {
-            "Context window in tokens.".to_owned()
+        let learned = m.window.typed.is_none().then(|| st.config.native_agent.learned_window(e, &m.id)).flatten();
+        let used = st.effective_window_for(e, &m.id);
+        let help = match (m.window.typed, used) {
+            (Some(_), _) => "Context window (manual override).".to_owned(),
+            (_, Some(w)) => format!("Using {w} tokens."),
+            _ => "Context window in tokens.".to_owned(),
         };
         rows.push(
             Row::text(
                 id(i, MODEL + k as u32),
                 m.id.clone(),
-                m.context_window.map(|w| w.to_string()).unwrap_or_default(),
+                m.window.typed.or(m.window.reported).map(|w| w.to_string()).unwrap_or_default(),
             )
-            .placeholder(match (e.window_of(&m.id), learned) {
-                (Some(window), _) => format!("{window}, as without the effort"),
-                (None, Some(window)) => format!("{window}, learned"),
-                (None, None) => {
-                    format!("not known, {} assumed", claude_switch_agent::config::effective_window(None))
-                }
+            .placeholder(match used {
+                Some(window) => format!("{window} in use"),
+                None => format!("not known, {} assumed", claude_switch_agent::config::effective_window(None)),
             })
             .help(help),
         );
@@ -456,6 +455,17 @@ pub(super) fn model_rows(st: &AppState, i: usize, e: &Endpoint) -> Vec<Row> {
                 "Reset",
             ));
         }
+    }
+    let identity = e.window_identity();
+    for w in st
+        .config
+        .native_agent
+        .unlisted_windows
+        .iter()
+        .filter(|w| w.endpoint_identity == identity && !e.models.iter().any(|m| m.id == w.model))
+    {
+        let Some(used) = st.effective_window_for(e, &w.model) else { continue };
+        rows.push(Row::header(format!("{} (unlisted) · {used} tokens", w.model)));
     }
     let test = page.notes.get(&e.name).cloned().unwrap_or_else(|| match e.models.first() {
         Some(m) => format!("Test with {}", m.id),
@@ -887,6 +897,8 @@ fn mcp_change(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
     }
 }
 
+type AccountState = Result<Option<String>, String>;
+
 /// A ChatGPT endpoint's rows: who is signed in, sign in or out, the usage page, its models.
 fn chatgpt_rows(st: &AppState, i: usize, e: &claude_switch_core::config::Endpoint) -> Vec<Row> {
     let page = &st.native_page;
@@ -895,12 +907,23 @@ fn chatgpt_rows(st: &AppState, i: usize, e: &claude_switch_core::config::Endpoin
     let mut rows = vec![Row::header(format!("{} · ChatGPT plan", e.name))];
     let state = match (busy, signed) {
         (true, _) => "Working…".to_owned(),
-        (false, Some(Some(email))) => format!("Signed in as {email}"),
-        (false, Some(None)) => "Signed in".to_owned(),
+        (false, Some(Ok(Some(email)))) => format!("Signed in as {email}"),
+        (false, Some(Ok(None))) => "Signed in".to_owned(),
+        (false, Some(Err(why))) => why.clone(),
         (false, None) => "Not signed in".to_owned(),
     };
+    if page.signing_in.as_deref() == Some(&e.name) {
+        rows.push(Row::action(id(i,CANCEL_LOGIN),"Waiting for OpenAI…","Cancel")
+            .help("If OpenAI says the app is only available to workspace members, cancel and choose Use another account. Check the workspace in the new browser page."));
+        return rows;
+    }
+    if page.revoking.iter().any(|(n, _)| n == &e.name) {
+        rows.push(Row::header("Signing out…"));
+        return rows;
+    }
     let again = if signed.is_some() { "Sign in again" } else { "Sign in" };
     rows.push(Row::action(id(i, SIGN_IN), state, again).help("Opens OpenAI's sign-in in your browser."));
+    rows.push(Row::action(id(i, ANOTHER), "Different account or workspace", "Use another account"));
     if signed.is_some() {
         rows.push(Row::action(id(i, SIGN_OUT), "This computer's sign-in", "Sign out"));
     }
@@ -935,11 +958,11 @@ fn add_chatgpt(st: &mut AppState) {
     });
     st.bump_native_endpoint_generation(&name);
     save(st);
-    sign_in(st, i);
+    sign_in(st, i, true);
 }
 
 /// Opens OpenAI's sign-in in the browser and waits for it on a worker thread.
-fn sign_in(st: &mut AppState, i: usize) {
+fn sign_in(st: &mut AppState, i: usize, another: bool) {
     if st.native_page.job.is_some() {
         st.toast("Wait for the read or test that is running.".into(), std::time::Instant::now());
         return;
@@ -960,50 +983,43 @@ fn sign_in(st: &mut AppState, i: usize) {
     };
     let name = st.config.native_agent.endpoints[i].name.clone();
     let endpoint = name.clone();
-    let job = Job::start(st.wake_fn(), move |_, _| {
-        Done::SignIn((|| {
-            use claude_switch_agent::chatgpt;
-            let endpoints = chatgpt::discover(chatgpt::ISSUER)?;
-            // A sign-in kept before keeps its client id: OpenAI registered Switch once.
-            let before = crate::chatgpt_login::read(&roots, &endpoint).ok().flatten();
-            let client = before.as_ref().map(|s| s.grant.client_id.as_str());
-            let pending = chatgpt::begin(&endpoints, client, &host)?;
-            crate::shell_open::open_url("Could not open the sign-in page", pending.url())
-                .map_err(|e| format!("The browser could not be opened: {e}"))?;
-            let grant = pending.finish(SIGN_IN_LIMIT)?;
-            if !grant.uses_plan() {
-                return Err("ChatGPT signed you in but did not let Switch use your plan.".into());
-            }
-            Ok(crate::chatgpt_login::Stored { grant, token_url: endpoints.token, revoke_url: endpoints.revoke })
-        })())
+    let job = Job::start(st.wake_fn(), move |cancel, _| {
+        Done::SignIn(crate::chatgpt_login::login(&roots, &endpoint, another, &host, SIGN_IN_LIMIT, || {
+            cancel.cancelled()
+        }))
     });
     match job {
-        Ok(job) => st.native_page.job = Some((name, PageJob::Page(job))),
+        Ok(job) => {
+            st.native_page.signing_in = Some(name.clone());
+            st.native_page.job = Some((name, PageJob::Page(job)));
+        }
         Err(e) => st.error("The sign-in did not start", e.to_string()),
     }
 }
 
-/// Forgets the sign-in on this computer and asks OpenAI to end it, off the window thread.
-fn sign_out(st: &mut AppState, name: &str) {
-    let crate::source::Source::Real(roots) = &st.source else { return };
-    crate::chatgpt_login::end(name);
-    let mut start_failed = false;
-    if let Ok(Some(stored)) = crate::chatgpt_login::read(roots, name)
-        && let Some(url) = stored.revoke_url.clone()
-    {
-        match Job::start(st.wake_fn(), move |_, _| claude_switch_agent::chatgpt::revoke(&url, &stored.grant)) {
-            Ok(job) => st.native_page.revoking.push(job),
-            Err(_) => start_failed = true,
+/// The worker keeps the latest refresh token until OpenAI has answered.
+fn sign_out(st: &mut AppState, name: &str) -> bool {
+    let crate::source::Source::Real(roots) = &st.source else { return true };
+    let roots = roots.clone();
+    let endpoint = name.to_owned();
+    match Job::start(st.wake_fn(), move |_, _| crate::chatgpt_login::logout(&roots, &endpoint)) {
+        Ok(job) => {
+            st.native_page.revoking.push((name.to_owned(), job));
+            st.bump_native_endpoint_generation(name);
+            true
+        }
+        Err(e) => {
+            st.error("Sign-out could not start", e.to_string());
+            false
         }
     }
-    if let Err(why) = crate::chatgpt_login::remove(roots, name) {
-        st.error("The sign-in was not removed", why);
-    }
-    if start_failed {
-        st.warn("ChatGPT did not end the sign-in", "The sign-out request could not start.".into());
-    }
-    st.native_page.signed_in.remove(name);
-    st.bump_native_endpoint_generation(name);
+}
+
+fn unconfirmed(st: &mut AppState) {
+    st.warn(
+        "OpenAI did not confirm sign-out",
+        "The sign-in was removed here. You can disconnect the app in ChatGPT Settings.".into(),
+    );
 }
 
 fn active_native_tab(st: &AppState) -> Option<(u64, bool, bool)> {
@@ -1314,6 +1330,18 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
     refresh(st);
 }
 
+pub(super) fn reset_changed_windows(st: &mut AppState, i: usize, old: &str) {
+    let endpoint = &mut st.config.native_agent.endpoints[i];
+    if endpoint.window_identity() != old {
+        for model in &mut endpoint.models {
+            model.window = Default::default();
+        }
+        let slot = st.native_page.endpoint_slots[&endpoint.name];
+        st.native_page.window_edits.retain(|(index, _), _| *index != slot);
+        st.config.native_agent.prune_learned_windows();
+    }
+}
+
 /// One endpoint's change. False when the page needs no rebuild (typing).
 fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>) -> bool {
     if let Some(rebuild) = native_providers::change(st, i, part, &value) {
@@ -1323,8 +1351,9 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
     let secret = st.config.native_agent.endpoints[i].secret();
     match (part, value) {
         (FORMAT, Some(Value::Choice(c))) => {
+            let old = st.config.native_agent.endpoints[i].window_identity();
             st.config.native_agent.endpoints[i].format = format_of(c);
-            st.config.native_agent.prune_learned_windows();
+            reset_changed_windows(st, i, &old);
             st.bump_native_endpoint_generation(&name);
             save(st);
         }
@@ -1334,8 +1363,9 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
             if !t.is_empty() && !st.native_page.origin_binding_failed {
                 let origin = claude_switch_agent::providers::origin;
                 let changed = origin(t) != origin(&st.config.native_agent.endpoints[i].base_url);
+                let old = st.config.native_agent.endpoints[i].window_identity();
                 st.config.native_agent.endpoints[i].base_url = t.to_owned();
-                st.config.native_agent.prune_learned_windows();
+                reset_changed_windows(st, i, &old);
                 if changed {
                     if st.config.native_agent.endpoints[i].key_env.is_some() {
                         st.config.native_agent.endpoints[i].env_origin_unverified = true;
@@ -1376,8 +1406,22 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
         (REMOVE_KEY, None) => {
             remove_key(st, &secret);
         }
-        (SIGN_IN, None) => sign_in(st, i),
-        (SIGN_OUT, None) => sign_out(st, &name),
+        (CANCEL_LOGIN, None) if st.native_page.signing_in.as_ref() == Some(&name) => {
+            if let Some((_, PageJob::Page(job))) = &st.native_page.job {
+                job.cancel();
+            }
+        }
+        (SIGN_IN | SIGN_OUT | ANOTHER | REMOVE, None)
+            if st.native_page.signing_in.as_ref() == Some(&name)
+                || st.native_page.revoking.iter().any(|(n, _)| n == &name) =>
+        {
+            return false;
+        }
+        (SIGN_IN, None) => sign_in(st, i, false),
+        (ANOTHER, None) => sign_in(st, i, true),
+        (SIGN_OUT, None) => {
+            sign_out(st, &name);
+        }
         (USAGE, None) => {
             open_page(st, claude_switch_agent::chatgpt::USAGE_PAGE);
             return false;
@@ -1386,8 +1430,8 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
         (TEST, None) => start(st, i, false),
         (REMOVE, None) => {
             let chatgpt = st.config.native_agent.endpoints[i].chatgpt;
-            if chatgpt {
-                sign_out(st, &name);
+            if chatgpt && !sign_out(st, &name) {
+                return false;
             }
             if !remove_own_key(st, &secret, !chatgpt) {
                 return false;
@@ -1489,22 +1533,54 @@ impl AppState {
             else {
                 continue;
             };
-            if let Some(m) = endpoint.models.iter_mut().find(|m| m.id == model) {
-                changed |= m.context_window != window || m.manual_window != window.is_some();
-                m.context_window = window;
-                m.manual_window = window.is_some();
-                let ep = endpoint.clone();
-                updated.push((ep, model));
+            if let Some(index) = endpoint.models.iter().position(|m| m.id == model) {
+                let before = endpoint.clone();
+                let m = &mut endpoint.models[index];
+                m.window.edit(window);
+                changed |= m.window != before.models[index].window;
+                if window.is_none() && !self.native_page.window_reads.iter().any(|e| e.fits(endpoint)) {
+                    self.native_page.window_reads.push(endpoint.clone());
+                }
+                updated.push((before, model));
             }
         }
-        for (endpoint, model) in updated {
-            changed |= self.config.native_agent.clear_learned_window(&endpoint, &model);
-            // Cleared, a model with an effort in its id has the window of the one without it.
+        for (before, model) in updated {
+            let Some(endpoint) = self.config.native_agent.endpoints.iter().find(|e| e.name == before.name).cloned()
+            else {
+                continue;
+            };
+            if endpoint.models.iter().any(|m| m.id == model && m.window.typed.is_some()) {
+                changed |= self.config.native_agent.clear_learned_window(&endpoint, &model);
+            }
             let window = self.effective_window_for(&endpoint, &model);
-            self.sync_native_model_window(&endpoint, &model, window);
+            self.sync_changed_native_windows(&before, &endpoint);
+            // A same-size edit still invalidates a pending refusal.
+            if self.effective_window_for(&before, &model) == window {
+                self.sync_native_model_window(&endpoint, &model, window);
+            }
         }
         if changed {
             save(self);
+        }
+        self.read_reset_windows();
+    }
+
+    // Share the Settings worker with Read models. A second endpoint or
+    // an edit during a read waits until the previous result was handled.
+    fn read_reset_windows(&mut self) {
+        while self.native_page.job.is_none() && !self.native_page.window_reads.is_empty() {
+            let next = self.native_page.window_reads.remove(0);
+            if let Some(i) = self
+                .config
+                .native_agent
+                .endpoints
+                .iter()
+                .position(|e| e.fits(&next) && crate::native_chat_tab::model_refresh::refreshable(e))
+            {
+                start(self, i, true);
+                self.native_page.reading_reset_window = self.native_page.job.is_some();
+                refresh(self);
+            }
         }
     }
 
@@ -1633,14 +1709,24 @@ pub(super) fn start(st: &mut AppState, i: usize, models: bool) {
 /// Shows what a read or test found. True when one ended.
 pub(crate) fn take_job(st: &mut AppState) -> bool {
     let mut revoked = false;
-    while let Some(i) = st.native_page.revoking.iter().position(|j| !j.running()) {
-        let result = st.native_page.revoking.swap_remove(i).take();
-        if !matches!(result, Some(Ok(()))) {
-            st.warn("ChatGPT did not end the sign-in", "The remote sign-out request failed.".into());
+    while let Some(i) = st.native_page.revoking.iter().position(|(_, job)| !job.running()) {
+        let (name, job) = st.native_page.revoking.swap_remove(i);
+        match job.take() {
+            Some(Ok(confirmed)) => {
+                st.native_page.signed_in.remove(&name);
+                if !confirmed {
+                    unconfirmed(st);
+                }
+            }
+            Some(Err(why)) => st.error("Sign-out did not finish", why),
+            None => st.error("Sign-out did not finish", "Try signing out again.".into()),
         }
+        refresh(st);
         revoked = true;
     }
-    revoked | key_jobs::take(st) | take_endpoint_job(st) | take_auto_check_job(st)
+    let changed = revoked | key_jobs::take(st) | take_endpoint_job(st) | take_auto_check_job(st);
+    st.read_reset_windows();
+    changed
 }
 
 pub(crate) fn refresh_open(st: &mut AppState) {
@@ -1710,27 +1796,43 @@ fn take_endpoint_job(st: &mut AppState) -> bool {
     let Some(result) = st.native_page.job.as_ref().and_then(|(_, job)| job.finished()) else {
         return false;
     };
-    let (name, _) = st.native_page.job.take().unwrap();
-    if let Some((endpoint, slot, started_gen)) = st.native_page.model_job_endpoint.take()
-        && (!st.config.native_agent.endpoints.contains(&endpoint)
+    let (name, job) = st.native_page.job.take().unwrap();
+    let reset = std::mem::take(&mut st.native_page.reading_reset_window);
+    let cancelled = matches!(job,PageJob::Page(ref job) if job.cancelled());
+    st.native_page.signing_in = None;
+    if let Some((mut endpoint, slot, started_gen)) = st.native_page.model_job_endpoint.take() {
+        // A reset reads the whole list. Merge against today's overrides even
+        // if the user edited another size while the request was in flight.
+        if reset && let Some(current) = st.config.native_agent.endpoints.iter().find(|e| e.name == name) {
+            for (old, now) in endpoint.models.iter_mut().zip(&current.models) {
+                old.window = now.window;
+            }
+        }
+        if !st.config.native_agent.endpoints.contains(&endpoint)
             || st.native_page.endpoint_slots.get(&name) != Some(&slot)
-            || st.native_model_refresh.generation_of(&endpoint) != started_gen)
-    {
-        refresh(st);
-        return true;
+            || st.native_model_refresh.generation_of(&endpoint) != started_gen
+        {
+            refresh(st);
+            return true;
+        }
     }
     let endpoints = st.config.native_agent.endpoints.clone();
     let mut models = true;
     let note = match result {
+        Some(Done::Models(Ok(read))) if reset && (read.fallback || read.models.is_empty()) => {
+            "Models not updated".to_owned()
+        }
         Some(Done::Models(Ok(read))) => {
-            if let Some(e) = st.config.native_agent.endpoints.iter_mut().find(|e| e.name == name) {
+            if let Some(index) = st.config.native_agent.endpoints.iter().position(|e| e.name == name) {
                 let found = read.models.len();
-                e.models = native_providers::read_again(e, read.models);
+                let fallback = read.fallback;
+                super::merge_native_models(&mut st.config.native_agent, index, read);
+                let e = &mut st.config.native_agent.endpoints[index];
                 // The list came from the built-in catalogue when the address did not answer.
-                e.env_origin_unverified &= read.fallback;
+                e.env_origin_unverified &= fallback;
                 let n = e.models.len();
                 let updated = e.clone();
-                if !read.fallback {
+                if !fallback {
                     st.note_native_models_read(&updated, Instant::now());
                 }
                 save(st);
@@ -1763,17 +1865,10 @@ fn take_endpoint_job(st: &mut AppState) -> bool {
             "Test failed".to_owned()
         }
         Some(Done::SignIn(Ok(stored))) => {
-            crate::chatgpt_login::end(&name);
-            let kept = match &st.source {
-                crate::source::Source::Real(roots) => crate::chatgpt_login::write(roots, &name, &stored),
-                crate::source::Source::Demo => Ok(()),
-            };
-            if let Err(why) = kept {
-                st.error("The sign-in was not kept", why);
-                refresh(st);
-                return true;
+            if !stored.previous_ended {
+                unconfirmed(st);
             }
-            st.native_page.signed_in.insert(name.clone(), stored.grant.email.clone());
+            st.native_page.signed_in.insert(name.clone(), Ok(stored.email));
             st.bump_native_endpoint_generation(&name);
             // Its models next, read with the new sign-in.
             if let Some(i) = st.config.native_agent.endpoints.iter().position(|e| e.name == name) {
@@ -1783,7 +1878,9 @@ fn take_endpoint_job(st: &mut AppState) -> bool {
             return true;
         }
         Some(Done::SignIn(Err(why))) => {
-            st.warn("You were not signed in to ChatGPT", why);
+            if !cancelled {
+                st.warn("You were not signed in to ChatGPT", why);
+            }
             refresh(st);
             return true;
         }
@@ -1937,6 +2034,7 @@ mod tests {
         st.native_page.model_job_endpoint = Some((snapshot.clone(), slot, generation));
         let job = Job::start(st.wake_fn(), |_, _| {
             Done::Models(Ok(claude_switch_agent::probe::ModelRead {
+                base_windows: Default::default(),
                 models: vec![claude_switch_agent::probe::Listed {
                     id: "old-model".into(),
                     window: Some(8192),
@@ -2004,8 +2102,16 @@ mod tests {
         let mut st = demo();
         add_one(&mut st, "Gateway", "http://gw.invalid", 0);
         st.config.native_agent.endpoints[0].models = vec![
-            NativeModel { id: "alpha".into(), context_window: Some(64_000), ..NativeModel::default() },
-            NativeModel { id: "beta".into(), context_window: Some(128_000), ..NativeModel::default() },
+            NativeModel {
+                id: "alpha".into(),
+                window: claude_switch_core::config::ModelWindow { reported: Some(64_000), ..Default::default() },
+                ..NativeModel::default()
+            },
+            NativeModel {
+                id: "beta".into(),
+                window: claude_switch_core::config::ModelWindow { reported: Some(128_000), ..Default::default() },
+                ..NativeModel::default()
+            },
         ];
         crate::dialogs::open_native_settings(&mut st);
         let slot = st.native_page.endpoint_slots["Gateway"];
@@ -2022,8 +2128,11 @@ mod tests {
         assert_eq!(settings.form.focused_text_id(), Some(id0), "focus followed beta to index 0");
 
         // Remove beta while gamma takes index 0: focus leaves the model row so typing cannot edit gamma.
-        st.config.native_agent.endpoints[0].models =
-            vec![NativeModel { id: "gamma".into(), context_window: Some(32_000), ..NativeModel::default() }];
+        st.config.native_agent.endpoints[0].models = vec![NativeModel {
+            id: "gamma".into(),
+            window: claude_switch_core::config::ModelWindow { reported: Some(32_000), ..Default::default() },
+            ..NativeModel::default()
+        }];
         refresh(&mut st);
         let Some(Dialog::Settings(settings)) = &st.dialog else { panic!("settings open") };
         assert_ne!(settings.form.focused_text_id(), Some(id0), "focus moved off stale index when beta vanished");
@@ -2138,8 +2247,7 @@ mod tests {
             chatgpt: false,
             models: vec![NativeModel {
                 id: "sonnet".into(),
-                context_window: Some(200_000),
-                manual_window: true,
+                window: claude_switch_core::config::ModelWindow { typed: Some(200_000), ..Default::default() },
                 efforts: Vec::new(),
                 default_effort: None,
             }],
@@ -2471,8 +2579,7 @@ mod tests {
         add_one(&mut st, "Review", "http://example.invalid", 1);
         st.config.native_agent.endpoints[0].models = vec![NativeModel {
             id: "small".into(),
-            context_window: None,
-            manual_window: false,
+            window: Default::default(),
             efforts: Vec::new(),
             default_effort: None,
         }];
@@ -2484,27 +2591,383 @@ mod tests {
         assert!(st.config.native_agent.goal_reviewer.is_none());
     }
 
+    mod window_sources {
+        use super::*;
+        use claude_switch_agent::fake::FakeModel;
+        use serde_json::json;
+
+        const BASE: &str = "claude-opus-5-5";
+        const HIGH: &str = "claude-opus-5-5-high";
+
+        fn read(st: &mut AppState, server: &FakeModel, data: serde_json::Value) {
+            server.set_models(200, json!({"data": data}));
+            apply(st, id(0, READ_MODELS), None);
+            assert!(st.native_page.job.is_some());
+            finish_reset(st);
+        }
+
+        fn edit(st: &mut AppState, name: &str, text: &str) {
+            let index = st.config.native_agent.endpoints[0].models.iter().position(|m| m.id == name).unwrap();
+            apply(st, id(0, MODEL + index as u32), Some(Value::Text(text.into())));
+            st.flush_native_window_edits();
+        }
+
+        fn used(st: &AppState, name: &str) -> Option<u64> {
+            st.effective_window_for(&st.config.native_agent.endpoints[0], name)
+        }
+
+        fn restart(st: &mut AppState) {
+            st.drain_config();
+            let Source::Real(roots) = st.source.clone() else { unreachable!() };
+            let mut file = claude_switch_core::config::load(&roots);
+            file.native_agent = st.config.native_agent.clone();
+            claude_switch_core::config::save(&roots, &file).unwrap();
+            *st = AppState::new(Source::Real(roots), None, Default::default());
+            sync_endpoint_rows(st);
+        }
+
+        #[test]
+        fn clearing_both_windows_releases_the_borrowed_size() {
+            let server = FakeModel::start(vec![]);
+            let (mut st, _) = real_state("both", &server);
+            read(&mut st, &server, json!([{"id":BASE},{"id":HIGH}]));
+            for (name, value) in [(BASE, "32000"), (HIGH, "32000"), (HIGH, ""), (BASE, "")] {
+                edit(&mut st, name, value);
+                finish_reset(&mut st);
+            }
+            for _ in 0..2 {
+                assert_eq!(used(&st, BASE), Some(1_000_000));
+                assert_eq!(used(&st, HIGH), Some(1_000_000));
+                restart(&mut st);
+            }
+        }
+
+        #[test]
+        fn an_omitted_effort_variant_never_owns_the_base_override() {
+            let server = FakeModel::start(vec![]);
+            let (mut st, _) = real_state("borrowed", &server);
+            let both = json!([{"id":BASE},{"id":HIGH}]);
+            read(&mut st, &server, both.clone());
+            edit(&mut st, BASE, "32000");
+            read(&mut st, &server, json!([{"id":BASE}]));
+            read(&mut st, &server, both);
+            assert_eq!(used(&st, HIGH), Some(32_000));
+            edit(&mut st, BASE, "");
+            finish_reset(&mut st);
+            assert_eq!(used(&st, HIGH), Some(1_000_000));
+        }
+
+        #[test]
+        fn a_named_model_can_release_an_override_after_being_removed() {
+            let mut st = demo();
+            let text = |st: &mut AppState, field, s: &str| {
+                apply(st, field, Some(Value::Text(s.into())));
+            };
+            text(&mut st, native_providers::PICK, "Azure AI Foundry");
+            text(&mut st, native_providers::NEW_FIELD, "https://r.services.ai.azure.com");
+            text(&mut st, native_providers::NEW_DEPLOYMENTS, "gpt-5");
+            apply(&mut st, ADD, None);
+            edit(&mut st, "gpt-5", "32000");
+            test_set_typed_models(&mut st, 0, "other");
+            test_set_typed_models(&mut st, 0, "gpt-5");
+            assert_eq!(used(&st, "gpt-5"), Some(32_000));
+            edit(&mut st, "gpt-5", "");
+            assert_eq!(used(&st, "gpt-5"), Some(400_000));
+        }
+
+        #[test]
+        fn an_unlisted_chat_prefers_its_own_report_to_its_base() {
+            let server = FakeModel::start(vec![]);
+            let (mut st, dir) = real_state("unlisted-high", &server);
+            read(&mut st, &server, json!([{"id":HIGH, "context_window":180000},{"id":BASE,"context_window":60000}]));
+            let tab = st.open_native_agent_tab(&dir, None, None).unwrap();
+            opened(&mut st, &[tab]);
+            let session = st.native_meter(tab).unwrap().session().unwrap();
+            assert_eq!(session.effective_window(), Some(180_000));
+            read(&mut st, &server, json!([{"id":BASE,"context_window":60000}]));
+            st.check_native_points(Instant::now());
+            assert_eq!(session.effective_window(), Some(180_000));
+            assert_eq!(used(&st, HIGH), Some(180_000));
+        }
+
+        #[test]
+        fn a_second_edit_does_not_discard_the_first_reset_read() {
+            let server = FakeModel::start(vec![]);
+            let (mut st, _) = real_state("two-edits", &server);
+            st.config.native_agent.endpoints[0].models.push(NativeModel { id: "other".into(), ..Default::default() });
+            server.set_models(
+                200,
+                json!({"data":[{"id":"sonnet","context_window":95000},{"id":"other","context_window":80000}]}),
+            );
+            edit(&mut st, "sonnet", "");
+            assert!(st.native_page.job.is_some());
+            edit(&mut st, "other", "123000");
+            finish_reset(&mut st);
+            assert_eq!(used(&st, "sonnet"), Some(95_000));
+            assert_eq!(used(&st, "other"), Some(123_000));
+        }
+
+        #[test]
+        fn window_source_table_with_and_without_restart() {
+            for name in [BASE, HIGH] {
+                for reload in [false, true] {
+                    let server = FakeModel::start(vec![]);
+                    let (mut st, _) = real_state("source-table", &server);
+                    for (step, expected) in [
+                        ("listed", 1_000_000),
+                        ("typed", 1_200_000),
+                        ("cleared", 1_200_000),
+                        ("reported", 96_000),
+                        ("typed over report", 32_000),
+                        ("cleared over report", 96_000),
+                        ("unlisted", 96_000),
+                        ("re-added", 96_000),
+                    ] {
+                        match step {
+                            "typed" => edit(&mut st, name, "1200000"),
+                            "typed over report" => edit(&mut st, name, "32000"),
+                            "cleared" | "cleared over report" => {
+                                server.set_models(200, json!({"data":[{"id":name}]}));
+                                edit(&mut st, name, "");
+                                finish_reset(&mut st);
+                            }
+                            "reported" => read(&mut st, &server, json!([{"id":name,"context_window":96000}])),
+                            "unlisted" => read(&mut st, &server, json!([{"id":"other"}])),
+                            _ => read(&mut st, &server, json!([{"id":name}])),
+                        }
+                        if reload {
+                            restart(&mut st);
+                        }
+                        assert_eq!(used(&st, name), Some(expected), "{name} {step} reload={reload}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clearing_a_small_override_uses_the_larger_catalogue_until_a_live_size_arrives() {
+        use claude_switch_agent::fake::FakeModel;
+        let server = FakeModel::start(vec![]);
+        server.set_models(200, serde_json::json!({"data":[{"id":"gpt-5","context_window":64000}]}));
+        let known = claude_switch_agent::providers::listed("openai", "gpt-5").window.unwrap();
+        assert!(known > 32_000);
+        for typed in [1_000_000, 32_000] {
+            let (mut st, _) = real_state("reset-catalogue", &server);
+            let e = &mut st.config.native_agent.endpoints[0];
+            e.format = NativeFormat::OpenAi;
+            e.models[0].id = "gpt-5".into();
+
+            apply(&mut st, id(0, MODEL), Some(Value::Text(typed.to_string())));
+            st.flush_native_window_edits();
+            assert_eq!(st.effective_window_for(&st.config.native_agent.endpoints[0], "gpt-5"), Some(typed));
+            apply(&mut st, id(0, MODEL), Some(Value::Text(String::new())));
+            st.flush_native_window_edits();
+            assert_eq!(st.effective_window_for(&st.config.native_agent.endpoints[0], "gpt-5"), Some(typed.max(known)));
+            finish_reset(&mut st);
+            assert_eq!(st.effective_window_for(&st.config.native_agent.endpoints[0], "gpt-5"), Some(64_000));
+        }
+    }
+
+    #[test]
+    fn clearing_an_effort_window_uses_the_saved_base_or_its_catalogue_across_restart() {
+        use claude_switch_agent::fake::FakeModel;
+        use serde_json::json;
+        const BASE: &str = "claude-opus-5-5";
+        const HIGH: &str = "claude-opus-5-5-high";
+        let known = claude_switch_agent::providers::listed("anthropic", BASE).window.unwrap();
+        assert!(known > 320_000);
+        for (base, typed, live, expected) in [
+            (Some(320_000), 32_000, None, 320_000),
+            (None, 32_000, None, known),
+            (Some(128_000), 200_000, None, 200_000),
+            (Some(320_000), 32_000, Some(64_000), 64_000),
+        ] {
+            let server = FakeModel::start(vec![]);
+            server.set_models(200, json!({"data":[{"id":BASE},{"id":HIGH,"context_window":live}]}));
+            let (mut st, _) = real_state("reset-effort", &server);
+            st.config.native_agent.endpoints[0].models = vec![
+                NativeModel {
+                    id: BASE.into(),
+                    window: claude_switch_core::config::ModelWindow { reported: base, ..Default::default() },
+                    ..Default::default()
+                },
+                NativeModel { id: HIGH.into(), ..Default::default() },
+            ];
+            for text in [typed.to_string(), String::new()] {
+                apply(&mut st, id(0, MODEL + 1), Some(Value::Text(text)));
+                st.flush_native_window_edits();
+            }
+            let before = &st.config.native_agent.endpoints[0];
+            assert_eq!(st.effective_window_for(before, HIGH), Some(typed.max(base.unwrap_or(known))));
+            finish_reset(&mut st);
+            let endpoint = &st.config.native_agent.endpoints[0];
+            assert_eq!(st.effective_window_for(endpoint, HIGH), Some(expected));
+            assert!(endpoint.models.iter().find(|m| m.id == HIGH).unwrap().window.typed.is_none());
+            let Source::Real(roots) = &st.source else { unreachable!() };
+            let mut file = claude_switch_core::config::load(roots);
+            file.native_agent = st.config.native_agent.clone();
+            claude_switch_core::config::save(roots, &file).unwrap();
+            let loaded = claude_switch_core::config::load(roots).native_agent;
+            assert_eq!(
+                claude_switch_agent::providers::model_window(Some(&loaded), &loaded.endpoints[0], HIGH),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn a_window_reset_ignores_an_empty_live_list() {
+        let server = claude_switch_agent::fake::FakeModel::start(vec![]);
+        server.set_models(200, serde_json::json!({"data":[]}));
+        let (mut st, _) = real_state("reset-empty", &server);
+        st.config.native_agent.endpoints[0].models.push(NativeModel { id: "other".into(), ..Default::default() });
+        apply(&mut st, id(0, MODEL), Some(Value::Text(String::new())));
+        st.flush_native_window_edits();
+        let before = st.config.native_agent.endpoints[0].models.clone();
+        assert!(st.native_page.job.is_some());
+        finish_reset(&mut st);
+        assert_eq!(st.config.native_agent.endpoints[0].models, before);
+    }
+
+    fn finish_reset(st: &mut AppState) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while st.native_page.job.is_some() {
+            take_job(st);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_window_reset_never_asks_an_unverified_origin() {
+        let server = claude_switch_agent::fake::FakeModel::start(vec![]);
+        let (mut st, _) = real_state("reset-unverified", &server);
+        let e = &mut st.config.native_agent.endpoints[0];
+        e.key_env = Some("CS_TEST_UNSET_GATEWAY".into());
+        e.env_origin_unverified = true;
+        apply(&mut st, id(0, MODEL), Some(Value::Text(String::new())));
+        st.flush_native_window_edits();
+        assert!(st.native_page.job.is_none());
+        assert!(server.requests().is_empty());
+        assert!(st.config.native_agent.endpoints[0].env_origin_unverified);
+    }
+
+    #[test]
+    fn a_window_reset_does_not_replace_the_list_with_a_fallback() {
+        let server = claude_switch_agent::fake::FakeModel::start(vec![]);
+        let (mut st, _) = real_state("reset-fallback", &server);
+        st.config.native_agent.endpoints[0].models.push(NativeModel { id: "other".into(), ..Default::default() });
+        apply(&mut st, id(0, MODEL), Some(Value::Text(String::new())));
+        st.flush_native_window_edits();
+        let before = st.config.native_agent.endpoints[0].models.clone();
+        let fallback = Job::start(st.wake_fn(), |_, _| {
+            Done::Models(Ok(claude_switch_agent::probe::ModelRead {
+                base_windows: Default::default(),
+                fallback: true,
+                models: vec![claude_switch_agent::providers::listed("openai", "gpt-5")],
+            }))
+        })
+        .unwrap();
+        st.native_page.job.as_mut().unwrap().1 = PageJob::Page(fallback);
+        finish_reset(&mut st);
+        assert_eq!(st.config.native_agent.endpoints[0].models, before);
+    }
+
+    #[test]
+    fn clearing_a_window_reads_again_and_keeps_the_last_size_across_restarts() {
+        use serde_json::json;
+        for (status, body, expected) in [
+            (500, json!({}), 200_000),
+            (200, json!({"data":[{"id":"sonnet"}]}), 200_000),
+            (200, json!({"data":[{"id":"different"}]}), 200_000),
+            (200, json!({"data":[{"id":"sonnet","context_window":95000}]}), 95_000),
+        ] {
+            let model = claude_switch_agent::fake::FakeModel::start(vec![]);
+            model.set_models(status, body);
+            let (mut st, dir) = real_state("clear-window", &model);
+            let tab = st.open_native_agent_tab(&dir, None, None).unwrap();
+            opened(&mut st, &[tab]);
+            let saved = crate::resume_tabs::saved_text(&st.tabs);
+            let session = st.native_meter(tab).unwrap().session().unwrap();
+            for _ in 0..2 {
+                apply(&mut st, id(0, MODEL), Some(Value::Text(String::new())));
+                st.flush_native_window_edits();
+                assert_eq!(session.effective_window(), Some(200_000));
+                assert!(st.config.native_agent.endpoints[0].models[0].window.typed.is_none());
+            }
+            assert!(st.native_page.job.is_some());
+            finish_reset(&mut st);
+            st.check_native_points(Instant::now());
+            assert_eq!(session.effective_window(), Some(expected));
+            drop(session);
+            st.close_tab_now(tab);
+            let Source::Real(roots) = st.source.clone() else { unreachable!() };
+            let mut file = claude_switch_core::config::load(&roots);
+            file.native_agent = st.config.native_agent.clone();
+            claude_switch_core::config::save(&roots, &file).unwrap();
+            let mut reopened = AppState::new(Source::Real(roots), None, Default::default());
+            crate::resume_tabs::restore_native_rows(&mut reopened, &saved);
+            let id = reopened.tabs.list[0].id;
+            opened(&mut reopened, &[id]);
+            assert_eq!(reopened.native_meter(id).unwrap().session().unwrap().effective_window(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn changing_format_or_removing_the_endpoint_discards_its_windows() {
+        let mut st = demo();
+        add_one(&mut st, "Claude", "http://gw", 1);
+        for action in [FORMAT, REMOVE] {
+            let cfg = &mut st.config.native_agent;
+            let model = NativeModel {
+                id: "saved".into(),
+                window: claude_switch_core::config::ModelWindow { reported: Some(250_000), ..Default::default() },
+                ..Default::default()
+            };
+            cfg.endpoints[0].models = vec![model.clone()];
+            cfg.replace_models(0, vec![NativeModel { id: "active".into(), ..model }]);
+            assert_eq!(cfg.unlisted_windows.len(), 1);
+            let ep = cfg.endpoints[0].clone();
+            assert!(cfg.set_learned_window(&ep, "active", 100_000));
+            apply(&mut st, id(0, action), (action == FORMAT).then_some(Value::Choice(2)));
+            let cfg = &st.config.native_agent;
+            assert!(cfg.unlisted_windows.is_empty() && cfg.learned_windows.is_empty());
+            if action == FORMAT {
+                assert_eq!(cfg.endpoints[0].window_of("active"), None);
+            } else {
+                assert!(cfg.endpoints.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_changed_address_does_not_keep_the_previous_window() {
+        let model = claude_switch_agent::fake::FakeModel::start(vec![]);
+        let (mut st, _) = real_state("address-window", &model);
+        apply(&mut st, id(0, URL), Some(Value::Text("http://localhost:7123/v1".into())));
+        assert_eq!(st.config.native_agent.endpoints[0].window_of("sonnet"), None);
+    }
+
     #[test]
     fn context_windows_take_numbers_and_empty() {
         let mut st = demo();
         add_one(&mut st, "Claude", "http://gw", 1);
         st.config.native_agent.endpoints[0].models = vec![NativeModel {
             id: "sonnet[1m]".into(),
-            context_window: None,
-            manual_window: false,
+            window: Default::default(),
             efforts: Vec::new(),
             default_effort: None,
         }];
         apply(&mut st, id(0, MODEL), Some(Value::Text("1,000,000".into())));
         st.check_native_points(st.native_window_edit_deadline().unwrap());
-        assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, Some(1_000_000));
-        assert!(st.config.native_agent.endpoints[0].models[0].manual_window);
+        assert_eq!(st.config.native_agent.endpoints[0].models[0].window.typed, Some(1_000_000));
         apply(&mut st, id(0, MODEL), Some(Value::Text("12".into())));
-        assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, Some(1_000_000), "too small");
+        assert_eq!(st.config.native_agent.endpoints[0].models[0].window.typed, Some(1_000_000), "too small");
         apply(&mut st, id(0, MODEL), Some(Value::Text(String::new())));
         st.check_native_points(st.native_window_edit_deadline().unwrap());
-        assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, None);
-        assert!(!st.config.native_agent.endpoints[0].models[0].manual_window);
+        assert_eq!(st.config.native_agent.endpoints[0].models[0].window.cleared, Some(1_000_000));
+        assert!(st.config.native_agent.endpoints[0].models[0].window.typed.is_none());
     }
 
     #[test]
@@ -2528,11 +2991,11 @@ mod tests {
             apply(&mut st, id(0, MODEL), Some(Value::Text(partial.into())));
             st.check_native_points(st.native_window_edit_deadline().unwrap() - Duration::from_millis(1));
             assert!(!st.native_writing(tab));
-            assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, Some(200_000));
+            assert_eq!(st.config.native_agent.endpoints[0].models[0].window.typed, Some(200_000));
         }
         apply(&mut st, id(0, MODEL), Some(Value::Text("18000".into())));
         st.check_native_points(st.native_window_edit_deadline().unwrap());
-        assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, Some(18_000));
+        assert_eq!(st.config.native_agent.endpoints[0].models[0].window.typed, Some(18_000));
         assert!(st.native_writing(tab));
     }
 
@@ -2561,8 +3024,11 @@ mod tests {
             e.models,
             vec![NativeModel {
                 id: "sonnet[1m]".into(),
-                context_window: Some(900_000),
-                manual_window: true,
+                window: claude_switch_core::config::ModelWindow {
+                    typed: Some(900_000),
+                    reported: Some(1_000_000),
+                    ..Default::default()
+                },
                 efforts: Vec::new(),
                 default_effort: None,
             }],
@@ -2578,14 +3044,14 @@ mod tests {
     fn provider_read_context_window_is_editable_resettable_and_scoped_to_endpoint_identity() {
         let model = claude_switch_agent::fake::FakeModel::start(Vec::new());
         let (mut st, dir) = real_state("provider-window-edit", &model);
-        // Provider reported 1,000,000 (manual_window: false), and a refusal stored a separate learned limit.
-        st.config.native_agent.endpoints[0].models[0].context_window = Some(1_000_000);
-        st.config.native_agent.endpoints[0].models[0].manual_window = false;
+        // Provider reported 1,000,000, and a refusal stored a separate learned limit.
+        st.config.native_agent.endpoints[0].models[0].window.reported = Some(1_000_000);
+        st.config.native_agent.endpoints[0].models[0].window.typed = None;
         let ep = st.config.native_agent.endpoints[0].clone();
         let model_id = ep.models[0].id.clone();
         assert!(st.config.native_agent.set_learned_window(&ep, &model_id, 160_000));
-        // Provider-discovered Model.context_window stays untouched.
-        assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, Some(1_000_000));
+        // Provider-discovered Model.window.reported stays untouched.
+        assert_eq!(st.config.native_agent.endpoints[0].models[0].window.reported, Some(1_000_000));
         let tab = st.open_native_agent_tab(&dir, None, None).unwrap();
         opened(&mut st, &[tab]);
         assert_eq!(st.native_meter(tab).unwrap().session().unwrap().effective_window(), Some(160_000));
@@ -2606,8 +3072,7 @@ mod tests {
         apply(&mut st, id(0, MODEL), Some(Value::Text("200k".into())));
         st.flush_native_window_edits();
         let m = &st.config.native_agent.endpoints[0].models[0];
-        assert_eq!(m.context_window, Some(200_000));
-        assert!(m.manual_window);
+        assert_eq!(m.window.typed, Some(200_000));
         assert_eq!(st.native_meter(tab).unwrap().session().unwrap().effective_window(), Some(200_000));
         // Simulate a late ContextWindowLowered from version 0 (before the user edit).
         *st.native_meter(tab).unwrap().lowered_window.lock().unwrap() = Some((120_000, 0));
@@ -2615,12 +3080,11 @@ mod tests {
         assert_eq!(st.native_meter(tab).unwrap().session().unwrap().effective_window(), Some(200_000));
         assert_eq!(st.config.native_agent.learned_window(&ep, &model_id), None);
 
-        // Clearing the window in Settings genuinely sets effective_window to None in the open tab
-        // (never resurrecting the initial config window).
+        // Clearing releases the override and restores the last report while the endpoint is read.
         apply(&mut st, id(0, MODEL), Some(Value::Text(String::new())));
         st.flush_native_window_edits();
-        assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, None);
-        assert_eq!(st.native_meter(tab).unwrap().session().unwrap().effective_window(), None);
+        assert_eq!(st.config.native_agent.endpoints[0].models[0].window.reported, Some(1_000_000));
+        assert_eq!(st.native_meter(tab).unwrap().session().unwrap().effective_window(), Some(1_000_000));
 
         // A learned limit is dropped when the endpoint's address changes under the same display name.
         assert!(st.config.native_agent.set_learned_window(&ep, &model_id, 150_000));

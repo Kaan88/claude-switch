@@ -124,7 +124,12 @@ fn signed_prefix_and_routing_survive_tools_two_turns_and_a_restart() {
     let bodies: Vec<_> = requests.iter().map(|r| r.json()).collect();
     let key = bodies[0]["prompt_cache_key"].as_str().unwrap();
     assert!(!key.contains(id) && !key.contains("project") && key.len() >= 32);
-    for (request, body) in requests.iter().zip(&bodies).take(7) {
+    // Only the sixth request uses a different model. Task advertises
+    // that model by name. Every other byte of the tool list must match.
+    let tools = bodies[0]["tools"].to_string();
+    let switched = tools.replace("gpt-6", "gpt-6.2-sol");
+    assert_ne!(tools, switched);
+    for (i, (request, body)) in requests.iter().zip(&bodies).take(7).enumerate() {
         for header in HEADERS {
             assert_eq!(request.header(header), Some(key));
         }
@@ -132,7 +137,7 @@ fn signed_prefix_and_routing_survive_tools_two_turns_and_a_restart() {
         assert_eq!(body["tool_choice"], "auto");
         assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
         assert_eq!(body["input"][0], bodies[0]["input"][0]);
-        assert_eq!(body["tools"], bodies[0]["tools"]);
+        assert_eq!(&body["tools"].to_string(), if i == 5 { &switched } else { &tools });
         assert!(request.header("originator").is_none());
     }
     assert_ne!(bodies[7]["prompt_cache_key"], key);

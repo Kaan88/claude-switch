@@ -22,10 +22,10 @@ use mdshared_ui::settings::{Form, Value};
 pub(super) const PICK: u32 = 12005;
 const NEW_KEY: u32 = 12006;
 const NEW_PAGE: u32 = 12007;
-const NEW_DEPLOYMENTS: u32 = 12008;
+pub(super) const NEW_DEPLOYMENTS: u32 = 12008;
 const NEW_ADDRESS: u32 = 12009;
 const NEW_SPEAKS: u32 = 12010;
-const NEW_FIELD: u32 = 12020;
+pub(super) const NEW_FIELD: u32 = 12020;
 const NEW_HEADER: u32 = 12030;
 pub(super) const ADD_ROWS_END: u32 = 12040;
 /// Parts of an endpoint's rows, beside `native_page`'s own.
@@ -295,7 +295,7 @@ pub(super) fn add(st: &mut AppState) {
         provider: Some(Provider { id: preset.id.clone(), values, ..Provider::default() }),
         ..Endpoint::default()
     };
-    use_typed(&mut endpoint, &st.native_page.new.deployments);
+    endpoint.models = named_models(&mut endpoint, &st.native_page.new.deployments);
     if !st.source.is_demo() {
         // Reserve a fresh credential identity before writing either the key or the endpoint.
         endpoint.provider.as_mut().unwrap().key_name = Some(claude_switch_agent::chatgpt::new_host_id());
@@ -353,6 +353,7 @@ pub(super) fn rows(st: &AppState, i: usize, e: &Endpoint, p: &Provider) -> Vec<R
 /// rebuild (typing).
 pub(super) fn change(st: &mut AppState, i: usize, part: u32, value: &Option<Value>) -> Option<bool> {
     let e = &mut st.config.native_agent.endpoints[i];
+    let old_identity = e.window_identity();
     let p = e.provider.as_mut()?;
     let preset = providers::find(&p.id)?;
     match (part, value) {
@@ -370,8 +371,8 @@ pub(super) fn change(st: &mut AppState, i: usize, part: u32, value: &Option<Valu
         (USE_TYPED, None) => {
             let ep_name = e.name.clone();
             if let Some(text) = st.native_page.typed_models.remove(&ep_name) {
-                let e = &mut st.config.native_agent.endpoints[i];
-                use_typed(e, &text);
+                let list = named_models(e, &text);
+                st.config.native_agent.replace_models(i, list);
                 st.bump_native_endpoint_generation(&ep_name);
                 save(st);
             }
@@ -398,6 +399,7 @@ pub(super) fn change(st: &mut AppState, i: usize, part: u32, value: &Option<Valu
                 if origin_changed && e.key_env.is_some() {
                     e.env_origin_unverified = true;
                 }
+                super::native_page::reset_changed_windows(st, i, &old_identity);
                 let slot = st.native_page.endpoint_slots[&ep_name];
                 if origin_changed {
                     super::native_page::forget_key_draft(st, i);
@@ -413,21 +415,15 @@ pub(super) fn change(st: &mut AppState, i: usize, part: u32, value: &Option<Valu
 }
 
 fn model(l: Listed, old: &[NativeModel]) -> NativeModel {
-    let previous = old.iter().find(|m| m.id == l.id);
-    let manual_window = previous.is_some_and(|m| m.manual_window);
-    let kept = previous.filter(|m| m.manual_window || !l.live_window).and_then(|m| m.context_window);
-    NativeModel {
-        context_window: kept.or(l.window),
-        manual_window,
-        id: l.id,
-        efforts: l.efforts,
-        default_effort: l.default_effort,
+    let mut window = old.iter().find(|m| m.id == l.id).map(|m| m.window).unwrap_or_default();
+    if let Some(value) = l.window.filter(|_| l.live_window) {
+        window.report(value);
     }
+    NativeModel { window, id: l.id, efforts: l.efforts, default_effort: l.default_effort }
 }
 
-/// An endpoint's models after a read: the ones the user named first, then the provider's. Windows
-/// typed before are kept; the provider's or the catalogue's fill the rest.
-pub(super) fn merged(e: &Endpoint, mut listed: Vec<Listed>) -> Vec<NativeModel> {
+/// Put names the user gave first. Only explicit endpoint reports update a window.
+fn merged(e: &Endpoint, mut listed: Vec<Listed>) -> Vec<NativeModel> {
     let mut out: Vec<NativeModel> = Vec::new();
     if let Some(p) = &e.provider {
         for name in &p.typed {
@@ -457,13 +453,13 @@ pub(super) fn merged(e: &Endpoint, mut listed: Vec<Listed>) -> Vec<NativeModel> 
 /// down, and the typed window would go with them. Once its window is cleared such a model goes too.
 pub(super) fn read_again(e: &Endpoint, listed: Vec<Listed>) -> Vec<NativeModel> {
     let mut out = merged(e, listed);
-    for m in e.models.iter().filter(|m| m.manual_window) {
+    for m in e.models.iter().filter(|m| m.window.typed.is_some()) {
         if !out.iter().any(|o| o.id == m.id) {
             out.push(m.clone());
         }
     }
     while out.len() > MODELS {
-        let Some(last) = out.iter().rposition(|m| !m.manual_window) else { break };
+        let Some(last) = out.iter().rposition(|m| m.window.typed.is_none()) else { break };
         out.remove(last);
     }
     out
@@ -471,8 +467,8 @@ pub(super) fn read_again(e: &Endpoint, listed: Vec<Listed>) -> Vec<NativeModel> 
 
 /// Takes the models the user named: these come first, and the ones named before and no longer
 /// are gone.
-fn use_typed(e: &mut Endpoint, text: &str) {
-    let Some(p) = &mut e.provider else { return };
+fn named_models(e: &mut Endpoint, text: &str) -> Vec<NativeModel> {
+    let Some(p) = &mut e.provider else { return e.models.clone() };
     let mut named: Vec<String> = Vec::new();
     for m in text.split(',').map(str::trim).filter(|m| !m.is_empty() && m.len() <= 256) {
         if named.len() < MODELS && !named.iter().any(|n| n == m) {
@@ -484,13 +480,13 @@ fn use_typed(e: &mut Endpoint, text: &str) {
     let rest = rest
         .map(|m| Listed {
             id: m.id.clone(),
-            window: m.context_window,
+            window: None,
             live_window: false,
             efforts: m.efforts.clone(),
             default_effort: m.default_effort.clone(),
         })
         .collect();
-    e.models = merged(e, rest);
+    merged(e, rest)
 }
 
 /// Picks `name` in the list, for the page's pictures.
@@ -705,6 +701,89 @@ mod tests {
     }
 
     #[test]
+    fn changing_a_provider_host_discards_its_window() {
+        let mut st = demo();
+        text(&mut st, PICK, "Azure AI Foundry");
+        text(&mut st, NEW_FIELD, "https://r.services.ai.azure.com");
+        text(&mut st, NEW_DEPLOYMENTS, "gpt-5");
+        apply(&mut st, ADD, None);
+        st.config.native_agent.endpoints[0].models[0].window.report(98_000);
+        assert_eq!(st.config.native_agent.endpoints[0].window_of("gpt-5"), Some(98_000));
+        text(&mut st, id(0, FIELD), "https://other.services.ai.azure.com");
+        assert_eq!(st.config.native_agent.endpoints[0].window_of("gpt-5"), None);
+    }
+
+    #[test]
+    fn an_openrouter_variant_tracks_its_base_without_claiming_its_report() {
+        claude_switch_agent::runtime::install_crypto();
+        use claude_switch_agent::{Config, Secret, fake::FakeModel, probe};
+        use serde_json::json;
+        let server = FakeModel::start(vec![]);
+        let mut config = Config::for_provider(
+            providers::Choice { id: "openrouter".into(), values: Default::default() },
+            Secret::new("fake"),
+            "",
+        );
+        config.reroute = Some(server.url.clone());
+        let endpoint = Endpoint {
+            provider: Some(Provider { id: "openrouter".into(), ..Default::default() }),
+            format: NativeFormat::Provider,
+            ..Default::default()
+        };
+        let mut cfg = claude_switch_core::config::NativeAgent::default();
+        cfg.add_endpoint(endpoint);
+        let variant = "vendor/new-model:free";
+        for (size, tools) in [(77_000, vec!["tools"]), (55_000, vec![]), (88_000, vec![])] {
+            server.set_models(
+                200,
+                json!({"data":[
+                    {"id":variant,"supported_parameters":["tools"]},
+                    {"id":"vendor/new-model","context_length":size,"supported_parameters":tools}
+                ]}),
+            );
+            let read = probe::models_named_checked(&config, &[]).unwrap();
+            assert!(crate::dialogs::merge_native_models(&mut cfg, 0, read));
+            let endpoint = &cfg.endpoints[0];
+            assert_eq!(providers::model_window(Some(&cfg), endpoint, variant), Some(size));
+            let own = endpoint.models.iter().find(|m| m.id == variant).unwrap();
+            assert_eq!(own.window, Default::default());
+        }
+    }
+
+    #[test]
+    fn readding_a_catalogued_deployment_uses_its_saved_window_first() {
+        let mut st = demo();
+        text(&mut st, PICK, "Azure AI Foundry");
+        text(&mut st, NEW_FIELD, "https://r.services.ai.azure.com");
+        text(&mut st, NEW_DEPLOYMENTS, "gpt-5");
+        apply(&mut st, ADD, None);
+        assert!(st.effective_window_for(&st.config.native_agent.endpoints[0], "gpt-5").unwrap() > 98_000);
+        st.config.native_agent.endpoints[0].models[0].window.report(98_000);
+        for names in ["other", "gpt-5"] {
+            text(&mut st, id(0, TYPED), names);
+            apply(&mut st, id(0, USE_TYPED), None);
+            assert_eq!(st.config.native_agent.endpoints[0].models[0].id, names);
+        }
+        assert_eq!(st.config.native_agent.endpoints[0].window_of("gpt-5"), Some(98_000));
+    }
+
+    #[test]
+    fn removing_and_readding_a_named_deployment_keeps_its_window() {
+        let mut st = demo();
+        text(&mut st, PICK, "Azure AI Foundry");
+        text(&mut st, NEW_FIELD, "https://r.services.ai.azure.com");
+        text(&mut st, NEW_DEPLOYMENTS, "production-chat");
+        apply(&mut st, ADD, None);
+        st.config.native_agent.endpoints[0].models[0].window.reported = Some(98_000);
+        for names in ["other", "production-chat"] {
+            text(&mut st, id(0, TYPED), names);
+            apply(&mut st, id(0, USE_TYPED), None);
+            assert_eq!(st.config.native_agent.endpoints[0].models[0].id, names);
+        }
+        assert_eq!(st.config.native_agent.endpoints[0].window_of("production-chat"), Some(98_000));
+    }
+
+    #[test]
     fn models_the_user_names_stay_when_the_list_is_read_again() {
         let mut st = demo();
         text(&mut st, PICK, "Azure AI Foundry");
@@ -714,7 +793,7 @@ mod tests {
         let e = &st.config.native_agent.endpoints[0];
         let names = |m: &[NativeModel]| m.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
         assert_eq!(names(&e.models), ["mine", "gpt-5"]);
-        assert!(e.models[1].context_window.is_some(), "the catalogue knows it");
+        assert!(st.effective_window_for(e, &e.models[1].id).is_some(), "the catalogue knows it");
         let live = |id: &str| Listed {
             id: id.into(),
             window: None,
@@ -755,23 +834,23 @@ mod tests {
         };
         let e = &mut st.config.native_agent.endpoints[0];
         e.models = merged(e, live(131_072));
-        assert_eq!(e.models[0].context_window, Some(131_072));
+        assert_eq!(e.models[0].window.reported, Some(131_072));
         assert_eq!(e.models[0].efforts, ["low"]);
         e.models = merged(e, live(8_192));
-        assert_eq!(e.models[0].context_window, Some(8_192));
+        assert_eq!(e.models[0].window.reported, Some(8_192));
         let mut fallback = live(131_072);
         fallback[0].live_window = false;
         e.models = merged(e, fallback);
-        assert_eq!(e.models[0].context_window, Some(8_192));
+        assert_eq!(e.models[0].window.reported, Some(8_192));
         let mut missing = live(131_072);
         missing[0].live_window = false;
         missing[0].window = None;
         e.models = merged(e, missing);
-        assert_eq!(e.models[0].context_window, Some(8_192));
-        e.models[0].context_window = Some(4_096);
-        e.models[0].manual_window = true;
+        assert_eq!(e.models[0].window.reported, Some(8_192));
+        e.models[0].window.edit(Some(4_096));
         e.models = merged(e, live(16_384));
-        assert_eq!(e.models[0].context_window, Some(4_096));
+        assert_eq!(e.models[0].window.typed, Some(4_096));
+        assert_eq!(e.models[0].window.reported, Some(16_384));
     }
 
     #[test]
@@ -783,10 +862,13 @@ mod tests {
             efforts: Vec::new(),
             default_effort: None,
         };
-        let had = |id: &str, manual_window| NativeModel {
+        let had = |id: &str, manual: bool| NativeModel {
             id: id.into(),
-            context_window: Some(1_000_000),
-            manual_window,
+            window: claude_switch_core::config::ModelWindow {
+                typed: manual.then_some(1_000_000),
+                reported: (!manual).then_some(1_000_000),
+                ..Default::default()
+            },
             ..NativeModel::default()
         };
         let mut e = Endpoint { models: vec![had("typed", true), had("found", false)], ..Endpoint::default() };
@@ -803,7 +885,7 @@ mod tests {
         assert_eq!(full.len(), MODELS);
         assert_eq!(full.last().unwrap().id, "typed");
         // Its window cleared, it goes with the next list.
-        e.models[0].manual_window = false;
+        e.models[0].window.edit(None);
         assert_eq!(names(&read_again(&e, vec![live("other")])), ["other"]);
     }
 

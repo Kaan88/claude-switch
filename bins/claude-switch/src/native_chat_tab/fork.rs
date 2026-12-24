@@ -133,3 +133,16 @@ fn a_fork_inherits_its_tab_mode() {
     assert!(fork.scheduled.is_none());
     assert_eq!((&fork.endpoint, &fork.model, &fork.effort), (&original.endpoint, &original.model, &original.effort));
 }
+
+#[cfg(test)]
+#[test]
+fn cold_chatgpt_fork_keeps_its_mode() {
+    super::tests::cold_mode("fork", |st, folder, native, source| {
+        st.finish_native_fork(Fork {
+            folder: folder.into(),
+            native: fork_tab(&native),
+            draft: "Continue".into(),
+            source,
+        });
+    });
+}

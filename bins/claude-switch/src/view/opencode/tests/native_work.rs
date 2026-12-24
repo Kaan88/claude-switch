@@ -114,7 +114,8 @@ fn paths_in_a_native_tab_are_links_under_the_same_rules_as_a_claude_chat() {
         }
         // The Read's output names a folder that nothing else names.
         let folder = |dir: &Path| format!("{}{}", dir.display(), std::path::MAIN_SEPARATOR);
-        std::fs::write(cwd.join("notes.md"), format!("# Notes\nSee {}\n", folder(&cwd.join("made")))).unwrap();
+        let made = folder(Path::new("made"));
+        std::fs::write(cwd.join("notes.md"), format!("# Notes\nSee {made}\n")).unwrap();
         std::fs::write(outside.join("private.md"), "# Not of this chat").unwrap();
         let (dir, file) = (folder(&outside), outside.join("private.md").display().to_string());
         let hop = format!("{}..{}work", folder(&cwd), std::path::MAIN_SEPARATOR);
@@ -154,7 +155,6 @@ fn paths_in_a_native_tab_are_links_under_the_same_rules_as_a_claude_chat() {
         assert_eq!(tab.pane.model.files[&prompt].keys().collect::<Vec<_>>(), ["notes.md"], "a sent message too");
 
         // The call's row, opened, links the folder its output names.
-        let made = folder(&cwd.join("made"));
         tab.pane.wheel(200.0, 200.0, 0.0, 9000.0, Instant::now());
         tab.draw();
         assert!(tab.pane.ui.test_link_point(&made).is_none());
@@ -162,8 +162,6 @@ fn paths_in_a_native_tab_are_links_under_the_same_rules_as_a_claude_chat() {
         tab.click(group);
         let row = tab.pane.ui.test_edit_card_rect().unwrap();
         tab.click(row);
-        // A worker finds each row's links: the answer's can be there before this one's.
-        tab.until("the output's folder", |p| p.ui.test_link_point(&made).is_some());
         let link = tab.pane.ui.test_link_point(&made).unwrap();
         assert_eq!(tab.pane.cursor(link.0, link.1), mdshared_ui::cursor::Cursor::Hand);
 

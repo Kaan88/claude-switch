@@ -23,7 +23,7 @@ pub(super) fn capture(
     cancelled: impl Fn() -> bool,
     timeout: Duration,
 ) -> Result<Output, String> {
-    capture_with_clock(command, input, private, cancelled, timeout, Instant::now)
+    capture_with_clock(command, input, private, cancelled, timeout, Instant::now, |_| {})
 }
 
 pub(super) fn capture_with_clock(
@@ -33,6 +33,7 @@ pub(super) fn capture_with_clock(
     cancelled: impl Fn() -> bool,
     timeout: Duration,
     clock: impl Fn() -> Instant,
+    observed: impl FnOnce(&[u8]),
 ) -> Result<Output, String> {
     if cancelled() {
         return Err("Cancelled.".into());
@@ -65,8 +66,8 @@ pub(super) fn capture_with_clock(
         });
     }
     let mut status = None;
+    let mut stdout = None;
     let result = (|| {
-        let mut stdout = None;
         let mut stderr = private.then(Vec::new);
         loop {
             if cancelled() {
@@ -94,7 +95,11 @@ pub(super) fn capture_with_clock(
                 && stdout.is_some()
                 && stderr.is_some()
             {
-                return Ok(Output { status, stdout: stdout.unwrap_or_default(), stderr: stderr.unwrap_or_default() });
+                return Ok(Output {
+                    status,
+                    stdout: stdout.take().unwrap_or_default(),
+                    stderr: stderr.unwrap_or_default(),
+                });
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -102,6 +107,17 @@ pub(super) fn capture_with_clock(
     if status.is_none() {
         let _ = child.kill();
         let _ = child.wait();
+    }
+    // A killed run can have announced its session before we stopped it. Give
+    // the pipe time to close, but do not wait indefinitely for a descendant.
+    match &result {
+        Ok(output) => observed(&output.stdout),
+        Err(_) if private => {
+            if let Some(bytes) = stdout.or_else(|| out.recv_timeout(Duration::from_millis(500)).ok()?.ok()) {
+                observed(&bytes);
+            }
+        }
+        Err(_) => {}
     }
     result
 }
