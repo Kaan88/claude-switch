@@ -4840,11 +4840,9 @@ fn undo_history_scroll_find_panel_and_cost_survive_model_change_and_reopen() {
     st.native_session(id).unwrap().send("price this");
     wait(&mut st, "priced turn finishes", |st| {
         st.drain_opencode_chats(Instant::now());
-        st.tabs
-            .get(id)
-            .and_then(|t| t.opencode_chat.as_ref())
-            .and_then(|p| p.attention_status())
-            .is_some_and(|s| s.panels.context.total_cost_nanos > 0)
+        st.tabs.get(id).and_then(|t| t.opencode_chat.as_ref()).and_then(|p| p.attention_status()).is_some_and(|s| {
+            s.panels.context.total_cost_nanos > 0 && s.run == crate::opencode_chat::types::RunState::Idle
+        }) && st.native_session(id).is_some_and(|s| !s.is_running())
     });
     let cost_before = st
         .tabs
