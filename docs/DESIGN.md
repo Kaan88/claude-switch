@@ -2014,7 +2014,9 @@ of trying by itself. When the tab's account is known to be out of usage (the
 tab stopped on its limit, its usage reads 100% for the session or week, or Claude refused a summary
 for it), nothing is tried on it (`auto_handover/usage.rs`): the dialog opens with the signed-in
 account that has the most usage left, and only that one writes. An account known to be out is never
-chosen; with none left the handover waits. Before an automatic summary that would continue in
+chosen. With none left the handover waits. When a writer preparing a summary ahead of time
+reports a limit, Switch remembers it for the writer's account. The question waits until the
+handover is due. Before an automatic summary that would continue in
 place is paid for, Switch checks what only that tab shows and would hold its `/clear` (review
 C1, 2026-12-03): a draft, a picture or a send in its message box (a JSON tab: a draft), a
 subagent's conversation open in it, and, after a handover there stopped for it, the tab showing
@@ -2129,7 +2131,8 @@ that finishes meanwhile is held for up to 90 seconds.
 summary was written made it count as out of date, and after two such tries Switch stopped: a chat
 woken every few minutes by its workers grew from 400K to 794K overnight. Now only the writer's own
 sections are paid for, and they are kept (`compact::Finished`, a `.summary` file in the handover
-folder, removed once the session is handed over, else after a week). Each try reads the transcript
+folder, kept up to a week). Switching a tab to another session detaches its summary and leaves
+the file for a later return. Each try reads the transcript
 again and adds the rest anew: the prompts, files and tasks, what came in after the summary word for
 word (`compact::newest`; what a person, a report or the agent said is never cut), and before that
 as many recent messages as fit in 15,000 tokens and in one paste; the first of those too long for it
@@ -2145,9 +2148,10 @@ such a sign, or one written in a message, is not found.
 evidence, the lists and the newest messages are all made from the entries it hands out in one pass.
 It follows the active branch as the Chat view does (`transcript/active.rs`), so a turn undone by a
 rewind is in no part of a handover. What Switch itself sent (a goal's reminder, the ask for a note)
-is left out; Claude Code's own records (`isMeta`, a skill's text, a command's output) are named as
+is left out. An instruction delivered in a queued attachment is a prompt too. Its place in the
+queue counts even when its text is empty. Claude Code's own records (`isMeta`, a skill's text, a command's output) are named as
 such, shortened, and do not count towards the size that makes a new summary due. A second copy of a
-report is left out only where the report itself is found. So a chat
+report is left out only when its text and task match. So a chat
 that went on costs nothing: it is tried again ten seconds later, at the end of its turn, for as long
 as it is past its point. The tab's mark says why it waits, and `handover-starts.log` has a
 `not continued` line with the reason (the same one at most every ten minutes).
@@ -2168,7 +2172,9 @@ the hard limit, is not tried again: the notice says why, and Switch asks with th
 kept summary, and the note it was made with when the chat is past its point, are read back by the
 polling worker, both only if the transcript still begins as the summary read it (a digest of all of
 that, taken while it was read) and none of it was compacted or undone since; the note only if the user
-wrote nothing after it. If either file cannot be read just then, nothing is started until the third
+wrote nothing after it. The saved answer's position and text must still match on the active
+branch when the handover is assembled. Earlier summary formats lacked this check and the rewind
+check, so the reader accepts only version 3. If either file cannot be read just then, nothing is started until the third
 look.
 
 There is one note per handover: the newest complete one, with later short ones that only say what
@@ -4485,8 +4491,8 @@ or **Open as…**. **Open a copy** still falls back to the folder default.
 When the user picked the account by name (**Open as…**), that is the yes to a copy: it starts at
 once, and a note under the title bar offers Undo for 15 seconds (`copy_undo.rs`). Until the note
 goes the original is neither marked nor moved. Undo closes the copy's tab and moves the copy to the
-Recycle Bin, but only while it holds no message the original lacks; this is checked before the tab
-closes and again under the delete lock. The saved tab keeps the pick, so it restores as a copy too,
+Recycle Bin only if the original holds its messages in the same order and covers its saved files.
+Switch compares the contents as well as the IDs before the tab closes and under the delete lock. The saved tab keeps the pick, so it restores as a copy too,
 as long as the account's login and the session's owner stay the same.
 In every other case where the login differs from the indexed owner, Switch asks before sharing the
 conversation.

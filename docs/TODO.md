@@ -65,20 +65,6 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
     (`compaction/overflow.rs`).
   - Undo: five points, no blocker. The reports are on the owner's PC (`notes/review-fable-composer.md`, `review-fable-undo.md`).
 
-- **An automatic handover never lands in a chat that keeps being woken** (built in #215, which needs one more round and main
-  taken in; put off by the owner, who no longer uses Claude tabs, until native tabs are satisfactory) (owner, 2026-12-20: "handover failed on this chat
-  overnight. context is at 774k"). To see it: a Claude tab past its handover point whose background jobs report every few
-  minutes. Read in the code (2026-12-22): a turn that starts while the summary is written makes the summary count as out of date.
-  Where jobs can still report, it is dropped without a word and a new one is paid for after 30 s, with pauses growing to
-  16 min, without end (`auto_handover.rs:2965` `auto_retry_changed`, `:1902` `job_retry_delay`). Without such jobs Switch gives
-  up after the third and asks with the dialog (`:2919` `auto_failed`). To do:
-  - Log why a summary was dropped, and say it in the tab.
-  - Let it land: hold back reports of background jobs while the summary is written and deliver them to the continued session, or
-    add what came in since to the finished summary instead of throwing it away.
-  - At the hard limit, hand over with the last finished summary plus the newest turns rather than letting the chat grow.
-  - The summary repeats every rollover note of the last turns (126 KB of 180 KB in the owner's case): keep only the newest
-    (`crates/core/src/rollover.rs:155` `compose`).
-
 - **Clean up duplicates finds almost nothing, and the row it finds cannot be ticked** (built in #208, not merged) (owner, 2026-12-22). Cause of the first
   (2026-12-22): `crates/core/src/duplicates.rs:56` ignores only `sessionId` and `timestamp` when it compares two records, but
   real copies also differ in `requestSessionId`, `promptId`, `slug`, `forkedFrom` and `turnAttributionKey`. Of seven pairs on
@@ -101,9 +87,6 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
 - **OpenCode 2.6.6 fails the compatibility check** (issue #181, since 2026-12-20). Find out whether anything breaks for a user.
   OpenCode tabs are only kept working until they are removed.
 
-- **"Open a copy, then delete the original…" does not check that the copy is complete.** Read in the code: `delete.rs`,
-  `copy_written`, looks only for the copy's id and the original's last message, so an original whose copy lacks earlier messages,
-  or its subagent and tool output files, goes to the Recycle Bin. Fixed on `fix/accounts-just-work` (30e8c383), not merged.
 - **A long subagent title leaves only Reject on its permission card** (native and OpenCode tabs). To see it: a subagent with a
   title wider than the card, or a narrow window, asks for permission. `view/opencode/asks/draw.rs`, `draw_subagent_badge`: the
   badge counts as read only when the whole title fits on one line. Wrap the title, or count the shortened badge as seen.
@@ -126,27 +109,6 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
 
 ### Asked for by the owner
 
-- **Opening a session in another account should just work, without the question about copying the chat** (built on `fix/accounts-just-work`; needs main, a review and a full run) (owner,
-  2026-12-20: "the new prompt about copying the chat still pops up instead of automatically being handled"). Choosing the
-  account is already the yes. Two questions exist; end both:
-  - Switch's own "Open as …? Copy and continue" (`actions/account.rs:83` `offer_noticed_copy`, `:113` `offer_account_copy`,
-    `:130` `account_copy_card`; `actions.rs:1616` `ask_waiting_resume`). Where the user picked the account, start the
-    `--fork-session` copy at once and say so in a small note with Undo.
-  - Claude Code's "This session belongs to another account. Send a message to see your options." (since 2.1.339), in a tab that
-    resumed the original instead of a copy (waiting tabs, restored tabs, the folder's default account, a login changed from a
-    shell). Start such a tab as a copy from the beginning.
-
-  Keep: the copy takes name and pin, and the original goes to the Recycle Bin only once the copy is verified (`account_copy.rs`).
-  Still ask where the account was not the user's choice, since the chat's text then goes to another account without their saying
-  so. The copy starts with a cold cache.
-
-- **Automatic handover when the tab's account is out of usage** (owner, 2026-12-18). To see it: let a tab reach its handover
-  point on an account at its weekly limit. The summary is written only by the tab's own account (`auto_handover.rs:2780`,
-  `crates/core/src/helpers.rs:214` `writer_accounts`), so it fails with "You've hit your weekly limit", the card says "Handover stopped" and the
-  dialog comes up. Instead: when the account is known to be out of usage (the limit reader or the failure's text), skip that
-  try and open the dialog with "Hand over to <another account>" preselected; that account, or the writer chosen in Settings,
-  writes the summary. The dialog's account and consent rules stay.
-
 - **Signing in to another account from a plain shell replaces the main account's login** (owner, 2026-12-20: "changing
   sign in of claude from windows shell breaks main account login"). The first account is `~/.claude` and `~/.claude.json`
   (`crates/core/src/accounts.rs:29` `claude_json`, `crates/core/src/lib.rs:120` `primary_cli_dir`), which `claude` also uses in any shell without
@@ -154,11 +116,6 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
   - (a) give the main account a folder of its own, so shells and Switch never share a login. The clean fix; it needs a careful
     move (login, `.claude.json`, trust, MCP servers, running tabs, the macOS Keychain item, shared sessions and settings).
   - (b) notice that the main login changed outside Switch, say so, and offer "Sign in again as …" or "Keep the new one". Small.
-
-- **Claude tabs' handovers: recent messages word for word, summaries in the background** (owner, 2026-12-20: "yes"). Together
-  with the first bug above. Native tabs have it since #174, and the shared parts are in `crates/core/src/compact`: keep the
-  newest part of the chat, tool results included, as it was (growing with the model's window), and write the summary ahead of
-  time, so that a handover is quick and a retry does not start over.
 
 - **Housekeeping is one long list with no way to act on it** (built in #208, not merged) (owner, 2026-12-22). `housekeeping.rs:511` `click` offers copy, open
   folder, fold a group and look again. It needs actions per row and for a selection, and grouping or filters. Nothing is
@@ -182,7 +139,6 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
      and effort, and say when the data are incomplete. Count each response once and only turns this job started.
      `crates/core/src/bridge.rs:211` `Job::parse`, `:323` `scan_all`; `bridge/log/codex.rs:17` `observe`; `worker_calls.rs:87`
      `fill`; `workers_tab.rs:866` `detail_facts`, `:977` `draw_details`.
-  2. **One current note per handover.** Part of the first bug and of the Claude tabs' handovers above.
   3. **Reviews and fixes as one list.** Per change: the findings, their evidence, what the reviewer said to each fix, the reviewed
      commit; two ready briefs (full review, check of the fixes), and "Resolve disagreement" after two failed passes. A clean
      reply alone never allows a merge. Needs 1.
@@ -250,9 +206,6 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
   which Switch never sets, so resume, account copies and handovers in place fail. Read the `repl-mode` record
   (`crates/core/src/records.rs:99` only skips it) and set the variable for that launch, or say why it cannot be resumed. Never
   a default: our study (`research/plan-usage/study-2026-12-14.md`) found up to 36% more use on small file tasks.
-- **"Claude Code's own point" assumes 95% of 1M** (`auto_handover.rs:48`, text in `dialogs/settings.rs:188`); the default window is
-  becoming 400K (since 2.1.334, compacting near 367K). `alias_key` (`auto_handover.rs:1408`) maps `sonnet` to 4.6 and `haiku` to
-  4.5; both are 5.5 now.
 - **Further accounts no longer read `~/.claude` instructions by themselves** (2.1.347). Switch links `CLAUDE.md`, so that works; add
   `rules` to `crates/core/src/share.rs:15` and warn when the link is broken.
 - **`/changelog`** (2.1.345) is missing from Chat's command list (`view/chat/commands.rs:72`, `builtins.txt:77`).
@@ -332,6 +285,14 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
 - claude-workers items (2026-12-14): closing lost jobs and cancelling a queued job are done there; the concurrency limit, a shared MCP bridge, same-account jobs as subagents (on hold for anthropics/claude-code#97074) and `codexCommand`'s labels are tracked in claude-workers' own `docs/TODO.md` (4b8a170). A queued job can be cancelled by writing `<WORKERS_STATE_DIR>/<job id>.cancel`.
 
 ## Completed follow-ups
+
+- **Handovers in busy Claude tabs and account copies** (#222). A summary can finish while reports
+  come in. Switch keeps it, adds the recent messages and queued instructions, and checks that the
+  latest note still applies. This includes spending idea 2, Claude Code's own compaction point and
+  the new model aliases. When an account runs out, Switch offers another account before continuing.
+  Picking an account by name starts a copy with Undo. Recycling an original needs a whole copy of
+  the conversation and its files. Untested in a running Windows window, with live accounts or with
+  an overnight stream of background reports.
 
 - **The m7 branch** (`integrate/m7`, 2026-12-24): #205, #207 and #209 fitted together. Up in an empty box of a native tab recalls the
   last message and no longer enters a waiting permission card. When a turn fails, a message that waited for a goal or a picture
