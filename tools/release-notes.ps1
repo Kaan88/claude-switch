@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
   Writes the release notes of one version from CHANGELOG.md: the whole section as Markdown (the
-  GitHub release text and Hub's notes.file), and prints Hub's one-line summary, which is the first
+  GitHub release text), and prints a one-line summary, which is the first
   bullet in full (its wrapped lines joined, Markdown marks removed).
 
 .EXAMPLE
