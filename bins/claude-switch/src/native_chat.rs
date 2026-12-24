@@ -356,7 +356,7 @@ impl Meter {
         match kind {
             ReplaceKind::ModelSwitch { reviewer } => {
                 if let Some(mut g) = goal.lock().unwrap().take() {
-                    g.switched(next_session.as_ref(), reviewer.map(|c| *c));
+                    g.switched(next_session.as_deref(), reviewer.map(|c| *c));
                     *next.goal.lock().unwrap() = Some(g);
                 }
                 *next.switch_sends.lock().unwrap() = std::mem::take(&mut *switch_sends.lock().unwrap());
@@ -374,7 +374,7 @@ impl Meter {
             ReplaceKind::McpRestart | ReplaceKind::FolderMove { .. } => {
                 *next.limit.lock().unwrap() = std::mem::take(&mut *limit.lock().unwrap());
                 if let Some(mut g) = goal.lock().unwrap().take() {
-                    g.switched(next_session.as_ref(), None);
+                    g.switched(next_session.as_deref(), None);
                     *next.goal.lock().unwrap() = Some(g);
                 }
                 *next.switch_sends.lock().unwrap() = std::mem::take(&mut *switch_sends.lock().unwrap());
