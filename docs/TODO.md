@@ -1,6 +1,6 @@
 # Where this stands and what is next
 
-Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md` first. Line numbers under "Open" are those of 562bfffc (main on 2026-12-22).
+Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined on `integrate/cloud-tracks`. Read `DESIGN.md` first. Line numbers under "Open" are those of 562bfffc (main on 2026-12-22).
 
 ## State
 
@@ -12,10 +12,13 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
   tabs. OpenCode tabs keep working but are not improved; they go once native tabs have proved themselves (see "Open"). Native
   and OpenCode tabs share one pane, `view/opencode`, so a fault in it counts for native tabs too.
 - **Compatibility checks:** the daily `cli-compat` run works again (the owner renewed its token on 2026-12-18). The newest
-  Claude Code version that passed is 2.1.355. OpenCode's run has failed since 2026-12-20 on 2.6.6 (issue #181). By hand:
+  Claude Code version that passed is 2.1.358 (#227). OpenCode's run fails on 2.6.6 and 2.6.7 (issues #181 and #190). By hand:
   `tools/cli-compat.ps1` and `tools/publish-claude-code-ok.ps1`, both PowerShell 7. A scheduled Claude Code run needs the
   secret `CLAUDE_CODE_OAUTH_TOKEN`, or `ANTHROPIC_API_KEY` as the fallback.
-- **CI** runs on Windows, Ubuntu and macOS.
+- **CI** runs on Windows, Ubuntu and macOS. On main a macOS test about links in the temporary folder failed on 2026-12-24;
+  the newest run (df4e874f) passed on Windows and Linux, and its macOS job was cancelled, so whether it still fails is open.
+- **Linux tests on the owner's PC:** run them with the normal `HOME`. Its Inter fonts lie in `~/.local/share/fonts`; with a
+  temporary home the message bar's labels are drawn wider and 26 layout tests fail ("Handover exceeds 64").
 
 ### How to work from here
 
@@ -47,7 +50,11 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
 - **The scrollbar of the model picker cannot be dragged** (owner, 2026-12-22). It is the toolkit's: its menu draws one and takes no
   press on it. The toolkit branch `menu-scrollbar` is unfinished. The wheel's direction is fixed (#206).
 
-- **OpenCode 2.6.6 fails the compatibility check** (issue #181, since 2026-12-20). Find out whether anything breaks for a user.
+- **With many tabs open the rightmost tab hides the toggles** at the right end of the tab strip, in a native tab (owner,
+  2026-12-24, with pictures). To see it: open tabs until the strip is full. The strip is drawn in `tabs.rs`; the cause is
+  not found yet.
+
+- **OpenCode 2.6.6 and 2.6.7 fail the compatibility check** (issues #181 and #190, since 2026-12-20). Find out whether anything breaks for a user.
   OpenCode tabs are only kept working until they are removed.
 
 - **The `/subagents` limit is lost when a chat is closed** (native tabs; owner, 2026-12-24). To see it: set `/subagents 10`,
@@ -139,12 +146,12 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
   (#184: session lists, search, hiding, details, archive). The numbers below are the audit's.
   - **New plan** (2026-12-23, `notes/audit-fable-1223.md` on the owner's PC): native tabs move onto the Claude chat's message rows,
     transcript decoder and Details pages, with Claude's wording; only the message bar and the permission cards stay their own. It
-    replaces the order below. The Workers tab's facts go into the side panel. Links and opening a subagent (11, 54) come with
-    #209.
-  - Transcript, 16 not started: what a permission card shows, with diffs (5); actions and times on answers in between (9);
-    detailed timeline (10); subagent rows (11); running and finished times (30, 31); patches and tool details (32); waiting,
+    replaces the order below. The Workers tab's facts go into the side panel. Links and opening a subagent (11, 54) are
+    merged (#209).
+  - Transcript, 14 not started: what a permission card shows, with diffs (5); actions and times on answers in between (9);
+    detailed timeline (10); running and finished times (30, 31); patches and tool details (32); waiting,
     denied and interrupted calls (34-36); Undo under a prompt (44); "copied" said too early (50); branch after an answer (53);
-    file links and chips (54); pictures from tools (55); who a queued prompt was from (56).
+    pictures from tools (55); who a queued prompt was from (56).
   - Panels, 13 not started: files of the whole session (16); shells one can look into (17); cost and reasoning (29); goal and limit
     details (39, 40); from a task to its place (58); tasks after an undo (59); the first panel shown (60); a shell sent to the
     background (62); background MCP calls (63); recovery of a failed MCP server (64); outputs (65); unfinished work from the
@@ -171,7 +178,7 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
 - **For the owner's PC:** the memory comparison (N9 and L8; steps in `docs/NATIVE-AGENT-PLAN.md`, section 7), Browse with Chrome and
   Firefox on Windows, and the one-off conversion of the old OpenCode history (`crates/agent/examples/convert_opencode`, a dry run
   unless `--write` is given; tried on sample rows only).
-- **Remove the OpenCode tabs**: approved by the owner (2026-12-23), built in #211 (draft), after m7. No notice and no offer to
+- **Remove the OpenCode tabs**: approved by the owner (2026-12-23), built in #211 (draft); m7 is merged, so it can go on. No notice and no offer to
   convert ("no need. forget them and remove code"). Left: one round for its three reviews, with that notice taken out.
 - **Reviews to catch up on** (owner, 2026-12-24: one Opus round and merge, thorough reviews later): #205, #207, #209 and the fixes
   made on `integrate/m7`. They were merged after a full Windows run without waiting for Linux: look at main's own run.
