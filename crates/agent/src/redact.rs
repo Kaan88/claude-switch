@@ -186,6 +186,7 @@ const WORDS: &[&str] = &[
     "redacted_thinking",
     "redactedThinking",
     "replacesAt",
+    "request_ms",
     "requestedModel",
     "resolvedModel",
     "resourceExhausted",
