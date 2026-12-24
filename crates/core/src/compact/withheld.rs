@@ -333,6 +333,7 @@ mod tests {
             "password = \"example123\"",
             r#"{"token":"abcdefghijklmno"}"#,
             "ACCESS_TOKEN=1234567890123456",
+            r#"{"token":"ExampleKey"}"#,
             "curl -u \"alice:example password\"",
             "Cookie: session=\"example123456\"",
             "1: -----BEGIN PRIVATE KEY-----\n2: MIIEexample\n3: -----END PRIVATE KEY-----",

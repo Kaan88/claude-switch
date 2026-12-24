@@ -656,6 +656,19 @@ mod tests {
     }
 
     #[test]
+    fn every_part_of_a_changed_note_still_belongs_to_the_active_branch() {
+        let first = "Continue the first task, including all of its outstanding jobs.";
+        let latest = "Job A ended.";
+        let combined = rollover::add_note(first, latest);
+        let chat = Chat::new("combined-note", &[said(&format!("{first}\n\nROLLOVER: READY"))]);
+        let at = chat.end();
+        chat.add(&[said(&format!("{latest}\n\nROLLOVER: READY"))]);
+        assert!(chat.read(0).current_note(at, &combined));
+        let stale = rollover::add_note("Instead perform a task from a branch that has been undone.", latest);
+        assert!(!chat.read(0).current_note(at, &stale));
+    }
+
+    #[test]
     fn a_short_report_cannot_cancel_a_different_tasks_report() {
         let other = report("<task-notification><task-id>b2</task-id><result>done</result></task-notification>");
         let chat = Chat::new("different-tasks", &[other, copy("done")]);
