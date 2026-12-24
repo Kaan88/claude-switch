@@ -44,16 +44,6 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
 
 ### Bugs
 
-- **Findings of the later reviews of the native composer (#203) and Undo (#202)** that are not fixed yet. Check each against the
-  code first; the change that holds messages in one line (#207) may have ended some:
-  - A very long chat cannot be shortened: the limit of 24 requests in `compaction/evidence.rs` also counts the first request of
-    each part, so above about 1.4 MB of text every try fails.
-  - An "Unsent draft" is lost when the tab is rebuilt with an empty box, for example by a change of model
-    (`native_chat_tab.rs`, `restore_ui_state`).
-  - A correct context window is lowered by 20% and saved when the endpoint refuses a request without naming its limit
-    (`compaction/overflow.rs`).
-  - Undo: five points, no blocker. The reports are on the owner's PC (`notes/review-fable-composer.md`, `review-fable-undo.md`).
-
 - **An automatic handover never lands in a chat that keeps being woken** (built in #215, which needs one more round and main
   taken in; put off by the owner, who no longer uses Claude tabs, until native tabs are satisfactory) (owner, 2026-12-20: "handover failed on this chat
   overnight. context is at 774k"). To see it: a Claude tab past its handover point whose background jobs report every few
@@ -321,6 +311,8 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
 - claude-workers items (2026-12-14): closing lost jobs and cancelling a queued job are done there; the concurrency limit, a shared MCP bridge, same-account jobs as subagents (on hold for anthropics/claude-code#97074) and `codexCommand`'s labels are tracked in claude-workers' own `docs/TODO.md` (4b8a170). A queued job can be cancelled by writing `<WORKERS_STATE_DIR>/<job id>.cancel`.
 
 ## Completed follow-ups
+- Undo and Redo run in the background. They count files left alone separately and check saved copies before restoring them. Covered by automated tests. No Windows window check.
+
 - Native tabs show a command’s nonzero exit code without marking the command as failed. Covered by automated tests. No Windows window check.
 
 - A pending model change stays visible with Cancel. On the same endpoint, the current model can hear about completed work while other subagents are still running. Covered by automated tests. No Windows window check.

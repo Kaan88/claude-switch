@@ -198,7 +198,7 @@ impl Inner {
     }
 
     pub(super) fn admit(&self, state: &State, reporting: bool) -> Result<(), &'static str> {
-        if state.closed || state.selection_invalid || state.handing_over {
+        if state.closed || state.reverting || state.selection_invalid || state.handing_over {
             return Err("Paused");
         }
         if state.switching && !(reporting && state.report_before_switch) {

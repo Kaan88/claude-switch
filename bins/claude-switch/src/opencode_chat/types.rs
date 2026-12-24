@@ -93,6 +93,18 @@ pub struct RevertInfo {
 }
 
 impl RevertInfo {
+    pub(crate) fn restored_files(&self) -> usize {
+        self.files.iter().filter(|f| f.status != "kept").count()
+    }
+
+    pub(crate) fn kept_note(&self) -> Option<String> {
+        match self.files.len() - self.restored_files() {
+            0 => None,
+            1 => Some("1 file left as it is".into()),
+            n => Some(format!("{n} files left as they are")),
+        }
+    }
+
     pub(crate) fn same_boundary(&self, other: &Self) -> bool {
         self.message_id == other.message_id
             && self.part_id == other.part_id

@@ -3102,11 +3102,12 @@ pub(super) fn state_infobar(status: &Status, native: bool) -> Option<InfoBar> {
                 } else if rev.hidden_messages > 1 {
                     parts.push(format!("{} messages hidden", rev.hidden_messages));
                 }
-                if rev.files.len() == 1 {
+                if rev.restored_files() == 1 {
                     parts.push("1 file restored".to_owned());
-                } else if rev.files.len() > 1 {
-                    parts.push(format!("{} files restored", rev.files.len()));
+                } else if rev.restored_files() > 1 {
+                    parts.push(format!("{} files restored", rev.restored_files()));
                 }
+                parts.extend(rev.kept_note());
                 let mut detail = if parts.is_empty() {
                     "Undone to an earlier point. Send a new message to keep it, or Redo.".to_owned()
                 } else {

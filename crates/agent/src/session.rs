@@ -483,6 +483,7 @@ struct State {
     /// for a later step, so the model does not read it as part of them.
     answered: bool,
     /// The window moves the tab to another model: automatic work waits for it.
+    reverting: bool,
     switching: bool,
     report_before_switch: bool,
     wake_refusal: Option<&'static str>,
@@ -491,10 +492,27 @@ struct State {
     selection_invalid: bool,
 }
 
+/// Excludes turns and replacement without holding the session lock over file I/O.
+struct Reverting<'a>(&'a Inner);
+
+impl<'a> Reverting<'a> {
+    fn begin(inner: &'a Inner, mut state: MutexGuard<'_, State>) -> Self {
+        state.reverting = true;
+        Self(inner)
+    }
+}
+
+impl Drop for Reverting<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap().reverting = false;
+        self.0.turn_done.notify_all();
+    }
+}
+
 impl State {
     /// Automatic work waits while a model switch is pending or an invalidated pick awaits a choice.
     pub(super) fn suspended(&self) -> bool {
-        self.switching || self.selection_invalid
+        self.reverting || self.switching || self.selection_invalid
     }
 
     fn writes_summary(&self) -> bool {
@@ -1206,6 +1224,9 @@ impl Session {
     // current, but the action it confirmed against the old view is refused.
     fn action_state(&self) -> Result<(MutexGuard<'_, State>, bool), ActionError> {
         let mut state = self.inner.state.lock().unwrap();
+        if state.reverting {
+            return Err(ActionError::Changed("Wait for Undo or Redo to finish.".into()));
+        }
         let before = self.writer_status().is_err().then(|| (self.conversation(), self.staged()));
         let taken = self.take_writer(&mut state).map_err(|e| ActionError::Writer(e.to_string()))?;
         if taken {
@@ -1715,6 +1736,7 @@ impl Session {
         let conversation = self.inner.store.snapshot();
         let messages = conversation.messages();
         let at = messages.iter().position(|m| m.id.as_deref() == Some(message_id));
+        let _reservation = Reverting::begin(&self.inner, state);
         let staged = self.inner.undo.stage(message_id, &prompts, files)?;
         self.inner.events.parts.undone();
         // The subagents the undone turns started go with them, along with any background shells
@@ -1743,6 +1765,7 @@ impl Session {
             return Err("Stop the turn before redoing.".into());
         }
         confirmed(self.staged().as_ref())?;
+        let reservation = Reverting::begin(&self.inner, state);
         let left = self.inner.undo.redo(restore_files);
         if left.is_ok()
             && let Some(children) = &self.inner.subagents
@@ -1750,6 +1773,7 @@ impl Session {
             children.bring_back();
         }
         self.inner.tools.context().shells.clear_undone_launches();
+        drop(reservation);
         // News waited while the undo was staged.
         self.inner.wake_soon();
         left
@@ -2219,6 +2243,7 @@ impl Session {
             answered: _,             // dropped: no turn is running
             report_before_switch: _, // recomputed for the destination
             wake_refusal: _,         // the replacement rechecks its ledger
+            reverting: _,            // action_state excludes an undo or redo
             switching: _,            // carried by window's Meter::transfer_to into replacement
             selection_invalid: _,    // carried by window's Meter::transfer_to into replacement
         } = &*state;
@@ -3428,7 +3453,8 @@ impl Session {
     }
 
     pub fn is_running(&self) -> bool {
-        self.inner.state.lock().unwrap().running
+        let state = self.inner.state.lock().unwrap();
+        state.running || state.reverting
     }
 
     /// Whether events wait for [`Self::drain`]. A turn's end is queued before the session looks at
@@ -3817,6 +3843,13 @@ impl Inner {
     /// busy), seal, and release the writer. The caller then wakes any waiting reopen.
     fn finish_close(&self, was_running: bool, had_asks: bool) {
         panics::point(&self.id, "close");
+        // Keep the file writer until the undo worker has published its boundary.
+        {
+            let mut state = self.state.lock().unwrap();
+            while state.reverting {
+                state = self.turn_done.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+        }
         if self.config.child {
             // A child shares its parent's `shells` ledger: only wait boundedly for its own turn
             // writes, flush its child history, and release its child file writer.
@@ -4085,7 +4118,7 @@ impl Inner {
     /// is let go, also not by itself.
     fn at_rest(&self) -> Option<std::sync::MutexGuard<'_, State>> {
         let state = self.state.lock().unwrap();
-        (!state.running && state.asking.is_empty() && !state.closed).then_some(state)
+        (!state.running && !state.reverting && state.asking.is_empty() && !state.closed).then_some(state)
     }
 
     fn shell_owner_filter(&self) -> Option<&str> {

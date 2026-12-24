@@ -705,6 +705,7 @@ fn undo_hides_the_turn_and_puts_its_file_back_redo_and_a_new_prompt_follow() {
     let shown = pane.items.len();
 
     assert!(pane.port.send(Command::RevertStage { message_id: second.clone(), files: true }));
+    assert!(matches!(pane.port.inner.lock().unwrap().status.revert_busy, Some(RevertBusy::Staging { .. })));
     pane.until("staged", |p| p.status.revert.is_some());
     let revert = pane.status.revert.clone().unwrap();
     assert_eq!((revert.message_id.as_str(), revert.hidden_messages), (second.as_str(), 1));

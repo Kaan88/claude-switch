@@ -4679,3 +4679,19 @@ fn a_chat_read_afresh_drops_its_unread_line() {
     draw_frame(&mut pane, &dark_pal(), 900.0, 600.0, 1.0, Instant::now());
     assert_eq!(pane.ui.unread_label(), None);
 }
+
+#[test]
+fn kept_files_do_not_count_as_restored() {
+    use crate::opencode_chat::types::{RevertFile, RevertInfo};
+    let mut st = ready_status();
+    st.revert = Some(RevertInfo {
+        message_id: "p".into(),
+        part_id: None,
+        snapshot: None,
+        hidden_messages: 1,
+        files: vec![RevertFile { file: "kept".into(), status: "kept".into(), additions: 0, deletions: 0 }],
+    });
+    let bar = super::composer::state_infobar(&st, true).unwrap();
+    assert!(bar.message().contains("1 file left as it is"), "{}", bar.message());
+    assert!(!bar.message().contains("restored"));
+}

@@ -671,7 +671,13 @@ pub struct NativePort {
     wake: Wake,
 }
 
+enum Reverted {
+    Staged(Staged, bool),
+    Redone(Vec<PathBuf>),
+}
+
 struct Inner {
+    reverting: Option<mdshared_app::job::Job<Result<Reverted, String>>>,
     session: Arc<Session>,
     model_lookup: Option<ModelLookup>,
     /// The time limit of the picture check the line waits for.
@@ -1051,6 +1057,7 @@ impl NativePort {
             meter,
             pages: 1,
             pending_undo: None,
+            reverting: None,
             mask_revision: 0,
             mcp_waiting: Vec::new(),
             viewing: None,
@@ -2352,23 +2359,11 @@ impl Inner {
             }
             Command::RevertStage { message_id, files } => self.stage_undo(message_id, files),
             Command::RevertClear { expected, restore_files } => {
-                match self.session.redo_if(restore_files, |staged| confirmed_undo(staged, &expected, &self.session)) {
-                    Ok(left) => {
-                        self.status.revert = None;
-                        self.built = self.built.map(|_| u64::MAX);
-                        self.turn_diff();
-                        self.status_changed = true;
-                        if !left.is_empty() {
-                            self.notice(&format!(
-                                "{} changed after the undo and {} left as {}.",
-                                files_named(&left, self.session.cwd()),
-                                if left.len() == 1 { "was" } else { "were" },
-                                if left.len() == 1 { "it is" } else { "they are" },
-                            ));
-                        }
-                    }
-                    Err(e) => self.notice(&e),
-                }
+                self.revert_job(RevertBusy::Clearing, move |session| {
+                    session
+                        .redo_if(restore_files, |staged| confirmed_undo(staged, &expected, session))
+                        .map(Reverted::Redone)
+                });
             }
             Command::Model(m) => {
                 const WAIT: &str = "The model changes once this turn is over.";
@@ -3158,6 +3153,7 @@ impl Inner {
     }
 
     fn drain(&mut self) -> Vec<Update> {
+        self.finish_revert();
         let revision = self.session.mask_revision();
         if revision != self.mask_revision {
             self.mask_revision = revision;
@@ -3358,7 +3354,7 @@ impl Inner {
         }
         let own_idle = self.status.run == RunState::Idle && self.status.asks.is_empty();
         let children = self.status.panels.children.iter().any(|c| c.state.active());
-        let idle = own_idle && !children;
+        let idle = own_idle && !children && self.reverting.is_none();
         let switching = self.meter.switch.lock().unwrap().is_some();
         let reports = self.session.waiting_reports();
         if self.status.native_reports != reports {
@@ -3507,10 +3503,56 @@ impl Inner {
             self.stop();
             return;
         }
+        self.revert_job(RevertBusy::Staging { message_id: message_id.clone() }, move |session| {
+            session.stage_undo(&message_id, files).map(|staged| Reverted::Staged(staged, files))
+        });
+    }
+
+    fn revert_job(
+        &mut self,
+        busy: RevertBusy,
+        run: impl FnOnce(&Session) -> Result<Reverted, String> + Send + 'static,
+    ) {
+        if self.reverting.is_some() {
+            return;
+        }
+        let session = self.session.clone();
+        let wake = self.wake.clone();
+        self.status_changed = true;
+        match mdshared_app::job::Job::start(move || wake(), move |_, _| run(&session)) {
+            Ok(job) => {
+                self.reverting = Some(job);
+                self.meter.idle.store(false, std::sync::atomic::Ordering::Relaxed);
+                self.status.revert_busy = Some(busy);
+            }
+            Err(e) => {
+                self.status.revert_busy = None;
+                self.notice(&e.to_string());
+            }
+        }
+    }
+
+    fn finish_revert(&mut self) {
+        let Some(result) = self.reverting.as_ref().and_then(|job| job.finished()) else { return };
+        self.reverting = None;
         self.status.revert_busy = None;
         self.status_changed = true;
-        match self.session.stage_undo(&message_id, files) {
-            Ok(staged) => {
+        match result.unwrap_or_else(|| Err("Undo or Redo was interrupted.".into())) {
+            Ok(Reverted::Redone(left)) => {
+                self.status.revert = None;
+                self.built = self.built.map(|_| u64::MAX);
+                self.turn_diff();
+                self.status_changed = true;
+                if !left.is_empty() {
+                    self.notice(&format!(
+                        "{} changed after the undo and {} left as {}.",
+                        files_named(&left, self.session.cwd()),
+                        if left.len() == 1 { "was" } else { "were" },
+                        if left.len() == 1 { "it is" } else { "they are" },
+                    ));
+                }
+            }
+            Ok(Reverted::Staged(staged, files)) => {
                 let cwd = self.session.cwd().to_path_buf();
                 self.status.revert = Some(revert_info(&staged, &cwd, self.session.version()));
                 self.built = self.built.map(|_| u64::MAX);
