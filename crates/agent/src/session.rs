@@ -1002,6 +1002,7 @@ impl OpeningContext {
 impl Observer for Events {
     fn usage(&self, usage: &ProviderUsage) -> Option<u64> {
         use std::sync::atomic::Ordering::Relaxed;
+        self.parts.answered();
         // An endpoint that sends no usage still gets an empty record from oi-kit: not a count.
         if usage.usage.input_tokens.is_none() && usage.usage.output_tokens.is_none() {
             return None;
@@ -1660,6 +1661,9 @@ impl Session {
         let cwd_id = claude_switch_core::config::permission_folder_key(&config.cwd);
         let opening_context = if file.is_some() && !config.child {
             let active = store.snapshot_before(undo.staged_message_id().as_deref());
+            if !active.messages().is_empty() {
+                events.parts.restored();
+            }
             OpeningContext::read(&active, &config, &tools)
         } else {
             OpeningContext::default()
@@ -3666,6 +3670,11 @@ impl Session {
     /// replaced meanwhile is read again before the first request. Before any request was made.
     pub fn share_key_change_flag(&self, flag: Arc<AtomicBool>) {
         let _ = self.inner.calls.credentials.changed.set(flag);
+    }
+
+    /// Includes background parts that can outlive a turn.
+    pub fn writing_summary(&self) -> bool {
+        self.inner.events.parts.writing() || self.inner.state.lock().unwrap().writes_summary()
     }
 
     /// Read on the opening worker. Never seeds the running compaction meter.
