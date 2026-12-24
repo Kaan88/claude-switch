@@ -54,6 +54,8 @@ const KEY_ENV: u32 = 9;
 /// A ChatGPT endpoint's sign-in, sign-out and usage page.
 const SIGN_IN: u32 = 10;
 const SIGN_OUT: u32 = 11;
+const ANOTHER: u32 = 14;
+const CANCEL_LOGIN: u32 = 15;
 const USAGE: u32 = 12;
 /// The endpoint's cold wait: how long a tab on it waits for its cache to go cold (M5 L1).
 const COLD: u32 = 13;
@@ -110,7 +112,7 @@ const SEARCH_KINDS: [&str; 4] = ["SearXNG", "Brave Search", "Tavily", "Exa"];
 pub(super) enum Done {
     Models(Result<claude_switch_agent::probe::ModelRead, String>),
     Test(Result<String, String>),
-    SignIn(Result<crate::chatgpt_login::Stored, String>),
+    SignIn(Result<crate::chatgpt_login::Login, String>),
 }
 
 /// Either a Settings-owned worker job or a reused background model-refresh job.
@@ -193,7 +195,8 @@ pub(crate) struct Read {
     /// Background auto-mode availability and folder preflight check (tied to tab + folder; B7).
     pub(crate) auto_check: Option<AutoCheckJob>,
     pub(crate) auto_check_generation: u64,
-    revoking: Vec<Job<Result<(), String>>>,
+    signing_in: Option<String>,
+    revoking: Vec<(String, Job<Result<bool, String>>)>,
     model_job_endpoint: Option<(Endpoint, usize, u64)>,
     credentials: key_jobs::Queue,
 }
@@ -899,8 +902,18 @@ fn chatgpt_rows(st: &AppState, i: usize, e: &claude_switch_core::config::Endpoin
         (false, Some(None)) => "Signed in".to_owned(),
         (false, None) => "Not signed in".to_owned(),
     };
+    if page.signing_in.as_deref() == Some(&e.name) {
+        rows.push(Row::action(id(i,CANCEL_LOGIN),"Waiting for OpenAI…","Cancel")
+            .help("If OpenAI says the app is only available to workspace members, cancel and choose Use another account. Check the workspace in the new browser page."));
+        return rows;
+    }
+    if page.revoking.iter().any(|(n, _)| n == &e.name) {
+        rows.push(Row::header("Signing out…"));
+        return rows;
+    }
     let again = if signed.is_some() { "Sign in again" } else { "Sign in" };
     rows.push(Row::action(id(i, SIGN_IN), state, again).help("Opens OpenAI's sign-in in your browser."));
+    rows.push(Row::action(id(i, ANOTHER), "Different account or workspace", "Use another account"));
     if signed.is_some() {
         rows.push(Row::action(id(i, SIGN_OUT), "This computer's sign-in", "Sign out"));
     }
@@ -935,11 +948,11 @@ fn add_chatgpt(st: &mut AppState) {
     });
     st.bump_native_endpoint_generation(&name);
     save(st);
-    sign_in(st, i);
+    sign_in(st, i, true);
 }
 
 /// Opens OpenAI's sign-in in the browser and waits for it on a worker thread.
-fn sign_in(st: &mut AppState, i: usize) {
+fn sign_in(st: &mut AppState, i: usize, another: bool) {
     if st.native_page.job.is_some() {
         st.toast("Wait for the read or test that is running.".into(), std::time::Instant::now());
         return;
@@ -960,50 +973,43 @@ fn sign_in(st: &mut AppState, i: usize) {
     };
     let name = st.config.native_agent.endpoints[i].name.clone();
     let endpoint = name.clone();
-    let job = Job::start(st.wake_fn(), move |_, _| {
-        Done::SignIn((|| {
-            use claude_switch_agent::chatgpt;
-            let endpoints = chatgpt::discover(chatgpt::ISSUER)?;
-            // A sign-in kept before keeps its client id: OpenAI registered Switch once.
-            let before = crate::chatgpt_login::read(&roots, &endpoint).ok().flatten();
-            let client = before.as_ref().map(|s| s.grant.client_id.as_str());
-            let pending = chatgpt::begin(&endpoints, client, &host)?;
-            crate::shell_open::open_url("Could not open the sign-in page", pending.url())
-                .map_err(|e| format!("The browser could not be opened: {e}"))?;
-            let grant = pending.finish(SIGN_IN_LIMIT)?;
-            if !grant.uses_plan() {
-                return Err("ChatGPT signed you in but did not let Switch use your plan.".into());
-            }
-            Ok(crate::chatgpt_login::Stored { grant, token_url: endpoints.token, revoke_url: endpoints.revoke })
-        })())
+    let job = Job::start(st.wake_fn(), move |cancel, _| {
+        Done::SignIn(crate::chatgpt_login::login(&roots, &endpoint, another, &host, SIGN_IN_LIMIT, || {
+            cancel.cancelled()
+        }))
     });
     match job {
-        Ok(job) => st.native_page.job = Some((name, PageJob::Page(job))),
+        Ok(job) => {
+            st.native_page.signing_in = Some(name.clone());
+            st.native_page.job = Some((name, PageJob::Page(job)));
+        }
         Err(e) => st.error("The sign-in did not start", e.to_string()),
     }
 }
 
-/// Forgets the sign-in on this computer and asks OpenAI to end it, off the window thread.
-fn sign_out(st: &mut AppState, name: &str) {
-    let crate::source::Source::Real(roots) = &st.source else { return };
-    crate::chatgpt_login::end(name);
-    let mut start_failed = false;
-    if let Ok(Some(stored)) = crate::chatgpt_login::read(roots, name)
-        && let Some(url) = stored.revoke_url.clone()
-    {
-        match Job::start(st.wake_fn(), move |_, _| claude_switch_agent::chatgpt::revoke(&url, &stored.grant)) {
-            Ok(job) => st.native_page.revoking.push(job),
-            Err(_) => start_failed = true,
+/// The worker keeps the latest refresh token until OpenAI has answered.
+fn sign_out(st: &mut AppState, name: &str) -> bool {
+    let crate::source::Source::Real(roots) = &st.source else { return true };
+    let roots = roots.clone();
+    let endpoint = name.to_owned();
+    match Job::start(st.wake_fn(), move |_, _| crate::chatgpt_login::logout(&roots, &endpoint)) {
+        Ok(job) => {
+            st.native_page.revoking.push((name.to_owned(), job));
+            st.bump_native_endpoint_generation(name);
+            true
+        }
+        Err(e) => {
+            st.error("Sign-out could not start", e.to_string());
+            false
         }
     }
-    if let Err(why) = crate::chatgpt_login::remove(roots, name) {
-        st.error("The sign-in was not removed", why);
-    }
-    if start_failed {
-        st.warn("ChatGPT did not end the sign-in", "The sign-out request could not start.".into());
-    }
-    st.native_page.signed_in.remove(name);
-    st.bump_native_endpoint_generation(name);
+}
+
+fn unconfirmed(st: &mut AppState) {
+    st.warn(
+        "OpenAI did not confirm sign-out",
+        "The sign-in was removed here. You can disconnect the app in ChatGPT Settings.".into(),
+    );
 }
 
 fn active_native_tab(st: &AppState) -> Option<(u64, bool, bool)> {
@@ -1376,8 +1382,22 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
         (REMOVE_KEY, None) => {
             remove_key(st, &secret);
         }
-        (SIGN_IN, None) => sign_in(st, i),
-        (SIGN_OUT, None) => sign_out(st, &name),
+        (CANCEL_LOGIN, None) if st.native_page.signing_in.as_ref() == Some(&name) => {
+            if let Some((_, PageJob::Page(job))) = &st.native_page.job {
+                job.cancel();
+            }
+        }
+        (SIGN_IN | SIGN_OUT | ANOTHER | REMOVE, None)
+            if st.native_page.signing_in.as_ref() == Some(&name)
+                || st.native_page.revoking.iter().any(|(n, _)| n == &name) =>
+        {
+            return false;
+        }
+        (SIGN_IN, None) => sign_in(st, i, false),
+        (ANOTHER, None) => sign_in(st, i, true),
+        (SIGN_OUT, None) => {
+            sign_out(st, &name);
+        }
         (USAGE, None) => {
             open_page(st, claude_switch_agent::chatgpt::USAGE_PAGE);
             return false;
@@ -1386,8 +1406,8 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
         (TEST, None) => start(st, i, false),
         (REMOVE, None) => {
             let chatgpt = st.config.native_agent.endpoints[i].chatgpt;
-            if chatgpt {
-                sign_out(st, &name);
+            if chatgpt && !sign_out(st, &name) {
+                return false;
             }
             if !remove_own_key(st, &secret, !chatgpt) {
                 return false;
@@ -1633,11 +1653,19 @@ pub(super) fn start(st: &mut AppState, i: usize, models: bool) {
 /// Shows what a read or test found. True when one ended.
 pub(crate) fn take_job(st: &mut AppState) -> bool {
     let mut revoked = false;
-    while let Some(i) = st.native_page.revoking.iter().position(|j| !j.running()) {
-        let result = st.native_page.revoking.swap_remove(i).take();
-        if !matches!(result, Some(Ok(()))) {
-            st.warn("ChatGPT did not end the sign-in", "The remote sign-out request failed.".into());
+    while let Some(i) = st.native_page.revoking.iter().position(|(_, job)| !job.running()) {
+        let (name, job) = st.native_page.revoking.swap_remove(i);
+        match job.take() {
+            Some(Ok(confirmed)) => {
+                st.native_page.signed_in.remove(&name);
+                if !confirmed {
+                    unconfirmed(st);
+                }
+            }
+            Some(Err(why)) => st.error("Sign-out did not finish", why),
+            None => st.error("Sign-out did not finish", "Try signing out again.".into()),
         }
+        refresh(st);
         revoked = true;
     }
     revoked | key_jobs::take(st) | take_endpoint_job(st) | take_auto_check_job(st)
@@ -1710,7 +1738,9 @@ fn take_endpoint_job(st: &mut AppState) -> bool {
     let Some(result) = st.native_page.job.as_ref().and_then(|(_, job)| job.finished()) else {
         return false;
     };
-    let (name, _) = st.native_page.job.take().unwrap();
+    let (name, job) = st.native_page.job.take().unwrap();
+    let cancelled = matches!(job,PageJob::Page(ref job) if job.cancelled());
+    st.native_page.signing_in = None;
     if let Some((endpoint, slot, started_gen)) = st.native_page.model_job_endpoint.take()
         && (!st.config.native_agent.endpoints.contains(&endpoint)
             || st.native_page.endpoint_slots.get(&name) != Some(&slot)
@@ -1763,17 +1793,10 @@ fn take_endpoint_job(st: &mut AppState) -> bool {
             "Test failed".to_owned()
         }
         Some(Done::SignIn(Ok(stored))) => {
-            crate::chatgpt_login::end(&name);
-            let kept = match &st.source {
-                crate::source::Source::Real(roots) => crate::chatgpt_login::write(roots, &name, &stored),
-                crate::source::Source::Demo => Ok(()),
-            };
-            if let Err(why) = kept {
-                st.error("The sign-in was not kept", why);
-                refresh(st);
-                return true;
+            if !stored.previous_ended {
+                unconfirmed(st);
             }
-            st.native_page.signed_in.insert(name.clone(), stored.grant.email.clone());
+            st.native_page.signed_in.insert(name.clone(), stored.email);
             st.bump_native_endpoint_generation(&name);
             // Its models next, read with the new sign-in.
             if let Some(i) = st.config.native_agent.endpoints.iter().position(|e| e.name == name) {
@@ -1783,7 +1806,9 @@ fn take_endpoint_job(st: &mut AppState) -> bool {
             return true;
         }
         Some(Done::SignIn(Err(why))) => {
-            st.warn("You were not signed in to ChatGPT", why);
+            if !cancelled {
+                st.warn("You were not signed in to ChatGPT", why);
+            }
             refresh(st);
             return true;
         }

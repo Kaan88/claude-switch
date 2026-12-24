@@ -32,7 +32,16 @@ that uses the plan; on Pro it does not apply. The user sees and manages each app
 - **Refresh:** form POST with `grant_type=refresh_token`, the issued `client_id`, the saved
   `refresh_token` and `resource`; no `scope`. One refresh at a time per session, since the refresh
   token rotates.
-- **Sign out:** revoke the refresh token (`token`, `token_type_hint=refresh_token`, `client_id`).
+- **Accounts and workspaces.** [OpenAI’s account guide](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions)
+  binds a registration to one user and workspace. Sign in again uses the issued client ID and an ID token hint.
+  Use another account registers anew on the same host. The settings worker verifies the signature against
+  the published keys, issuer, audience, expiry, nonce, subject and plan permission before replacing a grant.
+  Each endpoint has one active grant. Replacing it with another registration also attempts to revoke the old one.
+- **Sign out.** Stop requests and revoke the latest refresh token (`token`, `token_type_hint=refresh_token`,
+  `client_id`). Retry network and server failures before clearing the local tokens. Keep the client and
+  subject mapping. If OpenAI does not confirm, tell the user to disconnect the app in ChatGPT Settings.
+  The next ordinary sign-in uses dynamic registration. The reason for a workspace refusal after signing out
+  has not been reproduced.
 - **Requests:** `POST https://api.openai.com/v1/responses` with `Authorization: Bearer <access token>`,
   `store: false`, `stream: true`, the whole context in `input` every time, and the system prompt
   as the first `developer` message. If a model refuses that role, Switch retries with

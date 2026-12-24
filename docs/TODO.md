@@ -274,6 +274,9 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
 - claude-workers items (2026-12-14): closing lost jobs and cancelling a queued job are done there; the concurrency limit, a shared MCP bridge, same-account jobs as subagents (on hold for anthropics/claude-code#97074) and `codexCommand`'s labels are tracked in claude-workers' own `docs/TODO.md` (4b8a170). A queued job can be cancelled by writing `<WORKERS_STATE_DIR>/<job id>.cancel`.
 
 ## Completed follow-ups
+
+- ChatGPT sign-in distinguishes reauthorization from a different account. The user still needs to try two accounts
+  and workspaces in a running app. The refusal reported after signing out remains unexplained.
 - Ctrl+K opens the palette and Ctrl+N opens New session in chat. With terminal focus the palette shortcut is Ctrl+Shift+K. Covered by automated tests. No Windows window check.
 
 - Native notifications show what needs attention and how much work still runs. You can hide the text in Settings. Covered by automated tests. No Windows window check.

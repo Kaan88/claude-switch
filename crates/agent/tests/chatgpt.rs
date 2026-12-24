@@ -584,3 +584,32 @@ fn a_failed_provider_attempt_reserves_budget_before_its_retry() {
     assert!(result.unwrap_err().contains("input budget"));
     assert_eq!(model.model_requests().len(), 1);
 }
+
+#[test]
+fn sign_out_retries_a_server_failure_but_does_not_claim_a_refusal_succeeded() {
+    let grant = Grant {
+        client_id: "app_selected".into(),
+        access: "access".into(),
+        refresh: "renewable".into(),
+        id_token: None,
+        expires_at: 0,
+        scope: chatgpt::PLAN_SCOPE.into(),
+        email: None,
+    };
+    let server = FakeModel::start(vec![
+        Reply::status(503, json!({})),
+        Reply::status(200, json!({})),
+        Reply::status(400, json!({})),
+    ]);
+    let url = format!("{}/oauth/revoke", server.url);
+    chatgpt::revoke(&url, &grant).unwrap();
+    assert!(chatgpt::revoke(&url, &grant).is_err());
+    let sent = server.requests();
+    assert_eq!(sent.len(), 3);
+    for request in sent {
+        let body = std::str::from_utf8(&request.body).unwrap();
+        for field in ["token=renewable", "token_type_hint=refresh_token", "client_id=app_selected"] {
+            assert!(body.contains(field));
+        }
+    }
+}

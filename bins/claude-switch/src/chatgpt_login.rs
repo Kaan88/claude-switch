@@ -4,8 +4,9 @@
 
 use std::sync::Arc;
 
-use claude_switch_agent::chatgpt::{Grant, Signed};
+use claude_switch_agent::chatgpt::{self, Grant, Signed};
 use claude_switch_core::config::{Endpoint, chatgpt_secret};
+use claude_switch_core::{Roots, secret};
 use serde_json::{Value, json};
 
 /// A sign-in: its grant and where to refresh and end it.
@@ -17,8 +18,8 @@ pub(crate) struct Stored {
 }
 
 impl Stored {
-    fn to_json(&self) -> String {
-        json!({"grant": self.grant.to_json(), "tokenUrl": self.token_url, "revokeUrl": self.revoke_url}).to_string()
+    fn json(&self) -> Value {
+        json!({"grant": self.grant.to_json(), "tokenUrl": self.token_url, "revokeUrl": self.revoke_url})
     }
 
     fn from_json(text: &str) -> Option<Stored> {
@@ -32,52 +33,339 @@ impl Stored {
     }
 }
 
-pub(crate) fn read(roots: &claude_switch_core::Roots, endpoint: &str) -> Result<Option<Stored>, String> {
-    let text = claude_switch_core::secret::read_long(roots, &chatgpt_secret(endpoint))
-        .map_err(|e| format!("The ChatGPT sign-in could not be read: {e}"))?;
-    Ok(text.as_deref().and_then(Stored::from_json))
+// The active grant stays at the old location, readable by earlier versions.
+// Registration identities survive sign-out, never the tokens. Client IDs,
+// not email addresses, distinguish accounts in different workspaces.
+#[derive(Default, Clone)]
+struct Accounts {
+    active: Option<Stored>,
+    registrations: std::collections::BTreeMap<String, String>,
 }
 
-pub(crate) fn write(roots: &claude_switch_core::Roots, endpoint: &str, stored: &Stored) -> Result<(), String> {
-    claude_switch_core::secret::save_long(roots, &chatgpt_secret(endpoint), &stored.to_json())
-        .map_err(|e| format!("The ChatGPT sign-in could not be kept: {e}"))
+impl Accounts {
+    fn decode(text: &str) -> Result<Self, String> {
+        let invalid = "The saved ChatGPT account could not be read.";
+        let v: Value = serde_json::from_str(text).map_err(|_| invalid)?;
+        let registrations = match v.get("registrations") {
+            Some(entries) => serde_json::from_value(entries.clone()).map_err(|_| invalid)?,
+            None => Default::default(),
+        };
+        let active = if v.get("grant").is_some() {
+            Some(Stored::from_json(text).ok_or(invalid)?)
+        } else if v.get("registrations").is_some() {
+            None
+        } else {
+            return Err(invalid.into());
+        };
+        let mut accounts = Self { active, registrations };
+        if let Some(s) = &accounts.active
+            && let Some(subject) = s.grant.subject()
+        {
+            accounts.registrations.entry(s.grant.client_id.clone()).or_insert(subject);
+        }
+        Ok(accounts)
+    }
+
+    fn encode(&self) -> String {
+        let mut v = self.active.as_ref().map_or_else(|| json!({}), |s| s.json());
+        v["registrations"] = json!(self.registrations);
+        v.to_string()
+    }
+
+    fn load(roots: &Roots, name: &str) -> Result<Self, String> {
+        let value =
+            secret::read_long(roots, &chatgpt_secret(name)).map_err(|_| "The ChatGPT sign-in could not be read.")?;
+        value.as_deref().map(Self::decode).transpose().map(Option::unwrap_or_default)
+    }
+
+    fn save(&self, roots: &Roots, name: &str) -> Result<(), String> {
+        secret::save_long(roots, &chatgpt_secret(name), &self.encode())
+            .map_err(|_| "The ChatGPT sign-in could not be saved.".into())
+    }
+
+    fn select(&mut self, new: Stored, subject: String, another: bool) -> Result<(), String> {
+        let client = &new.grant.client_id;
+        if !new.grant.uses_plan() || new.grant.refresh.is_empty() || new.grant.access.is_empty() {
+            return Err("ChatGPT did not let Switch use your plan.".into());
+        }
+        if !another
+            && let Some(old) = &self.active
+            && (old.grant.client_id != *client || self.registrations.get(client) != Some(&subject))
+        {
+            return Err("This is a different ChatGPT account. Choose Use another account.".into());
+        }
+        if self.registrations.get(client).is_some_and(|saved| *saved != subject) {
+            return Err("The account does not match its ChatGPT registration.".into());
+        }
+        self.registrations.insert(client.clone(), subject);
+        self.active = Some(new);
+        Ok(())
+    }
 }
 
-pub(crate) fn remove(roots: &claude_switch_core::Roots, endpoint: &str) -> Result<(), String> {
-    claude_switch_core::secret::remove_long(roots, &chatgpt_secret(endpoint))
-        .map_err(|e| format!("The ChatGPT sign-in could not be removed: {e}"))
+pub(crate) fn read(roots: &Roots, name: &str) -> Result<Option<Stored>, String> {
+    Ok(Accounts::load(roots, name)?.active)
 }
 
-/// The sign-ins in use, one per endpoint for the whole app: every tab, summary and test of an
-/// endpoint shares it, so a refresh (which replaces the refresh token) is seen by all of them.
-static LIVE: std::sync::Mutex<Vec<(String, Arc<Signed>)>> = std::sync::Mutex::new(Vec::new());
+type Slot = Arc<std::sync::Mutex<Option<Arc<Signed>>>>;
 
-/// The signed-in account of `e` as a request's credentials; each refresh is kept again.
-pub(crate) fn signed(source: &crate::source::Source, e: &Endpoint) -> Result<Arc<Signed>, String> {
-    let crate::source::Source::Real(roots) = source else {
-        return Err("The demo has no ChatGPT sign-in.".into());
-    };
+fn slot(name: &str) -> Slot {
+    static LIVE: std::sync::Mutex<Vec<(String, Slot)>> = std::sync::Mutex::new(Vec::new());
     let mut live = LIVE.lock().unwrap();
-    live.retain(|(_, s)| !s.is_ended());
-    if let Some((_, s)) = live.iter().find(|(n, _)| *n == e.name) {
+    if let Some((_, slot)) = live.iter().find(|(n, _)| n == name) {
+        return slot.clone();
+    }
+    let slot = Slot::default();
+    live.push((name.to_string(), slot.clone()));
+    slot
+}
+
+/// All tabs on this endpoint share a rotating grant. A different endpoint
+/// never waits for its browser, refresh or sign-out.
+pub(crate) fn signed(source: &crate::source::Source, e: &Endpoint) -> Result<Arc<Signed>, String> {
+    let crate::source::Source::Real(roots) = source else { return Err("The demo has no ChatGPT sign-in.".into()) };
+    let slot = slot(&e.name);
+    let mut live = slot.try_lock().map_err(|_| "The ChatGPT sign-in is changing.")?;
+    if let Some(s) = live.as_ref().filter(|s| !s.is_ended()) {
         return Ok(s.clone());
     }
-    let stored = read(roots, &e.name)?
+    let accounts = Accounts::load(roots, &e.name)?;
+    let stored = accounts
+        .active
+        .clone()
         .ok_or_else(|| format!("Sign in to ChatGPT for {} in Settings › Native agent first.", e.name))?;
-    let (roots, name, keep) = (roots.clone(), e.name.clone(), stored.clone());
+    let (roots, name) = (roots.clone(), e.name.clone());
     let s = Signed::new(stored.grant, stored.token_url, move |g| {
-        let _ = write(&roots, &name, &Stored { grant: g.clone(), ..keep.clone() });
+        let mut next = accounts.clone();
+        if let Some(active) = &mut next.active {
+            active.grant = g.clone();
+            let _ = next.save(&roots, &name);
+        }
     });
-    live.push((e.name.clone(), s.clone()));
+    *live = Some(s.clone());
     Ok(s)
 }
 
-/// Ends the sign-in of `endpoint` in every tab holding it (sign-out, or a new sign-in replacing
-/// it), so none keeps using or saving the old grant.
-pub(crate) fn end(endpoint: &str) {
-    let mut live = LIVE.lock().unwrap();
-    for (_, s) in live.iter().filter(|(n, _)| n == endpoint) {
-        s.end();
+fn authorize(
+    endpoints: &chatgpt::Endpoints,
+    active: Option<&Stored>,
+    another: bool,
+    host: &str,
+) -> Result<chatgpt::Pending, String> {
+    let returning = active.filter(|_| !another);
+    let mut pending = chatgpt::begin(endpoints, returning.map(|s| s.grant.client_id.as_str()), host)?;
+    if let Some(hint) = returning.and_then(|s| s.grant.id_token.as_deref()) {
+        pending.hint(hint);
     }
-    live.retain(|(n, _)| n != endpoint);
+    Ok(pending)
+}
+
+fn verified_subject(grant: &Grant, keys: &jsonwebtoken::jwk::JwkSet) -> Option<String> {
+    use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
+    let token = grant.id_token.as_deref()?;
+    let header = decode_header(token).ok()?;
+    if header.alg != Algorithm::RS256 {
+        return None;
+    }
+    let key = keys.find(&header.kid?)?;
+    let mut validation = Validation::new(Algorithm::RS256);
+    validation.set_audience(&[&grant.client_id]);
+    validation.set_issuer(&[chatgpt::ISSUER]);
+    validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+    validation.leeway = 0;
+    let data = decode::<Value>(token, &DecodingKey::from_jwk(key).ok()?, &validation).ok()?;
+    data.claims["sub"].as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+fn fetch_keys(url: &str) -> Result<jsonwebtoken::jwk::JwkSet, String> {
+    let error = "Could not read OpenAI’s sign-in keys.";
+    claude_switch_agent::runtime::get().block_on(async {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .map_err(|_| error)?;
+        let mut response = client.get(url).send().await.map_err(|_| error)?.error_for_status().map_err(|_| error)?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| error)? {
+            if body.len() + chunk.len() > 128 * 1024 {
+                return Err(error.to_string());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&body).map_err(|_| error.to_string())
+    })
+}
+
+fn revoke(s: &Stored) -> bool {
+    s.revoke_url.as_ref().is_some_and(|url| chatgpt::revoke(url, &s.grant).is_ok())
+}
+
+pub(crate) struct Login {
+    pub email: Option<String>,
+    pub previous_ended: bool,
+}
+
+pub(crate) fn login(
+    roots: &Roots,
+    name: &str,
+    another: bool,
+    host: &str,
+    limit: std::time::Duration,
+    cancelled: impl Fn() -> bool,
+) -> Result<Login, String> {
+    let before = read(roots, name)?;
+    let (endpoints, jwks) = chatgpt::discovery(chatgpt::ISSUER)?;
+    let pending = authorize(&endpoints, before.as_ref(), another, host)?;
+    if cancelled() {
+        return Err("Sign-in cancelled.".into());
+    }
+    crate::shell_open::open_url("Could not open the sign-in page", pending.url())
+        .map_err(|_| "The sign-in page could not be opened.")?;
+    // finish_until checks this attempt's state, client ID and nonce.
+    let grant = pending.finish_until(limit, &cancelled)?;
+    let new = Stored { grant, token_url: endpoints.token, revoke_url: endpoints.revoke };
+    let result = (|| {
+        let keys = fetch_keys(&jwks.ok_or("OpenAI did not publish its sign-in keys.")?)?;
+        let subject = verified_subject(&new.grant, &keys).ok_or("OpenAI's sign-in could not be verified.")?;
+        let slot = slot(name);
+        let mut live = slot.lock().unwrap();
+        let mut accounts = Accounts::load(roots, name)?;
+        let mut old = accounts.active.clone();
+        if old.as_ref().map(|s| &s.grant.client_id) != before.as_ref().map(|s| &s.grant.client_id) {
+            return Err("This sign-in changed. Try again.".into());
+        }
+        accounts.select(new.clone(), subject, another)?;
+        let save = || {
+            if cancelled() {
+                return Err("Sign-in cancelled.".into());
+            }
+            accounts.save(roots, name)
+        };
+        if let Some(s) = live.as_ref() {
+            let latest = s.replace_after(save)?;
+            if let Some(old) = &mut old {
+                old.grant = latest;
+            }
+        } else {
+            save()?;
+        }
+        *live = None;
+        drop(live);
+        let previous_ended = old.as_ref().is_none_or(|old| old.grant.client_id == new.grant.client_id || revoke(old));
+        Ok(Login { email: new.grant.email.clone(), previous_ended })
+    })();
+    if result.is_err() {
+        let _ = revoke(&new);
+    }
+    result
+}
+
+/// Stop requests and finish a rotating refresh before revoking the newest token.
+/// Keep the registration for later verification, even on an unconfirmed sign-out.
+pub(crate) fn logout(roots: &Roots, name: &str) -> Result<bool, String> {
+    let slot = slot(name);
+    let mut live = slot.lock().unwrap();
+    let mut accounts = Accounts::load(roots, name)?;
+    let Some(mut stored) = accounts.active.take() else { return Ok(true) };
+    if let Some(s) = live.take() {
+        stored.grant = claude_switch_agent::runtime::get().block_on(s.end_with_grant());
+    }
+    let confirmed = revoke(&stored);
+    accounts.save(roots, name)?;
+    Ok(confirmed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use claude_switch_agent::chatgpt::{self, Endpoints};
+
+    fn stored(id: &str) -> Stored {
+        Stored {
+            grant: Grant {
+                client_id: id.into(),
+                access: "access".into(),
+                refresh: "refresh".into(),
+                id_token: Some("retained.id.token".into()),
+                expires_at: 500,
+                scope: chatgpt::PLAN_SCOPE.into(),
+                email: None,
+            },
+            token_url: "https://auth.openai.com/token".into(),
+            revoke_url: Some("https://auth.openai.com/revoke".into()),
+        }
+    }
+
+    #[test]
+    fn reauthorization_and_new_accounts_use_different_clients_even_after_restart() {
+        let endpoints = Endpoints {
+            authorize: "https://auth.openai.com/authorize".into(),
+            token: "https://auth.openai.com/token".into(),
+            revoke: None,
+        };
+        let host = chatgpt::new_host_id();
+        let first = stored("app_first").json().to_string();
+        let second = stored("app_second").json().to_string();
+        let try_login = |saved: Option<&str>, another: bool, expected: &str| {
+            let active = saved.and_then(Stored::from_json);
+            let pending = authorize(&endpoints, active.as_ref(), another, &host).unwrap();
+            let url = reqwest::Url::parse(pending.url()).unwrap();
+            let get = |key: &str| url.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.into_owned());
+            assert_eq!(get("client_id").as_deref(), Some(expected));
+            assert_eq!(get("ext_agent_host_id").as_deref(), Some(host.as_str()));
+            assert_eq!(get("agent_name_hint").is_some(), expected == chatgpt::DYNAMIC);
+            assert_eq!(get("id_token_hint").is_some(), expected != chatgpt::DYNAMIC);
+            assert!(pending.finish_until(std::time::Duration::from_secs(30), || true).is_err());
+        };
+        try_login(None, false, chatgpt::DYNAMIC);
+        try_login(Some(&first), true, chatgpt::DYNAMIC);
+        try_login(Some(&first), false, "app_first");
+        try_login(Some(&second), false, "app_second");
+        try_login(None, false, chatgpt::DYNAMIC);
+    }
+
+    #[test]
+    fn only_a_verified_identity_can_replace_a_working_registration() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+        let keys = serde_json::from_slice(include_bytes!("remote/fixtures/key-a.json")).unwrap();
+        let der = STANDARD.decode(include_str!("remote/fixtures/key-a.test-private").trim()).unwrap();
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some("key-a".into());
+        let mut first = stored("app_first");
+        let issue = |sub: &str, aud: &str, exp: u64| {
+            encode(
+                &header,
+                &json!({"iss":chatgpt::ISSUER,"sub":sub,"aud":aud,"exp":exp}),
+                &EncodingKey::from_rsa_der(&der),
+            )
+            .unwrap()
+        };
+        assert!(verified_subject(&first.grant, &keys).is_none());
+        for token in [issue("one", "app_second", 4_000_000_000), issue("one", "app_first", 1)] {
+            first.grant.id_token = Some(token);
+            assert!(verified_subject(&first.grant, &keys).is_none());
+        }
+        first.grant.id_token = Some(issue("one", "app_first", 4_000_000_000));
+        let verified = verified_subject(&first.grant, &keys).unwrap();
+        let mut accounts = Accounts::default();
+        accounts.select(first.clone(), verified, false).unwrap();
+        let kept = accounts.encode();
+        let mut accounts = Accounts::decode(&kept).unwrap();
+        first.grant.id_token = Some(issue("two", "app_first", 4_000_000_000));
+        let wrong = verified_subject(&first.grant, &keys).unwrap();
+        assert!(accounts.select(first, wrong, false).is_err());
+        assert_eq!(accounts.encode(), kept);
+        let mut other = stored("app_second");
+        other.grant.id_token = Some(issue("two", "app_second", 4_000_000_000));
+        let verified = verified_subject(&other.grant, &keys).unwrap();
+        accounts.select(other, verified, true).unwrap();
+        accounts.active = None;
+        let after = Accounts::decode(&accounts.encode()).unwrap();
+        assert!(after.active.is_none());
+        assert_eq!(after.registrations["app_first"], "one");
+        assert_eq!(after.registrations["app_second"], "two");
+        assert!(!after.encode().contains("refresh"));
+    }
 }

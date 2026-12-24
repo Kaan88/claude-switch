@@ -456,6 +456,8 @@ The saved tab carries the choice across a restart. If the tab is more than 30 mi
 Explicit reset fields in provider errors, timestamps and Claude's local reset notices are supported. An ordinary retry delay does not count as a reset time.
 
 ## In the tab
+- Sign in again uses the active registration. Use another account and a sign-in after sign-out request a new registration with the same host ID. Each endpoint keeps its client and subject mappings in the credential store. A failed or cancelled browser attempt leaves the current grant in place.
+
 - The chat key route uses the window keymap for the palette and New session. With the keyboard in a terminal or its drawer, Ctrl+K and Ctrl+N go to the program.
 
 - Notifications use the first waiting question or permission, a failure or the start of a plain-text answer. Switch masks the text before display. Turn off ‘Show native chat text in notifications’ for a generic notice.
