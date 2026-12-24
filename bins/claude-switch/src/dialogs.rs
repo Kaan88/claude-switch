@@ -274,6 +274,8 @@ pub enum NameFor {
     NativeWorktree(u64),
 }
 
+type Shares = Vec<(String, Vec<ShareState>)>;
+
 pub enum Dialog {
     Confirm {
         title: String,
@@ -283,7 +285,8 @@ pub enum Dialog {
     },
     Accounts {
         scroll: f32,
-        shares: Vec<(String, Vec<ShareState>)>,
+        shares: Shares,
+        reading: Option<mdshared_app::job::Job<Shares>>,
     },
     Name {
         title: String,
@@ -314,9 +317,17 @@ pub enum Dialog {
 
 pub fn accounts(st: &mut AppState, now: Instant) -> Dialog {
     st.request_usage(now, Demand::Automatic, None);
-    let shares =
-        st.config.accounts.iter().filter(|a| !a.primary).map(|a| (a.slug.clone(), st.source.share_status(a))).collect();
-    Dialog::Accounts { scroll: 0.0, shares }
+    // Checking an import in CLAUDE.md can mean opening a file on another drive.
+    let source = st.source.clone();
+    let accounts = st.config.accounts.clone();
+    let read =
+        move || accounts.iter().filter(|a| !a.primary).map(|a| (a.slug.clone(), source.share_status(a))).collect();
+    let (shares, reading) = if st.source.is_demo() {
+        (read(), None)
+    } else {
+        (Vec::new(), mdshared_app::job::Job::start(st.wake_fn(), move |_, _| read()).ok())
+    };
+    Dialog::Accounts { scroll: 0.0, shares, reading }
 }
 
 /// The New session picker for a folder only, starting an OpenCode tab.
@@ -725,7 +736,7 @@ pub fn draw_with(
                 &[("Close", true, CANCEL), (st.switch_update.label(), false, APP_UPDATE), ("Welcome…", false, WELCOME)],
             );
         }
-        Dialog::Accounts { scroll, shares } => {
+        Dialog::Accounts { scroll, shares, .. } => {
             draw_accounts((&st.config, &st.statuses, &usage), &mut d, p, w, h, scroll, shares)
         }
         Dialog::NewSession(picker) => picker.draw(&mut d, p, w, h),
@@ -909,7 +920,10 @@ fn draw_accounts(
             y += u.height();
         }
         let separate = config.settings_share.is_separate(&a.slug);
-        if !a.primary && separate {
+        if !a.primary && !shares.iter().any(|(slug, _)| slug == &a.slug) {
+            p.text(Face::Ui, 12.0, x + 18.0, y, "Links have not been checked yet.", pal.muted, tw - 18.0);
+            y += SHARE_BLOCK;
+        } else if !a.primary && separate {
             let label = "Share";
             let bw = (p.measure(Face::Ui, 13.0, label) + 24.0).round();
             let states = shares.iter().find(|(s, _)| s == &a.slug).map_or(&[][..], |(_, v)| v.as_slice());
@@ -1133,15 +1147,15 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
                 st.open_welcome();
             }
         }
-        Dialog::Accounts { scroll, shares } => match id {
+        Dialog::Accounts { scroll, shares, reading } => match id {
             CANCEL => {}
             ADD => st.dialog = Some(name_dialog("Add an account", "", NameFor::Add)),
             _ if id >= ACCOUNT => {
                 let (k, act) = (((id - ACCOUNT) / 10) as usize, (id - ACCOUNT) % 10);
-                st.dialog = Some(Dialog::Accounts { scroll, shares });
+                st.dialog = Some(Dialog::Accounts { scroll, shares, reading });
                 account_action(st, now, k, act);
             }
-            _ => st.dialog = Some(Dialog::Accounts { scroll, shares }),
+            _ => st.dialog = Some(Dialog::Accounts { scroll, shares, reading }),
         },
         Dialog::NewSession(mut picker) => {
             if picker.click(st, now, id) {

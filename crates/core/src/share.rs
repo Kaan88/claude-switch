@@ -106,27 +106,42 @@ fn state_of(source: &Path, target: &Path) -> LinkState {
 /// The account's own `CLAUDE.md` brings in the first account's with the line Claude Code documents
 /// for it, which does what the link does.
 fn imports_instructions(target: &Path) -> bool {
-    std::fs::read_to_string(target).is_ok_and(|text| text.lines().any(|line| line.trim() == "@~/.claude/CLAUDE.md"))
+    use std::io::Read;
+    const MAX: u64 = 1024 * 1024;
+    if !std::fs::symlink_metadata(target).is_ok_and(|m| m.is_file() && !crate::util::reparse(&m) && m.len() <= MAX) {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(target) else { return false };
+    let mut text = String::new();
+    file.take(MAX + 1).read_to_string(&mut text).is_ok_and(|n| n <= MAX as usize)
+        && text.lines().any(|line| line.trim() == "@~/.claude/CLAUDE.md")
 }
 
-/// How each shared name stands for the account. For the first account every row is `Linked`.
-pub fn status(roots: &Roots, account: &Account) -> Vec<ShareState> {
+/// The actual links. Provisioning never needs to read the text of an account's instructions.
+fn links(roots: &Roots, account: &Account) -> Vec<ShareState> {
     let primary = roots.primary_cli_dir();
     SHARED
         .iter()
         .map(|&name| ShareState {
             name,
-            state: match () {
-                _ if account.primary => LinkState::Linked,
-                _ => match state_of(&primary.join(name), &account.cli_dir.join(name)) {
-                    LinkState::Conflict if name == "CLAUDE.md" && imports_instructions(&account.cli_dir.join(name)) => {
-                        LinkState::Linked
-                    }
-                    state => state,
-                },
+            state: if account.primary {
+                LinkState::Linked
+            } else {
+                state_of(&primary.join(name), &account.cli_dir.join(name))
             },
         })
         .collect()
+}
+
+/// The Accounts dialog also recognizes Claude Code's documented import. Read on a worker.
+pub fn status(roots: &Roots, account: &Account) -> Vec<ShareState> {
+    let mut rows = links(roots, account);
+    if let Some(row) = rows.iter_mut().find(|row| row.name == "CLAUDE.md" && row.state == LinkState::Conflict)
+        && imports_instructions(&account.cli_dir.join(row.name))
+    {
+        row.state = LinkState::Linked;
+    }
+    rows
 }
 
 /// Where Claude Code as `account` should keep its memory: the first account's CLI folder as it is
@@ -205,7 +220,7 @@ fn make_junction(link: &Path, _target: &Path) -> Result<(), Refusal> {
 /// link does not stop the others; the first such error is returned after all were tried.
 pub fn apply(roots: &Roots, account: &Account) -> Result<Vec<ShareState>, Refusal> {
     if account.primary {
-        return Ok(status(roots, account));
+        return Ok(links(roots, account));
     }
     let primary = roots.primary_cli_dir();
     let mut first_error = None;
@@ -216,7 +231,7 @@ pub fn apply(roots: &Roots, account: &Account) -> Result<Vec<ShareState>, Refusa
             first_error = Some(e);
         }
     };
-    for row in status(roots, account) {
+    for row in links(roots, account) {
         let source = primary.join(row.name);
         let target = account.cli_dir.join(row.name);
         if row.state != LinkState::Missing {
@@ -239,7 +254,7 @@ pub fn apply(roots: &Roots, account: &Account) -> Result<Vec<ShareState>, Refusa
             note(std::fs::hard_link(&source, &target).map_err(|e| io_refusal("link", &target, &e)));
         }
     }
-    let states = status(roots, account);
+    let states = links(roots, account);
     match first_error {
         Some(e) => Err(e),
         None => Ok(states),
