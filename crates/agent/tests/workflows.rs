@@ -535,7 +535,9 @@ fn a_dry_run_sizes_a_plan_and_starts_no_agent() {
         {"id": "src", "read": "files"},
         {"id": "review", "agents": {"each": "src", "prompt": "Review.\n{{item}}"}}
     ]});
-    let model = model(vec![workflow("w1", json!({"plan": plan, "dry_run": true})), say("Done.")], |_| say("never"));
+    // The plan as a string of JSON, as some models write an object: it is read all the same.
+    let written = json!({"plan": plan.to_string(), "dry_run": true});
+    let model = model(vec![workflow("w1", written), say("Done.")], |_| say("never"));
     let (s, wake) = open(&model, &dir, |_| {});
     s.send("go");
     let events = until(&s, &wake, "idle", idle);
@@ -596,9 +598,9 @@ fn every_chat_carries_a_small_workflow_tool_whose_words_follow_the_mode() {
     let (chat, _) = requests(&model);
     let tool = |r: &Value| r["tools"].as_array().unwrap().iter().find(|t| t["name"] == "Workflow").cloned().unwrap();
     let (off, on) = (tool(&chat[0]), tool(&chat[1]));
-    assert!(off["description"].as_str().unwrap().contains("only when the user asks"), "{off}");
+    assert!(off["description"].as_str().unwrap().contains("When the user asks for a workflow"), "{off}");
     assert!(on["description"].as_str().unwrap().contains("by yourself"), "{on}");
-    // What every request of every chat pays for it: under 200 tokens at four characters each.
+    // What every request of every chat pays for it, in characters; docs/NATIVE-WORKFLOWS.md has it in tokens.
     for tool in [&off, &on] {
         assert!(tool.to_string().len() < 800, "{} characters", tool.to_string().len());
     }

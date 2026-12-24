@@ -688,6 +688,43 @@ fn a_subagents_asks_are_declined_too() {
     assert_eq!((denial["tool_use_id"].as_str(), denial["parent_tool_use_id"].as_str()), (Some("c1"), Some("t1")));
 }
 
+/// Nothing wakes a job, so a workflow is over when its call answers, and the call gives its result.
+/// The tool can be left out by name, as any other.
+#[test]
+fn a_workflow_runs_within_its_call_and_the_tool_can_be_left_out() {
+    let place = Place::new("workflow");
+    let plan = json!({"steps": [{"id": "look", "agent": {"prompt": "Name the machine.", "tools": ["Bash"]}}]});
+    let model = FakeModel::start(vec![
+        calls(&[Call("w1", "Workflow", json!({"plan": plan}))]),
+        bash("c1", "hostname"),
+        says("Could not run it."),
+        says("Done."),
+    ]);
+    let end = run(&place, &model, &[], "go");
+    assert_eq!(end.code, Some(0), "{}", end.stderr);
+    assert!(end.events[0]["tools"].to_string().contains("Workflow"));
+    let result = end.blocks("tool_result")[0]["content"].as_str().unwrap_or_default().to_owned();
+    assert!(result.contains("finished: 1 of 1 steps, 1 agents"), "{result}");
+    assert!(result.ends_with("Could not run it."), "{result}");
+    assert_eq!(end.last()["result"], "Done.");
+    // Its agent has a few lines in place of the job's prompt and only the tool its step names. What
+    // that tool would ask is declined as the job's own calls are, and told of under the workflow's call.
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 4);
+    let agent = requests[1].json();
+    assert!(!agent["system"].to_string().contains("# This job"), "{}", agent["system"]);
+    let tools: Vec<_> = agent["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    assert_eq!(tools, ["Bash"]);
+    let denial = &end.last()["permission_denials"][0];
+    assert_eq!((denial["tool_use_id"].as_str(), denial["parent_tool_use_id"].as_str()), (Some("c1"), Some("w1")));
+
+    let model = FakeModel::start(vec![says("done")]);
+    let end = run(&place, &model, &["--disallowedTools", "Workflow"], "go");
+    assert_eq!(end.code, Some(0), "{}", end.stderr);
+    assert!(!end.events[0]["tools"].to_string().contains("Workflow"));
+    assert!(!model.model_requests()[0].json()["tools"].to_string().contains("Workflow"));
+}
+
 #[test]
 fn a_finished_turn_waits_for_its_background_command() {
     let place = Place::new("background");

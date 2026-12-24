@@ -219,6 +219,8 @@ struct Child {
 }
 
 struct LeanPart {
+    /// The Workflow call its run began with: whoever hears what it was declined hears it of that.
+    parent: String,
     system: String,
     tools: Vec<String>,
     usage: UsageSink,
@@ -264,6 +266,8 @@ type GoesOn = Arc<dyn Fn() -> bool + Send + Sync>;
 pub(crate) struct Lean {
     /// A name of its own among the calls: the workflow's call and the agent's place in the plan.
     pub call: String,
+    /// The Workflow call itself.
+    pub parent: String,
     pub launch: Option<String>,
     pub position: usize,
     pub anchor: Option<String>,
@@ -532,6 +536,7 @@ impl Subagents {
             stop: AtomicBool::new(false),
             finished: tokio::sync::Notify::new(),
             lean: Some(LeanPart {
+                parent: lean.parent,
                 system: lean.system,
                 tools: lean.tools,
                 usage: lean.usage,
@@ -1268,7 +1273,8 @@ impl Subagents {
                     Event::Busy(wait) => child.run.lock().unwrap().busy = wait,
                     Event::Declined { id, name, input, .. } => {
                         if let Some(relay) = self.relay.get() {
-                            relay(Event::Declined { id, name, input, parent: Some(child.call.clone()) });
+                            let parent = child.lean.as_ref().map_or(&child.call, |lean| &lean.parent).clone();
+                            relay(Event::Declined { id, name, input, parent: Some(parent) });
                         }
                     }
                     Event::Retry(r) => {

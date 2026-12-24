@@ -53,14 +53,18 @@ const CHOICE: &str = "workflows-mode.json";
 /// Not Claude Code's own `workflows` folder: the files there are scripts of another kind.
 const SAVED: &str = "switch-workflows";
 
-/// The tool's description: every request of every chat carries it, so it is two sentences and
-/// the plan's form is given on demand ([`plan::help`]).
-const ASKED: &str = "Runs a plan of steps and agents in the background and returns only its result. Use it only when the \
-     user asks for a workflow. Call it with {\"help\": true} first for the plan's form.";
+/// The tool's description: every request of every chat carries it, so it is a few sentences and
+/// the plan's form is given on demand ([`plan::help`]). It names Task, because a model that is
+/// asked for a workflow otherwise takes the tool it knows: in the measurement a small model read
+/// the files itself and gave each to a subagent (docs/NATIVE-WORKFLOWS.md, "What was measured").
+const ASKED: &str = "Runs a workflow, a plan of steps and agents, in the background and returns only its result. When the \
+     user asks for a workflow, use this and not Task. Otherwise do not use it. Call it with {\"help\": true} first for \
+     the plan's form.";
 /// The same where the user turned workflows on for the chat: the model decides by itself.
-const FREE: &str = "Runs a plan of steps and agents in the background and returns only its result. Use it by yourself \
-     for wide work: many files or items for independent agents, or several checks of the same material; not for what \
-     a few tool calls do. Call it with {\"help\": true} first for the plan's form.";
+const FREE: &str = "Runs a workflow, a plan of steps and agents, in the background and returns only its result. Use it by \
+     yourself in place of several Task calls for wide work: many files or items for independent agents, or several \
+     checks of the same material. Its agents get their files already read and cost far less. Not for what a few tool \
+     calls do. Call it with {\"help\": true} first for the plan's form.";
 
 /// What an agent is told in place of the tab's prompt.
 const LEAN: &str = "You do one step of a larger job that a program runs. Do exactly what the message asks and reply with \
@@ -1398,6 +1402,7 @@ impl Workflows {
         let lean = Lean {
             // Of this run: an agent that runs again in a later one is a call of its own.
             call: format!("{}#{key}@{run_number}", flow.call),
+            parent: flow.call.clone(),
             launch: flow.launch.clone(),
             position: flow.position,
             anchor: flow.anchor.lock().unwrap().clone(),
@@ -1568,6 +1573,9 @@ impl Workflows {
             return self.act(id, text("action").unwrap_or("status"), text("step"), anchor, cancel).await;
         }
         let raw = match (input.get("plan").filter(|p| !p.is_null()), text("saved")) {
+            // Some models write an object as a string of JSON: it is read as what it holds.
+            (Some(Value::String(written)), None) => serde_json::from_str(written)
+                .map_err(|e| format!("plan is a string that is not JSON ({e}). Give the plan as an object."))?,
             (Some(plan), None) => plan.clone(),
             (None, Some(name)) => {
                 let none = Map::new();
@@ -1954,15 +1962,16 @@ mod tests {
 
     #[test]
     fn the_description_every_chat_pays_for_stays_small() {
-        // About four characters a token: under 120 tokens for the description and the schema
-        // together, whichever of the two descriptions is sent.
+        // The description and the schema together, for each of the two descriptions. A request
+        // counts more tokens for them than a quarter of the characters: a schema is mostly marks.
         let schema = schema().to_string();
-        for free in [false, true] {
+        for (free, most) in [(false, 600), (true, 740)] {
             let size = description(free).len() + schema.len() + NAME.len();
-            assert!(size < 640, "{size} characters with free={free}");
+            assert!(size < most, "{size} characters with free={free}");
         }
-        assert!(description(false).contains("only when the user asks"));
-        assert!(description(true).contains("by yourself"));
+        // Each says which of the two tools that start agents is meant.
+        assert!(description(false).contains("When the user asks for a workflow, use this and not Task"));
+        assert!(description(true).contains("by yourself in place of several Task calls"));
     }
 
     #[test]
