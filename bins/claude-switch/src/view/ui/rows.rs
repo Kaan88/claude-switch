@@ -834,7 +834,7 @@ impl Rows<'_> {
             // Command output is laid out by whole cells: a width with as many keeps it.
             && (body.width == width || kind == BodyKind::Grid && same_cols(&body, self.cells, width))
             && body.raw == raw
-            && files.map_or_else(|| body.files.is_empty(), |f| *f == body.files)
+            && files.map_or(body.files.is_empty(), |f| *f == body.files)
         {
             return body;
         }
