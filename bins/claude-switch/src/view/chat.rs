@@ -1026,6 +1026,12 @@ impl Chat {
         if let Some(seen) = question::screens::blocked_seen(&term.screen) {
             return (Gate::Check, Some(Reason::blocked(seen)));
         }
+        // The retry prompt sits above what looks like an idle input. A queued draft or
+        // automatic write must not go past it, even if cards are turned off.
+        if run_anyway_waits(&term.screen) {
+            let reason = if self.question.retry_shown() { Reason::Approval } else { Reason::Permission };
+            return (Gate::Check, Some(reason));
+        }
         // A question card answers its own menu, whatever its words.
         let question_card =
             info.pending.is_some() && self.question.answerable == info.pending && !self.question.approval;

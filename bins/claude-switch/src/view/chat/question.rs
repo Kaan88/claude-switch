@@ -2509,6 +2509,7 @@ impl Chat {
         self.question.menu = menu;
         let run_anyway = if covered || question || self.menus_off { None } else { run_anyway::shown(model, screen) };
         if self.question.run_anyway != run_anyway {
+            self.question.run_view.changed();
             self.question.run_anyway = run_anyway;
             changed = true;
         }

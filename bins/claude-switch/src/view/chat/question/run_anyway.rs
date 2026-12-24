@@ -85,29 +85,33 @@ struct Prompt {
 
 fn names_key(row: &str) -> bool {
     let row = row.to_lowercase();
-    row.contains("ctrl+") || row.contains("ctrl-")
+    row.contains("ctrl") || row.contains("alt+") || row.contains("shift+")
 }
 
 /// The prompt over the input box. Its last row names a key: the title quoted in the conversation
 /// has other text, or nothing of the kind, between itself and the box.
 fn read(screen: &Screen) -> Option<Prompt> {
     let (bottom, _) = screens::input_box(screen)?;
-    let text = |row: usize| screens::clean(&screen.row_text(row)).1;
-    let (title, beside) = (bottom.saturating_sub(ROWS)..bottom).rev().find_map(|at| {
-        // A sign before the title is let through, but not the bullet of Claude's own message.
+    // A shell command can depend on spaces and punctuation. Do not collapse whitespace
+    // or strip what looks like a menu marker from it.
+    let text = |row: usize| screen.row_text(row).trim().to_owned();
+    let (title, beside, exact) = (bottom.saturating_sub(ROWS)..bottom).rev().find_map(|at| {
         let row = text(at);
-        let row = row.trim_start_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '●' | '⏺' | '"' | '`'));
+        // Keep a prompt with a leading symbol visible, but leave that unverified layout
+        // to the terminal. A message bullet or quoted title is not a prompt.
+        let title = row.trim_start_matches(|ch: char| !ch.is_alphanumeric() && !matches!(ch, '●' | '⏺' | '"' | '`'));
         // What stands beside the title is a row of the prompt like those under it.
-        let beside = row.strip_prefix(TITLE).filter(|rest| rest.is_empty() || rest.starts_with(' '))?;
-        Some((at, beside.trim().to_owned()))
+        let beside = title.strip_prefix(TITLE).filter(|rest| rest.is_empty() || rest.starts_with(' '))?;
+        Some((at, beside.trim().to_owned(), title == row))
     })?;
     let rows: Vec<String> = std::iter::once(beside)
         .chain((title + 1..bottom).map(text))
         .filter(|row| !row.is_empty() && !screens::is_rule(row))
         .collect();
     rows.last().filter(|row| names_key(row))?;
-    let mut answers = Some(Vec::new());
-    for piece in rows.iter().filter(|row| names_key(row)).flat_map(|row| row.split('·')) {
+    let first_hint = rows.iter().position(|row| names_key(row))?;
+    let mut answers = exact.then(Vec::new);
+    for piece in rows[first_hint..].iter().flat_map(|row| row.split('·')) {
         match (Answer::read(piece), &mut answers) {
             (Some(answer), Some(all)) if !all.contains(&answer) => all.push(answer),
             _ => answers = None,
@@ -122,7 +126,8 @@ fn read(screen: &Screen) -> Option<Prompt> {
         all.sort();
         all
     });
-    Some(Prompt { rows: rows.into_iter().filter(|row| !names_key(row)).collect(), answers })
+    let end = if answers.is_some() { first_hint } else { rows.len() };
+    Some(Prompt { rows: rows[..end].to_vec(), answers })
 }
 
 /// Claude Code waits for an answer to this prompt, readable or not: the tab needs the user.
@@ -137,45 +142,64 @@ pub(super) struct Shown {
     pub answers: Vec<Answer>,
 }
 
-/// The rows hold this command: some rows in a row are the command and nothing else, however it
-/// wraps.
+/// Require the full command first. A reason quoting a different blocked command, a clipped
+/// command or a change to spacing must not identify a call. Only join rows at a single space.
 fn holds(rows: &[String], command: &str) -> bool {
-    let squeeze = |text: &str| text.chars().filter(|c| !c.is_whitespace()).collect::<String>();
-    let command = squeeze(command);
-    !command.is_empty()
-        && (0..rows.len()).any(|from| {
-            let mut joined = String::new();
-            rows[from..].iter().any(|row| {
-                joined.push_str(&squeeze(row));
-                joined == command || joined.strip_prefix('$') == Some(command.as_str())
-            })
-        })
+    if command.is_empty() || command.ends_with('…') || command.chars().any(char::is_control) {
+        return false;
+    }
+    let mut rest = command;
+    for row in rows {
+        let Some(tail) = rest.strip_prefix(row.as_str()) else { return false };
+        if tail.is_empty() {
+            return true;
+        }
+        let Some(tail) = tail.strip_prefix(' ') else { return false };
+        rest = tail;
+    }
+    false
 }
 
 pub(super) fn shown(model: &Model, screen: &Screen) -> Option<Shown> {
     let prompt = read(screen)?;
-    let known = denials::current(model).iter().filter(|d| d.denial.kind == DenialKind::AutoMode).any(|denied| {
+    let denials = denials::current(model);
+    let mut blocked = denials.iter().filter(|d| d.denial.kind == DenialKind::AutoMode);
+    let known = blocked.next().is_some_and(|denied| {
         matches!(model.items.get(&denied.item).map(|item| &item.kind),
-            Some(ItemKind::Tool { card: Some(ToolCard::Shell { command, .. }), .. }) if holds(&prompt.rows, command))
+            Some(ItemKind::Tool { name, card: Some(ToolCard::Shell { command, .. }), .. })
+                if matches!(name.as_str(), "Bash" | "PowerShell") && holds(&prompt.rows, command))
     });
-    let readable = known && prompt.rows.len() <= SHOWN_ROWS;
+    let readable = known && blocked.next().is_none() && prompt.rows.len() <= SHOWN_ROWS;
     Some(Shown { answers: prompt.answers.filter(|_| readable).unwrap_or_default(), rows: prompt.rows })
+}
+
+impl Card {
+    pub(in crate::view::chat) fn retry_shown(&self) -> bool {
+        self.run_anyway.is_some()
+    }
 }
 
 /// What the card last painted and since when, and the answer on its way.
 #[derive(Clone, Debug, Default)]
 pub(super) struct View {
     painted: Option<(Shown, Instant)>,
-    step: Option<(Instant, u64)>,
+    step: Option<Instant>,
 }
 
 impl View {
+    pub(super) fn changed(&mut self) {
+        // A returning prompt must earn a fresh viewing delay. A changed one ends a pending
+        // answer even if the new prompt will not be drawn before the next poll.
+        self.painted = None;
+        self.step = None;
+    }
+
     pub(super) fn sending(&self) -> bool {
         self.step.is_some()
     }
 
     pub(super) fn due(&self) -> Option<Instant> {
-        self.step.map(|(due, _)| due)
+        self.step
     }
 
     /// Stops waiting for the answer on its way; true when there was one.
@@ -204,33 +228,27 @@ pub(super) fn press(tab: &mut Tab, now: Instant, answer: Answer) -> bool {
         chat.question.error = Some(refused);
         return true;
     }
-    let epoch = chat.output_epoch;
     let result = write(tab, answer.keys());
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     match result {
         Ok(()) => {
             chat.question.error = None;
-            chat.question.run_view.step = Some((now + STEP, epoch));
+            chat.question.run_view.step = Some(now + STEP);
         }
         Err(error) => chat.question_failed(error),
     }
     true
 }
 
-/// Ends an answer in flight: done once the prompt changed or went. It is never sent again.
+/// The original prompt still shows after the deadline. Never send a second answer.
 pub(super) fn advance(tab: &mut Tab, now: Instant) -> bool {
     let chat = &mut tab.pane.as_mut().unwrap().chat;
-    let Some((due, epoch)) = chat.question.run_view.step else { return false };
-    let painted = chat.question.run_view.painted.as_ref().map(|(shown, _)| shown);
-    if chat.output_epoch != epoch && painted != chat.question.run_anyway.as_ref() {
-        chat.question.run_view.step = None;
-    } else if now >= due {
-        chat.question.run_view.step = None;
+    if chat.question.run_view.due().is_some_and(|due| now >= due) {
+        chat.question.run_view.stop();
         chat.question.error = Some(NOT_TAKEN);
-    } else {
-        return false;
+        return true;
     }
-    true
+    false
 }
 
 /// The prompt's rows as the card draws them.
@@ -257,16 +275,20 @@ impl Draw<'_> {
             y += LINE;
         }
         y += 6.0;
-        let fallback = if shown.answers.is_empty() { NOT_READ } else { EXPLAIN };
+        // Do not offer to approve a command the user could see only in part.
+        let whole = chat.question.natural <= chat.question.rect.h;
+        let fallback = if shown.answers.is_empty() || !whole { NOT_READ } else { EXPLAIN };
         let status = chat.question.error.or_else(|| chat.question_notice()).unwrap_or(fallback);
         let ink = if chat.question.error.is_some() { pal.warn } else { pal.muted };
         p.text(Face::Ui, 12.0, inner.x, y + LINE / 2.0, status, ink, inner.w);
         y += LINE + 6.0;
         let view = &mut chat.question.run_view;
-        if view.painted.as_ref().map(|(painted, _)| painted) != Some(&shown) {
+        if !whole {
+            view.painted = None;
+        } else if view.painted.as_ref().map(|(painted, _)| painted) != Some(&shown) {
             view.painted = Some((shown.clone(), self.now));
         }
-        let left: Vec<(&str, Hit)> = match view.sending() {
+        let left: Vec<(&str, Hit)> = match view.sending() || !whole {
             true => Vec::new(),
             false => shown.answers.iter().map(|answer| (answer.label(), Hit::RunAnyway(*answer))).collect(),
         };

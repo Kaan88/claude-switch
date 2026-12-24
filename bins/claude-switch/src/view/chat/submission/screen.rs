@@ -103,7 +103,7 @@ fn footer(line: &str) -> bool {
 }
 
 pub(in crate::view) fn menu(screen: &Screen) -> bool {
-    if crate::view::chat::question::screens::blocked_dialog(screen) {
+    if crate::view::chat::question::screens::blocked_dialog(screen) || crate::view::chat::run_anyway_waits(screen) {
         return true;
     }
     let cursor = screen.cursor().row;
