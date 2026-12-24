@@ -49,7 +49,9 @@ impl CliState {
 
     pub(super) fn start(&mut self, account: Account, session: String, wake: impl Fn() + Send + Sync + 'static) {
         let job = Job::start(wake, move |_, _| {
-            let list = claude_switch_core::mcp_edit::run(Path::new("claude"), &agents_list::call(&account), LIMIT);
+            let path = crate::run::native_program_worker(Path::new("claude")).ok()?;
+            let cli = crate::cc_update::own::headless(&path).ok()?;
+            let list = claude_switch_core::mcp_edit::run_program(cli.program(), &agents_list::call(&account), LIMIT);
             agents_list::status(&list.ok()?, &session)
         });
         match job {

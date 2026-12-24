@@ -362,9 +362,27 @@ pub fn parse_list(output: &str) -> Vec<(String, State)> {
 /// Runs a call with `program` (Claude Code's `claude`), at most `limit`. The error says only the
 /// call and how it ended, never its input or output.
 pub fn run(program: &Path, call: &Call, limit: std::time::Duration) -> Result<String, String> {
+    run_command(std::process::Command::new(program), call, limit)
+}
+
+/// A checked copy selected for the account's status probe. Apply the same environment
+/// removals as for a session before setting the program and account's own variables.
+pub fn run_program(
+    program: crate::naming::Program<'_>,
+    call: &Call,
+    limit: std::time::Duration,
+) -> Result<String, String> {
+    let mut command = std::process::Command::new(program.path);
+    for name in crate::launch::scrubbed_names() {
+        command.env_remove(name);
+    }
+    command.envs(program.env.iter().copied());
+    run_command(command, call, limit)
+}
+
+fn run_command(mut command: std::process::Command, call: &Call, limit: std::time::Duration) -> Result<String, String> {
     use std::io::Write as _;
-    use std::process::{Command, Stdio};
-    let mut command = Command::new(program);
+    use std::process::Stdio;
     command.args(&call.args).stdout(Stdio::piped()).stderr(Stdio::null());
     command.stdin(if call.stdin.is_some() { Stdio::piped() } else { Stdio::null() });
     match &call.config_dir {
