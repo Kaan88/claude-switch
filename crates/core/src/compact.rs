@@ -315,6 +315,11 @@ impl Handover {
         self
     }
 
+    /// Where the damaged records are that this leaves out. For [`Self::read_since`].
+    pub fn damaged(&self) -> &[u64] {
+        &self.read.damaged
+    }
+
     /// Whether the record at `at` is no longer part of the conversation: undone by a rewind, or
     /// before Claude Code's last compaction.
     pub fn gone(&self, at: u64) -> bool {

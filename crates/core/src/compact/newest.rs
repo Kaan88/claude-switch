@@ -702,13 +702,24 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_user_record_is_not_treated_as_covered() {
-        use std::io::Write as _;
+    fn a_damaged_record_is_left_out_and_named_unless_it_is_the_last_one() {
+        use std::io::{ErrorKind, Write as _};
         let chat = Chat::new("damaged", &[user("Start.")]);
-        let mut file = std::fs::OpenOptions::new().append(true).open(&chat.session.file).unwrap();
-        file.write_all(b"{\"type\":\"user\",\"message\":\n").unwrap();
+        let at = chat.end();
+        let add = |text: &str| {
+            let mut file = std::fs::OpenOptions::new().append(true).open(&chat.session.file).unwrap();
+            file.write_all(text.as_bytes()).unwrap();
+        };
+        let read = || Handover::read_since(chat.session.clone(), "chat".into(), 0, || false);
+        add("{\"type\":\"user\",\"message\":");
+        assert_eq!(read().err().map(|e| e.kind()), Some(ErrorKind::UnexpectedEof), "still being written");
+        add("\n\n");
+        assert_eq!(read().err().map(|e| e.kind()), Some(ErrorKind::InvalidData), "nothing but a blank line follows");
         chat.add(&[said("Done.")]);
-        assert!(Handover::read_since(chat.session, "chat".into(), 0, || false).is_err());
+        assert_eq!(read().unwrap().damaged(), [at]);
+        assert!(chat.all().contains("Start.") && chat.all().contains("Done."));
+        add("{\"type\":\"user\",\"message\":\n");
+        assert_eq!(read().err().map(|e| e.kind()), Some(ErrorKind::InvalidData), "the last one again");
     }
 
     #[test]

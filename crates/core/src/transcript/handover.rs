@@ -81,6 +81,8 @@ pub(crate) struct Snapshot {
     pub since: Since,
     hidden: BTreeSet<u64>,
     compacted: Option<u64>,
+    /// Where the damaged records are that were left out, with [`Reading::newest`] only.
+    pub damaged: Vec<u64>,
 }
 
 impl Snapshot {
@@ -796,6 +798,9 @@ pub(crate) fn read(
     let mut waiting = VecDeque::new();
     // What was already undone at `want.newest`.
     let mut before = None;
+    let mut damaged = Vec::new();
+    // A damaged record that nothing followed yet: the last one may be what matters most.
+    let mut last_damaged = None;
     let mut offset = 0;
     loop {
         if cancelled() {
@@ -808,6 +813,9 @@ pub(crate) fn read(
         offset += count;
         if count == 0 {
             break;
+        }
+        if oversized || !line.trim_ascii().is_empty() {
+            damaged.extend(last_damaged.take().map(|(at, _)| at));
         }
         if before.is_none() && want.newest.is_some_and(|since| start >= since) {
             active.finish();
@@ -911,7 +919,7 @@ pub(crate) fn read(
             if want.newest.is_some() {
                 let kind =
                     if line.ends_with(b"\n") { io::ErrorKind::InvalidData } else { io::ErrorKind::UnexpectedEof };
-                return Err(io::Error::new(kind, format!("Unreadable transcript record at byte {start}")));
+                last_damaged = Some((start, kind));
             }
             continue;
         };
@@ -927,6 +935,9 @@ pub(crate) fn read(
             active.value(start, &value, delivery, notice.is_some());
         }
         record(&mut steps, &mut unread, want.notices, start, kind, &value);
+    }
+    if let Some((at, kind)) = last_damaged {
+        return Err(io::Error::new(kind, format!("Unreadable transcript record at byte {at}")));
     }
     drop(line);
     for (kind, value) in records {
@@ -1014,6 +1025,7 @@ pub(crate) fn read(
         since: Since { digest: then, undone },
         hidden: active.hidden().clone(),
         compacted,
+        damaged,
     })
 }
 /// A tool call that hands work to an agent or worker: Claude Code's Agent (formerly Task),

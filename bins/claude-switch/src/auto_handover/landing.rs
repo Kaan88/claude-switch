@@ -72,6 +72,8 @@ pub(super) struct Landing {
     /// Why the last try did not continue: for the tab's mark, until it lands.
     pub why: Option<&'static str>,
     logged: Option<(String, Instant)>,
+    /// How many damaged records the start log was told of.
+    damaged: usize,
 }
 
 impl Landing {
@@ -170,6 +172,14 @@ pub(super) struct Found {
     pub paid: AtomicBool,
     /// The agent's note is of work that was undone, or of a conversation that was replaced since.
     pub note_gone: AtomicBool,
+    /// Where the transcript has damaged records that were left out.
+    pub damaged: std::sync::Mutex<Vec<u64>>,
+}
+
+impl Found {
+    fn read(&self, data: &Handover) {
+        *self.damaged.lock().unwrap_or_else(|e| e.into_inner()) = data.damaged().to_vec();
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -235,12 +245,18 @@ fn incomplete(brief: &Brief) -> Failure {
 }
 
 /// The transcript with what is new since `since`; `None` while it is being written.
-fn read(brief: &Brief, since: u64, cancelled: &dyn Fn() -> bool) -> Result<Option<(Handover, Stamp)>, Failure> {
+fn read(
+    brief: &Brief,
+    since: u64,
+    found: &Found,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<(Handover, Stamp)>, Failure> {
     let file = &brief.session.file;
     let sampled = stamp(file).ok_or_else(|| "The transcript could not be read.".to_owned())?;
     let data = Handover::read_since(brief.session.clone(), brief.name.clone(), since, cancelled)
         .map_err(|e| if e.kind() == std::io::ErrorKind::UnexpectedEof { incomplete(brief) } else { unreadable(e) })?
         .with_goal(brief.goal.as_deref());
+    found.read(&data);
     if !whole(file, data.basis()) {
         return Err(incomplete(brief));
     }
@@ -266,7 +282,7 @@ fn land(
     found: &Found,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Land, Failure> {
-    let Some((data, sampled)) = read(brief, finished.basis, cancelled)? else { return Ok(Land::Moved) };
+    let Some((data, sampled)) = read(brief, finished.basis, found, cancelled)? else { return Ok(Land::Moved) };
     let fit = finished.fits(&data);
     let note = note(brief, &data, if fit == Fit::Replaced { finished.basis } else { 0 }, found);
     match fit {
@@ -301,6 +317,7 @@ fn summarize(
     let data = Handover::read_since(brief.session.clone(), brief.name.clone(), 0, cancelled)
         .map_err(|e| if e.kind() == std::io::ErrorKind::UnexpectedEof { incomplete(brief) } else { unreadable(e) })?
         .with_goal(brief.goal.as_deref());
+    found.read(&data);
     if !whole(&brief.session.file, data.basis()) {
         return Ok(None);
     }
@@ -376,7 +393,7 @@ fn make_once(
     let last = match &kept {
         Some(finished) => finished.clone(),
         None if without && brief.failed + 1 >= FAILURES => {
-            let Some((data, _)) = read(brief, 0, cancelled)? else { return Ok(End::Moved(None)) };
+            let Some((data, _)) = read(brief, 0, found, cancelled)? else { return Ok(End::Moved(None)) };
             Finished::of(&data, None).with_body(compact::THIN_SUMMARY.into())
         }
         None => return Err(failure),
@@ -537,6 +554,7 @@ impl AppState {
             return;
         };
         self.say_fell_back(&fell_back);
+        self.log_damaged(tab, &session, &found);
         let end = job.take().unwrap_or_else(|| Err("The handover worker stopped.".to_owned().into()));
         if let Err(failure) = &end {
             self.remember_writer_limit(&account, &failure.why);
@@ -611,6 +629,19 @@ impl AppState {
         }
     }
 
+    /// Damaged records that a try left out, in the start log once: what they said is missing.
+    fn log_damaged(&mut self, tab: u64, session: &str, found: &Found) {
+        let damaged = found.damaged.lock().unwrap_or_else(|e| e.into_inner());
+        let landing = self.tabs.get_mut(tab).map(|t| &mut t.auto.landing).filter(|l| l.is_of(session));
+        let (Some(first), Some(landing)) = (damaged.first(), landing) else { return };
+        let count = damaged.len();
+        if std::mem::replace(&mut landing.damaged, count) != count
+            && let Source::Real(roots) = &self.source
+        {
+            write_start_log(roots, &format!("damaged records left out session={session} count={count} first={first}"));
+        }
+    }
+
     /// The end of a try.
     pub(super) fn landing_ended(
         &mut self,
@@ -620,6 +651,7 @@ impl AppState {
         end: Result<End, Failure>,
     ) -> Option<Done> {
         let now = Instant::now();
+        self.log_damaged(tab, session, found);
         let auto = &mut self.tabs.get_mut(tab)?.auto;
         if found.note_gone.load(Ordering::Relaxed) && auto.has_note(session) {
             (auto.note, auto.note_turn) = (None, None);
@@ -1000,6 +1032,41 @@ mod tests {
         assert_eq!([(); 3].map(|()| landing.fail(now, false).as_secs() / 60), [2, 4, 8]);
         assert!(!landing.may_pay(now + Duration::from_secs(7 * 60)));
         std::fs::write(&brief.session.file, whole).unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_damaged_record_in_the_middle_is_left_out_and_logged_and_a_damaged_last_one_is_asked_about() {
+        let (root, brief) = chat("damaged");
+        let damage = |brief: &Brief| {
+            let mut file = std::fs::OpenOptions::new().append(true).open(&brief.session.file).unwrap();
+            writeln!(file, "{{\"type\":\"user\",\"message\":").unwrap();
+        };
+        let at = stamp(&brief.session.file).unwrap().1;
+        damage(&brief);
+        let (end, paid) = attempt(&brief, unpaid);
+        assert!(!paid && end.unwrap_err().ask);
+        answer(&brief, "The work went on.");
+        let found = Found::default();
+        let end = make(&brief, None, |_| Ok("## Goal\n\n> Ship it.".into()), &found, &|| false);
+        assert!(matches!(&end, Ok(End::Ready(done)) if done.text.contains("The work went on.")), "{end:?}");
+        assert_eq!(*found.damaged.lock().unwrap(), [at]);
+
+        // Said in the start log, once.
+        let roots = Roots { home: root.join("home"), appdata: root.join("appdata") };
+        let log = roots.config_file().with_file_name("handover-starts.log");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let mut st = AppState::new(Source::Real(roots), None, Default::default());
+        let new = crate::tabs::NewTab { label: "t".into(), color: [0; 3], session: None, account: None };
+        let tab = st.tabs.open(new, crate::term::Term::empty((8, 4)));
+        let session = brief.session.id.as_str();
+        st.tabs.get_mut(tab).unwrap().auto.landing.of(session);
+        for _ in 0..2 {
+            assert!(st.landing_ended(tab, session, &found, Ok(End::Moved(None))).is_none());
+        }
+        let text = std::fs::read_to_string(log).unwrap();
+        let line = format!("damaged records left out session={session} count=1 first={at}");
+        assert_eq!(text.matches(&line).count(), 1, "{text}");
         let _ = std::fs::remove_dir_all(root);
     }
 
