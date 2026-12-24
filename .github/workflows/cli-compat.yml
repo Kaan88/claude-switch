@@ -881,6 +881,14 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TITLE: "Chat: screens changed in Claude Code ${{ needs.check.outputs.installed }}"
         run: |
-          tried="$(gh issue list --state all --limit 20 --search "\"$TITLE\" in:title" --json title,comments | jq --arg t "$TITLE" '[.[] | select(.title == $t) | .comments[] | select(.body | startswith("Not finished automatically:"))] | length')"
-          if [ "$tried" != 0 ]; then echo "::notice::Tried before for this version (see its issue): not started again."; exit 0; fi
+          set -o pipefail
+          # Only what the workflow itself said counts. When the issue cannot be read, one try too
+          # many is better than none.
+          tried=''
+          for try in 1 2 3 4 5; do
+            if tried="$(gh issue list --state all --limit 20 --search "\"$TITLE\" in:title" --json title,comments | jq --arg t "$TITLE" '[.[] | select(.title == $t) | .comments[] | select(.author.login == "github-actions") | select(.body | startswith("Not finished automatically:"))] | length')"; then break; fi
+            tried=''
+            sleep 15
+          done
+          if [ "${tried:-0}" != 0 ]; then echo "::notice::Tried before for this version (see its issue): not started again."; exit 0; fi
           gh workflow run compat-autofix.yml --ref main -f "run=$GITHUB_RUN_ID"

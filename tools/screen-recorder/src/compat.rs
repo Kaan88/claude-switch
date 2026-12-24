@@ -3471,6 +3471,82 @@ withdrawn: 2.1.334
         );
     }
 
+    /// A workflow's step run in bash with a stand-in gh whose first answer to each request (or
+    /// every answer, with `down`) is an error: its text on stdout, as the real gh prints it.
+    /// Whether the step passed, what it wrote as output, and whether it started a workflow.
+    fn with_failing_requests(text: &str, step: &str, ci: &str, down: bool) -> (bool, String, bool) {
+        let dir = scratch("requests");
+        let stand_ins = r#"set -e
+sleep() { echo x >> naps; if [[ $(wc -l < naps) -gt 40 ]]; then exit 9; fi; }
+jq() { if [[ -n "$(cat)" ]]; then echo 0; fi; }
+gh() {
+  local kind answer=''
+  if [[ "$1" == workflow ]]; then : > started; return 0; fi
+  case "$2" in
+    list) kind=issues answer='[]' ;;
+    */ci.yml/runs*) kind=ci answer=11 ;;
+    */cli-compat.yml/runs*) kind=check answer=22 ;;
+    */runs/11/jobs) kind=ci-jobs answer="$CI" ;;
+    */runs/22) kind=run answer="$RUN_STATE" ;;
+    */runs/22/jobs*) kind=published answer=success ;;
+    */runs/22/artifacts) kind=artifacts answer=cli-compat-2.0.0 ;;
+    *) kind=other ;;
+  esac
+  if [[ -n "$DOWN" || ! -e "$kind" ]]; then
+    : > "$kind"
+    if [[ "$1" == api ]]; then echo '{"message":"Server Error","status":"502"}'; fi
+    return 1
+  fi
+  echo "$answer"
+}
+"#;
+        let step = steps(text).into_iter().find(|s| s.contains(step)).expect("the step");
+        let run_state = if step.contains("ci_ok") { "ok" } else { "success" };
+        // compat-autofix.yml names bash as its shell, which adds pipefail; cli-compat.yml does not.
+        let pipefail = if text == autofix() { "set -o pipefail\n" } else { "" };
+        let file = dir.join("step.sh");
+        std::fs::write(&file, stand_ins.to_owned() + pipefail + &script(step) + "\n").unwrap();
+        let out = Command::new(git_bash())
+            .arg("step.sh")
+            .current_dir(&dir)
+            .env("GITHUB_OUTPUT", "output")
+            .env("GITHUB_REPOSITORY", "o/claude-switch")
+            .env("GITHUB_RUN_ID", "5")
+            .env("BRANCH", "compat/x-1")
+            .env("SHA", "0123abc")
+            .env("VERSION", "2.0.0")
+            .env("TITLE", "x")
+            .env("CI", ci)
+            .env("RUN_STATE", run_state)
+            .env("DOWN", if down { "1" } else { "" })
+            .output()
+            .expect("bash runs the step");
+        let written = std::fs::read_to_string(dir.join("output")).unwrap_or_default();
+        let started = dir.join("started").exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        (out.status.success(), written, started)
+    }
+
+    /// gh prints the text of an error where the answer would be: it is no pass and no run's number.
+    #[test]
+    fn a_failed_request_is_never_an_answer() {
+        let text = autofix();
+        let wait = "ci_ok=''";
+        assert_eq!(with_failing_requests(&text, wait, "ok", false), (true, "recheck=22\n".to_owned(), false));
+        let (passed, written, _) = with_failing_requests(&text, wait, "failed", false);
+        assert!(!passed && written.is_empty(), "{written}");
+        // Text that is neither word does not pass either: the wait goes on.
+        assert!(!with_failing_requests(&text, wait, "odd", false).0);
+        assert!(!with_failing_requests(&text, wait, "ok", true).0);
+        // The check after the merge is waited for through failed requests.
+        assert!(with_failing_requests(&text, "name: Start the whole check and wait", "", false).0);
+        // An issue that cannot be read does not keep a version from being tried.
+        for down in [false, true] {
+            let (passed, _, started) =
+                with_failing_requests(&workflow(), "name: Start compat-autofix.yml for this run", "", down);
+            assert!(passed && started, "down: {down}");
+        }
+    }
     #[test]
     fn the_stamp_is_a_date_and_a_time() {
         let stamp = stamp();

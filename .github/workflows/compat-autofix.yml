@@ -226,22 +226,25 @@ jobs:
           SHA: ${{ needs.open.outputs.sha }}
         run: |
           api="repos/$GITHUB_REPOSITORY/actions"
+          # The answer of a request, or nothing when it failed: gh prints the error's text on stdout,
+          # and that must never count as an answer.
+          ask() { local said; if said="$(gh api "$@")"; then printf '%s' "$said"; fi; }
           ci='' check='' ci_ok='' check_ok=''
           while [[ -z "$ci_ok" || -z "$check_ok" ]]; do
             sleep 60
             # A failed request is tried again; the job's limit ends the wait.
-            [[ -n "$ci" ]] || ci="$(gh api "$api/workflows/ci.yml/runs?event=workflow_dispatch&head_sha=$SHA" --jq '.workflow_runs[0].id // ""' || true)"
-            [[ -n "$check" ]] || check="$(gh api "$api/workflows/cli-compat.yml/runs?event=workflow_dispatch&per_page=50" --jq "[.workflow_runs[] | select(.head_branch == \"main\" and .display_title == \"Claude Code compatibility: tests of $BRANCH\")][0].id // \"\"" || true)"
+            [[ -n "$ci" ]] || ci="$(ask "$api/workflows/ci.yml/runs?event=workflow_dispatch&head_sha=$SHA" --jq '.workflow_runs[0].id // ""')"
+            [[ -n "$check" ]] || check="$(ask "$api/workflows/cli-compat.yml/runs?event=workflow_dispatch&per_page=50" --jq "[.workflow_runs[] | select(.head_branch == \"main\" and .display_title == \"Claude Code compatibility: tests of $BRANCH\")][0].id // \"\"")"
             if [[ -n "$ci" && -z "$ci_ok" ]]; then
               # Windows and Linux decide, as for every pull request; macOS is followed on main.
-              state="$(gh api "$api/runs/$ci/jobs" --jq '[.jobs[] | select(.name == "windows" or .name == "linux")] | if any(.status == "completed" and .conclusion != "success") then "failed" elif length == 2 and all(.conclusion == "success") then "ok" else "" end' || true)"
+              state="$(ask "$api/runs/$ci/jobs" --jq '[.jobs[] | select(.name == "windows" or .name == "linux")] | if any(.status == "completed" and .conclusion != "success") then "failed" elif length == 2 and all(.conclusion == "success") then "ok" else "" end')"
               if [[ "$state" == failed ]]; then echo "::error::CI failed on the change (run $ci)."; exit 1; fi
-              ci_ok="$state"
+              if [[ "$state" == ok ]]; then ci_ok=ok; fi
             fi
             if [[ -n "$check" && -z "$check_ok" ]]; then
-              state="$(gh api "$api/runs/$check" --jq 'if .status != "completed" then "" elif .conclusion == "success" then "ok" else "failed" end' || true)"
+              state="$(ask "$api/runs/$check" --jq 'if .status != "completed" then "" elif .conclusion == "success" then "ok" else "failed" end')"
               if [[ "$state" == failed ]]; then echo "::error::The changed tests did not pass against the real Claude Code (run $check)."; exit 1; fi
-              check_ok="$state"
+              if [[ "$state" == ok ]]; then check_ok=ok; fi
             fi
           done
           echo "recheck=$check" >> "$GITHUB_OUTPUT"
@@ -361,6 +364,9 @@ jobs:
           VERSION: ${{ needs.propose.outputs.version }}
         run: |
           api="repos/$GITHUB_REPOSITORY/actions"
+          # The answer of a request, or nothing when it failed: gh prints the error's text on stdout,
+          # and that must never count as an answer.
+          ask() { local said; if said="$(gh api "$@")"; then printf '%s' "$said"; fi; }
           # GitHub keeps one waiting run of the check and drops an older one: then it is started again.
           for attempt in 1 2 3; do
             since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -369,8 +375,8 @@ jobs:
             while [[ -z "$ended" ]]; do
               sleep 60
               # A failed request is tried again; the job's limit ends the wait.
-              [[ -n "$run" ]] || run="$(gh api "$api/workflows/cli-compat.yml/runs?event=workflow_dispatch&branch=main&created=%3E%3D$since" --jq '[.workflow_runs[] | select(.display_title == "Claude Code compatibility")] | last | .id // ""' || true)"
-              [[ -z "$run" ]] || ended="$(gh api "$api/runs/$run" --jq 'if .status == "completed" then .conclusion else "" end' || true)"
+              [[ -n "$run" ]] || run="$(ask "$api/workflows/cli-compat.yml/runs?event=workflow_dispatch&branch=main&created=%3E%3D$since" --jq '[.workflow_runs[] | select(.display_title == "Claude Code compatibility")] | last | .id // ""')"
+              [[ -z "$run" ]] || ended="$(ask "$api/runs/$run" --jq 'if .status == "completed" then .conclusion else "" end')"
             done
             if [[ "$ended" == cancelled ]]; then continue; fi
             # The run is green on a mismatch too: only a published version passed whole.
@@ -380,13 +386,13 @@ jobs:
               sleep 30
             done
             if [[ "$published" == success ]]; then
-              # A newer Claude Code may have come out meanwhile: then that one was checked.
-              checked="$(gh api "$api/runs/$run/artifacts" --jq '[.artifacts[].name | select(test("^cli-compat-[0-9]"))][0] // ""' || true)"
+              # Another Claude Code may be the current one by now: then that one was checked.
+              checked="$(ask "$api/runs/$run/artifacts" --jq '[.artifacts[].name | select(test("^cli-compat-[0-9]"))][0] // ""')"
               checked="${checked#cli-compat-}"
               if [[ -n "$checked" && "$checked" != "$VERSION" ]]; then
                 title="Chat: screens changed in Claude Code $VERSION"
                 issue="$(gh issue list --state open --limit 20 --search "\"$title\" in:title" --json number,title | jq -r --arg t "$title" '[.[] | select(.title == $t)][0].number // ""' || true)"
-                [[ -z "$issue" ]] || gh issue close "$issue" --comment "The tests are corrected. Claude Code $checked was out by then and passed the whole check in place of $VERSION, which was not checked again." || true
+                [[ -z "$issue" ]] || gh issue close "$issue" --comment "The tests are corrected. Claude Code $checked was the current version by then and passed the whole check in place of $VERSION, which was not checked again." || true
               fi
               exit 0
             fi
