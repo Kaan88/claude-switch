@@ -283,22 +283,20 @@ fn walk_nested(
             entry.file_type().map_err(|_| format!("Cannot determine file type for '{}'.", entry.path().display()))?;
         let name = entry.file_name();
         let path = entry.path();
-        if is_protected_name(&name) {
-            if depth > 0 {
-                if *nested_added >= bounds.max_nested_paths {
-                    return Err(format!(
-                        "Project folder exceeds the protected-path limit ({} nested entries).",
-                        bounds.max_nested_paths
-                    ));
-                }
-                push(&path)?;
-                *nested_added += 1;
-                if name.eq_ignore_ascii_case(".git") {
-                    protect_git_targets(&path, cwd_norm, stamps, push)?;
-                }
+        // A worktree under a protected directory can point to metadata elsewhere in the
+        // project. Keep scanning with the same limits even inside read-only directories.
+        if is_protected_name(&name) && depth > 0 {
+            if *nested_added >= bounds.max_nested_paths {
+                return Err(format!(
+                    "Project folder exceeds the protected-path limit ({} nested entries).",
+                    bounds.max_nested_paths
+                ));
             }
-            // Do not descend into a directory already marked read-only as a whole.
-            continue;
+            push(&path)?;
+            *nested_added += 1;
+            if name.eq_ignore_ascii_case(".git") {
+                protect_git_targets(&path, cwd_norm, stamps, push)?;
+            }
         }
         if kind.is_symlink() {
             // A symlink/junction directory pointing outside cwd is already read-only under the

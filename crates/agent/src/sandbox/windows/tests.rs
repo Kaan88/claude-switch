@@ -172,6 +172,32 @@ fn nested_repos_worktree_gitdirs_and_auto_run_configs_are_protected() {
 }
 
 #[test]
+fn worktree_inside_protected_folder_keeps_its_git_store_read_only() {
+    let project = tempfile::tempdir().unwrap();
+    let work = project.path().join(".claude/worktrees/one");
+    let store = project.path().join("metadata/one");
+    let common = project.path().join("shared");
+    for dir in [&work, &store, &common] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(work.join(".git"), format!("gitdir: {}\n", store.display())).unwrap();
+    std::fs::write(store.join("commondir"), "../../shared").unwrap();
+    let protected::ProtectedCollection::Complete(paths) = protected::collect_protected_paths_cached(project.path())
+    else {
+        panic!("expected complete protected scan");
+    };
+    for target in [store, common] {
+        let expected = private::normalize_plain_path(&target.canonicalize().unwrap()).unwrap();
+        assert!(paths.iter().any(|path| path.eq_ignore_ascii_case(&expected)), "{expected} missing from {paths:?}");
+    }
+    let bounded = protected::collect_protected_paths_with_bounds(
+        project.path(),
+        protected::WalkBounds { max_depth: 3, max_entries: 100, max_nested_paths: 64 },
+    );
+    assert!(matches!(bounded, protected::ProtectedCollection::Incomplete(_)), "{bounded:?}");
+}
+
+#[test]
 fn incomplete_protected_scan_fails_closed_and_cache_revalidates_changes() {
     protected::clear_cache();
     let root = tempfile::tempdir().unwrap();
