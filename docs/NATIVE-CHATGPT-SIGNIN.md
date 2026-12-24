@@ -33,10 +33,18 @@ that uses the plan; on Pro it does not apply. The user sees and manages each app
   `refresh_token` and `resource`; no `scope`. One refresh at a time per session, since the refresh
   token rotates.
 - **Accounts and workspaces.** [OpenAI’s account guide](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions)
-  binds a registration to one user and workspace. Sign in again uses the issued client ID and an ID token hint.
+  binds a registration to one user and workspace. Sign in again uses the issued client ID. Switch adds the optional ID token hint
+  only when the whole encoded address stays below 2,080 characters. A browser launch failure
+  ends the wait and shows an error without the address.
   Use another account registers anew on the same host. The settings worker verifies the signature against
   the published keys, issuer, audience, expiry, nonce, subject and plan permission before replacing a grant.
   Each endpoint has one active grant. Replacing it with another registration also attempts to revoke the old one.
+- **Restoring tabs.** Startup workers share one credential lookup per endpoint. Window actions
+  use the cached grant. A cold tab opens through the background worker. During a credential
+  replacement or sign-out the endpoint cannot start another request with the old grant.
+- **Damaged credentials.** A saved record that cannot be decoded can be replaced after successful
+  verification or removed with Sign out. Switch warns that revocation could not be confirmed.
+  An error accessing the credential store stops the operation without replacing the record.
 - **Sign out.** Stop requests and revoke the latest refresh token (`token`, `token_type_hint=refresh_token`,
   `client_id`). Retry network and server failures before clearing the local tokens. Keep the client and
   subject mapping. If OpenAI does not confirm, tell the user to disconnect the app in ChatGPT Settings.

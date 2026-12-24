@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Restored ChatGPT tabs share one credential lookup. A damaged sign-in can be replaced or removed. Switch shortens long sign-in links and reports a browser launch failure.
+- Waiting reports leave goal and usage-limit controls available. If a turn ends before it can take a message, a goal set before that message starts first.
+- Undo holds queued messages even if it fails. Workers from earlier turns can still edit their files. Background reports can wake the chat again after a failed Undo.
+- Native summaries keep Windows Git paths intact and avoid treating commit messages as branches.
+
 - Task lists the chat’s own model and names it as the default, including after a model change.
 - A message can steer the running turn even while a goal waits. The goal takes pending background reports into its first turn.
 - ChatGPT endpoints offer Use another account and Cancel. Switch checks the new sign-in before replacing the current one and reports unconfirmed sign-outs.

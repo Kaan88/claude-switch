@@ -458,7 +458,7 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
 ## In the tab
 - Task lists each endpoint model once. Its default is the current chat model unless a named agent specifies another. A child that names the chat model uses its live context window and available efforts.
 
-- During a turn, queued messages join at the next step. An unstarted goal reserves the next automatic turn, so a reports-only turn cannot get ahead of it. While idle, the goal and messages keep their send order.
+- During a turn, queued messages join at the next step. An unstarted goal reserves the next automatic turn, so a reports-only turn cannot get ahead of it. If the final answer has no further step, the unused message returns to the tab’s queue behind the goal. While idle, the goal and messages keep their send order. Waiting reports leave the goal and usage-limit buttons available.
 
 - Sign in again uses the active registration. Use another account and a sign-in after sign-out request a new registration with the same host ID. Each endpoint keeps its client and subject mappings in the credential store. A failed or cancelled browser attempt leaves the current grant in place.
 
@@ -466,11 +466,11 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
 
 - Notifications use the first waiting question or permission, a failure or the start of a plain-text answer. Switch masks the text before display. Turn off ‘Show native chat text in notifications’ for a generic notice.
 
-- After the writer answers, Switch adds live command and subagent IDs and recent worktree, branch and commit names found in successful Git tool exchanges. This is a masked, bounded list of observations. It does not query Git or add those records to an outside writer’s request.
+- After the writer answers, Switch adds live command and subagent IDs and recent worktree, branch and commit names found in successful Git tool exchanges. Switch reads plain commands using the Bash or PowerShell parser for the platform. It skips ambiguous combined output and accepts a starred branch only from git branch. This is a masked, bounded list of observations. It does not query Git or add those records to an outside writer’s request.
 
 - After a run, Switch deletes the session identified by the JSON event, also on error, cancellation or timeout. At startup it looks for archived sessions older than a day with the matching title and agent. Cleanup is best effort. A missing ID, an older CLI or a failed deletion can leave a session until a later startup.
 
-- Undo reserves the session while a worker handles the files. A staged undo blocks late writes by children. Each new copy is synced and recorded with its length and checksum. A damaged copy leaves the current file alone. Copies from older logs have no checksum.
+- Undo and Redo reserve the session from the request until the window gets the file worker’s result. Undo leaves pending messages held, even if staging fails. After failure, Switch checks again for reports that arrived while it was busy. Children of kept turns may still write. The staged plan lists the prompt IDs whose writes must be refused, including late writes after those turns are discarded. Each new copy is synced and recorded with its length and checksum. A damaged copy leaves the current file alone. Copies from older logs have no checksum.
 
 - A summary gets one request for each original part plus up to 24 recovery requests. A refusal lowers a saved window only with evidence of a smaller limit. A goal waiting without running work is reviewed after 20 minutes. Completed goals stay out of the saved marks.
 

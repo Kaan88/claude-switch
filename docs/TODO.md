@@ -277,6 +277,12 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
 
 ## Completed follow-ups
 
+- Native tab review of #218. Covered concurrent ChatGPT reads, damaged credentials, long browser addresses
+  and failed launches with test credentials. No live browser or account check.
+- Covered goal order at the final answer, visible controls with pending reports, writes from kept turns,
+  failed Undo wakeups and the wait for Undo and Redo workers. No running Windows window check.
+- Git summary tests cover Bash and PowerShell commands, separators and misleading branch markers.
+
 - Task lists the endpoint's models once each and names the current default. Tested across a model switch with a child
   that names the current model, including its window and effort.
 
