@@ -156,6 +156,13 @@ pub(crate) fn repository(folder: &Path) -> Option<Repository> {
 }
 
 impl Repository {
+    /// The folder is in a `.claude/worktrees/<name>` that has no `.git` of its own any more, so the
+    /// checkout found is the one around it.
+    pub(crate) fn in_lost_worktree(&self) -> bool {
+        let inside: Vec<_> = self.cwd.strip_prefix(&self.tree).into_iter().flatten().collect();
+        inside.windows(3).any(|w| w[0].eq_ignore_ascii_case(".claude") && w[1].eq_ignore_ascii_case("worktrees"))
+    }
+
     /// The checkout's `HEAD`: a branch's name, or `None` in it while detached.
     pub(crate) fn head(&self) -> Option<Option<String>> {
         let text = small_text(&self.volume, &self.gitdir.join("HEAD"))?;

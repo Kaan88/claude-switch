@@ -78,9 +78,10 @@ fn head_at(today: Option<String>, log: &str, at_s: u64) -> Option<Option<String>
 }
 
 /// The branch `folder`'s checkout was on at `at_s` (seconds since 1970). `None` when that cannot
-/// be known: no repository, a folder that is gone, or a log that does not reach back.
+/// be known: no repository, a folder that is gone, a worktree's left-over folder, or a log that
+/// does not reach back.
 pub fn at(folder: &Path, at_s: u64) -> Option<Branch> {
-    let repository = crate::grouping::repository(folder)?;
+    let repository = checkout(folder)?;
     let log = repository.head_log(LOG)?;
     let name = head_at(repository.head()?, &log, at_s)?;
     let revision = log
@@ -100,9 +101,15 @@ pub fn at(folder: &Path, at_s: u64) -> Option<Branch> {
     Some(Branch { repo: super::ledger::folder_key(&repository.common), name, created_s, revision, worktree })
 }
 
+/// The repository of `folder`, unless it is what is left of a worktree: the checkout around that
+/// is on a branch of its own, which says nothing of the worktree's.
+fn checkout(folder: &Path) -> Option<crate::grouping::Repository> {
+    crate::grouping::repository(folder).filter(|r| !r.in_lost_worktree())
+}
+
 /// The commit `folder`'s checkout is at, by its log of `HEAD`.
 pub fn head_commit(folder: &Path) -> Option<String> {
-    let log = crate::grouping::repository(folder)?.head_log(16 * 1024)?;
+    let log = checkout(folder)?.head_log(16 * 1024)?;
     let sha = log.lines().next_back()?.split(' ').nth(1)?;
     is_commit(sha).then(|| sha.to_owned())
 }
@@ -171,5 +178,26 @@ mod tests {
         assert!(feat.same(2_000, &Branch { created_s: None, ..feat.clone() }, 1_500));
         let detached = Branch { name: None, ..feat };
         assert!(!detached.same(1, &detached, 1));
+    }
+
+    #[test]
+    fn a_worktrees_left_over_folder_is_not_on_the_main_checkouts_branch() {
+        let dir = TempDir::new("bridge-branch-left");
+        let repo = dir.0.join("repo");
+        put(&repo.join(".git/HEAD"), "ref: refs/heads/main\n");
+        put(&repo.join(".git/logs/HEAD"), &line(ZERO, 100, "clone: from a"));
+        let left = repo.join(".claude/worktrees/w");
+        std::fs::create_dir_all(left.join("src")).unwrap();
+        for folder in [left.clone(), left.join("src")] {
+            assert_eq!((at(&folder, 2_000), head_commit(&folder)), (None, None), "{}", folder.display());
+        }
+        // The folders above it are the main checkout's.
+        for folder in [repo.join(".claude/worktrees"), repo.clone()] {
+            assert_eq!(at(&folder, 2_000).unwrap().name.as_deref(), Some("main"));
+        }
+        // With its own `.git` it is a checkout again.
+        put(&left.join(".git/HEAD"), "ref: refs/heads/feat/one\n");
+        put(&left.join(".git/logs/HEAD"), &line(ZERO, 100, "clone: from a"));
+        assert_eq!(at(&left.join("src"), 2_000).unwrap().name.as_deref(), Some("feat/one"));
     }
 }
