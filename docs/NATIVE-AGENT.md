@@ -107,9 +107,11 @@ goes before you type it. Some entries carry headers oi-kit's makers agreed with 
   keeps a previously read window if it gets only a fallback.
 - **Context windows.** Settings shows the size in use. A size you type takes precedence. Switch
   remembers the last size the endpoint reported for that exact name even while you have an override.
-  Clearing the field restores that report and checks the endpoint again in the background. A new
+  Clearing a typed size restores that report. Clearing a reported size lets Switch use the catalogue
+  until the endpoint reports again. Either action checks the endpoint in the background. A new
   report can be smaller. Editing a different size does not cancel the check.
-  Without a report, Switch uses the larger of the cleared size and the catalogue size. If the catalogue
+  Without a report, Switch uses the larger of the last cleared size and the catalogue size.
+  Clearing a corrected entry replaces the earlier bound. Clearing an empty field keeps it. If the catalogue
   has no size for an effort name such as `claude-opus-5-5-high`, Switch looks up its base model at
   this endpoint each time. An override on the base therefore lasts only until you clear it.
   OpenRouter variants without a known size can also use a report for the base name, even when
@@ -122,7 +124,7 @@ goes before you type it. Some entries carry headers oi-kit's makers agreed with 
   reads keep the saved list on a fallback or empty reply. After changing the address for a key from
   a variable, use **Read models** or **Test** to verify it before automatic checks can resume.
   Switch preserves older settings with no source flag as manual sizes. Older automatic sizes have
-  no record of how they were obtained, so Switch keeps them as the last report until updated.
+  no record of how they were obtained, so Switch keeps them as the last report until updated or cleared.
 - **Ollama** runs a model with a window of its own choosing, often a small one. Type a context window
   for the model, and Switch asks Ollama for that.
 - **Effort** levels are offered for the models that take them. oi-kit has one level above high, so

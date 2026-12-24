@@ -4,7 +4,8 @@
 
 - A successful command after a failed Git worktree creation no longer makes the summary say the worktree was created.
 - A handover to a ChatGPT account still loading in this window sends once and carries its active goal. New tabs, forks and worktrees keep the chosen mode for the matching folder.
-- Clearing a context window restores the last size reported for that model, even after a restart or removing and adding its name again. Without a report, Switch checks the catalogue and lets effort variants follow their base model. Editing another size no longer cancels the check.
+- Clearing a reported context window lets Switch check the catalogue again, even for sizes saved by older versions. Clearing a corrected entry replaces the earlier mistake. An older version saving the same settings can no longer bring back a cleared size as a report.
+- Clearing a typed context window restores the last size reported for that model, even after a restart or removing and adding its name again. Without a report, Switch checks the catalogue and lets effort variants follow their base model. Editing another size no longer cancels the check.
 - Automatic model checks keep the list if the endpoint is unavailable or returns no models, and skip unverified addresses. Chats and subagents keep known sizes even if only one account lists the model.
 - When repeated summaries free too little space, the chat saves the last answer, skips its tool calls and explains how to continue.
 

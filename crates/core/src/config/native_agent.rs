@@ -85,8 +85,14 @@ pub struct ModelWindow {
 
 impl ModelWindow {
     pub fn edit(&mut self, value: Option<u64>) {
-        if value.is_none() && self.reported.is_none() {
-            self.cleared = self.cleared.max(self.typed);
+        if value.is_none() {
+            // Clearing an override reveals any report underneath. Clearing
+            // the report itself releases it until the endpoint answers again.
+            if self.typed.is_none() {
+                self.cleared = self.reported.take().or(self.cleared);
+            } else if self.reported.is_none() {
+                self.cleared = self.typed;
+            }
         }
         self.typed = value;
     }
@@ -96,9 +102,9 @@ impl ModelWindow {
         self.cleared = None;
     }
 
-    // Older versions read a single number and the manual flag.
+    // Older writers would turn a cleared bound into an exact report.
     fn legacy(self) -> Option<u64> {
-        self.typed.or(self.reported).or(self.cleared)
+        self.typed.or(self.reported)
     }
 
     fn read(record: &Value, key: &str) -> Self {

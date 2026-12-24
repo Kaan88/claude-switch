@@ -280,6 +280,8 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
 - Context windows keep overrides, endpoint reports and cleared bounds separately. Settings, chats and
   subagents look up catalogue and base values when needed. Tests cover both kinds of names through
   edits, removal, refresh and restart, concurrent edits, shared destinations and unverified addresses.
+  Cleared sizes stay out of the older settings field. Tests simulate an older writer and cover
+  clearing an old report and correcting a mistyped bound. No older app was run against the file.
   Live provider accounts and a running Windows window were not exercised.
 - Summary records require evidence that git worktree add succeeded. Tested single commands, sequences, alternatives and pipes with both shell parsers. No live Windows shell session was used.
 - ChatGPT handovers keep the first send through account loading. Local tests cover delivery, failure, closing and folder modes. No live two-window sign-in was tried.
