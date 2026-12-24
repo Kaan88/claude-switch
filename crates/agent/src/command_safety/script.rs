@@ -77,6 +77,8 @@ pub struct ScriptAnalysis {
     /// Every command found anywhere in the script (including nested blocks, wrappers, and
     /// substitutions).
     pub commands: Vec<AnalyzedCommand>,
+    /// Which of `commands` are in a loop, by index (one in nested loops more than once).
+    pub looped: Vec<usize>,
     /// Output redirections (`>`, `>>`, `>|`, `&>`, `2>`, `*>`, `<>`).
     pub write_redirects: Vec<RedirectTarget>,
     /// Input redirections (`<`, `<>`).
@@ -147,6 +149,18 @@ fn analyze_inner(
     }
 
     out
+}
+
+fn is_loop(kind: &str) -> bool {
+    matches!(
+        kind,
+        "for_statement"
+            | "c_style_for_statement"
+            | "foreach_statement"
+            | "while_statement"
+            | "until_statement"
+            | "do_statement"
+    )
 }
 
 fn is_command_dangerous(shell: Shell, words: &[String]) -> bool {
@@ -285,6 +299,7 @@ fn walk_bash(
         | "until_statement"
         | "case_statement"
         | "function_definition" => {
+            let first = out.commands.len();
             let before_cwd = cwd.clone();
             let before_vars = vars.clone();
             let mut cwd_changed = false;
@@ -314,6 +329,9 @@ fn walk_bash(
                         invalidated.push(k.clone());
                     }
                 }
+            }
+            if is_loop(node.kind()) {
+                out.looped.extend(first..out.commands.len());
             }
             if node.kind() != "function_definition" {
                 if cwd_changed {
@@ -1718,6 +1736,7 @@ fn walk_powershell(
         }
         "if_statement" | "foreach_statement" | "for_statement" | "while_statement" | "do_statement"
         | "switch_statement" | "try_statement" | "function_statement" => {
+            let first = out.commands.len();
             let before_cwd = cwd.clone();
             let before_vars = vars.clone();
             let mut cwd_changed = false;
@@ -1745,6 +1764,9 @@ fn walk_powershell(
                         invalidated.push(k.clone());
                     }
                 }
+            }
+            if is_loop(node.kind()) {
+                out.looped.extend(first..out.commands.len());
             }
             if node.kind() != "function_statement" {
                 if cwd_changed {
@@ -2596,6 +2618,8 @@ fn merge_analysis(dst: &mut ScriptAnalysis, src: ScriptAnalysis) {
     if dst.unanalyzable.is_none() {
         dst.unanalyzable = src.unanalyzable;
     }
+    let before = dst.commands.len();
+    dst.looped.extend(src.looped.into_iter().map(|i| before + i));
     dst.commands.extend(src.commands);
     dst.write_redirects.extend(src.write_redirects);
     dst.read_redirects.extend(src.read_redirects);

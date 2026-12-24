@@ -35,6 +35,7 @@ pub(crate) mod recall;
 pub(crate) mod sandbox_budget;
 pub mod search;
 pub mod shells;
+mod sleeping;
 mod todo;
 mod write;
 
@@ -70,6 +71,9 @@ pub struct Context {
     session_id: String,
     /// True when this tool context belongs to a subagent; restricts shell access to own entries.
     child: bool,
+    /// A subagent that has `BashOutput` and so can wait for its background commands. Known once its
+    /// tools are ([`Tools::settled`]).
+    can_wait: std::sync::atomic::AtomicBool,
     pub(crate) bash_approvals: Option<Arc<std::sync::Mutex<crate::bash_approval::Approvals>>>,
     pub(crate) bash_rules: Option<crate::rules::SharedRules>,
     /// Write and Edit calls a rule let run unasked, by call id: checked again just before they
@@ -171,6 +175,7 @@ impl Context {
             child_call: Mutex::default(),
             session_id: String::new(),
             child: false,
+            can_wait: Default::default(),
             bash_approvals: None,
             bash_rules: None,
             folder_calls: Arc::default(),
@@ -235,6 +240,11 @@ impl Context {
 
     pub(crate) fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    /// Whether this is a subagent that can wait with `BashOutput`.
+    pub(crate) fn can_wait(&self) -> bool {
+        self.can_wait.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Filter for shell ledger queries: `None` on a parent (sees all entries including children),
@@ -730,6 +740,9 @@ impl Tools {
             .iter()
             .map(|h| {
                 let Value::Object(schema) = h.schema() else { panic!("{} schema is an object", h.name()) };
+                if cx.child && h.name() == shells::OUTPUT {
+                    return shells::BashOutput::for_child();
+                }
                 Tool::new(h.name(), h.description(), Arc::new(schema))
             })
             .collect();
@@ -1050,6 +1063,30 @@ impl Tools {
         self
     }
 
+    /// Called when no tool is added or taken away any more: a subagent is told to wait with
+    /// `BashOutput` only if it has it.
+    pub(crate) fn settled(mut self) -> Tools {
+        if self.cx.child && self.definitions.iter().any(|t| t.name == shells::OUTPUT) {
+            self.cx.can_wait.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(bash) = self.definitions.iter_mut().find(|t| t.name == bash::NAME) {
+                let told = bash.description.take().unwrap_or_default().into_owned() + shells::CHILD_NOTE;
+                bash.description = Some(told.into());
+            }
+        }
+        self
+    }
+
+    /// Why this Bash call is not run and what to do instead, if it only waits in the foreground
+    /// where there is another way to wait.
+    pub(crate) fn sleep_refusal(&self, input: &JsonObject) -> Option<String> {
+        let child = self.cx.can_wait();
+        if self.shell.is_none() || !(self.cx.wake || child) || flag(input, "run_in_background") == Some(true) {
+            return None;
+        }
+        let command = string(input, "command")?;
+        sleeping::refusal(crate::command_safety::Shell::here(), command, number(input, "timeout"), child)
+    }
+
     pub fn context(&self) -> &Arc<Context> {
         &self.cx
     }
@@ -1255,7 +1292,10 @@ impl Tools {
         };
         let cx = self.cx.clone();
         let input = call.arguments.unwrap_or_default();
-        if call.name == "BashOutput" {
+        if call.name == shells::OUTPUT {
+            if !shells::BashOutput::wait(&cx, &input, emit.cancel_token()).await {
+                return Ok(CallToolResult::error(vec![ContentBlock::text("The wait was stopped.")]));
+            }
             // It may wait for a busy capture or the output cache.
             let result =
                 shells::off_runtime(|| shells::BashOutput::read(&cx, &input, request_id, &mut session.reads()));
