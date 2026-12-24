@@ -748,3 +748,21 @@ fn worker_usage_shots() {
         }
     }
 }
+
+#[test]
+fn the_review_and_brief_use_the_open_tabs_masks() {
+    let scratch = crate::testing::Scratch::created("cs-workers-review-masks");
+    let mut workers = WorkersTab::new(usage_jobs(&scratch));
+    let secret = claude_switch_agent::Secret::new("the same tile");
+    workers.masks = Redactor::new(&secret);
+    workers.poll(|| {});
+    settle(&mut workers);
+    workers.select("job_u1_1-build-the-cache");
+    workers.poll(|| {});
+    settle(&mut workers);
+    let job = workers.selected_job().unwrap();
+    let change = &workers.usage.of(job).unwrap().change;
+    let msg = go_on::fresh_text(job, None, change);
+    assert!(msg.contains("cache.rs:118") && msg.contains("81c3f7e"));
+    assert!(!msg.contains("the same tile") && msg.contains("[key removed]"));
+}

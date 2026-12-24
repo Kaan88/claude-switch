@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use claude_switch_agent::redact::Redactor;
 use claude_switch_core::bridge::{self, Ended, Job as BridgeJob, Refused, Scanner, log};
 use mdshared_app::job::Job;
 use mdshared_ui::gfx::{Face, Painter, Rect, Wrap};
@@ -50,6 +51,21 @@ fn key(job: &BridgeJob) -> JobKey {
     (job.dir.clone(), job.id.clone())
 }
 
+/// The review ledger, table and copied briefs see only the masked values.
+fn mask_job(job: &mut BridgeJob, masks: &Redactor) {
+    for value in [&mut job.label, &mut job.worker, &mut job.model, &mut job.effort, &mut job.session] {
+        if value.as_ref().is_some_and(|s| masks.text(s) != s.as_str()) {
+            *value = None;
+        }
+    }
+    if let Some(review) = &mut job.review {
+        for line in &mut Arc::make_mut(review).lines {
+            line.text = masks.text(&line.text).into_owned();
+            line.evidence = masks.text(&line.evidence).into_owned();
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct WorkersTab {
     /// The state folders read: the default and those the configs set, as last looked up; one
@@ -68,6 +84,7 @@ pub struct WorkersTab {
     /// Every job read, those too old for the list included: a session or a branch may hold them.
     all: Arc<Vec<BridgeJob>>,
     usage: usage_view::Reads,
+    masks: Redactor,
     /// The folder was read at least once.
     pub scanned: bool,
     pub error: Option<String>,
@@ -341,6 +358,7 @@ impl WorkersTab {
         if self.scan.is_none() {
             let (dirs, configured) = (self.dirs.clone(), self.configured);
             let (scanners, demo) = (self.scanners.clone(), self.demo.is_some());
+            let masks = self.masks.clone();
             self.scan = Job::start(wake.clone(), move |_, _| {
                 let dirs = if configured { crate::bridge_folders::dirs() } else { dirs };
                 let present = dirs.iter().any(|d| d.is_dir());
@@ -351,7 +369,12 @@ impl WorkersTab {
                     bridge::scan_all(&mut scanners, &dirs, usize::MAX, bridge::process::owner_alive)
                 };
                 // The pending ones come first.
-                let jobs = jobs.map(|all| {
+                let jobs = jobs.map(|mut all| {
+                    if !masks.is_empty() {
+                        for job in &mut all {
+                            mask_job(job, &masks);
+                        }
+                    }
                     let pending = all.iter().take_while(|j| j.pending()).count();
                     let listed = all.iter().take(pending + ENDED).cloned().collect();
                     (Arc::new(all), listed)
@@ -700,8 +723,7 @@ impl AppState {
         if let Some(roots) = self.source.roots().cloned() {
             self.workers = WorkersTab::configured();
             self.workers.usage = usage_view::Reads::kept_in(bridge::ledger::path(&roots));
-            self.workers.notes = claude_switch_core::helpers::workers_notes(&pieces(&roots));
-            crate::workers_page::remember(crate::workers_page::read(&roots));
+            crate::workers_page::start_read(self);
         }
         self.check_workers_folder();
         self.poll_workers();
@@ -733,6 +755,11 @@ impl AppState {
         }
         if self.tabs.workers_shown() {
             let wake = Arc::new(self.wake_fn());
+            let mut masks = Redactor::default();
+            for session in self.native_lives.keys().filter_map(|&id| self.native_session(id)) {
+                masks.also(&session.redactor());
+            }
+            self.workers.masks = masks;
             self.workers.poll(move || wake());
             polled = true;
         }
@@ -804,10 +831,11 @@ impl AppState {
                     Target::WorkerContinue => (go_on::continue_text(job), "Request to continue copied"),
                     Target::WorkerReview => (review_view::full_text(job, &facts.change), "Review brief copied"),
                     Target::WorkerCheck => (review_view::check_text(job, &facts.change), "Check brief copied"),
-                    _ => (go_on::fresh_text(job, branch), "Brief copied"),
+                    _ => (go_on::fresh_text(job, branch, &facts.change), "Brief copied"),
                 };
-                if !cfg!(test) {
-                    mdshared_ui::platform::set_clipboard_text(&text);
+                if !cfg!(test) && !mdshared_ui::platform::set_clipboard_text(&self.workers.masks.text(&text)) {
+                    self.workers.notice = Some((key(job), Severity::Warning, "Could not copy", "Try again.".into()));
+                    return;
                 }
                 let then = "Fill it in and paste it in the chat that starts your workers. Nothing was started.";
                 self.workers.notice = Some((key(job), Severity::Info, title, then.into()));
@@ -1104,9 +1132,9 @@ fn draw_details(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect) {
     p.fill(Rect::new(x, y - 8.0, w, p.px()), pal.line);
     let usage = st.workers.usage.of(&job);
     y += usage_view::draw(p, pal, x, y, w, usage) + 18.0;
-    if let Some(last) = usage.and_then(|f| f.large) {
+    if let Some((last, requests)) = usage.and_then(|f| Some((f.large?, f.job.usage.as_ref()?.requests))) {
         p.fill(Rect::new(x, y - 8.0, w, p.px()), pal.line);
-        y += go_on::draw(st, p, pal, Rect::new(x, y, w, 0.0), &last) + 18.0;
+        y += go_on::draw(st, p, pal, Rect::new(x, y, w, 0.0), &last, requests) + 18.0;
     }
     // Work that still goes on is not ready for a review.
     let change = st.workers.usage.of(&job).filter(|f| !f.live).map(|f| f.change.clone());

@@ -152,6 +152,7 @@ fn a_check_that_starts_elsewhere_and_a_folder_that_moved_on_are_seen() {
     assert_eq!((on.skipped_from, on.head), (None, None), "its folder is no checkout");
     let gap = change("reviews-gap", &[first.clone(), list("CHECK", "ccccccc..bbbbbbb", &["F1 | fixed | ok"])]);
     assert_eq!(gap.skipped_from.as_deref(), Some(A));
+    assert_eq!(gap.open(), 1, "a skipped range leaves the finding open");
 
     let dir = TempDir::new("reviews-head");
     put(&dir.0.join(".git/HEAD"), "ref: refs/heads/x\n");

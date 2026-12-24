@@ -21,7 +21,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 use super::ledger::{Key, key, read_file};
-use super::{Job, State, plain};
+use super::{Job, State, protected};
 use crate::Refusal;
 
 /// The most lines of one list.
@@ -119,7 +119,8 @@ impl Review {
         let mut review = Self { change, kind, commits: None, lines: Vec::new(), unread: 0, whole: false };
         for line in &lines[at + 1..] {
             if matches!(*line, "END REVIEW" | "END CHECK") {
-                review.whole = done;
+                review.whole =
+                    done && matches!((kind, *line), (Kind::Review, "END REVIEW") | (Kind::Check, "END CHECK"));
                 break;
             }
             // How the bridge says that it left the middle of a long reply out: verdicts may be in it.
@@ -150,8 +151,8 @@ impl Review {
             "withdrawn" => Status::Withdrawn,
             _ => return None,
         };
-        let text = plain(parts.next().unwrap_or(""), 300);
-        let evidence = plain(parts.next().unwrap_or(""), 500);
+        let text = protected(parts.next().unwrap_or(""), 300);
+        let evidence = protected(parts.next().unwrap_or(""), 500);
         // A review numbers its own findings as it likes: only a check speaks of Switch's numbers.
         let number = id.trim_matches(['*', '`']).strip_prefix(['F', 'f']).and_then(|n| n.parse().ok());
         let number = number.filter(|_| self.kind == Kind::Check);
@@ -248,6 +249,8 @@ impl Change {
     fn take(&mut self, pass: &Pass) {
         let review = &pass.review;
         let known = self.findings.len();
+        let from = review.commits.as_ref().and_then(|(from, _)| from.as_deref());
+        let gap = matches!((review.kind,from,self.reviewed()), (Kind::Check,Some(from),Some(before)) if !same_commit(from,before));
         let opened: BTreeSet<usize> =
             review.lines.iter().filter(|l| l.status == Status::Open).filter_map(|l| l.number).collect();
         let mut named = HashSet::new();
@@ -257,7 +260,7 @@ impl Change {
                 // A list with a part missing opens findings and closes none, and of two verdicts
                 // in one list the open one counts.
                 let closes = line.status != Status::Open;
-                if closes && (!review.whole || opened.contains(&finding.number)) {
+                if closes && (gap || !review.whole || review.unread > 0 || opened.contains(&finding.number)) {
                     continue;
                 }
                 finding.reopened = !closes && (finding.reopened || finding.status != Status::Open);
@@ -293,11 +296,7 @@ impl Change {
             let left = self.findings[..known].iter().any(|f| f.status == Status::Open);
             self.failed = if left { self.failed + 1 } else { 0 };
         }
-        let from = review.commits.as_ref().and_then(|(from, _)| from.as_deref());
-        self.skipped_from = match (review.kind, from, self.reviewed()) {
-            (Kind::Check, Some(from), Some(before)) if !same_commit(from, before) => Some(before.to_owned()),
-            _ => None,
-        };
+        self.skipped_from = self.reviewed().filter(|_| gap).map(str::to_owned);
         self.last = Some(pass.clone());
     }
 }
@@ -390,9 +389,6 @@ impl Store {
             let finished_ms = job.finished_ms.unwrap_or(job.saved_ms);
             let key = key(&job.dir, &job.id);
             // An id used again names another job.
-            if self.passes.get(&key).is_some_and(|p| p.finished_ms == finished_ms) {
-                continue;
-            }
             let pass = Pass {
                 finished_ms,
                 session: job.session.clone(),
@@ -401,6 +397,9 @@ impl Store {
                 directory: job.directory.clone(),
                 review: Review::clone(review),
             };
+            if self.passes.get(&key) == Some(&pass) {
+                continue;
+            }
             self.passes.insert(key.clone(), pass);
             self.dirty.insert(key);
         }
