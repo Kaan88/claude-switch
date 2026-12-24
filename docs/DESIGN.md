@@ -2353,11 +2353,14 @@ Claude and native chats share `rollover::idle_offer`, the texts, controls and di
 time. Only the sources of the facts and the action behind **Compact here** differ. Native tabs
 use the bound endpoint's cache policy and always compact in the same session. The parent
 request's dispatch time is an optional `request_ms` on its existing call-budget record. Titles,
-reviews and child requests leave that clock alone. Older files and forks without a budget use
-the last retained answer's timestamp. A clock that moved backwards cannot expire the cache early.
+reviews and child requests leave that clock alone. An older build stores none, also in a file that
+has one, and a fork carries no budget. So a file is read with the later of the saved time and the
+last retained answer's timestamp. A clock that moved backwards cannot expire the cache early.
 
 The native opening worker reads the conversation up to a staged undo, after final cuts and forks.
-It stops at the newest measured answer or summary. The optional `native.context` operation note
+It stops at the newest measured answer or summary. An estimate counts what a request would carry,
+so nothing from before a summary but the projection's recent messages. After a takeover or Redo a
+worker reads the size again, and it is unknown until then. A read-only tab gets no warning. The optional `native.context` operation note
 on the answer carries the agent meter's result. Raw usage remains the billing total, which can
 cover multiple calls. The pane displays restored sizes without arming automatic compaction.
 Live automatic compaction keeps its existing idle timer. The warning uses the persisted clock.

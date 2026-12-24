@@ -4718,11 +4718,17 @@ fn restored_context_never_skips_a_newer_legacy_count() {
     saved_turn(&mut pane, 1);
     saved_turn(&mut pane, 2);
     drop(pane);
-    let file = dir.join("saved.jsonl");
+    as_an_older_build_saves(&dir.join("saved.jsonl"), 190_000);
+    let pane = saved_pane(&model, &dir);
+    assert!(pane.status.panels.context.tokens_estimated, "{:?}", pane.status.panels.context.tokens);
+}
+
+/// Takes the measured size off the answer that was counted with `input` tokens.
+fn as_an_older_build_saves(file: &std::path::Path, input: u64) {
     let mut old = String::new();
-    for line in std::fs::read_to_string(&file).unwrap().lines() {
+    for line in std::fs::read_to_string(file).unwrap().lines() {
         let mut record: serde_json::Value = serde_json::from_str(line).unwrap();
-        if record["message"]["usage"]["input_tokens"] == 190_000 {
+        if record["message"]["usage"]["input_tokens"] == input {
             record
                 .pointer_mut("/native/metadata/operations/native")
                 .unwrap()
@@ -4732,7 +4738,71 @@ fn restored_context_never_skips_a_newer_legacy_count() {
         }
         old.push_str(&format!("{record}\n"));
     }
-    std::fs::write(&file, old).unwrap();
+    std::fs::write(file, old).unwrap();
+}
+
+#[test]
+fn a_restored_estimate_leaves_out_what_a_summary_replaced() {
+    let dir = crate::testing::Scratch::created("native-meter-old-summary");
+    // About 300K tokens, which no request carries after the summary.
+    let long = "a".repeat(900_000);
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[&long], &[], Tokens { input: 140_000, output: 5, ..Tokens::default() }),
+        counted_answer(12_000),
+    ]);
+    let mut pane = saved_pane(&model, &dir);
+    saved_turn(&mut pane, 1);
+    {
+        let inner = pane.port.inner.lock().unwrap();
+        inner.session.compact("Keep this.", inner.session.version()).unwrap();
+    }
+    saved_turn(&mut pane, 2);
+    drop(pane);
+    as_an_older_build_saves(&dir.join("saved.jsonl"), 12_000);
     let pane = saved_pane(&model, &dir);
-    assert!(pane.status.panels.context.tokens_estimated, "{:?}", pane.status.panels.context.tokens);
+    let context = &pane.status.panels.context;
+    assert!(context.tokens_estimated);
+    assert!(matches!(context.tokens, Some(500..60_000)), "{:?}", context.tokens);
+    assert_eq!(model.model_requests().len(), 2, "opening asks no model");
+}
+
+#[test]
+fn redo_of_an_undo_from_before_a_restart_shows_the_whole_size() {
+    let dir = crate::testing::Scratch::created("native-meter-redo");
+    let model = FakeModel::start(vec![counted_answer(81_000), counted_answer(130_000)]);
+    let mut pane = saved_pane(&model, &dir);
+    saved_turn(&mut pane, 1);
+    let second = saved_turn(&mut pane, 2);
+    pane.port.inner.lock().unwrap().session.stage_undo(&second, false).unwrap();
+    drop(pane);
+    let mut pane = saved_pane(&model, &dir);
+    assert_eq!(pane.status.panels.context.tokens, Some(81_005));
+    let expected = pane.status.revert.clone().unwrap();
+    assert!(pane.port.send(Command::RevertClear { expected, restore_files: false }));
+    pane.until("redone", |p| p.status.revert_busy.is_none() && p.status.revert.is_none());
+    let context = &pane.status.panels.context;
+    assert_eq!((context.tokens, context.percent), (Some(130_005), Some(65)));
+    assert_eq!(model.model_requests().len(), 2);
+}
+
+#[test]
+fn a_takeover_reads_the_size_again() {
+    let dir = crate::testing::Scratch::created("native-meter-takeover");
+    let model = FakeModel::start(vec![counted_answer(81_000), counted_answer(130_000)]);
+    let mut owner = saved_pane(&model, &dir);
+    saved_turn(&mut owner, 1);
+    let mut reader = saved_pane(&model, &dir);
+    let session = reader.port.inner.lock().unwrap().session.clone();
+    assert!(session.is_read_only());
+    assert_eq!(reader.status.panels.context.tokens, Some(81_005));
+    saved_turn(&mut owner, 2);
+    drop(owner);
+    // The first action finds the other window's turn, and is refused for the user to review it.
+    assert!(session.prepare_action().is_err());
+    assert!(!session.is_read_only());
+    reader.drain();
+    assert_ne!(reader.status.panels.context.tokens, Some(81_005), "the old size stayed");
+    reader.until("the size read again", |p| p.status.panels.context.tokens == Some(130_005));
+    assert_eq!(reader.status.panels.context.percent, Some(65));
+    assert_eq!(model.model_requests().len(), 2);
 }

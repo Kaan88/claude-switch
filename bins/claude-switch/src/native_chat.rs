@@ -28,6 +28,7 @@ use crate::opencode_chat::types::{
     SessionTarget, Status, Step, StepKind, Unsent, Update,
 };
 use claude_switch_agent::commands::CustomCommand;
+use claude_switch_agent::session::OpeningContext;
 use claude_switch_agent::subagents::ChildState as SubState;
 use claude_switch_agent::tools::question::{self, Question};
 use claude_switch_agent::tools::shells::Ending;
@@ -682,7 +683,8 @@ pub struct NativePort {
 
 enum Reverted {
     Staged(Staged, bool),
-    Redone(Vec<PathBuf>),
+    /// The files left as they are, and the size with the turns brought back.
+    Redone(Vec<PathBuf>, OpeningContext),
 }
 
 struct Inner {
@@ -690,6 +692,8 @@ struct Inner {
     revert_gate: Option<std::sync::mpsc::Receiver<()>>,
     revert_hold: Option<claude_switch_agent::session::PendingRevert>,
     reverting: Option<mdshared_app::job::Job<Result<Reverted, String>>>,
+    /// The size being read again after a takeover, with the conversation's version it is of.
+    context_read: Option<mdshared_app::job::Job<(u64, OpeningContext)>>,
     session: Arc<Session>,
     model_lookup: Option<ModelLookup>,
     /// The time limit of the picture check the line waits for.
@@ -1076,6 +1080,7 @@ impl NativePort {
             revert_gate: None,
             revert_hold: None,
             reverting: None,
+            context_read: None,
             mask_revision: 0,
             mcp_waiting: Vec::new(),
             viewing: None,
@@ -2418,7 +2423,7 @@ impl Inner {
                 self.revert_job(RevertBusy::Clearing, move |session| {
                     session
                         .redo_if(restore_files, |staged| confirmed_undo(staged, &expected, session))
-                        .map(Reverted::Redone)
+                        .map(|left| Reverted::Redone(left, session.read_context()))
                 });
             }
             Command::Model(m) => {
@@ -3027,6 +3032,38 @@ impl Inner {
         }
     }
 
+    /// Another window may have gone on with the chat before this one took it over: the size is
+    /// unknown until a worker has read it, or until the next answer.
+    fn read_context(&mut self) {
+        // The message that took it over has its answer already.
+        if self.meter.tokens.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            return;
+        }
+        self.show_context(OpeningContext::default());
+        let (session, wake) = (self.session.clone(), self.wake.clone());
+        self.context_read =
+            mdshared_app::job::Job::start(move || wake(), move |_, _| (session.version(), session.read_context())).ok();
+    }
+
+    fn finish_context_read(&mut self) {
+        let Some(read) = self.context_read.as_ref().and_then(|job| job.finished()) else { return };
+        self.context_read = None;
+        if let Some((version, context)) = read
+            && version == self.session.version()
+        {
+            self.show_context(context);
+        }
+    }
+
+    /// Shows a size read from the conversation. Automatic compaction does not count from it.
+    fn show_context(&mut self, read: OpeningContext) {
+        let context = &mut self.status.panels.context;
+        context.tokens = read.tokens;
+        context.tokens_estimated = read.estimated;
+        context.compacted_waiting = read.compacted;
+        self.apply_window(self.context_window);
+    }
+
     /// An undo took the undone turns out of the conversation, and what was measured of the context
     /// counted them: from nothing again, as after a compaction. Kept, a later turn whose calls
     /// the gateway sums would be held at the old size by it.
@@ -3366,8 +3403,10 @@ impl Inner {
         let read_only = self.session.is_read_only();
         if self.was_read_only && !read_only {
             self.drop_recorded();
+            self.read_context();
         }
         self.was_read_only = read_only;
+        self.finish_context_read();
         // An undo waits for the turn's end, which may come with no event left to say so.
         if self.pending_undo.is_some() && !self.session.is_running() && !self.session.is_asking() {
             let (message_id, files) = self.pending_undo.take().unwrap();
@@ -3658,10 +3697,13 @@ impl Inner {
         self.reverting = None;
         self.status.revert_busy = None;
         self.status_changed = true;
-        self.release_revert(!matches!(result, Some(Ok(Reverted::Redone(_)))));
+        self.release_revert(!matches!(result, Some(Ok(Reverted::Redone(..)))));
         match result.unwrap_or_else(|| Err("Undo or Redo was interrupted.".into())) {
-            Ok(Reverted::Redone(left)) => {
+            Ok(Reverted::Redone(left, context)) => {
                 self.status.revert = None;
+                // A reading still under way may be of the conversation without them.
+                self.context_read = None;
+                self.show_context(context);
                 self.built = self.built.map(|_| u64::MAX);
                 self.turn_diff();
                 self.status_changed = true;
