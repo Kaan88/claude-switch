@@ -119,11 +119,11 @@ fn perf_the_submission_steps_with_and_without_the_ticks_decision() {
     let pane = tab.pane.as_ref().unwrap();
     let decided = pane.chat.decision(&pane.model.chat, &tab.term, &tab.program_title, now);
     let again = each(200, || {
-        crate::state::AppState::advance_submission_in_tab(f.tab(), now, true, true, None);
+        crate::state::AppState::advance_submission_in_tab(f.tab(), now, true, true, false, None);
     });
     super::CHECK_KEPT.with(|c| c.set(false));
     let kept = each(200, || {
-        crate::state::AppState::advance_submission_in_tab(f.tab(), now, true, true, Some(decided));
+        crate::state::AppState::advance_submission_in_tab(f.tab(), now, true, true, false, Some(decided));
     });
     super::CHECK_KEPT.with(|c| c.set(true));
     println!("submission steps, deciding again: {again:?}");

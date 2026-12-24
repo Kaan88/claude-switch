@@ -381,7 +381,7 @@ a figure (`—`, not reported). We interpret the undocumented field as a share o
 not a share of the usage so far; Switch does not substitute a differently named measure.
 
 `%APPDATA%\claude-switch\usage.json` keeps limit labels, slots, percentages, normalized reset times,
-severity, the displayed breakdown and the reading time by account. It is replaced via a separate
+severity, the displayed breakdown, whether paid extra usage is left and the reading time by account. It is replaced via a separate
 temporary file and rename. Old readings still load. A failed write leaves the snapshot unsaved and
 retries after 5, 10, 20 and 40 seconds; a new reading can start another attempt after that.
 The plan name
@@ -2033,23 +2033,23 @@ with). Where Claude Code would have compacted is read as follows. Claude Code 2.
 `modelSettings.<model>.autoCompactWindow`, then its top-level `autoCompactWindow`. The transcript
 model's literal key wins when it has a valid value, then the canonical key, then the first
 matching spelling (including dated, `[1m]`, Bedrock and Vertex spellings). Claude Code resolves
-alias keys against its active model defaults. Switch resolves `opus`, `sonnet`, `opusplan` (Sonnet),
-`haiku` and `fable` from the account's `ANTHROPIC_DEFAULT_*_MODEL` environment overrides or the
-2.1.332 built-in defaults. It does not resolve live provider/account routes or `best`, or read other
-settings scopes. Per-model `"auto"` skips the top-level setting. A positive environment window
+alias keys against its active model defaults. Switch resolves `opus`, `best` (Opus), `sonnet`,
+`opusplan` (Sonnet), `haiku` and `fable` from the account's `ANTHROPIC_DEFAULT_*_MODEL` environment
+overrides or the defaults of 2.1.354 on the Anthropic API (Opus 5.6, Sonnet 5.6, Haiku 5.5, Fable
+5.2). It does not resolve live provider/account routes or read other settings scopes. Per-model `"auto"` skips the top-level setting. A positive environment window
 below 100K is raised to 100K; settings values below 100K are ignored. A configured window is capped
 at 1M unless `CLAUDE_CODE_DISABLE_1M_CONTEXT` is enabled and the context has not passed 200K.
 The switch uses Claude Code's trimmed, case-insensitive `1`, `true`, `yes`, or `on`. A context
 already above 200K proves the session is long; a transcript model ID that omits `[1m]` does not
 lower the configured cap either.
-Without a configured window Switch uses the model's context window (1M for
-`[1m]` models and, per the model docs, Fable, Sonnet 5+, Haiku 5.5+
-and Opus 4.7+, unless `CLAUDE_CODE_DISABLE_1M_CONTEXT` is enabled; 200K otherwise, and 1M once the context
-is past 200K), and the point is 95 % of it, lowered by `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` (which,
-as in Claude Code, cannot raise it). Claude Code's docs give no exact default percentage (a
-native 1M window compacts at about 967K); 95 % is a little earlier, so the next turn cannot
-overflow while compaction is off. A per-session `/autocompact` or `--autocompact` is not visible
-to Switch.
+Without a configured window Switch uses 400K for models with a native 1M window (Fable, Sonnet 5+,
+Haiku 5.5+, Opus 4.7+), with or without `[1m]`, Claude Code's own default since 2.1.334; 1M for
+those with `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` set and for other `[1m]` models; 200K otherwise or with
+`CLAUDE_CODE_DISABLE_1M_CONTEXT`. A context already past the window raises only the scale shown, never the
+point or the hard limit, so a turn that runs on does not push them ahead of itself. Claude Code compacts about 33K before the end of the window (its docs:
+near 367K of 400K and 967K of 1M); the point is that, or 95 % of the window where that is less, so
+that the next turn cannot overflow while compaction is off. The percentage override only lowers it.
+A per-session `/autocompact` or `--autocompact` is not visible to Switch.
 
 Once past the threshold and after the turn has ended, **Ask first** opens the handover dialog for
 that tab (same account preselected) with a notice, never over another dialog or menu (it asks
@@ -2058,10 +2058,17 @@ again at the next poll). **Automatic** makes the handover with the configured wr
 continues in the same Claude Code process by default. With **A new tab** it opens the chat beside
 the old tab in the same account, with the Settings default agent if that account and folder have
 it. An OpenCode writer needs that provider's consent already recorded; without it, or when it fails,
-Claude writes instead and the notice says why. Either way it happens once per session in a tab. If an
-automatic handover fails (the summary failing with every writer, the handover not opening or not
-continuing in place), the notice says why and that tab is watched again, asking with the dialog
-from then on instead of trying by itself. Before an automatic summary that would continue in
+Claude writes instead and the notice says why. Either way it happens once per session in a tab. An
+automatic handover whose summary could not be written by any writer, or whose chat went on
+meanwhile, is tried again by itself (see "How it lands" below). If its transcript cannot be read, or it cannot open or continue at
+all, the notice says why and that tab is watched again, asking with the dialog from then on instead
+of trying by itself. When the tab's account is known to be out of usage (the
+tab stopped on its limit, its usage reads 100% for the session or week, or Claude refused a summary
+for it; with paid extra usage left, 100% says nothing and only Claude's refusal counts), nothing is tried on it (`auto_handover/usage.rs`): the dialog opens with the signed-in
+account that has the most usage left, and only that one writes. An account known to be out is never
+chosen. With none left the handover waits. When a writer preparing a summary ahead of time
+reports a limit, Switch remembers it for the writer's account. The question waits until the
+handover is due. Before an automatic summary that would continue in
 place is paid for, Switch checks what only that tab shows and would hold its `/clear` (review
 C1, 2026-12-03): a draft, a picture or a send in its message box (a JSON tab: a draft), a
 subagent's conversation open in it, and, after a handover there stopped for it, the tab showing
@@ -2074,10 +2081,9 @@ see it) does not turn the tab to asking first: the tab is watched again automati
 notice says so, and the next one waits for that before it is paid for. Its summary, saved, is
 kept for that next try: once nothing holds it, the handover continues with it while the
 session's transcript is still as it saw it (checked before `/clear` as a saved automatic summary
-is), and only a session that changed since gets a new one, paid for. One that goes stale after it
-was taken up, before its `/clear`, is dropped and the tab sampled again, as a summary not yet
-saved is (it counts as a changed summary), never asked about with the dialog from then on
-(review round 2, H3). In the tab in front such a
+is); for a session that changed since, what came in is added to it. One that goes stale after it
+was taken up, before its `/clear`, is tried again the same way, never asked about with the dialog
+from then on (review round 2, H3). In the tab in front such a
 stop asks with the dialog from then on, as before. Before summarizing unattended, Switch checks for
 background subagents, shells, MCP tasks, workflows and any other task Claude Code reports as
 launched asynchronously (`status: async_launched` with a task id, as a remote agent's would be)
@@ -2171,25 +2177,78 @@ or saved in an in-place job, or guarding its `/clear`) and dropped once it is no
 pairs, the least recently checked go first. While the tab's identity is being rechecked (the tab has
 no session ID meanwhile), an in-place handover waits before `/clear` instead of failing, up to
 the step's deadline (whose notice then says the session could not be verified), and a summary
-that finishes meanwhile is held for up to 90 seconds. When an in-place summary starts with
-open jobs or an uncertain journal and the transcript changes before saving, Switch gives
-further reports 30 seconds to arrive, then retries at an eligible turn end; each further such
-rebuild for the session waits twice as long (60 s, 120 s, up to 16 minutes), so a job that reports
-often does not cost a summary every 30 seconds. The new summary covers reports that
-already reached the old conversation. These drops use none of the session's retry budget,
-even if the last job finished during the summary. Other changed summaries count toward the
-budget. After two such retries for a session (three paid summaries), Switch
-stops trying by itself, says so and asks with the dialog from then on. A finished summary of an
-unchanged session that cannot go on (the tab closed or went on to another session, its program
-ended, its identity did not settle, another handover is continuing there) is saved and named,
-and that tab asks next time; it does not count as a retry. So is one whose in-place start fails
+that finishes meanwhile is held for up to 90 seconds.
+
+**How it lands (`auto_handover/landing.rs`, 2026-12-22).** Until then a turn that began while the
+summary was written made it count as out of date, and after two such tries Switch stopped: a chat
+woken every few minutes by its workers grew from 400K to 794K overnight. Now only the writer's own
+sections are paid for, and they are kept (`compact::Finished`, a `.summary` file in the handover
+folder, kept up to a week). Switching a tab to another session detaches its summary and leaves
+the file for a later return. Each try reads the transcript
+again and adds the rest anew: the prompts, files and tasks, what came in after the summary word for
+word (`compact::newest`; what a person, a report or the agent said is never cut), and before that
+as many recent messages as fit in 15,000 tokens and in one paste; the first of those too long for it
+is shortened, and says so. A tool result is copied, at most 6,000 bytes of it, only while the agent
+has not spoken since it came in, or when the call failed; any other is one line with its size, since
+the agent's next message says what it made of it and the transcript has the rest. In what is copied,
+and in the list of shell commands, a value that looks like a credential is withheld and marked
+(`compact/withheld.rs`: by the name before it, its place in a URL, a cookie, `curl -u` or `.netrc`,
+known key prefixes, a private key's frame). That is a precaution, not a guarantee: a secret without
+such a sign, or one written in a message, is not found.
+
+`transcript::handover::read` is the only reader of a transcript for a handover: the summary's
+evidence, the lists and the newest messages are all made from the entries it hands out in one pass.
+It follows the active branch as the Chat view does (`transcript/active.rs`), so a turn undone by a
+rewind is in no part of a handover. What Switch itself sent (a goal's reminder, the ask for a note)
+is left out. An instruction delivered in a queued attachment is a prompt too. Its place in the
+queue counts even when its text is empty. Claude Code's own records (`isMeta`, a skill's text, a command's output) are named as
+such, shortened, and do not count towards the size that makes a new summary due. A second copy of a
+report is left out only when its text and task match. So a chat
+that went on costs nothing: it is tried again ten seconds later, at the end of its turn, for as long
+as it is past its point. The tab's mark says why it waits, and `handover-starts.log` has a
+`not continued` line with the reason (the same one at most every ten minutes).
+
+A new summary is written when there is none, when more than 60,000 characters came in since the
+last one, or when the conversation is another one now (Claude Code compacted it, the transcript no
+longer begins as the summary read it, or a rewind undid work the summary covers). The agent's note
+goes with it if its turn is gone too. Pauses between them grow: 2, 4, 8, 16, 32 minutes, then an
+hour, so a chat that never lands asks for at most five summaries in its first hour and one an hour
+after that (a summary is several requests for a long chat; its finished parts are kept). The first is written ahead, from 90 % of
+the point on and while the turn runs, and counts among them. At the hard limit the last summary goes
+however much came in, and a turn that runs on is stopped although its note is already there. When
+the writer fails, the last summary goes with all that came in since; without one, and after three
+failures at the hard limit, the same local facts and newest messages go without a summary, under the
+agent's note if there is one. A try that failed before anything was paid for waits as long as one
+that was. A damaged record is left out once another record follows it, and `handover-starts.log` gets a
+`damaged records left out` line. A transcript that cannot be read (its last record is damaged, or one is over 48 MB), or any failure left after that at
+the hard limit, is not tried again: the notice says why, and Switch asks with the dialog. After a restart the
+kept summary, and the note it was made with when the chat is past its point, are read back by the
+polling worker, both only if the transcript still begins as the summary read it (a digest of all of
+that, taken while it was read) and none of it was compacted or undone since; the note only if the user
+wrote nothing after it. The saved answer's position and text must still match on the active
+branch when the handover is assembled. Earlier summary formats lacked this check and the rewind
+check, so the reader accepts only version 3. If either file cannot be read just then, nothing is started until the third
+look.
+
+There is one note per handover: the newest complete one, with later short ones that only say what
+changed under it (`rollover::add_note`); older notes are left out of the messages kept.
+
+An automatic in-place handover also goes on in a minimized window, and after two minutes under a
+dialog or menu left open: nobody has to be there for it. That holds for the Reads of its saved
+file too, with every check of them as before, and for a minimized window also for the request
+for the agent's note. A file of 150 KB takes Claude Code two Reads, and it asks for each (seen with
+2.1.355), so every Read of exactly that file is answered, once each, until the first turn ends. A finished summary whose tab closed or went
+on to another session, whose program ended, whose identity did not settle or where another handover
+is continuing is saved and named, and that tab asks next time. So is one whose in-place start fails
 (the tab's identity recheck, marks that cannot be written). Automatic in-place handovers stay in memory until the slash gate is ready, so those
-retries leave no saved revisions. If the transcript changes during the save itself, Switch keeps
-the revision for recovery but does not send `/clear`. If the gate refuses `/clear` after the
+retries leave no saved revisions. If the transcript changes during the save itself, Switch does
+not send `/clear` and tries again. If the gate refuses `/clear` after the
 save (new output since its check, say), the automatic handover waits for the gate's own retry
 up to the step's deadline, as a manual one does, but checks before every try that the session's
 transcript is still as the saved summary saw it; if not (the model answered a task result, say),
-it stops, naming the saved file, without `/clear`. Every in-place handover hands its own
+it is tried again without `/clear`, and the outdated file goes. So is one that met no rest, or no
+verified session, until the deadline (two minutes later). Both only while the tab still has the
+finished summary: otherwise the file is the only copy, and the handover stops and names it. Every in-place handover hands its own
 `/clear` to the gate with a guard for that one write (a `/clear` the user types has none). The
 gate checks it in the tick of each write that could run the command, typing the line and its
 Enter after the echo: the same job must still be waiting for its `/clear`, and an automatic
@@ -2250,7 +2309,9 @@ at 90 % of the threshold (360K for 400K); the threshold itself (100 %) is where 
 rolls over with or without a marker, as before (otherwise a goal run would stall: the goal stops
 nudging there); and the forced point for a turn that never ends is the lower of 110 % of the
 threshold and the context window minus 40K, never below the threshold (with the 200K default,
-95 % of the window, the band has no room and collapses onto the threshold).
+95 % of the window, the band has no room and collapses onto the threshold). With Claude Code's own
+point the window for that is the model's, as its compaction is off in these tabs. After two
+handovers in half an hour the next one is asked about, so a running turn is not stopped for it.
 
 Where the band has no room (in practice a 200K window: Opus up to 4.6, Sonnet 4.x, Haiku before
 5.5, or a tab with `CLAUDE_CODE_DISABLE_1M_CONTEXT` or a small configured window) the agent mode
@@ -4501,13 +4562,20 @@ never on the window thread), says `"Started as <email>, which no account in Swit
 and offers signing the remembered (or fallback) account back in, copying to the fallback account,
 or **Open as…**. **Open a copy** still falls back to the folder default.
 
-When the chosen login differs from the indexed owner, Switch asks before sharing the conversation.
+When the user picked the account by name (**Open as…**), that is the yes to a copy: it starts at
+once, and a note under the title bar offers Undo for 15 seconds (`copy_undo.rs`). Until the note
+goes the original is neither marked nor moved. Undo closes the copy's tab and moves the copy to the
+Recycle Bin only if the original holds its messages in the same order and covers its saved files.
+Switch compares the contents as well as the IDs before the tab closes and under the delete lock. The saved tab keeps the pick, so it restores as a copy too,
+as long as the account's login and the session's owner stay the same.
+In every other case where the login differs from the indexed owner, Switch asks before sharing the
+conversation.
 Claude Code 2.1.346 can wait until the first message to ask which account to use. Its own
 instructions for continuing on the current sign-in give Switch a prompt-free path in both
 terminal and JSON mode, `--resume <original> --fork-session --session-id <copy>`. The Desktop
 link takes only a session id, so Switch offers the copy in CLI. A live terminal notice can also
 bring up the card when the indexed owner and approved login confirm the mismatch.
-Saved tabs with a different owner ask the same question even if an older version approved the
+Other saved tabs with a different owner ask the same question even if an older version approved the
 resume. A pending fork travels with the tab's saved approval. Closing the tab cancels adoption.
 `account_copy.rs` checks the live tab before verification and again before adoption. For an
 external terminal, the same process must be the only live match for the allocated session id,
@@ -4675,7 +4743,8 @@ notice. `--demo` deletes nothing and says so. The Delete key still toggles **Ses
 cold-cache warning when it applies), capturing the original's canonical path, handle stamp, and
 last conversation message UUID before copying. It deletes the original only while the copy's tab
 is still alive and once the copy's transcript contains both the copy's session ID and the
-original's last conversation message UUID. Under the delete lock, Switch rechecks the original's
+original's last conversation message UUID. Under the delete lock, Switch proves the copy as it does an
+account copy (the whole history and the files of the session's folder), and rechecks the original's
 identity, account-root containment, ambiguity, and Recycle Bin acceptance before moving marks/pins
 or recycling. Until then the original is kept; if the copy's tab ends first, it is kept and a
 notice says why (a copy in an external terminal is waited for while the window runs). The check
@@ -4960,11 +5029,13 @@ itself (`records::own_context`), the session's name (`custom-title`), and the re
 whose own message the same transcript holds. Each queued prompt needs a later prompt of its own with the same
 text, so one that was never sent is compared, also when the same words were sent before. A last prompt must be that of the
 prompt right before or after it. Links
-to these records are followed to the nearest compared one. Seven top-level fields that only say which run
-wrote a record are not compared either (`RUN_FIELDS`: `requestSessionId`, `promptId`, `slug`, `forkedFrom`,
+to these records are followed to the nearest compared one. Seven more top-level fields that only say which run
+wrote a record are not compared either (`PER_COPY_FIELDS`: `requestSessionId`, `promptId`, `slug`, `forkedFrom`,
 `turnAttributionKey`, `entrypoint`, `sessionKind`): in the owner's sessions they are what differs between the same
-message, under the same UUID, in a session and its fork. The same names inside a message count, every other field
-counts, and the check of an account copy still compares all seven. Each transcript's whole-file SHA-256 digest
+message, under the same UUID, in a session and its fork. The same names inside a message count, and so does every
+other field. Undo of an account copy and the check that a copy is whole, before its original is deleted, use the same
+list but compare UUIDs and links as they are. The second also uses the same rule for queued and last prompts, and
+still needs the session's name and the context records in the copy. Each transcript's whole-file SHA-256 digest
 is recorded during the scan.
 
 Three kinds are listed, each under its own heading:
@@ -5321,7 +5392,7 @@ the box or a card's field holds text, or the conversation has a selection (Ctrl+
 and never reaches the CLI that way). An automatically opened drawer closes on observable turn
 progress; a manually opened one stays open, except the one **Answer in terminal** opened (below).
 Chat sends dialog keys only after a click (see Questions and Permission prompts), except for the
-exact one-time Read that Switch authorizes for the first turn of its own in-place handover.
+Reads of the saved file that Switch authorizes, once each, for the first turn of its own in-place handover.
 
 **A call that was cut off.** A call with no result in the transcript reads as pending, and a
 pending call may be a permission question. It is not one while Claude Code sits at its idle

@@ -50,6 +50,46 @@ fn open_as_frames() {
     }
 }
 
+#[test]
+#[ignore = "offscreen account copy note and out-of-usage handover; run by hand"]
+fn account_note_frames() {
+    let dir = PathBuf::from(std::env::var_os("CS_ACCOUNT_SHOTS").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let demo = crate::demo::Transcript::new_showcase(None).unwrap();
+    for (theme, dark) in [("dark", true), ("light", false)] {
+        let now = Instant::now() + Duration::from_secs(1);
+        let (mut st, id) = chat_window(dark, &demo);
+        let at = show(&mut st, id, IDLE, now);
+        let session = st.sessions.iter().find(|s| s.desktop_id.is_none()).unwrap().id.clone();
+        let approval = st.chosen_approval("copy", "work");
+        tab(&mut st, id).account = Some("work".into());
+        tab(&mut st, id).resume_approval = Some(approval);
+        st.offer_copy_undo(at, id, &session, claude_switch_core::App::Cli, None);
+        for w in [1100.0, 700.0] {
+            let frame = settled_at(&mut st, at, Size { w, h: 700.0, scale: 1.0 });
+            frame.write_png(&dir.join(format!("copy-note-{theme}-{w}.png"))).unwrap();
+            assert!(st.hits.iter().any(|(_, t)| *t == crate::state::Target::UndoCopy(id)), "the note was drawn");
+        }
+        st.copy_undos.clear();
+        let t = tab(&mut st, id);
+        (t.account, t.resume_approval) = (Some("main".into()), None);
+        (t.session, t.resume_id) = (Some(session.clone()), Some(session.clone()));
+        let clock = claude_switch_core::usage::now_ms();
+        for (slug, used) in [("main", 100.0), ("work", 30.0)] {
+            let reset = Some((clock / 1000) as i64 + 7200);
+            let limits = vec![claude_switch_core::usage::Limit::legacy("seven_day", used, reset)];
+            let reading =
+                claude_switch_core::usage::Reading { read_at: clock, limits, breakdown: Vec::new(), extra: false };
+            st.usage.set_reading(slug, Some(reading));
+        }
+        st.config.compact.auto = claude_switch_core::compact::AutoHandover::Automatic;
+        st.auto_handover_due(id, &session, 96, true);
+        assert!(matches!(st.dialog, Some(Dialog::Compact(_))));
+        let frame = settled_at(&mut st, at, Size { w: 1100.0, h: 800.0, scale: 1.0 });
+        frame.write_png(&dir.join(format!("out-of-usage-{theme}.png"))).unwrap();
+    }
+}
+
 /// Text a terminal has to draw right: accented, Turkish, CJK, emoji, box drawing, a combining
 /// mark, and the SGR styles Claude Code uses.
 #[cfg(unix)]

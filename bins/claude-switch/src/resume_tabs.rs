@@ -242,6 +242,9 @@ pub struct ResumeApproval {
     pub(crate) login: LiveUuid,
     /// The transcript owner for which the user explicitly accepted a fallback.
     pub(crate) fallback_for: Option<String>,
+    /// The user picked this account by name for this session ("Open as…"). That is the yes to a
+    /// copy of a session of another account; it holds only while the login stays the same one.
+    pub(crate) chosen: bool,
     /// Bound to this tab's destination even after the fork process has started.
     pub(crate) account_copy: Option<Box<crate::account_copy::Requested>>,
 }
@@ -268,6 +271,7 @@ impl ResumeApproval {
             self.session = session.into();
             self.transcript_owner = None;
             self.fallback_for = None;
+            self.chosen = false;
         }
         if self.transcript_owner.is_none()
             && let (Some(owner), LiveUuid::Known(Some(login))) = (owner, &self.login)
@@ -322,6 +326,7 @@ impl SavedApproval {
                 transcript_owner: nullable("transcriptOwner")?,
                 login: LiveUuid::Known(nullable("login")?),
                 fallback_for: nullable("fallbackFor")?,
+                chosen: saved.get("chosen") == Some(&Value::Bool(true)),
                 account_copy: None,
             };
             approval.account_copy =
@@ -337,6 +342,9 @@ impl SavedApproval {
         {
             let mut saved = json!({"login": login, "transcriptOwner": approval.transcript_owner,
                 "fallbackFor": approval.fallback_for, "sourceSession": approval.source});
+            if approval.chosen {
+                saved["chosen"] = true.into();
+            }
             if let Some(request) = &approval.account_copy {
                 saved["accountCopy"] = request.saved();
             }
@@ -1900,8 +1908,14 @@ impl AppState {
             transcript_owner: self.indexed_owner(session).map(str::to_owned),
             login: self.resume_login_uuid(account).unwrap_or(LiveUuid::Unknown),
             fallback_for: None,
+            chosen: false,
             account_copy: None,
         }
+    }
+
+    /// As [`Self::resume_approval`], for an account the user picked by name.
+    pub(crate) fn chosen_approval(&self, session: &str, account: &str) -> ResumeApproval {
+        ResumeApproval { chosen: true, ..self.resume_approval(session, account, None) }
     }
 
     pub(crate) fn resume_login_uuid(&self, slug: &str) -> Result<claude_switch_core::accounts::LiveUuid, Refusal> {
@@ -2504,6 +2518,11 @@ impl AppState {
                     if !previous.is_some_and(|approval| approval.matches(&entry)) {
                         let (approval, changed) = self.restore_binding(&entry);
                         if let Some(mut copy) = crate::actions::AccountCopy::new(&approval, App::Cli, false, None) {
+                            if approval.chosen {
+                                self.restore.waiting = Some(entry);
+                                self.restore.offered_approval = Some(approval);
+                                return self.confirm_restore_tab(now, true);
+                            }
                             copy.restoring = true;
                             let owner = self.session_owner(&entry.id);
                             let warning = self.resume_warning(&session, &entry.account, App::Cli);
@@ -2705,12 +2724,20 @@ impl AppState {
             }
         }
         let expected = if item.approval.is_none() { item.expected_owner.as_deref() } else { None };
-        let approval = match &item.approval {
+        let mut approval = match &item.approval {
             Some(SavedApproval::Approved(a)) if a.source.is_some() => {
                 self.resume_approval(a.transcript(), &item.account, expected).for_copy(&item.id)
             }
             _ => self.resume_approval(&item.id, &item.account, expected),
         };
+        // The picked account still stands for the same login; the session's owner was only not
+        // known when the tab opened.
+        if let Some(SavedApproval::Approved(a)) = &item.approval {
+            approval.chosen = a.chosen
+                && a.source.is_none()
+                && a.login == approval.login
+                && (a.transcript_owner.is_none() || a.transcript_owner == approval.transcript_owner);
+        }
         // Older rows lack an approval. A known owner and a different login need an explicit choice.
         let fallback = expected.is_none()
             && approval.transcript_owner.is_some()
@@ -2757,6 +2784,7 @@ impl AppState {
                 self.prepare_resume_for_owner(&session, &item.account, App::Cli, approval.owner.as_deref())
             })
         };
+        let copied = approval.source.clone().filter(|_| approval.chosen);
         let result = launch.and_then(|launch| self.start_launch(&launch, Some(approval), Some(&item.account), true));
         self.streams.restoring = None;
         let id = match result {
@@ -2791,6 +2819,9 @@ impl AppState {
             && let Some(pane) = self.tabs.get_mut(id).and_then(|tab| tab.pane.as_mut())
         {
             pane.restore_chat_layout(chat);
+        }
+        if let (Some(id), Some(original)) = (id, copied) {
+            self.offer_copy_undo(Instant::now(), id, &original, App::Cli, None);
         }
         if let Some(id) = id {
             if let Some(remember) = item.chosen_folder

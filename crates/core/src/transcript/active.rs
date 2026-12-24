@@ -186,6 +186,11 @@ impl Active {
         self.hidden.contains(&offset)
     }
 
+    /// What [`Self::hides`] as of the last [`Self::finish`].
+    pub(super) fn hidden(&self) -> &BTreeSet<u64> {
+        &self.hidden
+    }
+
     /// Works out the branch again after new records; true when what is hidden changed.
     pub(super) fn finish(&mut self) -> bool {
         if !std::mem::take(&mut self.dirty) {
@@ -240,6 +245,7 @@ impl Active {
             }
             // Up through the parents to the chain, the start or the slice's edge.
             let mut path = vec![uuid.as_str()];
+            let mut visiting = HashSet::from([uuid.as_str()]);
             let verdict = loop {
                 let here = path[path.len() - 1];
                 if let Some(&known) = verdicts.get(here) {
@@ -262,7 +268,7 @@ impl Active {
                     Some(parent) if chain.contains_key(parent) => {
                         break if replaced(chain[parent]) { Verdict::Hide } else { Verdict::Keep };
                     }
-                    Some(parent) if self.nodes.contains_key(parent) && !path.contains(&parent) => path.push(parent),
+                    Some(parent) if self.nodes.contains_key(parent) && visiting.insert(parent) => path.push(parent),
                     Some(_) => break Verdict::Keep,
                     // A first prompt replaced by a rewind to the start of the conversation.
                     None => break if start.is_some_and(replaced) { Verdict::Hide } else { Verdict::Keep },
@@ -320,6 +326,8 @@ pub struct ConversationHistory {
     active: Active,
     turns: Vec<String>,
     records: Vec<(u64, [u8; 32])>,
+    /// The prompts, with their index in `records`.
+    prompts: crate::duplicates::Prompts,
     calls: crate::records::Calls,
     uncertain: bool,
 }
@@ -332,7 +340,10 @@ impl ConversationHistory {
         // recognize partial forks. Enqueues and resume metadata can lack IDs.
         self.calls.add(value);
         match crate::duplicates::fork_digest(value) {
-            Ok(Some(digest)) => self.records.push((offset, digest)),
+            Ok(Some(digest)) => {
+                self.prompts.note(self.records.len(), value);
+                self.records.push((offset, digest));
+            }
             Ok(None) => {}
             Err(()) => self.uncertain = true,
         }
@@ -382,7 +393,9 @@ impl ConversationHistory {
     }
 
     /// Require the retained turns in order and consistent links where the two
-    /// histories share records (including intervening compaction boundaries).
+    /// histories share records (including intervening compaction boundaries). A
+    /// record of a queued or last prompt need not be in the copy when it only
+    /// repeats a retained message of the original: that message is required.
     pub fn covers(&mut self, original: &mut Self) -> bool {
         // A call only its announcement tells of is nowhere else to be compared.
         if self.uncertain
@@ -394,7 +407,12 @@ impl ConversationHistory {
         }
         let covered = {
             let mut copied = self.retained_records();
-            original.retained_records().all(|record| copied.any(|other| other == record))
+            original.active.finish();
+            let retained = |at: usize| !original.active.hides(original.records[at].0);
+            let repeated = original.prompts.repeated(retained);
+            (original.records.iter().enumerate())
+                .filter(|(at, _)| retained(*at) && !repeated.contains(at))
+                .all(|(_, (_, record))| copied.any(|other| other == record))
         };
         covered
             && original.active.nodes.iter().all(|(id, node)| {

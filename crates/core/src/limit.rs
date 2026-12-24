@@ -42,6 +42,31 @@ pub fn is_limit_text(text: &str) -> bool {
     t.contains("limit reached") || t.contains("hit your") || t.contains("usage limit") || t.contains("resets")
 }
 
+/// Whether a limit notice stops the whole account (its session, week or spending), not one model
+/// only ("You've hit your Opus limit").
+pub fn is_account_limit_text(text: &str) -> bool {
+    if !is_limit_text(text) {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    let Some((_, said)) = lower.split_once("hit your ") else { return true };
+    let Some((name, _)) = said.split_once("limit") else { return true };
+    const WHOLE: [&str; 11] = [
+        "5-hour",
+        "session",
+        "daily",
+        "weekly",
+        "monthly",
+        "usage",
+        "spend",
+        "spending",
+        "plan",
+        "org's",
+        "organization's",
+    ];
+    name.split_whitespace().all(|word| WHOLE.contains(&word))
+}
+
 const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
 
 /// Unix seconds of a civil date and time read as UTC (for a local clock's offset).
@@ -394,6 +419,21 @@ mod tests {
             "Prompt is too long",
         ] {
             assert!(!is_limit_text(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_limit_of_one_model_does_not_stop_the_account() {
+        for (text, whole) in [
+            ("Claude AI usage limit reached|1796392800", true),
+            ("You've hit your limit · resets 3pm", true),
+            ("You've hit your weekly limit · resets Dec 8, 9am (local time)", true),
+            ("You've hit your org's monthly usage limit", true),
+            ("You've hit your Opus limit · resets 3pm", false),
+            ("You've hit your weekly Fable limit · resets 3pm", false),
+            ("API Error: 529 Overloaded", false),
+        ] {
+            assert_eq!(is_account_limit_text(text), whole, "{text}");
         }
     }
 

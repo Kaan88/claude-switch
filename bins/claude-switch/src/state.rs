@@ -174,6 +174,8 @@ pub enum Target {
     ArchiveSelected,
     ArchiveHandover(usize),
     UndoHide,
+    /// Undo on the note of an account copy, by its tab.
+    UndoCopy(u64),
     /// The empty list's offer to look for the search inside conversations.
     SearchInConversations,
     /// A field chip under the filter chips; `None` is All.
@@ -382,6 +384,8 @@ pub struct AppState {
     /// A save of the marks under way on the writer thread (`save_marks_soon`).
     pub(crate) marks_job: Option<crate::session_marks::MarksJob>,
     pub undo_hide: Option<crate::session_marks::UndoHide>,
+    pub(crate) copy_undos: Vec<crate::copy_undo::CopyUndo>,
+    pub(crate) copy_removals: Vec<crate::copy_undo::CopyRemoval>,
     pub archive_picks: HashSet<String>,
     pub archive_count: usize,
     /// Where deleted sessions go: the Recycle Bin (in tests, a folder of the test's own).
@@ -661,6 +665,8 @@ impl AppState {
             marks_hold_key: false,
             marks_job: None,
             undo_hide: None,
+            copy_undos: Vec::new(),
+            copy_removals: Vec::new(),
             search_scope: None,
             archive_picks: HashSet::new(),
             archive_count: 0,

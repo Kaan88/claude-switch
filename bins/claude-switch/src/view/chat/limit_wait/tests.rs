@@ -474,3 +474,27 @@ fn a_running_goal_holds_its_reminder_until_the_reset_and_counts_only_a_reminder_
     assert_eq!(writes.len(), 1, "the goal's reminder is the continue");
     assert!(!String::from_utf8_lossy(&writes[0]).contains(limit::TEXT));
 }
+
+/// What the handover asks before it tries anything on the tab's account.
+#[test]
+fn a_tab_stopped_on_its_accounts_limit_is_out_of_usage_until_it_answers_again() {
+    use claude_switch_core::usage::{Limit, Reading, now_ms};
+    let mut f = live();
+    let id = f.tab().id;
+    f.tab().account = Some("main".into());
+    f.app.usage.set_reading("main", None);
+    assert!(!f.app.tab_out_of_usage(id));
+    let resets = (now_ms() / 1000) as i64 + 600;
+    notice(&mut f, 100, format!("Claude AI usage limit reached|{resets}"), None);
+    assert!(f.app.tab_out_of_usage(id));
+    assert!(!account_stopped(f.app.tabs.get(id).unwrap(), resets), "it has reset");
+    prompt(&mut f, 200, "go on");
+    assert!(!f.app.tab_out_of_usage(id), "a turn started since");
+    // A full week read before the tab's last answer: the account still answers (extra usage).
+    let read_at = now_ms();
+    let limits = vec![Limit::legacy("seven_day", 100.0, Some(resets))];
+    f.app.usage.set_reading("main", Some(Reading { read_at, limits, breakdown: Vec::new(), extra: false }));
+    assert!(f.app.tab_out_of_usage(id));
+    f.tab().pane.as_mut().unwrap().model.chat.usage_ms = Some(read_at as i64 + 1);
+    assert!(!f.app.tab_out_of_usage(id));
+}

@@ -340,7 +340,12 @@ mod tests {
     use super::*;
 
     fn week(used: f64, reset: i64) -> Reading {
-        Reading { read_at: 0, limits: vec![Limit::legacy("seven_day", used, Some(reset))], breakdown: vec![] }
+        Reading {
+            read_at: 0,
+            limits: vec![Limit::legacy("seven_day", used, Some(reset))],
+            breakdown: vec![],
+            extra: false,
+        }
     }
 
     #[test]

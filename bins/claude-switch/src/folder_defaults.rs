@@ -116,7 +116,7 @@ impl AppState {
         self.set_folder_open_parts(key, value.map(|(account, app)| (Some(account), app)));
     }
 
-    fn set_folder_open_parts(&mut self, key: &str, value: Option<(Option<&str>, App)>) {
+    pub(crate) fn set_folder_open_parts(&mut self, key: &str, value: Option<(Option<&str>, App)>) {
         if key.is_empty() || self.marks.folder_default_parts(key) == value {
             return;
         }

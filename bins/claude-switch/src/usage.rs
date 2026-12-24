@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use claude_switch_core::Roots;
 use claude_switch_core::usage::{
-    Attempt, Breakdown, CACHE_NAME, Cache, Demand, Error, Limit, Reading, load_cache, now_ms, save_cache,
+    Attempt, Breakdown, CACHE_NAME, Cache, Demand, Error, Limit, Reading, Slot, load_cache, now_ms, save_cache,
 };
 use mdshared_app::job::Job;
 
@@ -19,6 +19,8 @@ type Fetch = fn(&Roots, &Path, &dyn Fn() -> bool) -> Result<Reading, Error>;
 #[derive(Default)]
 pub struct Usage {
     readings: Cache,
+    /// Accounts Claude refused for their session or weekly limit: when (ms), and until when (s).
+    refused: HashMap<String, (u64, i64)>,
     attempts: HashMap<String, Attempt>,
     jobs: HashMap<String, FetchJob>,
     sign_in_pending: HashSet<String>,
@@ -109,6 +111,7 @@ impl Usage {
                         Breakdown { label: "Cowork".into(), percent: None },
                         Breakdown { label: "Other".into(), percent: None },
                     ],
+                    extra: false,
                 };
                 let mut work = Attempt::default();
                 work.finish(Instant::now(), Err(Error::Expired));
@@ -125,6 +128,39 @@ impl Usage {
         self.readings.get(slug)
     }
 
+    /// Claude refused `slug` at `at` (ms) for its session or weekly limit, which resets at `until`
+    /// (seconds). Without a time it is asked again after an hour.
+    pub(crate) fn refused(&mut self, slug: &str, at: u64, until: Option<i64>) {
+        self.refused.insert(slug.into(), (at, until.unwrap_or((at / 1000) as i64 + 3600)));
+    }
+
+    /// When it was learnt (ms) that `slug` has used up its session or week, unless that has reset
+    /// since. The newer of its reading and Claude's own refusal counts. With paid extra usage left
+    /// a full reading tells nothing, and only a refusal counts.
+    pub(crate) fn out_since(&self, slug: &str, now: u64) -> Option<u64> {
+        let open = |until: i64| until > (now / 1000) as i64;
+        let refused = self.refused.get(slug).filter(|(_, until)| open(*until)).map(|(at, _)| *at);
+        let Some(r) = self.readings.get(slug) else { return refused };
+        // Without a reset time only a reading of the last minutes tells.
+        let fresh = now.saturating_sub(r.read_at) <= 300_000;
+        let full = r
+            .limits
+            .iter()
+            .any(|l| matches!(l.slot, Slot::Session | Slot::Week) && l.used >= 100.0 && l.reset.map_or(fresh, open));
+        match refused {
+            Some(at) if r.read_at <= at || full && r.extra => Some(at),
+            _ => (full && !r.extra).then_some(r.read_at),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_reading(&mut self, slug: &str, reading: Option<Reading>) {
+        match reading {
+            Some(reading) => drop(self.readings.insert(slug.into(), reading)),
+            None => drop(self.readings.remove(slug)),
+        }
+    }
+
     pub fn seed_notification_demo(&mut self) {
         let now = now_ms();
         let limit = |key, used, hours: i64| Limit::legacy(key, used, Some((now / 1000) as i64 + hours * 3600));
@@ -137,6 +173,7 @@ impl Usage {
                     limit("seven_day_opus", opus, 72),
                 ],
                 breakdown: vec![],
+                extra: false,
             };
             self.readings.insert(slug.into(), reading);
         }
@@ -476,7 +513,7 @@ mod tests {
             move || {
                 let _ = wake.send(());
             },
-            |_, _| Ok(Reading { read_at: 42, limits: vec![], breakdown: vec![] }),
+            |_, _| Ok(Reading { read_at: 42, limits: vec![], breakdown: vec![], extra: false }),
         )
         .unwrap();
         completed.recv_timeout(Duration::from_secs(5)).unwrap();

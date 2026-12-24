@@ -44,29 +44,11 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
 
 ### Bugs
 
-- **An automatic handover never lands in a chat that keeps being woken** (built in #215, which needs one more round and main
-  taken in; put off by the owner, who no longer uses Claude tabs, until native tabs are satisfactory) (owner, 2026-12-20: "handover failed on this chat
-  overnight. context is at 774k"). To see it: a Claude tab past its handover point whose background jobs report every few
-  minutes. Read in the code (2026-12-22): a turn that starts while the summary is written makes the summary count as out of date.
-  Where jobs can still report, it is dropped without a word and a new one is paid for after 30 s, with pauses growing to
-  16 min, without end (`auto_handover.rs:2965` `auto_retry_changed`, `:1902` `job_retry_delay`). Without such jobs Switch gives
-  up after the third and asks with the dialog (`:2919` `auto_failed`). To do:
-  - Log why a summary was dropped, and say it in the tab.
-  - Let it land: hold back reports of background jobs while the summary is written and deliver them to the continued session, or
-    add what came in since to the finished summary instead of throwing it away.
-  - At the hard limit, hand over with the last finished summary plus the newest turns rather than letting the chat grow.
-  - The summary repeats every rollover note of the last turns (126 KB of 180 KB in the owner's case): keep only the newest
-    (`crates/core/src/rollover.rs:155` `compose`).
-
 - **The scrollbar of the model picker cannot be dragged** (owner, 2026-12-22). It is the toolkit's: its menu draws one and takes no
   press on it. The toolkit branch `menu-scrollbar` is unfinished. The wheel's direction is fixed (#206).
 
 - **OpenCode 2.6.6 fails the compatibility check** (issue #181, since 2026-12-20). Find out whether anything breaks for a user.
   OpenCode tabs are only kept working until they are removed.
-
-- **"Open a copy, then delete the original…" does not check that the copy is complete.** Read in the code: `delete.rs`,
-  `copy_written`, looks only for the copy's id and the original's last message, so an original whose copy lacks earlier messages,
-  or its subagent and tool output files, goes to the Recycle Bin. Fixed on `fix/accounts-just-work` (30e8c383), not merged.
 
 - **The `/subagents` limit is lost when a chat is closed** (native tabs; owner, 2026-12-24). To see it: set `/subagents 10`,
   close the chat and open it again: the limit is 4. Cause: only the command calls `set_subagent_limit` (`native_chat.rs`), and
@@ -77,27 +59,6 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
 
 ### Asked for by the owner
 
-- **Opening a session in another account should just work, without the question about copying the chat** (built on `fix/accounts-just-work`; needs main, a review and a full run) (owner,
-  2026-12-20: "the new prompt about copying the chat still pops up instead of automatically being handled"). Choosing the
-  account is already the yes. Two questions exist; end both:
-  - Switch's own "Open as …? Copy and continue" (`actions/account.rs:83` `offer_noticed_copy`, `:113` `offer_account_copy`,
-    `:130` `account_copy_card`; `actions.rs:1616` `ask_waiting_resume`). Where the user picked the account, start the
-    `--fork-session` copy at once and say so in a small note with Undo.
-  - Claude Code's "This session belongs to another account. Send a message to see your options." (since 2.1.339), in a tab that
-    resumed the original instead of a copy (waiting tabs, restored tabs, the folder's default account, a login changed from a
-    shell). Start such a tab as a copy from the beginning.
-
-  Keep: the copy takes name and pin, and the original goes to the Recycle Bin only once the copy is verified (`account_copy.rs`).
-  Still ask where the account was not the user's choice, since the chat's text then goes to another account without their saying
-  so. The copy starts with a cold cache.
-
-- **Automatic handover when the tab's account is out of usage** (owner, 2026-12-18). To see it: let a tab reach its handover
-  point on an account at its weekly limit. The summary is written only by the tab's own account (`auto_handover.rs:2780`,
-  `crates/core/src/helpers.rs:214` `writer_accounts`), so it fails with "You've hit your weekly limit", the card says "Handover stopped" and the
-  dialog comes up. Instead: when the account is known to be out of usage (the limit reader or the failure's text), skip that
-  try and open the dialog with "Hand over to <another account>" preselected; that account, or the writer chosen in Settings,
-  writes the summary. The dialog's account and consent rules stay.
-
 - **Signing in to another account from a plain shell replaces the main account's login** (owner, 2026-12-20: "changing
   sign in of claude from windows shell breaks main account login"). The first account is `~/.claude` and `~/.claude.json`
   (`crates/core/src/accounts.rs:29` `claude_json`, `crates/core/src/lib.rs:120` `primary_cli_dir`), which `claude` also uses in any shell without
@@ -105,11 +66,6 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
   - (a) give the main account a folder of its own, so shells and Switch never share a login. The clean fix; it needs a careful
     move (login, `.claude.json`, trust, MCP servers, running tabs, the macOS Keychain item, shared sessions and settings).
   - (b) notice that the main login changed outside Switch, say so, and offer "Sign in again as …" or "Keep the new one". Small.
-
-- **Claude tabs' handovers: recent messages word for word, summaries in the background** (owner, 2026-12-20: "yes"). Together
-  with the first bug above. Native tabs have it since #174, and the shared parts are in `crates/core/src/compact`: keep the
-  newest part of the chat, tool results included, as it was (growing with the model's window), and write the summary ahead of
-  time, so that a handover is quick and a retry does not start over.
 
 - **Remove Git worktrees in Housekeeping** (cut from `fix/housekeeping` after two reviews, 2026-12-23). They are listed only.
   Conditions of both reviews: the folder is held and its identity, HEAD, registration, lock, merged and pushed state and any
@@ -128,9 +84,8 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
   read-only review can be enforced. Then all Sol, Astra and Neon jobs (Neon: owner, 2026-12-22). The bridge is switched off for
   native tabs only when nothing needs it; Claude Code and OpenCode have their own entries, which stay.
 
-- **Spending limits well, two items left from the study of 2026-12-20.** Keep one current note on handover
-  (see the automatic handover bug above). Group routine reports in the workers bridge. Failures, questions
-  and blockers still need immediate delivery, including during a handover.
+- **Spending limits well, one item left from the study of 2026-12-20.** Group routine reports in the workers bridge.
+  Failures, questions and blockers still need immediate delivery, including during a handover.
 
 - **Go over Settings as a whole with the owner** (layout A picked by the owner, 2026-12-22; to be built after the OpenCode tabs are gone) (owner, 2026-12-20): "it probably needs reorganization and redesign." Not to be
   started alone. Bring an inventory of every page and setting, and a proposal with pictures. To look at: what applies to Claude
@@ -163,9 +118,6 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
   session; Review handover; plain terminal tabs apart from sessions, with a choice of shell.
 ### Claude Code 2.1.332 to 2.1.353
 
-- **"Claude Code's own point" assumes 95% of 1M** (`auto_handover.rs:48`, text in `dialogs/settings.rs:188`); the default window is
-  becoming 400K (since 2.1.334, compacting near 367K). `alias_key` (`auto_handover.rs:1408`) maps `sonnet` to 4.6 and `haiku` to
-  4.5; both are 5.5 now.
 - **Worth considering** are the `Interrupt` hook (2.1.335), hooks that get the model and the window size (2.1.345)
   and `earlier_results` in `claude -p` output (2.1.353), in case the workers' reader loses answers without it.
 
@@ -256,6 +208,14 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
   separately, tracks review findings per change and offers continuation briefs. Settings suggests workers and
   effort from local readings or a temporary estimate. Nobody checked this with a live bridge, compared savings
   on real jobs or tried it in a running Windows window.
+- **Handovers in busy Claude tabs and account copies** (#222). A summary can finish while reports
+  come in. Switch keeps it, adds the recent messages and queued instructions, and checks that the
+  latest note still applies. This includes spending idea 2, Claude Code's own compaction point and
+  the new model aliases. When an account runs out, Switch offers another account before continuing.
+  Picking an account by name starts a copy with Undo. Recycling an original needs a whole copy of
+  the conversation and its files. Untested in a running Windows window, with live accounts or with
+  an overnight stream of background reports.
+
 - **Housekeeping final checks** (2026-12-24). The worker rechecks build contents, the Git index, former
   worktree markers, handover notes, active sessions and cancellation after the bin check. Linux Trash names
   are claimed without replacement. Tests use temporary projects and a test bin. Nobody tried this revision

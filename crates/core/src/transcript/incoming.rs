@@ -25,6 +25,10 @@ pub(super) fn delivery(kind: LineKind, value: &Value, task: Option<&str>) -> (bo
 /// accompanies a human prompt, Claude Code can wrap it in a system reminder or keep it in
 /// `renderedInHumanTurn`; neither wrapper is part of the notice.
 pub(super) fn task_payload(kind: LineKind, value: &Value) -> Option<&str> {
+    task_payloads(kind, value).next()
+}
+
+pub(super) fn task_payloads(kind: LineKind, value: &Value) -> impl Iterator<Item = &str> {
     let content = match kind {
         LineKind::User | LineKind::System => &value["message"]["content"],
         LineKind::Attachment
@@ -34,15 +38,16 @@ pub(super) fn task_payload(kind: LineKind, value: &Value) -> Option<&str> {
         {
             &value["attachment"]["prompt"]
         }
-        _ => return None,
+        _ => &Value::Null,
     };
     let wrapped = kind == LineKind::Attachment || value["origin"]["kind"] == "task-notification";
     // Without delivery metadata, only the legacy stand-alone notification counts, never a
     // notification quoted in one of several user content blocks.
-    if !wrapped && content.as_array().is_some_and(|bs| bs.len() != 1) {
-        return None;
-    }
-    texts(content).find_map(|text| {
+    let allowed = wrapped || content.as_array().is_none_or(|bs| bs.len() == 1);
+    texts(content).filter_map(move |text| {
+        if !allowed {
+            return None;
+        }
         // Claude Code puts this banner before a notification delivered to an agent; one delivered
         // to the session the same way must still end the agent it names (owner, 2026-12-09).
         let text = text.trim_start();
@@ -57,10 +62,97 @@ pub(super) fn task_payload(kind: LineKind, value: &Value) -> Option<&str> {
     })
 }
 
+/// One notification of background work, for a copy of the messages word for word.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Notified {
+    /// A report, whole, with the task it is of.
+    Report { task: Option<String>, text: String },
+    /// Only says that the report of `sender` came as a message of its own.
+    Pointer { task: Option<String>, sender: String, text: String },
+}
+
+const OPEN: &str = "<task-notification>";
+const CLOSE: &str = "</task-notification>";
+
+/// The notifications a record delivers, each by itself: a pointer in one text block says nothing
+/// of the report in the next. They are taken out of the reminder they may stand in, which is no
+/// part of them; other reminders go.
+pub(crate) fn notified(value: &Value) -> Option<Vec<Notified>> {
+    let kind = match value["type"].as_str()? {
+        "user" => LineKind::User,
+        "system" => LineKind::System,
+        "attachment" => LineKind::Attachment,
+        _ => return None,
+    };
+    task_payload(kind, value)?;
+    let attached = kind == LineKind::Attachment;
+    let content = if attached { &value["attachment"]["prompt"] } else { &value["message"]["content"] };
+    Some(texts(content).flat_map(notified_in).collect())
+}
+
+/// [`notified`], of one text.
+pub(crate) fn notified_in(text: &str) -> Vec<Notified> {
+    let pointer = |payload: &str| {
+        let inner = payload.strip_prefix(OPEN)?.strip_suffix(CLOSE)?;
+        let sender = handback_reference(result(inner)?)?.to_owned();
+        Some(Notified::Pointer { task: field(inner, "task-id").map(str::to_owned), sender, text: payload.to_owned() })
+    };
+    let (mut found, mut around, mut rest) = (Vec::new(), String::new(), text);
+    let mut report = String::new();
+    while let Some(from) = rest.find(OPEN) {
+        around.push_str(&rest[..from]);
+        rest = &rest[from..];
+        if let Some(end) = rest.find(CLOSE).map(|n| n + CLOSE.len())
+            && let Some(one) = pointer(&rest[..end])
+        {
+            found.push(one);
+            rest = &rest[end..];
+            continue;
+        }
+        // A report can quote such a frame itself: it goes to the last one that closes, less the
+        // pointers that follow it.
+        let to = rest.rfind(CLOSE).map_or(rest.len(), |n| n + CLOSE.len());
+        let mut end = to;
+        while let Some(one) =
+            rest[..end].rfind(OPEN).filter(|at| *at > 0).and_then(|at| Some((at, pointer(rest[at..end].trim_end())?)))
+        {
+            end = one.0;
+            found.push(one.1);
+        }
+        report = rest[..end].trim_end().to_owned();
+        rest = &rest[to..];
+        break;
+    }
+    around.push_str(rest);
+    let task = field(&report, "task-id").map(str::to_owned);
+    let around = crate::compact::without_reminders(&around).replace(BANNER, "");
+    let text = [report.as_str(), around.trim()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
+    if !text.is_empty() {
+        found.push(Notified::Report { task, text });
+    }
+    found
+}
+
+/// Compare the actual report inside Claude Code's hand-back envelope.
+pub(super) fn handback_body(text: &str) -> Option<&str> {
+    let body = if text.starts_with("<agent-message ") {
+        text.split_once('>')?.1.strip_suffix("</agent-message>")?
+    } else {
+        text
+    };
+    Some(body.strip_prefix(HAND_BACK)?.split_once('\n')?.1.trim())
+}
+
+/// What a notification reports, without its frame: to find the same report elsewhere.
+pub(crate) fn reported(text: &str) -> &str {
+    let inner =
+        text.split_once(OPEN).map_or(text, |(_, rest)| rest.rsplit_once(CLOSE).map_or(rest, |(inner, _)| inner));
+    result(inner).or_else(|| field(inner, "summary")).unwrap_or(inner).trim()
+}
 pub(super) fn task_notice(payload: &str) -> Option<(NoticeKind, String)> {
     let inner = payload.strip_prefix("<task-notification>")?.rsplit_once("</task-notification>")?.0;
     let result = result(inner);
-    if field(inner, "status") == Some("completed") && result.is_some_and(handback_reference) {
+    if field(inner, "status") == Some("completed") && result.and_then(handback_reference).is_some() {
         // Claude Code also writes this pointer alongside some hand-backs during a turn. The report
         // is a conversation row; this pointer only supplies status, regardless of record order.
         return None;
@@ -167,13 +259,12 @@ fn peer_text(text: Option<&str>) -> Option<&str> {
     (!text.is_empty()).then_some(text)
 }
 
-fn handback_reference(result: &str) -> bool {
-    result.strip_prefix("This agent's report was delivered to you as a message from \"").is_some_and(|rest| {
-        rest.split_once('"')
-            .is_some_and(|(sender, tail)| !sender.is_empty() && tail.starts_with(" (its SubagentHandback call)"))
-    })
+/// The sender a pointer to a hand-back names.
+fn handback_reference(result: &str) -> Option<&str> {
+    let rest = result.strip_prefix("This agent's report was delivered to you as a message from \"")?;
+    let (sender, tail) = rest.split_once('"')?;
+    (!sender.is_empty() && tail.starts_with(" (its SubagentHandback call)")).then_some(sender)
 }
-
 fn queued(value: &Value, mode: &str) -> bool {
     value["attachment"]["type"] == "queued_command" && value["attachment"]["commandMode"] == mode
 }
