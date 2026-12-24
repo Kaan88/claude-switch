@@ -930,7 +930,10 @@ mod tests {
         let rewrite = |_: Handover| {
             // Far from the end: everything the last records say is the same.
             let text = std::fs::read_to_string(&brief.session.file).unwrap();
-            std::fs::write(&brief.session.file, text.replacen("Understood.", "Never mind.", 1)).unwrap();
+            let changed = text.replacen("Merge only", "Never push", 1);
+            assert_ne!(text, changed);
+            assert_eq!(text.len(), changed.len());
+            std::fs::write(&brief.session.file, changed).unwrap();
             Ok("## Goal\n\n> Ship it.".to_owned())
         };
         let found = Found::default();
@@ -1006,14 +1009,14 @@ mod tests {
         let (root, mut brief) = chat("stale-note");
         brief.finished = ready(attempt(&brief, |_| Ok("## Goal\n\n> Old.".into())).0).finished;
         add(&brief, json!({"type":"system","subtype":"compact_boundary"}));
-        let after = stamp(&brief.session.file).unwrap().1;
-        answer(&brief, NOTE);
+        answer(&brief, "The new work.");
         let found = Found::default();
         let done = ready(make(&brief, None, |_| Ok("## Goal\n\n> New.".into()), &found, &|| false));
         assert!(found.note_gone.load(Ordering::Relaxed) && !done.text.contains(NOTE) && done.text.contains("New."));
         assert_eq!(done.finished.unwrap().note, None);
-        brief.note_at = Some(after);
-        assert!(ready(attempt(&brief, |_| Ok("x".into())).0).text.contains(NOTE));
+        brief.note_at = Some(stamp(&brief.session.file).unwrap().1);
+        answer(&brief, NOTE);
+        assert!(ready(attempt(&brief, |_| Ok("x".into())).0).text.contains(rollover::NOTE_HEADING));
         // Undone, with no summary at all.
         let (other, mut brief) = chat("undone-note");
         let at = stamp(&brief.session.file).unwrap().1;

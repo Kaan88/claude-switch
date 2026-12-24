@@ -269,9 +269,9 @@ fn claude_points(st: &AppState) -> (String, String) {
         _ => format!("in this account's {window_label} window"),
     };
     let help = if enabled {
-        format!("Compacts at {opus_point} ({detail}) in tabs without automatic handover.")
+        format!("Compacts at {opus_point} ({detail}) without auto handover.")
     } else {
-        format!("Off in Claude Code; on would compact at {opus_point} ({detail}), other tabs.")
+        format!("Off in Claude Code. If on, compacts at {opus_point} ({detail}).")
     };
     (if enabled { "On" } else { "Off" }.to_owned(), help)
 }
