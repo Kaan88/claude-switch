@@ -333,6 +333,25 @@ fn a_resumed_sessions_long_history_does_not_take_the_hint_away() {
     assert_eq!((facts.own.unsure, facts.large.map(|t| t.input())), (0, Some(LARGE)));
 }
 
+#[test]
+fn a_damaged_file_is_named_until_it_can_be_read_again() {
+    let dir = TempDir::new("ledger-damaged");
+    let (state, usage) = (dir.0.join("state"), dir.0.join("worker-usage.json"));
+    job(&state, "job_a_1", "done", "s1", &dir.0, 200);
+    put(&state.join("job_a_1.jsonl"), &stream("t", 0, &[100]));
+    put(&usage, "{broken");
+    let mut book = Book::new(Some(usage.clone()));
+    let mut damaged = || book.refresh(&read(&state), &key(&state, "job_a_1"), FOREVER).0.unwrap().damaged;
+    assert_eq!(damaged(), ["worker-usage.json"]);
+    put(&dir.0.join("worker-reviews.json"), r#"{"version":9,"passes":[]}"#);
+    assert_eq!(damaged(), ["worker-usage.json", "worker-reviews.json"]);
+    assert_eq!(std::fs::read_to_string(&usage).unwrap(), "{broken");
+    std::fs::remove_file(&usage).unwrap();
+    std::fs::remove_file(dir.0.join("worker-reviews.json")).unwrap();
+    assert!(damaged().is_empty());
+    assert!(damaged().is_empty(), "written anew");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn two_state_folders_that_differ_only_in_case_keep_their_own_jobs() {

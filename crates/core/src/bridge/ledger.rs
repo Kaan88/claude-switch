@@ -255,6 +255,8 @@ pub struct Facts {
     pub live: bool,
     /// The change it made or reviewed, and what the reviews of it found.
     pub change: Change,
+    /// Switch's own files that cannot be read: they are not written over, so nothing is saved.
+    pub damaged: Vec<&'static str>,
 }
 
 /// Reads and keeps what jobs used. Held by one thread at a time.
@@ -263,6 +265,8 @@ pub struct Book {
     /// Where the records are kept; `None` keeps them in memory (the demo).
     path: Option<PathBuf>,
     stamp: Option<(u64, SystemTime)>,
+    /// The file is there and cannot be read.
+    damaged: bool,
     records: Records,
     /// Records not saved yet.
     dirty: BTreeSet<Key>,
@@ -334,9 +338,12 @@ impl Book {
         let Some(path) = &self.path else { return };
         let stamp = std::fs::metadata(path).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
         if stamp.is_none() || stamp == self.stamp {
+            self.damaged = false;
             return;
         }
-        if let Ok(disk) = load(path) {
+        let disk = load(path);
+        self.damaged = disk.is_err();
+        if let Ok(disk) = disk {
             self.take_in(disk);
             self.stamp = stamp;
         }
@@ -495,6 +502,7 @@ impl Book {
         let change = self.reviews.change_id(key);
         let builder = self.records.iter().find(|((_, id), _)| reviews::change_of(id) == change);
         let builder = builder.and_then(|(_, r)| r.session.as_deref());
+        let damaged = [(self.damaged, "worker-usage.json"), (self.reviews.damaged(), "worker-reviews.json")];
         Some(Facts {
             key: key.clone(),
             job: job.clone(),
@@ -506,6 +514,7 @@ impl Book {
             reading,
             live,
             change: self.reviews.change(&change, builder),
+            damaged: damaged.into_iter().filter_map(|(is, name)| is.then_some(name)).collect(),
         })
     }
 

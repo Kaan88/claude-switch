@@ -225,6 +225,12 @@ pub(super) fn gaps(facts: &Facts) -> Vec<String> {
             None => "Branch: not known. The folder is gone, is not in Git, or its history does not reach back.".into(),
         }),
     }
+    if !facts.damaged.is_empty() {
+        let names = facts.damaged.join(" and ");
+        out.push(format!(
+            "{names} cannot be read. Switch does not write over a damaged file, so nothing new is saved until you move it out of Switch's settings folder."
+        ));
+    }
     out
 }
 
@@ -335,6 +341,7 @@ mod tests {
             reading: false,
             live: false,
             change: Default::default(),
+            damaged: Vec::new(),
         }
     }
 
@@ -367,6 +374,8 @@ mod tests {
         for part in ["2 requests", "was stopped", "no count for 2 of 5 jobs", "1 other job still running"] {
             assert!(said.contains(part), "{part}: {said}");
         }
+        f.damaged = vec!["worker-usage.json"];
+        assert!(gaps(&f).join(" ").contains("worker-usage.json cannot be read"), "{:?}", gaps(&f));
         f.reading = true;
         assert!(gaps(&f)[0].starts_with("Still counting"));
     }
