@@ -962,8 +962,7 @@ impl NativeAgent {
         let identity = endpoint.window_identity();
         let saved = &mut self.unlisted_windows;
         for m in &mut list {
-            if let Some(i) = saved.iter().position(|w| w.endpoint_identity == identity && w.model == m.id) {
-                let old = saved.remove(i);
+            if let Some(old) = saved.iter().find(|w| w.endpoint_identity == identity && w.model == m.id) {
                 m.context_window.get_or_insert(old.window);
             }
         }
@@ -979,6 +978,11 @@ impl NativeAgent {
             }
         }
         endpoint.models = list;
+        // Different accounts at the same destination need not see the same inventory.
+        let inventories: Vec<_> = self.endpoints.iter().filter(|e| e.window_identity() == identity).collect();
+        saved.retain(|w| {
+            w.endpoint_identity != identity || inventories.iter().any(|e| !e.models.iter().any(|m| m.id == w.model))
+        });
     }
 
     /// Learned lower context limit for `model` on `endpoint` (by stable destination identity).
@@ -1273,6 +1277,28 @@ pub fn valid_env(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shared_window_survives_until_both_lists_include_the_model() {
+        let model = Model { id: "shared".into(), context_window: Some(240_000), ..Default::default() };
+        let first = Endpoint {
+            name: "one".into(),
+            base_url: "https://gateway.example/v1".into(),
+            models: vec![model.clone()],
+            ..Default::default()
+        };
+        let second = Endpoint { name: "two".into(), ..first.clone() };
+        let mut cfg = NativeAgent { endpoints: vec![first, second], ..Default::default() };
+        cfg.replace_models(0, vec![]);
+        cfg.replace_models(1, vec![]);
+        let missing = Model { context_window: None, ..model };
+        cfg.replace_models(0, vec![missing.clone()]);
+        assert_eq!(cfg.endpoints[0].window_of("shared"), Some(240_000));
+        assert_eq!(cfg.unlisted_windows.len(), 1);
+        cfg.replace_models(1, vec![missing]);
+        assert_eq!(cfg.endpoints[1].window_of("shared"), Some(240_000));
+        assert!(cfg.unlisted_windows.is_empty());
+    }
 
     #[test]
     fn a_model_with_an_effort_in_its_id_has_its_models_window() {

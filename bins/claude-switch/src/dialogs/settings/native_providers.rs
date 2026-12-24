@@ -295,7 +295,7 @@ pub(super) fn add(st: &mut AppState) {
         provider: Some(Provider { id: preset.id.clone(), values, ..Provider::default() }),
         ..Endpoint::default()
     };
-    use_typed(&mut endpoint, &st.native_page.new.deployments);
+    endpoint.models = named_models(&mut endpoint, &st.native_page.new.deployments);
     if !st.source.is_demo() {
         // Reserve a fresh credential identity before writing either the key or the endpoint.
         endpoint.provider.as_mut().unwrap().key_name = Some(claude_switch_agent::chatgpt::new_host_id());
@@ -371,8 +371,8 @@ pub(super) fn change(st: &mut AppState, i: usize, part: u32, value: &Option<Valu
         (USE_TYPED, None) => {
             let ep_name = e.name.clone();
             if let Some(text) = st.native_page.typed_models.remove(&ep_name) {
-                let e = &mut st.config.native_agent.endpoints[i];
-                use_typed(e, &text);
+                let list = named_models(e, &text);
+                st.config.native_agent.replace_models(i, list);
                 st.bump_native_endpoint_generation(&ep_name);
                 save(st);
             }
@@ -474,8 +474,8 @@ pub(super) fn read_again(e: &Endpoint, listed: Vec<Listed>) -> Vec<NativeModel> 
 
 /// Takes the models the user named: these come first, and the ones named before and no longer
 /// are gone.
-fn use_typed(e: &mut Endpoint, text: &str) {
-    let Some(p) = &mut e.provider else { return };
+fn named_models(e: &mut Endpoint, text: &str) -> Vec<NativeModel> {
+    let Some(p) = &mut e.provider else { return e.models.clone() };
     let mut named: Vec<String> = Vec::new();
     for m in text.split(',').map(str::trim).filter(|m| !m.is_empty() && m.len() <= 256) {
         if named.len() < MODELS && !named.iter().any(|n| n == m) {
@@ -493,7 +493,7 @@ fn use_typed(e: &mut Endpoint, text: &str) {
             default_effort: m.default_effort.clone(),
         })
         .collect();
-    e.models = merged(e, rest);
+    merged(e, rest)
 }
 
 /// Picks `name` in the list, for the page's pictures.
@@ -705,6 +705,22 @@ mod tests {
         let e = &st.config.native_agent.endpoints[0];
         assert_eq!(e.base_url, "https://other.example");
         assert_eq!(address_of(e.provider.as_ref().unwrap()).unwrap(), e.base_url);
+    }
+
+    #[test]
+    fn removing_and_readding_a_named_deployment_keeps_its_window() {
+        let mut st = demo();
+        text(&mut st, PICK, "Azure AI Foundry");
+        text(&mut st, NEW_FIELD, "https://r.services.ai.azure.com");
+        text(&mut st, NEW_DEPLOYMENTS, "production-chat");
+        apply(&mut st, ADD, None);
+        st.config.native_agent.endpoints[0].models[0].context_window = Some(98_000);
+        for names in ["other", "production-chat"] {
+            text(&mut st, id(0, TYPED), names);
+            apply(&mut st, id(0, USE_TYPED), None);
+            assert_eq!(st.config.native_agent.endpoints[0].models[0].id, names);
+        }
+        assert_eq!(st.config.native_agent.endpoints[0].window_of("production-chat"), Some(98_000));
     }
 
     #[test]

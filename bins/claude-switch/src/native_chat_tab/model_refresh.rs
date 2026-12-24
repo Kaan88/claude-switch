@@ -159,13 +159,13 @@ impl State {
 }
 
 /// Whether `endpoint` can be queried for its model list automatically.
-fn refreshable(endpoint: &Endpoint) -> bool {
+pub(crate) fn refreshable(endpoint: &Endpoint) -> bool {
     if endpoint.base_url.trim().is_empty() {
         return false;
     }
     // Never send an env-var API key automatically to an origin the user just changed until they
     // read models or test it by hand at that origin.
-    if endpoint.key_env.is_some() && endpoint.env_origin_unverified {
+    if endpoint.env_origin_unverified {
         return false;
     }
     if let Some(p) = &endpoint.provider

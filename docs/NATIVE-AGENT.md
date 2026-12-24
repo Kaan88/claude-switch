@@ -104,10 +104,12 @@ goes before you type it. Some entries carry headers oi-kit's makers agreed with 
   most), else oi-kit's. **Models by name** adds any other, and they stay when the list is read again.
   **Read models** refreshes discovered context windows, including the windows of Azure and Databricks
   deployment aliases and exact OpenRouter variants. Switch checks models added by name first and
-  keeps a previously read window if it gets only a fallback. A window you type takes precedence. Clear it to read the
-  endpoint in the background. Settings shows the last known size. Chats and their subagents keep it
-  across restarts, failed reads and incomplete lists until the endpoint supplies a new size, even
-  a smaller one. A different address or model has its own size. A model with no known window still
+  keeps a previously read window if it gets only a fallback. A window you type takes precedence. Clear it to use the
+  larger of the typed size and the catalogue size while Switch checks the endpoint in the background.
+  A live size wins, even if smaller. A catalogue fallback keeps the saved model list. After changing
+  the address for a key from a variable, use **Read models** or **Test** to verify it before automatic
+  checks can resume. Settings shows the size in use. Chats and their subagents keep known sizes across
+  restarts and edits to **Models by name**. Accounts sharing an address can list different models. A different address or model has its own size. A model with no known window still
   shows a warning. Older saved limits with no source recorded are treated as manual limits.
 - **Ollama** runs a model with a window of its own choosing, often a small one. Type a context window
   for the model, and Switch asks Ollama for that.
