@@ -415,7 +415,6 @@ impl AppState {
         }
         let window_allows_writes = self.chat_window_allows_writes(minimized);
         let only_minimized = minimized && self.chat_window_allows_writes(false);
-        self.release_automatic(now, window_allows_writes, only_minimized);
         let shown_reader = !minimized && self.session_visible(cx.size().0);
         if self.progress_chat_tabs_with_reader(now, window_allows_writes, only_minimized, shown_reader, !minimized) {
             cx.request_redraw_all();
@@ -501,15 +500,14 @@ impl AppState {
         shown_reader: bool,
         mark_reads: bool,
     ) -> bool {
+        self.release_automatic(now, window_allows_writes, only_minimized);
         let active = self.tabs.active;
         let menus_off = !self.config.chat.answer_menus;
         let mut redraw = false;
         let mut followed = false;
         for tab in &mut self.tabs.list {
             let shown = Some(tab.id) == active;
-            let window_allows_writes = window_allows_writes
-                || tab.in_place.as_ref().is_some_and(|job| job.seen.unattended)
-                || only_minimized && matches!(tab.auto.note, Some(crate::auto_handover::Note::Sending { .. }));
+
             if let Some(pane) = &mut tab.pane
                 && let Some((_, until)) = pane.chat.layout_notice.as_mut()
             {
@@ -656,7 +654,8 @@ impl AppState {
             // The decision once per tick: the steps reuse it while nothing changed what it reads
             // (a reaction that changed the reason, or a recall into the box, decides afresh).
             let decided = (!reacted && !recalled).then_some(decision);
-            let advanced = Self::advance_submission_in_tab(tab, now, may_write, window_allows_writes, decided);
+            let advanced =
+                Self::advance_submission_in_tab(tab, now, may_write, window_allows_writes, only_minimized, decided);
             // A panel command was entered (or given up): the drawer it opened gets the keyboard.
             let advanced = advanced
                 | tab.pane.as_mut().is_some_and(|pane| {

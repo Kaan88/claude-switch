@@ -550,6 +550,7 @@ pub(crate) const SCANNING: &str = "Switch is still checking the transcript for b
 enum Background {
     Unchecked,
     Scanning,
+    Incomplete,
     Clear,
     Open(BackgroundWork),
     Unreadable,
@@ -563,6 +564,7 @@ impl Background {
     fn why(self) -> Option<&'static str> {
         match self {
             Self::Scanning => Some(SCANNING),
+            Self::Incomplete => Some("The transcript ends in an incomplete message"),
             Self::Open(BackgroundWork::Agent) => Some("a background subagent is still running"),
             Self::Open(BackgroundWork::Shell) => Some("a background shell is still running"),
             Self::Open(BackgroundWork::Mcp) => Some("an MCP background task is still running"),
@@ -596,6 +598,7 @@ impl MonitorSource {
 #[derive(Default)]
 pub(crate) struct Cursor {
     watch: Option<BackgroundWatch>,
+    partial: Option<(Stamp, Instant)>,
     lefts: VecDeque<Left>,
     /// The open work of the left transcripts read so far.
     carry: BackgroundCarry,
@@ -770,8 +773,22 @@ fn scan_locked(cursor: &mut Cursor, file: &std::path::Path, floor: u64, yield_no
             return Background::Unreadable;
         };
         cursor.watch = Some(watch);
+        cursor.partial = None;
     }
     let polled = cursor.watch.as_mut().unwrap().poll(yield_now);
+    if matches!(polled, Ok(BackgroundProgress::Partial)) {
+        let Some(mark) = stamp(file) else { return Background::Unreadable };
+        match cursor.partial {
+            Some((was, since)) if was == mark => {
+                if since.elapsed() >= PARTIAL_GRACE {
+                    return Background::Incomplete;
+                }
+            }
+            _ => cursor.partial = Some((mark, Instant::now())),
+        }
+    } else {
+        cursor.partial = None;
+    }
     match polled {
         Err(_) => Background::Unreadable,
         // The current transcript's last record is still being written: checked again next scan.
@@ -826,7 +843,10 @@ enum BackgroundGate {
 fn regrow_level(base: u64, window: u64, at: u64) -> u64 {
     let cap = at.max(at + window.saturating_sub(at) / 2);
     // Already past that level when it was cancelled: still only once it grew.
-    base.saturating_add(rollover::REGROW).min(cap.max(base.saturating_add(rollover::REGROW / 5)))
+    let target = base.saturating_add(rollover::REGROW).min(cap.max(base.saturating_add(rollover::REGROW / 5)));
+    // If the window is nearly full, require half the remaining room. There
+    // must still be growth, even when Claude reported more than its window.
+    if base < window { target.min(base + (window - base).div_ceil(2)) } else { target }
 }
 
 impl TabAuto {
@@ -876,7 +896,7 @@ impl TabAuto {
             (_, note) => note,
         };
         self.note = Some(Note::received(self.note.as_ref(), sample, note, now));
-        self.note_turn = sample.turn;
+        self.note_turn = sample.answer_at;
     }
 
     fn has_note(&self, session: &str) -> bool {
@@ -1147,6 +1167,7 @@ struct Sample {
     attachment_epoch: u64,
     /// Agent mode only: the ended turn's final text, and where the latest turn started.
     answer: Option<String>,
+    answer_at: Option<u64>,
     turn: Option<u64>,
     /// Agent mode only: where the latest user prompt is recorded.
     prompt: Option<u64>,
@@ -1649,6 +1670,13 @@ fn leave_hints(
         forget(dir, session);
         auto.hints_of = Some(session.to_owned());
     }
+    if !auto.chain.may_continue(session, Instant::now()) {
+        forget(dir, session);
+        auto.hook_ask = None;
+        auto.forced = None;
+        auto.told = None;
+        return None;
+    }
     let stage = if sample.context >= band.at {
         2
     } else if sample.context >= band.open && auto.chain.grown(session, sample.context) {
@@ -1788,6 +1816,7 @@ struct Answered {
     model: Option<String>,
     ended: bool,
     answer: Option<String>,
+    answer_at: Option<u64>,
     turn: Option<u64>,
     /// Where the latest user prompt is recorded.
     prompt: Option<u64>,
@@ -1825,7 +1854,9 @@ fn answered(
     let ended = chat.pending.is_none() && chat.turn_closed() && !sent_back;
     let answer = answer.filter(|_| !sent_back);
     let hook_answered = answer.as_ref().zip(fed_back).is_some_and(|((at, _), fed)| *at > fed);
-    let answer = answer.filter(|(at, _)| *at >= floor).map(|(_, text)| text);
+    let answer = answer.filter(|(at, _)| *at >= floor);
+    let answer_at = answer.as_ref().map(|(at, _)| *at);
+    let answer = answer.map(|(_, text)| text);
     let turn = chat.prompt.max(chat.delivery);
     let prompt = chat.message_prompt;
     Some(Answered {
@@ -1833,6 +1864,7 @@ fn answered(
         model: chat.model,
         ended,
         answer,
+        answer_at,
         turn,
         prompt,
         hook_answered,
@@ -2146,22 +2178,32 @@ impl AppState {
                         // Here, off the window's thread, so the handover dialog's look at the
                         // session's agent reads only what was added since (review M4).
                         let _ = claude_switch_core::sessions::agent_setting(&file);
-                        let Answered { context, model, ended, answer, turn, prompt, hook_answered, sent_back } =
-                            if prefs.trigger == rollover::Mode::Agent {
-                                read_answer(&file, floor)?
-                            } else {
-                                let (context, model, ended) = read(&file)?;
-                                Answered {
-                                    context,
-                                    model,
-                                    ended,
-                                    answer: None,
-                                    turn: None,
-                                    prompt: None,
-                                    hook_answered: false,
-                                    sent_back: false,
-                                }
-                            };
+                        let Answered {
+                            context,
+                            model,
+                            ended,
+                            answer,
+                            answer_at,
+                            turn,
+                            prompt,
+                            hook_answered,
+                            sent_back,
+                        } = if prefs.trigger == rollover::Mode::Agent {
+                            read_answer(&file, floor)?
+                        } else {
+                            let (context, model, ended) = read(&file)?;
+                            Answered {
+                                context,
+                                model,
+                                ended,
+                                answer: None,
+                                answer_at: None,
+                                turn: None,
+                                prompt: None,
+                                hook_answered: false,
+                                sent_back: false,
+                            }
+                        };
                         let mut sample = Sample {
                             tab,
                             session,
@@ -2173,6 +2215,7 @@ impl AppState {
                             note_received,
                             attachment_epoch,
                             answer,
+                            answer_at,
                             turn,
                             prompt,
                             hook_answered,
@@ -2201,7 +2244,9 @@ impl AppState {
                                 cancel.cancelled() || Instant::now() >= until
                             });
                         }
-                        (stamp(&file) == Some(sampled)).then_some((file, sample, limits))
+                        // Keep the expensive recall even if the tail changed. Only the
+                        // summary is reusable, subject to full validation at delivery.
+                        (sample.summary.is_some() || stamp(&file) == Some(sampled)).then_some((file, sample, limits))
                     })
                     .collect();
                 let idle = idle_target.filter(|_| !cancel.cancelled()).and_then(|(tab, session, file, old)| {
@@ -2478,8 +2523,14 @@ impl AppState {
                 || tab.resume_id.as_deref() != Some(sample.session.as_str())
                 || tab.auto.attachment_epoch != sample.attachment_epoch
                 || tab.pane.as_ref().and_then(|p| p.verified_transcript()) != Some(file.as_path())
-                || stamp(&file) != Some(sample.stamp)
             {
+                continue;
+            }
+            if stamp(&file) != Some(sample.stamp) {
+                if let Some(Ok(Some(kept))) = sample.summary.take() {
+                    tab.auto.recall_finished(&sample.session, Ok(Some(kept)), false);
+                }
+                tab.auto.stamp_again();
                 continue;
             }
             let global_continue = self.config.compact.continue_in();
@@ -2561,7 +2612,11 @@ impl AppState {
                 }
             }
             changed |= asked;
-            if lands && due.is_none() && tab.auto.chain.grown(&sample.session, sample.context) {
+            if lands
+                && due.is_none()
+                && tab.auto.chain.may_continue(&sample.session, now)
+                && tab.auto.chain.grown(&sample.session, sample.context)
+            {
                 near.push((sample.tab, sample.session.clone()));
             }
             if let Some(percent) = due {
@@ -3022,7 +3077,12 @@ impl AppState {
     pub(crate) fn auto_rearm_after_cancel(&mut self, tab: u64, session: &str) {
         self.auto_ask_again(tab, session);
         if let Some(t) = self.tabs.get_mut(tab) {
-            t.auto.regrow = Some((session.to_owned(), None));
+            let context = t
+                .pane
+                .as_ref()
+                .filter(|_| t.resume_id.as_deref() == Some(session))
+                .and_then(|p| p.chat_info().effective_context());
+            t.auto.regrow = Some((session.to_owned(), context));
         }
     }
 
@@ -3141,7 +3201,8 @@ impl AppState {
             self.auto_kept(tab, &session.id, why, &text);
             return None;
         }
-        let result = self.open_auto_handover((tab, in_place), &session, (&from, &account), &text, sampled.1, sampled);
+        let result =
+            self.open_auto_handover((tab, in_place, asked), &session, (&from, &account), &text, sampled.1, sampled);
         match result {
             Ok(true) => {}
             Ok(false) => {
@@ -3338,7 +3399,7 @@ impl AppState {
 
     fn open_auto_handover(
         &mut self,
-        (source_tab, in_place): (u64, bool),
+        (source_tab, in_place, asked): (u64, bool, bool),
         session: &Session,
         (from, account): (&str, &str),
         text: &str,
@@ -3352,6 +3413,14 @@ impl AppState {
         // In place by default: the same tab and process continue (`handover_in_place`).
         if in_place {
             self.auto_in_place_or_keep(source_tab, session, (from.to_owned(), name), text, (basis, sampled));
+            if let Some(job) = self
+                .tabs
+                .get_mut(source_tab)
+                .and_then(|t| t.in_place.as_mut())
+                .filter(|job| job.from_session == session.id)
+            {
+                job.seen.user_requested = asked;
+            }
             return Ok(true);
         }
         let saved = compact::save_unopened(&roots, &session.id, text)
@@ -3784,6 +3853,7 @@ mod tests {
             note_received: false,
             attachment_epoch: 0,
             answer: None,
+            answer_at: None,
             turn: None,
             prompt: None,
             hook_answered: false,
@@ -3831,7 +3901,13 @@ mod tests {
             ..Default::default()
         };
         let now = Instant::now();
-        let noted = Sample { turn: Some(100), prompt: Some(100), answer: Some("Note".into()), ..sample(190_000, true) };
+        let noted = Sample {
+            turn: Some(100),
+            answer_at: Some(101),
+            prompt: Some(100),
+            answer: Some("Note".into()),
+            ..sample(190_000, true)
+        };
         tab.auto.receive_note(&noted, Some("Note".into()), now);
         for (prompt, dropped) in [(Some(100), false), (None, false), (Some(150), true)] {
             let later = Sample { turn: Some(200), prompt, answer: Some("Done.".into()), ..sample(190_000, true) };
@@ -3880,7 +3956,13 @@ mod tests {
         prefs.consents.insert("test".into());
         // The agent's note, from the turn at 100; then the user typed a message at 150.
         let tab = st.tabs.get_mut(id).unwrap();
-        let noted = Sample { session: session.clone(), turn: Some(100), prompt: Some(100), ..sample(95_000, true) };
+        let noted = Sample {
+            session: session.clone(),
+            turn: Some(100),
+            answer_at: Some(101),
+            prompt: Some(100),
+            ..sample(95_000, true)
+        };
         tab.auto.receive_note(&noted, Some("First note".into()), Instant::now());
         let auto = &tab.auto;
         let later = Sample {
@@ -4266,7 +4348,10 @@ mod tests {
         hint(tab, &at(U, 380_000, false), Decision::Wait, true);
         assert!(!waiting(&dir, U, Hint::Line), "not grown yet");
         hint(tab, &at(U, 390_000, false), Decision::Wait, true);
-        assert!(waiting(&dir, U, Hint::Line));
+        // The third rapid session needs the user's decision before spending
+        // any more work on a note or sending a Stop-hook instruction.
+        hint(tab, &at(U, 450_000, false), Decision::Wait, true);
+        assert!(!waiting(&dir, U, Hint::Line) && !waiting(&dir, U, Hint::Ask) && !waiting(&dir, U, Hint::Force));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

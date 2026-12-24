@@ -2174,6 +2174,9 @@ fn the_handovers_reads_of_its_file_are_allowed_until_its_turn_ends_and_any_other
     // The saved file, spelled with forward slashes: allowed by its id.
     fake.push(&read_ask("r1", &saved.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/")));
     drain(&mut app);
+    assert!(!app.handover_reads_tick_in(Instant::now(), false, true));
+    assert!(tab(&mut app).stream.as_ref().unwrap().session.ask("r1").is_some());
+    assert!(app.handover_reads_tick_in(Instant::now(), true, false));
     let answered: Vec<_> = fake
         .take_sent()
         .into_iter()
@@ -2186,6 +2189,7 @@ fn the_handovers_reads_of_its_file_are_allowed_until_its_turn_ends_and_any_other
     // A long file takes several.
     fake.push(&read_ask("r2", &saved.to_string_lossy()));
     drain(&mut app);
+    assert!(app.handover_reads_tick_in(Instant::now(), true, false));
     assert!(fake.take_sent().iter().any(|o| matches!(o, Outgoing::Answer { request_id, .. } if request_id == "r2")));
     // After the first turn a Read of it is the user's to answer.
     fake.push(r#"{"type":"result","subtype":"success","is_error":false,"result":"ok"}"#);

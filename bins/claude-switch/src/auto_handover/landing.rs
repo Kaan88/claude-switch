@@ -230,14 +230,21 @@ fn whole(file: &std::path::Path, len: u64) -> bool {
         })
 }
 
+fn incomplete(brief: &Brief) -> Failure {
+    Failure { why: "The transcript ends in an incomplete message.".into(), ask: brief.failed + 1 >= FAILURES }
+}
+
 /// The transcript with what is new since `since`; `None` while it is being written.
 fn read(brief: &Brief, since: u64, cancelled: &dyn Fn() -> bool) -> Result<Option<(Handover, Stamp)>, Failure> {
     let file = &brief.session.file;
     let sampled = stamp(file).ok_or_else(|| "The transcript could not be read.".to_owned())?;
     let data = Handover::read_since(brief.session.clone(), brief.name.clone(), since, cancelled)
-        .map_err(unreadable)?
+        .map_err(|e| if e.kind() == std::io::ErrorKind::UnexpectedEof { incomplete(brief) } else { unreadable(e) })?
         .with_goal(brief.goal.as_deref());
-    let settled = data.basis() == sampled.1 && whole(file, sampled.1) && stamp(file) == Some(sampled);
+    if !whole(file, data.basis()) {
+        return Err(incomplete(brief));
+    }
+    let settled = data.basis() == sampled.1 && covers(file, sampled);
     Ok(settled.then_some((data, sampled)))
 }
 
@@ -245,7 +252,7 @@ fn read(brief: &Brief, since: u64, cancelled: &dyn Fn() -> bool) -> Result<Optio
 /// is another one now, or no longer part of the conversation.
 fn note<'a>(brief: &'a Brief, data: &Handover, before: u64, found: &Found) -> Option<&'a str> {
     let note = brief.note.as_deref()?;
-    if brief.note_at.is_some_and(|at| at < before || data.gone(at)) {
+    if brief.note_at.is_none_or(|at| at < before || !data.current_note(at, note)) {
         found.note_gone.store(true, Ordering::Relaxed);
     }
     (!found.note_gone.load(Ordering::Relaxed)).then_some(note)
@@ -275,7 +282,7 @@ fn land(
         return Ok(Land::Not(OUTGROWN));
     }
     let text = rollover::compose(note, &data.with_newest(newest).append_context(finished.body.clone()));
-    if stamp(&brief.session.file) != Some(sampled) {
+    if !covers(&brief.session.file, sampled) {
         return Ok(Land::Moved);
     }
     Ok(Land::Ready(Done { text, stamp: sampled, finished: Some(finished.clone()), fell_back: None }))
@@ -292,12 +299,13 @@ fn summarize(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<Finished>, Failure> {
     let data = Handover::read_since(brief.session.clone(), brief.name.clone(), 0, cancelled)
-        .map_err(unreadable)?
+        .map_err(|e| if e.kind() == std::io::ErrorKind::UnexpectedEof { incomplete(brief) } else { unreadable(e) })?
         .with_goal(brief.goal.as_deref());
     if !whole(&brief.session.file, data.basis()) {
         return Ok(None);
     }
-    let finished = Finished::of(&data, note(brief, &data, 0, found).map(str::to_owned));
+    let mut finished = Finished::of(&data, note(brief, &data, 0, found).map(str::to_owned));
+    finished.note_at = finished.note.as_ref().and(brief.note_at);
     found.paid.store(true, Ordering::Relaxed);
     let finished = finished.with_body(write(data)?);
     if let Some(roots) = roots {
@@ -345,7 +353,7 @@ fn make_once(
     let without = brief.hard && kept.is_none();
     let failure = if brief.may_pay {
         match summarize(brief, roots, write, found, cancelled) {
-            Ok(None) => return Ok(End::Moved(kept)),
+            Ok(None) => return Err(incomplete(brief)),
             Ok(Some(finished)) => {
                 return Ok(match land(brief, &finished, true, found, cancelled) {
                     Ok(Land::Ready(done)) => End::Ready(Box::new(done)),
@@ -394,7 +402,11 @@ pub(super) fn kept(
     let Some(finished) = Finished::load(roots, &session.id)? else { return Ok(None) };
     match Handover::read_since(session.clone(), String::new(), finished.basis, cancelled) {
         Ok(data) => {
-            let user = data.user_since(finished.basis);
+            let user = data.user_since(finished.basis)
+                || finished
+                    .note
+                    .as_deref()
+                    .is_some_and(|note| finished.note_at.is_none_or(|at| !data.current_note(at, note)));
             Ok((finished.fits(&data) == Fit::Fits).then_some((finished, user)))
         }
         // It stays so: the handover itself will say what is wrong with the transcript.
@@ -459,8 +471,7 @@ impl TabAuto {
         // A message of the user's since then: the note is old, the summary with it added is not.
         if due && self.note.is_none() && finished.note.is_some() && !user_since {
             self.note = Some(Note::Ready { session: session.to_owned(), note: finished.note.clone(), elapsed: None });
-            // Within what the summary read: the record at its end is already a later one.
-            self.note_turn = Some(finished.basis.saturating_sub(1));
+            self.note_turn = finished.note_at;
         }
         self.landing.finished = Some(finished);
         true
@@ -629,6 +640,9 @@ impl AppState {
                 return Some(*done);
             }
             Ok(End::Moved(finished)) => {
+                if paid && finished.is_some() {
+                    landing.failed = 0;
+                }
                 landing.finished = finished;
                 self.auto_land_again(tab, session, WENT_ON, LAND_AGAIN);
             }
@@ -661,14 +675,13 @@ impl AppState {
         None
     }
 
-    /// Summaries of sessions their tabs have left are not needed any more.
+    /// A tab may have followed a manual resume. Detach its old summary but
+    /// leave the cache for a window that reopens that session.
     pub(super) fn forget_landed(&mut self) {
-        let Source::Real(roots) = &self.source else { return };
         for tab in &mut self.tabs.list {
             let Some(now) = tab.resume_id.as_deref().filter(|_| tab.in_place.is_none()) else { continue };
             if !tab.auto.landing.session.is_empty() && !tab.auto.landing.is_of(now) {
-                let left = std::mem::take(&mut tab.auto.landing);
-                Finished::forget(roots, &left.session);
+                tab.auto.landing = Landing::default();
             }
         }
     }
@@ -688,7 +701,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let mut session = crate::demo::scan(&crate::demo::config()).sessions.remove(0);
         (session.id, session.file) = ("9c43a701-c0d3-4305-bee8-237fb748723e".into(), root.join("s.jsonl"));
-        let brief = Brief {
+        let mut brief = Brief {
             session,
             name: "Coordinator".into(),
             goal: None,
@@ -704,7 +717,8 @@ mod tests {
             &brief,
             json!({"type":"user","origin":{"kind":"human"},"message":{"role":"user","content":"Merge only with my yes."}}),
         );
-        answer(&brief, "Understood.");
+        brief.note_at = Some(stamp(&brief.session.file).unwrap().1);
+        answer(&brief, &format!("{NOTE}\n{}", rollover::MARKER));
         (root, brief)
     }
 
@@ -983,7 +997,7 @@ mod tests {
         brief.finished = ready(attempt(&brief, |_| Ok("## Goal\n\n> Old.".into())).0).finished;
         add(&brief, json!({"type":"system","subtype":"compact_boundary"}));
         let after = stamp(&brief.session.file).unwrap().1;
-        answer(&brief, "After it.");
+        answer(&brief, NOTE);
         let found = Found::default();
         let done = ready(make(&brief, None, |_| Ok("## Goal\n\n> New.".into()), &found, &|| false));
         assert!(found.note_gone.load(Ordering::Relaxed) && !done.text.contains(NOTE) && done.text.contains("New."));
@@ -1006,7 +1020,10 @@ mod tests {
         brief.note_at = Some(undone);
         assert!(!ready(attempt(&brief, |_| Ok("x".into())).0).text.contains(NOTE));
         brief.note_at = Some(at);
-        assert!(ready(attempt(&brief, |_| Ok("x".into())).0).text.contains(NOTE));
+        assert!(!ready(attempt(&brief, |_| Ok("x".into())).0).text.contains(rollover::NOTE_HEADING));
+        brief.note_at = Some(stamp(&brief.session.file).unwrap().1);
+        answer(&brief, NOTE);
+        assert!(ready(attempt(&brief, |_| Ok("x".into())).0).text.contains(rollover::NOTE_HEADING));
         for root in [root, other] {
             let _ = std::fs::remove_dir_all(root);
         }
@@ -1022,7 +1039,12 @@ mod tests {
             })
             .0,
         );
-        assert!(done.text.contains("Do not merge.") && !done.text.contains(NOTE));
+        assert!(
+            done.text.contains("Do not merge.")
+                && !done.text.contains(NOTE)
+                && !done.text.contains(rollover::NOTE_HEADING)
+                && !done.text.contains(rollover::CLOSING)
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

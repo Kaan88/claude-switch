@@ -116,6 +116,7 @@ pub(super) struct FirstRead {
     automatic: bool,
     /// The Yes goes although the window takes no writes (`AppState::release_automatic`).
     unattended: bool,
+    dialog_since: Option<Instant>,
     blocker: &'static str,
 }
 
@@ -177,7 +178,7 @@ fn passes(job: &crate::handover_in_place::InPlace, kept: bool, reason: &str) -> 
 }
 
 fn automatic(job: &crate::handover_in_place::InPlace) -> bool {
-    !job.seen.compact_in_place && (job.pending_auto.is_some() || job.auto_basis.is_some())
+    !job.seen.user_requested && !job.seen.compact_in_place && (job.pending_auto.is_some() || job.auto_basis.is_some())
 }
 
 pub(crate) fn clear_may_have_run(reason: &str) -> bool {
@@ -271,6 +272,7 @@ impl FirstRead {
             held: None,
             automatic: automatic(h),
             unattended: h.seen.unattended,
+            dialog_since: h.seen.dialog_since,
             blocker: "the submitted first message was not yet recorded",
         })
     }
@@ -287,6 +289,7 @@ impl FirstRead {
             held: None,
             automatic: false,
             unattended: false,
+            dialog_since: None,
             blocker: "",
         }
     }
@@ -380,6 +383,24 @@ enum Step {
     CompactContinueSkipped(&'static str),
 }
 
+// Only an uninterrupted wait behind a dialog or menu earns this exception.
+// A minimized window does not contribute to that wait.
+fn unattended(now: Instant, automatic: bool, writable: bool, minimized: bool, since: &mut Option<Instant>) -> bool {
+    if writable || minimized || !automatic {
+        *since = None;
+        return automatic && !writable && minimized;
+    }
+    now.saturating_duration_since(*since.get_or_insert(now)) >= UNATTENDED
+}
+
+fn update_read_window(chat: &mut Chat, now: Instant, writable: bool, minimized: bool) {
+    let can = chat.handover_read.as_mut().is_some_and(|read| {
+        read.unattended = unattended(now, read.automatic, writable, minimized, &mut read.dialog_since);
+        read.unattended
+    });
+    super::question::handover_read_unattended(chat, can);
+}
+
 impl AppState {
     #[cfg(test)]
     pub(super) fn handover_reads_tick(&mut self, now: Instant, may_write: bool) -> bool {
@@ -394,21 +415,19 @@ impl AppState {
         only_minimized: bool,
     ) -> bool {
         let mut candidates = Vec::new();
-        // A JSON tab's Read is answered by its request's id when it comes (`stream::drain`).
-        for tab in self.tabs.list.iter_mut().filter(|t| t.stream.is_none()) {
+        let mut changed = false;
+        for tab in &mut self.tabs.list {
             let Some(pane) = &mut tab.pane else { continue };
-            // A dialog over the window takes no writes: that time does not count against the wait,
-            // so the Yes still goes once the window is back (every check below is made again
-            // then), and an automatic handover's after a while without it, as its other steps.
-            let mut may_write = window_allows_writes;
-            if let Some(read) = pane.chat.handover_read.as_mut() {
-                let left = read.held.is_some_and(|since| now.saturating_duration_since(since) >= UNATTENDED);
-                read.unattended =
-                    read.automatic && !window_allows_writes && (only_minimized || read.unattended || left);
-                may_write |= read.unattended;
-                // Also of a Yes on its way: the window can go between its highlight and its Enter.
-                let unattended = read.unattended;
-                super::question::handover_read_unattended(&mut pane.chat, unattended);
+            if pane.chat.handover_read.is_none() {
+                continue;
+            }
+            update_read_window(&mut pane.chat, now, window_allows_writes, only_minimized);
+            let may_write = window_allows_writes || pane.chat.handover_read.as_ref().is_some_and(|r| r.unattended);
+            if let Some(st) = &mut tab.stream {
+                if may_write {
+                    changed |= super::stream::allow_handover_reads(st, &pane.chat, tab.resume_id.as_deref());
+                }
+                continue;
             }
             match pane.chat.handover_read.as_mut() {
                 Some(read) if !may_write => read.held = read.held.or(Some(now)),
@@ -430,7 +449,7 @@ impl AppState {
                 Some("the first message was outside the transcript read limit")
             } else if real_prompts(&pane.model).next().is_some() && !first_prompt {
                 Some("the transcript did not show this handover as its first message")
-            } else if first_prompt && ended {
+            } else if first_prompt && (ended || pane.model.chat.delivery > pane.model.chat.prompt) {
                 Some("the first turn ended")
             } else {
                 None
@@ -464,7 +483,6 @@ impl AppState {
                 pane.chat.handover_read.as_mut().unwrap().blocker = blocker;
             }
         }
-        let mut changed = false;
         for (id, session) in candidates {
             if self.recheck_tab_identity(id).as_deref() != Some(session.as_str()) {
                 continue;
@@ -1024,10 +1042,14 @@ impl AppState {
     /// menu left open only for a while. Until 2026-12-22 a finished one waited, saying nothing, for
     /// as long as the window was minimized or had a dialog over it (overnight, in three tabs).
     pub(super) fn release_automatic(&mut self, now: Instant, window_allows_writes: bool, only_minimized: bool) {
-        for job in self.tabs.list.iter_mut().filter_map(|tab| tab.in_place.as_mut()) {
-            let left = job.seen.held.is_some_and(|since| now.saturating_duration_since(since) >= UNATTENDED);
-            job.seen.unattended =
-                automatic(job) && !window_allows_writes && (only_minimized || job.seen.unattended || left);
+        for tab in &mut self.tabs.list {
+            if let Some(pane) = &mut tab.pane {
+                update_read_window(&mut pane.chat, now, window_allows_writes, only_minimized);
+            }
+            if let Some(job) = &mut tab.in_place {
+                job.seen.unattended =
+                    unattended(now, automatic(job), window_allows_writes, only_minimized, &mut job.seen.dialog_since);
+            }
         }
     }
 
@@ -3863,9 +3885,9 @@ Continue.",
             r.tab().term.screen = recorded(&read_outside().replace("h.md)", "g.md)"));
             assert!(!r.st.handover_reads_tick(settled, false) && r.chat().writes.is_empty());
             r.tab().term.screen = recorded(&read_outside());
-            assert_eq!(r.st.handover_reads_tick(settled, false), unattended, "a dialog just opened holds it");
+            assert!(!r.st.handover_reads_tick(settled, false), "a dialog just opened holds it");
             let later = settled + UNATTENDED;
-            assert_eq!(r.st.handover_reads_tick(later, false), automatic && !unattended);
+            assert_eq!(r.st.handover_reads_tick(later, false), automatic);
             assert_eq!(r.chat().writes, if automatic { vec![b"\r".to_vec()] } else { vec![] });
         }
     }
@@ -3876,14 +3898,17 @@ Continue.",
         let (mut r, settled) = prepared_read("read-dialog-moves", &handover_path());
         set_pending_read(&mut r, &handover_path());
         r.chat().handover_read.as_mut().unwrap().automatic = true;
-        r.chat().handover_read.as_mut().unwrap().unattended = true;
         r.tab().term.screen = yes_no_prompt(' ', '❯');
-        assert!(r.st.handover_reads_tick(settled, false));
+        assert!(r.st.handover_reads_tick_in(settled, false, true));
         let moved = r.chat().writes.len();
         assert!(moved > 0 && !r.chat().writes.contains(&b"\r".to_vec()), "{:?}", r.chat().writes);
         r.tab().term.screen = yes_no_prompt('❯', ' ');
         r.chat().output(settled, true, false);
-        r.st.progress_chat_tabs(settled + super::super::QUIET, false);
+        let now = settled + super::super::QUIET;
+        r.st.release_automatic(now, false, false);
+        r.st.progress_chat_tabs(now, false);
+        assert_eq!(r.chat().writes.len(), moved, "a new dialog holds the Enter");
+        r.st.progress_chat_tabs_with_reader(now, false, true, true, true);
         assert_eq!(r.chat().writes[moved..], [b"\r".to_vec()]);
     }
 

@@ -111,6 +111,9 @@ pub(crate) struct Seen {
     pub held: Option<Instant>,
     /// An automatic one goes on although the window takes no writes (`release_automatic`).
     pub unattended: bool,
+    /// An accepted idle offer still requires an attended window for its writes.
+    pub user_requested: bool,
+    pub dialog_since: Option<Instant>,
     /// Whether the tab was in front at the job's last tick (`None` until the job was readied in
     /// its tab): a tab the user comes back to while the job runs gets the keyboard out of its
     /// drawer (`in_place_front`), where it may have stayed since the handover's skill was typed.
