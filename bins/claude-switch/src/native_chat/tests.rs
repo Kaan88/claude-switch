@@ -4538,3 +4538,128 @@ fn task_effort_matches_requests_on_the_card_resume_and_reopen() {
     drop(pane);
     check(&saved_pane(&model, &dir));
 }
+
+fn counted_answer(input: u64) -> Reply {
+    fake::anthropic_turn(&["Finished."], &[], Tokens { input, output: 5, ..Tokens::default() })
+}
+
+fn saved_turn(pane: &mut Pane, n: u64) -> String {
+    let text = format!("Question {n}");
+    pane.send(n, &format!("msg-{n}"), &text);
+    pane.until("answered and saved", |p| {
+        p.status.run == RunState::Idle
+            && p.status.outgoing.is_empty()
+            && p.items.values().any(|i| matches!(&i.kind, ItemKind::Prompt { text: t, .. } if *t == text))
+    });
+    pane.items
+        .values()
+        .find_map(|i| match &i.kind {
+            ItemKind::Prompt { text: t, uuid, .. } if *t == text => uuid.clone(),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn restored_context_uses_the_last_measurement_even_for_a_gateway_sum() {
+    let dir = crate::testing::Scratch::created("native-meter");
+    let model = FakeModel::start(vec![
+        counted_answer(90_000),
+        fake::anthropic_turn(&[], &[Call("look", "Glob", json!({"pattern":"*"}))], Tokens::default()),
+        counted_answer(190_005),
+    ]);
+    saved_turn(&mut saved_pane(&model, &dir), 1);
+    let mut pane = saved_pane(&model, &dir);
+    assert_eq!(pane.status.panels.context.tokens, Some(90_005));
+    saved_turn(&mut pane, 2);
+    assert_eq!(pane.status.panels.context.tokens, Some(95_005));
+    drop(pane);
+    let pane = saved_pane(&model, &dir);
+    assert_eq!(pane.status.panels.context.tokens, Some(95_005));
+    assert_eq!(pane.port.inner.lock().unwrap().meter.tokens.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(model.model_requests().len(), 3);
+}
+
+#[test]
+fn restored_context_stops_at_a_summary() {
+    let dir = crate::testing::Scratch::created("native-meter-summary");
+    let model = FakeModel::start(vec![counted_answer(140_000), counted_answer(12_000)]);
+    let mut pane = saved_pane(&model, &dir);
+    saved_turn(&mut pane, 1);
+    {
+        let inner = pane.port.inner.lock().unwrap();
+        inner.session.compact("Keep this.", inner.session.version()).unwrap();
+    }
+    drop(pane);
+    let mut pane = saved_pane(&model, &dir);
+    assert!(pane.status.panels.context.compacted_waiting);
+    assert_eq!(pane.status.panels.context.tokens, None);
+    saved_turn(&mut pane, 2);
+    drop(pane);
+    let pane = saved_pane(&model, &dir);
+    assert!(!pane.status.panels.context.compacted_waiting);
+    assert_eq!(pane.status.panels.context.tokens, Some(12_005));
+}
+
+#[test]
+fn restored_context_follows_fork_and_both_undo_boundaries() {
+    let dir = crate::testing::Scratch::created("native-meter-undo");
+    let model = FakeModel::start(vec![counted_answer(81_000), counted_answer(130_000), counted_answer(0)]);
+    let mut pane = saved_pane(&model, &dir);
+    saved_turn(&mut pane, 1);
+    let second = saved_turn(&mut pane, 2);
+    let fork = dir.join("fork");
+    claude_switch_agent::history::History::fork_before(
+        &dir.join("saved.jsonl"),
+        &fork.join("saved.jsonl"),
+        "saved",
+        &second,
+    )
+    .unwrap();
+    assert_eq!(saved_pane(&model, &fork).status.panels.context.tokens, Some(81_005));
+    pane.port.inner.lock().unwrap().session.stage_undo(&second, false).unwrap();
+    drop(pane);
+    let mut pane = saved_pane(&model, &dir);
+    assert_eq!(pane.status.panels.context.tokens, Some(81_005));
+    let expected = pane.status.revert.clone().unwrap();
+    assert!(pane.port.send(Command::SendCommitRevert {
+        operation: 3,
+        id: "msg-3".into(),
+        text: "Again".into(),
+        expected
+    }));
+    pane.until("committed", |p| {
+        p.status.revert.is_none() && p.status.run == RunState::Idle && p.status.outgoing.is_empty()
+    });
+    drop(pane);
+    assert_eq!(saved_pane(&model, &dir).status.panels.context.tokens, Some(5));
+}
+
+#[test]
+fn restored_context_estimates_missing_counts_and_old_unsplit_usage() {
+    for input in [0, 180_000] {
+        let dir = crate::testing::Scratch::created("native-meter-old");
+        let model =
+            FakeModel::start(vec![fake::anthropic_turn(&["Finished."], &[], Tokens { input, ..Tokens::default() })]);
+        saved_turn(&mut saved_pane(&model, &dir), 1);
+        let file = dir.join("saved.jsonl");
+        let mut old = String::new();
+        for line in std::fs::read_to_string(&file).unwrap().lines() {
+            let mut record: serde_json::Value = serde_json::from_str(line).unwrap();
+            if let Some(notes) =
+                record.pointer_mut("/native/metadata/operations/native").and_then(|v| v.as_object_mut())
+            {
+                notes.remove("context");
+            }
+            record.as_object_mut().unwrap().remove("request_ms");
+            old.push_str(&format!("{record}\n"));
+        }
+        std::fs::write(&file, old).unwrap();
+        let pane = saved_pane(&model, &dir);
+        assert!(pane.status.panels.context.tokens_estimated);
+        assert!(
+            matches!(pane.status.panels.context.tokens, Some(500..50_000)),
+            "include tool definitions, never the raw sum"
+        );
+    }
+}

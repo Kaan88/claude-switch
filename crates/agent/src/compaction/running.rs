@@ -394,7 +394,7 @@ fn unknown_window(config: &Config, fixed: u64) -> Option<String> {
     ))
 }
 
-pub(super) fn fixed_tokens(system: &str, definitions: &[rmcp::model::Tool]) -> u64 {
+pub(crate) fn fixed_tokens(system: &str, definitions: &[rmcp::model::Tool]) -> u64 {
     let tools = serde_json::to_vec(definitions).unwrap_or_default();
     (super::text_weight(system) + tools.len()).div_ceil(3) as u64 + 12 * definitions.len() as u64
 }
@@ -402,7 +402,7 @@ pub(super) fn fixed_tokens(system: &str, definitions: &[rmcp::model::Tool]) -> u
 /// What a large picture can take beyond the 1,600 tokens [`super::weight`] counts for it.
 const LARGE_PICTURE: u64 = 3_200;
 
-pub(super) fn message_tokens(m: &Message) -> u64 {
+pub(crate) fn message_tokens(m: &Message) -> u64 {
     8 + super::weight(m).div_ceil(3) as u64
 }
 

@@ -1262,9 +1262,10 @@ impl SidePanel {
         // 1. Context section
         let ctx = &panels.context;
         let ctx_note = match ctx.percent {
+            Some(pct) if ctx.tokens_estimated => format!("≈{pct}%"),
             Some(pct) => format!("{pct}%"),
             None if ctx.compacted_waiting => "Compacted".to_owned(),
-            None => ctx.tokens.map(format_compact_tokens).unwrap_or_else(|| "—".to_owned()),
+            None => ctx.tokens.map(|t| token_label(ctx, t)).unwrap_or_else(|| "—".to_owned()),
         };
         if push_section(&mut out, Section::Context, "Context", ctx_note) {
             if let Some(pct) = ctx.percent {
@@ -1285,11 +1286,11 @@ impl SidePanel {
                 );
             }
             let tok_val = match (ctx.tokens, ctx.limit) {
-                (Some(t), Some(l)) => format!("{} / {}", format_compact_tokens(t), format_compact_tokens(l)),
-                (Some(t), None) => format!("{} (limit ?)", format_compact_tokens(t)),
+                (Some(t), Some(l)) => format!("{} / {}", token_label(ctx, t), format_compact_tokens(l)),
+                (Some(t), None) => format!("{} (limit ?)", token_label(ctx, t)),
                 (None, Some(l)) if ctx.compacted_waiting => format!("— / {} (compacted)", format_compact_tokens(l)),
                 (None, _) if ctx.compacted_waiting => "Awaiting next step".to_owned(),
-                (None, Some(l)) => format!("0 / {}", format_compact_tokens(l)),
+                (None, Some(l)) => format!("— / {}", format_compact_tokens(l)),
                 (None, None) => "—".to_owned(),
             };
             out.push(ROW_H, RailRow::Stat { label: Cow::Borrowed("Tokens"), value: tok_val, tone: StatTone::Normal });
@@ -1905,10 +1906,15 @@ pub(super) fn format_remaining_ms(ms: i64) -> String {
     }
 }
 
+fn token_label(ctx: &ContextUsage, tokens: u64) -> String {
+    let count = format_compact_tokens(tokens);
+    if ctx.tokens_estimated { format!("≈{count}") } else { count }
+}
+
 fn context_chip_label(ctx: &ContextUsage) -> String {
     match (ctx.tokens, ctx.percent) {
-        (Some(t), Some(pct)) => format!("{} · {pct}%", format_compact_tokens(t)),
-        (Some(t), None) => format_compact_tokens(t),
+        (Some(t), Some(pct)) => format!("{} · {pct}%", token_label(ctx, t)),
+        (Some(t), None) => token_label(ctx, t),
         (None, _) if ctx.compacted_waiting => "Compacted".to_owned(),
         (None, _) => "Details".to_owned(),
     }

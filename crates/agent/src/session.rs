@@ -457,6 +457,7 @@ struct Inner {
     /// The model calls since the user's last message, shared with the children and the reviewer.
     calls: Arc<Calls>,
     /// Effective context window for this session (versioned; `None` = unset/catalogue default).
+    opening_context: OpeningContext,
     effective_window: Arc<Mutex<WindowState>>,
 }
 
@@ -965,24 +966,58 @@ impl Budget {
     }
 }
 
+/// Display information only. Opening a large conversation must not start a writer.
+#[derive(Clone, Copy, Default)]
+pub struct OpeningContext {
+    pub tokens: Option<u64>,
+    pub estimated: bool,
+    pub compacted: bool,
+}
+
+impl OpeningContext {
+    fn read(history: &Conversation, config: &Config, tools: &Tools) -> Self {
+        let messages = history.messages();
+        if messages.is_empty() {
+            return Self { tokens: Some(0), ..Self::default() };
+        }
+        for m in messages.iter().rev() {
+            if m.is_compaction_summary() {
+                return Self { compacted: true, ..Self::default() };
+            }
+            if m.role == rmcp::model::Role::Assistant
+                && let Some(tokens) = m.metadata.operation_note("native", "context").and_then(|n| n.as_u64())
+                && tokens > 0
+            {
+                return Self { tokens: Some(tokens), ..Self::default() };
+            }
+        }
+        // Older usage is a billing total. Even a single record can cover several calls.
+        // Use the same estimator as inference, without starting MCP servers.
+        let fixed = crate::compaction::fixed_tokens(&config.system_prompt, &tools.base_definitions());
+        let body = messages.iter().filter(|m| m.is_agent_visible()).map(crate::compaction::message_tokens).sum::<u64>();
+        Self { tokens: Some(fixed + body), estimated: true, compacted: false }
+    }
+}
+
 impl Observer for Events {
-    fn usage(&self, usage: &ProviderUsage) {
+    fn usage(&self, usage: &ProviderUsage) -> Option<u64> {
         use std::sync::atomic::Ordering::Relaxed;
         // An endpoint that sends no usage still gets an empty record from oi-kit: not a count.
         if usage.usage.input_tokens.is_none() && usage.usage.output_tokens.is_none() {
-            return;
+            return None;
         }
         // Nor is a count of nothing: the gateway sends zeros for a Codex or Antigravity answer that
         // ends in tool calls, and the sum of the turn's calls with its last answer.
         if !event::counted(usage) {
             self.uncounted.fetch_add(1, Relaxed);
-            return;
+            return None;
         }
         let mut usage = Usage::from_provider(usage, 1 + self.uncounted.swap(0, Relaxed));
         // What the running compaction measures its point against: the context after the newest of
         // these calls (their average when the gateway summed them).
         self.usage.measure(&mut usage);
         self.push([Event::Usage(usage)]);
+        Some(self.usage.used())
     }
 
     fn steered(&self, message: &Message) {
@@ -1176,6 +1211,7 @@ impl Session {
             unsaved,              // carried: copied to replacement session below
             ask_reasons: _,       // dropped: rebuilt from pending asks in with_store
             calls,                // carried: shared call budget and Stop flag via config.calls
+            opening_context: _,   // rebuilt from the replacement history
             effective_window: _,  // dropped: the replacement takes the incoming config's context_window
             suggested_version: _, // dropped: replacement recomputes suggestions for the new model
         } = &*self.inner;
@@ -1622,7 +1658,14 @@ impl Session {
         let state = Arc::new(Mutex::new(state));
         let titling = Arc::new(AtomicBool::new(file.as_ref().is_some_and(|f| f.title().is_some())));
         let cwd_id = claude_switch_core::config::permission_folder_key(&config.cwd);
+        let opening_context = if file.is_some() && !config.child {
+            let active = store.snapshot_before(undo.staged_message_id().as_deref());
+            OpeningContext::read(&active, &config, &tools)
+        } else {
+            OpeningContext::default()
+        };
         let inner = Arc::new(Inner {
+            opening_context,
             id,
             config,
             cwd_id,
@@ -3623,6 +3666,11 @@ impl Session {
     /// replaced meanwhile is read again before the first request. Before any request was made.
     pub fn share_key_change_flag(&self, flag: Arc<AtomicBool>) {
         let _ = self.inner.calls.credentials.changed.set(flag);
+    }
+
+    /// Read on the opening worker. Never seeds the running compaction meter.
+    pub fn opening_context(&self) -> OpeningContext {
+        self.inner.opening_context
     }
 
     /// The conversation as stored.

@@ -1022,7 +1022,10 @@ impl NativePort {
             status.notice = Some(notice);
         }
         status.client_commands = Some(CLIENT_COMMANDS);
-        status.panels.context.limit = context_window;
+        let opened = session.opening_context();
+        status.panels.context.tokens = opened.tokens;
+        status.panels.context.tokens_estimated = opened.estimated;
+        status.panels.context.compacted_waiting = opened.compacted;
         let (recorded_cost_nanos, recorded_estimated) = session.opening_cost();
         if recorded_cost_nanos > 0 || recorded_estimated.is_some() {
             status.panels.context.total_cost_nanos = recorded_cost_nanos;
@@ -1094,6 +1097,7 @@ impl NativePort {
         inner.mcp_panel();
         inner.shells();
         // Those the session's file recorded.
+        inner.apply_window(context_window);
         inner.children();
         inner.load_commands();
         NativePort { inner: Mutex::new(inner), wake }
@@ -1238,7 +1242,7 @@ impl Inner {
         let context = &mut self.status.panels.context;
         context.limit = window;
         context.percent = match (context.tokens, window.filter(|w| *w > 0)) {
-            (Some(tokens), Some(w)) => Some(((100 * tokens) as f64 / w as f64).round() as u32),
+            (Some(tokens), Some(w)) => Some((100.0 * tokens as f64 / w as f64).round() as u32),
             _ => None,
         };
         self.status_changed = true;
@@ -2746,6 +2750,8 @@ impl Inner {
                     let tokens = u.context(self.meter.tokens.load(std::sync::atomic::Ordering::Relaxed));
                     self.meter.tokens.store(tokens, std::sync::atomic::Ordering::Relaxed);
                     context.tokens = Some(tokens);
+                    context.tokens_estimated = false;
+                    context.compacted_waiting = false;
                     context.limit = self.context_window;
                     context.percent = self
                         .context_window
@@ -3030,6 +3036,9 @@ impl Inner {
         self.meter.full.store(false, std::sync::atomic::Ordering::Relaxed);
         let context = &mut self.status.panels.context;
         context.tokens = None;
+        context.tokens_estimated = false;
+        context.compacted_waiting = false;
+        context.step_breakdown = None;
         context.percent = None;
         self.status_changed = true;
     }
@@ -3065,6 +3074,9 @@ impl Inner {
                 self.meter.full.store(false, std::sync::atomic::Ordering::Relaxed);
                 let context = &mut self.status.panels.context;
                 context.tokens = None;
+                context.tokens_estimated = false;
+                context.compacted_waiting = true;
+                context.step_breakdown = None;
                 context.percent = None;
                 if self.status.notice.as_deref() == Some(CONTEXT_FULL) {
                     self.status.notice = None;
