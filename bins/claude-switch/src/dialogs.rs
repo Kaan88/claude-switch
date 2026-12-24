@@ -920,14 +920,16 @@ fn draw_accounts(
             y += u.height();
         }
         let separate = config.settings_share.is_separate(&a.slug);
-        if !a.primary && !shares.iter().any(|(slug, _)| slug == &a.slug) {
-            p.text(Face::Ui, 12.0, x + 18.0, y, "Links have not been checked yet.", pal.muted, tw - 18.0);
-            y += SHARE_BLOCK;
-        } else if !a.primary && separate {
+        // Share and Keep separate depend on the setting alone. Only Link now needs the scan.
+        let states = shares.iter().find(|(s, _)| s == &a.slug).map_or(&[][..], |(_, v)| v.as_slice());
+        if !a.primary && separate {
             let label = "Share";
             let bw = (p.measure(Face::Ui, 13.0, label) + 24.0).round();
-            let states = shares.iter().find(|(s, _)| s == &a.slug).map_or(&[][..], |(_, v)| v.as_slice());
-            let text = separate_text(states);
+            let text = if states.is_empty() {
+                "Kept separate. Links have not been checked yet.".into()
+            } else {
+                separate_text(states)
+            };
             let clip = p.clip(Rect::new(x + 18.0, y - 12.0, tw - bw - 26.0, 44.0));
             p.paragraph_wrapped(Face::Ui, 12.0, x + 18.0, y - 8.0, tw - bw - 26.0, &text, pal.text, Wrap::Words);
             p.restore(clip);
@@ -937,15 +939,18 @@ fn draw_accounts(
             }
             y += SHARE_BLOCK;
         } else if !a.primary {
-            let states = shares.iter().find(|(s, _)| s == &a.slug).map_or(&[][..], |(_, v)| v.as_slice());
             let names =
                 |want: LinkState| -> Vec<&str> { states.iter().filter(|s| s.state == want).map(|s| s.name).collect() };
             let (linked, missing, conflict) =
                 (names(LinkState::Linked), names(LinkState::Missing), names(LinkState::Conflict));
-            let mut text = format!(
-                "Shared with the first account: {}",
-                if linked.is_empty() { "nothing yet".into() } else { linked.join(", ") }
-            );
+            let mut text = if states.is_empty() {
+                "Links have not been checked yet.".to_owned()
+            } else {
+                format!(
+                    "Shared with the first account: {}",
+                    if linked.is_empty() { "nothing yet".into() } else { linked.join(", ") }
+                )
+            };
             if !missing.is_empty() {
                 text.push_str(&format!(". Not linked yet: {}", missing.join(", ")));
             }
