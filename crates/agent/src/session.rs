@@ -482,8 +482,8 @@ struct State {
     /// The turn goes on from words of the user (a question's answer, a reason for a no): news waits
     /// for a later step, so the model does not read it as part of them.
     answered: bool,
-    /// The window moves the tab to another model: automatic work waits for it.
     reverting: bool,
+    /// The window moves the tab to another model. Only same-endpoint reports may start.
     switching: bool,
     report_before_switch: bool,
     wake_refusal: Option<&'static str>,

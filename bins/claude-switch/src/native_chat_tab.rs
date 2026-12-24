@@ -1054,6 +1054,8 @@ impl AppState {
                 || live.writing()
                 || !(live.meter.idle.load(Ordering::Relaxed) || live.meter.opened_for_switch.load(Ordering::Relaxed))
                 || !live.meter.session_at_rest()
+                // A report that can wake this model may still be in its gather delay.
+                || live.meter.session().is_some_and(|session|session.will_wake_for_news())
                 // The new session is given the numbers the window knows: first what the last turn said.
                 || !live.meter.opened_for_switch.load(Ordering::Relaxed)
                     && live.meter.session().is_some_and(|s| s.has_events())

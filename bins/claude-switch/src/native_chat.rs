@@ -332,8 +332,8 @@ impl Meter {
             if invalid {
                 session.selection_invalid(true);
             }
-            if pending_switch.is_some() {
-                session.switching(true);
+            if let Some(pick) = pending_switch.as_ref() {
+                next.hold_switch(&session, pick);
             }
         }
 
@@ -435,6 +435,16 @@ impl Meter {
         (self.handover_waiting.load(Acquire) || self.handover_writing.load(Acquire)).then_some(CHANGE_AFTER_HANDOVER)
     }
 
+    fn hold_switch(&self, session: &Session, pick: &ModelRef) {
+        if self.opened.as_ref().is_some_and(|on| on.model.provider == pick.provider)
+            && !self.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            session.switching_on_endpoint();
+        } else {
+            session.switching(true);
+        }
+    }
+
     /// False if the pick is refused.
     pub(crate) fn pick_before_ready(&self, model: ModelRef) -> bool {
         if self.change_refused().is_some() {
@@ -443,12 +453,12 @@ impl Meter {
         let session = {
             let mut switch = self.switch.lock().unwrap();
             let slot = self.session.lock().unwrap();
-            *switch = Some(model);
+            *switch = Some(model.clone());
             self.selection_invalid.store(false, std::sync::atomic::Ordering::Release);
             slot.upgrade()
         };
         if let Some(session) = session {
-            session.switching(true);
+            self.hold_switch(&session, &model);
             session.selection_invalid(false);
         }
         true
@@ -983,8 +993,8 @@ impl NativePort {
             if meter.selection_invalid.load(std::sync::atomic::Ordering::Acquire) {
                 session.selection_invalid(true);
             }
-            if switch.is_some() {
-                session.switching(true);
+            if let Some(pick) = switch.as_ref() {
+                meter.hold_switch(&session, pick);
             }
             *slot = Arc::downgrade(&session);
         }
