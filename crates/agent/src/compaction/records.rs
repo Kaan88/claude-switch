@@ -66,7 +66,12 @@ fn collect(
     };
     let mut git = None;
     let mut mixed = false;
-    for words in &commands {
+    let mut unknown_command = false;
+    // The parser has ruled out control flow and we already excluded pipes
+    // and alternatives. Only an uninterrupted && chain proves earlier exits.
+    // A quoted separator can make us omit a record, never invent one.
+    let all_required = !command.contains([';', '\r', '\n']) && command.contains("&&");
+    for (index, words) in commands.iter().enumerate() {
         let mut words = words.iter().map(String::as_str);
         let Some(program) = words.next() else { return };
         if program != "git"
@@ -74,7 +79,7 @@ fn collect(
                 && (program.eq_ignore_ascii_case("git") || program.eq_ignore_ascii_case("git.exe")))
         {
             // Other commands may print arbitrary lines indistinguishable from git's.
-            mixed |= !matches!(program, "cd" | "true")
+            unknown_command |= !matches!(program, "cd" | "true")
                 && !(shell == Shell::PowerShell && program.eq_ignore_ascii_case("Set-Location"));
             continue;
         }
@@ -91,33 +96,47 @@ fn collect(
         ) {
             return;
         }
-        if let Some(dir) = cwd {
-            remember("Worktree", dir);
-        }
         let args = words.collect::<Vec<_>>();
         if sub == "worktree" && args.first() == Some(&"add") {
-            let mut args = args.iter().skip(1);
-            while let Some(word) = args.next() {
-                match *word {
-                    "-b" | "-B" => {
-                        if let Some(branch) = args.next() {
-                            remember("Branch", branch)
-                        }
-                    }
+            // A background acknowledgement has no exit status. An unknown
+            // earlier command could have exited the shell before reaching Git.
+            if unknown_command
+                || (!all_required && index + 1 != commands.len())
+                || text.starts_with(crate::tools::shells::STARTED)
+                || text.contains(crate::tools::shells::MOVED)
+            {
+                mixed = true;
+                continue;
+            }
+            // Git also accepts -b after the path. A second positional argument
+            // would be the commit to check out, never another worktree.
+            let mut path = None;
+            let mut branch = None;
+            let mut options = args.iter().skip(1).copied();
+            while let Some(word) = options.next() {
+                match word {
+                    "-b" | "-B" => branch = options.next(),
                     "--detach" | "-d" | "--force" | "-f" | "--no-checkout" | "--lock" => {}
                     s if s.starts_with('-') => break,
-                    path => {
-                        remember("Worktree", path);
-                        break;
-                    }
+                    _ if path.is_none() => path = Some(word),
+                    _ => break,
                 }
             }
+            if let Some(path) = path {
+                remember("Worktree", path);
+                if let Some(branch) = branch {
+                    remember("Branch", branch);
+                }
+            }
+        }
+        if let Some(dir) = cwd {
+            remember("Worktree", dir);
         }
         mixed |= git.replace((sub, args)).is_some();
     }
     // There are no output boundaries in a combined shell result. Keep only
     // explicit arguments in that case, never another command's apparent branch.
-    let Some((sub, args)) = git.filter(|_| !mixed) else { return };
+    let Some((sub, args)) = git.filter(|_| !mixed && !unknown_command) else { return };
     let hash = |word: &str| (7..=64).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_hexdigit());
     let branch = |name: &str| !name.is_empty() && !name.contains(char::is_whitespace) && !name.starts_with('(');
     for line in text.lines().take(100) {
@@ -213,5 +232,49 @@ mod tests {
             assert!(facts(shell, command, "On branch topic").contains(&"Branch topic".into()), "{command}");
         }
         assert!(facts(Bash, "echo '* fake'; git log --graph", "* fake").is_empty());
+    }
+    #[test]
+    fn bash_worktree_arguments_require_proven_success() {
+        worktree_success(Bash);
+    }
+
+    #[test]
+    fn powershell_worktree_arguments_require_proven_success() {
+        worktree_success(PowerShell);
+    }
+
+    #[test]
+    fn no_worktree_record_before_the_command_finishes() {
+        use crate::tools::shells::{MOVED, STARTED};
+        for text in [format!("{STARTED}one"), format!("Command {MOVED}two")] {
+            assert!(facts(Bash, "git worktree add ../x", &text).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_shell_can_exit_successfully_before_reaching_git() {
+        assert!(facts(Bash, "exit 0; git worktree add ../x", "").is_empty());
+    }
+
+    fn worktree_success(shell: Shell) {
+        let add = "git worktree add ../x -b feat";
+        for tail in ["; git status", "\ngit status", " || git status", " | git status", " && git status; true"] {
+            let cmd = format!("{add}{tail}");
+            assert!(facts(shell, &cmd, "On branch main").is_empty(), "{shell:?} {cmd}");
+        }
+        for cmd in [
+            add.into(),
+            format!("{add} && git status"),
+            format!("git status; {add}"),
+            format!("git status && git branch && {add}"),
+            format!("cd repo && {add}"),
+        ] {
+            let got = facts(shell, &cmd, "");
+            assert!(
+                got.contains(&"Worktree ../x".into()) && got.contains(&"Branch feat".into()),
+                "{shell:?} {cmd} {got:?}"
+            );
+        }
+        assert!(facts(shell, "git -C repo worktree add -b feat ../x; git status", "").is_empty());
     }
 }
