@@ -4698,3 +4698,28 @@ fn kept_files_do_not_count_as_restored() {
     assert!(bar.message().contains("1 file left as it is"), "{}", bar.message());
     assert!(!bar.message().contains("restored"));
 }
+
+#[test]
+fn waiting_reports_leave_limit_and_goal_actions_available() {
+    let mut st = ready_status();
+    st.native_reports = Some((2, "Waiting for your next message"));
+    st.native_goal = Some(crate::native_chat::goal::Line {
+        title: "Goal".into(),
+        detail: "Check work".into(),
+        active: false,
+        checking: false,
+        exhausted: false,
+    });
+    let check = |st: &Status, expected: &[&str]| {
+        let bar = super::composer::state_infobar(st, true).unwrap();
+        assert_eq!(bar.actions().iter().map(|a| a.label.as_str()).collect::<Vec<_>>(), expected);
+    };
+    check(&st, &["Resume", "Edit goal…", "Clear goal"]);
+    st.native_limit = Some(crate::native_chat::limit::Line { time: Some("12:00".into()), armed: false });
+    check(&st, &["Continue at 12:00", "Try again"]);
+    st.native_limit.as_mut().unwrap().armed = true;
+    check(&st, &["Cancel"]);
+    st.native_limit = None;
+    st.native_goal = None;
+    assert!(super::composer::state_infobar(&st, true).unwrap().message().contains("2 reports waiting"));
+}

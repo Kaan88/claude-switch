@@ -3168,9 +3168,6 @@ pub(super) fn state_infobar(status: &Status, native: bool) -> Option<InfoBar> {
                     .action_with(NATIVE + crate::native_chat::CANCEL_HANDOVER, "Cancel", ActionKind::Secondary);
                 return Some(bar);
             }
-            if let Some(detail) = reports {
-                return Some(InfoBar::new(Severity::Info, "", detail).closable(false));
-            }
             if let Some(line) = &status.native_limit {
                 use crate::native_chat::limit::{ARM, CANCEL, TRY};
                 let bar = InfoBar::new(Severity::Warning, "Usage limit", "").closable(false).side_actions(true);
@@ -3221,6 +3218,9 @@ pub(super) fn state_infobar(status: &Status, native: bool) -> Option<InfoBar> {
                             ActionKind::Secondary,
                         ),
                 );
+            }
+            if let Some(detail) = reports {
+                return Some(InfoBar::new(Severity::Info, "", detail).closable(false));
             }
             match status.run {
                 RunState::Broken => {
