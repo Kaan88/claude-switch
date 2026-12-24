@@ -232,7 +232,7 @@ pub(crate) fn drain(
             }
             Event::TurnEnded { .. } => {
                 pane.chat.layout_notice = None;
-                // The handover's first turn is over: its one Read is not answered any more.
+                // The handover's first turn is over: Reads of its file are not answered any more.
                 pane.chat.drop_handover_read("the first turn ended");
                 attention.signal(attended);
                 pane.turn_ended();
@@ -439,10 +439,10 @@ pub(super) fn queued_action(tab: &mut Tab, now: Instant, n: usize, send_now: boo
     sync_queued(&mut pane.chat, &st.session);
 }
 
-/// An in-place handover's first message asks to read its saved file: that one request, of the main
-/// conversation, for exactly that file in the handover's new session, is allowed by its id, once
-/// (the authorization a new tab gets as `--allowedTools=Read(<file>)`). Any other request is shown.
-/// Whether it was that one.
+/// An in-place handover's first message asks to read its saved file: a request of the main
+/// conversation for exactly that file in the handover's new session is allowed by its id, until
+/// that turn ends (the authorization a new tab gets as `--allowedTools=Read(<file>)`; a long file
+/// takes several). Any other request is shown. Whether it was such a one.
 fn handover_read(
     st: &mut crate::stream_tab::StreamTab,
     chat: &mut super::Chat,
@@ -459,7 +459,6 @@ fn handover_read(
     if !ours {
         return false;
     }
-    chat.handover_read = None;
     st.session.allow(request_id, &[]);
     st.flush();
     true

@@ -185,6 +185,11 @@ impl Active {
         self.hidden.contains(&offset)
     }
 
+    /// What [`Self::hides`] as of the last [`Self::finish`].
+    pub(super) fn hidden(&self) -> &BTreeSet<u64> {
+        &self.hidden
+    }
+
     /// Works out the branch again after new records; true when what is hidden changed.
     pub(super) fn finish(&mut self) -> bool {
         if !std::mem::take(&mut self.dirty) {

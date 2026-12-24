@@ -176,6 +176,16 @@ fn unix_read_path(_: &str) -> Option<&str> {
     None
 }
 
+/// The path of a Read of some lines of its file: `h.md · lines 1541-1830`, `h.md · from line 9`.
+/// A row can end at any of the spaces.
+fn part_of(shown: &str) -> Option<&str> {
+    let (path, lines) = shown.rsplit_once('·')?;
+    let lines: String = lines.split_whitespace().collect();
+    let numbers = lines.strip_prefix("lines").or_else(|| lines.strip_prefix("fromline"))?;
+    let number = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    numbers.split_once('-').map_or(number(numbers), |(from, to)| number(from) && number(to)).then(|| path.trim_end())
+}
+
 /// Ink redraws each continuation with one margin cell. Ignore wrap flags, which can be stale
 /// after a redraw. Remove only the margin and end-of-row cell padding; never join with a space.
 fn read_path_end(screen: &Screen, rows: std::ops::Range<usize>, saved: &Path) -> Option<usize> {
@@ -193,7 +203,9 @@ fn read_path_end(screen: &Screen, rows: std::ops::Range<usize>, saved: &Path) ->
             return None;
         }
         text.push_str(part);
-        if text.strip_suffix(')').is_some_and(|path| same_read_path(path, saved)) {
+        let same =
+            |path: &str| same_read_path(path, saved) || part_of(path).is_some_and(|path| same_read_path(path, saved));
+        if text.strip_suffix(')').is_some_and(same) {
             return Some(row);
         }
     }

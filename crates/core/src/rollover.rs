@@ -149,6 +149,32 @@ pub fn note(text: &str) -> Option<String> {
     Some(format!("{}\n\n[The note was cut at {NOTE_CHARS} characters.]", head.trim_end()))
 }
 
+/// Which of a session's notes (oldest first) are its current one: the newest complete note, and
+/// the short ones after it that only say what changed since. A note less than half as long as the
+/// longest is such a change, so that "nothing new" never replaces the note it adds to.
+pub fn current(notes: &[&str]) -> std::ops::Range<usize> {
+    let longest = notes.iter().map(|note| note.len()).max().unwrap_or(0);
+    notes.iter().rposition(|note| note.len() * 2 >= longest).unwrap_or(0)..notes.len()
+}
+
+const SINCE: &str = "\n\n**Changed since:**\n\n";
+
+/// Whether `note` is one of the whole notes `was` was put together from ([`add_note`]).
+pub fn holds_note(was: &str, note: &str) -> bool {
+    was.trim() == note.trim() || was.split(SINCE).any(|one| one.trim() == note.trim())
+}
+
+/// The note after `new` came in on top of `was`: `new` alone where it is complete ([`current`]),
+/// else `was` with `new` under it.
+pub fn add_note(was: &str, new: &str) -> String {
+    let new = new.trim();
+    if holds_note(was, new) {
+        return was.to_owned();
+    }
+    let complete = was.split(SINCE).next().unwrap_or(was);
+    if new.len() * 2 >= complete.len() { new.to_owned() } else { format!("{was}{SINCE}{new}") }
+}
+
 /// The rollover's first message: the agent's own note (labelled as such and unverified) above the
 /// generated handover, and one closing line to check the state and go on. Without a note the
 /// handover goes as it is: no automatic continue (owner, 2026-12-01).
@@ -243,8 +269,12 @@ impl Chain {
         }
     }
 
-    fn recent(&self, now: Instant) -> usize {
-        self.times.iter().filter(|t| now.saturating_duration_since(**t) < CHAIN_SPAN).count()
+    /// The rollovers in a row before one of `session` now. A start of its own that has not landed
+    /// ([`Self::rolled`]) is that same one, tried again.
+    fn recent(&self, session: &str, now: Instant) -> usize {
+        let started = self.from.as_deref().is_some_and(|f| f.eq_ignore_ascii_case(session));
+        let times = &self.times[..self.times.len() - usize::from(started && !self.times.is_empty())];
+        times.iter().filter(|t| now.saturating_duration_since(**t) < CHAIN_SPAN).count()
     }
 
     /// Whether a marker of `session` at `context` may count: the session grew enough since it
@@ -310,7 +340,8 @@ pub fn decide(f: &Facts<'_>, chain: &Chain, now: Instant) -> Decision {
             }
         }
         Mode::Agent if !f.ended => {
-            if f.context >= f.band.force {
+            // A turn is not stopped for a handover that would only be asked about.
+            if f.context >= f.band.force && chain.recent(f.session, now) < CHAIN_MAX {
                 Decision::Force { percent }
             } else {
                 Decision::Wait
@@ -322,7 +353,7 @@ pub fn decide(f: &Facts<'_>, chain: &Chain, now: Instant) -> Decision {
             if f.context < f.band.at && marked.is_none() && !(in_window && f.note_received) {
                 return Decision::Wait;
             }
-            if chain.recent(now) >= CHAIN_MAX {
+            if chain.recent(f.session, now) >= CHAIN_MAX {
                 return Decision::AskUser { percent };
             }
             match marked {
@@ -506,7 +537,7 @@ pub fn idle_offer(f: &IdleFacts<'_>, chain: &Chain, now: Instant) -> Option<Idle
     if !f.enabled || !f.ended || f.busy || f.context < f.threshold {
         return None;
     }
-    if chain.recent(now) >= CHAIN_MAX || !chain.grown(f.session, f.context) {
+    if chain.recent(f.session, now) >= CHAIN_MAX || !chain.grown(f.session, f.context) {
         return None;
     }
     if f.dismissed.is_some_and(|(s, ms)| s.eq_ignore_ascii_case(f.session) && ms == f.usage_ms) {
@@ -573,6 +604,7 @@ mod tests {
 
     const S: &str = "aaaaaaaa-0000-4000-8000-000000000001";
     const T: &str = "bbbbbbbb-0000-4000-8000-000000000002";
+    const U: &str = "cccccccc-0000-4000-8000-000000000003";
 
     fn facts(mode: Mode, context: u64, ended: bool, text: Option<&str>) -> Facts<'_> {
         Facts { mode, session: S, context, band: band(1_000_000, 400_000), ended, text, note_received: false }
@@ -687,6 +719,12 @@ mod tests {
         let chain = Chain::default();
         assert_eq!(decide(&facts(Mode::Agent, 439_999, false, None), &chain, now), Decision::Wait);
         assert_eq!(decide(&facts(Mode::Agent, 440_000, false, None), &chain, now), Decision::Force { percent: 44 });
+        // Review F12: not for a handover that would only be asked about; the turn ends by itself.
+        let mut chain = Chain::default();
+        chain.rolled("a", now);
+        chain.rolled("b", now);
+        assert_eq!(decide(&facts(Mode::Agent, 440_000, false, None), &chain, now), Decision::Wait);
+        assert_eq!(decide(&facts(Mode::Agent, 440_000, true, None), &chain, now), Decision::AskUser { percent: 44 });
     }
 
     #[test]
@@ -707,6 +745,9 @@ mod tests {
         // ...until two rollovers came within half an hour: then the user is asked.
         chain.rolled(T, now + Duration::from_secs(600));
         let later = now + Duration::from_secs(900);
+        // The second one did not land: trying it again is no third.
+        assert_eq!(decide(&plain, &chain, later), Decision::AskNote { percent: 40 });
+        let plain = Facts { session: U, ..plain };
         assert_eq!(decide(&plain, &chain, later), Decision::AskUser { percent: 40 });
         assert_eq!(
             decide(&plain, &chain, now + CHAIN_SPAN + Duration::from_secs(1)),
@@ -738,7 +779,18 @@ mod tests {
         assert_eq!(decide(&plain, &chain, now + Duration::from_secs(180)), Decision::AskNote { percent: 40 });
         // The next session's own rollover is the second one.
         chain.rolled(T, now + Duration::from_secs(600));
+        let plain = Facts { session: U, ..plain };
         assert_eq!(decide(&plain, &chain, now + Duration::from_secs(700)), Decision::AskUser { percent: 40 });
+    }
+
+    #[test]
+    fn a_short_later_note_is_added_although_its_words_are_in_the_one_before() {
+        let was = format!("{} Job 7 is blocked. Then it ran.", "Branch, jobs and next step. ".repeat(4));
+        let added = add_note(&was, "Job 7 is blocked.");
+        assert!(added.starts_with(&was) && added.matches("Job 7 is blocked.").count() == 2, "{added}");
+        // The same note again is not.
+        assert_eq!(add_note(&added, "Job 7 is blocked.\n"), added);
+        assert_eq!(add_note(&was, &was), was);
     }
 
     #[test]

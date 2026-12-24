@@ -251,7 +251,7 @@ fn tool(name: &str, id: &str, input: Value) -> Value {
     json!({"type":"tool_use","id":id,"name":name,"input":input})
 }
 
-fn fixture(t: &TempDir, records: &[Value]) -> (Session, String) {
+pub(super) fn fixture(t: &TempDir, records: &[Value]) -> (Session, String) {
     let file = t.0.join("session-1.jsonl");
     let original = records.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
     fs::write(&file, &original).unwrap();

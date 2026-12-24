@@ -347,7 +347,7 @@ pub fn provider(model: &str) -> Option<&str> {
         .then_some(id)
 }
 
-fn directory(roots: &Roots, create: bool) -> io::Result<PathBuf> {
+pub(super) fn directory(roots: &Roots, create: bool) -> io::Result<PathBuf> {
     let parent = roots.config_file().parent().expect("config parent").to_owned();
     let dir = parent.join("handover");
     if create {
@@ -383,7 +383,7 @@ fn reparse(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
-fn valid_id(id: &str) -> bool {
+pub(super) fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 

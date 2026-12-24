@@ -484,6 +484,8 @@ enum Subject {
         path: std::path::PathBuf,
         call: ItemId,
         turn: (u64, Option<u64>),
+        /// Its Enter goes although the window takes no writes (`in_place::FirstRead`).
+        unattended: bool,
     },
     /// Claude Code's list of blocked calls: its rows with their marks.
     Blocked {
@@ -2579,16 +2581,24 @@ fn handover_call(model: &Model, saved: &Path) -> Option<ItemId> {
     (call.alone && name == "Read" && prompt::same_read_path(path, saved)).then_some(call.item)
 }
 
-pub(super) fn handover_read_blocker(model: &Model, screen: &Screen, saved: &Path) -> Option<&'static str> {
-    if handover_call(model, saved).is_none() {
-        return Some("the transcript did not show a lone pending Read of the handover file");
+/// `answered`: the Read of it that has its answer already.
+pub(super) fn handover_read_blocker(
+    model: &Model,
+    screen: &Screen,
+    saved: &Path,
+    answered: Option<ItemId>,
+) -> Option<&'static str> {
+    match handover_call(model, saved) {
+        None => return Some("the transcript did not show a lone pending Read of the handover file"),
+        call if call == answered => return Some("this Read was answered"),
+        Some(_) => {}
     }
     prompt::handover_read(screen, saved)
         .is_none()
         .then_some("the terminal did not show the complete permission prompt for the exact file")
 }
 
-/// The in-place handover authorizes only a one-time Read of its saved file. Use the same
+/// The in-place handover authorizes only Reads of its saved file, each once. Use the same
 /// row-for-row subject and checked highlight/Enter as a permission card.
 pub(super) fn approve_handover_read(tab: &mut Tab, now: Instant, saved: &Path) -> bool {
     let Some(pane) = tab.pane.as_ref() else { return false };
@@ -2602,9 +2612,26 @@ pub(super) fn approve_handover_read(tab: &mut Tab, now: Instant, saved: &Path) -
     };
     let epoch = pane.chat.output_epoch;
     let turn = (pane.model.chat.generation, pane.model.chat.prompt);
-    let subject = Subject::HandoverRead { shown, path: saved.to_owned(), call, turn };
+    let subject = Subject::HandoverRead { shown, path: saved.to_owned(), call, turn, unattended: false };
     let step = Step { item: None, subject, target, then: Then::Choose, stage: Stage::Moving, due: now + STEP, epoch };
     start(tab, now, step, from)
+}
+
+/// Whether the Enter of a Yes on its way ([`approve_handover_read`]) goes although the window takes
+/// no writes.
+pub(super) fn handover_read_unattended(chat: &mut Chat, allowed: bool) {
+    if let Some(Step { subject: Subject::HandoverRead { unattended, .. }, .. }) = &mut chat.question.step {
+        *unattended = allowed;
+    }
+}
+
+/// The Yes of the handover's Read went: that one call is not answered again.
+fn handover_read_sent(chat: &mut Chat) {
+    if let Some(Step { subject: Subject::HandoverRead { call, .. }, stage: Stage::Sent, .. }) = &chat.question.step
+        && let Some(read) = &mut chat.handover_read
+    {
+        read.answered = Some(*call);
+    }
 }
 
 /// User choices take priority, even if the screen has not yet moved or the card refuses the click.
@@ -3017,6 +3044,7 @@ fn start(tab: &mut Tab, now: Instant, mut step: Step, from: usize) -> bool {
                 chat.question.focus_target = None;
             }
             chat.question.begin_step(step, now);
+            handover_read_sent(chat);
         }
         Err(error) => {
             if let Subject::HandoverRead { path, .. } = &step.subject {
@@ -3205,7 +3233,10 @@ pub(super) fn advance(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
             Action::Fail(CHANGED)
         }
         Subject::Form(run) => look_form(&tab.term.screen, &step, run, now, may_write && fresh),
-        _ => look(&tab.term.screen, &step, now, may_write && fresh),
+        subject => {
+            let allowed = may_write || matches!(subject, Subject::HandoverRead { unattended: true, .. });
+            look(&tab.term.screen, &step, now, allowed && fresh)
+        }
     };
     let epoch = tab.pane.as_ref().unwrap().chat.output_epoch;
     let result = match action {
@@ -3275,6 +3306,7 @@ pub(super) fn advance(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
                 chat.question.focus_target = None;
             }
             chat.question.step = Some(step);
+            handover_read_sent(chat);
         }
         Err(error) => {
             if let Subject::HandoverRead { path, .. } = &step.subject {

@@ -192,10 +192,6 @@ pub(crate) enum LineKind {
     Attachment,
 }
 
-pub(super) fn message_line(line: &[u8]) -> Option<(LineKind, Value)> {
-    message_line_with_meta(line).filter(|(_, value)| !flag(value, "isMeta"))
-}
-
 pub(super) fn message_line_with_meta(line: &[u8]) -> Option<(LineKind, Value)> {
     let kind = line_kind(line)?;
     let value: Value = serde_json::from_slice(line).ok()?;
