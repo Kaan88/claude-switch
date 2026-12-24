@@ -255,7 +255,9 @@ fn remarks(facts: &Facts) -> Vec<String> {
         }
     }
     if let Some(session) = facts.session.as_ref().filter(|s| known(s)) {
-        out.push(if session.counter {
+        out.push(if session.counter && !session.agents.is_zero() {
+            "Session: the worker's own counter and what the known jobs' sub-agents used.".into()
+        } else if session.counter {
             "Session: the worker's own counter.".into()
         } else {
             "Session: the sum of the jobs Switch knows.".into()

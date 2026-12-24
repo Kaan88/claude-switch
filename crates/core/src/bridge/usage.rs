@@ -8,9 +8,11 @@
 //! - **Codex** (app-server frames) reports `thread/tokenUsage/updated` with the session's running
 //!   `total` and the `last` request. A resumed session first repeats the balance it left with,
 //!   under the turn it left with: that is where this job starts, not its use. What the total grew
-//!   by afterwards is the job's. A report that repeats the total adds nothing. The request Codex
-//!   makes to compact a conversation is in neither number (checked on 2026-12-22 against the
-//!   response records of 283 jobs: equal in all 230 without a compaction, low in all 53 with one).
+//!   by afterwards is the job's. A report that repeats the total adds nothing. A sub-agent the
+//!   job starts is a thread of its own in the same stream, with its own counter: each is counted
+//!   the same way and added to the job. The request Codex makes to compact a conversation is in
+//!   neither number (checked on 2026-12-22 against the response records of 283 jobs: equal in all
+//!   230 without a compaction, low in all 53 with one).
 //! - **Antigravity** reports each step's usage once; its closing `result` is the conversation's.
 //! - **OpenCode** reports each step's tokens when it ends.
 //!
@@ -118,6 +120,9 @@ pub struct Usage {
     /// contributions by opaque thread and turn identity, never their contents.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub(super) turns: HashMap<String, (Tokens, u64)>,
+    /// The same for the turns of the job's sub-agents. `own` holds them too, `session` does not.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub(super) agent_turns: HashMap<String, (Tokens, u64)>,
     pub requests: u64,
     /// The worker's own counter of the whole session, at the job's last report.
     pub session: Option<Tokens>,
@@ -136,6 +141,33 @@ impl Usage {
     pub fn is_empty(&self) -> bool {
         self.requests == 0
     }
+
+    /// The part of `own` that the job's sub-agents used.
+    pub(super) fn agents(&self) -> Tokens {
+        let mut sum = Tokens::default();
+        self.agent_turns.values().for_each(|(tokens, _)| sum.add(tokens));
+        sum
+    }
+
+    fn count(&mut self, tokens: Tokens) {
+        self.own.add(&tokens);
+        self.requests += 1;
+    }
+}
+
+/// One Codex thread's part of a stream: the job's own, or that of a sub-agent it started. Each
+/// has a counter and turns of its own.
+#[derive(Default)]
+struct Thread {
+    /// Turns this job started, by id.
+    turns: HashSet<String>,
+    /// The running total at the last report.
+    total: Option<Tokens>,
+    /// A replay may repeat an entire earlier turn, even after a newer balance.
+    reports: HashSet<(String, Tokens)>,
+    /// With no running total there is no reliable identity, so a repeat is uncertain.
+    missing: Option<Tokens>,
+    compactions: HashSet<String>,
 }
 
 /// A stream can be replaced by another of exactly the same length.
@@ -166,15 +198,10 @@ pub struct Meter {
     carry: Vec<u8>,
     skipping: bool,
     stamp: Option<Stamp>,
-    /// A replay may repeat an entire earlier turn, even after a newer balance.
-    reports: HashSet<(String, Tokens)>,
-    /// With no running total there is no reliable identity, so a repeat is uncertain.
-    missing: Option<Tokens>,
-    thread: Option<String>,
-    /// Turns this job started, by id.
-    turns: HashSet<String>,
-    /// Codex's running total at the last report.
-    total: Option<Tokens>,
+    /// Codex: the job's own thread, the first one named, and its sub-agents' by id.
+    main: Option<String>,
+    thread: Thread,
+    agents: HashMap<String, Thread>,
     /// Antigravity: what each step was counted as, so that a step reported again replaces it.
     steps: HashMap<(String, u64), Tokens>,
     /// OpenCode: the steps counted.
@@ -190,11 +217,9 @@ impl Meter {
             carry: Vec::new(),
             skipping: false,
             stamp: None,
-            reports: HashSet::new(),
-            missing: None,
-            thread: None,
-            turns: HashSet::new(),
-            total: None,
+            main: None,
+            thread: Thread::default(),
+            agents: HashMap::new(),
             steps: HashMap::new(),
             parts: HashSet::new(),
             usage: Usage::default(),
@@ -243,8 +268,9 @@ impl Meter {
         if self.offset < len {
             return Ok(true);
         }
-        if finished && (self.skipping || !self.carry.iter().all(u8::is_ascii_whitespace)) {
-            if !self.skipping && serde_json::from_slice::<serde::de::IgnoredAny>(&self.carry).is_ok() {
+        // A line being skipped was judged by its start.
+        if finished && !self.carry.iter().all(u8::is_ascii_whitespace) {
+            if serde_json::from_slice::<serde::de::IgnoredAny>(&self.carry).is_ok() {
                 let line = std::mem::take(&mut self.carry);
                 self.line(&line);
             } else {
@@ -259,9 +285,10 @@ impl Meter {
             let newline = bytes.iter().position(|&b| b == b'\n');
             if !self.skipping {
                 self.carry.extend_from_slice(&bytes[..newline.unwrap_or(bytes.len())]);
-                // No report is near this long: it is a tool's output.
+                // No report is near this long: it is a tool's output, or the history a resumed
+                // session begins with.
                 if self.carry.len() > MAX_LINE {
-                    self.usage.unsure = true;
+                    self.usage.unsure |= may_count(&self.carry);
                     self.carry = Vec::new();
                     self.skipping = true;
                 }
@@ -297,32 +324,31 @@ impl Meter {
         }
     }
 
-    fn count(&mut self, tokens: Tokens) {
-        self.usage.own.add(&tokens);
-        self.usage.requests += 1;
-    }
-
     fn codex(&mut self, method: &str, params: &Value) {
-        if let Some(thread) = str_field(params, "threadId")
-            && self.thread.get_or_insert_with(|| thread.to_owned()).as_str() != thread
-        {
-            self.usage.unsure = true;
-            return;
+        let named = str_field(params, "threadId");
+        if self.main.is_none() {
+            self.main = named.map(str::to_owned);
         }
+        let agent = named.filter(|id| self.main.as_deref() != Some(id));
+        let thread = match agent {
+            Some(id) => self.agents.entry(id.to_owned()).or_default(),
+            None => &mut self.thread,
+        };
+        let main = agent.is_none();
         match method {
             "turn/started" => {
                 if let Some(id) = str_field(&params["turn"], "id") {
-                    self.turns.insert(id.to_owned());
+                    thread.turns.insert(id.to_owned());
                 }
             }
             "item/completed" if str_field(&params["item"], "type") == Some("contextCompaction") => {
-                if str_field(params, "turnId").is_some_and(|id| !self.turns.contains(id))
-                    || str_field(&params["item"], "id").is_some_and(|id| !self.parts.insert(id.to_owned()))
+                if str_field(params, "turnId").is_some_and(|id| !thread.turns.contains(id))
+                    || str_field(&params["item"], "id").is_some_and(|id| !thread.compactions.insert(id.to_owned()))
                 {
                     return;
                 }
                 self.usage.compactions += 1;
-                self.usage.compacted = true;
+                self.usage.compacted |= main;
             }
             "thread/tokenUsage/updated" => {
                 let usage = &params["tokenUsage"];
@@ -330,15 +356,17 @@ impl Meter {
                     self.usage.unsure = true;
                     return;
                 };
-                let ours = self.turns.contains(id);
+                let ours = thread.turns.contains(id);
                 let last = Tokens::codex(&usage["last"]);
                 let grew = if let Some(total) = Tokens::codex(&usage["total"]) {
-                    if !self.reports.insert((id.to_owned(), total)) {
+                    if !thread.reports.insert((id.to_owned(), total)) {
                         return;
                     }
-                    self.missing = None;
-                    let before = self.total.replace(total);
-                    self.usage.session = Some(total);
+                    thread.missing = None;
+                    let before = thread.total.replace(total);
+                    if main {
+                        self.usage.session = Some(total);
+                    }
                     if !ours {
                         return;
                     }
@@ -349,13 +377,15 @@ impl Meter {
                     }
                 } else {
                     // Do not later charge this request again as part of a larger delta.
-                    self.total = None;
-                    self.usage.session = None;
+                    thread.total = None;
+                    if main {
+                        self.usage.session = None;
+                    }
                     self.usage.unsure = true;
-                    if !ours || self.missing == last {
+                    if !ours || thread.missing == last {
                         return;
                     }
-                    self.missing = last;
+                    thread.missing = last;
                     None
                 };
                 let grew = match grew {
@@ -373,15 +403,19 @@ impl Meter {
                 if last.is_none() {
                     self.usage.unsure = true;
                 }
-                if let Some(thread) = &self.thread {
+                if let Some(thread) = agent.or(self.main.as_deref()) {
                     let key = crate::handed_over::prompt_digest(&format!("{thread}\0{id}"));
-                    let (tokens, requests) = self.usage.turns.entry(key).or_default();
+                    let turns = if main { &mut self.usage.turns } else { &mut self.usage.agent_turns };
+                    let (tokens, requests) = turns.entry(key).or_default();
                     tokens.add(&grew);
                     *requests += 1;
                 }
-                self.count(grew);
-                self.usage.last = last.filter(|l| l.input() > 0);
-                self.usage.compacted = false;
+                self.usage.count(grew);
+                // How large the job's own conversation is: a sub-agent's says nothing of that.
+                if main {
+                    self.usage.last = last.filter(|l| l.input() > 0);
+                    self.usage.compacted = false;
+                }
             }
             _ => {}
         }
@@ -401,7 +435,7 @@ impl Meter {
                     return;
                 };
                 match self.steps.insert((conversation.to_owned(), step), tokens) {
-                    None => self.count(tokens),
+                    None => self.usage.count(tokens),
                     Some(old) => {
                         // Reported again: the newer count stands for the older one.
                         self.usage.own = self.usage.own.since(&old).unwrap_or_default();
@@ -429,9 +463,48 @@ impl Meter {
         if !self.parts.insert(id.to_owned()) {
             return;
         }
-        self.count(tokens);
+        self.usage.count(tokens);
         self.usage.last = Some(tokens);
     }
+}
+
+/// Whether a line too long to be read may be one that is counted, by the fields it starts with.
+/// True when they do not tell.
+fn may_count(line: &[u8]) -> bool {
+    fn value(rest: &mut &[u8]) -> Option<Value> {
+        let mut values = serde_json::Deserializer::from_slice(rest).into_iter();
+        let value = values.next()?.ok()?;
+        *rest = &rest[values.byte_offset()..];
+        Some(value)
+    }
+    fn mark(rest: &mut &[u8], mark: u8) -> Option<()> {
+        *rest = rest.trim_ascii_start().strip_prefix(&[mark])?;
+        Some(())
+    }
+    fn says(mut rest: &[u8]) -> Option<bool> {
+        mark(&mut rest, b'{')?;
+        loop {
+            let Value::String(name) = value(&mut rest)? else { return None };
+            mark(&mut rest, b':')?;
+            // An answer to the bridge's own request, such as a resumed session's history.
+            if matches!(name.as_str(), "result" | "error") {
+                return Some(false);
+            }
+            if rest.trim_ascii_start().starts_with(b"{") {
+                return None;
+            }
+            let value = value(&mut rest)?;
+            match (name.as_str(), value.as_str()) {
+                ("method", Some(method)) => {
+                    return Some(matches!(method, "thread/tokenUsage/updated" | "turn/started"));
+                }
+                ("event", Some(event)) => return Some(matches!(event, "step_update" | "result")),
+                ("type", Some(kind)) => return Some(kind == "step_finish"),
+                _ => mark(&mut rest, b',')?,
+            }
+        }
+    }
+    says(&line[..line.len().min(4096)]).unwrap_or(true)
 }
 
 #[cfg(test)]

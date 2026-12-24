@@ -273,17 +273,8 @@ fn a_resumed_job_that_repeats_a_whole_previous_turn_only_pays_for_the_new_one() 
     for (id, at) in [("job_a_1", 200), ("job_a_2", 300)] {
         job(&state, id, "done", "thread", &dir.0, at);
     }
-    let frames = |text: &str| {
-        let mut out = String::new();
-        for line in text.lines() {
-            let mut frame: serde_json::Value = serde_json::from_str(line).unwrap();
-            frame["params"]["threadId"] = json!("thread");
-            out.push_str(&format!("{frame}\n"));
-        }
-        out
-    };
-    let first = frames(&stream("turn1", 0, &[422_170_000]));
-    let next = frames(&stream("turn2", 422_170_000, &[30_050_000]));
+    let first = in_thread("thread", &stream("turn1", 0, &[422_170_000]));
+    let next = in_thread("thread", &stream("turn2", 422_170_000, &[30_050_000]));
     put(&state.join("job_a_1.jsonl"), &first);
     put(&state.join("job_a_2.jsonl"), &format!("{first}{next}"));
     let file = dir.0.join("worker-usage.json");
@@ -294,6 +285,52 @@ fn a_resumed_job_that_repeats_a_whole_previous_turn_only_pays_for_the_new_one() 
         assert_eq!(facts.session.unwrap().tokens.total(), 452_220_000);
         assert_eq!(facts.branch.unwrap().1.tokens.total(), 452_220_000);
     }
+}
+
+/// `stream` as the thread `thread`.
+fn in_thread(thread: &str, text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        let mut frame: serde_json::Value = serde_json::from_str(line).unwrap();
+        frame["params"]["threadId"] = json!(thread);
+        out.push_str(&format!("{frame}\n"));
+    }
+    out
+}
+
+#[test]
+fn a_sub_agents_use_is_in_the_job_and_the_session_once_also_after_a_resume() {
+    let dir = TempDir::new("ledger-agents");
+    let state = dir.0.join("state");
+    for (id, at) in [("job_a_1", 200), ("job_a_2", 300)] {
+        job(&state, id, "done", "s1", &dir.0, at);
+    }
+    let first = in_thread("main", &stream("m1", 0, &[1_000])) + &in_thread("sub", &stream("s1", 0, &[70, 30]));
+    // The second job's stream repeats the first one's turns, and both threads go on.
+    let next = in_thread("main", &stream("m2", 1_000, &[500])) + &in_thread("sub", &stream("s2", 100, &[7]));
+    put(&state.join("job_a_1.jsonl"), &first);
+    put(&state.join("job_a_2.jsonl"), &format!("{first}{next}"));
+    let mut book = Book::new(None);
+    let mut own = |id: &str| {
+        let facts = book.refresh(&read(&state), &key(&state, id), FOREVER).0.unwrap();
+        let session = facts.session.unwrap();
+        assert_eq!((session.tokens.total(), session.counter, session.unsure), (1_607, true, 0), "{id}");
+        (facts.own.tokens.total(), facts.own.agents.total())
+    };
+    assert_eq!(own("job_a_1"), (1_100, 100));
+    assert_eq!(own("job_a_2"), (507, 7));
+}
+
+#[test]
+fn a_resumed_sessions_long_history_does_not_take_the_hint_away() {
+    let dir = TempDir::new("ledger-history");
+    let state = dir.0.join("state");
+    job(&state, "job_a_1", "done", "s1", &dir.0, 200);
+    let history = "z".repeat(super::super::log::MAX_LINE + 10);
+    let history = format!(r#"{{"id":2,"result":{{"thread":{{"turns":"{history}"}}}}}}"#);
+    put(&state.join("job_a_1.jsonl"), &format!("{history}\n{}", stream("t", 5_000_000, &[LARGE])));
+    let facts = Book::new(None).refresh(&read(&state), &key(&state, "job_a_1"), FOREVER).0.unwrap();
+    assert_eq!((facts.own.unsure, facts.large.map(|t| t.input())), (0, Some(LARGE)));
 }
 
 #[cfg(target_os = "linux")]

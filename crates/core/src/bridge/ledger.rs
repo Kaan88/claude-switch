@@ -184,7 +184,10 @@ pub fn note_branch(path: &Path, dir: &Path, id: &str) -> bool {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Totals {
     pub tokens: Tokens,
-    /// `tokens` is the worker's own counter of the session, which holds more than these jobs.
+    /// The part of `tokens` that the jobs' sub-agents used.
+    pub agents: Tokens,
+    /// `tokens` is the worker's own counter of the session, which holds more than these jobs, with
+    /// `agents`, which it leaves out.
     pub counter: bool,
     pub jobs: usize,
     /// Jobs with no count: a stream of another kind, gone, or without a report.
@@ -212,6 +215,7 @@ impl Totals {
                 continue;
             };
             totals.tokens.add(&usage.own);
+            totals.agents.add(&usage.agents());
             totals.live += usize::from(r.counted_to.is_none());
             totals.stopped += usize::from(r.stopped);
             totals.unsure += usize::from(usage.unsure);
@@ -520,14 +524,14 @@ impl Book {
 /// Assign a replayed turn to the first job that ran it. Keep the raw counts on disk
 /// so the order in which the logs are read cannot change the result.
 fn without_replays(records: &Records) -> std::borrow::Cow<'_, Records> {
-    let mut ordered: Vec<_> =
-        records.iter().filter(|(_, r)| r.usage.as_ref().is_some_and(|u| !u.turns.is_empty())).collect();
+    let turned = |u: &Usage| !u.turns.is_empty() || !u.agent_turns.is_empty();
+    let mut ordered: Vec<_> = records.iter().filter(|(_, r)| r.usage.as_ref().is_some_and(turned)).collect();
     ordered.sort_by_key(|(_, r)| r.started_ms);
     let mut seen = HashMap::new();
     let mut result = std::borrow::Cow::Borrowed(records);
     for (key, record) in ordered {
         let Some(usage) = &record.usage else { continue };
-        for (id, &(tokens, count)) in &usage.turns {
+        for (id, &(tokens, count)) in usage.turns.iter().chain(&usage.agent_turns) {
             if let Some((previous, at, job)) = seen.insert(id, (tokens, record.started_ms, &key.1)) {
                 if job == &key.1 && at == record.started_ms {
                     continue;
@@ -537,6 +541,7 @@ fn without_replays(records: &Records) -> std::borrow::Cow<'_, Records> {
                 let Some(u) = result.to_mut().get_mut(key).and_then(|r| r.usage.as_mut()) else { continue };
                 if tokens == previous {
                     u.own = u.own.since(&tokens).unwrap_or_default();
+                    u.agent_turns.remove(id);
                     u.requests = u.requests.saturating_sub(count);
                     if u.requests == 0 {
                         u.last = None;
@@ -559,7 +564,8 @@ fn on_branch(job: &Record, other: &Record) -> bool {
 }
 
 /// A session's sum: the worker's own counter where it has one (it also holds jobs the bridge has
-/// forgotten), with what started after it; else the sum of the jobs known.
+/// forgotten), with what started after it and what the known jobs' sub-agents used, which have
+/// counters of their own; else the sum of the jobs known.
 fn session_totals(records: &[(&Key, &Record)]) -> Totals {
     let mut totals = Totals::of(records.iter().copied());
     let counter = |r: &Record| r.usage.as_ref().and_then(|u| u.session);
@@ -570,10 +576,12 @@ fn session_totals(records: &[(&Key, &Record)]) -> Totals {
     let later = Totals::of(records.iter().copied().filter(|(_, r)| r.started_ms > newest.started_ms));
     let mut whole = counter(newest).unwrap_or_default();
     whole.add(&later.tokens);
+    whole.add(&totals.agents.since(&later.agents).unwrap_or_default());
     // A counter can reset below an earlier session balance while still exceeding the sum
     // of our own jobs. Compare every component, including cache and reasoning, independently.
+    let of_thread = |r: &Record| r.usage.as_ref().and_then(|u| u.own.since(&u.agents()));
     let mut by_time: Vec<_> =
-        records.iter().filter_map(|(_, r)| Some((r.started_ms, counter(r)?, r.usage.as_ref()?.own))).collect();
+        records.iter().filter_map(|(_, r)| Some((r.started_ms, counter(r)?, of_thread(r)?))).collect();
     by_time.sort_by_key(|&(start, ..)| start);
     let consistent = by_time.windows(2).all(|pair| {
         let [(start, before, _), (next, after, own)] = pair else { return false };

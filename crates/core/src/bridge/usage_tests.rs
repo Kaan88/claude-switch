@@ -198,7 +198,82 @@ fn a_very_large_stream_is_read_in_steps_and_skips_a_huge_line() {
     }
     assert!(reads >= 12, "{reads} reads");
     assert_eq!((meter.usage().own.total(), meter.usage().requests), (330, 2));
+    assert!(!meter.usage().unsure, "a tool's output is no report");
     assert_eq!(meter.offset(), text.len() as u64);
+}
+
+/// The count is unsure only when the line left out may have been a report.
+#[test]
+fn a_huge_line_makes_the_count_unsure_only_when_it_may_be_a_report() {
+    let long = "x".repeat(MAX_LINE + 10);
+    let history = format!(r#"{{"id":2,"result":{{"thread":{{"id":"t","turns":"{long}"}}}}}}"#);
+    for (tag, line, unsure) in [
+        ("history", history, false),
+        ("error", format!(r#"{{"id": 2, "error": "{long}"}}"#), false),
+        ("opencode-tool", format!(r#"{{"type":"tool_use","timestamp":1,"part":"{long}"}}"#), false),
+        ("report", format!(r#"{{"method":"thread/tokenUsage/updated","params":"{long}"}}"#), true),
+        ("turn", format!(r#"{{"method":"turn/started","params":"{long}"}}"#), true),
+        ("opencode-step", format!(r#"{{"timestamp":1,"type":"step_finish","part":"{long}"}}"#), true),
+        ("agy-step", format!(r#"{{"event":"step_update","step_update":"{long}"}}"#), true),
+        ("params-first", format!(r#"{{"params":{{"text":"{long}"}},"method":"item/completed"}}"#), true),
+        ("no-record", long.clone(), true),
+    ] {
+        let rest = lines(&[started("a"), codex("a", [100, 0, 10, 0], [100, 0, 10, 0])]);
+        let usage = usage_of(&format!("usage-huge-{tag}"), &format!("{line}\n{rest}"));
+        assert_eq!((usage.own.total(), usage.unsure), (110, unsure), "{tag}");
+        // Cut off as the last line, it is judged the same.
+        let usage = usage_of(&format!("usage-huge-end-{tag}"), &format!("{rest}{line}"));
+        assert_eq!((usage.own.total(), usage.unsure), (110, unsure), "{tag} at the end");
+    }
+}
+
+/// `event` in the thread `thread`.
+fn of(thread: &str, mut event: Value) -> Value {
+    event["params"]["threadId"] = json!(thread);
+    event
+}
+
+#[test]
+fn a_sub_agents_use_is_the_jobs_and_each_thread_keeps_its_own_balance() {
+    let compacted = json!({"method": "item/completed", "params": {"turnId": "s1",
+        "item": {"type": "contextCompaction", "id": "c"}}});
+    let sub = codex("s1", [70, 20, 7, 0], [70, 20, 7, 0]);
+    let usage = usage_of(
+        "usage-agents",
+        &lines(&[
+            codex("old", [1_000, 0, 100, 0], [10, 0, 1, 0]),
+            started("a"),
+            codex("a", [1_100, 0, 110, 0], [100, 0, 10, 0]),
+            of("sub", started("s1")),
+            of("sub", sub.clone()),
+            // Another one, whose first turn has the same id.
+            of("other", started("s1")),
+            of("other", codex("s1", [5, 0, 1, 0], [5, 0, 1, 0])),
+            codex("a", [1_300, 0, 130, 0], [200, 0, 20, 0]),
+            of("sub", sub),
+            of("sub", codex("s1", [170, 20, 17, 0], [100, 0, 10, 0])),
+            of("sub", compacted),
+        ]),
+    );
+    assert_eq!((usage.own.total(), usage.agents().total(), usage.requests), (330 + 187 + 6, 187 + 6, 5));
+    assert_eq!(usage.session.unwrap().total(), 1_430, "the session's own counter");
+    assert_eq!(usage.last.unwrap().input(), 200, "the job's own conversation, not a sub-agent's");
+    assert!(!usage.unsure && !usage.compacted);
+    assert_eq!(usage.compactions, 1);
+}
+
+#[test]
+fn a_sub_agents_earlier_balance_is_not_the_jobs() {
+    let usage = usage_of(
+        "usage-agent-resumed",
+        &lines(&[
+            started("a"),
+            of("sub", codex("before", [5_000, 0, 500, 0], [50, 0, 5, 0])),
+            of("sub", started("s2")),
+            of("sub", codex("s2", [5_100, 0, 510, 0], [100, 0, 10, 0])),
+        ]),
+    );
+    assert_eq!((usage.own.total(), usage.requests, usage.unsure), (110, 1, false));
 }
 
 #[test]
