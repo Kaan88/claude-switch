@@ -275,6 +275,8 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
 
 ## Completed follow-ups
 
+- A waiting goal leaves steering available and takes pending reports on its first turn. Tested with two workers and idle submissions. No Windows window check.
+
 - ChatGPT sign-in distinguishes reauthorization from a different account. The user still needs to try two accounts
   and workspaces in a running app. The refusal reported after signing out remains unexplained.
 - Ctrl+K opens the palette and Ctrl+N opens New session in chat. With terminal focus the palette shortcut is Ctrl+Shift+K. Covered by automated tests. No Windows window check.

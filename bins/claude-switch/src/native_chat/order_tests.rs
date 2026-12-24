@@ -6,7 +6,7 @@
 //! - A message has one automatic sender at most, and goes in once.
 //! - Stop ends all of them; "Stop and send now" sends its batch and nothing else.
 //! - Otherwise messages and goals go in the order in which the user sent them, a message to the model
-//!   it was sent for.
+//!   it was sent for. Steering queued on a running turn precedes a goal waiting for that turn to end.
 //! - A message that goes by itself says so, and one that says so does go.
 //! - A handover comes after every message sent before it.
 //! - A handover and a model change that waits are never there together: the later one is refused.
@@ -29,6 +29,7 @@ use crate::opencode_chat::types::Command;
 struct Sent {
     id: String,
     goal: bool,
+    queued_on_turn: bool,
     /// When it was pressed last, and for which model; `None` while it waits for a press.
     pressed: Option<(usize, String)>,
     /// It went in, or was taken back or replaced: it never goes (again).
@@ -172,8 +173,13 @@ impl Run {
         self.presses += 1;
         let pressed = Some((self.presses, self.target()));
         match self.sent.iter_mut().find(|s| s.id == id) {
-            Some(sent) => sent.pressed = pressed,
-            None => self.sent.push(Sent { id: id.into(), goal, pressed, done: false, cut: false }),
+            Some(sent) => {
+                sent.pressed = pressed;
+                sent.queued_on_turn = false;
+            }
+            None => {
+                self.sent.push(Sent { id: id.into(), goal, queued_on_turn: false, pressed, done: false, cut: false })
+            }
         }
     }
 
@@ -195,6 +201,11 @@ impl Run {
                     }
                 }
                 Update::Items { .. } => {}
+            }
+        }
+        for row in self.status.outgoing.iter().filter(|o| o.state == SendState::Queued) {
+            if let Some(sent) = self.sent.iter_mut().find(|s| s.id == row.id) {
+                sent.queued_on_turn = true;
             }
         }
         // A picture the model cannot take, or may not: its row asks for a press from here on.
@@ -333,10 +344,11 @@ impl Run {
                 if !self.sent[i].goal && body["model"] != target.as_str() {
                     self.fail(&format!("{} was for {target}, not {}", self.sent[i].id, body["model"]));
                 }
-                let before = self
-                    .sent
-                    .iter()
-                    .find(|s| !s.done && s.pressed.as_ref().is_some_and(|(earlier, _)| *earlier < press));
+                let before = self.sent.iter().find(|s| {
+                    !s.done
+                        && !(s.goal && self.sent[i].queued_on_turn)
+                        && s.pressed.as_ref().is_some_and(|(earlier, _)| *earlier < press)
+                });
                 if let Some(before) = before {
                     self.fail(&format!("{} went in before {}", self.sent[i].id, before.id));
                 }
@@ -567,7 +579,8 @@ impl Run {
                 let mut reviewer = inner.session.reviewer();
                 reviewer.model = "reviewer".into();
                 assert!(inner.session.request_goal(false));
-                *self.meter.goal.lock().unwrap() = Some(goal::Goal::start(&id, 1, reviewer));
+                *self.meter.goal.lock().unwrap() =
+                    Some(goal::Goal::start(&id, 1, reviewer).with_baseline(&inner.session));
                 drop(inner);
                 for old in self.sent.iter_mut().filter(|s| s.goal) {
                     old.done = true;

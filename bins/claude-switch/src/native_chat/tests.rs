@@ -1907,22 +1907,99 @@ fn a_goal_and_a_message_go_in_the_order_they_were_sent() {
     let first = model.model_requests()[0].json()["messages"].to_string();
     assert!(first.contains("Before the goal") && !first.contains("Verify changes"), "{first}");
 
-    // The goal first: a message sent before it could start does not overtake it.
-    let (model, mut pane, finish) = with_a_running_turn("goal-first");
+    // While idle the goal owns the next turn, even before the port's first drain.
+    let model = FakeModel::start((0..6).map(|_| answer("Done.")).collect());
+    let mut pane = open(&model, &tempfile_dir("goal-first"));
     start_goal(&pane, "reviewer", 1);
     pane.port.submitting(&["message".into()]);
     pane.send(2, "message", "After the goal");
-    pane.drain();
-    assert_eq!(pane.status.native_line, [("message".to_owned(), AFTER_GOAL)]);
-    finish.send(()).unwrap();
     let last = || model.model_requests().last().map(|r| r.json()["messages"].to_string()).unwrap_or_default();
-    pane.until("the message sent", |_| last().contains("After the goal"));
+    pane.until("both sent", |_| last().contains("After the goal"));
     let last = last();
     assert!(last.find("Verify changes").is_some_and(|goal| Some(goal) < last.find("After the goal")), "{last}");
+    for text in ["Verify changes", "After the goal"] {
+        assert_eq!(last.matches(text).count(), 1);
+    }
 }
 
-/// A turn that fails gives its queued message back. One sent later, which waited for a goal, is held
-/// behind it: it does not go in alone, into the same failure.
+#[test]
+fn a_message_steers_the_next_step_even_when_a_goal_waits() {
+    let (release, gate) = mpsc::channel();
+    let read = fake::anthropic_turn(&[], &[Call("read", "Read", json!({"file_path":"README.md"}))], Tokens::default());
+    let model = FakeModel::start(vec![
+        Reply::Gate(gate, Box::new(read)),
+        answer("First done."),
+        answer("Goal done."),
+        answer(r#"{"verdict":"met","reason":"done","changed":true}"#),
+    ]);
+    let mut pane = open(&model, &tempfile_dir("goal-steer"));
+    pane.send(1, "first", "Begin");
+    pane.until("turn running", |_| model.model_requests().len() == 1);
+    start_goal(&pane, "reviewer", 1);
+    pane.port.submitting(&["steer".into()]);
+    pane.send(2, "steer", "Change course");
+    release.send(()).unwrap();
+    pane.until("next inference", |_| model.model_requests().len() >= 2);
+    let second = model.model_requests()[1].json()["messages"].to_string();
+    assert!(second.contains("Change course") && !second.contains("Verify changes"), "{second}");
+    pane.until("goal starts", |_| model.model_requests().len() >= 3);
+    let third = model.model_requests()[2].json()["messages"].to_string();
+    for text in ["Verify changes", "Change course"] {
+        assert_eq!(third.matches(text).count(), 1, "{third}");
+    }
+}
+
+#[test]
+fn a_goal_takes_the_first_background_report_before_a_news_only_turn() {
+    use claude_switch_agent::Answer;
+    let (finish, first) = mpsc::channel();
+    let (finish_second, second) = mpsc::channel();
+    let (finish_goal, goal) = mpsc::channel();
+    let ask = || fake::anthropic_turn(&[], &[Call("b", "Bash", json!({"command":"echo test"}))], Tokens::default());
+    let task = |id| Call(id, "Task", json!({"description":id,"prompt":"inspect","run_in_background":true}));
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[task("one"), task("two")], Tokens::default()),
+        ask(),
+        ask(),
+        ask(),
+        Reply::Gate(first, Box::new(answer("Parent finished."))),
+        Reply::Gate(second, Box::new(answer("SECOND_REPORT"))),
+        answer("FIRST_REPORT"),
+        Reply::Gate(goal, Box::new(answer("Goal round finished."))),
+        answer("Both received."),
+        answer(r#"{"verdict":"met","reason":"done","changed":true}"#),
+    ]);
+    let mut pane = open(&model, &tempfile_dir("goal-reports"));
+    let session = pane.port.inner.lock().unwrap().session.clone();
+    pane.send(1, "first", "Start workers");
+    pane.until("all three permissions", |_| {
+        session.is_asking() && session.children().iter().filter(|c| !c.asks.is_empty()).count() == 2
+    });
+    session.answer("b", Answer::Reject);
+    pane.until("parent still running", |_| model.model_requests().len() == 5);
+    start_goal(&pane, "reviewer", 1);
+    let children = session.children();
+    session.answer_child(&children[1].id, "b", Answer::Reject);
+    pane.until("second worker running", |_| model.model_requests().len() == 6);
+    session.answer_child(&children[0].id, "b", Answer::Reject);
+    pane.until("first report ready", |_| session.has_pending_news());
+    finish.send(()).unwrap();
+    pane.until("next turn", |_| model.model_requests().len() >= 8);
+    let turn = model.model_requests()[7].json()["messages"].to_string();
+    assert!(turn.contains("Verify changes") && turn.contains("FIRST_REPORT"), "{turn}");
+    finish_second.send(()).unwrap();
+    pane.until("second report ready", |_| session.has_pending_news());
+    finish_goal.send(()).unwrap();
+    pane.until("second report reaches the model", |_| {
+        model.model_requests().iter().skip(8).any(|r| r.json()["messages"].to_string().contains("SECOND_REPORT"))
+    });
+    let transcript = session.conversation().messages().iter().map(|m| m.as_concat_text()).collect::<String>();
+    for text in ["Verify changes", "FIRST_REPORT", "SECOND_REPORT"] {
+        assert_eq!(transcript.matches(text).count(), 1);
+    }
+}
+
+/// A failed turn gives both steering messages back, in the original order.
 #[test]
 fn a_message_behind_a_goal_is_held_when_the_turn_fails() {
     let (finish, gate) = mpsc::channel();
@@ -1935,7 +2012,8 @@ fn a_message_behind_a_goal_is_held_when_the_turn_fails() {
     start_goal(&pane, "reviewer", 1);
     pane.send(3, "later", "Later");
     pane.drain();
-    assert_eq!(pane.status.native_line, [("later".to_owned(), AFTER_GOAL)]);
+    assert!(pane.status.native_line.is_empty());
+    assert_eq!(pane.status.outgoing.len(), 2);
     finish.send(()).unwrap();
     pane.until("the turn failed", |p| p.status.run == RunState::Idle);
     settle(&mut pane);
@@ -2703,8 +2781,9 @@ fn work_that_ends_while_the_user_types_starts_turns_and_leaves_the_draft() {
 fn start_goal(pane: &Pane, reviewer: &str, rounds: u8) {
     let mut config = pane.port.inner.lock().unwrap().session.reviewer();
     config.model = reviewer.into();
-    *pane.port.inner.lock().unwrap().meter.goal.lock().unwrap() =
-        Some(goal::Goal::start("Verify changes", rounds, config));
+    let inner = pane.port.inner.lock().unwrap();
+    *inner.meter.goal.lock().unwrap() =
+        Some(goal::Goal::start("Verify changes", rounds, config).with_baseline(&inner.session));
 }
 
 #[test]

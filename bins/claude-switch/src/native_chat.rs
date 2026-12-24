@@ -328,12 +328,12 @@ impl Meter {
             next.selection_invalid.store(invalid, Ordering::Release);
             slot.upgrade()
         };
-        if let Some(session) = next_session {
+        if let Some(session) = next_session.as_ref() {
             if invalid {
                 session.selection_invalid(true);
             }
             if let Some(pick) = pending_switch.as_ref() {
-                next.hold_switch(&session, pick);
+                next.hold_switch(session, pick);
             }
         }
 
@@ -356,7 +356,7 @@ impl Meter {
         match kind {
             ReplaceKind::ModelSwitch { reviewer } => {
                 if let Some(mut g) = goal.lock().unwrap().take() {
-                    g.switched(reviewer.map(|c| *c));
+                    g.switched(next_session.as_ref(), reviewer.map(|c| *c));
                     *next.goal.lock().unwrap() = Some(g);
                 }
                 *next.switch_sends.lock().unwrap() = std::mem::take(&mut *switch_sends.lock().unwrap());
@@ -374,7 +374,7 @@ impl Meter {
             ReplaceKind::McpRestart | ReplaceKind::FolderMove { .. } => {
                 *next.limit.lock().unwrap() = std::mem::take(&mut *limit.lock().unwrap());
                 if let Some(mut g) = goal.lock().unwrap().take() {
-                    g.switched(None);
+                    g.switched(next_session.as_ref(), None);
                     *next.goal.lock().unwrap() = Some(g);
                 }
                 *next.switch_sends.lock().unwrap() = std::mem::take(&mut *switch_sends.lock().unwrap());
@@ -1403,7 +1403,13 @@ impl Inner {
             self.stopping = false;
         }
         // A goal waits for a staged undo itself: the message says so then, instead of waiting too.
-        if message.behind.is_some() && message.behind == self.goal_first() && self.session.staged().is_none() {
+        // Only idle submissions compete with the goal for a new turn.
+        // A running turn takes steering at its next step.
+        if message.behind.is_some()
+            && !self.session.is_running()
+            && message.behind == self.goal_first()
+            && self.session.staged().is_none()
+        {
             return Turn::Wait(AFTER_GOAL);
         }
         if text.pictures.is_empty() {

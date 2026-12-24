@@ -113,6 +113,7 @@ struct Answered {
 pub(crate) struct Goal {
     /// Tells this goal from the one set before or after it with the same words.
     serial: u64,
+    pending: Option<claude_switch_agent::session::PendingGoal>,
     pub text: String,
     pub active: bool,
     round: u8,
@@ -184,6 +185,7 @@ impl Goal {
     pub fn restored(text: &str) -> Self {
         static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
+            pending: None,
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             text: text.into(),
             active: false,
@@ -223,6 +225,9 @@ impl Goal {
     /// Records the shells and subagents that already run when this goal starts, so that unrelated
     /// work does not hold it.
     pub fn with_baseline(mut self, session: &Session) -> Self {
+        if self.unstarted().is_some() {
+            self.pending = Some(session.hold_for_goal());
+        }
         self.baseline_ids = running_work(session);
         self
     }
@@ -247,7 +252,10 @@ impl Goal {
     }
 
     /// The same conversation goes on in another session, whose versions start again.
-    pub fn switched(&mut self, reviewer: Option<Config>) {
+    pub fn switched(&mut self, session: Option<&Session>, reviewer: Option<Config>) {
+        if self.unstarted().is_some() {
+            self.pending = session.map(Session::hold_for_goal);
+        }
         self.seen = None;
         if !self.active {
             return;
@@ -268,6 +276,7 @@ impl Goal {
     }
 
     pub fn pause(&mut self, note: &str) {
+        self.pending = None;
         self.active = false;
         self.needs_budget = false;
         self.note = note.to_owned();
@@ -550,6 +559,7 @@ impl Goal {
         if let Some(next) = &self.next
             && session.send_if_idle(next.as_str())
         {
+            self.pending = None;
             self.round += 1;
             self.next = None;
             return true;

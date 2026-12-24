@@ -361,6 +361,22 @@ pub struct Session {
     inner: Arc<Inner>,
 }
 
+/// An unstarted goal owns the next automatic turn. Replacing or clearing
+/// the goal must release that place even if no further tab event comes.
+pub struct PendingGoal(std::sync::Weak<Inner>);
+
+impl Drop for PendingGoal {
+    fn drop(&mut self) {
+        let Some(inner) = self.0.upgrade() else { return };
+        let mut state = inner.state.lock().unwrap();
+        state.pending_goals -= 1;
+        if state.pending_goals == 0 && !state.running && !state.closed {
+            drop(state);
+            inner.wake_soon();
+        }
+    }
+}
+
 /// A permission pause resumes the same submission. Only an automatic
 /// handover keeps its verified request provider through the turn.
 #[derive(Clone)]
@@ -486,6 +502,7 @@ struct State {
     /// The window moves the tab to another model. Only same-endpoint reports may start.
     switching: bool,
     report_before_switch: bool,
+    pending_goals: usize,
     wake_refusal: Option<&'static str>,
     /// A pending model pick was invalidated: the session stays suspended for automatic and new
     /// requests until the window clears it on a valid choice.
@@ -2122,6 +2139,13 @@ impl Session {
         Some((n, reason))
     }
 
+    /// Reserve the next automatic turn for a goal's first prompt, which
+    /// collects pending reports in the same write as the prompt.
+    pub fn hold_for_goal(&self) -> PendingGoal {
+        self.inner.state.lock().unwrap().pending_goals += 1;
+        PendingGoal(Arc::downgrade(&self.inner))
+    }
+
     /// True only when finished background work waits AND an automatic wake turn is actually
     /// permitted to deliver it (waking enabled, not quiet/stopped, not handing over, no staged
     /// undo, within budget).
@@ -2242,6 +2266,7 @@ impl Session {
             handover_cancel: _,      // the same
             closed: _,               // dropped: old session is marked closed once open succeeds
             answered: _,             // dropped: no turn is running
+            pending_goals: _,        // the tab transfers the goal to the replacement
             report_before_switch: _, // recomputed for the destination
             wake_refusal: _,         // the replacement rechecks its ledger
             reverting: _,            // action_state excludes an undo or redo
@@ -4166,6 +4191,11 @@ impl Inner {
     fn wake_admission(&self, state: &State) -> Result<(), &'static str> {
         if !self.config.wake || state.quiet {
             return Err("Waiting for your next message");
+        }
+        // A pending model change also suspends the goal. Keep same-endpoint
+        // reporting available on the old model in that case.
+        if state.pending_goals > 0 && !state.switching {
+            return Err("Waiting for the goal");
         }
         self.admit(state, true)
     }
