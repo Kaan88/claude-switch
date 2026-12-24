@@ -2014,7 +2014,11 @@ of trying by itself. When the tab's account is known to be out of usage (the
 tab stopped on its limit, its usage reads 100% for the session or week, or Claude refused a summary
 for it; with paid extra usage left, 100% says nothing and only Claude's refusal counts), nothing is tried on it (`auto_handover/usage.rs`): the dialog opens with the signed-in
 account that has the most usage left, and only that one writes. An account known to be out is never
-chosen. With none left the handover waits. When a writer preparing a summary ahead of time
+chosen, nor one with only paid extra usage left. With none left the handover waits, or where Switch asks first the
+dialog opens with no account chosen. A dialog nobody named an account for passes over a current account with only paid
+extra usage left in the same way, a native tab's summary does not use one, and `claude-switch compact` without
+`--as` then takes the account the session runs as or asks for a name. Chosen by hand such an account is used; its row
+says "uses paid extra usage". The account a tab already runs as stays its own. When a writer preparing a summary ahead of time
 reports a limit, Switch remembers it for the writer's account. The question waits until the
 handover is due. Before an automatic summary that would continue in
 place is paid for, Switch checks what only that tab shows and would hold its `/clear` (review
@@ -4958,7 +4962,14 @@ wrote a record are not compared either (`PER_COPY_FIELDS`: `requestSessionId`, `
 message, under the same UUID, in a session and its fork. The same names inside a message count, and so does every
 other field. Undo of an account copy and the check that a copy is whole, before its original is deleted, use the same
 list but compare UUIDs and links as they are. The second also uses the same rule for queued and last prompts, and
-still needs the session's name and the context records in the copy. Each transcript's whole-file SHA-256 digest
+still needs the session's names (at any place: a copy has the name once, not after every turn) and the context records
+in the copy. Real `--fork-session` copies (2.1.330 to 2.1.357, compared by structure) showed what else differs without
+anyone's work: a result of calls made together hangs off the record before it (`sourceToolAssistantUUID` still names its
+call), and a file snippet also has its `displayPath`. Both checks allow these. Undo also allows a copied record another
+parent or folder, and the reminder Claude Code writes about a `/rename`. A copy in another folder, or
+without some record of the original (a notification taken off the queue, a last prompt that repeats no message beside
+it, an empty thinking record), is not proved whole: the original stays. Only `/fork` announces its source
+(`<fork-source>`). Each transcript's whole-file SHA-256 digest
 is recorded during the scan.
 
 Three kinds are listed, each under its own heading:
