@@ -67,11 +67,12 @@
 - A request a service refuses for good (`x-should-retry: false`) is no longer sent three more times. The error shows at once.
 - After Stop during a tool call, a native chat goes on when you change the model or the API format, and a side question or a fork works while the original's call still runs. Before, the gateway could refuse them with a 409 for up to half an hour, because the history held a call it still waited for.
 - A message sent while a native tab's own model writes a summary ends that summary first, so the two no longer meet at the gateway.
+- On a Claude Code form shown only in the terminal, Chat now submits an answer you type on the last row of a page.
 - When auto mode blocked a call and Claude Code asks "Run anyway?", Chat shows a card with the choices Claude Code offers (once, this session or always, deny) and the tab is marked as needing you. A prompt Chat cannot read for certain is answered in the terminal.
-- Sessions in Claude Code's Code Mode read properly in Chat: each call a script made has its own row with its edits, the script is one folded row, and waiting for a script no longer looks like waiting for you. Resuming, copying or handing over such a session keeps it in Code Mode; the desktop app cannot open it, and Switch says so.
+- Chat folds a Code Mode script into one row and shows each call it made with its edits. Waiting for the script no longer looks like waiting for you. Resuming, copying or handing over the session keeps it in Code Mode. Switch explains why the desktop app cannot open it.
 - Further accounts also share the `rules` folder, and Accounts warns when an account no longer gets the first account's instructions.
 - `/changelog` is in Chat's command list and opens in the terminal with the keyboard in it, as `/workflows` now does.
-- Before Chat says that Claude Code may be waiting for you, it asks Claude Code itself. A long quiet call no longer brings up that card, and a real wait says what it is for.
+- Before Chat says that Claude Code may be waiting for you, it asks Claude Code itself. If Claude Code reports it is busy, Chat holds back the card. If it says why it is waiting, Chat can show the reason.
 - A failed or stopped workflow has **Resume in /workflows** in Chat's side panel.
 - Settings › Claude Code › Advanced has **Show previews in local notifications**, and it is synced between accounts.
 - A long native chat or subagent on a Claude model of the gateway no longer ends with "Two summaries in a row left more than three quarters of the compaction point in use" although its own request is small. After a summary in the middle of a turn the gateway begins a new process instead of going on with the old conversation, a history the gateway's Claude Code shortened on its own is summarized before it can come back whole, and usage added up over several calls no longer sets off a summary.

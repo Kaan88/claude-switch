@@ -158,10 +158,7 @@ const CODE_MODE_DESKTOP: &str = "This session uses Code Mode, which Claude Code 
 
 /// The launch that continues a Code Mode session turns Code Mode on for itself; any other is as it was.
 fn with_code_mode(on: bool, mut launch: Launch) -> Launch {
-    if on {
-        let (name, value) = crate::code_mode::VAR;
-        launch.env.insert(name.to_owned(), value.to_owned());
-    }
+    crate::code_mode::set(&mut launch, on);
     launch
 }
 
@@ -298,7 +295,7 @@ fn resume_checked_with_sync(
     let cwd = crate::config::resolve_trust_dir(&session.cwd)
         .unwrap_or_else(|| crate::config::resolve_trust_dir(&roots.home).unwrap_or_else(|| roots.home.clone()));
     let folder = folder_name(&cwd);
-    let code_mode = crate::code_mode::is_on(&session.file);
+    let code_mode = session.code_mode;
     if code_mode && app == App::Desktop {
         return Err(Refusal::Invalid(CODE_MODE_DESKTOP.into()));
     }
@@ -449,7 +446,7 @@ fn fork_checked_with_sync(
     let label = format!("{} · {} · Copy", account.name, folder_name(&session.cwd));
     let args = ["--resume", &session.id, "--fork-session", "--session-id", new_id];
     let launch = session_launch(roots, config, account, &args, cwd, Place::Terminal, label);
-    Ok(with_code_mode(crate::code_mode::is_on(&session.file), launch))
+    Ok(with_code_mode(session.code_mode, launch))
 }
 
 /// A branch of `session` as `account`: `claude --resume <new_id>`, where `new_id` is the copy of
@@ -513,7 +510,7 @@ fn branch_checked_with_sync(
     let cwd = if session.cwd.is_dir() { session.cwd.clone() } else { roots.home.clone() };
     let label = format!("{} · {} · Branch", account.name, folder_name(&session.cwd));
     let launch = session_launch(roots, config, account, &["--resume", new_id], cwd, Place::Terminal, label);
-    Ok(with_code_mode(crate::code_mode::is_on(&session.file), launch))
+    Ok(with_code_mode(session.code_mode, launch))
 }
 
 /// Cheap metadata stamp of the files a launch's settings sync would read, or `None` when no sync

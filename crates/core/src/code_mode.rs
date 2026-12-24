@@ -8,62 +8,87 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::Path;
 
-use serde_json::Value;
-
-pub const VAR: (&str, &str) = ("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE", "1");
-
-const NEEDLE: &[u8] = b"\"repl-mode\"";
-/// The first record is among the first lines (at byte 84 to 186 of the sessions looked at).
-const HEAD: u64 = 64 * 1024;
+const VAR: &str = "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE";
 const BLOCK: u64 = 256 * 1024;
 
-/// The session is in Code Mode now: its newest `repl-mode` record says on. A transcript that
-/// cannot be read counts as not in Code Mode; Claude Code then says itself what it cannot do.
-pub fn is_on(transcript: &Path) -> bool {
-    newest(transcript).ok().flatten().unwrap_or(false)
+/// Set the mode only on this launch. A branch may cut off a later change of mode.
+pub fn set(launch: &mut crate::Launch, on: bool) {
+    if on {
+        launch.env.insert(VAR.into(), "1".into());
+    } else {
+        launch.env.remove(VAR);
+    }
 }
 
-fn newest(transcript: &Path) -> io::Result<Option<bool>> {
-    let mut file = File::open(transcript)?;
-    let len = file.metadata()?.len();
-    let mut head = Vec::new();
-    file.by_ref().take(HEAD).read_to_end(&mut head)?;
-    // A session begun without Code Mode never enters it: no need to read the rest.
-    if last_mode(&head).is_none() {
-        return Ok(None);
+/// The session scan already read these complete lines. Claude Code records its mode at startup
+/// and with each turn. Only a Code Mode transcript with a long last turn needs a backwards read.
+pub(crate) fn from_scan(file: &mut File, len: u64, head: &[u8], tail: &[u8]) -> io::Result<bool> {
+    if let Some(on) = last_mode(tail) {
+        return Ok(on);
     }
-    // Back from the end, block by block; `kept` is the start of a line cut by the block's edge.
-    let (mut end, mut kept) = (len, Vec::new());
+    let first = last_mode(head);
+    if (first.is_none() && !head.is_empty()) || len <= head.len() as u64 {
+        return Ok(first.unwrap_or(false));
+    }
+    scan(file, len)
+}
+
+fn scan(file: &mut File, mut end: u64) -> io::Result<bool> {
+    let mut kept = Vec::new();
     while end > 0 {
         let start = end.saturating_sub(BLOCK);
         file.seek(SeekFrom::Start(start))?;
-        let mut block = Vec::new();
-        file.by_ref().take(end - start).read_to_end(&mut block)?;
+        let mut block = vec![0; (end - start) as usize];
+        file.read_exact(&mut block)?;
         block.append(&mut kept);
         let whole =
             if start == 0 { 0 } else { block.iter().position(|b| *b == b'\n').map_or(block.len(), |at| at + 1) };
         if let Some(on) = last_mode(&block[whole..]) {
-            return Ok(Some(on));
+            return Ok(on);
         }
-        block.truncate(whole);
-        (end, kept) = (start, block);
+        // A mode record is tiny. Do not keep copying a multi-megabyte image or tool result
+        // into each block. An invalid suffix prevents treating its prefix as a complete record.
+        if whole > BLOCK as usize {
+            kept.push(0xff);
+        } else {
+            block.truncate(whole);
+            kept = block;
+        }
+        end = start;
     }
-    Ok(None)
+    Ok(false)
 }
 
-/// The newest `repl-mode` record in these lines.
-fn last_mode(lines: &[u8]) -> Option<bool> {
-    lines.split(|b| *b == b'\n').rev().filter(|line| line.windows(NEEDLE.len()).any(|w| w == NEEDLE)).find_map(|line| {
-        let record: Value = serde_json::from_slice(line).ok()?;
-        (record["type"] == "repl-mode").then(|| record["replMode"] == true)
-    })
+/// A missing or malformed flag cannot cancel an earlier valid one.
+pub(crate) fn last_mode(lines: &[u8]) -> Option<bool> {
+    lines.rsplit(|b| *b == b'\n').find_map(mode_of)
+}
+
+pub(crate) fn mode_of(line: &[u8]) -> Option<bool> {
+    if !std::str::from_utf8(line).ok()?.contains("\"repl-mode\"") {
+        return None;
+    }
+    let record: serde_json::Value = serde_json::from_slice(line).ok()?;
+    if record["type"] != "repl-mode" {
+        return None;
+    }
+    record["replMode"].as_bool()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+
+    fn is_on(path: &Path) -> bool {
+        File::open(path)
+            .and_then(|mut file| {
+                let size = file.metadata()?.len();
+                scan(&mut file, size)
+            })
+            .unwrap_or(false)
+    }
 
     const ON: &str = r#"{"type":"repl-mode","replMode":true,"sessionId":"s"}"#;
     const OFF: &str = r#"{"type":"repl-mode","replMode":false,"sessionId":"s"}"#;

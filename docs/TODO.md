@@ -94,10 +94,6 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
   in the Agents panel. The card stays up, and its keys still undo the parent's messages and files. `view/opencode/mod.rs:2790`
   gives the panel its press before line 2802 would close the card.
 
-- **Claude's question card stalls on an answer of your own** on one page of a form when only the screen shows the question
-  (Claude Code 2.1.340 and later; `view/chat/question/screens.rs:1158`, `question.rs:1708`; the recorded screen
-  `ask340_form_page2.ansi` shows it).
-
 - **OpenCode 2.6.6 fails the compatibility check** (issue #181, since 2026-12-20). Find out whether anything breaks for a user.
   OpenCode tabs are only kept working until they are removed.
 
@@ -237,29 +233,11 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
 
 ### Claude Code 2.1.332 to 2.1.353
 
-Points are built on `feat/claude-code-catchup`; it needs three recordings of real screens, main, a review and a full run.
-
-What Switch does not handle yet (read 2026-12-20, checked again in the code 2026-12-22; not seen in the running app):
-
-- **"Blocked by auto mode: Run anyway?" has no card in Chat** (since 2.1.347; since 2.1.353 only when auto mode gives a reason).
-  `attention.rs:238` `screen_permission_prompt` and `view/chat/question/screens.rs` know only "Do you want to…" and "Would you like
-  to…", so the "needs you" mark may be missing too. Record a block with a reason first. Offer once, this session, always.
-- **Code Mode** ran in three of the owner's sessions, though it is documented as off by default: a `REPL` tool, the real calls as
-  rows marked `isVirtual`, and `Poll`. Check Chat for doubled cards, false "may be waiting" and missing edits; show the real calls
-  with the code folded away; add a compatibility script. Such a session resumes only with `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`,
-  which Switch never sets, so resume, account copies and handovers in place fail. Read the `repl-mode` record
-  (`crates/core/src/records.rs:99` only skips it) and set the variable for that launch, or say why it cannot be resumed. Never
-  a default: our study (`research/plan-usage/study-2026-12-14.md`) found up to 36% more use on small file tasks.
 - **"Claude Code's own point" assumes 95% of 1M** (`auto_handover.rs:48`, text in `dialogs/settings.rs:188`); the default window is
   becoming 400K (since 2.1.334, compacting near 367K). `alias_key` (`auto_handover.rs:1408`) maps `sonnet` to 4.6 and `haiku` to
   4.5; both are 5.5 now.
-- **Further accounts no longer read `~/.claude` instructions by themselves** (2.1.347). Switch links `CLAUDE.md`, so that works; add
-  `rules` to `crates/core/src/share.rs:15` and warn when the link is broken.
-- **`/changelog`** (2.1.345) is missing from Chat's command list (`view/chat/commands.rs:72`, `builtins.txt:77`).
-- **Worth using,** best first: `claude agents --json --all` (working, blocked or done, and what a session waits for); the `Interrupt`
-  hook (2.1.335); hooks that get the model and the window size (2.1.345); resuming a failed workflow with `p` in `/workflows`
-  (2.1.345); `showNotificationPreviews` (2.1.348); `earlier_results` in `claude -p` output (2.1.353), in case the workers' reader
-  loses answers without it.
+- **Worth considering** are the `Interrupt` hook (2.1.335), hooks that get the model and the window size (2.1.345)
+  and `earlier_results` in `claude -p` output (2.1.353), in case the workers' reader loses answers without it.
 
 ### Native tabs
 
@@ -333,6 +311,11 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
 
 ## Completed follow-ups
 
+- **Claude Code 2.1.332 to 2.1.353** (#223). Chat recognizes the auto mode retry prompt and Code Mode calls, checks
+  `claude agents` before reporting a possible wait and opens `/changelog` and `/workflows` in the terminal. Further accounts
+  share `rules` and can sync notification previews. The recorded second form page (`ask340_form_page2.ansi`) now accepts
+  a typed answer after its exact echo. See `tools/screen-recorder/README.md` for the three checks still needing a real
+  CLI on the owner's PC. The retry prompt, Code Mode and live agent list have no new recordings. No Windows window test.
 - **The m7 branch** (`integrate/m7`, 2026-12-24): #205, #207 and #209 fitted together. Up in an empty box of a native tab recalls the
   last message and no longer enters a waiting permission card. When a turn fails, a message that waited for a goal or a picture
   check is held behind the ones given back. Not seen in the running app.

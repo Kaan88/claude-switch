@@ -1940,6 +1940,7 @@ impl AppState {
                         last_prompt: String::new(),
                         grouping: Default::default(),
                         turn_ended: true,
+                        code_mode: false,
                         answered: true,
                         transcript_ms: crate::list::now_ms(),
                         branch: None,

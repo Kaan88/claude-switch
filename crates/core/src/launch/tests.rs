@@ -11,6 +11,7 @@ fn session(cwd: &Path) -> Session {
         last_prompt: String::new(),
         grouping: Default::default(),
         turn_ended: false,
+        code_mode: false,
         answered: false,
         transcript_ms: 0,
         cwd: cwd.to_path_buf(),
@@ -462,6 +463,9 @@ fn only_a_launch_that_continues_a_code_mode_session_turns_code_mode_on() {
         assert!(sessions_started(&roots, &config, &s, account).iter().all(|launch| on(launch).is_none()));
     }
     put(&s.file, "{\"type\":\"repl-mode\",\"replMode\":true}\n{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n");
+    // Use the same snapshot the window receives, without a new body read by the launcher.
+    s.code_mode = crate::sessions::read_transcript(&s.file).unwrap().code_mode;
+    assert!(s.code_mode);
     for account in ["main", "work"] {
         let set: Vec<_> = sessions_started(&roots, &config, &s, account).iter().map(on).collect();
         // New, resume, copy, branch.

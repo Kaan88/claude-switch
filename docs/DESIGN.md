@@ -156,8 +156,8 @@ A hard-linked file stops being a link when a program saves it by writing a tempo
 it. Before every launch missing links are provisioned. Existing copies, even identical ones, are left
 as conflicts rather than risking loss of a concurrent edit. Since Claude Code 2.1.347 a further account
 reads the first one's instructions only through the links of `rules` and `CLAUDE.md`, so Accounts says
-that its sessions miss them when one of the two is its own; a `CLAUDE.md` with the documented line
-`@~/.claude/CLAUDE.md` counts as linked.
+that its sessions miss them when one of the two is its own. The dialog checks for the documented line
+`@~/.claude/CLAUDE.md` on a worker and counts such a file as linked. Provisioning leaves it untouched.
 
 **The settings sync never spreads an empty file.** A sharing account's `settings.json` that is
 missing, empty, white space only or just `{}` has no settings of its own: it never wins, and it is filled with
@@ -411,11 +411,11 @@ is refused. Opening a copy leaves the original alone and is safe without a Deskt
 
 **Code Mode sessions** (`code_mode.rs`). In Claude Code's experimental Code Mode Claude writes a script
 (`REPL`) that makes the tool calls. Such a session goes on in Code Mode only with
-`CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`. Switch reads the newest `repl-mode` record and sets the variable for
-that resume, copy or branch only, never as a default; the desktop app has no Code Mode, so opening there
-is refused with the reason. In the conversation the script is one folded "Ran code" row and each call it
-made (`isVirtual`) a row of its own; `Poll`, which only waits for the script, has none and is no wait for
-the user.
+`CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`. The background scan reads the newest valid `repl-mode` flag and the
+activity poll keeps it current. A branch uses the flag in its own copy at the cut. Switch sets the
+variable for that resume, copy or branch only. The desktop app has no Code Mode, so opening there is
+refused with the reason. The conversation folds the script into one "Ran code" row and gives each call
+it made (`isVirtual`) its own row. `Poll` only waits for the script and needs no row or user action.
 
 **Desktop warning.** When a session is no longer running but the desktop app still lists it, opening
 it in the CLI asks first: do not continue it in Desktop while it is open here. If changing accounts
@@ -5239,11 +5239,11 @@ across a Stop) never matched Claude Code's row, which has a no-break space befor
 does now. A screen report says whether the pending call counted as over.
 
 **A second opinion** (`view/chat/cli_state.rs`). "May be waiting" is a guess from a silent terminal, so
-before Chat says it, it asks `claude agents --json --all` for this session (about 0.2 s, no usage), and
-holds the guess back for two seconds at most. `busy`: nothing is said, and Claude Code is asked again
-after 15 silent seconds. `waiting`: the card's title names what for. Any other answer, or none, leaves
-the guess as it was. Such an answer holds until the terminal draws something; every answer ends four
-seconds after it was asked for once that happened.
+Chat first asks the selected CLI for `claude agents --json --all` under the same account. It holds the
+guess back for two seconds at most. Only one running interactive entry with this session ID counts.
+If `busy`, Chat waits 15 silent seconds and checks again. If `waiting`, the card can name a known
+reason. Any other answer leaves the guess as it was. Once the terminal draws again, the answer
+expires four seconds after the request.
 
 **The terminal card** (`view/chat/terminal_card.rs`). While Claude Code may be waiting, the bell
 rang, an unreadable question or permission prompt is shown with the drawer closed, or a send is
@@ -5733,13 +5733,14 @@ read "✗ 0 permissions denied"). Its buttons do the least: **Review blocked cal
 /permissions** for a rule) runs `/permissions` as any slash command, under that command's checks; **Ask Claude to
 retry** puts one sentence naming the calls that were not auto mode's in the message box when it is
 empty (else once it is) and sends nothing.
+
 **"Blocked by auto mode: Run anyway?"** (`question/run_anyway.rs`; Claude Code 2.1.347, since 2.1.353 only
 when auto mode gives a reason). The prompt over the CLI's input box gets a card and the needs-you mark.
-Its buttons are the answers the prompt names, by the documented keys: Ctrl+X O allow once, Ctrl+X Y
-allow for this session or always allow (whichever it says), Ctrl+X D deny. They show only when every
-key it names has its documented words and it holds the whole command of a call the transcript says auto
-mode blocked this turn; otherwise the card shows the rows and only **Open terminal**. Built from the
-documentation, not from a recording.
+Ctrl+X O allows once, Ctrl+X Y allows for this session or always (whichever it says), and Ctrl+X D
+denies. Chat offers only the documented key and wording pairs actually shown. It requires a fully
+visible card and the exact command of the single Bash or PowerShell call auto mode blocked this turn.
+Any uncertainty leaves only **Open terminal**. The prompt holds queued messages even with cards off.
+These keys come from the documentation. A real recording is pending.
 
 What Claude Code offers for a call auto mode blocked, recorded (`blocked_*`): `/permissions` opens
 on its "Recently blocked" tab while there are such calls ("Commands auto mode recently blocked.
