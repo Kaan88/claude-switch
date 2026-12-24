@@ -4140,6 +4140,14 @@ impl AppState {
                 tab.native_goal_ring = ring;
             }
             let Some(session) = live.meter.session() else { continue };
+            // Keep the verdict in this tab, but do not offer a finished goal on reopen.
+            // Never clear a newer goal saved by another window.
+            if let Some(goal) = live.meter.goal.lock().unwrap().as_ref()
+                && goal.note() == "Met"
+                && self.marks.goal(session.id()) == Some(goal.text.as_str())
+            {
+                save |= self.marks.clear_goal(session.id());
+            }
             let revision = session.mask_revision();
             if live.goal_revision == Some(revision) {
                 continue;

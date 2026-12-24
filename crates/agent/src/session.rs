@@ -2866,6 +2866,14 @@ impl Session {
             state.queue.push_back(submission);
             return Ok(Some(true));
         }
+        // A permission card pauses the turn. A new prompt dismisses that card, but
+        // cannot overtake the messages already waiting behind the paused step.
+        let submission = if let Some(first) = state.queue.pop_front() {
+            state.queue.push_back(submission);
+            first
+        } else {
+            submission
+        };
         let unanswered = !std::mem::take(&mut state.asking).is_empty();
         state.answered = false;
         state.quiet = false;
@@ -3212,10 +3220,18 @@ impl Session {
     /// behind the turn come back as [`Event::Unsent`]. Work that runs then waits for the user's
     /// next saved message (`Shells::pause_running`); so does all automatic work (`Calls::stopped`).
     pub fn stop(&self) {
+        self.stop_if_queued(None);
+    }
+
+    /// For Stop and send now, the row and the stop must still refer to the same turn.
+    pub fn stop_if_queued(&self, id: Option<&str>) -> bool {
         let shells = &self.inner.tools.context().shells;
-        self.inner.tools.clear_bound_calls();
         let (asking, paused) = {
             let mut state = self.inner.state.lock().unwrap();
+            if id.is_some_and(|id| !state.queue.iter().any(|s| s.id == id)) {
+                return false;
+            }
+            self.inner.tools.clear_bound_calls();
             // Before the turn hears of Stop, and under the lock a new turn or a handover needs.
             let paused = self.inner.config.wake.then(|| shells.pause_running());
             if state.running || state.writes_summary() {
@@ -3260,6 +3276,7 @@ impl Session {
         if let Some(paused) = paused {
             shells.save_paused(&paused);
         }
+        true
     }
 
     pub fn uses_custom_endpoint(&self) -> bool {

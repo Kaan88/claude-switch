@@ -456,6 +456,8 @@ The saved tab carries the choice across a restart. If the tab is more than 30 mi
 Explicit reset fields in provider errors, timestamps and Claude's local reset notices are supported. An ordinary retry delay does not count as a reset time.
 
 ## In the tab
+- A summary gets one request for each original part plus up to 24 recovery requests. A refusal lowers a saved window only with evidence of a smaller limit. A goal waiting without running work is reviewed after 20 minutes. Completed goals stay out of the saved marks.
+
 - The chat and the phone view use the recorded exit code for commands that ran. Refused, blocked, stopped and timed out commands still show an error. Older results retain their original status. The model receives the same error flag and text as before.
 
 - A pending model or effort change waits for running subagents. Finished reports can wake the current model on the same endpoint. Across endpoints they wait for the change. The chat shows the number of waiting reports and why they were held.

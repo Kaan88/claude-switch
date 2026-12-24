@@ -4216,3 +4216,26 @@ fn shell_exit_is_neutral_only_when_the_process_returned_a_code() {
         ));
     }
 }
+
+#[test]
+fn send_now_cannot_stop_a_turn_that_already_took_the_message() {
+    let (finish, gate) = mpsc::channel();
+    let (_release, second) = mpsc::channel();
+    let model = FakeModel::start(vec![
+        Reply::Gate(gate, Box::new(answer("Done."))),
+        Reply::Gate(second, Box::new(answer("Done again."))),
+    ]);
+    let mut pane = open(&model, &tempfile_dir("late-send-now"));
+    pane.send(1, "first", "One");
+    pane.until("running", |_| model.model_requests().len() == 1);
+    pane.send(2, "second", "Two");
+    pane.until("queued", |p| p.status.outgoing.iter().any(|o| o.id == "second" && o.state == SendState::Queued));
+    finish.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while model.model_requests().len() < 2 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(pane.port.send(Command::SendNow { id: "second".into() }));
+    assert!(!pane.port.inner.lock().unwrap().session.is_stopped());
+}

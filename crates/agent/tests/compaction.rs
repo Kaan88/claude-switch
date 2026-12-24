@@ -2347,3 +2347,13 @@ fn a_summary_refused_for_good_is_sent_once() {
     assert!(matches!(events.last(), Some(Event::Idle(End::Failed { .. }))), "{events:?}");
     assert_eq!(model.model_requests().len(), 2, "{events:?}");
 }
+
+#[test]
+fn each_initial_excerpt_has_a_request_before_recovery_attempts() {
+    let dir = Dir::new("long-archive");
+    seed_archive(&dir.0.join("archive.jsonl"), &dir.0, 110_000);
+    let model = FakeModel::start((0..64).map(|_| summary_reply("one finding")).collect());
+    let written = write_reopened(&dir, &model, 32_000).unwrap();
+    assert!(written.text.contains("one finding"));
+    assert!(model.model_requests().len() > 24);
+}

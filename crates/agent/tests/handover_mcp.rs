@@ -256,3 +256,21 @@ fn a_cancelled_call_of_a_server_that_stopped_reading_is_let_go_of() {
     drop(b);
     wait_alive(&dir, 0);
 }
+
+#[test]
+fn stopping_a_foreground_call_tells_the_server() {
+    let dir = folder("foreground-stop");
+    let model = FakeModel::start(vec![turn(&[Call("slow", "mcp__cliworkers__slow", json!({"file":"release"}))])]);
+    let mut spec = server(&dir);
+    spec.patience = Some(Duration::from_secs(60));
+    let mut tab = open(&model, &dir, "foreground", spec);
+    tab.s.send("run");
+    tab.until("tool started", |_| dir.join("waiting").exists());
+    tab.s.stop();
+    tab.turns(1);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !dir.join("cancelled").exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(std::fs::read(dir.join("cancelled")).unwrap(), std::fs::read(dir.join("waiting")).unwrap());
+}

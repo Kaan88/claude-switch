@@ -74,6 +74,11 @@ fn main() {
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+        if let Some(dir) = &jobs
+            && msg["method"] == "notifications/cancelled"
+        {
+            std::fs::write(dir.join("cancelled"), msg["params"]["requestId"].to_string()).unwrap();
+        }
         let Some(id) = msg.get("id").cloned() else { continue }; // a notification
         let args = &msg["params"]["arguments"];
         if let (Some(dir), "tools/call") = (&jobs, msg["method"].as_str().unwrap_or_default()) {
@@ -102,6 +107,7 @@ fn main() {
                     continue;
                 }
                 "slow" => {
+                    std::fs::write(dir.join("waiting"), id.to_string()).unwrap();
                     when_there(id.clone(), dir.join(args["file"].as_str().unwrap()), |_| "slow answer".into());
                     continue;
                 }

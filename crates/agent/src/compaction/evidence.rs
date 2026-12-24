@@ -21,8 +21,7 @@ pub(super) const TOO_LARGE: &str =
     "The conversation still exceeds the model's context window after compaction and one retry.";
 pub(super) const PART_FAILED: &str =
     "A summary part returned no usable fields after two attempts. The conversation is saved.";
-/// Maximum total provider requests allowed across one summary recovery (cached-prefix attempt,
-/// part summaries, splits of refused ranges, thin retries and final consolidation).
+/// Requests beyond one per original excerpt, including retries and splits.
 const MAX_RECOVERY_REQUESTS: u32 = 24;
 const MAX_SPLIT_DEPTH: u8 = 4;
 const MIN_SPLIT_CHARS: usize = 512;
@@ -254,7 +253,7 @@ Focus for this summary: {focus}"
         let (limit, _) = self.checkpoint_limits()?;
         let reserve = (window / 4).clamp(1, 4096) as i32;
         // Single request budget shared across cached-prefix attempt, splitting, retries and consolidation.
-        let recovery_calls = std::cell::Cell::new(0u32);
+        let remaining = std::cell::Cell::new(MAX_RECOVERY_REQUESTS);
         let ask =
             |model: &ModelConfig, system: &str, messages: &[Message], tools: &[Tool], text: &str, retry_thin: bool| {
                 if stopped() {
@@ -290,11 +289,10 @@ Focus for this summary: {focus}"
                     let max_transient = if self.source.retry_transient { 1u8 } else { 0u8 };
                     let mut transient = 0u8;
                     let answer = loop {
-                        let used = recovery_calls.get();
-                        if used >= MAX_RECOVERY_REQUESTS {
+                        if remaining.get() == 0 {
                             return Err(ProviderError::RequestFailed(TOO_LARGE.into()));
                         }
-                        recovery_calls.set(used + 1);
+                        remaining.set(remaining.get() - 1);
                         if let Some(flag) = &self.source.parts_started {
                             flag.store(true, std::sync::atomic::Ordering::Release);
                         }
@@ -423,6 +421,9 @@ Focus for this summary: {focus}"
             parts(&visible, &redact, budget, self.source.owner.wake).into_iter().map(|p| (p, 0)).collect();
         let mut summaries = Vec::new();
         while let Some((part, depth)) = queue.pop_front() {
+            if depth == 0 {
+                remaining.set(remaining.get() + 1);
+            }
             let text = format!(
                 "{prompt}
 

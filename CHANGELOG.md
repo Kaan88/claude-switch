@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- A native chat can summarize more than 24 excerpts. A large request no longer shrinks a correct context window. Messages keep their order at a permission card, and a command held by a model change returns to the box.
+
 - Native tabs show a command’s nonzero exit code without marking the command as failed.
 
 - A pending model change stays visible with Cancel. On the same endpoint, the current model can hear about completed work while other subagents are still running.

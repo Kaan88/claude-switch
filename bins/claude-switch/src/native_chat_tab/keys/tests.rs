@@ -4048,3 +4048,21 @@ fn same_tab_handover_goal_respects_stop_cancel_and_existing_dest_goal() {
     assert!(!f.st.native_goal_active(id), "carried goal must stay paused after Stop");
     assert_eq!(f.st.marks.goal(&dest_id), Some("Paused after Stop"));
 }
+
+#[test]
+fn met_goal_is_not_restored_as_paused() {
+    let say = |s: &str| fake::anthropic_turn(&[s], &[], Tokens::default());
+    let mut f = fixture_with(
+        "goal-met",
+        vec![say("Finished."), say(r#"{"verdict":"met","reason":"Done.","changed":true}"#), say("Title")],
+        script("B"),
+        &|_, _| {},
+    );
+    let id = f.id;
+    let session = f.st.native_session(id).unwrap().id().to_owned();
+    f.st.set_native_goal(id, "Finish this.");
+    assert!(f.st.marks.goal(&session).is_some());
+    wait(&mut f, "met", |f| f.st.native_goal_note(id).as_deref() == Some("Met"));
+    f.st.mask_native_goals();
+    assert!(f.st.marks.goal(&session).is_none());
+}

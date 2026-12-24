@@ -2699,3 +2699,22 @@ fn naming_the_unlisted_model_keeps_its_effort() {
     pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
     assert_eq!(port.take_commands(), vec![Command::Model(current)]);
 }
+
+#[test]
+fn a_staged_slash_command_returns_to_the_box_when_the_target_changes() {
+    let mut status = native_status();
+    status
+        .commands
+        .push(crate::opencode_chat::types::CommandInfo { name: "review".into(), description: "Review code".into() });
+    let (mut pane, port) = make_native_pane(status);
+    pane.defer_checkpoint = true;
+    let now = Instant::now();
+    pane.text("/review main", now);
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert!(matches!(pane.pending_ops[0].kind, super::super::StagedOpKind::Slash { .. }));
+    port.set_native_endpoint(claude_switch_core::config::Endpoint { name: "other".into(), ..Default::default() });
+    pane.tag_staged_ops(1);
+    pane.dispatch_staged_ops(1);
+    assert_eq!(pane.composer.text(), "/review main");
+    assert!(port.take_commands().is_empty());
+}

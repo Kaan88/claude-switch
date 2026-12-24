@@ -2140,7 +2140,12 @@ impl Inner {
                         .filter(|o| o.state == SendState::Queued)
                         .map(|o| Waiting { id: o.id.clone(), expected: None, behind: None })
                         .collect();
-                    self.stop_all();
+                    if !self.session.stop_if_queued(Some(&id)) {
+                        self.notice(WENT_IN);
+                        return;
+                    }
+                    self.stop_requested();
+                    self.stopped(true);
                     // Only what the session's queue gives back: what waited behind it stays held.
                     self.line = batch;
                 }
@@ -2531,13 +2536,23 @@ impl Inner {
 
     /// The user's Stop: also a compaction or a handover asked for earlier starts no more.
     fn stop_all(&mut self) {
+        self.stop_requested();
+        self.stop();
+    }
+
+    fn stop_requested(&self) {
         self.meter.compact.store(false, std::sync::atomic::Ordering::Relaxed);
         self.meter.stop_asked.store(true, std::sync::atomic::Ordering::Release);
-        self.stop();
     }
 
     /// Ends the turn and everything that would send by itself. The messages stay, held.
     fn stop(&mut self) {
+        let active = self.session.is_running() || self.session.is_asking();
+        self.session.stop();
+        self.stopped(active);
+    }
+
+    fn stopped(&mut self, active: bool) {
         self.meter.switch_sends.lock().unwrap().clear();
         self.line.clear();
         self.end_picture_check();
@@ -2554,8 +2569,6 @@ impl Inner {
         if self.status.next_prompt.take().is_some() {
             self.status_changed = true;
         }
-        let active = self.session.is_running() || self.session.is_asking();
-        self.session.stop();
         if self.status.retry.take().is_some() {
             self.status_changed = true;
         }

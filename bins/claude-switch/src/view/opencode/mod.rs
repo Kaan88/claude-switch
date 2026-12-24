@@ -880,6 +880,7 @@ impl OpenCodePane {
             let separate_handover = matches!(op.kind, StagedOpKind::Handover { separate: true, .. });
             let cleanup = op.kind.draft_cleanup();
             let restore_draft = cleanup != composer::DraftCleanup::Keep;
+            let compact = matches!(op.kind, StagedOpKind::Compact { .. });
             let command = match op.kind {
                 StagedOpKind::TakeBack(_) => Command::TakeBack { operation, id },
                 StagedOpKind::Compact { .. } => {
@@ -888,6 +889,11 @@ impl OpenCodePane {
                 // Only dispatch to the endpoint, model and effort chosen at submission. A later
                 // pick cannot redirect an already checkpointed prompt.
                 ref kind if self.native && (op.stopped || !self.target_stands(kind, op.destination.as_deref())) => {
+                    if matches!(kind, StagedOpKind::Slash { .. }) {
+                        self.restore_draft(&record, cleanup);
+                        self.composer.set_notice("The model changed. Run the command again.");
+                        continue;
+                    }
                     if !op.stopped {
                         self.composer.set_notice(crate::native_chat::TARGET_CHANGED);
                     }
@@ -922,8 +928,10 @@ impl OpenCodePane {
                     "Handover held. Send it from the outgoing list."
                 } else if restore_draft {
                     "Could not send right now — the message is still in the box."
-                } else {
+                } else if compact {
                     "Could not start compaction right now — try again."
+                } else {
+                    "Could not send right now — try again."
                 });
             }
         }

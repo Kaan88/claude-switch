@@ -565,6 +565,7 @@ impl Inference<Loaded, Effect> for Running {
                         let rejected = size.max(sent);
                         let lowered = super::overflow::names_context_window(m.error_kind(), &err_text)
                             .then(|| super::overflow::lowered_window(start_window, rejected, &err_text))
+                            .filter(|next| *next < crate::config::effective_window(start_window))
                             .and_then(|next| self.lower_window(start_version, next));
                         let effective = if let Some(applied) = lowered {
                             self.budget.window_lowered(applied, start_window, start_version);
