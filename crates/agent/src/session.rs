@@ -975,7 +975,13 @@ pub struct OpeningContext {
 }
 
 impl OpeningContext {
-    fn read(messages: &[Message], config: &Config, tools: &Tools) -> Self {
+    /// `project` gives what the model reads after a summary ([`crate::compaction::projected`]).
+    fn read(
+        messages: &[Message],
+        config: &Config,
+        tools: &Tools,
+        project: impl FnOnce(&Conversation) -> Option<Conversation>,
+    ) -> Self {
         if messages.is_empty() {
             return Self { tokens: Some(0), ..Self::default() };
         }
@@ -991,7 +997,14 @@ impl OpeningContext {
             }
         }
         // Older usage is a billing total. Even a single record can cover several calls.
-        // Use the same estimator as inference, without starting MCP servers.
+        // Use the same estimator as inference, without starting MCP servers. The messages before a
+        // summary stay in the file, but no request carries them any more.
+        let projected = messages
+            .iter()
+            .any(Message::is_compaction_summary)
+            .then(|| project(&Conversation::new_unvalidated(messages.iter().cloned())))
+            .flatten();
+        let messages = projected.as_ref().map_or(messages, |c| c.messages());
         let fixed = crate::compaction::fixed_tokens(&config.system_prompt, &tools.base_definitions());
         let body = messages.iter().filter(|m| m.is_agent_visible()).map(crate::compaction::message_tokens).sum::<u64>();
         Self { tokens: Some(fixed + body), estimated: true, compacted: false }
@@ -1664,7 +1677,9 @@ impl Session {
         let cwd_id = claude_switch_core::config::permission_folder_key(&config.cwd);
         let opening_context = if file.is_some() && !config.child {
             store.with_before(undo.staged_message_id().as_deref(), |active| {
-                OpeningContext::read(active, &config, &tools)
+                OpeningContext::read(active, &config, &tools, |c| {
+                    crate::compaction::projected(c, store.point(), &used.held())
+                })
             })
         } else {
             OpeningContext::default()
@@ -3681,6 +3696,16 @@ impl Session {
     /// Read on the opening worker. Never seeds the running compaction meter.
     pub fn opening_context(&self) -> OpeningContext {
         self.inner.opening_context
+    }
+
+    /// The size as opening the session now would find it, after a takeover or Redo changed what
+    /// it holds. Reads the whole conversation: not for the window's thread.
+    pub fn read_context(&self) -> OpeningContext {
+        let inner = &self.inner;
+        let active = self.active_conversation();
+        OpeningContext::read(active.messages(), &inner.config, &inner.tools, |c| {
+            crate::compaction::projected(c, inner.store.point(), &inner.redactor())
+        })
     }
 
     /// The conversation as stored.

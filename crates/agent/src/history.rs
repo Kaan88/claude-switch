@@ -2285,16 +2285,16 @@ fn read<R: Read + Seek>(
     digest.update(&rest);
     prefer_saved_results(&mut conversation, &mut counted);
     let uncounted = uncounted_in_turn(&conversation, &counted);
-    // Before request clocks were stored, and in a fork without the source's budget,
-    // the newest retained answer is the closest available timestamp.
-    let request_ms = request_ms.unwrap_or_else(|| {
-        conversation
-            .messages()
-            .iter()
-            .rev()
-            .find(|m| m.role == Role::Assistant && !m.is_compaction_summary())
-            .map_or(0, |m| (m.created.max(0) as u64).saturating_mul(1000))
-    });
+    // An older build stores no request clock, also when it goes on with a chat that has one, and a
+    // fork has none of its source's. The newest kept answer then tells of the later request. The
+    // newest, not the latest: the clock may have moved back since an earlier one.
+    let answered_ms = conversation
+        .messages()
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::Assistant && !m.is_compaction_summary())
+        .map_or(0, |m| (m.created.max(0) as u64).saturating_mul(1000));
+    let request_ms = request_ms.unwrap_or(0).max(answered_ms);
     Ok(LoadedHistory {
         request_ms,
         conversation,
@@ -2562,6 +2562,26 @@ mod writer_tests {
 
     fn path() -> PathBuf {
         std::env::temp_dir().join(format!("cs-history-writer-{}", uuid::Uuid::new_v4())).join("session.jsonl")
+    }
+
+    #[test]
+    fn an_answer_of_an_older_build_is_newer_than_the_saved_request_clock() {
+        let path = path();
+        let open = || History::open(&path, "s", Path::new("."), "test", Default::default()).unwrap().0;
+        // `clock`: what the build saves with the call; none in an older one.
+        let turn = |clock: Option<u64>, answered: i64| {
+            let file = open();
+            file.save_calls([1, 0, 0, 0], clock).unwrap();
+            let mut answer = Message::assistant().with_text("Done.");
+            answer.created = answered;
+            file.message(&answer, None).unwrap();
+            drop(file);
+            open().opening_request_ms()
+        };
+        assert_eq!(turn(Some(1_000_500), 1_000), 1_000_500);
+        assert_eq!(turn(None, 9_000), 9_000_000, "the older build used the cache last");
+        assert_eq!(turn(Some(5_000_500), 5_000), 5_000_500, "the clock moved back since");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
