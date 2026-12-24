@@ -636,44 +636,102 @@ fn record_digest(v: &Value) -> Option<[u8; 32]> {
     Some(finish_sha256(h))
 }
 
+#[cfg(test)]
+fn fork_digest(v: &Value) -> Result<Option<[u8; 32]>, ()> {
+    fork_digest_at(v, &v["cwd"], &v["parentUuid"])
+}
+
 /// Account forks preserve identity and links. Include the fields that the
-/// duplicate matcher checks separately, even on records without a UUID.
+/// duplicate matcher checks separately, even on records without a UUID; `cwd` and
+/// `parent` are the folder and the parent to count for this record.
 /// Only known bookkeeping can be skipped (and an announced call, which [`Calls`] looks up).
 /// Unknown or invalid records fail proof.
-pub(crate) fn fork_digest(v: &Value) -> Result<Option<[u8; 32]>, ()> {
+pub(crate) fn fork_digest_at(v: &Value, cwd: &Value, parent: &Value) -> Result<Option<[u8; 32]>, ()> {
     if is_bookkeeping(v) {
         return Ok(None);
     }
     let mut h = Context::new(&SHA256);
-    h.update(&record_digest(v).ok_or(())?);
+    h.update(&record_digest(&without_display_path(v)).ok_or(())?);
     for field in ["uuid", "cwd"].into_iter().chain(RECORD_LINKS) {
         record_id(v, field).ok_or(())?;
-        hash_value(&v[field], &mut h);
+        let counted = match field {
+            "cwd" => cwd,
+            "parentUuid" => parent,
+            _ => &v[field],
+        };
+        hash_value(counted, &mut h);
     }
     Ok(Some(finish_sha256(h)))
 }
 
+/// A newer Claude Code adds to the file snippets it copies how the file's path is shown. The path
+/// itself is in the record either way.
+fn without_display_path(v: &Value) -> std::borrow::Cow<'_, Value> {
+    let attachment = &v["attachment"];
+    if attachment["type"] != "edited_text_file"
+        || !attachment["filename"].is_string()
+        || !attachment["displayPath"].is_string()
+    {
+        return std::borrow::Cow::Borrowed(v);
+    }
+    let mut v = v.clone();
+    if let Some(attachment) = v["attachment"].as_object_mut() {
+        attachment.remove("displayPath");
+    }
+    std::borrow::Cow::Owned(v)
+}
+
+/// The name that a `/rename` gave the session.
+fn renamed_to(v: &Value) -> Option<&str> {
+    let text = v["content"].as_str().filter(|_| v["type"] == "system" && v["subtype"] == "local_command")?;
+    let part = |tag: &str| Some(text.split_once(&format!("<{tag}>"))?.1.split_once(&format!("</{tag}>"))?.0.trim());
+    (part("command-name")? == "/rename").then(|| part("command-args")).flatten().filter(|name| !name.is_empty())
+}
+
+/// Claude Code's own reminder to Claude that the session is now called `name`.
+fn tells_the_name(v: &Value, name: &str) -> bool {
+    v["type"] == "user"
+        && v["isMeta"] == true
+        && v["message"]["content"].as_str().is_some_and(|text| {
+            let inside =
+                text.trim().strip_prefix("<system-reminder>").and_then(|t| t.strip_suffix("</system-reminder>"));
+            inside.is_some_and(|text| text.contains(name) && !text.contains("system-reminder>"))
+        })
+}
+
 /// Can the copy be undone without losing a message? Compare each conversation record
 /// in order, including instructions still queued and turns since rewound in the copy.
-/// Titles and other local display metadata do not count as work on a fresh copy.
+/// Titles and other local display metadata do not count as work on a fresh copy, nor does the
+/// reminder a `/rename` leaves. Claude Code may link a copied record to another one (it left out
+/// the one between) and give it the copy's folder: with the original's UUID and content it is
+/// still no new message.
 pub fn no_new_work(original: &[u8], copy: &[u8]) -> bool {
     fn messages(bytes: &[u8]) -> Option<Vec<[u8; 32]>> {
         let mut found = Vec::new();
         let mut calls = records::Calls::default();
+        let mut named: Option<String> = None;
         for line in bytes.split(|&b| b == b'\n').filter(|line| !line.trim_ascii().is_empty()) {
             let record: Value = serde_json::from_slice(line).ok()?;
             calls.add(&record);
+            if let Some(name) = renamed_to(&record) {
+                named = Some(name.to_owned());
+            }
             match records::kind(&record) {
                 records::Kind::Bookkeeping | records::Kind::Aside | records::Kind::Running => continue,
                 records::Kind::Unknown | records::Kind::Elsewhere => return None,
                 records::Kind::Conversation => {}
             }
-            if matches!(record["type"].as_str(), Some("user" | "assistant"))
-                && record["uuid"].as_str().is_none_or(str::is_empty)
-            {
+            let known = record["uuid"].as_str().is_some_and(|id| !id.is_empty());
+            if matches!(record["type"].as_str(), Some("user" | "assistant")) && !known {
                 return None;
             }
-            found.push(fork_digest(&record).ok()??);
+            // Only right after the command, before anything else is said.
+            if named.take().is_some_and(|name| tells_the_name(&record, &name)) {
+                continue;
+            }
+            let (cwd, parent) =
+                if known { (&Value::Null, &Value::Null) } else { (&record["cwd"], &record["parentUuid"]) };
+            found.push(fork_digest_at(&record, cwd, parent).ok()??);
         }
         calls.all_recorded().then_some(found)
     }

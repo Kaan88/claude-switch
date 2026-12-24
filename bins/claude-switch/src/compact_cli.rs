@@ -323,6 +323,24 @@ fn runs_as(
     config.accounts.iter().find(|a| plain(&a.cli_dir) == plain(dir)).map(|a| a.slug.clone())
 }
 
+/// The account for a handover without `--as`: the current one. While that has only paid extra usage
+/// left, the one the session runs as; when that is not known either, the user has to name one.
+fn unnamed_account(
+    config: &claude_switch_core::Config,
+    readings: &claude_switch_core::usage::Cache,
+    runs_as: Option<&str>,
+    now: u64,
+) -> Result<String, String> {
+    let current = config.current.as_str();
+    if !readings.get(current).is_some_and(|r| r.only_paid(now)) {
+        return Ok(current.to_owned());
+    }
+    runs_as.map(str::to_owned).ok_or_else(|| {
+        let name = claude_switch_core::account(config, current).map_or(current, |a| a.name.as_str());
+        format!("{name} has only paid extra usage left, which this handover would use. Name the account with --as.")
+    })
+}
+
 /// This command runs inside a Claude Code session (its tools set `CLAUDECODE`): the skill or the
 /// Chat chip asked for the handover, not a person at a terminal.
 fn in_claude_code() -> bool {
@@ -339,7 +357,12 @@ fn run(options: Options) -> Result<Option<String>, Failed> {
         return Ok(None);
     }
     let (model, program) = ready_writer(&options, &sr.config)?;
-    let SessionReady { roots, config, session, account } = sr;
+    let SessionReady { roots, config, session, mut account } = sr;
+    if options.account.is_none() && (options.open || model.is_none()) {
+        use claude_switch_core::usage;
+        let readings = usage::load_cache(&roots.config_file().with_file_name(usage::CACHE_NAME));
+        account = unnamed_account(&config, &readings, caller.runs_as.as_deref(), usage::now_ms())?;
+    }
     if !options.job {
         log_start(&roots, &config, &session, &account, "command");
     }
@@ -1080,6 +1103,28 @@ mod tests {
             find(&mixed, "ses_newer_native", Some(Path::new("C:\\Moved"))).unwrap().cwd,
             PathBuf::from("C:/Moved")
         );
+    }
+
+    #[test]
+    fn without_as_an_account_with_only_paid_extra_usage_left_is_not_taken() {
+        use claude_switch_core::usage::{Cache, Limit, Reading};
+        let config = crate::demo::config();
+        let own = config.accounts.iter().find(|a| a.slug != config.current).unwrap().slug.clone();
+        let reading = |used, extra| Reading {
+            read_at: 1000,
+            limits: vec![Limit::legacy("seven_day", used, Some(100))],
+            breakdown: Vec::new(),
+            extra,
+        };
+        let pick = |used, extra, runs_as: Option<&str>| {
+            unnamed_account(&config, &Cache::from([(config.current.clone(), reading(used, extra))]), runs_as, 1000)
+        };
+        assert_eq!(pick(100.0, true, Some(&own)), Ok(own.clone()), "the account the session is on already");
+        assert!(pick(100.0, true, None).unwrap_err().contains("only paid extra usage left"));
+        for (used, extra) in [(99.0, true), (100.0, false)] {
+            assert_eq!(pick(used, extra, Some(&own)), Ok(config.current.clone()));
+        }
+        assert_eq!(unnamed_account(&config, &Cache::new(), None, 1000), Ok(config.current.clone()));
     }
 
     #[test]

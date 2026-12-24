@@ -111,6 +111,9 @@ impl Compact {
             return;
         }
         self.choice = Some(choice);
+        if choice == Choice::Account {
+            self.refresh_paid(st);
+        }
         if choice == Choice::Agent {
             self.agent_focus = self.agent;
             self.load_agents(st);
@@ -123,7 +126,8 @@ impl Compact {
         }
         self.scroll = match choice {
             Choice::Model => self.model,
-            Choice::Account => self.account,
+            Choice::Account if self.account < self.accounts.len() => self.account,
+            Choice::Account => 0,
             Choice::Agent => self.agent,
             Choice::NativeTarget => 0,
         }
@@ -154,6 +158,21 @@ impl Compact {
         .ok();
     }
 
+    /// No account: the user picks one before anything runs on it.
+    pub(crate) fn choose_no_account(&mut self, st: &AppState) {
+        self.set_account(st, self.accounts.len());
+    }
+
+    fn set_account(&mut self, st: &AppState, i: usize) {
+        self.account = i;
+        self.reset_agents();
+        self.check_in_place(st);
+        self.refresh_note(st);
+        if !self.compact_in_place && self.data.is_none() && self.phase == Phase::Setup && !st.source.is_demo() {
+            self.load(st, false);
+        }
+    }
+
     pub(super) fn choose(&mut self, st: &mut AppState, i: usize) -> bool {
         match self.choice.take() {
             Some(Choice::Model) if i < self.models.len() => {
@@ -182,13 +201,7 @@ impl Compact {
                 }
             }
             Some(Choice::Account) if i < self.accounts.len() && self.account != i => {
-                self.account = i;
-                self.reset_agents();
-                self.check_in_place(st);
-                self.refresh_note(st);
-                if !self.compact_in_place && self.data.is_none() && self.phase == Phase::Setup && !st.source.is_demo() {
-                    self.load(st, false);
-                }
+                self.set_account(st, i);
             }
             Some(Choice::Agent) if i <= self.agents.len() => self.agent = i,
             Some(Choice::NativeTarget) if i < self.native_targets.len() => {

@@ -240,3 +240,43 @@ fn an_untouched_recorded_fork_has_nothing_new_until_a_message_is_written_or_chan
     std::fs::write(&new, changed).unwrap();
     assert!(!nothing_new(&old, &new), "a changed answer");
 }
+
+/// What newer copies carry without anyone having worked in them, in the shape real ones have.
+#[test]
+fn a_copy_in_the_shape_of_newer_forks_has_nothing_new_also_after_a_rename() {
+    use serde_json::json;
+    let scratch = crate::testing::Scratch::created("copy-undo-shape");
+    let (old, new) = (scratch.join("old.jsonl"), scratch.join("new.jsonl"));
+    let (original, mut copy) = crate::testing::made_up_fork("old", "new");
+    std::fs::write(&old, crate::testing::lines(&original)).unwrap();
+    let untouched = |copy: &[serde_json::Value]| {
+        std::fs::write(&new, crate::testing::lines(copy)).unwrap();
+        nothing_new(&old, &new)
+    };
+    assert!(untouched(&copy));
+    // Opened in another folder, and without a record the later ones were linked to.
+    let mut moved = copy.clone();
+    moved.iter_mut().filter(|r| r["cwd"].is_string()).for_each(|r| r["cwd"] = json!("/w/sub"));
+    moved.remove(5);
+    moved[5]["parentUuid"] = json!("r2");
+    assert!(untouched(&moved));
+
+    let local = |uuid: &str, parent: &str, content: &str| json!({"type":"system","subtype":"local_command","uuid":uuid,"parentUuid":parent,"content":content});
+    let reminder = |text: &str| {
+        json!({"type":"user","isMeta":true,"uuid":"n3","parentUuid":"n2","message":{"role":"user",
+            "content":format!("<system-reminder>\n{text}\n</system-reminder>")}})
+    };
+    let told = reminder("The session is now called \"Parser 2\".");
+    let mut unasked = copy.clone();
+    unasked.push(told.clone());
+    assert!(!untouched(&unasked), "a reminder no rename explains");
+    copy.push(local("n1", "a1", "<command-name>/rename</command-name><command-args>Parser 2</command-args>"));
+    copy.push(local("n2", "n1", "<local-command-stdout>Renamed</local-command-stdout>"));
+    let with = |record: serde_json::Value| [copy.clone(), vec![record]].concat();
+    assert!(untouched(&with(told.clone())));
+    assert!(!untouched(&with(reminder("Remember to run the tests."))), "about something else");
+    let mut typed = told.clone();
+    typed["isMeta"] = json!(false);
+    assert!(!untouched(&with(typed)), "a message of the user's");
+    assert!(!untouched(&[with(told.clone()), vec![told]].concat()), "one reminder for one rename");
+}
