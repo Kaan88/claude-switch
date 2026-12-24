@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 
 use claude_switch_core::WorkersUse;
 use claude_switch_core::helpers::WORKERS_REPO;
-use claude_switch_core::workers::{self, Defaults, Worker};
+use claude_switch_core::usage::Reading;
+use claude_switch_core::workers::advice::{self, Advice, Plans, Task};
+use claude_switch_core::workers::{self, Defaults, Runs, Worker};
 use mdshared_app::job::Job;
 use mdshared_ui::settings::{Form, Row};
 
@@ -35,9 +37,13 @@ const PIECE: u32 = 9200;
 const TEST: u32 = 9300;
 const TESTS: u32 = 9500;
 const COPY_GUIDE: u32 = 9500;
-const LAST: u32 = 9501;
+/// The suggestions' Copy buttons, one per [`Task`].
+const COPY_ADVICE: u32 = 9501;
+const LAST: u32 = COPY_ADVICE + Task::ALL.len() as u32;
 /// The most workers the page lists.
 const MAX: usize = 100;
+/// The age from which a plan's reading is said to be behind, in ms.
+const OLD_MS: u64 = 60 * 60_000;
 /// How long a test may take before it counts as failed.
 const TEST_LIMIT: Duration = Duration::from_secs(300);
 
@@ -56,6 +62,8 @@ pub struct Known {
     pub installed: bool,
     pub workers: Vec<Worker>,
     pub defaults: Defaults,
+    /// The bridge's readings of the workers' own plans.
+    pub plans: Plans,
 }
 
 thread_local! {
@@ -73,6 +81,7 @@ pub(crate) fn read(roots: &claude_switch_core::Roots) -> Known {
         installed: roots.primary_cli_dir().join("mcp-servers").join("workers").is_dir(),
         workers: workers::list(&file).into_iter().take(MAX).collect(),
         defaults: Defaults { claude: workers::claude_default(&settings), codex: workers::codex_default(&codex) },
+        plans: Plans::read(&claude_switch_core::bridge::folder(), &codex_home, claude_switch_core::usage::now_ms()),
     }
 }
 
@@ -143,6 +152,88 @@ fn account_words(st: &AppState) -> String {
     }
 }
 
+/// The account a Claude worker's jobs go on, when it is one Switch can name: its name and reading.
+/// "The session's account" is the shown tab's; "the next account" is only known at launch.
+fn claude_plan(st: &AppState) -> Option<(String, Option<&Reading>)> {
+    let slug = match &st.config.workers {
+        WorkersUse::Same => st.tabs.shown()?.account.clone()?,
+        WorkersUse::Other => return None,
+        WorkersUse::Account(slug) => slug.clone(),
+    };
+    let account = st.config.accounts.iter().find(|a| a.slug == slug || a.name == slug)?;
+    Some((account.name.clone(), st.usage.reading(&account.slug)))
+}
+
+fn reading_of<'a>(st: &'a AppState, k: &'a Known, w: &Worker) -> Option<&'a Reading> {
+    if w.runs == Runs::Claude { claude_plan(st).and_then(|(_, reading)| reading) } else { k.plans.of(w) }
+}
+
+fn advised<'a>(st: &AppState, k: &'a Known, task: Task, now: u64) -> Option<Advice<'a>> {
+    advice::suggest(task, &k.workers, |w| advice::room(reading_of(st, k, w), w.model.as_deref(), now).0)
+}
+
+/// A name as a one-line row has room for it.
+fn short(name: &str) -> String {
+    if name.chars().count() <= 26 { name.to_owned() } else { name.chars().take(25).chain(['\u{2026}']).collect() }
+}
+
+/// What is known of the plan a worker's jobs go on, in lines short enough for a note each.
+fn plan_lines(st: &AppState, k: &Known, w: &Worker, now: u64) -> Vec<String> {
+    let plan = match &w.runs {
+        Runs::Claude => match claude_plan(st) {
+            Some((name, _)) => format!("Claude plan of {}", short(&name)),
+            None => format!("Claude plan of {}", short(&account_words(st))),
+        },
+        Runs::Codex => "Codex's own plan".into(),
+        Runs::Antigravity => "Antigravity's own plan".into(),
+        Runs::OpenCode => "OpenCode's provider".into(),
+        Runs::Other(_) => "Its plan".into(),
+    };
+    let reading = reading_of(st, k, w);
+    let (room, Some(limit)) = advice::room(reading, w.model.as_deref(), now) else {
+        return vec![format!("{plan}: no current usage reading in Switch."), advice::Room::Unknown.advice().into()];
+    };
+    let read_at = reading.map_or(0, |r| r.read_at);
+    let reset = limit.reset.map_or_else(String::new, |at| {
+        let hours = ((at - (now / 1000) as i64).max(0) + 1800) / 3600;
+        if hours >= 48 { format!(", resets in {} days", (hours + 12) / 24) } else { format!(", resets in {hours} h") }
+    });
+    // Use only grows until the reset, so an old reading is the least it can be.
+    let old = if now.saturating_sub(read_at) > OLD_MS { " It may be more by now." } else { "" };
+    vec![
+        format!("{plan}: {} {:.0}% used.", limit.label, limit.used),
+        format!("Read {}{reset}.{old}", crate::list::ago(now, read_at)),
+        room.advice().into(),
+    ]
+}
+
+/// "Before you start a job": a worker and effort per kind of job, each plan's state said once.
+fn advice_rows(st: &AppState, k: &Known, n: &mut u32, now: u64) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let mut plans: Vec<Vec<String>> = Vec::new();
+    for (i, task) in Task::ALL.into_iter().enumerate() {
+        let Some(a) = advised(st, k, task, now) else { continue };
+        let effort = a.effort.map_or_else(|| "its own effort".to_owned(), |e| format!("{e} effort"));
+        let label = format!("{}: {}, {effort}", task.label(), short(&a.worker.name));
+        rows.push(Row::action(COPY_ADVICE + i as u32, label, "Copy"));
+        let lines = plan_lines(st, k, a.worker, now);
+        if !plans.contains(&lines) {
+            plans.push(lines);
+        }
+    }
+    if rows.is_empty() {
+        return rows;
+    }
+    rows.insert(0, Row::header("Before you start a job"));
+    rows.extend(plans.into_iter().flatten().map(|line| note(n, line)));
+    rows.push(note(n, "A suggestion: Switch starts nothing and changes no worker or account."));
+    rows
+}
+fn advice_text(a: &Advice) -> String {
+    let effort = a.effort.map(|e| format!("\neffort: {e}")).unwrap_or_default();
+    format!("worker: {}{effort}", a.worker.name)
+}
+
 fn note(id: &mut u32, text: impl Into<String>) -> Row {
     *id += 1;
     Row::toggle(*id - 1, text, false)
@@ -172,9 +263,12 @@ pub(crate) fn rows(st: &AppState) -> Vec<Row> {
         }
         rows.push(Row::text(VALUE + i as u32, name, w.engine()).help(help));
         if let Some(warning) = w.warning() {
-            rows.push(note(&mut n, format!("{}: {}", w.name, warning)));
+            rows.push(note(&mut n, format!("{}: {}", short(&w.name), warning)));
         }
         rows.push(Row::action(TEST + i as u32, st.worker_tests.line(&w.name), "Test"));
+    }
+    if st.config.helpers.workers_on() || st.source.is_demo() {
+        rows.extend(advice_rows(st, &k, &mut n, claude_switch_core::usage::now_ms()));
     }
     rows.push(Row::header("Add or change workers"));
     rows.extend([
@@ -245,6 +339,7 @@ fn demo() -> Known {
         installed: true,
         workers: workers::list(&file),
         defaults: Defaults { claude: Some("high".into()), codex: None },
+        plans: Plans::default(),
     }
 }
 
@@ -255,6 +350,15 @@ pub(crate) fn apply(st: &mut AppState, id: u32) {
             mdshared_ui::platform::set_clipboard_text(WORKERS_REPO);
         }
         st.toast("Copied".into(), Instant::now());
+        return;
+    }
+    if let Some(&task) = id.checked_sub(COPY_ADVICE).and_then(|i| Task::ALL.get(i as usize)) {
+        if let Some(a) = advised(st, &known(), task, claude_switch_core::usage::now_ms()) {
+            if !cfg!(test) {
+                mdshared_ui::platform::set_clipboard_text(&advice_text(&a));
+            }
+            st.toast("Copied".into(), Instant::now());
+        }
         return;
     }
     if (TEST..TESTS).contains(&id)
@@ -433,6 +537,45 @@ mod tests {
     }
 
     #[test]
+    fn the_page_suggests_a_worker_and_says_which_plan_has_no_reading() {
+        let mut st = AppState::new(Source::Demo, Some(true), Default::default());
+        load(&mut st);
+        st.usage.seed_notification_demo();
+        let now = claude_switch_core::usage::now_ms();
+        let labels_at = |st: &AppState, now: u64| {
+            let (mut n, k) = (NOTE, known());
+            let label = |r: Row| match r {
+                Row::Toggle { label, .. } | Row::Action { label, .. } => label,
+                Row::Header(h) => h.to_string(),
+                _ => String::new(),
+            };
+            advice_rows(st, &k, &mut n, now).into_iter().map(label).collect::<Vec<_>>().join("\n")
+        };
+        let labels = |st: &AppState| labels_at(st, now);
+        // The next account's plan is only known at launch: no reading, and the default stands.
+        st.config.workers = WorkersUse::Other;
+        let said = labels(&st);
+        assert!(said.contains("Routine build: cc-fable, medium effort"), "{said}");
+        assert!(said.contains("Review or hard problem: cc-fable, high effort"), "{said}");
+        assert_eq!(said.matches("no current usage reading in Switch").count(), 1, "each plan once: {said}");
+        // That account's week is 96% used: another worker is named, and its missing reading said.
+        let main = st.config.accounts.iter().find(|a| a.slug == "main").expect("the demo's account").slug.clone();
+        st.config.workers = WorkersUse::Account(main);
+        let said = labels(&st);
+        assert!(said.contains("Routine build: gpt-6.2-astra, medium effort"), "{said}");
+        assert!(said.contains("Codex's own plan: no current usage reading in Switch."), "{said}");
+        assert_eq!(st.config.workers, WorkersUse::Account("main".into()), "nothing is switched");
+        apply(&mut st, COPY_ADVICE);
+        // Its week is 27% used: the default stands, with the reading's age and reset.
+        st.config.workers = WorkersUse::Account("work".into());
+        let said = labels(&st);
+        assert!(said.contains("Week 27% used.\nRead just now, resets in 3 days.\nRoom for a job."), "{said}");
+        let said = labels_at(&st, now + 5 * 3_600_000);
+        assert!(said.contains("Read 5 h ago, resets in 3 days. It may be more by now."), "{said}");
+        assert_eq!(short("an-account-with-a-very-long-name"), "an-account-with-a-very-lo\u{2026}");
+    }
+
+    #[test]
     fn test_marks_the_worker_and_copy_copies_nothing_in_tests() {
         let mut st = AppState::new(Source::Demo, Some(true), Default::default());
         load(&mut st);
@@ -455,7 +598,7 @@ mod tests {
             "agy-flash": {"runs": "agy", "model": "gemini-4-flash"},
             "custom": {"runs": "custom-cli"}
         }});
-        remember(Known { installed: true, workers: workers::list(&agy_file), defaults: Defaults::default() });
+        remember(Known { installed: true, workers: workers::list(&agy_file), ..Default::default() });
         assert_eq!(job_effort(None, Some("agy-neon-edit")).as_deref(), Some("high (default)"));
         assert_eq!(job_effort(None, Some("agy-flash")).as_deref(), Some("medium (default)"));
         assert_eq!(job_effort(None, Some("custom")).as_deref(), Some("default"));

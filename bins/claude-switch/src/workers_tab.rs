@@ -25,6 +25,10 @@ use crate::dialogs::{Dialog, Pending};
 use crate::list::now_ms;
 use crate::state::{AppState, Target};
 
+mod go_on;
+mod review_view;
+mod usage_view;
+
 /// How often the jobs and the shown output are read while the tab shows.
 pub const POLL: Duration = Duration::from_secs(1);
 /// How many ended jobs the list keeps under the pending ones.
@@ -34,8 +38,10 @@ const HEAD_H: f32 = 46.0;
 const PAD: f32 = 24.0;
 const LABEL_W: f32 = 104.0;
 
+/// Every job, and the listed ones.
+type Jobs = (Arc<Vec<BridgeJob>>, Vec<BridgeJob>);
 /// The folders read, whether one of them exists, and their jobs.
-type ScanResult = (Vec<PathBuf>, bool, io::Result<Vec<BridgeJob>>);
+type ScanResult = (Vec<PathBuf>, bool, io::Result<Jobs>);
 
 /// A job as the tab knows it: its state folder and its id.
 pub type JobKey = (PathBuf, String);
@@ -59,6 +65,9 @@ pub struct WorkersTab {
     scanners: Arc<Mutex<HashMap<PathBuf, Scanner>>>,
     scan: Option<Job<ScanResult>>,
     pub jobs: Vec<BridgeJob>,
+    /// Every job read, those too old for the list included: a session or a branch may hold them.
+    all: Arc<Vec<BridgeJob>>,
+    usage: usage_view::Reads,
     /// The folder was read at least once.
     pub scanned: bool,
     pub error: Option<String>,
@@ -337,17 +346,25 @@ impl WorkersTab {
                 let present = dirs.iter().any(|d| d.is_dir());
                 let mut scanners = scanners.lock().unwrap_or_else(|e| e.into_inner());
                 let jobs = if demo {
-                    bridge::scan_all(&mut scanners, &dirs, ENDED, |pid, _| pid != DEMO_GONE)
+                    bridge::scan_all(&mut scanners, &dirs, usize::MAX, |pid, _| pid != DEMO_GONE)
                 } else {
-                    bridge::scan_all(&mut scanners, &dirs, ENDED, bridge::process::owner_alive)
+                    bridge::scan_all(&mut scanners, &dirs, usize::MAX, bridge::process::owner_alive)
                 };
+                // The pending ones come first.
+                let jobs = jobs.map(|all| {
+                    let pending = all.iter().take_while(|j| j.pending()).count();
+                    let listed = all.iter().take(pending + ENDED).cloned().collect();
+                    (Arc::new(all), listed)
+                });
                 (dirs, present, jobs)
             })
             .ok();
         }
         if let Some(output) = &mut self.output {
-            output.poll_read(wake);
+            output.poll_read(wake.clone());
         }
+        let selected = self.selected_job().cloned();
+        self.usage.poll(&self.all, selected.as_ref(), wake);
     }
 
     /// Takes what the reads delivered: true when the tab needs drawing again.
@@ -366,7 +383,7 @@ impl WorkersTab {
             match result {
                 Some((dirs, present, Ok(jobs))) => {
                     (self.dirs, self.present) = (dirs, present);
-                    self.jobs = jobs;
+                    (self.all, self.jobs) = jobs;
                     self.error = None;
                 }
                 Some((dirs, present, Err(e))) => {
@@ -383,6 +400,10 @@ impl WorkersTab {
             }
             self.follow_selection();
         }
+        let selected = self.selected_job().cloned();
+        let wake = self.wake.clone().map(|wake| move || wake());
+        changed |= self.usage.take(&self.all, selected.as_ref(), wake);
+        self.follow_usage();
         if let Some(output) = &mut self.output {
             changed |= output.take();
             // More of the log waits: do not leave it to the next tick of the feed timer.
@@ -405,6 +426,14 @@ impl WorkersTab {
             changed = true;
         }
         changed
+    }
+
+    /// The usage shown is the selected job's.
+    fn follow_usage(&mut self) {
+        if let Some(wake) = self.wake.clone() {
+            let selected = self.selected_job().cloned();
+            self.usage.follow(&self.all, selected.as_ref(), move || wake());
+        }
     }
 
     /// The output shown is the selected job's.
@@ -449,6 +478,7 @@ impl WorkersTab {
             self.selected_dir = dir;
             self.details_scroll = 0.0;
             self.follow_selection();
+            self.follow_usage();
         }
     }
 
@@ -572,6 +602,7 @@ pub(crate) fn demo_jobs(dir: &Path, now: u64) -> io::Result<()> {
             "id": id, "owner": owner, "status": status, "started": started,
             "directory": format!("C:\\Users\\demo\\Desktop\\{folder}"), "label": label,
             "worker": worker, "model": model, "lastTool": tool, "files": [], "reply": "", "ok": status == "done",
+            "session": if status == "queued" { String::new() } else { format!("demo-{folder}") },
         });
         if status != "queued" {
             state["running"] = json!(started + 2_000);
@@ -593,6 +624,7 @@ pub(crate) fn demo_jobs(dir: &Path, now: u64) -> io::Result<()> {
         json!({"type":"text","part":{"type":"text","text":"I'll find where tiles are evicted, then run the cache tests."}}),
         json!({"type":"tool_use","part":{"tool":"grep","state":{"status":"completed","title":"evict","input":{"pattern":"evict"}}}}),
         json!({"type":"tool_use","part":{"tool":"read","state":{"status":"completed","title":"src/tiles/cache.rs","input":{}}}}),
+        json!({"type":"step_finish","part":{"id":"p1","type":"step-finish","tokens":{"input":9_120,"output":412,"reasoning":260,"cache":{"read":14_336,"write":0}}}}),
         json!({"type":"text","part":{"type":"text","text":"Eviction picks the tile with the oldest file time. Two tiles written in the same tick get the same time on Windows, so the order is not exact. A use counter fixes that."}}),
         json!({"type":"tool_use","part":{"tool":"edit","state":{"status":"completed","title":"src/tiles/cache.rs","input":{}}}}),
         json!({"type":"tool_use","part":{"tool":"bash","state":{"status":"error","input":{"command":"cargo test -p tiles cache"},"error":"1 test failed"}}}),
@@ -607,7 +639,7 @@ pub(crate) fn demo_jobs(dir: &Path, now: u64) -> io::Result<()> {
     let lines = |events: &[serde_json::Value]| events.iter().map(|e| format!("{e}\n")).collect::<String>();
     std::fs::write(dir.join("job_k3x_4-tile-cache.jsonl"), lines(&opencode))?;
     std::fs::write(dir.join("job_k3x_3-readme.jsonl"), lines(&claude))?;
-    std::fs::write(dir.join("job_k3x_2-search-fuzz.jsonl"), lines(&opencode[..6]))?;
+    std::fs::write(dir.join("job_k3x_2-search-fuzz.jsonl"), lines(&opencode[..7]))?;
     std::fs::write(dir.join("job_k3x_1-crlf.jsonl"), lines(&opencode[..3]))?;
     Ok(())
 }
@@ -667,6 +699,7 @@ impl AppState {
     pub fn start_workers(&mut self) {
         if let Some(roots) = self.source.roots().cloned() {
             self.workers = WorkersTab::configured();
+            self.workers.usage = usage_view::Reads::kept_in(bridge::ledger::path(&roots));
             self.workers.notes = claude_switch_core::helpers::workers_notes(&pieces(&roots));
             crate::workers_page::remember(crate::workers_page::read(&roots));
         }
@@ -763,6 +796,22 @@ impl AppState {
                 }
             }
             Target::WorkerCancel => self.ask_cancel_worker(),
+            Target::WorkerContinue | Target::WorkerFresh | Target::WorkerReview | Target::WorkerCheck => {
+                let Some(job) = self.workers.selected_job() else { return };
+                let Some(facts) = self.workers.usage.of(job) else { return };
+                let branch = facts.branch.as_ref().map(|(name, _)| name.as_str());
+                let (text, title) = match t {
+                    Target::WorkerContinue => (go_on::continue_text(job), "Request to continue copied"),
+                    Target::WorkerReview => (review_view::full_text(job, &facts.change), "Review brief copied"),
+                    Target::WorkerCheck => (review_view::check_text(job, &facts.change), "Check brief copied"),
+                    _ => (go_on::fresh_text(job, branch), "Brief copied"),
+                };
+                if !cfg!(test) {
+                    mdshared_ui::platform::set_clipboard_text(&text);
+                }
+                let then = "Fill it in and paste it in the chat that starts your workers. Nothing was started.";
+                self.workers.notice = Some((key(job), Severity::Info, title, then.into()));
+            }
             Target::WorkerCopy => {
                 if let Some(text) = self.worker_output_text() {
                     mdshared_ui::platform::set_clipboard_text(&text);
@@ -1051,6 +1100,19 @@ fn draw_details(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect) {
             st.hits.push((r, t));
         }
         y += 32.0 + 22.0;
+    }
+    p.fill(Rect::new(x, y - 8.0, w, p.px()), pal.line);
+    let usage = st.workers.usage.of(&job);
+    y += usage_view::draw(p, pal, x, y, w, usage) + 18.0;
+    if let Some(last) = usage.and_then(|f| f.large) {
+        p.fill(Rect::new(x, y - 8.0, w, p.px()), pal.line);
+        y += go_on::draw(st, p, pal, Rect::new(x, y, w, 0.0), &last) + 18.0;
+    }
+    // Work that still goes on is not ready for a review.
+    let change = st.workers.usage.of(&job).filter(|f| !f.live).map(|f| f.change.clone());
+    if let Some(change) = change {
+        p.fill(Rect::new(x, y - 8.0, w, p.px()), pal.line);
+        y += review_view::draw(st, p, pal, Rect::new(x, y, w, 0.0), &change) + 18.0;
     }
     p.fill(Rect::new(x, y - 8.0, w, p.px()), pal.line);
     p.text(Face::Semibold, 13.0, x, y + 10.0, "Output", pal.text, w);

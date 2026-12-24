@@ -78,65 +78,115 @@ fn pointer(volume: &local::Volume, base: &Path, value: &str) -> Option<PathBuf> 
 /// outer repository. A submodule with its own gitdir but no commondir remains its own project.
 pub fn project(folder: &Path) -> Project {
     let fallback = || Project::folder(folder);
-    let Some(volume) = local::Volume::at(folder) else { return fallback() };
-    let Some(cwd) = volume.folder(folder) else { return fallback() };
+    let Some(Repository { volume, cwd, tree, gitdir, common }) = repository(folder) else { return fallback() };
+    let root = if gitdir == common {
+        tree.clone()
+    } else {
+        // Ordinary worktree: <main>/.git. With a separate Git directory the worktree's
+        // metadata cannot prove a main checkout, so don't merge it with an arbitrary folder.
+        let Some(root) = common.parent().filter(|_| common.file_name().is_some_and(|s| s == ".git")) else {
+            return fallback();
+        };
+        root.to_owned()
+    };
+    let head = common.join("HEAD");
+    let branch = match volume.open(&head, true) {
+        Ok(file) if file.metadata().is_ok_and(|m| m.is_file()) => {
+            let mut text = String::new();
+            if file.take(8193).read_to_string(&mut text).is_err() || text.len() > 8192 {
+                return fallback();
+            }
+            text.trim().strip_prefix("ref: refs/heads/").filter(|s| !s.is_empty()).map(str::to_owned)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        _ => return fallback(),
+    };
+    let relative = cwd.strip_prefix(&tree).ok().filter(|p| !p.as_os_str().is_empty());
+    let location = match (tree == root, relative) {
+        (true, None) => None,
+        (true, Some(p)) => Some(p.display().to_string()),
+        (false, None) => Some(format!("Worktree: {}", folder_name(&tree))),
+        (false, Some(p)) => Some(format!("Worktree: {} / {}", folder_name(&tree), p.display())),
+    };
+    Project { branch, location, ..Project::folder(&root) }
+}
+
+/// The Git repository a folder is in.
+pub(crate) struct Repository {
+    volume: local::Volume,
+    cwd: PathBuf,
+    /// The checkout the folder is in.
+    tree: PathBuf,
+    /// That checkout's own Git directory, and the one its worktrees share (the same in a main
+    /// checkout).
+    gitdir: PathBuf,
+    pub common: PathBuf,
+}
+
+/// The repository of the first `.git` at or above `folder`, read without Git. `None` outside one,
+/// for a malformed marker and for paths [`local::Volume`] refuses.
+pub(crate) fn repository(folder: &Path) -> Option<Repository> {
+    let volume = local::Volume::at(folder)?;
+    let cwd = volume.folder(folder)?;
     for tree in cwd.ancestors() {
         let marker = tree.join(".git");
         let meta = match volume.metadata(&marker) {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return fallback(),
+            Err(_) => return None,
         };
         let gitdir = if meta.is_dir() {
             marker
         } else if meta.is_file() {
-            let Some(dir) =
-                small_text(&volume, &marker).and_then(|s| pointer(&volume, tree, s.trim().strip_prefix("gitdir:")?))
-            else {
-                return fallback();
-            };
-            dir
+            small_text(&volume, &marker).and_then(|s| pointer(&volume, tree, s.trim().strip_prefix("gitdir:")?))?
         } else {
-            return fallback();
+            return None;
         };
         let common_file = gitdir.join("commondir");
-        let (root, common) = match volume.metadata(&common_file) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (tree.to_owned(), gitdir),
+        let common = match volume.metadata(&common_file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => gitdir.clone(),
             Ok(meta) if meta.is_file() => {
-                let Some(common) = small_text(&volume, &common_file).and_then(|s| pointer(&volume, &gitdir, &s)) else {
-                    return fallback();
-                };
-                // Ordinary worktree: <main>/.git. With a separate Git directory the worktree's
-                // metadata cannot prove a main checkout, so don't merge it with an arbitrary folder.
-                let Some(root) = common.parent().filter(|_| common.file_name().is_some_and(|s| s == ".git")) else {
-                    return fallback();
-                };
-                (root.to_owned(), common)
+                small_text(&volume, &common_file).and_then(|s| pointer(&volume, &gitdir, &s))?
             }
-            _ => return fallback(),
+            _ => return None,
         };
-        let head = common.join("HEAD");
-        let branch = match volume.open(&head, true) {
-            Ok(file) if file.metadata().is_ok_and(|m| m.is_file()) => {
-                let mut text = String::new();
-                if file.take(8193).read_to_string(&mut text).is_err() || text.len() > 8192 {
-                    return fallback();
-                }
-                text.trim().strip_prefix("ref: refs/heads/").filter(|s| !s.is_empty()).map(str::to_owned)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            _ => return fallback(),
-        };
-        let relative = cwd.strip_prefix(tree).ok().filter(|p| !p.as_os_str().is_empty());
-        let location = match (tree == root, relative) {
-            (true, None) => None,
-            (true, Some(p)) => Some(p.display().to_string()),
-            (false, None) => Some(format!("Worktree: {}", folder_name(tree))),
-            (false, Some(p)) => Some(format!("Worktree: {} / {}", folder_name(tree), p.display())),
-        };
-        return Project { branch, location, ..Project::folder(&root) };
+        return Some(Repository { tree: tree.to_owned(), volume, cwd, gitdir, common });
     }
-    fallback()
+    None
+}
+
+impl Repository {
+    /// The checkout's `HEAD`: a branch's name, or `None` in it while detached.
+    pub(crate) fn head(&self) -> Option<Option<String>> {
+        let text = small_text(&self.volume, &self.gitdir.join("HEAD"))?;
+        let text = text.trim();
+        (!text.is_empty()).then(|| text.strip_prefix("ref: refs/heads/").map(str::to_owned))
+    }
+
+    /// The last `max` bytes of the checkout's log of `HEAD`, whole lines only.
+    pub(crate) fn head_log(&self, max: u64) -> Option<String> {
+        use std::io::{Seek as _, SeekFrom};
+        let mut file = self.volume.open(&self.gitdir.join("logs").join("HEAD"), true).ok()?;
+        let meta = file.metadata().ok().filter(std::fs::Metadata::is_file)?;
+        let from = meta.len().saturating_sub(max);
+        file.seek(SeekFrom::Start(from)).ok()?;
+        let mut bytes = Vec::new();
+        file.take(max).read_to_end(&mut bytes).ok()?;
+        let text = String::from_utf8_lossy(&bytes);
+        Some(if from == 0 { text.into_owned() } else { text.split_once('\n')?.1.to_owned() })
+    }
+
+    /// The first line of a branch's own log.
+    pub(crate) fn branch_log_start(&self, branch: &str) -> Option<String> {
+        if branch.split('/').any(|part| part.is_empty() || part.starts_with('.') || part.contains(['\\', ':'])) {
+            return None;
+        }
+        let file = self.volume.open(&self.common.join("logs/refs/heads").join(branch), true).ok()?;
+        file.metadata().ok().filter(std::fs::Metadata::is_file)?;
+        let mut bytes = Vec::new();
+        file.take(4096).read_to_end(&mut bytes).ok()?;
+        String::from_utf8_lossy(&bytes).lines().next().map(str::to_owned)
+    }
 }
 
 /// Whether `folder` is in a linked Git worktree: the first `.git` at or above it is a file that

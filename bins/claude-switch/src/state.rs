@@ -199,10 +199,16 @@ pub enum Target {
     Dialog(u32),
     /// A tab of the strip, by its id ([`crate::tabs::SESSIONS`] for the list), and its close button.
     Tab(u64),
-    /// A job in the Workers tab's list, by its place, and the selected job's Cancel and Copy output.
+    /// A job in the Workers tab's list, by its place, and the selected job's Cancel, Copy output
+    /// and the texts for going on after it: in its session, in a fresh one, a full review and a
+    /// check of the fixes.
     Worker(usize),
     WorkerCancel,
     WorkerCopy,
+    WorkerContinue,
+    WorkerFresh,
+    WorkerReview,
+    WorkerCheck,
     TabClose(u64),
     /// The terminal of the tab shown.
     Terminal,

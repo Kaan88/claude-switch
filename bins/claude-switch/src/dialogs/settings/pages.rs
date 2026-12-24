@@ -1432,8 +1432,12 @@ mod tests {
     /// fits beside its control. With `CS_SETTINGS_SHOTS` set, each scroll step is saved there.
     fn native_page_fits(gfx: &mut Gfx, st: &mut AppState, name: &str, steps: usize) {
         super::super::native_page::load(st);
+        page_fits(gfx, st, super::super::native_page::NATIVE_AGENT, name, steps);
+    }
+
+    fn page_fits(gfx: &mut Gfx, st: &mut AppState, category: &str, name: &str, steps: usize) {
         let shots = std::env::var_os("CS_SETTINGS_SHOTS").map(std::path::PathBuf::from);
-        let index = pages().iter().position(|(n, _)| *n == super::super::native_page::NATIVE_AGENT).unwrap();
+        let index = pages().iter().position(|(n, _)| *n == category).unwrap();
         for (w, h) in [(760.0, 480.0), (1280.0, 800.0)] {
             let win = Rect::new(0.0, 0.0, w, h);
             let mut bmp = Bitmap::new(w as u32, h as u32);
@@ -1443,6 +1447,13 @@ mod tests {
             anim.begin_frame(Instant::now());
             page.draw(&mut p, st, win, 1.0, &mut anim);
             for (row, item) in page.form.rows().iter().enumerate() {
+                if let Row::Toggle { id, label, .. } = item
+                    && crate::workers_page::is_plain(*id)
+                {
+                    let room = page.form.body_rect().w - 36.0;
+                    assert!(p.measure(Face::Ui, 13.0, label) <= room, "{w}: {label}");
+                    continue;
+                }
                 let (label, help) = match item {
                     Row::Toggle { label, help, .. }
                     | Row::Choice { label, help, .. }
@@ -1469,6 +1480,25 @@ mod tests {
                 }
                 let card = page.form.rect();
                 page.form.wheel(card.cx(), card.cy(), 400.0);
+            }
+        }
+    }
+
+    /// Settings › Workers with a suggestion whose plan has a reading, an old one, and none: every
+    /// line fits. With `CS_SETTINGS_SHOTS` set, each scroll step is saved there.
+    #[test]
+    fn the_workers_page_fits_at_every_width() {
+        use claude_switch_core::WorkersUse;
+        let mut gfx = Gfx::new();
+        for dark in [true, false] {
+            let theme = if dark { "dark" } else { "light" };
+            for (account, name) in [(Some("work"), "reading"), (Some("main"), "full"), (None, "none")] {
+                let mut st = AppState::new(Source::Demo, Some(dark), Default::default());
+                st.usage.seed_notification_demo();
+                crate::workers_page::load(&mut st);
+                st.config.workers = account.map_or(WorkersUse::Same, |a| WorkersUse::Account(a.into()));
+                let name = format!("workers-{name}-{theme}");
+                page_fits(&mut gfx, &mut st, crate::workers_page::WORKERS, &name, 3);
             }
         }
     }

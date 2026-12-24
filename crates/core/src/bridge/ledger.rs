@@ -1,0 +1,482 @@
+//! What each worker job used, kept in Switch's own `worker-usage.json`, and the sums for a job's
+//! session and branch. The bridge deletes old jobs, and a finished branch's worktree goes, so what
+//! was once read is written down: numbers, the model, the effort, the session's id and the branch,
+//! nothing of what was said. [`Book`] does the reading, a little at a time, away from the window's
+//! thread.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+use serde::{Deserialize, Serialize};
+
+use super::branch::{self, Branch};
+use super::reviews::{self, Change};
+use super::usage::{Meter, Tokens, Usage};
+use super::{Job, State};
+use crate::sessions::folder_key;
+use crate::{Refusal, Roots};
+
+/// The records kept: the jobs that started last.
+pub const KEPT: usize = 2_000;
+/// Input of a session's last request from which going on is worth a second thought. The study of
+/// 2026-12-20 set it: a wide mark for a hint, not a limit of any provider.
+pub const LARGE: u64 = 200_000;
+/// How long a run may go on without saving what it read.
+const SAVE_EVERY: Duration = Duration::from_secs(5);
+
+/// A job: its state folder (as a comparable key) and its id.
+pub type Key = (String, String);
+
+pub fn key(dir: &Path, id: &str) -> Key {
+    (folder_key(dir), id.to_owned())
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    pub started_ms: u64,
+    pub session: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub branch: Option<Branch>,
+    /// What was counted, once anything was.
+    pub usage: Option<Usage>,
+    /// It ended before its work did (cancelled, failed, timed out, its server gone): a request
+    /// under way then reported nothing.
+    pub stopped: bool,
+    /// The stream's length when the count was final; `None` while the job may go on.
+    pub counted_to: Option<u64>,
+}
+
+impl Record {
+    fn started_s(&self) -> u64 {
+        self.started_ms / 1000
+    }
+
+    /// Takes over what `other` knows and this does not.
+    fn fill_from(&mut self, other: Self) {
+        self.session = self.session.take().or(other.session);
+        self.branch = self.branch.take().or(other.branch);
+        if self.counted_to.is_none() && other.counted_to.is_some() {
+            (self.usage, self.counted_to, self.stopped) = (other.usage, other.counted_to, other.stopped);
+        }
+    }
+}
+
+type Records = BTreeMap<Key, Record>;
+
+#[derive(Serialize, Deserialize)]
+struct Line {
+    dir: String,
+    id: String,
+    // Not flattened: serde_json's arbitrary_precision cannot read numbers back through that.
+    record: Record,
+}
+
+#[derive(Serialize, Deserialize)]
+struct File {
+    version: u32,
+    jobs: Vec<Line>,
+}
+
+pub fn path(roots: &Roots) -> PathBuf {
+    roots.config_file().with_file_name("worker-usage.json")
+}
+
+/// Reads one of Switch's own files; `None` when it does not exist. A damaged file is an error, so
+/// that it is never written over.
+pub(super) fn read_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, Refusal> {
+    crate::util::regular_target(path)?;
+    let bytes = match crate::read_bounded(path, crate::APP_FILE_LIMIT) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(crate::util::io_refusal("read", path, &e)),
+    };
+    serde_json::from_slice(&bytes).map(Some).map_err(|e| crate::util::io_refusal("decode", path, &e))
+}
+
+fn load(path: &Path) -> Result<Records, Refusal> {
+    let Some(file) = read_file::<File>(path)? else { return Ok(Records::new()) };
+    if file.version != 1 {
+        return Err(Refusal::Io(format!("The structure of {} is not recognized.", path.display())));
+    }
+    let ok = |line: &Line| super::job_id(&format!("{}.json", line.id)).is_some();
+    Ok(file.jobs.into_iter().filter(ok).map(|line| ((line.dir, line.id), line.record)).collect())
+}
+
+/// Puts `mine` on what the file holds, under the lock the windows share, and returns both.
+fn save(path: &Path, mine: Records) -> Result<Records, Refusal> {
+    let _lock = crate::util::lock_beside(path)?;
+    let mut all = load(path)?;
+    for (key, mut record) in mine {
+        if let Some(old) = all.remove(&key) {
+            record.fill_from(old);
+        }
+        all.insert(key, record);
+    }
+    if all.len() > KEPT {
+        let mut starts: Vec<u64> = all.values().map(|r| r.started_ms).collect();
+        starts.sort_unstable();
+        let oldest = starts[starts.len() - KEPT];
+        all.retain(|_, r| r.started_ms >= oldest);
+    }
+    let jobs = all.iter().map(|((dir, id), r)| Line { dir: dir.clone(), id: id.clone(), record: r.clone() }).collect();
+    let bytes =
+        serde_json::to_vec(&File { version: 1, jobs }).map_err(|e| crate::util::io_refusal("encode", path, &e))?;
+    crate::util::write_private(path, &bytes)?;
+    Ok(all)
+}
+
+fn record_of(job: &Job) -> Record {
+    Record {
+        started_ms: job.running_ms.unwrap_or(job.started_ms),
+        session: job.session.clone(),
+        model: job.model.clone(),
+        effort: job.effort.clone(),
+        stopped: !job.live() && job.state != State::Done,
+        ..Record::default()
+    }
+}
+
+/// Writes down the branch of a job that just started, while its folder is still on it. `false`
+/// when the job has not started yet or the file is busy: ask again later.
+pub fn note_branch(path: &Path, dir: &Path, id: &str) -> bool {
+    let Ok(job) = Job::read(dir, id) else { return false };
+    if job.state == State::Queued {
+        return false;
+    }
+    let mut record = record_of(&job);
+    record.branch = branch::at(&job.directory, record.started_s());
+    record.branch.is_none() || save(path, Records::from([(key(dir, id), record)])).is_ok()
+}
+
+/// What some jobs used together, and what is missing from it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Totals {
+    pub tokens: Tokens,
+    /// `tokens` is the worker's own counter of the session, which holds more than these jobs.
+    pub counter: bool,
+    pub jobs: usize,
+    /// Jobs with no count: a stream of another kind, gone, or without a report.
+    pub uncounted: usize,
+    pub live: usize,
+    pub stopped: usize,
+    pub unsure: usize,
+    pub compactions: u64,
+    /// By model and effort, the most tokens first: jobs and what they used.
+    pub models: Vec<(String, Option<String>, usize, Tokens)>,
+}
+
+impl Totals {
+    fn of<'a>(records: impl Iterator<Item = (&'a Key, &'a Record)>) -> Self {
+        let mut totals = Self::default();
+        // One job seen through two names of its folder counts once.
+        let mut seen = HashSet::new();
+        for ((_, id), r) in records {
+            if !seen.insert((id, r.started_ms)) {
+                continue;
+            }
+            totals.jobs += 1;
+            let Some(usage) = r.usage.as_ref().filter(|u| !u.is_empty()) else {
+                totals.uncounted += 1;
+                continue;
+            };
+            totals.tokens.add(&usage.own);
+            totals.live += usize::from(r.counted_to.is_none());
+            totals.stopped += usize::from(r.stopped);
+            totals.unsure += usize::from(usage.unsure);
+            totals.compactions += usage.compactions;
+            let model = r.model.clone().unwrap_or_else(|| "unknown model".into());
+            match totals.models.iter_mut().find(|(m, e, ..)| *m == model && *e == r.effort) {
+                Some((.., jobs, tokens)) => {
+                    *jobs += 1;
+                    tokens.add(&usage.own);
+                }
+                None => totals.models.push((model, r.effort.clone(), 1, usage.own)),
+            }
+        }
+        totals.models.sort_by_key(|(.., tokens)| std::cmp::Reverse(tokens.total()));
+        totals
+    }
+}
+
+/// What is known of the selected job, its session and its branch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Facts {
+    pub key: Key,
+    pub job: Record,
+    /// The job alone, as the sums below count it.
+    pub own: Totals,
+    /// `None` while the job's session is not known.
+    pub session: Option<Totals>,
+    /// The named branch it ran on, and its jobs.
+    pub branch: Option<(String, Totals)>,
+    /// The session's last request, when it was a large one that a next job would go on from.
+    pub large: Option<Tokens>,
+    /// Streams are still being read: the sums are not whole yet.
+    pub reading: bool,
+    /// The job still runs, or waits to.
+    pub live: bool,
+    /// The change it made or reviewed, and what the reviews of it found.
+    pub change: Change,
+}
+
+/// Reads and keeps what jobs used. Held by one thread at a time.
+#[derive(Default)]
+pub struct Book {
+    /// Where the records are kept; `None` keeps them in memory (the demo).
+    path: Option<PathBuf>,
+    stamp: Option<(u64, SystemTime)>,
+    records: Records,
+    /// Records not saved yet.
+    dirty: BTreeSet<Key>,
+    saved: Option<Instant>,
+    meters: HashMap<Key, Meter>,
+    /// Jobs whose branch cannot be known.
+    no_branch: HashSet<Key>,
+    reviews: reviews::Store,
+}
+
+impl Book {
+    pub fn new(path: Option<PathBuf>) -> Self {
+        // The findings lie beside the numbers: this file holds nothing of what was said.
+        let reviews = path.as_ref().map(|p| p.with_file_name("worker-reviews.json"));
+        Self { path, reviews: reviews::Store::new(reviews), ..Self::default() }
+    }
+
+    /// Reads on for at most about `budget`: the selected job first, then its session's jobs, then
+    /// its branch's. The bool: more is waiting, ask again at once.
+    pub fn refresh(&mut self, jobs: &[Job], selected: &Key, budget: Duration) -> (Option<Facts>, bool) {
+        let from = Instant::now();
+        self.load();
+        self.reviews.refresh(jobs);
+        let by_key: BTreeMap<Key, &Job> = jobs.iter().map(|j| (key(&j.dir, &j.id), j)).collect();
+        let mut more = false;
+        for (key, job) in &by_key {
+            self.update(key, job);
+        }
+        // The selected job's branch first; the others' as time allows, but at least one a run: a
+        // slow run must not leave them waiting for ever.
+        let mut looked = false;
+        for key in std::iter::once(selected).chain(by_key.keys()) {
+            let Some(job) = by_key.get(key).filter(|job| self.lacks_branch(key, job)) else { continue };
+            if looked && from.elapsed() >= budget {
+                more = true;
+                break;
+            }
+            self.find_branch(key, job);
+            looked = true;
+        }
+        let mut others = false;
+        for key in self.wanted(selected) {
+            let Some(job) = by_key.get(&key) else { continue };
+            if self.is_final(&key, job) {
+                continue;
+            }
+            let own = key == *selected;
+            if (!own && others && from.elapsed() >= budget) || self.count(&key, job, from, budget) {
+                more = true;
+                break;
+            }
+            others |= !own;
+        }
+        self.meters.retain(|key, _| by_key.contains_key(key));
+        if !self.dirty.is_empty() && (!more || self.saved.is_none_or(|at| at.elapsed() >= SAVE_EVERY)) {
+            self.save();
+        }
+        let live = by_key.get(selected).is_some_and(|job| job.live());
+        (self.facts(selected, more, live), more)
+    }
+
+    fn load(&mut self) {
+        let Some(path) = &self.path else { return };
+        let stamp = std::fs::metadata(path).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
+        if stamp.is_none() || stamp == self.stamp {
+            return;
+        }
+        if let Ok(disk) = load(path) {
+            self.take_in(disk);
+            self.stamp = stamp;
+        }
+    }
+
+    fn take_in(&mut self, disk: Records) {
+        for (key, record) in disk {
+            match self.records.get_mut(&key) {
+                Some(mine) => mine.fill_from(record),
+                None => {
+                    self.records.insert(key, record);
+                }
+            }
+        }
+    }
+
+    fn save(&mut self) {
+        self.saved = Some(Instant::now());
+        let Some(path) = &self.path else {
+            self.dirty.clear();
+            return;
+        };
+        let mine = self.dirty.iter().filter_map(|k| Some((k.clone(), self.records.get(k)?.clone()))).collect();
+        match save(path, mine) {
+            Ok(all) => {
+                self.dirty.clear();
+                self.take_in(all);
+            }
+            // Another window holds the lock, or the disk refused: the next run tries again.
+            Err(e) => eprintln!("claude-switch: worker-usage.json: {e}"),
+        }
+    }
+
+    /// Brings a job's record up to what its state file says now.
+    fn update(&mut self, key: &Key, job: &Job) {
+        let mut now = record_of(job);
+        match self.records.get_mut(key) {
+            Some(old) => {
+                // An id used again names another job.
+                if old.started_ms == now.started_ms || old.counted_to.is_none() {
+                    now.session = now.session.or(old.session.take());
+                    now.branch = old.branch.take();
+                    (now.usage, now.counted_to) = (old.usage.take(), old.counted_to);
+                }
+                *old = now;
+            }
+            None => {
+                self.records.insert(key.clone(), now);
+            }
+        }
+    }
+
+    fn lacks_branch(&self, key: &Key, job: &Job) -> bool {
+        job.state != State::Queued
+            && !self.no_branch.contains(key)
+            && self.records.get(key).is_some_and(|r| r.branch.is_none())
+    }
+
+    fn find_branch(&mut self, key: &Key, job: &Job) {
+        let Some(record) = self.records.get_mut(key) else { return };
+        record.branch = branch::at(&job.directory, record.started_s());
+        if record.branch.is_some() {
+            self.dirty.insert(key.clone());
+        } else {
+            self.no_branch.insert(key.clone());
+        }
+    }
+
+    /// The jobs whose use is asked for, in the order they are read.
+    fn wanted(&self, selected: &Key) -> Vec<Key> {
+        let Some(job) = self.records.get(selected) else { return Vec::new() };
+        let mut keys = vec![selected.clone()];
+        let mut add = |test: &dyn Fn(&Record) -> bool| {
+            for (key, _) in self.records.iter().filter(|(_, r)| test(r)) {
+                if !keys.contains(key) {
+                    keys.push(key.clone());
+                }
+            }
+        };
+        add(&|r| r.session.is_some() && r.session == job.session);
+        add(&|r| on_branch(job, r));
+        keys
+    }
+
+    /// Its count was final, and the stream is still as long as it was then (or gone).
+    fn is_final(&self, key: &Key, job: &Job) -> bool {
+        !job.live()
+            && self
+                .records
+                .get(key)
+                .and_then(|r| r.counted_to)
+                .is_some_and(|to| std::fs::symlink_metadata(&job.log).map_or(true, |m| m.len() == to))
+    }
+
+    /// Reads a job's stream on. True while more of it waits.
+    fn count(&mut self, key: &Key, job: &Job, from: Instant, budget: Duration) -> bool {
+        let ended = !job.live();
+        let meter = self.meters.entry(key.clone()).or_insert_with(|| Meter::new(&job.log));
+        loop {
+            match meter.read(ended) {
+                Ok(true) if from.elapsed() >= budget => return true,
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(_) => return false,
+            }
+        }
+        let Some(record) = self.records.get_mut(key) else { return false };
+        record.usage = Some(meter.usage().clone());
+        record.counted_to = ended.then_some(meter.offset());
+        if ended {
+            self.meters.remove(key);
+            self.dirty.insert(key.clone());
+        }
+        false
+    }
+
+    fn facts(&self, selected: &Key, reading: bool, live: bool) -> Option<Facts> {
+        let (key, job) = self.records.get_key_value(selected)?;
+        let session = job.session.as_ref().map(|session| {
+            let of: Vec<_> = self.records.iter().filter(|(_, r)| r.session.as_ref() == Some(session)).collect();
+            session_totals(&of)
+        });
+        let branch = job
+            .branch
+            .as_ref()
+            .and_then(|b| b.name.clone())
+            .map(|name| (name, Totals::of(self.records.iter().filter(|(k, r)| *k == key || on_branch(job, r)))));
+        let change = self.reviews.change_id(key);
+        let builder = self.records.iter().find(|((_, id), _)| reviews::change_of(id) == change);
+        let builder = builder.and_then(|(_, r)| r.session.as_deref());
+        Some(Facts {
+            key: key.clone(),
+            job: job.clone(),
+            own: Totals::of(std::iter::once((key, job))),
+            session,
+            branch,
+            large: if reading { None } else { self.large(job) },
+            reading,
+            live,
+            change: self.reviews.change(&change, builder),
+        })
+    }
+
+    /// The size a next job of `job`'s session starts from, when that is large: its last request's
+    /// input, never the lifetime count. `None` for a job that still runs, that another job went on
+    /// from, or whose conversation was compacted since (its size is then not known).
+    fn large(&self, job: &Record) -> Option<Tokens> {
+        let session = job.session.as_ref()?;
+        let went_on = |r: &Record| r.session.as_ref() == Some(session) && r.started_ms > job.started_ms;
+        let usage = job.usage.as_ref().filter(|u| job.counted_to.is_some() && !u.compacted)?;
+        usage.last.filter(|last| last.input() >= LARGE && !self.records.values().any(went_on))
+    }
+}
+
+fn on_branch(job: &Record, other: &Record) -> bool {
+    match (&job.branch, &other.branch) {
+        (Some(a), Some(b)) => a.same(job.started_s(), b, other.started_s()),
+        _ => false,
+    }
+}
+
+/// A session's sum: the worker's own counter where it has one (it also holds jobs the bridge has
+/// forgotten), with what started after it; else the sum of the jobs known.
+fn session_totals(records: &[(&Key, &Record)]) -> Totals {
+    let mut totals = Totals::of(records.iter().copied());
+    let counter = |r: &Record| r.usage.as_ref().and_then(|u| u.session);
+    let Some((_, newest)) = records.iter().filter(|(_, r)| counter(r).is_some()).max_by_key(|(_, r)| r.started_ms)
+    else {
+        return totals;
+    };
+    let later = Totals::of(records.iter().copied().filter(|(_, r)| r.started_ms > newest.started_ms));
+    let mut whole = counter(newest).unwrap_or_default();
+    whole.add(&later.tokens);
+    if whole.total() >= totals.tokens.total() {
+        (totals.tokens, totals.counter) = (whole, true);
+    } else if totals.live == 0 {
+        // The two disagree: the jobs' own sum is shown, and said to be unsure.
+        totals.unsure = totals.unsure.max(1);
+    }
+    totals
+}
+
+#[cfg(test)]
+#[path = "ledger_tests.rs"]
+mod tests;

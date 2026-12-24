@@ -42,7 +42,7 @@ fn settle(w: &mut WorkersTab) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         w.take();
-        let reading = w.scan.is_some() || w.output.as_ref().is_some_and(|o| o.reading.is_some());
+        let reading = w.scan.is_some() || w.output.as_ref().is_some_and(|o| o.reading.is_some()) || w.usage.running();
         if !reading && w.scanned {
             return;
         }
@@ -516,7 +516,7 @@ fn copied_output_holds_each_entry_as_the_pane_shows_it() {
 
 #[test]
 fn rows_and_details_show_job_effort_or_runner_default_and_never_unknown() {
-    use claude_switch_core::workers::{self, Defaults};
+    use claude_switch_core::workers;
     use serde_json::json;
 
     let scratch = crate::testing::Scratch::created("cs-workers-effort");
@@ -533,7 +533,7 @@ fn rows_and_details_show_job_effort_or_runner_default_and_never_unknown() {
     crate::workers_page::remember(crate::workers_page::Known {
         installed: true,
         workers: workers::list(&config),
-        defaults: Defaults::default(),
+        ..Default::default()
     });
 
     let parse = |worker: Option<&str>, model: Option<&str>, effort: Option<&str>, effort_default: Option<bool>| {
@@ -597,4 +597,154 @@ fn rows_and_details_show_job_effort_or_runner_default_and_never_unknown() {
     }
 
     crate::workers_page::remember(crate::workers_page::Known::default());
+}
+
+/// A repository on `feat/tile-cache`, and Codex jobs run in it: one that built, two that went on in
+/// its session, and a review of its own. Streams of the bridge's shape with invented numbers.
+fn usage_jobs(dir: &Path) -> PathBuf {
+    use serde_json::json;
+    let (state, repo) = (dir.join("jobs"), dir.join("trail-planner"));
+    std::fs::create_dir_all(repo.join(".git/logs")).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feat/tile-cache\n").unwrap();
+    let log = format!("{} {} T <t@example.com> 100 +0000\tclone: from x\n", "0".repeat(40), "1".repeat(40));
+    std::fs::write(repo.join(".git/logs/HEAD"), log).unwrap();
+    let usage = |t: [u64; 4]| {
+        json!({"totalTokens": t[0] + t[2], "inputTokens": t[0], "cachedInputTokens": t[1], "outputTokens": t[2],
+            "reasoningOutputTokens": t[3]})
+    };
+    let report = |turn: &str, total: [u64; 4], last: [u64; 4]| {
+        json!({"method": "thread/tokenUsage/updated", "params": {"turnId": turn,
+            "tokenUsage": {"total": usage(total), "last": usage(last)}}})
+    };
+    let said = |text: &str| json!({"method": "item/completed", "params": {"item": {"type": "agentMessage", "id": text, "text": text}}});
+    let grew = |a: [u64; 4], b: [u64; 4]| std::array::from_fn::<u64, 4, _>(|i| b[i] - a[i]);
+    let now = now_ms();
+    let sums = [[0; 4], [9_400_000, 9_020_000, 61_200, 18_400], [21_700_000, 21_060_000, 118_900, 40_100]];
+    let end = [24_310_000, 23_590_000, 131_400, 44_900];
+    let review = [3_340_000, 3_090_000, 21_800, 9_300];
+    let jobs = [
+        ("job_u1_1-build-the-cache", "done", "s1", "gpt-6.2-sol", "high", 300, sums[0], sums[1]),
+        ("job_u1_2-review", "done", "s2", "gpt-6.3-astra", "high", 200, sums[0], review),
+        ("job_u1_3-fix-the-findings", "done", "s1", "gpt-6.2-sol", "high", 120, sums[1], sums[2]),
+        ("job_u1_4-fix-the-last-test", "done", "s1", "gpt-6.2-sol", "medium", 40, sums[2], end),
+        ("job_u1_5-other-kind", "failed", "s3", "sonnet", "high", 20, sums[0], sums[0]),
+    ];
+    for (id, status, session, model, effort, ago_min, from, to) in jobs {
+        let started = now - ago_min * 60_000;
+        let label = id.split_once('-').map_or("", |(_, l)| l).replace('-', " ");
+        let file = json!({"id": id, "owner": 1, "status": status, "started": started, "running": started,
+            "finished": started + 900_000, "directory": repo, "label": label, "worker": model,
+            "model": format!("codex/{model}"), "effort": effort, "session": session, "lastTool": "shell"});
+        std::fs::write(state.join(format!("{id}.json")), file.to_string()).unwrap();
+        let mut lines = Vec::new();
+        if from != [0; 4] {
+            lines.push(report("before", from, [1, 0, 0, 0]));
+        }
+        lines.push(json!({"method": "turn/started", "params": {"turn": {"id": id}}}));
+        lines.push(said("I'll read the cache first, then change how a tile is chosen."));
+        if to != from {
+            let step = grew(from, to);
+            let last = [312_400, 301_056, 1_900, 700];
+            let before = std::array::from_fn(|i| from[i] + step[i] - last[i]);
+            lines.push(report(id, before, grew(from, before)));
+            lines.push(report(id, to, last));
+        }
+        lines.push(said("The tile used longest ago now goes first. All 42 tests pass."));
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(state.join(format!("{id}.jsonl")), text).unwrap();
+    }
+    let reply = |id: &str, text: &str| {
+        let path = state.join(format!("{id}.json"));
+        let mut file: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        file["reply"] = json!(text);
+        std::fs::write(path, file.to_string()).unwrap();
+    };
+    reply("job_u1_2-review", REVIEW);
+    state
+}
+
+/// The end of an invented review of `job_u1_1`.
+const REVIEW: &str = "Two faults.\n\nREVIEW chg_u1_1\nCOMMIT 5d1e0aa..81c3f7e\nnew | open | Two threads can drop the same tile, and the map then shows a hole | cache.rs:118, seen with two maps open\nnew | open | The oldest tile is kept when the clock is set back | cache.rs:64, no test covers it\nEND REVIEW";
+
+#[test]
+fn the_builders_job_shows_the_reviews_findings_and_copies_the_two_briefs() {
+    let scratch = crate::testing::Scratch::created("cs-workers-reviews");
+    let mut st = AppState::new(crate::source::Source::Demo, Some(true), Default::default());
+    st.workers = WorkersTab::new(usage_jobs(&scratch));
+    st.workers.poll(|| {});
+    settle(&mut st.workers);
+    for id in ["job_u1_1-build-the-cache", "job_u1_2-review"] {
+        st.workers.select(id);
+        st.workers.poll(|| {});
+        settle(&mut st.workers);
+        let job = st.workers.selected_job().unwrap();
+        let change = &st.workers.usage.of(job).expect("read").change;
+        assert_eq!((change.id.as_str(), change.open(), change.reviewed()), ("chg_u1_1", 2, Some("81c3f7e")), "{id}");
+        for (t, title) in [(Target::WorkerReview, "Review brief copied"), (Target::WorkerCheck, "Check brief copied")] {
+            st.workers_activate(t);
+            assert_eq!(st.workers.notice.as_ref().map(|n| n.2), Some(title));
+        }
+    }
+    // Another job of the builder's session is another change until a brief names this one.
+    st.workers.select("job_u1_3-fix-the-findings");
+    st.workers.poll(|| {});
+    settle(&mut st.workers);
+    assert!(st.workers.usage.of(st.workers.selected_job().unwrap()).unwrap().change.is_empty());
+}
+
+#[test]
+fn a_job_of_a_reused_session_shows_its_own_use_beside_the_sessions_and_the_branchs() {
+    let scratch = crate::testing::Scratch::created("cs-workers-usage");
+    let mut w = WorkersTab::new(usage_jobs(&scratch));
+    w.poll(|| {});
+    settle(&mut w);
+    w.select("job_u1_4-fix-the-last-test");
+    w.poll(|| {});
+    settle(&mut w);
+    let facts = w.usage.of(w.selected_job().unwrap()).expect("counted");
+    let cell = |label: &str| usage_view::rows(facts).into_iter().find(|(l, _)| *l == label).unwrap().1;
+    assert_eq!(cell("Total"), ["2.62M", "24.44M", "27.80M"]);
+    assert_eq!(cell("Jobs"), ["1", "3", "5"]);
+    let gaps = usage_view::gaps(facts).join(" ");
+    assert!(gaps.contains("Branch: no count for 1 of 5 jobs"), "{gaps}");
+    assert_eq!(facts.large.map(|t| t.input()), Some(312_400), "the last request, not the 24M of its life");
+    // Another job's numbers are never shown under this one's name.
+    w.select("job_u1_2-review");
+    assert!(w.usage.of(w.selected_job().unwrap()).is_none());
+}
+
+/// The usage of a job in a reused session: into `CS_CHAT_SHOTS`.
+#[test]
+#[ignore = "writes pictures of the Workers tab; run by hand"]
+fn worker_usage_shots() {
+    use crate::view::chat::readme_shots::{self as shots, Size};
+    let dir = PathBuf::from(std::env::var_os("CS_CHAT_SHOTS").expect("CS_CHAT_SHOTS"));
+    let scratch = crate::testing::Scratch::created("cs-usage-shots");
+    let state = usage_jobs(&scratch);
+    for (dark, theme) in [(true, "dark"), (false, "light")] {
+        let mut st = shots::window(dark);
+        st.start_demo_workers();
+        st.workers.dirs = vec![state.clone()];
+        for (id, name) in [
+            ("job_u1_4-fix-the-last-test", "reused"),
+            ("job_u1_3-fix-the-findings", "middle"),
+            ("job_u1_5-other-kind", "no-counts"),
+            ("job_u1_1-build-the-cache", "reviewed"),
+        ] {
+            st.workers.poll(|| {});
+            settle(&mut st.workers);
+            st.workers.select(id);
+            st.workers.poll(|| {});
+            settle(&mut st.workers);
+            for (size, wide) in [
+                (Size { w: 1280.0, h: 1000.0, scale: 1.5 }, "normal"),
+                (Size { w: 760.0, h: 900.0, scale: 1.0 }, "narrow"),
+            ] {
+                st.workers.details_scroll = 0.0;
+                let bmp = shots::settled_at(&mut st, Instant::now(), size);
+                bmp.write_png(&dir.join(format!("usage-{name}-{wide}-{theme}.png"))).unwrap();
+            }
+        }
+    }
 }
