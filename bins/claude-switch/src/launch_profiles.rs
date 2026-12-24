@@ -37,166 +37,6 @@ struct Deferred {
     run: Continue,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::dialogs::{self, Dialog, Pending};
-    use claude_switch_core::{App, config::ChatEngine};
-    use std::sync::Arc;
-
-    const ID: &str = "11111111-0000-0000-0000-000000000000";
-
-    fn fixture(tag: &str) -> (crate::testing::Scratch, AppState, PathBuf, PathBuf) {
-        let scratch = crate::testing::Scratch::created(tag);
-        let (mut app, login) = crate::testing::owner_session(&scratch, ID);
-        app.config.embedded_terminal = true;
-        app.win_file.chat_default = true;
-        app.config.chat.engine = Some(ChatEngine::Json);
-        app.streams.fake = Some(Arc::new(claude_switch_stream::fake::Fake::new()));
-        let cwd = app.sessions[app.by_id[ID]].cwd.clone();
-        (scratch, app, login, cwd)
-    }
-
-    #[test]
-    fn a_new_json_session_starts_after_its_own_profile_sync_refreshes_the_same_login() {
-        let (_scratch, mut app, login, cwd) = fixture("cs-new-session-profile-sync");
-        app.config.settings_share.set_separate("work", false);
-        let main = claude_switch_core::account(&app.config, "main").unwrap();
-        let profile = accounts::claude_json(app.source.roots().unwrap(), main);
-        std::fs::write(profile, r#"{"verbose":true}"#).unwrap();
-        app.config.chat.trust(&cwd);
-        let now = Instant::now();
-        app.new_session_now(now, App::Cli, "work", &cwd, false);
-        assert!(app.launch_profiles.busy(), "settings sync runs off the window thread");
-        assert!(app.streams.spawned.is_none());
-        app.settle_profile_jobs(now);
-        let synced: serde_json::Value = serde_json::from_slice(&std::fs::read(login).unwrap()).unwrap();
-        assert_eq!(synced["verbose"], true);
-        assert!(app.streams.spawned.is_some());
-        let approval = app.tabs.shown().unwrap().resume_approval.as_ref().unwrap();
-        assert_eq!(approval.login, LiveUuid::Known(Some("u-work".into())));
-    }
-
-    #[test]
-    fn a_profile_result_cannot_start_a_tab_after_its_stamp_changes_again() {
-        let (_scratch, mut app, login, _) = fixture("cs-profile-result-stamp");
-        let now = Instant::now();
-        app.open_now(now, ID, "work", App::Cli, true, true);
-        let tab = app.tabs.active.unwrap();
-        assert!(matches!(app.dialog, Some(Dialog::Confirm { then: Pending::TrustFolder(id), .. }) if id == tab));
-
-        std::fs::write(&login, "{\"oauthAccount\":{\"accountUuid\":\"u-work\"}}\n").unwrap();
-        dialogs::click(&mut app, now, dialogs::OK, 0.0);
-        assert!(app.streams.spawned.is_none());
-        let job = app.launch_profiles.job.as_ref().expect("a worker is reading the profile");
-        let deadline = Instant::now() + std::time::Duration::from_secs(8);
-        while job.running() {
-            assert!(Instant::now() < deadline);
-            std::thread::yield_now();
-        }
-        std::fs::write(&login, r#"{"oauthAccount":{"accountUuid":"u-different-login"}}"#).unwrap();
-        app.take_launch_profiles(now);
-        assert!(!app.start_stream_tab(tab, now), "old worker result cannot authorize the spawn");
-        assert!(app.launch_profiles.busy());
-        app.settle_profile_jobs(now);
-        assert!(!app.start_stream_tab(tab, now));
-        assert!(app.streams.spawned.is_none());
-        assert!(app.info.as_ref().unwrap().message().contains("approved login"));
-    }
-
-    #[test]
-    fn stream_folder_trust_uses_the_profile_cache_and_refreshes_after_a_stamp_change() {
-        for revoke in [false, true] {
-            let (_scratch, mut app, login, cwd) = fixture("cs-stamped-project-trust");
-            std::fs::write(
-                &login,
-                serde_json::json!({"oauthAccount":{"accountUuid":"u-work"},
-                "projects": {(cwd.to_str().unwrap()): {"hasTrustDialogAccepted": true}}})
-                .to_string(),
-            )
-            .unwrap();
-            app.refresh_launch_profiles_for_test();
-            assert!(!app.config.chat.trusts(&cwd));
-            if revoke {
-                std::fs::write(&login, r#"{"oauthAccount":{"accountUuid":"u-work"},"projects":{}}"#).unwrap();
-            }
-            let now = Instant::now();
-            app.open_now(now, ID, "work", App::Cli, true, true);
-            assert_eq!(app.launch_profiles.busy(), revoke);
-            assert_eq!(app.streams.spawned.is_none(), revoke);
-            assert!(app.dialog.is_none());
-            app.settle_profile_jobs(now);
-            assert_eq!(app.streams.spawned.is_none(), revoke);
-            if revoke {
-                assert!(matches!(app.dialog, Some(Dialog::Confirm { then: Pending::TrustFolder(_), .. })));
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_colored_non_claude_tab_does_not_need_a_launch_profile() {
-        let (_scratch, mut app, login, cwd) = fixture("cs-shell-without-launch-profile");
-        std::fs::write(login, r#"{"oauthAccount":{"accountUuid":"u-new-login"}}"#).unwrap();
-        let mut launch = claude_switch_core::launch::shell(&cwd);
-        launch.program = "cmd.exe".into();
-        crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
-        let id = app.open_tab(&launch, None, Some("work")).unwrap();
-        let tab = app.tabs.get(id).unwrap();
-        assert!(tab.term.pty.is_some());
-        assert!(tab.resume_approval.is_none());
-        assert!(!app.launch_profiles.busy());
-    }
-
-    #[test]
-    fn a_second_launch_of_the_same_session_while_settings_sync_runs_does_not_double_launch() {
-        let (_scratch, mut app, login, cwd) = fixture("cs-no-double-launch-sync");
-        app.config.settings_share.set_separate("work", false);
-        let main = claude_switch_core::account(&app.config, "main").unwrap();
-        let profile = accounts::claude_json(app.source.roots().unwrap(), main);
-        std::fs::write(profile, r#"{"verbose":true}"#).unwrap();
-        app.config.chat.trust(&cwd);
-        let now = Instant::now();
-        app.open_now(now, ID, "work", App::Cli, true, true);
-        assert!(app.launch_profiles.busy(), "settings sync is running on the worker");
-        assert_eq!(app.launch_profiles.openings.len(), 1);
-        // A second launch of the same session while the first is waiting must not queue a duplicate.
-        app.open_now(now, ID, "work", App::Cli, true, true);
-        assert_eq!(app.launch_profiles.openings.len(), 1, "duplicate launch was dropped");
-        app.settle_profile_jobs(now);
-        assert_eq!(app.tabs.list.len(), 1, "only one tab was opened");
-        let synced: serde_json::Value = serde_json::from_slice(&std::fs::read(login).unwrap()).unwrap();
-        assert_eq!(synced["verbose"], true);
-    }
-
-    #[test]
-    fn startup_sync_does_not_skip_first_launch_seeding_for_missing_secondary_profile() {
-        let scratch = crate::testing::Scratch::created("cs-startup-seed-secondary");
-        let (mut app, login) = crate::testing::owner_session(&scratch, ID);
-        let roots = app.source.roots().unwrap().clone();
-        app.config.settings_share.set_separate("work", false);
-        let main = claude_switch_core::account(&app.config, "main").unwrap();
-        std::fs::write(accounts::claude_json(&roots, main), r#"{"mcpServers":{"demo":{"command":"echo"}}}"#).unwrap();
-        // Secondary account has never had a `.claude.json` yet.
-        std::fs::remove_file(&login).unwrap();
-        assert!(!login.exists());
-        // Simulate startup's global settings sync and cached stamp.
-        assert!(app.source.settings_sync(&app.config).is_ok());
-        assert!(!login.exists(), "global startup sync does not create a missing secondary profile");
-        app.launch_profiles =
-            Profiles::with_synced_stamp(claude_switch_core::launch::settings_sync_stamp(&roots, &app.config));
-
-        let now = Instant::now();
-        assert!(!app.launch_ready(Some("work")), "missing secondary profile must trigger Intent::Seed");
-        assert!(app.launch_profiles.busy());
-        app.settle_profile_jobs(now);
-        assert!(login.exists(), "first-launch seeding created the secondary profile");
-        let seeded: serde_json::Value = serde_json::from_slice(&std::fs::read(&login).unwrap()).unwrap();
-        assert_eq!(seeded["mcpServers"]["demo"]["command"], "echo");
-        assert!(app.launch_ready(Some("work")), "once seeded, launch is ready without another sync");
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct Profiles {
     cached: HashMap<PathBuf, LaunchProfile>,
@@ -535,5 +375,165 @@ impl AppState {
             }
         }
         changed | self.continue_profile_restore(now)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dialogs::{self, Dialog, Pending};
+    use claude_switch_core::{App, config::ChatEngine};
+    use std::sync::Arc;
+
+    const ID: &str = "11111111-0000-0000-0000-000000000000";
+
+    fn fixture(tag: &str) -> (crate::testing::Scratch, AppState, PathBuf, PathBuf) {
+        let scratch = crate::testing::Scratch::created(tag);
+        let (mut app, login) = crate::testing::owner_session(&scratch, ID);
+        app.config.embedded_terminal = true;
+        app.win_file.chat_default = true;
+        app.config.chat.engine = Some(ChatEngine::Json);
+        app.streams.fake = Some(Arc::new(claude_switch_stream::fake::Fake::new()));
+        let cwd = app.sessions[app.by_id[ID]].cwd.clone();
+        (scratch, app, login, cwd)
+    }
+
+    #[test]
+    fn a_new_json_session_starts_after_its_own_profile_sync_refreshes_the_same_login() {
+        let (_scratch, mut app, login, cwd) = fixture("cs-new-session-profile-sync");
+        app.config.settings_share.set_separate("work", false);
+        let main = claude_switch_core::account(&app.config, "main").unwrap();
+        let profile = accounts::claude_json(app.source.roots().unwrap(), main);
+        std::fs::write(profile, r#"{"verbose":true}"#).unwrap();
+        app.config.chat.trust(&cwd);
+        let now = Instant::now();
+        app.new_session_now(now, App::Cli, "work", &cwd, false);
+        assert!(app.launch_profiles.busy(), "settings sync runs off the window thread");
+        assert!(app.streams.spawned.is_none());
+        app.settle_profile_jobs(now);
+        let synced: serde_json::Value = serde_json::from_slice(&std::fs::read(login).unwrap()).unwrap();
+        assert_eq!(synced["verbose"], true);
+        assert!(app.streams.spawned.is_some());
+        let approval = app.tabs.shown().unwrap().resume_approval.as_ref().unwrap();
+        assert_eq!(approval.login, LiveUuid::Known(Some("u-work".into())));
+    }
+
+    #[test]
+    fn a_profile_result_cannot_start_a_tab_after_its_stamp_changes_again() {
+        let (_scratch, mut app, login, _) = fixture("cs-profile-result-stamp");
+        let now = Instant::now();
+        app.open_now(now, ID, "work", App::Cli, true, true);
+        let tab = app.tabs.active.unwrap();
+        assert!(matches!(app.dialog, Some(Dialog::Confirm { then: Pending::TrustFolder(id), .. }) if id == tab));
+
+        std::fs::write(&login, "{\"oauthAccount\":{\"accountUuid\":\"u-work\"}}\n").unwrap();
+        dialogs::click(&mut app, now, dialogs::OK, 0.0);
+        assert!(app.streams.spawned.is_none());
+        let job = app.launch_profiles.job.as_ref().expect("a worker is reading the profile");
+        let deadline = Instant::now() + std::time::Duration::from_secs(8);
+        while job.running() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        std::fs::write(&login, r#"{"oauthAccount":{"accountUuid":"u-different-login"}}"#).unwrap();
+        app.take_launch_profiles(now);
+        assert!(!app.start_stream_tab(tab, now), "old worker result cannot authorize the spawn");
+        assert!(app.launch_profiles.busy());
+        app.settle_profile_jobs(now);
+        assert!(!app.start_stream_tab(tab, now));
+        assert!(app.streams.spawned.is_none());
+        assert!(app.info.as_ref().unwrap().message().contains("approved login"));
+    }
+
+    #[test]
+    fn stream_folder_trust_uses_the_profile_cache_and_refreshes_after_a_stamp_change() {
+        for revoke in [false, true] {
+            let (_scratch, mut app, login, cwd) = fixture("cs-stamped-project-trust");
+            std::fs::write(
+                &login,
+                serde_json::json!({"oauthAccount":{"accountUuid":"u-work"},
+                "projects": {(cwd.to_str().unwrap()): {"hasTrustDialogAccepted": true}}})
+                .to_string(),
+            )
+            .unwrap();
+            app.refresh_launch_profiles_for_test();
+            assert!(!app.config.chat.trusts(&cwd));
+            if revoke {
+                std::fs::write(&login, r#"{"oauthAccount":{"accountUuid":"u-work"},"projects":{}}"#).unwrap();
+            }
+            let now = Instant::now();
+            app.open_now(now, ID, "work", App::Cli, true, true);
+            assert_eq!(app.launch_profiles.busy(), revoke);
+            assert_eq!(app.streams.spawned.is_none(), revoke);
+            assert!(app.dialog.is_none());
+            app.settle_profile_jobs(now);
+            assert_eq!(app.streams.spawned.is_none(), revoke);
+            if revoke {
+                assert!(matches!(app.dialog, Some(Dialog::Confirm { then: Pending::TrustFolder(_), .. })));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_colored_non_claude_tab_does_not_need_a_launch_profile() {
+        let (_scratch, mut app, login, cwd) = fixture("cs-shell-without-launch-profile");
+        std::fs::write(login, r#"{"oauthAccount":{"accountUuid":"u-new-login"}}"#).unwrap();
+        let mut launch = claude_switch_core::launch::shell(&cwd);
+        launch.program = "cmd.exe".into();
+        crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
+        let id = app.open_tab(&launch, None, Some("work")).unwrap();
+        let tab = app.tabs.get(id).unwrap();
+        assert!(tab.term.pty.is_some());
+        assert!(tab.resume_approval.is_none());
+        assert!(!app.launch_profiles.busy());
+    }
+
+    #[test]
+    fn a_second_launch_of_the_same_session_while_settings_sync_runs_does_not_double_launch() {
+        let (_scratch, mut app, login, cwd) = fixture("cs-no-double-launch-sync");
+        app.config.settings_share.set_separate("work", false);
+        let main = claude_switch_core::account(&app.config, "main").unwrap();
+        let profile = accounts::claude_json(app.source.roots().unwrap(), main);
+        std::fs::write(profile, r#"{"verbose":true}"#).unwrap();
+        app.config.chat.trust(&cwd);
+        let now = Instant::now();
+        app.open_now(now, ID, "work", App::Cli, true, true);
+        assert!(app.launch_profiles.busy(), "settings sync is running on the worker");
+        assert_eq!(app.launch_profiles.openings.len(), 1);
+        // A second launch of the same session while the first is waiting must not queue a duplicate.
+        app.open_now(now, ID, "work", App::Cli, true, true);
+        assert_eq!(app.launch_profiles.openings.len(), 1, "duplicate launch was dropped");
+        app.settle_profile_jobs(now);
+        assert_eq!(app.tabs.list.len(), 1, "only one tab was opened");
+        let synced: serde_json::Value = serde_json::from_slice(&std::fs::read(login).unwrap()).unwrap();
+        assert_eq!(synced["verbose"], true);
+    }
+
+    #[test]
+    fn startup_sync_does_not_skip_first_launch_seeding_for_missing_secondary_profile() {
+        let scratch = crate::testing::Scratch::created("cs-startup-seed-secondary");
+        let (mut app, login) = crate::testing::owner_session(&scratch, ID);
+        let roots = app.source.roots().unwrap().clone();
+        app.config.settings_share.set_separate("work", false);
+        let main = claude_switch_core::account(&app.config, "main").unwrap();
+        std::fs::write(accounts::claude_json(&roots, main), r#"{"mcpServers":{"demo":{"command":"echo"}}}"#).unwrap();
+        // Secondary account has never had a `.claude.json` yet.
+        std::fs::remove_file(&login).unwrap();
+        assert!(!login.exists());
+        // Simulate startup's global settings sync and cached stamp.
+        assert!(app.source.settings_sync(&app.config).is_ok());
+        assert!(!login.exists(), "global startup sync does not create a missing secondary profile");
+        app.launch_profiles =
+            Profiles::with_synced_stamp(claude_switch_core::launch::settings_sync_stamp(&roots, &app.config));
+
+        let now = Instant::now();
+        assert!(!app.launch_ready(Some("work")), "missing secondary profile must trigger Intent::Seed");
+        assert!(app.launch_profiles.busy());
+        app.settle_profile_jobs(now);
+        assert!(login.exists(), "first-launch seeding created the secondary profile");
+        let seeded: serde_json::Value = serde_json::from_slice(&std::fs::read(&login).unwrap()).unwrap();
+        assert_eq!(seeded["mcpServers"]["demo"]["command"], "echo");
+        assert!(app.launch_ready(Some("work")), "once seeded, launch is ready without another sync");
     }
 }
