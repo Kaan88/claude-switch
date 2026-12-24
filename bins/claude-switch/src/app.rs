@@ -71,6 +71,21 @@ enum MouseAction {
 }
 
 impl AppState {
+    pub(crate) fn chat_has_keyboard(&self) -> bool {
+        self.opencode_chat_active() || self.chat_takes_input()
+    }
+
+    pub(crate) fn tab_shortcut(&self, name: &KeyName, mods: Mods) -> Option<u32> {
+        termkeys::shortcut(name, mods).or_else(|| {
+            // Neither message editor binds these two chords. Leave other editing
+            // shortcuts alone, and let the drawer's focused terminal take both.
+            if !self.chat_has_keyboard() || self.picture_overlay() {
+                return None;
+            }
+            self.keymap.lookup(name, mods).filter(|id| matches!(*id, actions::NEW_SESSION | actions::PALETTE))
+        })
+    }
+
     fn resume_polling(&mut self, now: std::time::Instant) {
         if !matches!(self.source, crate::source::Source::Demo) {
             self.next_poll.get_or_insert(now + POLL);
@@ -522,7 +537,7 @@ impl AppState {
             }
             return;
         }
-        let shortcut = termkeys::shortcut(&name, mods);
+        let shortcut = self.tab_shortcut(&name, mods);
         if shortcut == Some(actions::SESSION_VIEW) && self.chat_key(cx, &k) {
             return;
         }

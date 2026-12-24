@@ -43,7 +43,7 @@ Settings › Native agent lists the endpoints. Each one has:
   is saved. If any of those change, enter the key again. The first start binds legacy keys to the addresses the old version already used them with,
   because Switch cannot tell which addresses the keys were originally entered for. A variable name can stand in for a saved key.
 - **Models:** **Read models** asks the endpoint for its list, with the effort levels each one has.
-  A context window can be set per model; empty uses oi-kit's catalogue.
+  Set a context window per model or clear it to ask the endpoint again.
 - **Test** sends one short request.
 
 **Sign in with ChatGPT** adds an endpoint that uses your ChatGPT Plus or Pro plan through
@@ -104,9 +104,27 @@ goes before you type it. Some entries carry headers oi-kit's makers agreed with 
   most), else oi-kit's. **Models by name** adds any other, and they stay when the list is read again.
   **Read models** refreshes discovered context windows, including the windows of Azure and Databricks
   deployment aliases and exact OpenRouter variants. Switch checks models added by name first and
-  keeps a previously read window if it gets only a fallback. A window you type takes precedence. Clear it
-  and read the models again to use a discovered value. Older saved limits with no source recorded
-  are treated as manual limits.
+  keeps a previously read window if it gets only a fallback.
+- **Context windows.** Settings shows the size in use. A size you type takes precedence. Switch
+  remembers the last size the endpoint reported for that exact name even while you have an override.
+  Clearing a typed size restores that report. Clearing a reported size lets Switch use the catalogue
+  until the endpoint reports again. Either action checks the endpoint in the background. A new
+  report can be smaller. Editing a different size does not cancel the check.
+  Without a report, Switch uses the larger of the last cleared size and the catalogue size.
+  Clearing a corrected entry replaces the earlier bound. Clearing an empty field keeps it. If the catalogue
+  has no size for an effort name such as `claude-opus-5-5-high`, Switch looks up its base model at
+  this endpoint each time. An override on the base therefore lasts only until you clear it.
+  OpenRouter variants without a known size can also use a report for the base name, even when
+  the base is absent from the picker.
+  A lower limit learned from a refusal still caps the result until you reset or override it.
+  A model with no known size still shows a warning.
+- **Model list changes.** Chats and subagents use the same rules after restart or after a model
+  disappears and returns through **Read models** or **Models by name**. Accounts sharing an
+  address can list different models. Changing the address starts a separate history. Automatic
+  reads keep the saved list on a fallback or empty reply. After changing the address for a key from
+  a variable, use **Read models** or **Test** to verify it before automatic checks can resume.
+  Switch preserves older settings with no source flag as manual sizes. Older automatic sizes have
+  no record of how they were obtained, so Switch keeps them as the last report until updated or cleared.
 - **Ollama** runs a model with a window of its own choosing, often a small one. Type a context window
   for the model, and Switch asks Ollama for that.
 - **Effort** levels are offered for the models that take them. oi-kit has one level above high, so
@@ -456,6 +474,28 @@ The saved tab carries the choice across a restart. If the tab is more than 30 mi
 Explicit reset fields in provider errors, timestamps and Claude's local reset notices are supported. An ordinary retry delay does not count as a reset time.
 
 ## In the tab
+- Task lists each endpoint model once. Its default is the current chat model unless a named agent specifies another. A child that names the chat model uses its live context window and available efforts.
+
+- During a turn, queued messages join at the next step. An unstarted goal reserves the next automatic turn, so a reports-only turn cannot get ahead of it. If the final answer has no further step, the tab takes back the whole queue in order, including messages sent while a goal was replaced. A handover waits for those messages. While idle, the goal and messages keep their send order. Waiting reports leave the goal and usage-limit buttons available.
+
+- Sign in again uses the active registration. Use another account and a sign-in after sign-out request a new registration with the same host ID. Each endpoint keeps its client and subject mappings in the credential store. A failed or cancelled browser attempt leaves the current grant in place.
+
+- The chat key route uses the window keymap for the palette and New session. With the keyboard in a terminal or its drawer, Ctrl+K and Ctrl+N go to the program.
+
+- Notifications use the first waiting question or permission, a failure or the start of a plain-text answer. Switch masks the text before display. Turn off ‘Show native chat text in notifications’ for a generic notice.
+
+- After the writer answers, Switch adds live command and subagent IDs and recent worktree, branch and commit names found in successful Git tool exchanges. Switch reads plain commands using the Bash or PowerShell parser for the platform. It records a worktree creation only when the command’s success follows from the exit status. For example, a later successful git status on a separate line proves nothing about the creation. Switch skips ambiguous combined output and accepts a starred branch only from git branch. This is a masked, bounded list of observations. It does not query Git or add those records to an outside writer’s request.
+
+- After a run, Switch deletes the session identified by the JSON event, also on error, cancellation or timeout. At startup it looks for archived sessions older than a day with the matching title and agent. Cleanup is best effort. A missing ID, an older CLI or a failed deletion can leave a session until a later startup.
+
+- Undo and Redo reserve the session from the request until the window gets the file worker’s result. Undo holds pending messages, including ones still being saved, even if staging fails. A handover also waits for Undo or Redo. After failure, Switch checks again for reports that arrived while it was busy. Children of kept turns may still write. The staged plan lists the prompt IDs whose writes must be refused, including late writes after those turns are discarded. Each new copy is synced and recorded with its length and checksum. A damaged copy leaves the current file alone. Copies from older logs have no checksum.
+
+- A summary gets one request for each original part plus up to 24 recovery requests. A refusal lowers a saved window only with evidence of a smaller limit. A goal waiting without running work is reviewed after 20 minutes. Completed goals stay out of the saved marks.
+
+- The chat and the phone view use the recorded exit code for commands that ran. Refused, blocked, stopped and timed out commands still show an error. Older results retain their original status. The model receives the same error flag and text as before.
+
+- A pending model or effort change waits for running subagents. Finished reports can wake the current model on the same endpoint. Across endpoints they wait for the change. The chat shows the number of waiting reports and why they were held.
+
 
 - Effort **Default** is the provider's own default for that model; Claude Code's `effortLevel` has no
   say. Where the endpoint's model list names a `default_effort` (read with **Read models**), the picker
@@ -654,7 +694,9 @@ can still read older sessions with large replacement records.
 A turn allows 1,000 ordinary model calls by default, including rejected calls. Summary requests are separate.
 When usage is zero, Switch estimates the projected messages, instructions and tool definitions.
 Two consecutive summaries that leave more than three quarters of the point in use stop further
-automatic work with an explanation. A completed final answer is shown and saved.
+automatic work if the model asks to run more tools. Switch saves the answer and marks those calls
+as skipped. The explanation stays in the chat after reopening. Shorten the instructions or results,
+or choose a larger window, then send another message. A completed final answer is shown and saved.
 Background preparation leaves the last call for
 the turn. The turn does not wait for it: a part that is still written when the turn ends is saved for the
 next summary. One owner in the session (`compaction/preparation.rs`) says when a writer may start and what ends
@@ -687,6 +729,11 @@ the tab asks you to close and reopen it before writing a summary.
 Late titles are safe. **Hand over to a new session** in the tab's
 menu goes on in a new session in the same tab; `/compact` and the menu's **Compact this conversation** keep their
 short feedback.
+
+When a ChatGPT account still needs to load, the handover waits. Once the destination accepts
+the first message, Switch marks the saved note as opened and copies the active goal. A failed
+open or a tab closed during loading leaves the note unopened and the source goal alone.
+A folder-specific mode requires the same folder path and identity.
 
 Before automatically sending a native handover, Switch checks the destination against the new
 session's address, format, model and credentials. If the destination changed, the handover stays

@@ -113,8 +113,7 @@ fn native_worktree_shots() {
                 cold_minutes: None,
                 models: vec![NativeModel {
                     id: "fixture".into(),
-                    context_window: None,
-                    manual_window: false,
+                    window: Default::default(),
                     efforts: Vec::new(),
                     default_effort: None,
                 }],
@@ -158,4 +157,12 @@ fn native_worktree_shots() {
             bmp.write_png(&dir.join(format!("native-submodule-notice-{theme}-{size}.png"))).unwrap();
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn cold_chatgpt_worktree_keeps_its_mode() {
+    super::tests::cold_mode("worktree", |st, folder, native, _| {
+        st.finish_native_worktree(CreatedWorktree { path: folder.into(), has_submodules: false }, native);
+    });
 }

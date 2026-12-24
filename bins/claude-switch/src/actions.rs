@@ -2052,7 +2052,8 @@ impl AppState {
     }
 
     pub fn main_menu(&mut self, anchor: Rect) {
-        let k = |id| self.keymap.hint(id);
+        let palette =
+            if self.terminal_shown() && !self.chat_has_keyboard() { "Ctrl+Shift+K" } else { self.keymap.hint(PALETTE) };
         let mut items = vec![
             Item::new(SWITCHER, "Quick switcher").hint(if self.terminal_shown() { "Ctrl+Shift+P" } else { "Ctrl+P" }),
             Item::new(NEW_OPENCODE, "New OpenCode tab…"),
@@ -2063,7 +2064,7 @@ impl AppState {
             Item::new(SETTINGS, "Settings…"),
             Item::new(crate::import_dialog::COMMAND, crate::import_dialog::LABEL),
             Item::new(crate::housekeeping::COMMAND, crate::housekeeping::LABEL),
-            Item::new(PALETTE, "Command palette").hint(k(PALETTE)).sep(),
+            Item::new(PALETTE, "Command palette").hint(palette).sep(),
             Item::new(WELCOME, "Welcome…"),
             Item::new(ABOUT, "About"),
         ]);

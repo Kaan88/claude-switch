@@ -159,13 +159,13 @@ impl State {
 }
 
 /// Whether `endpoint` can be queried for its model list automatically.
-fn refreshable(endpoint: &Endpoint) -> bool {
+pub(crate) fn refreshable(endpoint: &Endpoint) -> bool {
     if endpoint.base_url.trim().is_empty() {
         return false;
     }
     // Never send an env-var API key automatically to an origin the user just changed until they
     // read models or test it by hand at that origin.
-    if endpoint.key_env.is_some() && endpoint.env_origin_unverified {
+    if endpoint.env_origin_unverified {
         return false;
     }
     if let Some(p) = &endpoint.provider
@@ -304,11 +304,8 @@ impl AppState {
             let endpoint = &mut self.config.native_agent.endpoints[index];
             match finished.result {
                 Some(Ok(read)) if !read.fallback && !read.models.is_empty() => {
-                    let merged = crate::dialogs::merge_native_models(endpoint, read.models);
-                    if endpoint.models != merged {
-                        endpoint.models = merged;
-                        config_changed = true;
-                    }
+                    config_changed |= crate::dialogs::merge_native_models(&mut self.config.native_agent, index, read);
+                    let endpoint = &self.config.native_agent.endpoints[index];
                     let cleared_fail = self.native_model_refresh.failed.remove(&endpoint.name).is_some();
                     self.native_model_refresh.last_read.insert(endpoint.name.clone(), (finished.at, current_gen));
                     state_changed |= cleared_fail;
@@ -636,16 +633,14 @@ mod tests {
             vec![
                 NativeModel {
                     id: "kept-model".into(),
-                    context_window: Some(123_456),
-                    manual_window: true,
+                    window: claude_switch_core::config::ModelWindow { typed: Some(123_456), ..Default::default() },
                     efforts: Vec::new(),
                     default_effort: None,
                 },
                 NativeModel { id: "removed-model".into(), ..NativeModel::default() },
                 NativeModel {
                     id: "away-model".into(),
-                    context_window: Some(77_000),
-                    manual_window: true,
+                    window: claude_switch_core::config::ModelWindow { typed: Some(77_000), ..Default::default() },
                     ..NativeModel::default()
                 },
             ],
@@ -659,28 +654,53 @@ mod tests {
         let expected = vec![
             NativeModel {
                 id: "kept-model".into(),
-                context_window: Some(123_456),
-                manual_window: true,
+                window: claude_switch_core::config::ModelWindow {
+                    typed: Some(123_456),
+                    reported: Some(999_000),
+                    ..Default::default()
+                },
                 efforts: Vec::new(),
                 default_effort: None,
             },
             NativeModel {
                 id: "fresh-model".into(),
-                context_window: Some(250_000),
-                manual_window: false,
+                window: claude_switch_core::config::ModelWindow { reported: Some(250_000), ..Default::default() },
                 efforts: vec!["low".into(), "high".into()],
                 default_effort: None,
             },
             NativeModel {
                 id: "away-model".into(),
-                context_window: Some(77_000),
-                manual_window: true,
+                window: claude_switch_core::config::ModelWindow { typed: Some(77_000), ..Default::default() },
                 ..NativeModel::default()
             },
         ];
         assert_eq!(st.config.native_agent.endpoints[0].models, expected);
         assert_eq!(claude_switch_core::config::load(&roots).native_agent.endpoints[0].models, expected);
         assert!(st.info.is_none(), "no error dialog on startup refresh");
+    }
+
+    #[test]
+    fn readding_a_catalogued_model_on_refresh_prefers_saved_then_live_sizes() {
+        let fake = FakeModel::start(Vec::new());
+        let id = "claude-opus-5-5";
+        let ep = gateway(
+            &unique_name("returning"),
+            &fake.url,
+            vec![NativeModel {
+                id: id.into(),
+                window: claude_switch_core::config::ModelWindow { reported: Some(98_000), ..Default::default() },
+                ..NativeModel::default()
+            }],
+        );
+        let (mut st, _, _scratch) = real_app("returning", vec![ep]);
+        for (reported, expected) in [(None, 98_000), (Some(64_000), 64_000)] {
+            st.config.native_agent.replace_models(0, vec![NativeModel { id: "other".into(), ..Default::default() }]);
+            fake.set_models(200, serde_json::json!({"data":[{"id":id, "context_window": reported}]}));
+            st.refresh_native_models_on_start();
+            assert_eq!(st.native_model_refresh.in_flight(), 1);
+            wait_refreshes(&mut st, Instant::now());
+            assert_eq!(st.config.native_agent.endpoints[0].window_of(id), Some(expected));
+        }
     }
 
     #[test]
@@ -811,7 +831,11 @@ mod tests {
         let ep = gateway(
             &name,
             &fake.url,
-            vec![NativeModel { id: "vanished".into(), context_window: Some(64_000), ..NativeModel::default() }],
+            vec![NativeModel {
+                id: "vanished".into(),
+                window: claude_switch_core::config::ModelWindow { reported: Some(64_000), ..Default::default() },
+                ..NativeModel::default()
+            }],
         );
         let (mut st, roots, _scratch) = real_app("vanished", vec![ep]);
         let tab = open_tab(&mut st, &roots.home);
@@ -1279,6 +1303,7 @@ mod tests {
             generation,
             at: t0,
             result: Some(Ok(ModelRead {
+                base_windows: Default::default(),
                 models: vec![claude_switch_agent::probe::Listed {
                     id: "static-catalogue-model".into(),
                     window: Some(128_000),
@@ -1311,8 +1336,16 @@ mod tests {
             &name,
             &fake.url,
             vec![
-                NativeModel { id: "main-model".into(), context_window: Some(100_000), ..NativeModel::default() },
-                NativeModel { id: "helper-model".into(), context_window: Some(50_000), ..NativeModel::default() },
+                NativeModel {
+                    id: "main-model".into(),
+                    window: claude_switch_core::config::ModelWindow { reported: Some(100_000), ..Default::default() },
+                    ..NativeModel::default()
+                },
+                NativeModel {
+                    id: "helper-model".into(),
+                    window: claude_switch_core::config::ModelWindow { reported: Some(50_000), ..Default::default() },
+                    ..NativeModel::default()
+                },
                 NativeModel { id: "helper-model-high".into(), ..NativeModel::default() },
             ],
         );
@@ -1344,8 +1377,8 @@ mod tests {
 
         // Mid-turn: update context windows in config. The running session keeps its own; the
         // subagents it starts from now on have the new ones.
-        st.config.native_agent.endpoints[0].models[0].context_window = Some(40_000);
-        st.config.native_agent.endpoints[0].models[1].context_window = Some(120_000);
+        st.config.native_agent.endpoints[0].models[0].window.reported = Some(40_000);
+        st.config.native_agent.endpoints[0].models[1].window.reported = Some(120_000);
         st.check_native_points(Instant::now());
         assert_eq!(session.effective_window(), Some(100_000), "never change session window mid-turn");
         assert_eq!(session.subagent_window("helper-model"), Some(120_000));
@@ -1382,22 +1415,21 @@ mod tests {
             st.config.compact.auto_point,
         );
 
-        // Clearing the listed model's window on purpose (`None`) must NOT fall back to 100_000.
-        st.config.native_agent.endpoints[0].models[0].context_window = None;
+        // Missing reports keep the most recent sizes, including after the model disappears.
+        st.config.native_agent.endpoints[0].models[0].window.reported = None;
         st.check_native_points(Instant::now());
-        assert_eq!(session.effective_window(), None);
+        assert_eq!(session.effective_window(), Some(40_000));
         let ctx = &st.tabs.get(tab).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().panels.context;
-        assert_eq!(ctx.limit, None);
-        assert_eq!(ctx.percent, None);
+        assert_eq!(ctx.limit, Some(40_000));
+        assert!(ctx.percent.is_some());
 
-        // Only when the model itself vanishes from the endpoint does it fall back to the opened window.
         st.config.native_agent.endpoints[0].models.retain(|m| m.id == "helper-model-high");
         st.check_native_points(Instant::now());
-        assert_eq!(session.effective_window(), Some(100_000));
-        assert_eq!(session.subagent_window("helper-model"), Some(50_000), "a subagent's model too");
+        assert_eq!(session.effective_window(), Some(40_000));
+        assert_eq!(session.subagent_window("helper-model"), Some(120_000), "a subagent's model too");
         assert_eq!(
             st.tabs.get(tab).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().panels.context.limit,
-            Some(100_000)
+            Some(40_000)
         );
     }
 
@@ -1405,7 +1437,11 @@ mod tests {
     #[test]
     fn a_learned_window_holds_for_subagents_on_that_model() {
         let fake = FakeModel::start(Vec::new());
-        let model = |id: &str, window| NativeModel { id: id.into(), context_window: window, ..NativeModel::default() };
+        let model = |id: &str, window| NativeModel {
+            id: id.into(),
+            window: claude_switch_core::config::ModelWindow { reported: window, ..Default::default() },
+            ..NativeModel::default()
+        };
         let ep = gateway(
             &unique_name("learned-helper"),
             &fake.url,
@@ -1442,8 +1478,16 @@ mod tests {
             &unique_name("two-windows"),
             &fake.url,
             vec![
-                NativeModel { id: "main-model".into(), context_window: Some(100_000), ..NativeModel::default() },
-                NativeModel { id: "helper-model".into(), context_window: Some(64_000), ..NativeModel::default() },
+                NativeModel {
+                    id: "main-model".into(),
+                    window: claude_switch_core::config::ModelWindow { reported: Some(100_000), ..Default::default() },
+                    ..NativeModel::default()
+                },
+                NativeModel {
+                    id: "helper-model".into(),
+                    window: claude_switch_core::config::ModelWindow { reported: Some(64_000), ..Default::default() },
+                    ..NativeModel::default()
+                },
             ],
         );
         let (mut here, roots, _scratch) = real_app("two-windows", vec![ep]);
@@ -1455,8 +1499,7 @@ mod tests {
         let mut other = AppState::new(Source::Real(roots.clone()), None, Default::default());
         let mut type_window = |tokens| {
             let helper = &mut other.config.native_agent.endpoints[0].models[1];
-            helper.context_window = Some(tokens);
-            helper.manual_window = true;
+            helper.window.edit(Some(tokens));
             other.save_config();
         };
         type_window(1_000_000);
@@ -1475,7 +1518,7 @@ mod tests {
         assert_eq!(session.subagent_window("helper-model"), Some(500_000));
         let file = claude_switch_core::config::load(&roots);
         assert_eq!(file.show_opencode_sessions, shown);
-        assert_eq!(file.native_agent.endpoints[0].models[1].context_window, Some(500_000));
+        assert_eq!(file.native_agent.endpoints[0].models[1].window.typed, Some(500_000));
     }
 
     #[test]

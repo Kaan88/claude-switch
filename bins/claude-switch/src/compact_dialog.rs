@@ -1063,11 +1063,8 @@ impl Compact {
         let Some(e) = found else {
             return self.error(format!("The endpoint {endpoint} is no longer in Settings › Native agent."));
         };
-        let mut config = match crate::native_chat_tab::config_for(&st.source, &e, model, None) {
-            Ok(c) => c,
-            Err(why) => return self.error(why),
-        };
-        config.effort = Some(claude_switch_agent::Effort::Medium);
+        let source = st.source.clone();
+        let model = model.to_owned();
         self.phase = Phase::Setup;
         let set = self
             .source_tab
@@ -1077,6 +1074,8 @@ impl Compact {
         let focus = self.focus.text.clone();
         let hold = self.hold_parts(st);
         self.job = Job::start(st.wake_fn(), move |cancel, _| {
+            let mut config = crate::native_chat_tab::config_for(&source, &e, &model, None)?;
+            config.effort = Some(claude_switch_agent::Effort::Medium);
             let _hold = hold;
             data.make_consented(&focus, claude_switch_core::compact::PART_CHARS, |input| {
                 if cancel.cancelled() {

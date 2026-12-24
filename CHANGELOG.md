@@ -4,6 +4,34 @@
 
 - New Claude Code versions can be approved sooner: when a version fails the daily check only because the check's own tests are out of date, the tests are now corrected, checked against the real Claude Code, reviewed and merged automatically, without a new release of Switch. A version that needs a fix in Switch still waits for one.
 - A native tab no longer stops after 40 steps when a finished background job set it to work, which could end a goal in the middle of the night. Only the limit of 1,000 model calls since your last message is left.
+- A successful command after a failed Git worktree creation no longer makes the summary say the worktree was created.
+- A handover to a ChatGPT account still loading in this window sends once and carries its active goal. New tabs, forks and worktrees keep the chosen mode for the matching folder.
+- Clearing a reported context window lets Switch check the catalogue again, even for sizes saved by older versions. Clearing a corrected entry replaces the earlier mistake. An older version saving the same settings can no longer bring back a cleared size as a report.
+- Clearing a typed context window restores the last size reported for that model, even after a restart or removing and adding its name again. Without a report, Switch checks the catalogue and lets effort variants follow their base model. Editing another size no longer cancels the check.
+- Automatic model checks keep the list if the endpoint is unavailable or returns no models, and skip unverified addresses. Chats and subagents keep known sizes even if only one account lists the model.
+- When repeated summaries free too little space, the chat saves the last answer, skips its tool calls and explains how to continue.
+
+- Restored ChatGPT tabs share one credential lookup. A damaged sign-in can be replaced or removed. Switch shortens long sign-in links and reports a browser launch failure.
+- Waiting reports leave goal and usage-limit controls available. If a turn ends before it can take a message, a goal set before that message starts first.
+- Undo holds queued messages even if it fails. Workers from earlier turns can still edit their files. Background reports can wake the chat again after a failed Undo.
+- Native summaries keep Windows Git paths intact and avoid treating commit messages as branches.
+
+- Task lists the chat’s own model and names it as the default, including after a model change.
+- A message can steer the running turn even while a goal waits. The goal takes pending background reports into its first turn.
+- ChatGPT endpoints offer Use another account and Cancel. Switch checks the new sign-in before replacing the current one and reports unconfirmed sign-outs.
+- Ctrl+K opens the palette and Ctrl+N opens New session in chat. With terminal focus the palette shortcut is Ctrl+Shift+K.
+- Native notifications show what needs attention and how much work still runs. You can hide the text in Settings.
+- Native summaries keep running work IDs and recent Git details.
+- Switch removes the private OpenCode sessions it creates for handovers and search.
+- A long subagent title wraps on permission cards. Allow becomes available after the whole scope has been visible.
+- Opening a subagent closes the parent’s Undo card.
+- Undo and Redo run in the background. They count files left alone separately and check saved copies before restoring them.
+- A native chat can summarize more than 24 excerpts. A large request no longer shrinks a correct context window. Messages keep their order at a permission card, and a command held by a model change returns to the box.
+- Goal reviews explain failures and stop waiting after 20 minutes. A met goal stays complete after reopening.
+- Stop also tells an active MCP server to cancel. Send now leaves a turn alone once it has taken the message.
+- Native tabs show a command’s nonzero exit code without marking the command as failed.
+
+- A pending model change stays visible with Cancel. On the same endpoint, the current model can hear about completed work while other subagents are still running.
 - A native tab whose handover writer prepares summary parts in the background no longer shows a finished turn as running while a part is written, for up to two minutes. Permission cards and your waiting messages come at once too, and Stop no longer marks the finished turn as stopped.
 - Messages waiting behind a native turn that failed are kept as "Not sent", in their order, instead of each being sent into the same failure. In a headless job the failed turn's result counts them in `unsent_user_messages` and names them in `unsent_user_message_uuids`, those already read from stdin included.
 - A headless job that failed or reached `--max-turns` no longer starts again when a background command ends, and that end no longer starts the count of model calls over. Once stdin has closed, such a job ends at once, and its result is the last event.

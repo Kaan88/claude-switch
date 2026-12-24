@@ -705,6 +705,7 @@ fn undo_hides_the_turn_and_puts_its_file_back_redo_and_a_new_prompt_follow() {
     let shown = pane.items.len();
 
     assert!(pane.port.send(Command::RevertStage { message_id: second.clone(), files: true }));
+    assert!(matches!(pane.port.inner.lock().unwrap().status.revert_busy, Some(RevertBusy::Staging { .. })));
     pane.until("staged", |p| p.status.revert.is_some());
     let revert = pane.status.revert.clone().unwrap();
     assert_eq!((revert.message_id.as_str(), revert.hidden_messages), (second.as_str(), 1));
@@ -718,7 +719,7 @@ fn undo_hides_the_turn_and_puts_its_file_back_redo_and_a_new_prompt_follow() {
     assert!(pane.status.notice.as_deref().unwrap_or_default().contains("are not undone"));
 
     assert!(pane.port.send(Command::RevertClear { expected: revert.clone(), restore_files: true }));
-    pane.drain();
+    pane.until("redone", |p| p.status.revert_busy.is_none() && p.status.revert.is_none());
     assert!(pane.status.revert.is_none() && made.exists());
     assert_eq!(pane.items.len(), shown);
 
@@ -1318,6 +1319,7 @@ fn questions_show_as_a_form_and_the_answers_go_back_to_the_model() {
     pane.send(1, "msg-1", "Set it up");
     pane.until("asked", |p| !p.status.asks.is_empty());
     let Ask::Form(form) = pane.status.asks[0].clone() else { panic!("{:?}", pane.status.asks) };
+    assert_eq!(pane.alert(true), "Which database?");
     let fields = form.fields.clone().unwrap();
     assert_eq!(fields.len(), 2);
     assert_eq!((fields[0].title.as_str(), fields[0].description.as_str()), ("Database", "Which database?"));
@@ -1905,22 +1907,99 @@ fn a_goal_and_a_message_go_in_the_order_they_were_sent() {
     let first = model.model_requests()[0].json()["messages"].to_string();
     assert!(first.contains("Before the goal") && !first.contains("Verify changes"), "{first}");
 
-    // The goal first: a message sent before it could start does not overtake it.
-    let (model, mut pane, finish) = with_a_running_turn("goal-first");
+    // While idle the goal owns the next turn, even before the port's first drain.
+    let model = FakeModel::start((0..6).map(|_| answer("Done.")).collect());
+    let mut pane = open(&model, &tempfile_dir("goal-first"));
     start_goal(&pane, "reviewer", 1);
     pane.port.submitting(&["message".into()]);
     pane.send(2, "message", "After the goal");
-    pane.drain();
-    assert_eq!(pane.status.native_line, [("message".to_owned(), AFTER_GOAL)]);
-    finish.send(()).unwrap();
     let last = || model.model_requests().last().map(|r| r.json()["messages"].to_string()).unwrap_or_default();
-    pane.until("the message sent", |_| last().contains("After the goal"));
+    pane.until("both sent", |_| last().contains("After the goal"));
     let last = last();
     assert!(last.find("Verify changes").is_some_and(|goal| Some(goal) < last.find("After the goal")), "{last}");
+    for text in ["Verify changes", "After the goal"] {
+        assert_eq!(last.matches(text).count(), 1);
+    }
 }
 
-/// A turn that fails gives its queued message back. One sent later, which waited for a goal, is held
-/// behind it: it does not go in alone, into the same failure.
+#[test]
+fn a_message_steers_the_next_step_even_when_a_goal_waits() {
+    let (release, gate) = mpsc::channel();
+    let read = fake::anthropic_turn(&[], &[Call("read", "Read", json!({"file_path":"README.md"}))], Tokens::default());
+    let model = FakeModel::start(vec![
+        Reply::Gate(gate, Box::new(read)),
+        answer("First done."),
+        answer("Goal done."),
+        answer(r#"{"verdict":"met","reason":"done","changed":true}"#),
+    ]);
+    let mut pane = open(&model, &tempfile_dir("goal-steer"));
+    pane.send(1, "first", "Begin");
+    pane.until("turn running", |_| model.model_requests().len() == 1);
+    start_goal(&pane, "reviewer", 1);
+    pane.port.submitting(&["steer".into()]);
+    pane.send(2, "steer", "Change course");
+    release.send(()).unwrap();
+    pane.until("next inference", |_| model.model_requests().len() >= 2);
+    let second = model.model_requests()[1].json()["messages"].to_string();
+    assert!(second.contains("Change course") && !second.contains("Verify changes"), "{second}");
+    pane.until("goal starts", |_| model.model_requests().len() >= 3);
+    let third = model.model_requests()[2].json()["messages"].to_string();
+    for text in ["Verify changes", "Change course"] {
+        assert_eq!(third.matches(text).count(), 1, "{third}");
+    }
+}
+
+#[test]
+fn a_goal_takes_the_first_background_report_before_a_news_only_turn() {
+    use claude_switch_agent::Answer;
+    let (finish, first) = mpsc::channel();
+    let (finish_second, second) = mpsc::channel();
+    let (finish_goal, goal) = mpsc::channel();
+    let ask = || fake::anthropic_turn(&[], &[Call("b", "Bash", json!({"command":"echo test"}))], Tokens::default());
+    let task = |id| Call(id, "Task", json!({"description":id,"prompt":"inspect","run_in_background":true}));
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[task("one"), task("two")], Tokens::default()),
+        ask(),
+        ask(),
+        ask(),
+        Reply::Gate(first, Box::new(answer("Parent finished."))),
+        Reply::Gate(second, Box::new(answer("SECOND_REPORT"))),
+        answer("FIRST_REPORT"),
+        Reply::Gate(goal, Box::new(answer("Goal round finished."))),
+        answer("Both received."),
+        answer(r#"{"verdict":"met","reason":"done","changed":true}"#),
+    ]);
+    let mut pane = open(&model, &tempfile_dir("goal-reports"));
+    let session = pane.port.inner.lock().unwrap().session.clone();
+    pane.send(1, "first", "Start workers");
+    pane.until("all three permissions", |_| {
+        session.is_asking() && session.children().iter().filter(|c| !c.asks.is_empty()).count() == 2
+    });
+    session.answer("b", Answer::Reject);
+    pane.until("parent still running", |_| model.model_requests().len() == 5);
+    start_goal(&pane, "reviewer", 1);
+    let children = session.children();
+    session.answer_child(&children[1].id, "b", Answer::Reject);
+    pane.until("second worker running", |_| model.model_requests().len() == 6);
+    session.answer_child(&children[0].id, "b", Answer::Reject);
+    pane.until("first report ready", |_| session.has_pending_news());
+    finish.send(()).unwrap();
+    pane.until("next turn", |_| model.model_requests().len() >= 8);
+    let turn = model.model_requests()[7].json()["messages"].to_string();
+    assert!(turn.contains("Verify changes") && turn.contains("FIRST_REPORT"), "{turn}");
+    finish_second.send(()).unwrap();
+    pane.until("second report ready", |_| session.has_pending_news());
+    finish_goal.send(()).unwrap();
+    pane.until("second report reaches the model", |_| {
+        model.model_requests().iter().skip(8).any(|r| r.json()["messages"].to_string().contains("SECOND_REPORT"))
+    });
+    let transcript = session.conversation().messages().iter().map(|m| m.as_concat_text()).collect::<String>();
+    for text in ["Verify changes", "FIRST_REPORT", "SECOND_REPORT"] {
+        assert_eq!(transcript.matches(text).count(), 1);
+    }
+}
+
+/// A failed turn gives both steering messages back, in the original order.
 #[test]
 fn a_message_behind_a_goal_is_held_when_the_turn_fails() {
     let (finish, gate) = mpsc::channel();
@@ -1933,7 +2012,8 @@ fn a_message_behind_a_goal_is_held_when_the_turn_fails() {
     start_goal(&pane, "reviewer", 1);
     pane.send(3, "later", "Later");
     pane.drain();
-    assert_eq!(pane.status.native_line, [("later".to_owned(), AFTER_GOAL)]);
+    assert!(pane.status.native_line.is_empty());
+    assert_eq!(pane.status.outgoing.len(), 2);
     finish.send(()).unwrap();
     pane.until("the turn failed", |p| p.status.run == RunState::Idle);
     settle(&mut pane);
@@ -2110,11 +2190,12 @@ fn an_undo_confirmed_with_a_picture_keeps_its_confirmation_through_the_lookup() 
     // The answer is shown as it streams: the undo waits for the turn's end.
     pane.until("the first turn ended", |p| !p.port.inner.lock().unwrap().session.is_running());
     let (release, blocked) = mpsc::channel();
+    pane.port.inner.lock().unwrap().stage_undo("msg_first".into(), false);
+    pane.until("staged before lookup", |p| p.status.revert.is_some());
     {
         let mut inner = pane.port.inner.lock().unwrap();
         // This in-memory session never asks for a title. Once the first turn
         // is committed, the old fixture's version zero must be refused.
-        inner.stage_undo("msg_first".into(), false);
         let staged = inner.session.staged().unwrap();
         let stale = super::revert_info(&staged, inner.session.cwd(), 0);
         assert!(super::confirmed_undo(Some(&staged), &stale, &inner.session).is_err());
@@ -2477,6 +2558,7 @@ fn a_workers_run_call_shows_its_job_and_a_failed_or_other_call_does_not() {
         inherited: false,
         created: 1_700_000_000,
         kind: ShownKind::Tool {
+            exit_code: None,
             id: id.into(),
             name: name.into(),
             input: json!({"label": "Lint all", "effort": "high"}),
@@ -2699,8 +2781,9 @@ fn work_that_ends_while_the_user_types_starts_turns_and_leaves_the_draft() {
 fn start_goal(pane: &Pane, reviewer: &str, rounds: u8) {
     let mut config = pane.port.inner.lock().unwrap().session.reviewer();
     config.model = reviewer.into();
-    *pane.port.inner.lock().unwrap().meter.goal.lock().unwrap() =
-        Some(goal::Goal::start("Verify changes", rounds, config));
+    let inner = pane.port.inner.lock().unwrap();
+    *inner.meter.goal.lock().unwrap() =
+        Some(goal::Goal::start("Verify changes", rounds, config).with_baseline(&inner.session));
 }
 
 #[test]
@@ -2938,16 +3021,17 @@ fn an_answer_takes_the_out_of_usage_notice_away_and_no_other() {
     let script = vec![usage_stop(None), answer("done"), usage_stop(None), answer("done again")];
     let model = FakeModel::start(script);
     let mut p = open(&model, &tempfile_dir("usage-notice"));
-    let used_up = Some("This account is out of usage for now.");
+    let used_up = "This account is out of usage for now.";
     p.send(1, "msg-1", "check");
-    p.until("the notice", |p| p.status.notice.as_deref() == used_up);
+    p.until("the notice", |p| p.status.notice.as_deref() == Some(used_up));
+    assert_eq!(p.alert(true), used_up);
     p.send(2, "msg-2", "again");
     p.until("answered", |p| p.status.run == RunState::Idle && model.model_requests().len() == 2);
     assert_eq!(p.status.notice, None);
     assert!(p.status.native_limit.is_none());
 
     p.send(3, "msg-3", "check");
-    p.until("the notice again", |p| p.status.notice.as_deref() == used_up);
+    p.until("the notice again", |p| p.status.notice.as_deref() == Some(used_up));
     p.port.inner.lock().unwrap().notice("Something else.");
     p.send(4, "msg-4", "again");
     p.until("answered again", |p| p.status.run == RunState::Idle && model.model_requests().len() == 4);
@@ -4190,4 +4274,220 @@ fn duplicate_pending_ask_for_same_tool_call_is_only_shown_once() {
         assert_eq!(ids, vec!["call-1", "q-1"]);
         assert_eq!(inner.forms.len(), 1);
     }
+}
+
+#[test]
+fn shell_exit_is_neutral_only_when_the_process_returned_a_code() {
+    for (command, code) in [("echo 'Exit code 1'", 0), ("echo 'Exit code 1'; exit 7", 7)] {
+        let dir = tempfile_dir("exit");
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(&[], &[Call("shell", "Bash", json!({"command":command}))], Tokens::default()),
+            answer("Done."),
+        ]);
+        let mut pane = open(&model, &dir);
+        pane.send(1, "msg-1", "Run");
+        pane.until("asked", |p| !p.status.asks.is_empty());
+        let Ask::Permission(ask) = &pane.status.asks[0] else { panic!() };
+        assert!(pane.port.send(Command::Permission { key: ask.key.clone(), decision: Decision::Once, message: None }));
+        pane.until("finished", |p| p.status.run == RunState::Idle);
+        let request = model.model_requests()[1].json();
+        let result = &request["messages"][2]["content"][0];
+        assert!(result.get("is_error").is_none(), "{result}");
+        assert_eq!(result["content"].as_str().unwrap().contains("Exit code 7"), code == 7);
+        assert!(!request.to_string().contains("switch/exitCode"));
+        let session = pane.port.inner.lock().unwrap().session.clone();
+        let phone = crate::remote::Parent::new(&session, &[], std::iter::empty()).tool_text().join("");
+        assert!(!phone.contains("\n\nError\n"));
+        assert_eq!(phone.contains("\n\nExit code 7\n"), code == 7, "{phone}");
+        assert!(pane.kinds().iter().any(
+            |k| matches!(k,ItemKind::Tool{state,..} if *state==if code==0 {ToolState::Ok} else {ToolState::Exit(code)})
+        ));
+    }
+}
+
+#[test]
+fn send_now_cannot_stop_a_turn_that_already_took_the_message() {
+    let (finish, gate) = mpsc::channel();
+    let (_release, second) = mpsc::channel();
+    let model = FakeModel::start(vec![
+        Reply::Gate(gate, Box::new(answer("Done."))),
+        Reply::Gate(second, Box::new(answer("Done again."))),
+    ]);
+    let mut pane = open(&model, &tempfile_dir("late-send-now"));
+    pane.send(1, "first", "One");
+    pane.until("running", |_| model.model_requests().len() == 1);
+    pane.send(2, "second", "Two");
+    pane.until("queued", |p| p.status.outgoing.iter().any(|o| o.id == "second" && o.state == SendState::Queued));
+    finish.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while model.model_requests().len() < 2 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(pane.port.send(Command::SendNow { id: "second".into() }));
+    assert!(!pane.port.inner.lock().unwrap().session.is_stopped());
+}
+
+impl Pane {
+    fn alert(&self, show: bool) -> String {
+        crate::attention::native_alert(&self.status, &self.port.inner.lock().unwrap().session, show)
+    }
+}
+
+#[test]
+fn native_alerts_show_the_command_and_plain_answer_unless_hidden() {
+    let dir = tempfile_dir("alert");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("shell", "Bash", json!({"command":"echo Hello"}))], Tokens::default()),
+        answer("**Done** with [the file](https://example.org)."),
+    ]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "msg-1", "Run");
+    pane.until("asked", |p| !p.status.asks.is_empty());
+    assert!(pane.alert(true).contains("echo Hello"));
+    assert_eq!(pane.alert(false), "Waiting for you");
+    let Ask::Permission(ask) = &pane.status.asks[0] else { panic!() };
+    assert!(pane.port.send(Command::Permission { key: ask.key.clone(), decision: Decision::Once, message: None }));
+    pane.until("finished", |p| p.status.run == RunState::Idle);
+    assert_eq!(pane.alert(true), "Done with the file.");
+    assert_eq!(pane.alert(false), "Waiting for you");
+    // An endpoint key may have changed since the answer was recorded.
+    pane.port.inner.lock().unwrap().session.protect_key(&Secret::new("the file"));
+    assert!(!pane.alert(true).contains("the file"));
+}
+
+#[test]
+fn undo_reserves_idle_before_the_file_worker_runs() {
+    for fail in [false, true] {
+        let (_keep, gate) = mpsc::channel();
+        let model =
+            FakeModel::start(vec![answer("First."), Reply::Gate(gate, Box::new(answer("Wait"))), answer("Unexpected")]);
+        let mut pane = open(&model, &tempfile_dir("undo-worker-gate"));
+        pane.send(1, "first", "First prompt");
+        pane.until("first turn", |p| p.status.run == RunState::Idle && p.status.outgoing.is_empty());
+        pane.send(2, "running", "Running prompt");
+        pane.until("second call", |_| model.model_requests().len() == 2);
+        pane.send(3, "queued", "Queued prompt");
+        let session = pane.port.inner.lock().unwrap().session.clone();
+        assert!(pane.port.send(Command::SendNow { id: "queued".into() }));
+        // The turn has stopped but its Idle event hasn't reached the window.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while session.is_running() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let (release, gate) = mpsc::channel();
+        pane.port.inner.lock().unwrap().revert_gate = Some(gate);
+        let message_id = if fail { "not-a-prompt" } else { "first" };
+        assert!(pane.port.send(Command::RevertStage { message_id: message_id.into(), files: false }));
+        pane.drain();
+        assert!(!session.is_running(), "the line started a turn before the Undo worker");
+        assert!(session.is_suspended());
+        assert!(session.settle().is_err(), "handover must wait for Undo");
+        release.send(()).unwrap();
+        pane.until("worker finished", |p| p.status.revert_busy.is_none());
+        assert_eq!(pane.status.revert.is_none(), fail);
+        assert_eq!(pane.status.outgoing[0].state, SendState::Held);
+        assert_eq!(model.model_requests().len(), 2);
+        if let Some(expected) = pane.status.revert.clone() {
+            let (release, gate) = mpsc::channel();
+            pane.port.inner.lock().unwrap().revert_gate = Some(gate);
+            assert!(pane.port.send(Command::RevertClear { expected, restore_files: false }));
+            pane.drain();
+            assert!(session.is_suspended());
+            release.send(()).unwrap();
+            pane.until("redo", |p| p.status.revert.is_none());
+            assert_eq!(pane.status.outgoing[0].state, SendState::Held);
+            assert!(!session.is_suspended());
+        }
+    }
+}
+#[test]
+fn a_goal_precedes_steering_left_over_at_the_final_answer() {
+    let (finish, gate) = mpsc::channel();
+    let model = FakeModel::start(vec![
+        Reply::Gate(gate, Box::new(answer("Final answer."))),
+        answer("Next turn."),
+        answer("Last turn."),
+        answer(r#"{"verdict":"met","reason":"done","changed":true}"#),
+    ]);
+    let mut pane = open(&model, &tempfile_dir("goal-at-end"));
+    pane.send(1, "first", "Start here");
+    pane.until("first request", |_| model.model_requests().len() == 1);
+    start_goal(&pane, "reviewer", 1);
+    pane.send(2, "late", "Later message");
+    let (session, meter) = {
+        let inner = pane.port.inner.lock().unwrap();
+        (inner.session.clone(), inner.meter.clone())
+    };
+    finish.send(()).unwrap();
+    // The session finished between the window's drain and its handover check.
+    // Idle has not yet returned the unused steering to the pane.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while session.is_running() {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert!(!meter.session_at_rest(), "handover overtook deferred steering");
+    assert!(session.settle().is_err());
+    pane.until("second request", |_| model.model_requests().len() >= 2);
+    let second = model.model_requests()[1].json()["messages"].to_string();
+    assert!(second.contains("Verify changes") && !second.contains("Later message"), "{second}");
+    pane.until("third request", |_| model.model_requests().len() >= 3);
+    let third = model.model_requests()[2].json()["messages"].to_string();
+    for text in ["Verify changes", "Later message"] {
+        assert_eq!(third.matches(text).count(), 1, "{third}");
+    }
+    pane.until("delivered", |p| p.status.outgoing.is_empty());
+}
+
+#[test]
+fn a_press_still_being_saved_when_undo_fails_stays_held() {
+    let model = FakeModel::start(vec![answer("First."), answer("Must not go")]);
+    let mut pane = open(&model, &tempfile_dir("undo-saving"));
+    pane.send(1, "first", "First prompt");
+    pane.until("first turn", |p| p.status.run == RunState::Idle && p.status.outgoing.is_empty());
+    pane.port.submitting(&["saving".into()]);
+    let (release, gate) = mpsc::channel();
+    pane.port.inner.lock().unwrap().revert_gate = Some(gate);
+    assert!(pane.port.send(Command::RevertStage { message_id: "missing".into(), files: false }));
+    pane.drain();
+    assert!(pane.status.revert_busy.is_some());
+    release.send(()).unwrap();
+    pane.until("failed stage", |p| p.status.revert_busy.is_none());
+    pane.send(2, "saving", "Still saving");
+    pane.drain();
+    assert!(pane.status.outgoing.iter().any(|o| o.id == "saving" && o.state == SendState::Held));
+    assert_eq!(model.model_requests().len(), 1);
+}
+
+#[test]
+fn replacing_a_goal_while_a_message_saves_keeps_the_whole_queue_in_order() {
+    let (finish, gate) = mpsc::channel();
+    let model = FakeModel::start(vec![
+        Reply::Gate(gate, Box::new(answer("Done."))),
+        answer("One."),
+        answer("Two."),
+        answer("Three."),
+        answer(r#"{"verdict":"met","reason":"done","changed":true}"#),
+    ]);
+    let mut pane = open(&model, &tempfile_dir("replace-while-saving"));
+    pane.send(1, "first", "Start here");
+    pane.until("first request", |_| model.model_requests().len() == 1);
+    start_goal(&pane, "reviewer", 1);
+    pane.send(2, "early", "Earlier press");
+    pane.port.submitting(&["late".into()]);
+    start_goal(&pane, "reviewer", 1);
+    pane.send(3, "late", "Later press");
+    finish.send(()).unwrap();
+    pane.until("next request", |_| model.model_requests().len() >= 2);
+    let next = model.model_requests()[1].json()["messages"].to_string();
+    assert!(next.contains("Earlier press") && !next.contains("Later press"), "{next}");
+    pane.until("replacement goal", |_| model.model_requests().len() >= 4);
+    let fourth = model.model_requests()[3].json()["messages"].to_string();
+    let order = ["Earlier press", "Later press", "Verify changes"].map(|text| {
+        assert_eq!(fourth.matches(text).count(), 1, "{fourth}");
+        fourth.find(text).unwrap()
+    });
+    assert!(order[0] < order[1] && order[1] < order[2], "{fourth}");
 }

@@ -17,15 +17,6 @@ foreach ($hive in 'HKCU:', 'HKLM:') {
 
 $dist = Join-Path (Split-Path -Parent $PSScriptRoot) 'dist'
 $setup = Join-Path $dist 'claude-switch-setup.exe'
-$hub = Get-Content -LiteralPath (Join-Path $dist 'hub.txt')
-$setupEntry = @($hub -cmatch '^windows-x86_64\.setup:')
-$hashEntry = @($hub -cmatch '^windows-x86_64\.setup\.sha256:')
-$setupHash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
-if ($setupEntry.Count -ne 1 -or $setupEntry[0] -cne 'windows-x86_64.setup: claude-switch-setup.exe' -or
-    $hashEntry.Count -ne 1 -or $hashEntry[0] -cne "windows-x86_64.setup.sha256: $setupHash") {
-    throw 'hub.txt does not identify the exact staged installer and its SHA-256.'
-}
-Write-Host "Hub setup SHA-256 matches: $setupHash"
 
 $scratch = Join-Path $env:RUNNER_TEMP ('cs-setup-smoke-' + [guid]::NewGuid())
 [void][IO.Directory]::CreateDirectory($scratch)

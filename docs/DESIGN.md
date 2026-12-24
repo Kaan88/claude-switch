@@ -3610,11 +3610,11 @@ it as passed or the check passes it again: no failed or older download can bring
 of the file that is not a version fails the publish. Switch stops installing the version at once
 (an install always asks the address first), never offers it to put back, and stops counting it
 within three hours (a remembered answer); the Forgejo mirror takes the new file within 15
-minutes. It is a file of its own, not a key of `hub.txt`: Hub's parser (the family's
-grammar `mdshared_app::update`) refuses unknown keys, and `hub.txt` is fixed per release while the
+minutes. It is a file of its own, not a key of `claude-switch-update.txt`: the family's
+grammar `mdshared_app::update` refuses unknown keys, and that file is fixed per release while the
 passed versions change on their own schedule.
 
-Where (decided 2026-12-02): an asset of the newest release, so it sits beside `hub.txt` under one
+Where (decided 2026-12-02): an asset of the newest release, so it sits beside `claude-switch-update.txt` under one
 base address, `https://github.com/<owner>/claude-switch/releases/latest/download/`, readable
 without credentials (the repository is public). The workflow's job `publish` runs only for a
 whole, recorded `ok`. Only after it succeeds can `remember` save the `ok` marker, so a failed
@@ -3677,7 +3677,7 @@ A publisher that fails to upload its own reservation removes its own `starter` b
 If a **local** publish was forcibly terminated after its reservation was uploaded, confirm it has stopped and rename its pending
 asset to `claude-code-ok.recover-<numeric asset ID>.txt` before running the withdrawals workflow.
 
-A release asset needs no credentials and no write access to the code, and stands beside `hub.txt`;
+A release asset needs no credentials and no write access to the code, and stands beside `claude-switch-update.txt`;
 the options rejected for it are in
 [DESIGN-HISTORY.md](DESIGN-HISTORY.md#where-the-list-of-checked-claude-code-versions-is-published). For the owner's Forgejo a workflow there mirrors the update files
 (`tools/forgejo-mirror/`); this repository does not push there.
@@ -3693,7 +3693,7 @@ check is on by default.
 Settings › Claude Code › Updates and About can check on demand.
 
 Switch reads `<base>/claude-switch-update.txt` over HTTPS with a five-second limit. The release
-publishes this toolkit manifest beside Hub's `hub.txt`. It names the version and, for each platform,
+publishes this toolkit manifest. It names the version and, for each platform,
 the tagged asset's URL, its SHA-256 and its size. Only newer versions qualify. A stable build accepts
 stable updates. The manifest can come from the Forgejo mirror. Each platform takes one asset (`ASSET`
 in `switch_update.rs`): `claude-switch.exe` on Windows, `claude-switch-x86_64.AppImage` on Linux,

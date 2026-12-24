@@ -342,12 +342,40 @@ pub(crate) fn config_for(
     model: &str,
     effort: Option<&str>,
 ) -> Result<claude_switch_agent::Config, String> {
+    config_with(source, e, model, effort, crate::chatgpt_login::signed)
+}
+
+/// A live tab already opened its grant on a worker. Never wait for a cold
+/// credential lookup or an account change while routing a window action.
+fn window_config(
+    source: &crate::source::Source,
+    e: &Endpoint,
+    model: &str,
+    effort: Option<&str>,
+) -> Result<claude_switch_agent::Config, String> {
+    config_with(source, e, model, effort, |_, e| {
+        crate::chatgpt_login::cached(&e.name)?
+            .ok_or_else(|| "Sign in to ChatGPT in Settings › Native agent first.".into())
+    })
+}
+
+fn config_with(
+    source: &crate::source::Source,
+    e: &Endpoint,
+    model: &str,
+    effort: Option<&str>,
+    sign: impl FnOnce(&crate::source::Source, &Endpoint) -> Result<Arc<claude_switch_agent::chatgpt::Signed>, String>,
+) -> Result<claude_switch_agent::Config, String> {
     check_endpoint_address(e)?;
     let key = key_of(source, e)?;
     let mut config = agent_config_at(e, key, model, effort);
     if e.chatgpt {
-        config.signed = Some(crate::chatgpt_login::signed(source, e)?);
+        config.signed = Some(sign(source, e)?);
         config.base_url = claude_switch_agent::chatgpt::API.to_owned();
+        #[cfg(test)]
+        if e.name.starts_with("test ") && e.base_url.starts_with("http://127.0.0.1:") {
+            config.base_url = e.base_url.clone();
+        }
     }
     Ok(config)
 }
@@ -406,10 +434,10 @@ pub(crate) fn agent_config_at(
     };
     c.endpoint_name = Some(e.name.clone());
     c.endpoint_id = Some(e.identity_fingerprint());
-    c.context_window = e.window_of(model);
+    c.context_window = claude_switch_agent::providers::model_window(None, e, model);
     // A subagent may run on another model of the same endpoint (E10).
-    c.subagent_models = e.models.iter().map(|m| m.id.clone()).filter(|m| m != model).collect();
-    c.subagent_windows = e.other_windows(model);
+    c.subagent_models = e.models.iter().map(|m| m.id.clone()).collect();
+    c.subagent_windows = claude_switch_agent::providers::other_model_windows(None, e, model);
     c.subagent_efforts = e.efforts();
     c.effort = effort.and_then(claude_switch_agent::Effort::from_wire);
     c.default_efforts = e
@@ -1054,6 +1082,8 @@ impl AppState {
                 || live.writing()
                 || !(live.meter.idle.load(Ordering::Relaxed) || live.meter.opened_for_switch.load(Ordering::Relaxed))
                 || !live.meter.session_at_rest()
+                // A report that can wake this model may still be in its gather delay.
+                || live.meter.session().is_some_and(|session|session.will_wake_for_news())
                 // The new session is given the numbers the window knows: first what the last turn said.
                 || !live.meter.opened_for_switch.load(Ordering::Relaxed)
                     && live.meter.session().is_some_and(|s| s.has_events())
@@ -1129,16 +1159,24 @@ impl AppState {
         let live = self.native_lives.get_mut(&id).ok_or("The tab was closed.")?;
         let pending = live.meter.switch_key.lock().unwrap().take().filter(|p| p.endpoint.fits(&endpoint));
         let mut prepared = None;
-        if !endpoint.chatgpt
-            && endpoint.key_env.is_none()
-            && !live.endpoint.as_ref().is_some_and(|e| e.fits(&endpoint))
-            && let crate::source::Source::Real(roots) = &self.source
-        {
+        let needs_lookup = if endpoint.chatgpt {
+            pending.is_some() || crate::chatgpt_login::cached(&endpoint.name)?.is_none()
+        } else {
+            endpoint.key_env.is_none() && !live.endpoint.as_ref().is_some_and(|e| e.fits(&endpoint))
+        };
+        if needs_lookup && let crate::source::Source::Real(roots) = &self.source {
             check_endpoint_address(&endpoint)?;
             let check = if let Some(check) = pending {
                 check
             } else {
-                let load = keys::loader(roots, &endpoint);
+                // A pick can be the first use of this account. Warm its grant on
+                // the same worker that checks ordinary destinations' saved keys.
+                let load: claude_switch_agent::KeyLoader = if endpoint.chatgpt {
+                    let (source, target) = (self.source.clone(), endpoint.clone());
+                    Arc::new(move || crate::chatgpt_login::signed(&source, &target).map(|_| Default::default()))
+                } else {
+                    keys::loader(roots, &endpoint)
+                };
                 let job = Job::start(move || wake(), move |_, _| load()).map_err(|e| e.to_string())?;
                 SwitchKey { endpoint: endpoint.clone(), job }
             };
@@ -1152,7 +1190,7 @@ impl AppState {
             if !claude_switch_agent::redact::Redactor::can_hide(&key) {
                 return Err(claude_switch_agent::redact::RESERVED_KEY.into());
             }
-            prepared = Some(key);
+            prepared = (!endpoint.chatgpt).then_some(key);
         }
         session.prepare_switch(!mcp_only)?;
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
@@ -1726,9 +1764,6 @@ impl AppState {
             self.show_tab(id);
             return Ok(id);
         }
-        if !self.source.is_demo() && !folder.is_dir() {
-            return Err(format!("{} is not an available folder.", folder.display()));
-        }
         let native = match saved {
             Some(saved) => saved,
             None => {
@@ -1745,6 +1780,41 @@ impl AppState {
                 }
             }
         };
+        // An immediate open can race the first model refresh. Use the
+        // normal restoration worker until the shared account is ready.
+        if !self.source.is_demo()
+            && self.endpoint(&native.endpoint)?.chatgpt
+            && crate::chatgpt_login::cached(&native.endpoint)?.is_none()
+        {
+            return self.start_native_open_job(
+                native.session.clone(),
+                folder,
+                exact_file,
+                false,
+                allow_create,
+                require_writer,
+                Some(folder.to_path_buf()),
+                self.tabs
+                    .list
+                    .iter()
+                    .find(|t| t.folder.as_deref() == Some(folder) && t.native.is_some())
+                    .and_then(|t| t.native_folder_id.clone()),
+                Some(native.endpoint.clone()),
+                Some(native.model.clone()),
+                None,
+                Some(native),
+                None,
+                draft,
+                unsent,
+                Default::default(),
+                false,
+                None,
+                true,
+            );
+        }
+        if !self.source.is_demo() && !folder.is_dir() {
+            return Err(format!("{} is not an available folder.", folder.display()));
+        }
         let keep_composer = draft.is_none() && !unsent.iter().any(|u| u.is_draft());
         let had_existing = exact_file.as_ref().is_some_and(|p| p.is_file());
         let (mut pane, live) = self.native_pane_full_mode(
@@ -3122,7 +3192,22 @@ impl AppState {
         let session_wake: claude_switch_agent::Wake = wake.clone();
         let job_wake = self.wake_fn();
         let worker_session_id = session_id.clone();
+        // A freshly chosen mode applies to the requested folder only. Identify a new
+        // folder on the worker. Never supply a missing identity for a restored grant.
+        let fresh = template.is_some()
+            && restore_entry.is_none()
+            && move_to.is_none()
+            && allow_unwritten
+            && input.explicit_file.is_none()
+            && input.saved_grant_folder.is_some()
+            && input.saved_grant_folder_id.is_none();
         let worker = Job::start(job_wake, move |_, _| {
+            let mut input = input;
+            if fresh {
+                input.saved_grant_folder_id =
+                    claude_switch_core::config::permission_folder_key(&input.requested_folder);
+            }
+            let grant_id = input.saved_grant_folder_id.clone();
             let resolved = match resolve_native_session_off_thread(input) {
                 Ok(r) => r,
                 Err(NativeOpenIssue::AskEndpoint { reason, file, folder, keep_folder_grants, candidates }) => {
@@ -3180,7 +3265,7 @@ impl AppState {
                 }
             };
             config.context_window = effective_window_from(&native_agent_cfg, &endpoint, &nat.model);
-            config.subagent_windows = subagent_windows(&native_agent_cfg, &endpoint, None, &nat.model);
+            config.subagent_windows = subagent_windows(&native_agent_cfg, &endpoint, &nat.model);
             config.cwd = resolved.folder.clone();
             let (built_rules, uncertain_rules) =
                 Self::build_native_rules_from(&native_agent_cfg, &resolved.folder, &nat, &private_folders);
@@ -3196,6 +3281,11 @@ impl AppState {
             // worker so UI-thread publication enforces the exact same check as `mcp_for` without
             // project-file I/O on the window thread (B4).
             let folder_id = claude_switch_core::config::permission_folder_key(&resolved.folder);
+            if resolved.keep_folder_grants && folder_id != grant_id {
+                return NativeOpenWorkerResult::Refused(
+                    "The folder changed while the tab was opening. Open it again.".into(),
+                );
+            }
             let project_mcp = claude_switch_core::config::project_mcp(&resolved.folder);
             let mcp_grant_folders = native_agent_cfg.preload_mcp_grant_folders();
             let (run, _) = native_agent_cfg.mcp_for_preloaded(folder_id.as_deref(), &project_mcp, &mcp_grant_folders);
@@ -3601,6 +3691,19 @@ impl AppState {
                     pane.set_composer_notice(&notice);
                 }
                 let saved_anchor = self.restore_native_ui_memory(&mut pane, &native.session, keep_composer);
+                // The placeholder cannot send. Carry the original submission across only
+                // while its draft is unchanged and the handover has not been cancelled.
+                if let Some(old) = self.tabs.get(tab_id).and_then(|t| t.opencode_chat.as_ref())
+                    && old.handover_armed()
+                    && let Some(id) = old.handover_id()
+                    && self
+                        .compact
+                        .pending_native_handovers
+                        .get(&native.session)
+                        .is_some_and(|pending| pending.submission_id.as_ref() == Some(&id))
+                {
+                    pane.arm_handover_as(id);
+                }
                 let label = self
                     .by_id
                     .get(&native.session)
@@ -4081,12 +4184,18 @@ impl AppState {
                     models: vec![
                         claude_switch_core::config::NativeModel {
                             id: "claude-sonnet-4-6".into(),
-                            context_window: Some(200_000),
+                            window: claude_switch_core::config::ModelWindow {
+                                reported: Some(200_000),
+                                ..Default::default()
+                            },
                             ..Default::default()
                         },
                         claude_switch_core::config::NativeModel {
                             id: "gpt-5.4".into(),
-                            context_window: Some(272_000),
+                            window: claude_switch_core::config::ModelWindow {
+                                reported: Some(272_000),
+                                ..Default::default()
+                            },
                             ..Default::default()
                         },
                     ],
@@ -4140,6 +4249,14 @@ impl AppState {
                 tab.native_goal_ring = ring;
             }
             let Some(session) = live.meter.session() else { continue };
+            // Keep the verdict in this tab, but do not offer a finished goal on reopen.
+            // Never clear a newer goal saved by another window.
+            if let Some(goal) = live.meter.goal.lock().unwrap().as_ref()
+                && goal.note() == "Met"
+                && self.marks.goal(session.id()) == Some(goal.text.as_str())
+            {
+                save |= self.marks.clear_goal(session.id());
+            }
             let revision = session.mask_revision();
             if live.goal_revision == Some(revision) {
                 continue;
@@ -4250,10 +4367,10 @@ impl AppState {
             check_endpoint_address(&endpoint)?;
             agent_config_at(&endpoint, String::new(), &native.model, native.effort.as_deref())
         } else {
-            config_for(&self.source, &endpoint, &native.model, native.effort.as_deref())?
+            window_config(&self.source, &endpoint, &native.model, native.effort.as_deref())?
         };
         config.context_window = self.effective_window_for(&endpoint, &native.model);
-        config.subagent_windows = subagent_windows(&self.config.native_agent, &endpoint, None, &native.model);
+        config.subagent_windows = subagent_windows(&self.config.native_agent, &endpoint, &native.model);
         config.cwd = folder.to_path_buf();
         #[cfg(test)]
         {
@@ -4667,7 +4784,7 @@ impl AppState {
                 Ok(e) => e,
                 Err(why) => return self.error("Could not change folder", why),
             };
-            if let Err(why) = config_for(&self.source, &endpoint, &native.model, native.effort.as_deref()) {
+            if let Err(why) = window_config(&self.source, &endpoint, &native.model, native.effort.as_deref()) {
                 return self.error("Could not change folder", why);
             }
         }
@@ -5456,7 +5573,7 @@ impl AppState {
         }
         // Drop entries for destination tabs that were closed before accepting a prompt.
         let open_ids: std::collections::HashSet<&str> =
-            self.tabs.list.iter().filter_map(|t| t.native.as_ref().map(|n| n.session.as_str())).collect();
+            self.tabs.list.iter().filter_map(|t| t.native_session_id()).collect();
         let closed: Vec<String> = self
             .compact
             .pending_native_handovers
@@ -5537,12 +5654,12 @@ impl AppState {
             }
             let Some(tab) = self.tabs.get(*id) else { continue };
             let Some(native) = &tab.native else { continue };
-            let window =
-                effective_context_window(&self.config.native_agent, endpoint, live.endpoint.as_ref(), &native.model);
+            let window = endpoint
+                .and_then(|e| effective_window_from(&self.config.native_agent, e, &native.model))
+                .or_else(|| live.meter.session()?.effective_window());
             // A busy tab too: the subagents it starts from now on run with what Settings says now.
             if let (Some(endpoint), Some(session)) = (endpoint, live.meter.session()) {
-                let others =
-                    subagent_windows(&self.config.native_agent, endpoint, live.endpoint.as_ref(), &native.model);
+                let others = subagent_windows(&self.config.native_agent, endpoint, &native.model);
                 session.set_subagent_windows(window, others);
             }
             if live.writing()
@@ -5705,8 +5822,27 @@ impl AppState {
             if self.config.native_agent.prune_learned_windows() && !self.config_damaged {
                 self.save_config();
             }
+            for endpoint in &self.config.native_agent.endpoints {
+                let Some(old) = before.iter().find(|old| old.fits(endpoint)) else { continue };
+                self.sync_changed_native_windows(old, endpoint);
+            }
             self.sync_open_native_models();
             self.check_native_points(Instant::now());
+        }
+    }
+
+    // An edit to the base can affect an open effort variant even if it
+    // no longer appears in the endpoint's model picker.
+    pub(crate) fn sync_changed_native_windows(&self, old: &Endpoint, endpoint: &Endpoint) {
+        for id in self.native_lives.keys() {
+            let Some(native) = self.tabs.get(*id).and_then(|t| t.native.as_ref()) else { continue };
+            if native.endpoint != endpoint.name {
+                continue;
+            }
+            let size = self.effective_window_for(endpoint, &native.model);
+            if size != self.effective_window_for(old, &native.model) {
+                self.sync_native_model_window(endpoint, &native.model, size);
+            }
         }
     }
 
@@ -5772,6 +5908,9 @@ impl AppState {
     /// endpoint destination and model, bumping its window version so stale refusal events cannot
     /// overwrite this explicit user/Settings update.
     pub(crate) fn sync_native_model_window(&self, endpoint: &Endpoint, model: &str, window: Option<u64>) {
+        if window.is_none() {
+            return;
+        }
         let target_id = endpoint.window_identity();
         for (id, live) in &self.native_lives {
             let Some(native) = self.tabs.get(*id).and_then(|t| t.native.as_ref()) else { continue };
@@ -5804,7 +5943,7 @@ impl AppState {
 
     /// Remembers any lower effective context window learned from a provider context-too-long
     /// refusal for that endpoint's stable identity and model, keeping provider-discovered
-    /// `Model.context_window` intact and ignoring stale events from before a newer user edit.
+    /// `Model.window.reported` intact and ignoring stale events from before a newer user edit.
     fn record_lowered_windows(&mut self) {
         let mut lowered = Vec::new();
         for (id, live) in &self.native_lives {
@@ -5835,7 +5974,7 @@ impl AppState {
                 continue;
             };
             // Never overwrite an explicit manual window set by the user.
-            if current.models.iter().any(|m| m.id == model_id && m.manual_window) {
+            if current.models.iter().any(|m| m.id == model_id && m.window.typed.is_some()) {
                 continue;
             }
             if self.config.native_agent.set_learned_window(&current, &model_id, window) {
@@ -5956,39 +6095,16 @@ fn effective_window_from(
     endpoint: &Endpoint,
     model: &str,
 ) -> Option<u64> {
-    let entry = |id: &str| endpoint.models.iter().find(|m| m.id == id);
-    if let Some(typed) = entry(model).filter(|m| m.manual_window) {
-        return typed.context_window;
-    }
-    let configured = endpoint.window_of(model);
-    let learned = cfg.learned_window(endpoint, model);
-    match (configured, learned) {
-        (Some(c), Some(l)) => Some(c.min(l)),
-        (Some(c), None) => Some(c),
-        (None, Some(l)) => Some(l),
-        (None, None) => None,
-    }
+    claude_switch_agent::providers::model_window(Some(cfg), endpoint, model)
 }
 
-/// The windows of `endpoint`'s models other than `model`, for the subagents that run on them. A
-/// model the list leaves out for a while keeps the window the tab `opened` with, as the tab's own
-/// model does.
+/// Unlisted models stay out of the picker. A resumed child still needs its last window.
 fn subagent_windows(
     cfg: &claude_switch_core::config::NativeAgent,
     endpoint: &Endpoint,
-    opened: Option<&Endpoint>,
     model: &str,
 ) -> std::collections::HashMap<String, u64> {
-    let listed = |id: &str| endpoint.models.iter().any(|m| m.id == id);
-    let now = endpoint.models.iter().map(|m| (endpoint, &m.id));
-    let gone = opened.into_iter().flat_map(|e| e.models.iter().map(move |m| (e, &m.id))).filter(|(_, id)| !listed(id));
-    now.chain(gone)
-        .filter(|(_, id)| *id != model)
-        .filter_map(|(from, id)| {
-            let from = if endpoint.window_of(id).is_some() { endpoint } else { from };
-            Some((id.clone(), effective_window_from(cfg, from, id)?))
-        })
-        .collect()
+    claude_switch_agent::providers::other_model_windows(Some(cfg), endpoint, model)
 }
 
 fn auto_menu(
@@ -6043,18 +6159,16 @@ fn auto_menu(
     items
 }
 
-/// Effective context window for `model`: when `model` is still listed on `endpoint`, uses its
-/// live value (including `None` when cleared on purpose); falls back to `live_endpoint`'s window
-/// only when `model` itself disappeared from `endpoint`. A limit learned from a refusal caps both
-/// ([`effective_window_from`]).
+/// An opening job can finish after a refresh. Keep its window if the list lost the size.
 fn effective_context_window(
     cfg: &claude_switch_core::config::NativeAgent,
     endpoint: Option<&Endpoint>,
     live_endpoint: Option<&Endpoint>,
     model: &str,
 ) -> Option<u64> {
-    let listed = endpoint.filter(|e| e.models.iter().any(|m| m.id == model));
-    listed.or(live_endpoint).and_then(|e| effective_window_from(cfg, e, model))
+    endpoint
+        .and_then(|e| effective_window_from(cfg, e, model))
+        .or_else(|| live_endpoint.and_then(|e| effective_window_from(cfg, e, model)))
 }
 
 /// The tokens at `point` in a window of `window` tokens; `None` when the point needs the window

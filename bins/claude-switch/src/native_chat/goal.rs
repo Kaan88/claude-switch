@@ -43,15 +43,22 @@ fn verdict(text: &str) -> Option<Verdict> {
         reason: String,
         changed: bool,
     }
+    let text = text.trim();
+    let text = text
+        .strip_prefix("```json")
+        .or_else(|| text.strip_prefix("```"))
+        .and_then(|body| body.strip_suffix("```"))
+        .unwrap_or(text);
     let Answer { verdict, reason, changed } = serde_json::from_str(text).ok()?;
     let why = reason.trim();
-    if why.is_empty() || why.chars().count() > 300 {
+    if why.is_empty() {
         return None;
     }
+    let why: String = why.chars().take(300).collect();
     match verdict.as_str() {
         "met" => Some(Verdict::Met),
-        "not_met" => Some(Verdict::Missing(why.into(), changed)),
-        "blocked" => Some(Verdict::Blocked(why.into())),
+        "not_met" => Some(Verdict::Missing(why, changed)),
+        "blocked" => Some(Verdict::Blocked(why)),
         _ => None,
     }
 }
@@ -92,7 +99,7 @@ enum Waiting {
     Work { reason: Option<String>, ids: BTreeSet<String>, answer: Answered, until: Option<Instant> },
     /// Quiet because the model ended its reply with `GOAL STATUS: WAITING - <reason>` while nothing
     /// ran at all, so it waits for the user; wakes when a new turn finishes.
-    Signal { reason: String, answer: Answered },
+    Signal { reason: String, answer: Answered, until: Option<Instant> },
 }
 
 /// Which answer of the model this is. A summary, a notice about background work and a move to
@@ -106,6 +113,7 @@ struct Answered {
 pub(crate) struct Goal {
     /// Tells this goal from the one set before or after it with the same words.
     serial: u64,
+    pending: Option<claude_switch_agent::session::PendingGoal>,
     pub text: String,
     pub active: bool,
     round: u8,
@@ -117,7 +125,7 @@ pub(crate) struct Goal {
     needs_budget: bool,
     next: Option<String>,
     reviewer: Option<Config>,
-    review: Option<(Answered, Job<Option<Verdict>>)>,
+    review: Option<(Answered, Job<Result<Verdict, String>>)>,
     /// The answer whose review was already started or completed (prevents duplicate review calls).
     reviewed: Option<Answered>,
     /// Background work from before this goal. It holds only an answer that says it waits, when
@@ -177,6 +185,7 @@ impl Goal {
     pub fn restored(text: &str) -> Self {
         static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
+            pending: None,
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             text: text.into(),
             active: false,
@@ -216,6 +225,9 @@ impl Goal {
     /// Records the shells and subagents that already run when this goal starts, so that unrelated
     /// work does not hold it.
     pub fn with_baseline(mut self, session: &Session) -> Self {
+        if self.unstarted().is_some() {
+            self.pending = Some(session.hold_for_goal());
+        }
         self.baseline_ids = running_work(session);
         self
     }
@@ -235,13 +247,15 @@ impl Goal {
         }
     }
 
-    #[cfg(test)]
     pub fn note(&self) -> &str {
         &self.note
     }
 
     /// The same conversation goes on in another session, whose versions start again.
-    pub fn switched(&mut self, reviewer: Option<Config>) {
+    pub fn switched(&mut self, session: Option<&Session>, reviewer: Option<Config>) {
+        if self.unstarted().is_some() {
+            self.pending = session.map(Session::hold_for_goal);
+        }
         self.seen = None;
         if !self.active {
             return;
@@ -262,6 +276,7 @@ impl Goal {
     }
 
     pub fn pause(&mut self, note: &str) {
+        self.pending = None;
         self.active = false;
         self.needs_budget = false;
         self.note = note.to_owned();
@@ -302,7 +317,7 @@ impl Goal {
     /// When the hold on running work ends, so that the window wakes then.
     pub fn hold_until(&self) -> Option<Instant> {
         match &self.waiting {
-            Some(Waiting::Work { until, .. }) if self.active => *until,
+            Some(Waiting::Work { until, .. } | Waiting::Signal { until, .. }) if self.active => *until,
             _ => None,
         }
     }
@@ -310,7 +325,9 @@ impl Goal {
     /// Ends the hold whose time is over; the next [`Goal::advance`] reviews. True when it did.
     pub fn end_hold(&mut self, now: Instant) -> bool {
         match &mut self.waiting {
-            Some(Waiting::Work { until, .. }) => until.take_if(|at| *at <= now).is_some(),
+            Some(Waiting::Work { until, .. } | Waiting::Signal { until, .. }) => {
+                until.take_if(|at| *at <= now).is_some()
+            }
             _ => false,
         }
     }
@@ -394,8 +411,8 @@ impl Goal {
         self.review = Job::start(
             move || wake(),
             move |_, _| {
-                let text = permit.complete(&config, REVIEW, &prompt).ok()?;
-                verdict(&text)
+                let text = permit.complete(&config, REVIEW, &prompt)?;
+                verdict(&text).ok_or_else(|| "invalid reply".into())
             },
         )
         .ok()
@@ -434,9 +451,9 @@ impl Goal {
                 self.waiting = None;
                 self.due = true;
             }
-            Some(Waiting::Signal { answer, .. }) => {
+            Some(Waiting::Signal { answer, until, .. }) => {
                 if *answer == answered {
-                    if !bg.unwoken_news {
+                    if !bg.unwoken_news && until.is_some() {
                         return false;
                     }
                     // Work ended since then, and no turn will come to say so.
@@ -488,7 +505,8 @@ impl Goal {
                     self.at_limit(session);
                     return false;
                 } else {
-                    self.waiting = Some(Waiting::Signal { reason, answer: answered });
+                    self.waiting =
+                        Some(Waiting::Signal { reason, answer: answered, until: Some(Instant::now() + HOLD) });
                     self.due = false;
                     return false;
                 }
@@ -502,10 +520,10 @@ impl Goal {
             }
             let Some(answer) = job.finished() else { return false };
             self.review = None;
-            match answer.flatten() {
-                Some(Verdict::Met) => self.pause("Met"),
-                Some(Verdict::Blocked(why)) => self.pause(&format!("Blocked · {why}")),
-                Some(Verdict::Missing(why, changed)) => {
+            match answer {
+                Some(Ok(Verdict::Met)) => self.pause("Met"),
+                Some(Ok(Verdict::Blocked(why))) => self.pause(&format!("Blocked · {why}")),
+                Some(Ok(Verdict::Missing(why, changed))) => {
                     self.unchanged = if changed && !self.repeated { 0 } else { self.unchanged + 1 };
                     if self.unchanged >= 2 {
                         self.pause("No progress in two rounds")
@@ -518,6 +536,10 @@ impl Goal {
                         ));
                     }
                 }
+                Some(Err(why)) => self.pause(&format!(
+                    "Review failed · {}",
+                    session.mask_text(&why).chars().take(300).collect::<String>()
+                )),
                 None => self.pause("Review failed"),
             }
         }
@@ -537,6 +559,7 @@ impl Goal {
         if let Some(next) = &self.next
             && session.send_if_idle(next.as_str())
         {
+            self.pending = None;
             self.round += 1;
             self.next = None;
             return true;
@@ -593,6 +616,33 @@ mod tests {
         ] {
             assert!(verdict(v).is_none());
         }
+    }
+
+    #[test]
+    fn a_review_can_have_one_fence_and_a_long_reason() {
+        let json = json!({"verdict":"blocked","reason":"é".repeat(320),"changed":false});
+        let Some(Verdict::Blocked(reason)) = verdict(&format!("```json\n{json}\n```")) else { panic!() };
+        assert_eq!(reason.chars().count(), 300);
+    }
+
+    #[test]
+    fn waiting_without_running_work_has_a_deadline() {
+        let model = claude_switch_agent::fake::FakeModel::start(vec![
+            say("GOAL STATUS: WAITING - the server"),
+            say("bad reply"),
+        ]);
+        let config = config_for(&model);
+        let session = Session::open("wait-empty", config.clone(), Default::default(), quiet()).unwrap();
+        let mut goal = Goal::start("Ship it", 3, config);
+        assert!(goal.advance(&session, quiet(), &BackgroundWork::default()));
+        turn_ends(&mut goal, &session);
+        goal.advance(&session, quiet(), &BackgroundWork::default());
+        assert!(goal.end_hold(goal.hold_until().unwrap()));
+        until("review", || {
+            goal.advance(&session, quiet(), &BackgroundWork::default());
+            !goal.active
+        });
+        assert!(goal.note.contains("invalid"), "{}", goal.note);
     }
 
     #[test]

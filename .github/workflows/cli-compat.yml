@@ -788,7 +788,7 @@ jobs:
           enableCrossOsArchive: true
 
   # Claude Switch installs at its start only versions this check passed whole (docs/DESIGN.md,
-  # "Claude Code updates at the start"). It reads `claude-code-ok.txt` beside `hub.txt` at its
+  # "Claude Code updates at the start"). It reads `claude-code-ok.txt` beside `claude-switch-update.txt` at its
   # configured base address, by default
   # https://github.com/<owner>/claude-switch/releases/latest/download/ : so the file is an asset
   # of the newest release, readable without credentials, and the release workflow carries it on

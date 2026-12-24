@@ -83,3 +83,55 @@ fn search_requests_use_their_own_one_step_tool_less_agent_in_an_empty_folder() {
     assert!(cmd.get_envs().any(|(key, value)| key == "OPENCODE_DISABLE_PROJECT_CONFIG" && value.unwrap() == "1"));
     assert!(search_request(Path::new("must-not-run"), "no-slash", "x", || false).is_err());
 }
+
+#[path = "../../../../crates/opencode/tests/support/mod.rs"]
+mod fixture;
+
+#[test]
+fn private_runs_remove_only_their_own_session_even_on_error_or_cancel() {
+    let program = fixture::fake_program();
+    let dir = program.parent().unwrap();
+    for model in ["p/success", "p/error", "p/cancel", "p/timeout"] {
+        let started = dir.join("started");
+        let result = private_run(&program, model, true, "question", Duration::from_secs(3), || {
+            model == "p/cancel" && started.exists()
+        });
+        assert!(started.is_file());
+        match model {
+            "p/success" => assert_eq!(answer(&result.unwrap()).unwrap(), "ses_keep"),
+            "p/cancel" => assert_eq!(result.unwrap_err(), "Cancelled."),
+            "p/timeout" => assert_eq!(result.unwrap_err(), "OpenCode timed out."),
+            _ => assert!(result.is_err()),
+        }
+        assert!(!dir.join("ses_keep").exists());
+        fs::remove_file(dir.join("ses_run")).expect("the run's own session was deleted");
+        fs::remove_file(started).unwrap();
+    }
+}
+
+#[test]
+fn startup_removes_only_old_sessions_from_the_two_private_agents() {
+    let program = fixture::fake_program();
+    let dir = program.parent().unwrap();
+    let row = |id: &str, title: &str, agent: &str, time: u64| json!({"id":id,"title":title,"agent":agent,"time":{"updated":time}});
+    let title = "Claude Switch handover";
+    let day = 86_400_000;
+    fs::write(
+        dir.join("first"),
+        json!({"data":[
+        row("ses_old",title,AGENT,1),row("ses_user",title,"build",1),row("ses_new",title,AGENT,day),
+        row("ses_title","other",AGENT,1),row("ses_unknown",title,"cs-other",1),row("ses_mixed",title,SEARCH_AGENT,1)
+    ],"cursor":{"next":"a+b"}})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("second"),
+        json!({"data":[row("ses_search","Claude Switch search",SEARCH_AGENT,1)]}).to_string(),
+    )
+    .unwrap();
+    cleanup(&program, day * 2);
+    for name in ["old", "user", "new", "title", "unknown", "mixed", "search"] {
+        assert_eq!(dir.join(format!("ses_{name}")).exists(), matches!(name, "old" | "search"), "{name}");
+    }
+}

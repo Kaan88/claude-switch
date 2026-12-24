@@ -172,6 +172,7 @@ impl Picture {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolState {
     Running,
+    Exit(i32),
     Ok,
     Failed,
 }

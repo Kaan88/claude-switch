@@ -129,26 +129,7 @@ pub fn make_metered(
 ) -> Result<String, String> {
     let provider = compact::provider(model).ok_or("Choose a valid OpenCode provider/model.")?;
     make_consented(roots, provider, data, focus, compact::PART_CHARS, |request| {
-        let scratch = Scratch::new()?;
-        let events = opencode_cli::run_prompt(
-            command(program, &scratch.0, true),
-            model,
-            &[
-                "--standalone",
-                "--archived",
-                "--agent",
-                AGENT,
-                "--title",
-                "Claude Switch handover",
-                "--format",
-                "json",
-                "--log-level",
-                "none",
-            ],
-            request,
-            TIMEOUT,
-            &cancelled,
-        );
+        let events = private_run(program, model, false, request, TIMEOUT, &cancelled);
         report(WriterUsage::opencode(events.as_deref().unwrap_or_default()));
         answer_text(&events?)
     })
@@ -163,27 +144,92 @@ pub fn search_request(
     cancelled: impl Fn() -> bool,
 ) -> Result<String, String> {
     compact::provider(model).ok_or("Choose a valid OpenCode provider/model.")?;
+    answer(&private_run(program, model, true, request, TIMEOUT, cancelled)?)
+}
+
+const HANDOVER_TITLE: &str = "Claude Switch handover";
+const SEARCH_TITLE: &str = "Claude Switch search";
+
+fn private_run(
+    program: &Path,
+    model: &str,
+    search: bool,
+    request: &str,
+    timeout: Duration,
+    cancelled: impl Fn() -> bool,
+) -> Result<String, String> {
     let scratch = Scratch::new()?;
-    let events = opencode_cli::run_prompt(
-        command_with(program, &scratch.0, Some(agent_config(SEARCH_AGENT, SEARCHER))),
+    let (agent, title, system) =
+        if search { (SEARCH_AGENT, SEARCH_TITLE, SEARCHER) } else { (AGENT, HANDOVER_TITLE, SUMMARIZER) };
+    opencode_cli::observe_prompt(
+        command_with(program, &scratch.0, Some(agent_config(agent, system))),
         model,
-        &[
-            "--standalone",
-            "--archived",
-            "--agent",
-            SEARCH_AGENT,
-            "--title",
-            "Claude Switch search",
-            "--format",
-            "json",
-            "--log-level",
-            "none",
-        ],
+        &["--standalone", "--archived", "--agent", agent, "--title", title, "--format", "json", "--log-level", "none"],
         request,
-        TIMEOUT,
-        &cancelled,
-    )?;
-    answer(&events)
+        timeout,
+        cancelled,
+        |events| {
+            // Only the envelope is trusted. Part text can contain any session ID.
+            for line in events.split(|b| *b == b'\n') {
+                if let Ok(event) = serde_json::from_slice::<serde_json::Value>(line)
+                    && let Some(id) = session_id(&event["sessionID"])
+                {
+                    delete(program, &scratch.0, id);
+                    break;
+                }
+            }
+        },
+    )
+}
+
+fn session_id(value: &serde_json::Value) -> Option<&str> {
+    let id = value.as_str()?;
+    let suffix = id.strip_prefix("ses_")?;
+    (!suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')).then_some(id)
+}
+
+fn delete(program: &Path, cwd: &Path, id: &str) {
+    // A failed deletion must not discard the answer. Startup will try again.
+    let _ = opencode_cli::run(command(program, cwd, true), &["session", "delete", id], Duration::from_secs(10));
+}
+
+pub fn cleanup_on_start() {
+    let _ = std::thread::Builder::new().name("opencode-cleanup".into()).spawn(|| {
+        if let Ok(program) = opencode()
+            && let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        {
+            cleanup(&program, now.as_millis() as u64);
+        }
+    });
+}
+
+fn cleanup(program: &Path, now: u64) {
+    let Ok(scratch) = Scratch::new() else { return };
+    let cutoff = now.saturating_sub(86_400_000);
+    // session list omits archived runs and does not identify the agent.
+    let mut query = String::from("/api/session?archived=true&search=Claude%20Switch&limit=100");
+    let mut seen = std::collections::HashSet::new();
+    while let Ok(body) =
+        opencode_cli::run(command(program, &scratch.0, true), &["api", "GET", &query], Duration::from_secs(20))
+    {
+        let Ok(page) = serde_json::from_str::<serde_json::Value>(&body) else { break };
+        let Some(rows) = page["data"].as_array() else { break };
+        for row in rows {
+            if matches!(
+                (row["title"].as_str(), row["agent"].as_str()),
+                (Some(HANDOVER_TITLE), Some(AGENT)) | (Some(SEARCH_TITLE), Some(SEARCH_AGENT))
+            ) && row["time"]["updated"].as_u64().is_some_and(|t| t > 0 && t < cutoff)
+                && let Some(id) = session_id(&row["id"])
+            {
+                delete(program, &scratch.0, id);
+            }
+        }
+        let Some(cursor) = page["cursor"]["next"].as_str() else { break };
+        if cursor.is_empty() || !seen.insert(cursor.to_owned()) {
+            break;
+        }
+        query = format!("/api/session?cursor={}", crate::opencode_chat::link::http::percent_encode(cursor));
+    }
 }
 
 /// The handover written by Claude Code (Haiku) on `account`, the account that owns the session:
