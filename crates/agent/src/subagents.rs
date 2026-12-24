@@ -781,7 +781,18 @@ impl Subagents {
             }
         }
         // A resume reuses the original session, including the choice inherited at launch.
-        let effort = previous.as_ref().map_or_else(|| effort.or(self.config.effort), |c| c.effort);
+        let effort = if let Some(child) = &previous {
+            child.effort
+        } else if let Some(level) = effort.or(self.config.effort) {
+            Some(level)
+        } else if model == self.config.model {
+            self.config.effective_effort()
+        } else {
+            // A level in the selected model id belongs to that model, not the parent.
+            let mut selected = self.config.clone();
+            selected.model.clone_from(&model);
+            selected.effective_effort()
+        };
         let child = Arc::new(Child {
             position,
             id: previous

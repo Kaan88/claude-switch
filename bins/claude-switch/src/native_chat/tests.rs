@@ -4680,3 +4680,32 @@ fn saved_requests_mark_dispatch_even_when_no_tokens_are_reported() {
         .next_back();
     assert!(dispatch.is_some_and(|d| (start..=claude_switch_core::usage::now_ms()).contains(&d)));
 }
+
+#[test]
+fn task_effort_in_a_model_name_also_reaches_the_card() {
+    let dir = crate::testing::Scratch::created("native-named-effort");
+    let task = Call("child", "Task", json!({"description":"Check","prompt":"Check it","model":"o3-low"}));
+    let model = FakeModel::start(vec![
+        fake::openai_turn(&[], &[task], None),
+        fake::openai_turn(&["Checked."], &[], None),
+        fake::openai_turn(&["Done."], &[], None),
+    ]);
+    let mut config = Config::new(Format::OpenAi, format!("{}/v1", model.url), Secret::new("k"), "gpt-5");
+    config.cwd = dir.to_path_buf();
+    config.claude_home = None;
+    config.system_prompt = "Test.".into();
+    config.subagent_models.push("o3-low".into());
+    let session = Session::open_file("saved", config, &dir.join("saved.jsonl"), Arc::new(|| {})).unwrap();
+    session.history_file().unwrap().set_title("Saved").unwrap();
+    session.send("Ask a child");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while session.is_running() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(model.model_requests()[1].json()["reasoning_effort"], "low");
+    assert_eq!(session.children()[0].effort.map(|e| e.wire()), Some("low"));
+    drop(session);
+    let reopened = saved_pane(&model, &dir);
+    assert_eq!(reopened.status.panels.children[0].model.as_ref().unwrap().effort(), "low");
+}
