@@ -253,23 +253,20 @@ impl Job {
         }
         let ms = |key: &str| v.get(key).and_then(Value::as_u64).filter(|&t| t > 0);
         let pid = |key: &str| v.get(key).and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok()).filter(|&p| p > 0);
-        let text = |key: &str| str_field(&v, key).map(|s| plain(s, 200)).filter(|s| !s.is_empty());
-        let tag = |key: &str| {
-            str_field(&v, key)
-                .filter(|s| s.chars().count() <= 200 && !s.is_empty() && protected(s, 200) == *s)
-                .map(str::to_owned)
-        };
+        let text = |key: &str| str_field(&v, key).map(|s| protected(s, 200)).filter(|s| !s.is_empty());
+        // Display names can be clipped. A changed session id could join unrelated jobs.
+        let session = text("session").filter(|s| str_field(&v, "session") == Some(s.as_str()));
         let state = State::parse(str_field(&v, "status").unwrap_or(""));
         Some(Self {
             id: id.to_owned(),
             review: reviews::in_reply(str_field(&v, "reply"), &state),
             label: text("label"),
-            worker: tag("worker"),
-            model: tag("model"),
-            effort: tag("effort"),
+            worker: text("worker"),
+            model: text("model"),
+            effort: text("effort"),
             effort_default: v.get("effortDefault").and_then(Value::as_bool).unwrap_or(false),
             directory: str_field(&v, "directory").map(|s| PathBuf::from(plain(s, MAX_PATH))).unwrap_or_default(),
-            session: tag("session"),
+            session,
             dir: dir.to_path_buf(),
             state,
             owner_gone: false,
