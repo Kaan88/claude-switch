@@ -67,6 +67,7 @@ fn main() {
         lock.lock().unwrap();
         lock
     });
+    let mut watched = None;
     let mut started = 0;
     let mut failed = false;
     let stdin = std::io::stdin();
@@ -76,6 +77,7 @@ fn main() {
         let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
         if let Some(dir) = &jobs
             && msg["method"] == "notifications/cancelled"
+            && watched.as_ref() == Some(&msg["params"]["requestId"])
         {
             std::fs::write(dir.join("cancelled"), msg["params"]["requestId"].to_string()).unwrap();
         }
@@ -107,7 +109,10 @@ fn main() {
                     continue;
                 }
                 "slow" => {
-                    std::fs::write(dir.join("waiting"), id.to_string()).unwrap();
+                    if args["file"] == "watch-cancel" {
+                        watched = Some(id.clone());
+                        std::fs::write(dir.join("waiting"), id.to_string()).unwrap();
+                    }
                     when_there(id.clone(), dir.join(args["file"].as_str().unwrap()), |_| "slow answer".into());
                     continue;
                 }
