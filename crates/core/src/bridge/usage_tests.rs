@@ -200,3 +200,80 @@ fn a_very_large_stream_is_read_in_steps_and_skips_a_huge_line() {
     assert_eq!((meter.usage().own.total(), meter.usage().requests), (330, 2));
     assert_eq!(meter.offset(), text.len() as u64);
 }
+
+#[test]
+fn replaying_a_turn_does_not_rewind_the_balance_or_bill_it_again() {
+    let first = codex("a", [100, 0, 10, 0], [100, 0, 10, 0]);
+    let second = codex("b", [300, 0, 30, 0], [200, 0, 20, 0]);
+    let usage = usage_of(
+        "usage-replay",
+        &lines(&[
+            started("a"),
+            first.clone(),
+            started("b"),
+            second.clone(),
+            started("a"),
+            first,
+            second,
+            codex("b", [400, 0, 40, 0], [100, 0, 10, 0]),
+        ]),
+    );
+    assert_eq!((usage.requests, usage.own.total()), (3, 440));
+    assert_eq!(usage.session.unwrap().total(), 440);
+}
+
+#[test]
+fn a_late_replay_of_the_old_turn_cannot_charge_another_turn_for_it() {
+    let old = codex("old", [100, 0, 10, 0], [100, 0, 10, 0]);
+    let usage = usage_of(
+        "usage-late-replay",
+        &lines(&[
+            old.clone(),
+            started("a"),
+            codex("a", [300, 0, 30, 0], [200, 0, 20, 0]),
+            old,
+            codex("a", [400, 0, 40, 0], [100, 0, 10, 0]),
+        ]),
+    );
+    assert_eq!((usage.requests, usage.own.total()), (2, 330));
+}
+
+#[test]
+fn a_cut_final_record_marks_the_count_incomplete() {
+    let mut text = lines(&[started("a"), codex("a", [100, 0, 10, 0], [100, 0, 10, 0])]);
+    let last = codex("a", [400, 0, 40, 0], [300, 0, 30, 0]).to_string();
+    text.push_str(&last[..last.len() / 2]);
+    let usage = usage_of("usage-cut", &text);
+    assert_eq!((usage.own.total(), usage.unsure), (110, true));
+}
+
+#[test]
+fn a_missing_usage_total_falls_back_to_the_last_report_only_once() {
+    let mut missing = codex("a", [400, 0, 40, 0], [300, 0, 30, 0]);
+    missing["params"]["tokenUsage"]["total"] = Value::Null;
+    let usage = usage_of(
+        "usage-gap",
+        &lines(&[
+            started("a"),
+            codex("a", [100, 0, 10, 0], [100, 0, 10, 0]),
+            missing.clone(),
+            missing,
+            codex("a", [600, 0, 60, 0], [200, 0, 20, 0]),
+        ]),
+    );
+    assert_eq!((usage.own.total(), usage.requests, usage.unsure), (660, 3, true));
+}
+
+#[test]
+fn an_impossible_breakdown_is_never_shown_as_precise() {
+    let usage = usage_of(
+        "usage-invalid",
+        &lines(&[
+            started("a"),
+            codex("a", [100, 0, 10, 0], [100, 0, 10, 0]),
+            codex("a", [400, 0, 40, 90], [300, 0, 30, 90]),
+        ]),
+    );
+    assert!(usage.unsure);
+    assert!(usage.own.reasoning <= usage.own.output);
+}

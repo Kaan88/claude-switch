@@ -297,4 +297,13 @@ mod tests {
         assert_eq!(pick(Task::Review, Hold, Hold), ("glm-read", None, Unknown), "no level OpenCode may not have");
         assert_eq!(suggest(Task::Build, &[], |_| Free), None);
     }
+
+    #[test]
+    fn an_old_or_future_reading_cannot_promise_room() {
+        let mut r = reading(&[("seven_day", 10.0, 20000)]);
+        r.read_at = NOW - 2 * 3_600_000;
+        assert_eq!(room(Some(&r), None, NOW).0, Room::Unknown);
+        r.read_at = NOW + 1_000;
+        assert_eq!(room(Some(&r), None, NOW).0, Room::Unknown);
+    }
 }

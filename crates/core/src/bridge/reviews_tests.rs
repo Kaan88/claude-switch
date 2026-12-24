@@ -199,3 +199,24 @@ fn a_change_is_kept_or_dropped_whole() {
     assert_eq!(ids(2, 1 << 20), ["job_4"], "never half a change");
     assert_eq!(ids(10, 1), ["job_4"], "the newest always stays");
 }
+
+#[test]
+fn a_mismatched_end_or_an_unread_verdict_cannot_close_a_finding() {
+    let first = list("REVIEW", A, &["new | open | Lost draft | a"]);
+    let closed = list("CHECK", B, &["F1 | fixed | ok"]);
+    for reply in
+        [closed.replace("END CHECK", "END REVIEW"), list("CHECK", B, &["F1 | fixed | ok", "F1 | opne | still fails"])]
+    {
+        let found = change("reviews-incomplete", &[first.clone(), reply]);
+        assert_eq!(found.open(), 1);
+    }
+}
+
+#[test]
+fn findings_and_evidence_do_not_save_credential_text() {
+    let finding =
+        list("REVIEW", A, &["new | open | see sk-test-secret-from-review | Authorization: Bearer private-value"]);
+    let review = Review::parse(&finding, true).unwrap();
+    let saved = serde_json::to_string(&review).unwrap();
+    assert!(!saved.contains("secret-from-review") && !saved.contains("private-value"));
+}

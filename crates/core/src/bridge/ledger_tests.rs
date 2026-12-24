@@ -197,3 +197,70 @@ fn only_the_end_of_a_large_session_is_worth_a_second_thought() {
     job(&state, "job_a_4", "done", "s4", &dir.0, 500);
     assert_eq!(large("job_a_4"), None, "no counts, no hint");
 }
+
+#[test]
+fn replacing_a_log_with_an_equal_length_log_invalidates_the_saved_count() {
+    let dir = TempDir::new("ledger-rotate");
+    let state = dir.0.join("state");
+    let file = dir.0.join("worker-usage.json");
+    job(&state, "job_a_1", "done", "s1", &dir.0, 200);
+    let log = state.join("job_a_1.jsonl");
+    put(&log, &stream("t", 0, &[100]));
+    let count = || {
+        Book::new(Some(file.clone()))
+            .refresh(&read(&state), &key(&state, "job_a_1"), FOREVER)
+            .0
+            .unwrap()
+            .own
+            .tokens
+            .total()
+    };
+    assert_eq!(count(), 100);
+    std::fs::rename(&log, state.join("previous")).unwrap();
+    put(&log, &stream("t", 0, &[200]));
+    assert_eq!(count(), 200);
+}
+
+#[test]
+fn a_reset_session_counter_cannot_erase_an_earlier_balance() {
+    let dir = TempDir::new("ledger-reset");
+    let state = dir.0.join("state");
+    job(&state, "job_a_1", "done", "s1", &dir.0, 200);
+    job(&state, "job_a_2", "done", "s1", &dir.0, 300);
+    put(&state.join("job_a_1.jsonl"), &stream("t1", 10_000, &[100]));
+    put(&state.join("job_a_2.jsonl"), &stream("t2", 1_000, &[200]));
+    let facts = Book::new(None).refresh(&read(&state), &key(&state, "job_a_2"), FOREVER).0.unwrap();
+    let session = facts.session.unwrap();
+    assert!(session.unsure > 0);
+    assert_eq!((session.counter, session.tokens.total()), (false, 300));
+}
+
+#[test]
+fn a_stopped_or_uncertain_job_is_no_basis_for_a_fresh_session_hint() {
+    let dir = TempDir::new("ledger-stopped");
+    let state = dir.0.join("state");
+    job(&state, "job_a_1", "cancelled", "s1", &dir.0, 200);
+    put(&state.join("job_a_1.jsonl"), &stream("t", 0, &[LARGE]));
+    let facts = Book::new(None).refresh(&read(&state), &key(&state, "job_a_1"), FOREVER).0.unwrap();
+    assert_eq!(facts.large, None);
+}
+
+#[test]
+fn two_live_jobs_do_not_keep_the_reader_busy_forever() {
+    let dir = TempDir::new("ledger-fair");
+    let state = dir.0.join("state");
+    for id in ["job_a_1", "job_a_2", "job_a_3"] {
+        job(&state, id, "running", "s1", &dir.0, 200);
+        put(&state.join(format!("{id}.jsonl")), &stream(id, 0, &[100]));
+    }
+    let mut book = Book::new(None);
+    let jobs = read(&state);
+    for _ in 0..10 {
+        let (facts, more) = book.refresh(&jobs, &key(&state, "job_a_1"), Duration::ZERO);
+        if !more {
+            assert_eq!(facts.unwrap().session.unwrap().tokens.total(), 300);
+            return;
+        }
+    }
+    panic!("one live job starved the next");
+}
