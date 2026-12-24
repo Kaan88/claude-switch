@@ -1279,10 +1279,8 @@ fn palette_and_new_session_keys_and_menu_follow_keyboard_focus() {
     let check = |st: &mut AppState, chat: bool| {
         st.main_menu(Rect::default());
         let (_, menu) = st.menu.take().unwrap();
-        assert_eq!(
-            menu.items.iter().find(|i| i.id == PALETTE).unwrap().hint,
-            if chat { "Ctrl+K" } else { "Ctrl+Shift+K" }
-        );
+        let (plain, shifted) = if mdshared_ui::keys::MAC { ("⌘K", "⇧⌘K") } else { ("Ctrl+K", "Ctrl+Shift+K") };
+        assert_eq!(menu.items.iter().find(|i| i.id == PALETTE).unwrap().hint, if chat { plain } else { shifted });
         for (key, command) in [('k', PALETTE), ('n', NEW_SESSION)] {
             assert_eq!(st.tab_shortcut(&KeyName::Char(key), ctrl), chat.then_some(command));
         }
