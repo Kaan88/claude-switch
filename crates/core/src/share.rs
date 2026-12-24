@@ -399,6 +399,12 @@ mod tests {
         // The documented line in a CLAUDE.md of its own does what the link does.
         put(&work.cli_dir.join("CLAUDE.md"), "@~/.claude/CLAUDE.md\nand mine");
         assert_eq!(instructions(), [LinkState::Conflict, LinkState::Linked]);
+        // Provisioning works on physical links. It must not open the account's notes.
+        let physical = apply(&roots, &work).unwrap();
+        assert_eq!(physical.iter().find(|row| row.name == "CLAUDE.md").unwrap().state, LinkState::Conflict);
+        // Leave unbounded or unreadable instructions to the owner.
+        put(&work.cli_dir.join("CLAUDE.md"), &format!("@~/.claude/CLAUDE.md\n{}", "x".repeat(1024 * 1024)));
+        assert_eq!(instructions(), [LinkState::Conflict; 2]);
     }
 
     #[test]
