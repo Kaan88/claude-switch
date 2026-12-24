@@ -3562,3 +3562,100 @@ fn unanswered_parked_offer_survives_matching_terminal() {
         assert_eq!(decode(&encode(again))[1].parked_chat, offered.parked_chat);
     }
 }
+
+#[test]
+fn unknown_tab_kinds_cannot_claim_a_claude_session_or_focus() {
+    use serde_json::{Value, json};
+    let mut rows: Vec<Value> = serde_json::from_str(&encode([row(A)])).unwrap();
+    for kind in [json!("future"), json!(null), json!(42)] {
+        let mut unknown = rows[0].clone();
+        unknown["kind"] = kind;
+        unknown["account"] = json!("wrong");
+        unknown["active"] = json!(true);
+        rows.insert(0, unknown);
+    }
+    assert_eq!(decode(&json!(rows).to_string()), [row(A)]);
+}
+
+#[test]
+fn old_tabs_and_their_missing_pictures_leave_both_snapshots_quietly() {
+    use super::super::{decode_with, disk, encode_with, pictures};
+    use crate::opencode_chat::types::{DraftText, PromptText, Unsent};
+    use claude_switch_core::transcript::Picture;
+    use serde_json::{Value, json};
+
+    for secondary in [false, true] {
+        for (mode, update) in [
+            (RestoreTabs::Ask, false),
+            (RestoreTabs::Always, false),
+            (RestoreTabs::Never, false),
+            (RestoreTabs::Never, true),
+        ] {
+            let Fixture { _scratch: _keep, mut app, file } = fixture("cs-old-tabs");
+            let side = file.with_file_name("terminal-tabs-window-4-2.json");
+            let saved = if secondary { &side } else { &file };
+            let folder = std::env::temp_dir();
+            let pic = Picture::inline("image/png", vec![12; 64]);
+            let mut prompt = PromptText::from("typed");
+            prompt.pictures = vec![pic.clone()].into();
+            let native = Entry::native_draft_recovery(
+                folder.clone(),
+                B.into(),
+                None,
+                None,
+                Some(DraftText { prompt: prompt.clone(), ..Default::default() }),
+                vec![Unsent::new("msg_held", prompt)],
+            );
+            let fresh = Entry {
+                id: String::new(),
+                draft: Some(crate::view::chat::Draft { text: "new draft".into(), ..Default::default() }),
+                ..row(A)
+            };
+            let mut files = pictures::Files::new();
+            let text = encode_with([row(A), native, fresh], &mut files);
+            let mut rows: Vec<Value> = serde_json::from_str(&text).unwrap();
+            let missing = pictures::references(&[Picture::inline("image/png", vec![23])], &mut pictures::Files::new());
+            rows.insert(
+                1,
+                json!({"kind":"opencode", "mode":"chat", "folder":folder, "active":true,
+                "sessionID":"ses_chat", "draft":"old", "draftFiles":rows[1]["draftFiles"]}),
+            );
+            rows.push(json!({"kind":"opencode", "mode":"terminal", "folder":folder, "active":false,
+                "sessionID":"ses_term", "parkedChat":{"sessionID":"ses_term","draft":"parked","draftFiles":missing}}));
+            rows.push(json!({"kind":"opencode","folder":folder,"active":false}));
+            disk::write(saved, &text, None, &files).unwrap();
+            std::fs::write(saved, json!(rows).to_string()).unwrap();
+
+            app.win_file.restore_tabs = mode;
+            app.restore.after_update = update;
+            app.load_tab_restore();
+            assert!(app.info.is_none() && app.dialog.is_none());
+            let keep = mode != RestoreTabs::Never || update;
+            let expected = if keep { decode_with(&text, &files) } else { VecDeque::new() };
+            assert_eq!(app.restore.pending, expected);
+            app.save_tab_restore().unwrap();
+            let (clean, images) = disk::load(&file).unwrap();
+            assert!(!clean.contains("opencode"));
+            assert!(!side.exists());
+            assert_eq!(decode_with(&clean, &images), expected);
+            if keep {
+                assert_eq!(images, files);
+            }
+        }
+    }
+}
+
+#[test]
+fn only_old_tabs_clear_the_update_marker() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-old-tabs-update");
+    let old = serde_json::json!([{"kind":"opencode","folder":std::env::temp_dir(),"active":true}]);
+    std::fs::write(&file, old.to_string()).unwrap();
+    app.mark_restart_pending().unwrap();
+    app.restore.after_update = true;
+    app.restore.restarted = true;
+    app.load_tab_restore();
+    assert!(app.restore.pending.is_empty() && !app.restore.after_update);
+    assert!(!app.restart_pending_elsewhere());
+    app.save_tab_restore().unwrap();
+    assert_eq!(super::super::disk::read(&file).unwrap(), "[]");
+}
