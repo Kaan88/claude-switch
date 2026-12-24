@@ -34,6 +34,8 @@ pub enum AdmittedCall {
 pub(crate) struct Calls {
     pub(super) credentials: super::keys::Family,
     used: Mutex<[u32; 4]>,
+    // Parent only. A child or title call does not warm the chat's prompt cache.
+    request_ms: std::sync::atomic::AtomicU64,
     limit: u32,
     history: Option<Weak<History>>,
     reviewing: Arc<AtomicBool>,
@@ -54,6 +56,7 @@ impl Calls {
     pub(crate) fn new(limit: u32, file: Option<&Arc<History>>, previous: Option<&Calls>) -> Arc<Self> {
         Arc::new(Self {
             credentials: Default::default(),
+            request_ms: file.map_or(0, |f| f.opening_request_ms()).into(),
             used: Mutex::new(file.map_or([0; 4], |f| *f.calls.lock().unwrap())),
             limit,
             history: file.map(Arc::downgrade),
@@ -67,13 +70,14 @@ impl Calls {
 
     pub(super) fn reload(&self, file: &History) {
         *self.used.lock().unwrap() = *file.calls.lock().unwrap();
+        self.request_ms.store(file.opening_request_ms(), Ordering::Relaxed);
     }
 
     pub(super) fn reset(&self) {
         let mut counts = self.used.lock().unwrap();
         *counts = [0; 4];
         if let Some(history) = self.history.as_ref().and_then(Weak::upgrade) {
-            let _ = history.save_calls(*counts);
+            let _ = history.save_calls(*counts, None);
         }
     }
 
@@ -127,8 +131,16 @@ impl Calls {
             return Err(RESERVED);
         }
         used[who as usize] = used[who as usize].saturating_add(1);
+        let request_ms = (who == Caller::Parent).then(claude_switch_core::usage::now_ms);
         if let Some(history) = &self.history {
-            history.upgrade().ok_or(STALE)?.save_calls(*used).map_err(|_| "Could not save the call count")?;
+            history
+                .upgrade()
+                .ok_or(STALE)?
+                .save_calls(*used, request_ms)
+                .map_err(|_| "Could not save the call count")?;
+        }
+        if let Some(ms) = request_ms {
+            self.request_ms.store(ms, Ordering::Relaxed);
         }
         #[cfg(any(test, feature = "fake"))]
         {
@@ -216,6 +228,11 @@ impl Inner {
 }
 
 impl Session {
+    /// Wall clock at the latest dispatch of the conversation itself.
+    pub fn last_request_ms(&self) -> Option<i64> {
+        i64::try_from(self.inner.calls.request_ms.load(Ordering::Relaxed)).ok().filter(|ms| *ms > 0)
+    }
+
     /// Setting or resuming a goal is the user's own act: automatic work may go on after Stop.
     /// What Stop held back waits for the user's next saved message all the same (`Shells::paused`).
     /// Only the separately labelled fresh-budget action can replenish an exhausted allowance.

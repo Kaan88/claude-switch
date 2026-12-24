@@ -4663,3 +4663,20 @@ fn restored_context_estimates_missing_counts_and_old_unsplit_usage() {
         );
     }
 }
+
+#[test]
+fn saved_requests_mark_dispatch_even_when_no_tokens_are_reported() {
+    let dir = crate::testing::Scratch::created("native-clock");
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Done."], &[], Tokens::default())]);
+    let start = claude_switch_core::usage::now_ms();
+    saved_turn(&mut saved_pane(&model, &dir), 1);
+    let file = std::fs::read_to_string(dir.join("saved.jsonl")).unwrap();
+    let dispatch = file
+        .lines()
+        .filter_map(|l| {
+            let record: serde_json::Value = serde_json::from_str(l).unwrap();
+            record["request_ms"].as_u64()
+        })
+        .next_back();
+    assert!(dispatch.is_some_and(|d| (start..=claude_switch_core::usage::now_ms()).contains(&d)));
+}

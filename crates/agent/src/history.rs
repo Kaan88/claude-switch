@@ -183,6 +183,7 @@ struct State {
     /// The current turn's model calls that came without a count, since the last one that had a
     /// count, as the file has them when it was read ([`History::uncounted`]).
     uncounted: u32,
+    request_ms: u64,
     /// All that this instance read and wrote: the file as long as no other program touches it.
     digest: ring::digest::Context,
     /// The file's time after our last write, when the time before that write was ours too. A time
@@ -999,6 +1000,7 @@ impl History {
             title,
             complete,
             uncounted,
+            request_ms,
             told,
             cost,
             children,
@@ -1011,6 +1013,7 @@ impl History {
             parent,
             submissions,
             uncounted,
+            request_ms,
             end: complete.then(|| end.clone()),
             separated: None,
             digest,
@@ -1458,10 +1461,17 @@ impl History {
 
     /// The call budget (`session::Calls`), as a record of its own: the count goes on after a
     /// restart.
-    pub(crate) fn save_calls(&self, counts: [u32; 4]) -> io::Result<()> {
+    pub(crate) fn save_calls(&self, counts: [u32; 4], request_ms: Option<u64>) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
-        let record = json!({"type": "native-budget", "calls": counts.into_iter().map(u64::from).sum::<u64>(), "counts": counts, "parentUuid": state.parent});
+        let mut record = json!({"type": "native-budget", "calls": counts.into_iter().map(u64::from).sum::<u64>(), "counts": counts, "parentUuid": state.parent});
+        if let Some(ms) = request_ms {
+            record["request_ms"] = json!(ms);
+        }
         self.write(&mut state, record, false)
+    }
+
+    pub(crate) fn opening_request_ms(&self) -> u64 {
+        self.state.lock().unwrap().request_ms
     }
 
     /// A subagent started, went on or ended. A record that cannot be written waits: it is tried
@@ -1980,6 +1990,7 @@ struct LoadedHistory {
     title: Option<String>,
     complete: bool,
     uncounted: u32,
+    request_ms: u64,
     /// The notices about instruction files shown before, by their keys.
     told: Vec<String>,
     cost: RecordedCost,
@@ -2077,6 +2088,7 @@ fn read<R: Read + Seek>(
     let (mut custom, mut ai) = (None, None);
     // Whether each message's answer kept a count, as the conversation grows.
     let mut counted: Vec<bool> = Vec::new();
+    let mut request_ms = None;
     let mut line = Vec::new();
     let mut offset = 0;
     let mut understood = true;
@@ -2131,6 +2143,9 @@ fn read<R: Read + Seek>(
         if record["type"] == "native-budget"
             && let Some(n) = record["calls"].as_u64()
         {
+            if let Some(ms) = record["request_ms"].as_u64() {
+                request_ms = Some(ms);
+            }
             *calls =
                 serde_json::from_value(record["counts"].clone()).unwrap_or([n.min(u32::MAX as u64) as u32, 0, 0, 0]);
         }
@@ -2266,7 +2281,18 @@ fn read<R: Read + Seek>(
     digest.update(&rest);
     prefer_saved_results(&mut conversation, &mut counted);
     let uncounted = uncounted_in_turn(&conversation, &counted);
+    // Before request clocks were stored, and in a fork without the source's budget,
+    // the newest retained answer is the closest available timestamp.
+    let request_ms = request_ms.unwrap_or_else(|| {
+        conversation
+            .messages()
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::Assistant && !m.is_compaction_summary())
+            .map_or(0, |m| (m.created.max(0) as u64).saturating_mul(1000))
+    });
     Ok(LoadedHistory {
+        request_ms,
         conversation,
         environment,
         parent,
@@ -2430,7 +2456,7 @@ mod fork_tests {
             let mut message = Message::user().with_text(id);
             message.id = Some(id.into());
             source.message(&message, None).unwrap();
-            source.save_calls([1, 2, 3, 4]).unwrap();
+            source.save_calls([1, 2, 3, 4], None).unwrap();
         }
         drop(source);
         History::fork_before(&original, &fork, "fork", "two").unwrap();
