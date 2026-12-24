@@ -3514,6 +3514,9 @@ impl Inner {
     /// Undo to prompt `message_id`: a turn that runs is stopped first, and the undo is staged
     /// once it is over.
     fn stage_undo(&mut self, message_id: String, files: bool) {
+        if self.reverting.is_some() {
+            return;
+        }
         self.meter.limit.lock().unwrap().clear();
         if let Some(goal) = self.meter.goal.lock().unwrap().as_mut() {
             goal.pause("Paused");

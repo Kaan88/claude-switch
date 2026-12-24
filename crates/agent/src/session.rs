@@ -3454,8 +3454,7 @@ impl Session {
     }
 
     pub fn is_running(&self) -> bool {
-        let state = self.inner.state.lock().unwrap();
-        state.running || state.reverting
+        self.inner.state.lock().unwrap().running
     }
 
     /// Whether events wait for [`Self::drain`]. A turn's end is queued before the session looks at
