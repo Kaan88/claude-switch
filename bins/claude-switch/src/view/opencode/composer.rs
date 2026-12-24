@@ -3042,8 +3042,13 @@ pub(super) fn state_infobar(status: &Status, native: bool) -> Option<InfoBar> {
                         .action_with(NATIVE + crate::native_chat::CANCEL_SWITCH, "Cancel", ActionKind::Secondary),
                 );
             }
-            if status.revert_busy.is_some() {
-                let text = "Stopping current turn before undo…";
+            if let Some(busy) = &status.revert_busy {
+                use crate::opencode_chat::types::RevertBusy;
+                let text = match busy {
+                    RevertBusy::Interrupting { .. } => "Stopping current turn before undo…",
+                    RevertBusy::Staging { .. } => "Undoing to before that message…",
+                    RevertBusy::Clearing => "Redoing…",
+                };
                 return Some(InfoBar::new(Severity::Info, "", text).closable(false));
             }
             if status.compaction.is_active() {

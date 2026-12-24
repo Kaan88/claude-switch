@@ -121,6 +121,8 @@ pub(crate) const REVERT_CHANGED: &str = "The staged undo changed. Review it and 
 pub enum RevertBusy {
     /// Interrupting a running turn and waiting for idle before staging the revert.
     Interrupting { message_id: String },
+    Staging { message_id: String },
+    Clearing,
 }
 
 /// What a tab starts its chat with, and what its saved row keeps.
