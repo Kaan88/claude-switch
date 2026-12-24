@@ -3,7 +3,6 @@
 //! is neither marked nor moved. Undo closes the copy's tab and moves the copy to the Recycle Bin,
 //! but only a copy that holds nothing its original does not: checked before the tab closes, and
 //! again under the delete lock.
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -45,33 +44,19 @@ pub(crate) struct CopyRemoval {
     until: Instant,
 }
 
-/// What a record adds to a conversation: a message by its id, a queued message by its content.
-/// `Err` for a message that cannot be told apart.
-fn message(record: &serde_json::Value) -> Result<Option<String>, ()> {
-    match record["type"].as_str() {
-        Some("user" | "assistant") => record["uuid"].as_str().map(|id| Some(id.to_owned())).ok_or(()),
-        Some("queue-operation") => {
-            Ok(Some(format!("{} {} {}", record["operation"], record["timestamp"], record["content"])))
-        }
-        _ => Ok(None),
-    }
-}
-
-fn messages(file: &Path) -> Option<HashSet<String>> {
-    let bytes = claude_switch_core::read_bounded(file, crate::account_copy::READ).ok()?;
-    let mut found = HashSet::new();
-    for line in bytes.split(|&b| b == b'\n').filter(|line| !line.trim_ascii().is_empty()) {
-        found.extend(message(&serde_json::from_slice(line).ok()?).ok()?);
-    }
-    Some(found)
-}
-
-/// Whether `copy` holds no message that `original` does not. Anything unreadable counts as new.
+/// Compare the actual conversation and its side files. A UUID alone cannot
+/// prove a message is unchanged. Rechecked under the delete lock.
 pub(crate) fn nothing_new(original: &Path, copy: &Path) -> bool {
+    use claude_switch_core::duplicates;
     match std::fs::symlink_metadata(copy) {
         Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-        Ok(_) => messages(copy)
-            .is_some_and(|new| new.is_empty() || messages(original).is_some_and(|old| new.is_subset(&old))),
+        Ok(meta) if meta.is_file() => {
+            let read = |path: &Path| claude_switch_core::read_bounded(path, crate::account_copy::READ).ok();
+            read(original).zip(read(copy)).is_some_and(|(old, new)| {
+                duplicates::no_new_work(&old, &new) && duplicates::sibling_folder_covered(copy, original)
+            })
+        }
+        _ => false,
     }
 }
 

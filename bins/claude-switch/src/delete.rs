@@ -611,7 +611,7 @@ impl AppState {
                 }
                 if let Some(carry) = &guard.carry_copy {
                     // Its last message alone does not tell that what came before it is there too.
-                    crate::account_copy::whole_copy(&worker_file, &carry.copy_file)?;
+                    crate::account_copy::whole_copy(&worker_file, &carry.copy_file, &carry.copy)?;
                     // Check every delete precondition and Recycle Bin acceptance BEFORE moving
                     // marks/pins to the copy so a refusal leaves marks untouched.
                     let plan = claude_switch_core::delete::plan(&worker_file, &worker_id).map_err(|e| e.to_string())?;

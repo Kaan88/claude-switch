@@ -90,7 +90,7 @@ struct Facts {
     has_copy_id: bool,
 }
 
-fn facts(file: &Path, expected: Option<&Requested>) -> Option<Facts> {
+fn facts(file: &Path, expected: Option<&Requested>, destination: Option<&str>) -> Option<Facts> {
     let bytes = claude_switch_core::read_bounded(file, READ).ok()?;
     let mut facts = Facts::default();
     for (index, line) in bytes.split(|&b| b == b'\n').filter(|line| !line.is_empty()).enumerate() {
@@ -119,8 +119,8 @@ fn facts(file: &Path, expected: Option<&Requested>) -> Option<Facts> {
                 }
             }
             Some("user" | "assistant") if record["isSidechain"] != true => {
-                if let Some(r) = expected {
-                    let matches = record["sessionId"] == r.copy;
+                if let Some(copy) = destination {
+                    let matches = record["sessionId"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(copy));
                     facts.has_copy_id |= matches;
                     facts.uncertain |= !matches;
                 }
@@ -162,7 +162,7 @@ fn account_copy(original: &Path, copy: &Path) -> Option<Verification> {
 }
 
 fn verified_copy(original: &Path, copy: &Path, expected: Option<&Requested>) -> Option<Verification> {
-    let mut new = facts(copy, expected)?;
+    let mut new = facts(copy, expected, expected.map(|r| r.copy.as_str()))?;
     if new.owner.is_none()
         || new
             .via
@@ -172,7 +172,7 @@ fn verified_copy(original: &Path, copy: &Path, expected: Option<&Requested>) -> 
         return None;
     }
     let before = stamp(original)?;
-    let mut old = facts(original, None)?;
+    let mut old = facts(original, None, None)?;
     if old.owner.is_none() || old.owner == new.owner || stamp(original) != Some(before) {
         return None;
     }
@@ -212,21 +212,27 @@ fn verified_copy(original: &Path, copy: &Path, expected: Option<&Requested>) -> 
 /// Whether `copy` holds the whole of `original`: its conversation, proved as for an account copy,
 /// and the files of its own folder. Looked at again for a moment, as the copy may still be
 /// being written.
-pub(crate) fn whole_copy(original: &Path, copy: &Path) -> Result<(), &'static str> {
+pub(crate) fn whole_copy(original: &Path, copy: &Path, destination: &str) -> Result<(), &'static str> {
     let covered = || {
-        let (mut old, mut new) = (facts(original, None)?, facts(copy, None)?);
-        Some(!old.uncertain && !new.uncertain && new.history.covers(&mut old.history))
+        if !std::fs::symlink_metadata(copy).ok()?.is_file() {
+            return None;
+        }
+        let before = stamp(copy)?;
+        let mut old = facts(original, None, None)?;
+        let mut new = facts(copy, None, Some(destination))?;
+        (new.has_copy_id && !old.uncertain && !new.uncertain && new.history.covers(&mut old.history)).then_some(before)
     };
     for attempt in 0..4 {
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
-        if covered() == Some(true) {
-            return if claude_switch_core::duplicates::sibling_folder_covered(original, copy) {
-                Ok(())
-            } else {
-                Err(FILES_UNVERIFIED)
-            };
+        if let Some(before) = covered() {
+            if !claude_switch_core::duplicates::sibling_folder_covered(original, copy) {
+                return Err(FILES_UNVERIFIED);
+            }
+            if stamp(copy) == Some(before) {
+                return Ok(());
+            }
         }
     }
     Err("Switch could not verify that the copy has the whole conversation.")

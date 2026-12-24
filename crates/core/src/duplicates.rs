@@ -462,6 +462,39 @@ pub(crate) fn fork_digest(v: &Value) -> Result<Option<[u8; 32]>, ()> {
     Ok(Some(finish_sha256(h)))
 }
 
+/// Can the copy be undone without losing a message? Compare each conversation record
+/// in order, including instructions still queued and turns since rewound in the copy.
+/// Titles and other local display metadata do not count as work on a fresh copy.
+pub fn no_new_work(original: &[u8], copy: &[u8]) -> bool {
+    fn messages(bytes: &[u8]) -> Option<Vec<[u8; 32]>> {
+        let mut found = Vec::new();
+        let mut calls = records::Calls::default();
+        for line in bytes.split(|&b| b == b'\n').filter(|line| !line.trim_ascii().is_empty()) {
+            let record: Value = serde_json::from_slice(line).ok()?;
+            calls.add(&record);
+            match records::kind(&record) {
+                records::Kind::Bookkeeping | records::Kind::Aside | records::Kind::Running => continue,
+                records::Kind::Unknown | records::Kind::Elsewhere => return None,
+                records::Kind::Conversation => {}
+            }
+            if matches!(record["type"].as_str(), Some("user" | "assistant"))
+                && record["uuid"].as_str().is_none_or(str::is_empty)
+            {
+                return None;
+            }
+            found.push(fork_digest(&record).ok()??);
+        }
+        calls.all_recorded().then_some(found)
+    }
+    let Some(mut old) = messages(original).map(Vec::into_iter) else {
+        return false;
+    };
+    let Some(new) = messages(copy) else {
+        return false;
+    };
+    new.into_iter().all(|record| old.any(|other| other == record))
+}
+
 /// Hashes the record, excluding copy-specific fields and fields compared by the matcher.
 fn hash_record(v: &Value, h: &mut Context) {
     let Value::Object(o) = v else {
