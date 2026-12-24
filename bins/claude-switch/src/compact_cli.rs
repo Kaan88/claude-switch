@@ -378,7 +378,7 @@ fn run(options: Options) -> Result<Option<String>, Failed> {
         return Ok(None);
     }
     compact_open::validate_prompt(&text)?;
-    let file = compact::save(&roots, &session.id, &text).map_err(|e| format!("Could not keep the handover: {e}"))?;
+    let file = keep_for_window(&roots, &session.id, &text)?;
     let exe = std::env::current_exe().map_err(|_| "Could not locate Claude Switch.")?;
     let name = file.file_name().and_then(|n| n.to_str()).ok_or("Invalid saved handover path.")?;
     let (agent, dropped) = resolve_agent(&roots, &config, account, &session, options.agent.as_deref());
@@ -450,6 +450,15 @@ fn resolve_agent(
         found,
         &target.name,
     )
+}
+
+/// Saves the handover that a window is to open, marked as not opened yet: the window that opens it
+/// takes the mark over and settles it on delivery. The mark must not look like that of a window that
+/// still delivers it, so this process gives up its hold at once.
+fn keep_for_window(roots: &Roots, id: &str, text: &str) -> Result<std::path::PathBuf, String> {
+    let file = compact::save_unopened(roots, id, text).map_err(|e| format!("Could not keep the handover: {e}"))?;
+    compact::release_owner(roots);
+    Ok(file)
 }
 
 fn print(roots: &Roots, id: &str, text: &str, save: bool, mut out: impl Write) -> Result<(), String> {
@@ -792,6 +801,19 @@ pub(crate) fn acknowledge(key: &str, opened: bool) {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_handover_for_a_window_is_marked_unopened_until_that_window_delivers_it() {
+        let scratch = crate::testing::Scratch::new("cs-cli-open-mark");
+        let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        let file = keep_for_window(&roots, "session", "the handover").unwrap();
+        // Offered at the next start, and free for the window to take over while this process waits.
+        assert_eq!(compact::unopened_left(&roots).unwrap(), [("session".to_owned(), file.clone())]);
+        compact::mark_unopened(&roots, &file).unwrap();
+        compact::settle_opened(&roots, &file).unwrap();
+        assert!(compact::unopened(&roots).unwrap().is_empty() && file.is_file());
+        compact::release_owner(&roots);
+    }
 
     /// Release review of 0.1.17, 3: a Claude-written summary from the skill runs on the account
     /// of the session's tab (its `CLAUDE_CONFIG_DIR`), not on Switch's current account.

@@ -64,19 +64,48 @@ pub fn try_lock(transcript: &Path) -> Result<NativeLock, String> {
     }
 }
 
-/// Non-intrusive probe: if `<transcript>.lock` already exists and another writer holds the lock,
-/// returns the owner hint (or an empty string if none was written). Never creates a lock file.
+/// Where the headless program keeps its sessions, in [`headless_folder`].
+pub const SESSIONS: &str = "sessions";
+/// Where it notes, while it runs, a session kept in another folder (`--session-dir`): a lock and a
+/// first line of the same form, so that Housekeeping sees every headless agent.
+pub const ELSEWHERE: &str = "elsewhere";
+
+/// The headless program's own folder.
+pub fn headless_folder() -> Option<std::path::PathBuf> {
+    let var = |name: &str| std::env::var_os(name).map(std::path::PathBuf::from).filter(|p| p.is_absolute());
+    let base = if cfg!(windows) {
+        var("LOCALAPPDATA")?
+    } else if cfg!(target_os = "macos") {
+        var("HOME")?.join("Library").join("Application Support")
+    } else {
+        var("XDG_STATE_HOME").or_else(|| Some(var("HOME")?.join(".local").join("state")))?
+    };
+    Some(base.join("claude-switch-headless"))
+}
+
+/// [`lock_state`], with a lock that cannot be tried counting as free.
 pub fn lock_owner(transcript: &Path) -> Option<String> {
+    lock_state(transcript).ok().flatten()
+}
+
+/// Non-intrusive probe: if `<transcript>.lock` already exists and another writer holds the lock,
+/// returns the owner hint (or an empty string if none was written). Never creates a lock file. An
+/// error when the lock cannot be tried, which says nothing about a writer.
+pub fn lock_state(transcript: &Path) -> io::Result<Option<String>> {
     let sidecar = transcript.with_extension("lock");
-    let mut file = OpenOptions::new().read(true).write(true).open(&sidecar).ok()?;
+    let mut file = match OpenOptions::new().read(true).write(true).open(&sidecar) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
     match lock_file(&file) {
         Ok(()) => {
             #[cfg(not(windows))]
             let _ = file.unlock();
-            None
+            Ok(None)
         }
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Some(read_owner(&mut file)),
-        Err(_) => None,
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(Some(read_owner(&mut file))),
+        Err(e) => Err(e),
     }
 }
 

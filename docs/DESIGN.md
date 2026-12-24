@@ -4608,7 +4608,9 @@ are refused both at confirmation time and again under the delete lock. Manual De
 confirmed canonical path and file handle stamp into the worker and rechecks them under the delete
 lock; if the transcript changed in between, nothing is moved and Switch asks again. Before moving
 anything, Switch checks whether the Recycle Bin can accept every item (including Windows' 200
-UTF-16 unit path limit, drives with no Recycle Bin, and Recycle Bin capacity limits):
+UTF-16 unit path limit, drives with no Recycle Bin, and Recycle Bin capacity limits). When the bin
+could take the session but has no room left beside what is in it, or that cannot be told, the session
+stays with a notice, whoever asked: emptying the bin helps, so nobody is asked about a permanent delete:
 
 - **Unattended deletions** (automatic handed-over cleanup, copy-then-delete, and handover
   after-deletes) only recycle. If any item cannot go to the Recycle Bin, the whole deletion plan
@@ -4753,9 +4755,10 @@ move is not saved yet and to delete the original by hand afterwards, not "Unpin 
 
 ## Housekeeping
 
-**Housekeeping…** (main menu, command palette, and Settings › Sessions) is a read-only page that
-groups what sessions leave behind, with sizes (`claude_switch_core::housekeeping`,
-`bins/claude-switch/src/housekeeping.rs`). It never writes, moves or deletes files. Scans run off
+**Housekeeping…** (main menu, command palette, and Settings › Sessions) is a page that groups
+what sessions leave behind, with sizes (`claude_switch_core::housekeeping`,
+`bins/claude-switch/src/housekeeping.rs`). The scan only reads. What the user ticks and confirms
+goes to the Recycle Bin (see "What can be removed" below), and nothing else is ever moved. Scans run off
 the window thread while the page says "Looking…". Each scan carries a generation number so
 reopening the page drops stale results. **Look again** starts a fresh scan. `--demo` lists made-up
 rows.
@@ -4775,8 +4778,15 @@ rows.
   row gives one plain line saying what the item is and, only where the scan knows, whether it
   looks safe to remove by hand (for example, a merged and pushed worktree after checking
   `git status`, a missing worktree whose registration can be pruned, or an empty former worktree
-  holding only `.git`). Where the scan does not know, it does not guess. Rows keep non-destructive
-  actions: **Open folder** (on Windows, for existing folders) and **Copy command** or **Copy path**.
+  holding only `.git`). Where the scan does not know, it does not guess. Rows have
+  **Open folder** (on Windows, for existing folders), **Copy command** or **Copy path**, and
+  **Remove…** where the row can go.
+- **A filter** above the list: All, Can be removed and Only reported, each with its count.
+- **A selection**: rows that can go have a checkbox, and a group's header ticks all of its rows in the
+  current filter. Ctrl+A ticks everything the filter shows, or nothing when all of it is ticked. Up and
+  Down move, Space ticks, Left and Right fold and unfold, Delete asks about the ticked rows. The
+  footer shows how many are ticked and their size next to **Remove N…**. A row without a checkbox says
+  in one sentence why it is only reported.
 
 What it lists, in groups:
 
@@ -4789,22 +4799,22 @@ What it lists, in groups:
   commit. A detached main checkout leaves merge status unknown. `git rev-list --count <oid>
   --not --remotes --` counts commits absent from remote-tracking
   refs. These commands use a scrubbed Git environment, with lazy fetch, tracing and optional locks
-  disabled. They inspect registrations, refs and commits. The page never runs `git status`,
+  disabled. They inspect registrations, refs and commits. The scan never runs `git status`,
   `git diff`, `git ls-files`, or any command that reads the index or compares checkout content.
-  All worktrees are list-only, including missing checkouts. Rows show activity, size and
-  “Uncommitted work not checked.” Existing checkouts offer a copyable `git -C <path> status`
+  A confirmed build folder removal uses `git ls-files`. Registered worktrees stay in place.
+  Rows show activity, size and whether uncommitted work was checked. Existing checkouts offer a copyable `git -C <path> status`
   command. Missing checkouts offer a `git worktree prune` dry-run command for reviewing registrations.
 - **Folders that once were worktrees**: a folder whose `.git` file names a `.git/worktrees/<name>`
   record that is confirmed missing (`NotFound`) and whose main repository's `git worktree list
   --porcelain` succeeds and confirms the folder is unregistered (on any git error, kept). Looked for
   at the session folders (and above them), beside the repository's linked worktrees, and in Claude
   Code's own `<repo>/.claude/worktrees`; beside the worktrees only those that belonged to that
-  repository. **Every former worktree is list-only**. Git can no longer verify the work it
-  contains. The row offers **Open folder** (on Windows) and **Copy path** for manual inspection.
-- **Handover notes** are list-only. Each saved note (`handover/<id>-<stamp>.md`) has a size,
+  repository. Git can no longer verify the work one contains, so only a folder with nothing but
+  its `.git` file can be removed. The row offers **Open folder** (on Windows) and **Copy path** for manual inspection.
+- **Handover notes**: each saved note (`handover/<id>-<stamp>.md`) has a size,
   a copyable path and an unopened-marker status. A marker is shown even when it is a dangling
-  link. An absent marker leaves delivery unconfirmed, since some save paths store a note before
-  attempting delivery.
+  link. `compact --open` marks its note too, until the window has delivered it. An absent marker leaves
+  delivery unconfirmed (`--save` and older versions mark nothing), and the row says so.
 - **Session marks**: a count of saved `marks.json` entries whose session is absent from the
   session list and whose transcript was not found at its recorded path, in configured or
   retained accounts, or in the saved Import sessions source. The section lists each session's
@@ -4830,33 +4840,75 @@ What it lists, in groups:
   Cargo. An `include` key makes the configured build folder “not checked (config uses include)”
   for the folder whose config chain contains that key. Tagged `target` directories are still listed.
   The section's heading gives each drive's
-  free space and size. Each verified Cargo-tagged folder is list-only and offers its exact path
+  free space and size. Each verified Cargo-tagged folder offers its exact path
   to copy. To clean manually, run `cargo clean` from the relevant workspace after reviewing the
   folder and its contents. One clipboard worker processes copy requests in click order across
   dialog instances and sends each result to the generation that requested it.
 
-Why every group stays list-only (no in-app removal), as shown in the page's hints:
+### What can be removed
 
-- **Build folders**: a valid `CACHEDIR.TAG` can remain in a repurposed directory or sit beside
-  tracked files with uncommitted edits (which inventory skips checking to avoid writing
-  `sharedindex.*`, fetching partial-clone objects or running LFS filters); a target can hold a
-  symlink or junction; a busy check before traversal leaves time for a tab or build to start;
-  platform Recycle Bin and Trash calls take paths rather than handles (leaving rename and
-  replacement races on Linux, macOS and Windows); and Windows' Recycle Bin cannot accept paths
-  past 200 UTF-16 units.
-- **Git worktrees**: uncommitted work and untracked files are intentionally not checked, and
-  pruning a missing worktree's registration mutates `.git/worktrees/` directly rather than moving
-  files to the Recycle Bin.
-- **Folders that once were worktrees**: Git can no longer verify their contents, and even for a
-  folder holding only `.git`, path-based Recycle Bin and Trash calls cannot pin directory identity
-  and prevent concurrent file creation or replacement between verification and removal.
-- **Handover notes**: `compact --open` saves an unmarked note before delivery (so an unmarked note
-  may never have been opened), Import sessions can create notes from copied folders outside all
-  account roots, and path-based Recycle Bin/Trash calls leave a replacement race.
-- **Orphaned session marks**: marks are entries in `marks.json` rather than files for the Recycle
-  Bin; switching import folders forgets earlier import sources; flushing and merging across windows
-  can drop restored marks or stall pins on unreachable import shares; and Switch already prunes
-  orphaned marks after 90 days of observed absence.
+Until 2026-12-22 every group was list-only, because no kind could be proved safe to remove. The owner
+found a long list with nothing to do on it useless, so what the user chooses can now go, with what
+spoke against it handled per kind (`core::housekeeping::remove`). `ReportItem::removal` holds either what to
+move or the sentence that says why the row is only reported.
+
+- **Build folders** go, on Windows only, when the tag is still there, no session or tab that Switch
+  knows of works in a project that may build into them, nothing in them changed in the last 24 hours,
+  every entry at the top is one cargo makes, Git tracks nothing in them, they hold no repository (with a
+  checkout or bare), no link in them leads out and no drive is mounted in them. A project may build into
+  its `target` and into every `target-dir` and `build-dir` that a Cargo configuration around it or Switch's own environment
+  names; of a path with a template (`D:/build/{workspace-path-hash}`) the folder before the template
+  counts. The folders under such a hash lie two deep; the scan does not look for them, and the page says so.
+  A configuration that cannot be read, or that uses `include`, keeps every build folder while
+  something works there. What a user put deeper down by hand is not recognized, and the question says so.
+- **Git worktrees** are only listed, with their state and a command to copy. Two reviews found what is
+  still missing for a safe removal; the conditions are in `docs/TODO.md`.
+- **Folders that once were worktrees** go when Git still does not list them and they hold nothing but the
+  `.git` file, which still names the same repository.
+- **Handover notes** go when they have no unopened marker, are older than 24 hours, and neither
+  their session nor one it was handed over to is open. An unmarked note may be one on its way to
+  its session, hence the day.
+- **Orphaned session marks** are only reported. They are entries in `marks.json`, take no space, and Switch
+  prunes them after 90 days of observed absence.
+
+One question names the number, the size and every path of what goes, per kind; a folder inside another chosen
+one goes with it and is counted once. A worker then takes one item at a time. It opens the item and keeps it
+open and checks its identity before and after the final inspection. Once the Recycle Bin has finished
+its checks, the worker checks the item again. It walks the build folder again and asks Git whether any file
+is now tracked. It verifies the former worktree marker is still a single line and checks that Git still
+leaves the folder out. For a handover it checks the note’s age, its unopened marker and open sessions again
+under the retention lock. Cancelling during the check keeps the item. What stays says why on its row. Closing the page does not stop
+the moves, and a page opened meanwhile shows them and looks again at the end.
+
+What is in use comes from this window's tabs (sleeping ones and native chats included), Claude Code's records
+of running sessions, and writer locks. A native session in another window is found by the lock beside its
+transcript. The headless program keeps its sessions in its own folder, where Housekeeping reads the
+locks too; with `--session-dir` it holds a lock beside a small note there (`elsewhere/`) while it
+runs. A lock that cannot be tried, a record without a folder or a session whose folder nothing tells stops the
+move: not knowing means keep. A headless program older than this, a shell and a build started by hand are not
+known; the rest period and, on Windows, open files are what protects their folders. A sleeping tab of another
+window is not known either.
+
+On Windows files and folders go through `IFileOperation` with `FOFX_RECYCLEONDELETE`, without connected
+files (`report.html` and `report_files`), and with a progress sink that ends anything but one move of the
+whole item to the Recycle Bin, so it cannot turn into a permanent delete and asks nothing. The shell
+refuses a folder in which a program has a file open. Afterwards the item kept open must be found in the
+Recycle Bin. The bin takes no path past 200 UTF-16 units and nothing larger than its own limit;
+such a folder stays and its row says so. Past its limit Windows deletes the oldest things in the bin for
+good, so an item also stays when it and what lies in that drive's bin already would pass the limit
+(`delete::check_room`), or when one of the sizes or the limit cannot be read, a policy sets the limit, or
+the drive is mounted in a folder. Each item is weighed right before its own move, one move at a time in this
+process, so what a batch moved first counts. What another program puts in the bin in that moment is not
+seen. The deletion of sessions and hidden duplicates asks the same. On Linux the move uses `renameat2(RENAME_NOREPLACE)` into the home
+Trash. A competing file keeps its name and Switch tries another. A move across drives or on a filesystem
+without this guarantee is refused. macOS uses the system's Trash.
+
+Each Git command has 30 seconds and is then ended with everything it started, and the item stays. When the
+window is asked to close, the checks stop, what did not move yet stays, and the window waits only for the
+move under way, at most 35 seconds in case the shell hangs.
+
+What is left: the shell takes a path and not a handle, so something that starts in the moment between the last
+look and the move is not seen. The item can then be restored from the Recycle Bin.
 
 ## Clean up duplicates
 
@@ -4865,8 +4917,9 @@ from before `account_copy.rs`. **Clean up duplicates…** (the session list's ar
 palette, command id 251) lists them first and deletes only what the user ticks. Anything
 unverifiable is kept.
 
-The scan (`claude_switch_core::duplicates`) reads each listed session's transcript within a 64 MiB
-limit (anything larger, unreadable, or modified while being read is skipped and kept), so it runs
+The scan (`claude_switch_core::duplicates`) reads each listed session's transcript up to 512 MiB
+(anything larger, unreadable, or modified while being read is skipped and kept; only one within 64 MiB
+can be hidden, a longer one is read to see what it holds), so it runs
 off the window's thread in a `Job` while the dialog says "Scanning the transcripts…". Each scan is
 tagged with a generation number, so closing or reopening the dialog drops any older scan's result.
 Every non-blank line must parse as a JSON object; only an explicit allow-list of non-displayed
@@ -4882,16 +4935,35 @@ copy's `sessionId` and `timestamp`, compares recorded `cwd` paths without filesy
 or case folding. On Windows the verbatim prefix and terminal dots or spaces in a
 component remain significant. It translates parent, tool-result
 and rewind links through the matched record UUIDs. Unknown types, duplicate UUIDs, and links
-whose targets cannot be proven keep the candidate. Each transcript's whole-file SHA-256 digest
+whose targets cannot be proven keep the candidate. A link to a record neither transcript holds (what came
+before a compaction) is the same when its id is.
+
+Three things differ between a session and its own fork without either holding a word of its own, so
+they are not compared (2026-12-22; before that no real fork could match): the context Claude Code writes for
+itself (`records::own_context`), the session's name (`custom-title`), and the record of a queued or last prompt
+whose own message the same transcript holds. Each queued prompt needs a later prompt of its own with the same
+text, so one that was never sent is compared, also when the same words were sent before. A last prompt must be that of the
+prompt right before or after it. Links
+to these records are followed to the nearest compared one. Seven top-level fields that only say which run
+wrote a record are not compared either (`RUN_FIELDS`: `requestSessionId`, `promptId`, `slug`, `forkedFrom`,
+`turnAttributionKey`, `entrypoint`, `sessionKind`): in the owner's sessions they are what differs between the same
+message, under the same UUID, in a session and its fork. The same names inside a message count, every other field
+counts, and the check of an account copy still compares all seven. Each transcript's whole-file SHA-256 digest
 is recorded during the scan.
 
-Two kinds are listed:
+Three kinds are listed, each under its own heading:
 
-- **All in** (a copy): session A is in the same project as B, begins with the same record, is strictly shorter
-  than B, and its records appear in B in the same order (a subsequence, counting repeats). Two
-  sessions of equal length are never copies of each other. The holder named is the longest such
-  session, which is never listed itself. Two sessions that went on separately from one handover
-  note each hold turns the other lacks, so neither is a copy.
+- **All in** (a copy): session A is in the same project as B, begins with the same record, and its records
+  appear in B in the same order (a subsequence, counting repeats). A record on A's active branch must also be on B's: after a rewind the turns
+  left behind are still in the file, but no longer in the chat. Of two sessions with the same records
+  (a branch nobody went on with) the one with a name of its own stays, else only the one changed later is
+  listed; at equal times the ID decides. The holder named is the
+  longest such session, which is never listed itself. Two sessions that went on separately from one
+  handover note each hold turns the other lacks, so neither is a copy.
+- **Almost the same (report-only):** at least half of A's messages (and two or more) are in B, but not
+  all of A is. The row says what A has of its own: a number of messages, only other records or another order,
+  files in its own folder that B's folder lacks, or a size over 64 MiB. It can never be hidden, because hiding
+  it would hide something that is nowhere else. **Show in list** selects it in the session list.
 - **Handed over (report-only):** the opening human message of session N (ignoring leading internal
   records such as `isMeta` or `/clear`, while counting image-only, document-only and queued human
   attachment openers so a later pasted note can never take the slot) is a handover note — either a
@@ -4909,10 +4981,12 @@ as partial and counting transcript-file links only for ambiguity), a candidate w
 `<id>/` folder holds any file not present byte-identical at
 the same relative path in the holder's folder, an oversized transcript, and a transcript changed
 in the last 15 minutes are never listed. If any account's `projects` folder or project entry fails
-metadata or cannot be read, the scan keeps everything. Rows are keyed by owning account and
+metadata or cannot be read, the scan keeps everything. The footer counts what was left out as running or just
+changed, and as unreadable. Rows are keyed by owning account and
 transcript path, not by list index; copies come first and no row is ticked by default. Open
 dialogs update live when running state or tabs change. A row that is pinned, in a sleeping tab or
-report-only is shown with that reason and cannot be ticked. A session that is the holder for
+report-only is shown with that reason and cannot be ticked. A report-only row has no checkbox, and a click on
+a row that cannot be ticked shows the whole reason. Ctrl+A or the heading ticks every copy. A session that is the holder for
 another ticked row cannot be hidden in the same batch: pressing **Hide** unticks any
 conflicting holder with an inline notice and hides nothing until reviewed again (the worker also
 refuses such a holder as defense in depth).
@@ -4920,8 +4994,9 @@ refuses such a holder as defense in depth).
 **Hide** runs on Windows on a worker under the launch lock. Linux and macOS list the findings
 and leave transcripts visible because Switch cannot exclude concurrent writers there. The worker
 rechecks pins, running state, account
-identity, the holder's scanned prefix, the candidate's whole-file SHA-256 and the sibling
-folder's content coverage. Holder growth requires a newline at the scanned boundary.
+identity, the whole-file SHA-256 of both transcripts and the sibling folder's content coverage. The holder
+is kept open against writing and replacing until the candidate is hidden. One that grew since the scan is refused, since
+a rewind in the new part was not compared.
 Switch leaves the session's folder, marks and summaries in place.
 
 Before renaming anything, Switch writes a record to
