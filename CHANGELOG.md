@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- New Claude Code versions can be approved sooner: when a version fails the daily check only because the check's own tests are out of date, the tests are now corrected, checked against the real Claude Code, reviewed and merged automatically, without a new release of Switch. A version that needs a fix in Switch still waits for one.
 - A native tab no longer stops after 40 steps when a finished background job set it to work, which could end a goal in the middle of the night. Only the limit of 1,000 model calls since your last message is left.
 - A native tab whose handover writer prepares summary parts in the background no longer shows a finished turn as running while a part is written, for up to two minutes. Permission cards and your waiting messages come at once too, and Stop no longer marks the finished turn as stopped.
 - Messages waiting behind a native turn that failed are kept as "Not sent", in their order, instead of each being sent into the same failure. In a headless job the failed turn's result counts them in `unsent_user_messages` and names them in `unsent_user_message_uuids`, those already read from stdin included.
