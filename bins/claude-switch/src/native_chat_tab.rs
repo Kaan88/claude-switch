@@ -1155,16 +1155,24 @@ impl AppState {
         let live = self.native_lives.get_mut(&id).ok_or("The tab was closed.")?;
         let pending = live.meter.switch_key.lock().unwrap().take().filter(|p| p.endpoint.fits(&endpoint));
         let mut prepared = None;
-        if !endpoint.chatgpt
-            && endpoint.key_env.is_none()
-            && !live.endpoint.as_ref().is_some_and(|e| e.fits(&endpoint))
-            && let crate::source::Source::Real(roots) = &self.source
-        {
+        let needs_lookup = if endpoint.chatgpt {
+            pending.is_some() || crate::chatgpt_login::cached(&endpoint.name)?.is_none()
+        } else {
+            endpoint.key_env.is_none() && !live.endpoint.as_ref().is_some_and(|e| e.fits(&endpoint))
+        };
+        if needs_lookup && let crate::source::Source::Real(roots) = &self.source {
             check_endpoint_address(&endpoint)?;
             let check = if let Some(check) = pending {
                 check
             } else {
-                let load = keys::loader(roots, &endpoint);
+                // A pick can be the first use of this account. Warm its grant on
+                // the same worker that checks ordinary destinations' saved keys.
+                let load: claude_switch_agent::KeyLoader = if endpoint.chatgpt {
+                    let (source, target) = (self.source.clone(), endpoint.clone());
+                    Arc::new(move || crate::chatgpt_login::signed(&source, &target).map(|_| Default::default()))
+                } else {
+                    keys::loader(roots, &endpoint)
+                };
                 let job = Job::start(move || wake(), move |_, _| load()).map_err(|e| e.to_string())?;
                 SwitchKey { endpoint: endpoint.clone(), job }
             };
@@ -1178,7 +1186,7 @@ impl AppState {
             if !claude_switch_agent::redact::Redactor::can_hide(&key) {
                 return Err(claude_switch_agent::redact::RESERVED_KEY.into());
             }
-            prepared = Some(key);
+            prepared = (!endpoint.chatgpt).then_some(key);
         }
         session.prepare_switch(!mcp_only)?;
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;

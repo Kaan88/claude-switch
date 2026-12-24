@@ -482,6 +482,32 @@ fn task_lists_the_current_model_and_uses_its_window_and_effort_after_switching()
     }
 }
 
+#[test]
+fn switching_to_a_cold_chatgpt_account_loads_it_on_a_worker() {
+    use claude_switch_core::{config::chatgpt_secret, secret};
+    let model = FakeModel::start(vec![]);
+    let (mut st, id, _) = tab_with_endpoint("cold-pick", endpoint(&model.url));
+    let Source::Real(roots) = st.source.clone() else { unreachable!() };
+    let keys = secret::testing::Keys::new(&roots);
+    let name = keys.endpoint("pick");
+    crate::chatgpt_login::tests::save_account(&roots, &name);
+    st.config.native_agent.endpoints.push(Endpoint {
+        name: name.clone(),
+        chatgpt: true,
+        format: NativeFormat::Responses,
+        ..endpoint(claude_switch_agent::chatgpt::API)
+    });
+    st.switch_native_models();
+    assert!(crate::chatgpt_login::cached(&name).unwrap().is_none());
+    st.switch_native_model(id, ModelRef { provider: name.clone(), id: "sonnet".into(), variant: None }).unwrap();
+    wait(&mut st, "switched to saved account", |st| {
+        st.switch_native_models();
+        st.tabs.get(id).unwrap().native.as_ref().unwrap().endpoint == name
+    });
+    assert!(crate::chatgpt_login::cached(&name).unwrap().is_some());
+    secret::remove_long(&roots, &chatgpt_secret(&name)).unwrap();
+}
+
 fn tab_with_endpoint(name: &str, endpoint: Endpoint) -> (AppState, u64, PathBuf) {
     tab_with_endpoint_and_draft(name, endpoint, None)
 }

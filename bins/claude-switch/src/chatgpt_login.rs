@@ -348,7 +348,7 @@ fn logout_with(roots: &Roots, name: &str, revoke: impl FnOnce(&Stored) -> bool) 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use claude_switch_agent::chatgpt::{self, Endpoints};
 
@@ -399,6 +399,12 @@ mod tests {
         secret::remove_long(&roots, &chatgpt_secret(&name)).unwrap();
     }
 
+    pub(crate) fn save_account(roots: &Roots, name: &str) {
+        let mut accounts = Accounts::default();
+        accounts.select(stored("app_first"), "one".into(), true).unwrap();
+        accounts.save(roots, name).unwrap();
+    }
+
     #[test]
     fn restored_tabs_share_one_cold_sign_in() {
         let scratch = crate::testing::Scratch::created("cs-login-cold");
@@ -406,9 +412,7 @@ mod tests {
         std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
         let keys = secret::testing::Keys::new(&roots);
         let e = Endpoint { name: keys.endpoint("cold"), chatgpt: true, ..Default::default() };
-        let mut accounts = Accounts::default();
-        accounts.select(stored("app_first"), "one".into(), true).unwrap();
-        accounts.save(&roots, &e.name).unwrap();
+        save_account(&roots, &e.name);
         let source = crate::source::Source::Real(roots.clone());
         let start = std::sync::Barrier::new(12);
         let workers = std::thread::scope(|scope| {

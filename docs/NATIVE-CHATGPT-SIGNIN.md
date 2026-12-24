@@ -40,7 +40,7 @@ that uses the plan; on Pro it does not apply. The user sees and manages each app
   the published keys, issuer, audience, expiry, nonce, subject and plan permission before replacing a grant.
   Each endpoint has one active grant. Replacing it with another registration also attempts to revoke the old one.
 - **Restoring tabs.** Startup workers share one credential lookup per endpoint. Window actions
-  use the cached grant. A cold tab opens through the background worker. During a credential
+  use the cached grant. Opening a tab or switching to a cold account loads it on a worker. During a credential
   replacement or sign-out the endpoint cannot start another request with the old grant.
 - **Damaged credentials.** A saved record that cannot be decoded can be replaced after successful
   verification or removed with Sign out. Switch warns that revocation could not be confirmed.
