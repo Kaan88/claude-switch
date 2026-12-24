@@ -539,6 +539,15 @@ fn remove_keeps_file_when_changed_or_bin_refuses_or_path_too_long() {
     assert!(record.project.join(&record.hidden).is_file());
     assert!(read_records(&f.roots).unwrap()[0].removing.is_none());
 
+    // The bin has no room, or does not tell -> never staged either.
+    for (limit, why) in [(Ok(1), "has no room"), (Err("the limit could not be read"), "could not be read")] {
+        let bin = crate::delete::FolderBin::new(f._temp.0.join("bin"), f._temp.0.clone()).with_limit(limit);
+        let err = remove(&f.roots, &f.config, &record, &bin).unwrap_err().to_string();
+        assert!(err.contains(why) && err.starts_with("The hidden duplicate was kept"), "{err}");
+        assert!(bin.moved().is_empty() && record.project.join(&record.hidden).is_file());
+        assert!(read_records(&f.roots).unwrap()[0].removing.is_none());
+    }
+
     // 2. Modified hidden file -> refused and kept.
     let f = Fixture::new();
     let record = f.hide();

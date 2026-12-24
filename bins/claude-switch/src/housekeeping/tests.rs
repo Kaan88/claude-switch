@@ -567,6 +567,7 @@ fn a_selection_is_asked_about_once_and_goes_to_the_bin_and_cancel_keeps_the_page
     assert_eq!(title, format!("Move {} items ({size}) to the Recycle Bin?", picks.len()));
     assert!(text.contains("1 former worktree folder") && text.contains("2 notes"), "{text}");
     assert_eq!(text.contains("1 build folder") && text.contains("put there by hand"), cfg!(windows), "{text}");
+    assert!(text.contains("leaves what the Recycle Bin has no room for"), "{text}");
     for pick in &picks {
         assert!(text.lines().any(|line| Path::new(line) == pick.removal.path()), "{pick:?} is not named in\n{text}");
     }

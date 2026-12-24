@@ -14,7 +14,8 @@ use crate::{Config, Refusal, Roots};
 /// Where deleted files go. The real one is the Recycle Bin; tests use a folder of their own, so
 /// no test ever touches the real Recycle Bin.
 pub trait Bin: Send + Sync {
-    /// Moves one file or folder (with everything in it) out of the way, recoverably.
+    /// Moves one file or folder (with everything in it) out of the way, recoverably. Does not ask
+    /// whether there is room: [`Bin::recycle_only_if`] and the deletion of a session do.
     fn recycle(&self, path: &Path) -> io::Result<()>;
 
     /// Moves one file or folder to the Recycle Bin only, never falling back to a permanent delete.
@@ -25,8 +26,24 @@ pub trait Bin: Send + Sync {
     /// Run the caller's last check after the bin's own (possibly slow) preflight.
     fn recycle_only_if(&self, path: &Path, last: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
         self.check_recycle_only(path)?;
+        let _one = one_move();
+        // A large folder takes seconds to measure, so that comes before `last`, which refuses a
+        // folder that changed since. The bin, and a file that grew, are looked at once more.
+        let size = check_room(self, &[path])?;
         last()?;
+        room_for(self, path, || Ok(size.max(std::fs::symlink_metadata(path)?.len())))?;
+        self.move_only(path)
+    }
+
+    /// The move of [`Bin::recycle_only_if`] itself, once every check passed.
+    fn move_only(&self, path: &Path) -> io::Result<()> {
         self.recycle(path)
+    }
+
+    /// How full the bin that would take `path` is; `None` where a bin has no limit. An error keeps
+    /// the item.
+    fn room(&self, _path: &Path) -> io::Result<Option<Room>> {
+        Ok(None)
     }
 
     /// Before anything moves: whether these can go there without the shell asking to delete
@@ -56,6 +73,62 @@ pub trait Bin: Send + Sync {
     fn contains_recycled(&self, _original: &Path, _final_path: &Path) -> bool {
         false
     }
+}
+
+/// How full the Recycle Bin of one drive is, in bytes. Past its limit Windows deletes the oldest
+/// things in it for good, without a question.
+#[derive(Clone, Debug)]
+pub struct Room {
+    /// The drive as a message names it (`C:\`).
+    pub drive: String,
+    pub used: u64,
+    pub limit: u64,
+}
+
+/// Refuses when the bin has no room for all of `paths`, which lie in one folder, or when that cannot
+/// be told; else their size. It is no reason to offer a permanent delete: emptying the bin helps.
+pub fn check_room<B: Bin + ?Sized>(bin: &B, paths: &[&Path]) -> io::Result<u64> {
+    let Some(first) = paths.first() else { return Ok(0) };
+    room_for(bin, first, || paths.iter().try_fold(0u64, |sum, path| Ok(sum.saturating_add(measure(path)?))))
+}
+
+/// [`check_room`] for something of the size that `size` tells, which goes where `path` goes. Where
+/// a bin has no limit nothing is measured.
+fn room_for<B: Bin + ?Sized>(bin: &B, path: &Path, size: impl Fn() -> io::Result<u64>) -> io::Result<u64> {
+    let Some(Room { drive, used, limit }) = bin.room(path)? else { return Ok(0) };
+    let size = size().map_err(|e| io::Error::other(format!("its size could not be read: {e}")))?;
+    if used.saturating_add(size) <= limit {
+        return Ok(size);
+    }
+    let text = crate::housekeeping::size_text;
+    Err(io::Error::other(format!(
+        "the Recycle Bin of the drive {drive} has no room for it: it needs {}, and {} of {} are taken. Windows would \
+         delete older things there for good. Empty the Recycle Bin or raise its limit, then try again",
+        text(size),
+        text(used),
+        text(limit)
+    )))
+}
+
+/// Held from the look at the bin to the move: two moves at once that each fit could pass the limit
+/// together.
+fn one_move() -> std::sync::MutexGuard<'static, ()> {
+    static MOVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    MOVING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// As [`size_of`], but what cannot be read is an error, and a folder that a cloud drive keeps (a
+/// reparse point, but no link) is looked into.
+fn measure(path: &Path) -> io::Result<u64> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_dir() {
+        return Ok(meta.len());
+    }
+    let mut size = 0u64;
+    for entry in std::fs::read_dir(path)? {
+        size = size.saturating_add(measure(&entry?.path())?);
+    }
+    Ok(size)
 }
 
 /// A file or folder kept open from its inspection to its move, so that what moves is what was
@@ -150,10 +223,13 @@ impl Bin for RecycleBin {
     }
 
     #[cfg(windows)]
-    fn recycle_only_if(&self, path: &Path, last: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
-        self.check_recycle_only(path)?;
-        last()?;
+    fn move_only(&self, path: &Path) -> io::Result<()> {
         windows_recycle_only::recycle_only(&exact_shell_path(path)?)
+    }
+
+    #[cfg(windows)]
+    fn room(&self, path: &Path) -> io::Result<Option<Room>> {
+        windows_bin::room(&shell_path(path)).map(Some)
     }
 
     /// The freedesktop Trash (`~/.local/share/Trash`, or the drive's own `.Trash-<uid>`).
@@ -350,9 +426,10 @@ pub fn remove_for_good(path: &Path) -> io::Result<()> {
 /// or for all), or its bin is smaller than the file.
 #[cfg(windows)]
 mod windows_bin {
+    use std::io;
     use std::os::windows::ffi::OsStrExt as _;
     use std::path::Path;
-    use windows_sys::Win32::Storage::FileSystem::GetVolumeNameForVolumeMountPointW;
+    use windows_sys::Win32::Storage::FileSystem::{GetVolumeNameForVolumeMountPointW, GetVolumePathNameW};
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW,
     };
@@ -390,13 +467,62 @@ mod windows_bin {
         (status == 0).then_some(value)
     }
 
+    fn path_wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain([0]).collect()
+    }
+
+    /// The bytes in the Recycle Bin of the drive `root` (NUL-terminated).
+    fn used(root: &[u16]) -> Option<u64> {
+        let mut info = SHQUERYRBINFO { cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
+        // SAFETY: `root` is NUL-terminated and `info` is sized as the call expects.
+        let status = unsafe { SHQueryRecycleBinW(root.as_ptr(), &mut info) };
+        let size = info.i64Size;
+        if status < 0 { None } else { u64::try_from(size).ok() }
+    }
+
+    /// Where the shell keeps its settings for the Recycle Bin of the drive `root` (NUL-terminated).
+    fn settings(root: &[u16]) -> Option<String> {
+        let mut volume = [0u16; 64];
+        // SAFETY: `root` ends in a backslash and a NUL; `volume` holds the 50 characters asked.
+        if unsafe { GetVolumeNameForVolumeMountPointW(root.as_ptr(), volume.as_mut_ptr(), 64) } == 0 {
+            return None;
+        }
+        let volume = String::from_utf16_lossy(&volume[..volume.iter().position(|&c| c == 0)?]);
+        let guid = volume.get(volume.find('{')?..=volume.find('}')?)?;
+        Some(format!(r"{BIT_BUCKET}\Volume\{guid}"))
+    }
+
+    pub(super) fn room(path: &Path) -> io::Result<super::Room> {
+        let root = path.ancestors().last().unwrap_or(path);
+        let shown = root.display();
+        let (path_wide, root_wide) = (path_wide(path), path_wide(root));
+        // A drive mounted in a folder has a bin of its own, which the drive letter does not tell.
+        let mut mount = [0u16; 512];
+        // SAFETY: `path_wide` is NUL-terminated and `mount` is as long as said.
+        let told = unsafe { GetVolumePathNameW(path_wide.as_ptr(), mount.as_mut_ptr(), mount.len() as u32) } != 0;
+        let mount = String::from_utf16_lossy(&mount[..mount.iter().position(|&c| c == 0).unwrap_or(0)]);
+        if !told || !root.to_str().is_some_and(|root| root.eq_ignore_ascii_case(&mount)) {
+            return Err(io::Error::other("Switch could not tell which drive's Recycle Bin would take it"));
+        }
+        let used = used(&root_wide).ok_or_else(|| {
+            io::Error::other(format!("Switch could not read how full the Recycle Bin of the drive {shown} is"))
+        })?;
+        // A policy with a limit of its own overrides the one set for the drive.
+        let policy = [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
+            .into_iter()
+            .any(|root| dword_in(root, POLICY, "RecycleBinSize").is_some());
+        let limit = settings(&root_wide).filter(|_| !policy).and_then(|key| dword(&key, "MaxCapacity"));
+        let limit = limit.ok_or_else(|| {
+            io::Error::other(format!("Switch could not read how much the Recycle Bin of the drive {shown} may hold"))
+        })?;
+        Ok(super::Room { drive: shown.to_string(), used, limit: u64::from(limit) * 1024 * 1024 })
+    }
+
     pub(super) fn refuses(path: &Path, size: u64) -> Option<String> {
         let root = path.ancestors().last()?;
         let shown = root.display();
-        let root_wide: Vec<u16> = root.as_os_str().encode_wide().chain([0]).collect();
-        let mut info = SHQUERYRBINFO { cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
-        // SAFETY: `root_wide` is NUL-terminated and `info` is sized as the call expects.
-        if unsafe { SHQueryRecycleBinW(root_wide.as_ptr(), &mut info) } < 0 {
+        let root_wide = path_wide(root);
+        if used(&root_wide).is_none() {
             return Some(format!("the drive {shown} has no Recycle Bin"));
         }
         let policy = [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
@@ -405,13 +531,7 @@ mod windows_bin {
         if policy {
             return Some("a policy on this computer deletes files at once instead of using the Recycle Bin".into());
         }
-        let mut volume = [0u16; 64];
-        // SAFETY: `root_wide` ends in a backslash and a NUL; `volume` holds the 50 characters asked.
-        let named = unsafe { GetVolumeNameForVolumeMountPointW(root_wide.as_ptr(), volume.as_mut_ptr(), 64) } != 0;
-        let volume = String::from_utf16_lossy(&volume[..volume.iter().position(|&c| c == 0).unwrap_or(0)]);
-        let guid =
-            named.then(|| volume.find('{').zip(volume.find('}')).map(|(a, b)| volume[a..=b].to_owned())).flatten();
-        let key = guid.map(|guid| format!(r"{BIT_BUCKET}\Volume\{guid}"));
+        let key = settings(&root_wide);
         let nuke = key.as_deref().and_then(|k| dword(k, "NukeOnDelete")).or_else(|| dword(BIT_BUCKET, "NukeOnDelete"));
         if nuke == Some(1) {
             return Some(format!("the drive {shown} is set to delete files at once, not to the Recycle Bin"));
@@ -1435,6 +1555,7 @@ fn delete_as(
                 if let Err(e) = bin.check(&items) {
                     return Ok(Err(ManualError::NeedsPermanent { why: e.to_string(), plan: Box::new(plan) }));
                 }
+                check_room(bin, &items).map_err(no_room)?;
                 recycle(bin, &plan.transcript).map_err(|e| {
                     Refusal::Io(format!("The transcript was not moved to the Recycle Bin ({e}). Nothing was deleted."))
                 })?;
@@ -1447,6 +1568,7 @@ fn delete_as(
                         "It was kept: {e}, so it cannot go to the Recycle Bin. Delete it from the list to be asked about deleting it permanently. Nothing was deleted."
                     ))
                 })?;
+                check_room(bin, &items).map_err(no_room)?;
                 recycle(bin, &plan.transcript).map_err(|e| {
                     Refusal::Io(format!("The transcript was not moved to the Recycle Bin ({e}). Nothing was deleted."))
                 })?;
@@ -1468,8 +1590,16 @@ fn delete_as(
     }
 }
 
-/// Moves `path` and checks it is gone.
+/// A bin without room refuses the whole session, and never leads to the question about deleting it
+/// for good.
+fn no_room(e: io::Error) -> Refusal {
+    Refusal::Io(format!("It was kept: {e}. Nothing was deleted."))
+}
+
+/// Moves `path` when the bin has room for it, and checks it is gone.
 fn recycle(bin: &dyn Bin, path: &Path) -> io::Result<()> {
+    let _one = one_move();
+    check_room(bin, &[path])?;
     bin.recycle(path)?;
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -1496,11 +1626,18 @@ pub struct FolderBin {
     pub removed_permanently: std::sync::Mutex<Vec<PathBuf>>,
     /// Refuse paths whose name is this (a failure to report).
     pub refuse: Option<String>,
+    /// The most it holds, in bytes; what lies in `dir` counts. The error is one of reading it.
+    pub limit: Option<Result<u64, String>>,
 }
 
 impl FolderBin {
     pub fn new(dir: PathBuf, allowed: PathBuf) -> Self {
-        Self { dir, allowed, moved: Default::default(), removed_permanently: Default::default(), refuse: None }
+        let (moved, removed_permanently) = Default::default();
+        Self { dir, allowed, moved, removed_permanently, refuse: None, limit: None }
+    }
+
+    pub fn with_limit(self, limit: Result<u64, &str>) -> Self {
+        Self { limit: Some(limit.map_err(str::to_owned)), ..self }
     }
 
     pub fn moved(&self) -> Vec<PathBuf> {
@@ -1513,6 +1650,12 @@ impl FolderBin {
 }
 
 impl Bin for FolderBin {
+    fn room(&self, _path: &Path) -> io::Result<Option<Room>> {
+        let Some(limit) = self.limit.clone() else { return Ok(None) };
+        let limit = limit.map_err(io::Error::other)?;
+        Ok(Some(Room { drive: self.dir.display().to_string(), used: size_of(&self.dir), limit }))
+    }
+
     fn recycle(&self, path: &Path) -> io::Result<()> {
         let allowed = std::fs::canonicalize(&self.allowed)?;
         if !std::fs::canonicalize(path)?.starts_with(&allowed) {

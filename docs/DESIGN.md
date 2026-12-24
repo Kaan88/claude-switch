@@ -4555,7 +4555,9 @@ are refused both at confirmation time and again under the delete lock. Manual De
 confirmed canonical path and file handle stamp into the worker and rechecks them under the delete
 lock; if the transcript changed in between, nothing is moved and Switch asks again. Before moving
 anything, Switch checks whether the Recycle Bin can accept every item (including Windows' 200
-UTF-16 unit path limit, drives with no Recycle Bin, and Recycle Bin capacity limits):
+UTF-16 unit path limit, drives with no Recycle Bin, and Recycle Bin capacity limits). When the bin
+could take the session but has no room left beside what is in it, or that cannot be told, the session
+stays with a notice, whoever asked: emptying the bin helps, so nobody is asked about a permanent delete:
 
 - **Unattended deletions** (automatic handed-over cleanup, copy-then-delete, and handover
   after-deletes) only recycle. If any item cannot go to the Recycle Bin, the whole deletion plan
@@ -4838,7 +4840,12 @@ files (`report.html` and `report_files`), and with a progress sink that ends any
 whole item to the Recycle Bin, so it cannot turn into a permanent delete and asks nothing. The shell
 refuses a folder in which a program has a file open. Afterwards the item kept open must be found in the
 Recycle Bin. The bin takes no path past 200 UTF-16 units and nothing larger than its own limit;
-such a folder stays and its row says so. On Linux the move uses `renameat2(RENAME_NOREPLACE)` into the home
+such a folder stays and its row says so. Past its limit Windows deletes the oldest things in the bin for
+good, so an item also stays when it and what lies in that drive's bin already would pass the limit
+(`delete::check_room`), or when one of the sizes or the limit cannot be read, a policy sets the limit, or
+the drive is mounted in a folder. Each item is weighed right before its own move, one move at a time in this
+process, so what a batch moved first counts. What another program puts in the bin in that moment is not
+seen. The deletion of sessions and hidden duplicates asks the same. On Linux the move uses `renameat2(RENAME_NOREPLACE)` into the home
 Trash. A competing file keeps its name and Switch tries another. A move across drives or on a filesystem
 without this guarantee is refused. macOS uses the system's Trash.
 

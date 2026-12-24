@@ -464,6 +464,8 @@ fn remove_impl(
             "The hidden duplicate was kept: {e}, so it would be deleted for good instead of moved to the Recycle Bin."
         ))
     })?;
+    crate::delete::check_room(bin, &[hidden_shell.as_path()])
+        .map_err(|e| refused(format!("The hidden duplicate was kept: {e}.")))?;
 
     let mut staged_record = record.clone();
     staged_record.removing = Some(staged_dir_name.clone());

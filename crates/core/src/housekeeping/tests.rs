@@ -1230,6 +1230,23 @@ mod removal {
         assert!(said.contains("Git tracks") && target.is_dir() && place.bin.moved().is_empty(), "{said}");
     }
 
+    /// The second would fit alone, but the first is in the bin by then.
+    #[test]
+    fn a_batch_stops_filling_the_bin_at_its_limit() {
+        let mut place = Place::new("hk-full-bin");
+        let [first, second] = ["aaaaaaaa-0000-4000-8000-000000000001", "bbbbbbbb-0000-4000-8000-000000000002"]
+            .map(|id| crate::compact::save(&place.roots, id, &"x".repeat(60)).unwrap());
+        rest(&first);
+        rest(&second);
+        let bin = |limit| FolderBin::new(place.base.join("bin"), place.base.clone()).with_limit(limit);
+        let (full, unread) = (bin(Ok(100)), bin(Err("Switch could not read how full the Recycle Bin is")));
+        place.bin = unread;
+        place.stays(&Removal::Note(first.clone()), "could not read how full");
+        place.bin = full;
+        assert_eq!(place.remove(&Removal::Note(first)), Ok(()));
+        place.stays(&Removal::Note(second), "has no room");
+    }
+
     #[test]
     fn bin_check_rechecks_note_marker_and_age() {
         let place = Place::new("hk-late-marker");

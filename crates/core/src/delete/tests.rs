@@ -245,6 +245,96 @@ fn what_cannot_go_to_the_recycle_bin_is_kept_before_anything_moves() {
     assert_eq!(bin.0.removed_permanently().len(), 2);
 }
 
+/// Past its limit the shell deletes the oldest things in the bin for good.
+#[test]
+fn a_bin_without_room_keeps_the_whole_session_and_never_leads_to_a_permanent_delete() {
+    let old = "x".repeat(1000);
+    let s = setup("delete-full-bin");
+    put(&s.t.0.join("bin/old"), &old);
+    let own = size_of(&s.transcript) + size_of(&s.folder);
+    // The transcript alone would fit.
+    for (limit, why) in [
+        (Ok(1000 + own - 1), "has no room for it"),
+        (Err("Switch could not read how full the Recycle Bin is"), "could not read how full"),
+    ] {
+        let bin = s.bin().with_limit(limit);
+        let e = delete_unattended(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(())).unwrap_err().to_string();
+        assert!(e.contains(why) && e.contains("Nothing was deleted"), "{e}");
+        let asked = delete_manual(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(()));
+        assert!(matches!(&asked, Err(ManualError::Refused(e)) if e.to_string().contains(why)), "{asked:?}");
+        assert!(bin.moved().is_empty() && bin.removed_permanently().is_empty());
+        assert!(s.transcript.is_file() && s.folder.is_dir());
+    }
+    let bin = s.bin().with_limit(Ok(1000 + own));
+    delete(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(())).unwrap();
+    assert_eq!(bin.moved().len(), 2);
+    assert_eq!(std::fs::read_to_string(s.t.0.join("bin/old")).unwrap(), old);
+}
+
+#[test]
+fn items_that_fit_alone_but_not_together_do_not_all_go() {
+    let t = TempDir::new("bin-batch");
+    let file = |name: &str, size: usize| {
+        let path = t.0.join(name);
+        put(&path, &"x".repeat(size));
+        path
+    };
+    let bin = FolderBin::new(t.0.join("bin"), t.0.clone()).with_limit(Ok(100));
+    let (first, second, grows) = (file("first", 60), file("second", 60), file("grows", 10));
+    bin.recycle_only(&first).unwrap();
+    let e = bin.recycle_only(&second).unwrap_err().to_string();
+    assert!(e.contains("has no room for it: it needs 60 bytes, and 60 bytes of 100 bytes are taken"), "{e}");
+    // It fits when it is first looked at, and no longer after the last check.
+    let grow = || std::fs::write(&grows, "x".repeat(41));
+    let e = bin.recycle_only_if(&grows, &grow).unwrap_err().to_string();
+    assert!(e.contains("has no room"), "{e}");
+    let bigger_bin = || std::fs::write(t.0.join("bin/other"), "x".repeat(20));
+    let small = file("small", 30);
+    let e = bin.recycle_only_if(&small, &bigger_bin).unwrap_err().to_string();
+    assert!(e.contains("has no room"), "{e}");
+    assert!(second.is_file() && grows.is_file() && small.is_file());
+    assert_eq!(bin.moved(), [first]);
+}
+
+/// A full bin on one drive says nothing about another drive's.
+#[test]
+fn each_drive_has_a_bin_of_its_own() {
+    struct Drives(FolderBin, FolderBin);
+    impl Drives {
+        fn of(&self, path: &Path) -> &FolderBin {
+            if path.starts_with(&self.0.allowed) { &self.0 } else { &self.1 }
+        }
+    }
+    impl Bin for Drives {
+        fn recycle(&self, path: &Path) -> io::Result<()> {
+            self.of(path).recycle(path)
+        }
+        fn room(&self, path: &Path) -> io::Result<Option<Room>> {
+            self.of(path).room(path)
+        }
+    }
+    let t = TempDir::new("bin-drives");
+    let drive = |name: &str, limit| {
+        put(&t.0.join(name).join("item"), &"x".repeat(60));
+        FolderBin::new(t.0.join(name).join("bin"), t.0.join(name)).with_limit(limit)
+    };
+    let bins = Drives(drive("c", Ok(50)), drive("d", Ok(100)));
+    assert!(bins.recycle_only(&t.0.join("c/item")).is_err());
+    bins.recycle_only(&t.0.join("d/item")).unwrap();
+    assert!(t.0.join("c/item").is_file() && !t.0.join("d/item").exists());
+}
+
+/// Only reads. What cannot be read is an error, never "no limit".
+#[cfg(windows)]
+#[test]
+fn the_real_bin_tells_its_room_or_that_it_cannot() {
+    match RecycleBin.room(&std::env::temp_dir()) {
+        Ok(room) => assert!(room.expect("a bin of Windows has a limit").drive.ends_with(":\\")),
+        Err(e) => assert!(e.to_string().contains("could not"), "{e}"),
+    }
+    assert!(RecycleBin.room(Path::new(r"\\?\UNC\no-such-host.invalid\share\file")).is_err());
+}
+
 #[cfg(windows)]
 #[test]
 fn recycle_bin_refuses_paths_past_too_long_instead_of_removing_for_good() {

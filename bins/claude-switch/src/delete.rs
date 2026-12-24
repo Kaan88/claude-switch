@@ -632,6 +632,8 @@ impl AppState {
                             "It was kept: {e}, so it cannot go to the Recycle Bin. Delete it from the list to be asked about deleting it permanently. Nothing was deleted."
                         )
                     })?;
+                    claude_switch_core::delete::check_room(recycle.as_ref(), &items)
+                        .map_err(|e| format!("It was kept: {e}. Nothing was deleted."))?;
                     let mut saved = claude_switch_core::marks::Marks::load(&roots).map_err(|e| e.to_string())?;
                     saved.rename(&carry.copy, &carry.copy_file, &carry.title);
                     saved.set_parent(&carry.copy, &worker_id);

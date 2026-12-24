@@ -967,6 +967,7 @@ impl Housekeeping {
         }
         text.push_str(
             "Switch looks at each one again right before it moves, and leaves what it finds in use or changed. \
+             It also leaves what the Recycle Bin has no room for, so that nothing older in there is lost. \
              The space is free once you empty the Recycle Bin.",
         );
         if st.source.is_demo() {
