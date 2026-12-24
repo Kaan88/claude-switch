@@ -284,10 +284,13 @@ pub struct BranchJob {
 }
 
 impl BranchJob {
-    fn write(&self) -> Result<(), String> {
-        claude_switch_core::branch::write(&self.source, &self.session.id, &self.new_id, self.cut)
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+    fn write(&mut self) -> Result<(), String> {
+        // This copy can end before a later migration out of Code Mode.
+        let (_, mode) =
+            claude_switch_core::branch::write_with_mode(&self.source, &self.session.id, &self.new_id, self.cut)
+                .map_err(|e| e.to_string())?;
+        claude_switch_core::code_mode::set(&mut self.launch, mode);
+        Ok(())
     }
 }
 
@@ -1268,7 +1271,7 @@ impl AppState {
             Ok(launch) => launch,
             Err(r) => return self.refused("Not branched", r),
         };
-        let job = BranchJob { launch, account, session, source, new_id, cut };
+        let mut job = BranchJob { launch, account, session, source, new_id, cut };
         if self.source.is_demo() {
             return self.branch_written(now, job, Ok(()));
         }

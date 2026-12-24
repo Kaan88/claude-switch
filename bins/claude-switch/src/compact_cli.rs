@@ -1011,6 +1011,7 @@ mod tests {
             last_prompt: String::new(),
             grouping: Default::default(),
             turn_ended: false,
+            code_mode: false,
             answered: false,
             branch: None,
             bytes: 0,

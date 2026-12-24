@@ -284,6 +284,7 @@ fn session(id: &str, cwd: &str, at: u64) -> Session {
         last_prompt: String::new(),
         grouping: Default::default(),
         turn_ended: false,
+        code_mode: false,
         answered: false,
         transcript_ms: at,
         cwd: PathBuf::from(cwd),

@@ -427,6 +427,7 @@ impl AppState {
                 hover: hover.filter(|_| details_active),
             };
             chat.details.draw_tabs(p, pal, &mut panel, self.pressed, &mut self.hits);
+            chat.details.panels = chat.stream_gate.is_none();
             detail_hits = chat.details.draw(p, pal, panel);
             if let Some(deadline) = chat.details.visibility.deadline() {
                 let wake = if let Some(start) = chat.details.visibility.fade_start().filter(|&at| motion && at > now) {

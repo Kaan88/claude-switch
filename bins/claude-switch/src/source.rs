@@ -68,6 +68,7 @@ pub struct ActivityUpdate {
     pub stamp: Stamp,
     pub prompt: String,
     pub ended: bool,
+    pub code_mode: Option<bool>,
     pub owner: Option<Option<String>>,
     pub tail_check: TailCheck,
 }
@@ -243,6 +244,7 @@ impl Source {
                         stamp: a.stamp,
                         prompt: a.prompt,
                         ended: a.ended,
+                        code_mode: a.code_mode,
                         owner: a.owner,
                         tail_check: a.tail_check,
                     });

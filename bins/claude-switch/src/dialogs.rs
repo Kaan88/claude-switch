@@ -274,6 +274,8 @@ pub enum NameFor {
     NativeWorktree(u64),
 }
 
+type Shares = Vec<(String, Vec<ShareState>)>;
+
 pub enum Dialog {
     Confirm {
         title: String,
@@ -283,7 +285,8 @@ pub enum Dialog {
     },
     Accounts {
         scroll: f32,
-        shares: Vec<(String, Vec<ShareState>)>,
+        shares: Shares,
+        reading: Option<mdshared_app::job::Job<Shares>>,
     },
     Name {
         title: String,
@@ -314,9 +317,17 @@ pub enum Dialog {
 
 pub fn accounts(st: &mut AppState, now: Instant) -> Dialog {
     st.request_usage(now, Demand::Automatic, None);
-    let shares =
-        st.config.accounts.iter().filter(|a| !a.primary).map(|a| (a.slug.clone(), st.source.share_status(a))).collect();
-    Dialog::Accounts { scroll: 0.0, shares }
+    // Checking an import in CLAUDE.md can mean opening a file on another drive.
+    let source = st.source.clone();
+    let accounts = st.config.accounts.clone();
+    let read =
+        move || accounts.iter().filter(|a| !a.primary).map(|a| (a.slug.clone(), source.share_status(a))).collect();
+    let (shares, reading) = if st.source.is_demo() {
+        (read(), None)
+    } else {
+        (Vec::new(), mdshared_app::job::Job::start(st.wake_fn(), move |_, _| read()).ok())
+    };
+    Dialog::Accounts { scroll: 0.0, shares, reading }
 }
 
 /// The New session picker for a folder only, starting an OpenCode tab.
@@ -725,7 +736,7 @@ pub fn draw_with(
                 &[("Close", true, CANCEL), (st.switch_update.label(), false, APP_UPDATE), ("Welcome…", false, WELCOME)],
             );
         }
-        Dialog::Accounts { scroll, shares } => {
+        Dialog::Accounts { scroll, shares, .. } => {
             draw_accounts((&st.config, &st.statuses, &usage), &mut d, p, w, h, scroll, shares)
         }
         Dialog::NewSession(picker) => picker.draw(&mut d, p, w, h),
@@ -909,11 +920,16 @@ fn draw_accounts(
             y += u.height();
         }
         let separate = config.settings_share.is_separate(&a.slug);
+        // Share and Keep separate depend on the setting alone. Only Link now needs the scan.
+        let states = shares.iter().find(|(s, _)| s == &a.slug).map_or(&[][..], |(_, v)| v.as_slice());
         if !a.primary && separate {
             let label = "Share";
             let bw = (p.measure(Face::Ui, 13.0, label) + 24.0).round();
-            let states = shares.iter().find(|(s, _)| s == &a.slug).map_or(&[][..], |(_, v)| v.as_slice());
-            let text = separate_text(states);
+            let text = if states.is_empty() {
+                "Kept separate. Links have not been checked yet.".into()
+            } else {
+                separate_text(states)
+            };
             let clip = p.clip(Rect::new(x + 18.0, y - 12.0, tw - bw - 26.0, 44.0));
             p.paragraph_wrapped(Face::Ui, 12.0, x + 18.0, y - 8.0, tw - bw - 26.0, &text, pal.text, Wrap::Words);
             p.restore(clip);
@@ -923,15 +939,18 @@ fn draw_accounts(
             }
             y += SHARE_BLOCK;
         } else if !a.primary {
-            let states = shares.iter().find(|(s, _)| s == &a.slug).map_or(&[][..], |(_, v)| v.as_slice());
             let names =
                 |want: LinkState| -> Vec<&str> { states.iter().filter(|s| s.state == want).map(|s| s.name).collect() };
             let (linked, missing, conflict) =
                 (names(LinkState::Linked), names(LinkState::Missing), names(LinkState::Conflict));
-            let mut text = format!(
-                "Shared with the first account: {}",
-                if linked.is_empty() { "nothing yet".into() } else { linked.join(", ") }
-            );
+            let mut text = if states.is_empty() {
+                "Links have not been checked yet.".to_owned()
+            } else {
+                format!(
+                    "Shared with the first account: {}",
+                    if linked.is_empty() { "nothing yet".into() } else { linked.join(", ") }
+                )
+            };
             if !missing.is_empty() {
                 text.push_str(&format!(". Not linked yet: {}", missing.join(", ")));
             }
@@ -943,8 +962,7 @@ fn draw_accounts(
             p.paragraph_wrapped(Face::Ui, 12.0, x + 18.0, y - 8.0, lw, &text, pal.text, Wrap::Anywhere);
             p.restore(clip);
             if !conflict.is_empty() {
-                let c = format!("{} is this account's own and is left alone.", conflict.join(", "));
-                p.text(Face::Ui, 12.0, x + 18.0, y + 34.0, &c, pal.warn, tw - 18.0);
+                p.text(Face::Ui, 12.0, x + 18.0, y + 34.0, &conflict_text(&conflict), pal.warn, tw - 18.0);
             }
             let r = Rect::new(rx - kw, y - 6.0, kw, 28.0);
             if r.y >= body.y && r.bottom() <= body.bottom() {
@@ -1134,15 +1152,15 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
                 st.open_welcome();
             }
         }
-        Dialog::Accounts { scroll, shares } => match id {
+        Dialog::Accounts { scroll, shares, reading } => match id {
             CANCEL => {}
             ADD => st.dialog = Some(name_dialog("Add an account", "", NameFor::Add)),
             _ if id >= ACCOUNT => {
                 let (k, act) = (((id - ACCOUNT) / 10) as usize, (id - ACCOUNT) % 10);
-                st.dialog = Some(Dialog::Accounts { scroll, shares });
+                st.dialog = Some(Dialog::Accounts { scroll, shares, reading });
                 account_action(st, now, k, act);
             }
-            _ => st.dialog = Some(Dialog::Accounts { scroll, shares }),
+            _ => st.dialog = Some(Dialog::Accounts { scroll, shares, reading }),
         },
         Dialog::NewSession(mut picker) => {
             if picker.click(st, now, id) {
@@ -1341,6 +1359,16 @@ pub(crate) fn separate_text(states: &[ShareState]) -> String {
         format!("Kept separate: no settings are copied. Still linked from before: {}.", linked.join(", "))
     };
     format!("{start} Switch's Claude Code update setting still applies.")
+}
+
+/// What an account's own files in the place of links mean. Its own instructions are a warning: Claude
+/// Code then reads none of the first account's.
+fn conflict_text(conflict: &[&str]) -> String {
+    let names = conflict.join(", ");
+    if conflict.iter().any(|name| claude_switch_core::share::INSTRUCTIONS.contains(name)) {
+        return format!("{names}: not linked, so sessions here miss the first account's instructions.");
+    }
+    format!("{names} is this account's own and is left alone.")
 }
 
 /// What the question on adding an account says is shared, who wins and where backups go.

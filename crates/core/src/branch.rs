@@ -41,6 +41,11 @@ const STALE_PART: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 /// name someone else holds is not touched). A partial last line (one Claude Code is still writing)
 /// is never copied. Temporary copies of earlier branches that failed are swept first.
 pub fn write(source: &Path, old_id: &str, new_id: &str, cut: Cut) -> io::Result<PathBuf> {
+    write_with_mode(source, old_id, new_id, cut).map(|(path, _)| path)
+}
+
+/// Like [`write`], also returning the Code Mode flag at the cut for the new session's launch.
+pub fn write_with_mode(source: &Path, old_id: &str, new_id: &str, cut: Cut) -> io::Result<(PathBuf, bool)> {
     for id in [old_id, new_id] {
         crate::launch::validate_session_id(id)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
@@ -61,12 +66,12 @@ pub fn write(source: &Path, old_id: &str, new_id: &str, cut: Cut) -> io::Result<
     let file = OpenOptions::new().write(true).create_new(true).open(&temporary)?;
     let written = (|| {
         let mut out = BufWriter::new(file);
-        copy(&mut reader, &mut out, old_id, new_id, cut)?;
+        let mode = copy(&mut reader, &mut out, old_id, new_id, cut)?;
         out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-        place(&temporary, &target, |from, to| std::fs::hard_link(from, to))
+        place(&temporary, &target, |from, to| std::fs::hard_link(from, to)).map(|()| mode)
     })();
     let _ = std::fs::remove_file(&temporary);
-    written.map(|()| target)
+    written.map(|mode| (target, mode))
 }
 
 /// Gives the written temporary copy its own name without replacing anything: a hard link (which
@@ -111,7 +116,8 @@ fn sweep(dir: &Path, age: std::time::Duration) {
     }
 }
 
-fn copy(reader: &mut impl BufRead, out: &mut impl Write, old_id: &str, new_id: &str, cut: Cut) -> io::Result<()> {
+fn copy(reader: &mut impl BufRead, out: &mut impl Write, old_id: &str, new_id: &str, cut: Cut) -> io::Result<bool> {
+    let mut mode = false;
     let needle = old_id.as_bytes();
     let own = format!("\"sessionId\":\"{old_id}\"").into_bytes();
     let new_own = format!("\"sessionId\":\"{new_id}\"").into_bytes();
@@ -135,6 +141,9 @@ fn copy(reader: &mut impl BufRead, out: &mut impl Write, old_id: &str, new_id: &
             if start > at {
                 return Err(invalid("The cut is not at the start of a transcript line."));
             }
+        }
+        if let Some(on) = crate::code_mode::mode_of(&line) {
+            mode = on;
         }
         if count(&line, needle) == 0 {
             out.write_all(&line)?;
@@ -163,7 +172,8 @@ fn copy(reader: &mut impl BufRead, out: &mut impl Write, old_id: &str, new_id: &
     if lines == 0 {
         return Err(invalid("Nothing to copy before the cut."));
     }
-    out.flush()
+    out.flush()?;
+    Ok(mode)
 }
 
 /// Where `needle` first occurs in `haystack` (ids in any case, as `count` counts them).
@@ -225,6 +235,17 @@ mod tests {
     fn cut(bytes: &[u8], cut: Cut) -> io::Result<Vec<Value>> {
         let out = cut_raw(bytes, cut)?;
         Ok(out.split(|b| *b == b'\n').filter(|l| !l.is_empty()).map(|l| serde_json::from_slice(l).unwrap()).collect())
+    }
+
+    #[test]
+    fn a_branch_uses_the_mode_at_its_cut() {
+        let start = b"{\"type\":\"repl-mode\",\"replMode\":true}\n";
+        let end = b"{\"type\":\"repl-mode\",\"replMode\":false}\n";
+        let bytes = [start.as_slice(), end.as_slice()].concat();
+        let at = start.len() as u64;
+        let mode = |cut| copy(&mut bytes.as_slice(), &mut Vec::new(), OLD, NEW, cut).unwrap();
+        assert!(mode(Cut::Before(at)));
+        assert!(!mode(Cut::After(at)));
     }
 
     #[test]

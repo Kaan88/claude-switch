@@ -14,12 +14,14 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub mod accounts;
+pub mod agents_list;
 pub mod archive;
 pub mod branch;
 pub mod bridge;
 pub mod cc_config;
 pub mod cc_status;
 pub mod clock;
+pub mod code_mode;
 pub mod compact;
 pub mod config;
 pub mod delete;
@@ -223,6 +225,8 @@ pub struct Session {
     pub grouping: grouping::Transcript,
     /// The last meaningful transcript record appears to end an assistant turn.
     pub turn_ended: bool,
+    /// The newest Claude Code `repl-mode` record. The background scan reads it with the session.
+    pub code_mode: bool,
     /// True when the transcript contains at least one effective non-error assistant answer.
     pub answered: bool,
     /// Transcript modification time, independent of Desktop activity.

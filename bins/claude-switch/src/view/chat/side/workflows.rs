@@ -13,6 +13,9 @@ use super::paint::{Frame, Line, Lines, ROW};
 use super::*;
 use crate::view::agent_card::last_call;
 
+pub(super) const RESUME_TIP: &str = "Opens Claude Code's list of runs in the terminal. Choose the run there and press p to resume it: \
+     agents that finished do not run again. Needs Claude Code 2.1.345 or newer.";
+
 /// What a run is, as the row words it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::view) enum RunState {
@@ -231,8 +234,18 @@ impl Details {
             // The call is an item of the main transcript: an agent's view does not hold it.
             Part::Call if model.agent.is_some() => None,
             Part::Call => run.call.map(Action::Jump),
+            Part::Resume => self.resumable(model, run).then_some(Action::Command("/workflows")),
             _ => None,
         }
+    }
+
+    /// Claude Code's `/workflows` can resume the run: it failed or was stopped, and the Claude Code
+    /// that started it is the one in the terminal under this Chat.
+    fn resumable(&self, model: &Model, run: &WorkflowRun) -> bool {
+        self.panels
+            && model.agent.is_none()
+            && matches!(run_state(model, run), RunState::Failed | RunState::Stopped)
+            && model.workflow_listed(run)
     }
 
     /// The tooltip of an agent's row: its state and where that was read.
@@ -285,8 +298,13 @@ impl Details {
                 }
             }
         }
-        let actions =
-            if run.call.is_some() && f.model.agent.is_none() { vec![("Show call", Part::Call)] } else { Vec::new() };
+        let mut actions = Vec::new();
+        if self.resumable(f.model, run) {
+            actions.push(("Resume in /workflows", Part::Resume));
+        }
+        if run.call.is_some() && f.model.agent.is_none() {
+            actions.push(("Show call", Part::Call));
+        }
         if !actions.is_empty() {
             out.push(ROW, Line::Flow(at, Box::new(Line::Actions(0, actions))));
         }

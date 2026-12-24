@@ -438,7 +438,7 @@ fn a_worker_link_leaves_the_tab_as_a_tab_switch_does() {
             let job = crate::opencode_chat_tab::HostAction::ShowWorkerJob("job_4".into(), None);
             app.apply_opencode_actions(tab, std::time::Instant::now(), vec![job]);
         } else {
-            app.detail_control(hit);
+            assert_eq!(app.detail_control(hit), None);
         }
         assert!(app.tabs.workers_shown(), "native: {native}");
         assert!(app.mouse_presses.is_empty(), "native: {native}");

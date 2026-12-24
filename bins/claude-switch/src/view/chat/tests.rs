@@ -20,7 +20,17 @@ fn ready() -> Signals<'static> {
         working: false,
         typed: false,
         resting: false,
+        polling: false,
     }
+}
+
+#[test]
+fn a_wait_for_a_code_mode_script_is_no_wait_for_the_user() {
+    let silent = Signals { phase: Some(ChatPhase::Active), quiet_for: TOOL_WAIT, ..ready() };
+    assert_eq!(assess(silent), (Gate::Check, Some(Reason::Tool)));
+    assert_eq!(assess(Signals { polling: true, ..silent }), (Gate::Running, None));
+    let call = Signals { pending_for: Some(TOOL_WAIT), polling: true, ..silent };
+    assert_eq!(assess(call), (Gate::Running, None));
 }
 
 #[test]

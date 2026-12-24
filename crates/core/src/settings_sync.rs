@@ -30,7 +30,7 @@ mod review_tests;
 
 /// The choices `/config` keeps in `.claude.json` rather than `settings.json`, which every sharing
 /// account gets too. Account details, counters and per-project state are never among them.
-pub const PREFS: [&str; 14] = [
+pub const PREFS: [&str; 15] = [
     "claudeInChromeDefaultEnabled",
     "autoCompactEnabled",
     "autoConnectIde",
@@ -41,6 +41,7 @@ pub const PREFS: [&str; 14] = [
     "messageIdleNotifThresholdMs",
     "preferredNotifChannel",
     "showExpandedTodos",
+    "showNotificationPreviews",
     "showTurnDuration",
     "terminalProgressBarEnabled",
     "todoFeatureEnabled",
