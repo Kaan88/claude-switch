@@ -4741,8 +4741,9 @@ What it lists, in groups:
   --not --remotes --` counts commits absent from remote-tracking
   refs. These commands use a scrubbed Git environment, with lazy fetch, tracing and optional locks
   disabled. They inspect registrations, refs and commits. The scan never runs `git status`,
-  `git diff`, `git ls-files`, or any command that reads the index or compares checkout content; only a
-  confirmed removal does. Rows show activity, size and whether uncommitted work was not checked. Existing checkouts offer a copyable `git -C <path> status`
+  `git diff`, `git ls-files`, or any command that reads the index or compares checkout content.
+  A confirmed build folder removal uses `git ls-files`. Registered worktrees stay in place.
+  Rows show activity, size and whether uncommitted work was checked. Existing checkouts offer a copyable `git -C <path> status`
   command. Missing checkouts offer a `git worktree prune` dry-run command for reviewing registrations.
 - **Folders that once were worktrees**: a folder whose `.git` file names a `.git/worktrees/<name>`
   record that is confirmed missing (`NotFound`) and whose main repository's `git worktree list
@@ -4812,9 +4813,11 @@ move or the sentence that says why the row is only reported.
 
 One question names the number, the size and every path of what goes, per kind; a folder inside another chosen
 one goes with it and is counted once. A worker then takes one item at a time. It opens the item and keeps it
-open, so that no other folder or file can get its identity, does the long checks, and then looks a second time
-at everything that is quick to check: the sessions in use, the tag, the marker. Directly before the move the path must
-still lead to the item that was opened. What stays says why on its row. Closing the page does not stop
+open and checks its identity before and after the final inspection. Once the Recycle Bin has finished
+its checks, the worker checks the item again. It walks the build folder again and asks Git whether any file
+is now tracked. It verifies the former worktree marker is still a single line and checks that Git still
+leaves the folder out. For a handover it checks the note’s age, its unopened marker and open sessions again
+under the retention lock. Cancelling during the check keeps the item. What stays says why on its row. Closing the page does not stop
 the moves, and a page opened meanwhile shows them and looks again at the end.
 
 What is in use comes from this window's tabs (sleeping ones and native chats included), Claude Code's records
@@ -4831,8 +4834,9 @@ files (`report.html` and `report_files`), and with a progress sink that ends any
 whole item to the Recycle Bin, so it cannot turn into a permanent delete and asks nothing. The shell
 refuses a folder in which a program has a file open. Afterwards the item kept open must be found in the
 Recycle Bin. The bin takes no path past 200 UTF-16 units and nothing larger than its own limit;
-such a folder stays and its row says so. On Linux a move is only ever a rename into the home Trash: on another
-drive it stays, because a copy followed by a delete loses what is written meanwhile. macOS uses the system's Trash.
+such a folder stays and its row says so. On Linux the move uses `renameat2(RENAME_NOREPLACE)` into the home
+Trash. A competing file keeps its name and Switch tries another. A move across drives or on a filesystem
+without this guarantee is refused. macOS uses the system's Trash.
 
 Each Git command has 30 seconds and is then ended with everything it started, and the item stays. When the
 window is asked to close, the checks stop, what did not move yet stays, and the window waits only for the

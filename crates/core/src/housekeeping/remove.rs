@@ -211,13 +211,9 @@ pub fn remove(
     bin: &dyn Bin,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(), String> {
-    let go_on = || if cancelled() { Err("It was stopped before it moved.".to_owned()) } else { Ok(()) };
+    let go_on = || check_cancelled(cancelled);
     match item {
-        Removal::Note(path) => {
-            let places = in_use()?;
-            go_on()?;
-            crate::compact::recycle_note(roots, path, &|id| places.active.contains(&id.to_ascii_lowercase()), bin)
-        }
+        Removal::Note(path) => crate::compact::recycle_note(roots, path, &|| Ok(in_use()?.active), &go_on, bin),
         Removal::Build(_) if !cfg!(windows) => Err(ONLY_ON_WINDOWS.to_owned()),
         Removal::Build(path) => remove_build(path, in_use, bin, cancelled),
         Removal::Former { repo, path } => {
@@ -229,13 +225,16 @@ pub fn remove(
     }
 }
 
+fn check_cancelled(cancelled: &dyn Fn() -> bool) -> Result<(), String> {
+    if cancelled() { Err("It was stopped before it moved.".to_owned()) } else { Ok(()) }
+}
+
 pub(super) fn remove_build(
     path: &Path,
     in_use: &dyn Fn() -> Result<Places, String>,
     bin: &dyn Bin,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(), String> {
-    let go_on = || if cancelled() { Err("It was stopped before it moved.".to_owned()) } else { Ok(()) };
     let held = folder(path)?;
     let may_go = || {
         let places = in_use()?;
@@ -244,7 +243,12 @@ pub(super) fn remove_build(
     may_go()?;
     untracked(&held.path)?;
     stands_alone(&held.path, cancelled)?;
-    recycle(&held, bin, || may_go().and_then(|()| go_on()))
+    recycle(&held, bin, || {
+        stands_alone(&held.path, cancelled)?;
+        untracked(&held.path)?;
+        may_go()?;
+        check_cancelled(cancelled)
+    })
 }
 
 /// The folder at `path`, held so that nothing else can pass for it, under the system's own
@@ -329,9 +333,7 @@ pub(super) fn stands_alone(root: &Path, cancelled: &dyn Fn() -> bool) -> Result<
     let mut newest = std::fs::symlink_metadata(root).and_then(|meta| meta.modified()).map_err(unread)?;
     let mut folders = vec![root.to_owned()];
     while let Some(folder) = folders.pop() {
-        if cancelled() {
-            return Err("It was stopped before it moved.".into());
-        }
+        check_cancelled(cancelled)?;
         for entry in std::fs::read_dir(&folder).map_err(unread)? {
             let entry = entry.map_err(unread)?;
             let path = entry.path();
@@ -366,9 +368,9 @@ pub(super) fn stands_alone(root: &Path, cancelled: &dyn Fn() -> bool) -> Result<
 /// Moves the folder after `last` looked once more at what may have changed during the checks. The
 /// shell moves a folder whole or not at all: it refuses one in which a program works or has a file
 /// open.
-fn recycle(held: &Held, bin: &dyn Bin, last: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
-    bin.check_recycle_only(&held.path).map_err(|e| format!("The Recycle Bin cannot take it: {e}."))?;
-    last()?;
-    check_path(&held.path).map_err(|e| format!("It could not be checked ({e})."))?;
-    held.recycle(bin)
+fn recycle(held: &Held, bin: &dyn Bin, last: impl Fn() -> Result<(), String>) -> Result<(), String> {
+    held.recycle(bin, || {
+        last()?;
+        check_path(&held.path).map_err(|e| format!("It could not be checked ({e})."))
+    })
 }

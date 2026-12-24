@@ -327,6 +327,11 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
 
 ## Completed follow-ups
 
+- **Housekeeping final checks** (2026-12-24). The worker rechecks build contents, the Git index, former
+  worktree markers, handover notes, active sessions and cancellation after the bin check. Linux Trash names
+  are claimed without replacement. Tests use temporary projects and a test bin. Nobody tried this revision
+  in a running Windows window or with the system Recycle Bin.
+
 - **The m7 branch** (`integrate/m7`, 2026-12-24): #205, #207 and #209 fitted together. Up in an empty box of a native tab recalls the
   last message and no longer enters a waiting permission card. When a turn fails, a message that waited for a goal or a picture
   check is held behind the ones given back. Not seen in the running app.

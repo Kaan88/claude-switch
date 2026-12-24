@@ -441,7 +441,7 @@ fn the_linux_trash_takes_a_folder_by_a_rename_or_not_at_all() {
     };
     for (n, name) in ["some folder", "some folder.2"].into_iter().enumerate() {
         let folder = make(&t.0.join(format!("work-{n}")).join("some folder"));
-        rename_into_trash(&folder, &trash).unwrap();
+        rename_into_trash(&folder, &trash, &|| Ok(())).unwrap();
         assert!(!folder.exists());
         assert_eq!(std::fs::read_to_string(trash.join("files").join(name).join("a file")).unwrap(), "kept");
         let note = std::fs::read_to_string(trash.join("info").join(format!("{name}.trashinfo"))).unwrap();
@@ -451,7 +451,7 @@ fn the_linux_trash_takes_a_folder_by_a_rename_or_not_at_all() {
     let shm = std::path::Path::new("/dev/shm");
     if std::fs::metadata(shm).is_ok_and(|m| m.dev() != std::fs::metadata(&t.0).unwrap().dev()) {
         let folder = make(&shm.join(format!("switch-trash-{}", std::process::id())));
-        let result = rename_into_trash(&folder, &trash);
+        let result = rename_into_trash(&folder, &trash, &|| Ok(()));
         let whole = folder.join("a file").is_file();
         std::fs::remove_dir_all(&folder).unwrap();
         assert!(result.unwrap_err().to_string().contains("another drive") && whole);

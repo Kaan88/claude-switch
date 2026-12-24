@@ -504,7 +504,11 @@ fn own_marker(tree: &Path) -> Option<Marker> {
         return None;
     }
     let text = String::from_utf8(crate::read_bounded(&dot, 4096).ok()?).ok()?;
-    let gitdir = tree.join(text.trim().strip_prefix("gitdir:")?.trim());
+    let mut lines = text.lines();
+    let gitdir = tree.join(lines.next()?.strip_prefix("gitdir:")?.trim());
+    if lines.next().is_some() {
+        return None;
+    }
     match std::fs::symlink_metadata(&gitdir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         _ => return None,

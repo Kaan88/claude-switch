@@ -895,20 +895,25 @@ pub fn note_in_use(roots: &Roots, path: &Path, active: &dyn Fn(&str) -> bool) ->
 pub fn recycle_note(
     roots: &Roots,
     path: &Path,
-    active: &dyn Fn(&str) -> bool,
+    active: &dyn Fn() -> Result<std::collections::HashSet<String>, String>,
+    go_on: &dyn Fn() -> Result<(), String>,
     bin: &dyn crate::delete::Bin,
 ) -> Result<(), String> {
     let dir = directory(roots, false).map_err(|e| format!("The notes could not be read ({e})."))?;
     let _lock = crate::util::lock_beside(&dir.join("retention")).map_err(|e| format!("The notes are in use ({e})."))?;
     let held = crate::delete::Held::open(path).map_err(|_| "It is no longer there.".to_owned())?;
-    if !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && !reparse(&meta)) {
-        return Err("It is no longer there.".into());
-    }
-    if let Some(why) = note_in_use(roots, path, active) {
-        return Err(why.into());
-    }
-    bin.check_recycle_only(path).map_err(|e| format!("The Recycle Bin cannot take it: {e}."))?;
-    held.recycle(bin)
+    let may_go = || {
+        let sessions = active()?;
+        if !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && !reparse(&meta)) {
+            return Err("It is no longer there.".into());
+        }
+        if let Some(why) = note_in_use(roots, path, &|id| sessions.contains(&id.to_ascii_lowercase())) {
+            return Err(why.into());
+        }
+        go_on()
+    };
+    may_go()?;
+    held.recycle(bin, may_go)
 }
 
 /// Publish a new Markdown file atomically; never replace any existing path.

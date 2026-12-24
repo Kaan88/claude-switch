@@ -19,6 +19,13 @@ pub trait Bin: Send + Sync {
 
     /// Moves one file or folder to the Recycle Bin only, never falling back to a permanent delete.
     fn recycle_only(&self, path: &Path) -> io::Result<()> {
+        self.recycle_only_if(path, &|| Ok(()))
+    }
+
+    /// Run the caller's last check after the bin's own (possibly slow) preflight.
+    fn recycle_only_if(&self, path: &Path, last: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
+        self.check_recycle_only(path)?;
+        last()?;
         self.recycle(path)
     }
 
@@ -84,11 +91,16 @@ impl Held {
     }
 
     /// Moves it to the Recycle Bin and nowhere else, and checks that it arrived.
-    pub fn recycle(&self, bin: &dyn Bin) -> Result<(), String> {
-        if !self.in_place() {
-            return Err("Something else is in its place now.".into());
-        }
-        bin.recycle_only(&self.path).map_err(|e| format!("It could not be moved to the Recycle Bin ({e})."))?;
+    pub fn recycle(&self, bin: &dyn Bin, check: impl Fn() -> Result<(), String>) -> Result<(), String> {
+        let same = || {
+            if self.in_place() { Ok(()) } else { Err(io::Error::other("Something else is in its place now.")) }
+        };
+        bin.recycle_only_if(&self.path, &|| {
+            same()?;
+            check().map_err(io::Error::other)?;
+            same()
+        })
+        .map_err(|e| format!("It could not be moved to the Recycle Bin ({e})."))?;
         if self.in_place() {
             return Err("It is still there.".into());
         }
@@ -138,8 +150,9 @@ impl Bin for RecycleBin {
     }
 
     #[cfg(windows)]
-    fn recycle_only(&self, path: &Path) -> io::Result<()> {
+    fn recycle_only_if(&self, path: &Path, last: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
         self.check_recycle_only(path)?;
+        last()?;
         windows_recycle_only::recycle_only(&exact_shell_path(path)?)
     }
 
@@ -155,12 +168,12 @@ impl Bin for RecycleBin {
     /// Only a rename into the home Trash. The `trash` crate copies to another drive and then deletes
     /// the original, and what is written meanwhile would be lost.
     #[cfg(target_os = "linux")]
-    fn recycle_only(&self, path: &Path) -> io::Result<()> {
+    fn recycle_only_if(&self, path: &Path, last: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
         let absolute = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
         let data = absolute("XDG_DATA_HOME")
             .or_else(|| Some(absolute("HOME")?.join(".local/share")))
             .ok_or_else(|| io::Error::other("there is no home folder for the Trash"))?;
-        rename_into_trash(path, &data.join("Trash"))
+        rename_into_trash(path, &data.join("Trash"), last)
     }
 
     /// The macOS Trash, through NSFileManager: no Finder scripting, so no permission to ask
@@ -221,7 +234,7 @@ impl Bin for RecycleBin {
 /// Moves `path` into the freedesktop Trash at `trash` by a rename alone, with the note that says
 /// where it was. Across drives it fails and nothing changed.
 #[cfg(target_os = "linux")]
-fn rename_into_trash(path: &Path, trash: &Path) -> io::Result<()> {
+fn rename_into_trash(path: &Path, trash: &Path, last: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::DirBuilderExt as _;
@@ -247,24 +260,20 @@ fn rename_into_trash(path: &Path, trash: &Path) -> io::Result<()> {
         let to = files.join(&own);
         own.push(".trashinfo");
         let note = info.join(&own);
-        // The note is made first and only once, which claims the name.
+        // Reserve the metadata first, then claim the file name in the rename itself.
         let mut claimed = match std::fs::OpenOptions::new().write(true).create_new(true).open(&note) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         };
-        let taken = std::fs::symlink_metadata(&to).is_ok();
-        let moved = if taken {
-            Ok(())
-        } else {
-            writeln!(claimed, "[Trash Info]\nPath={from}\nDeletionDate={}", local_time())
-                .and_then(|()| rename_trash_entry(path, &to))
-        };
-        if taken || moved.is_err() {
+        let moved = writeln!(claimed, "[Trash Info]\nPath={from}\nDeletionDate={}", local_time())
+            .and_then(|()| last())
+            .and_then(|()| rename_trash_entry(path, &to));
+        if moved.is_err() {
             let _ = std::fs::remove_file(&note);
         }
         match moved {
-            Ok(()) if taken => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
                 return Err(io::Error::other("it is on another drive than the Trash"));
             }
@@ -276,7 +285,15 @@ fn rename_into_trash(path: &Path, trash: &Path) -> io::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn rename_trash_entry(path: &Path, to: &Path) -> io::Result<()> {
-    std::fs::rename(path, to)
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    let from = CString::new(path.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: the two NUL-terminated names stay live through the call. Claiming
+    // the .trashinfo file does not reserve the destination against other programs.
+    let rc =
+        unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE) };
+    if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
 /// The local time as the Trash writes it.
