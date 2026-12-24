@@ -79,14 +79,6 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
 - **"Open a copy, then delete the original…" does not check that the copy is complete.** Read in the code: `delete.rs`,
   `copy_written`, looks only for the copy's id and the original's last message, so an original whose copy lacks earlier messages,
   or its subagent and tool output files, goes to the Recycle Bin. Fixed on `fix/accounts-just-work` (30e8c383), not merged.
-- **A native tab's compaction summary loses IDs, branches and commits** (found 2026-12-22 in the owner's coordinator chat). To
-  see it: let a long native chat with background jobs, worktrees and subagents compact, then read the summary. After six
-  compactions that chat's summary said "IDs, worktrees, branches, and commit hashes are unknown", though the chat had them.
-  Probable cause, not proven: `crates/core/src/compact.rs` gives an outside writer only answers and fixed tool categories
-  (`Work::consented`), and asks for about 700 characters a section. To do: have Switch add these facts itself, from its own
-  records and after the writer's text: running background commands and subagents with their IDs, and the worktrees, branches
-  and commits last used. Redact them as the rest is, and keep what an outside writer is sent unchanged.
-
 ### Asked for by the owner
 
 - **Opening a session in another account should just work, without the question about copying the chat** (built on `fix/accounts-just-work`; needs main, a review and a full run) (owner,
@@ -295,6 +287,8 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
 - claude-workers items (2026-12-14): closing lost jobs and cancelling a queued job are done there; the concurrency limit, a shared MCP bridge, same-account jobs as subagents (on hold for anthropics/claude-code#97074) and `codexCommand`'s labels are tracked in claude-workers' own `docs/TODO.md` (4b8a170). A queued job can be cancelled by writing `<WORKERS_STATE_DIR>/<job id>.cancel`.
 
 ## Completed follow-ups
+- Native summaries keep running work IDs and recent Git details. Covered by automated tests. No Windows window check.
+
 - Switch removes the private OpenCode sessions it creates for handovers and search. Covered by automated tests. No Windows window check.
 
 - A long subagent title wraps on permission cards. Allow becomes available after the whole scope has been visible. Covered by automated tests. No Windows window check.

@@ -2357,3 +2357,128 @@ fn each_initial_excerpt_has_a_request_before_recovery_attempts() {
     assert!(written.text.contains("one finding"));
     assert!(model.model_requests().len() > 24);
 }
+
+#[test]
+fn switch_adds_local_git_records_after_the_outside_writer_returns() {
+    let dir = Dir::new("local-facts");
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").current_dir(&dir.0).args(args).output().unwrap();
+        assert!(out.status.success(), "{:?}", out.stderr);
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-b", "topic/private-record"]);
+    git(&["-c", "user.name=Local", "-c", "user.email=local@example.com", "commit", "--allow-empty", "-m", "initial"]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("git", "Bash", serde_json::json!({"command":"git worktree list --porcelain"}))],
+            Tokens { input: 210_000, ..Default::default() },
+        ),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let hash = commit.clone();
+    let policy = Policy::new(
+        HardPoint::Tokens(16_000),
+        Arc::new(move |data, _, _| {
+            data.make("", 60_000, |input| {
+                assert!(!input.contains(&hash) && !input.contains("topic/private-record"));
+                Ok(r#"{"goal":"outside-checkpoint"}"#.into())
+            })
+        }),
+    );
+    let (s, rx) = long(&model, &dir, policy);
+    s.send("Inspect the repository");
+    while !s.is_asking() {
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+    s.answer("git", Answer::Once);
+    assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
+    let history = s.conversation();
+    let text = history.messages().iter().find(|m| m.is_compaction_summary()).unwrap().as_concat_text();
+    assert!(
+        text.contains("outside-checkpoint")
+            && text.contains("topic/private-record")
+            && text.contains(&commit)
+            && text.contains("Worktree"),
+        "{text}"
+    );
+}
+
+#[test]
+fn switch_adds_local_running_ids_without_sending_them_to_the_writer() {
+    let dir = Dir::new("running-facts");
+    let ask = || {
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("b", "Bash", serde_json::json!({"command":"echo test"}))],
+            Tokens::default(),
+        )
+    };
+    let wait = if cfg!(windows) { "Start-Sleep -Seconds 60" } else { "sleep 60" };
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call(
+                "bg",
+                "Bash",
+                serde_json::json!({"command":wait,"description":"Local sleeper","run_in_background":true}),
+            )],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call(
+                "task",
+                "Task",
+                serde_json::json!({"description":"Local reviewer","prompt":"check","run_in_background":true}),
+            )],
+            Tokens::default(),
+        ),
+        ask(),
+        ask(),
+        fake::anthropic_turn(&["waiting"], &[], Tokens::default()),
+    ]);
+    let policy = Policy::new(
+        HardPoint::Tokens(400_000),
+        Arc::new(|data, _, _| {
+            data.make("", 60_000, |request| {
+                assert!(
+                    !request.contains("Local sleeper")
+                        && !request.contains("Local reviewer")
+                        && !request.contains("bash_1")
+                );
+                Ok(r#"{"goal":"public summary"}"#.into())
+            })
+        }),
+    );
+    let (s, rx) = long(&model, &dir, policy.clone());
+    s.send("Inspect");
+    let wait_for = |check: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !check() {
+            assert!(Instant::now() < deadline);
+            let _ = rx.recv_timeout(Duration::from_millis(50));
+        }
+    };
+    wait_for(&|| s.is_asking());
+    s.answer("bg", Answer::Once);
+    wait_for(&|| s.is_asking() && s.children().iter().any(|c| !c.asks.is_empty()));
+    s.answer("b", Answer::Reject);
+    wait_for(&|| !s.is_running() && !s.is_asking());
+    let id = s.children()[0].id.clone();
+    let shell = s.shells()[0].id.clone();
+    let file = dir.0.join("long.jsonl");
+    let data = claude_switch_core::compact::Handover::read(
+        claude_switch_core::sessions::read_transcript(&file).unwrap(),
+        "native".into(),
+    )
+    .unwrap()
+    .native(true);
+    let snapshot = s.summary_snapshot().unwrap();
+    let owner = snapshot.owner().clone();
+    let summary = policy.write(data, snapshot, Ok(&owner), &|| false).unwrap();
+    s.stop();
+    s.end_shells();
+    assert!(summary.text.contains(&id) && summary.text.contains(&shell), "{}", summary.text);
+}

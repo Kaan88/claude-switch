@@ -192,6 +192,7 @@ pub const SUMMARY_FAILED: &str =
 pub(crate) type Current = dyn Fn() -> Result<(Config, Arc<Capture>), String> + Send + Sync;
 
 pub(crate) struct Running {
+    pub active: super::records::Active,
     /// The user was told that the window is not known and too small as assumed.
     pub window_told: Arc<AtomicBool>,
     pub parts: Arc<Preparation>,
@@ -329,6 +330,7 @@ impl Running {
             let used = self.used.clone();
             let source = Snapshot::new(&config, conversation.clone(), Some(capture), self.redactor())
                 .track(self.current.clone())
+                .with_work(self.active.clone())
                 .retry_transient(allow_retry)
                 .parts_started(parts_started.clone())
                 .held(self.parts.hold());

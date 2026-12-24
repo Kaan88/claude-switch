@@ -67,6 +67,7 @@ impl Written {
 }
 
 pub struct Snapshot {
+    active: Option<super::records::Active>,
     owner: Config,
     pub(super) current: Option<Arc<super::running::Current>>,
     history: Conversation,
@@ -95,6 +96,7 @@ impl Snapshot {
 
     pub(crate) fn new(owner: &Config, history: Conversation, capture: Option<Arc<Capture>>, redact: Redactor) -> Self {
         Self {
+            active: None,
             owner: owner.clone(),
             history,
             capture,
@@ -104,6 +106,11 @@ impl Snapshot {
             parts_started: None,
             hold: None,
         }
+    }
+
+    pub(crate) fn with_work(mut self, active: super::records::Active) -> Self {
+        self.active = Some(active);
+        self
     }
 
     pub(crate) fn track(mut self, current: Arc<super::running::Current>) -> Self {
@@ -207,7 +214,11 @@ impl Evidence {
             limit,
             self.public.is_checkpoint(),
         );
-        let text = redact.text(&self.public.append_context(text)).into_owned();
+        let mut text = self.public.append_context(text);
+        if !self.public.preparing_parts() {
+            super::records::append(&mut text, &self.source.history, self.source.active.as_ref(), &redact);
+        }
+        let text = redact.text(&text).into_owned();
         Ok(Written { text, archived_findings, destination: None })
     }
     /// Resolve after fallback. The immutable destination checked here is

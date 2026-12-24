@@ -2036,6 +2036,7 @@ impl Session {
         let (config, capture) = self.inner.summary_client()?;
         let inner = self.inner.clone();
         Ok(crate::compaction::Snapshot::new(&config, self.conversation(), Some(capture), self.redactor())
+            .with_work(inner.active_records())
             .track(Arc::new(move || inner.summary_client()))
             .held(hold))
     }
@@ -4121,6 +4122,32 @@ impl Inner {
         (!state.running && !state.reverting && state.asking.is_empty() && !state.closed).then_some(state)
     }
 
+    fn active_records(self: &Arc<Self>) -> crate::compaction::records::Active {
+        let inner = self.clone();
+        Arc::new(move || {
+            let mut jobs: Vec<_> = inner
+                .tools
+                .context()
+                .shells
+                .list_for(inner.shell_owner_filter())
+                .into_iter()
+                .filter(|job| job.ended.is_none())
+                .map(|job| (job.id, job.title))
+                .collect();
+            if let Some(children) = &inner.subagents {
+                use crate::subagents::ChildState;
+                jobs.extend(
+                    children
+                        .list()
+                        .into_iter()
+                        .filter(|c| matches!(c.state, ChildState::Waiting | ChildState::Asking | ChildState::Running))
+                        .map(|c| (c.id, c.title)),
+                );
+            }
+            jobs
+        })
+    }
+
     fn shell_owner_filter(&self) -> Option<&str> {
         self.config.child.then_some(self.id.as_str())
     }
@@ -4486,6 +4513,7 @@ impl Inner {
             ));
         let inference = match (&self.config.compaction, &self.file) {
             (Some(policy), Some(file)) => Step::Inference(Arc::new(crate::compaction::Running {
+                active: self.active_records(),
                 runner,
                 verified: verified.clone(),
                 current: {

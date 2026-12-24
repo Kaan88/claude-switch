@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- Native summaries keep running work IDs and recent Git details.
+
 - Switch removes the private OpenCode sessions it creates for handovers and search.
 
 - A long subagent title wraps on permission cards. Allow becomes available after the whole scope has been visible.
