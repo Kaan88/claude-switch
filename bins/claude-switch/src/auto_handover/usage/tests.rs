@@ -161,3 +161,19 @@ fn the_newer_of_a_reading_and_a_refusal_counts() {
     st.usage.set_reading("work", Some(unknown(600_000)));
     assert!(st.usage.out_since("work", now).is_none(), "too old to tell without a reset time");
 }
+
+#[test]
+fn a_limit_refusal_at_landing_opens_the_other_account_without_a_retry() {
+    use crate::auto_handover::landing::{Failure, Found};
+    let (mut st, tab, session) = window();
+    st.usage.set_reading("main", None);
+    let t = st.tabs.get_mut(tab).unwrap();
+    t.auto.done = Some(session.clone());
+    t.handover_card = Some(Card::new(&session, Phase::Summary, Instant::now()));
+    let failure = Failure { why: REFUSED.into(), ask: false };
+    assert!(st.landing_ended(tab, &session, &Found::default(), Err(failure)).is_none());
+    assert_eq!(chosen(&st).map(|c| c.0), Some("work"));
+    assert!(st.tab_out_of_usage(tab));
+    assert!(st.auto_lands_later(tab).is_none());
+    assert!(st.tabs.get(tab).unwrap().handover_card.is_none());
+}
