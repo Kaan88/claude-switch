@@ -456,8 +456,8 @@ struct Inner {
     ask_reasons: Arc<Mutex<HashMap<String, String>>>,
     /// The model calls since the user's last message, shared with the children and the reviewer.
     calls: Arc<Calls>,
-    /// Effective context window for this session (versioned; `None` = unset/catalogue default).
     opening_context: OpeningContext,
+    /// Effective context window for this session (versioned; `None` = unset/catalogue default).
     effective_window: Arc<Mutex<WindowState>>,
 }
 
@@ -975,8 +975,7 @@ pub struct OpeningContext {
 }
 
 impl OpeningContext {
-    fn read(history: &Conversation, config: &Config, tools: &Tools) -> Self {
-        let messages = history.messages();
+    fn read(messages: &[Message], config: &Config, tools: &Tools) -> Self {
         if messages.is_empty() {
             return Self { tokens: Some(0), ..Self::default() };
         }
@@ -985,9 +984,9 @@ impl OpeningContext {
                 return Self { compacted: true, ..Self::default() };
             }
             if m.role == rmcp::model::Role::Assistant
-                && let Some(tokens) = m.metadata.operation_note("native", "context").and_then(|n| n.as_u64())
-                && tokens > 0
+                && let Some(count) = m.metadata.operation_note("native", "context")
             {
+                let Some(tokens) = count.as_u64().filter(|n| *n > 0) else { break };
                 return Self { tokens: Some(tokens), ..Self::default() };
             }
         }
@@ -1466,6 +1465,10 @@ impl Session {
             parts: Arc::default(),
             window_told: Arc::default(),
         };
+        // Even a fully staged undo can be redone before the next request.
+        if file.is_some() && !config.child && !history.messages().is_empty() {
+            events.parts.restored();
+        }
         let mut history = history;
         let mut records = file.as_ref().map(|h| std::mem::take(&mut *h.work.lock().unwrap())).unwrap_or_default();
         let known = records.len();
@@ -1660,11 +1663,9 @@ impl Session {
         let titling = Arc::new(AtomicBool::new(file.as_ref().is_some_and(|f| f.title().is_some())));
         let cwd_id = claude_switch_core::config::permission_folder_key(&config.cwd);
         let opening_context = if file.is_some() && !config.child {
-            let active = store.snapshot_before(undo.staged_message_id().as_deref());
-            if !active.messages().is_empty() {
-                events.parts.restored();
-            }
-            OpeningContext::read(&active, &config, &tools)
+            store.with_before(undo.staged_message_id().as_deref(), |active| {
+                OpeningContext::read(active, &config, &tools)
+            })
         } else {
             OpeningContext::default()
         };

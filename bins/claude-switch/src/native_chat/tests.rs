@@ -4709,3 +4709,30 @@ fn task_effort_in_a_model_name_also_reaches_the_card() {
     let reopened = saved_pane(&model, &dir);
     assert_eq!(reopened.status.panels.children[0].model.as_ref().unwrap().effort(), "low");
 }
+
+#[test]
+fn restored_context_never_skips_a_newer_legacy_count() {
+    let dir = crate::testing::Scratch::created("native-meter-mixed");
+    let model = FakeModel::start(vec![counted_answer(81_000), counted_answer(190_000)]);
+    let mut pane = saved_pane(&model, &dir);
+    saved_turn(&mut pane, 1);
+    saved_turn(&mut pane, 2);
+    drop(pane);
+    let file = dir.join("saved.jsonl");
+    let mut old = String::new();
+    for line in std::fs::read_to_string(&file).unwrap().lines() {
+        let mut record: serde_json::Value = serde_json::from_str(line).unwrap();
+        if record["message"]["usage"]["input_tokens"] == 190_000 {
+            record
+                .pointer_mut("/native/metadata/operations/native")
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove("context");
+        }
+        old.push_str(&format!("{record}\n"));
+    }
+    std::fs::write(&file, old).unwrap();
+    let pane = saved_pane(&model, &dir);
+    assert!(pane.status.panels.context.tokens_estimated, "{:?}", pane.status.panels.context.tokens);
+}

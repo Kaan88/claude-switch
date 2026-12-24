@@ -275,12 +275,16 @@ impl Store {
     }
 
     pub(crate) fn snapshot_before(&self, boundary: Option<&str>) -> Conversation {
+        self.with_before(boundary, |messages| Conversation::new_unvalidated(messages.iter().cloned()))
+    }
+
+    pub(crate) fn with_before<T>(&self, boundary: Option<&str>, read: impl FnOnce(&[Message]) -> T) -> T {
         let conversation = self.conversation.lock().unwrap();
         let messages = conversation.messages();
         let end = boundary.map_or(messages.len(), |id| {
             messages.iter().position(|message| message.id.as_deref() == Some(id)).unwrap_or(0)
         });
-        Conversation::new_unvalidated(messages[..end].iter().cloned())
+        read(&messages[..end])
     }
 
     pub(crate) fn has_submission(&self, id: &str) -> bool {

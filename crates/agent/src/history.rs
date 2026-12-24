@@ -2181,7 +2181,7 @@ fn read<R: Read + Seek>(
             told.retain(|k| !passed.contains(&k.as_str()));
         }
         match parse(&record) {
-            Some(Line::Message(m)) => {
+            Some(Line::Message(mut m)) => {
                 // A short write can leave a whole notice and only half of the submission that
                 // releases it. Ignore that prefix.
                 if let Some((id, notice)) = prefix.take()
@@ -2200,14 +2200,18 @@ fn read<R: Read + Seek>(
                     submissions.insert(id.to_owned());
                 }
                 *users += u64::from(crate::news::own(&m));
-                conversation.push(m);
                 let usage = &record["message"]["usage"];
-                counted.push(
-                    record["type"] == "assistant"
-                        && ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
-                            .iter()
-                            .any(|field| usage[field].as_i64().is_some_and(|n| n > 0)),
-                );
+                let has_count = record["type"] == "assistant"
+                    && ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
+                        .iter()
+                        .any(|field| usage[field].as_i64().is_some_and(|n| n > 0));
+                // An older writer can append to a new file. Mark an unsplit count as
+                // unknown so opening cannot fall back to a measurement from before it.
+                if has_count && m.metadata.operation_note("native", "context").is_none() {
+                    m.metadata.set_operation_note("native", "context", Value::Null);
+                }
+                counted.push(has_count);
+                conversation.push(m);
                 if record["type"] == "assistant" {
                     if let Some(nanos) = record["native_cost_nanos"].as_u64() {
                         cost.nanos = cost.nanos.saturating_add(nanos);
