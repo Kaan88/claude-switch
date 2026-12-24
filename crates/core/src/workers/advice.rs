@@ -12,6 +12,9 @@ use serde_json::Value;
 use super::{Runs, Worker};
 use crate::usage::{Limit, Reading, Slot};
 
+/// Stale readings can still warn about use, but cannot establish spare room.
+pub const OLD_MS: u64 = 60 * 60_000;
+
 /// The severity of a window its provider refused a request over.
 const REFUSED: &str = "rejected";
 /// How long such a refusal counts, as the bridge has it.
@@ -164,6 +167,9 @@ fn counts(limit: &Limit, model: Option<&str>, now_ms: u64) -> bool {
 
 /// The room a reading leaves a worker that runs `model`, and the limit that says so.
 pub fn room<'a>(reading: Option<&'a Reading>, model: Option<&str>, now_ms: u64) -> (Room, Option<&'a Limit>) {
+    let Some(reading) = reading.filter(|r| r.read_at <= now_ms) else {
+        return (Room::Unknown, None);
+    };
     let of = |limit: &Limit| match (limit.slot, limit.used) {
         _ if limit.severity == REFUSED => Room::Hold,
         (_, used) if used >= 95.0 => Room::Hold,
@@ -173,13 +179,19 @@ pub fn room<'a>(reading: Option<&'a Reading>, model: Option<&str>, now_ms: u64) 
         (_, used) if used >= 60.0 => Room::Finish,
         _ => Room::Free,
     };
-    let limits = reading.into_iter().flat_map(|r| &r.limits).filter(|l| counts(l, model, now_ms));
+    let limits = reading.limits.iter().filter(|l| counts(l, model, now_ms));
     // Without the week's own window nothing is known of the week.
     let week = |l: &&Limit| l.slot != Slot::Session || of(l) == Room::Hold;
-    limits
-        .filter(week)
-        .max_by(|a, b| of(a).cmp(&of(b)).then(a.used.total_cmp(&b.used)))
-        .map_or((Room::Unknown, None), |limit| (of(limit), Some(limit)))
+    limits.filter(week).max_by(|a, b| of(a).cmp(&of(b)).then(a.used.total_cmp(&b.used))).map_or(
+        (Room::Unknown, None),
+        |limit| {
+            let mut room = of(limit);
+            if room == Room::Free && now_ms - reading.read_at > OLD_MS {
+                room = Room::Unknown;
+            }
+            (room, Some(limit))
+        },
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -194,13 +206,28 @@ pub struct Advice<'a> {
 /// another worker's is less so; then the first such one in the file's order. A plan that merely has
 /// no reading never loses to one that has, so the user's choice of default stands.
 pub fn suggest<'a>(task: Task, workers: &'a [Worker], room: impl Fn(&Worker) -> Room) -> Option<Advice<'a>> {
+    suggest_available(task, workers.iter(), room)
+}
+
+/// Like [`suggest`], after the window has excluded workers whose runner is missing.
+pub fn suggest_available<'a>(
+    task: Task,
+    workers: impl Iterator<Item = &'a Worker>,
+    room: impl Fn(&Worker) -> Room,
+) -> Option<Advice<'a>> {
     let fits = |w: &&Worker| (task == Task::Review || !w.read_only) && !matches!(w.runs, Runs::Other(_));
     workers
-        .iter()
         .filter(fits)
         .map(|w| (w, room(w)))
         // `min_by_key` keeps the first of equals: the file's order.
-        .min_by_key(|(w, room)| (if *room == Room::Free { Room::Unknown } else { *room }, !w.is_default))
+        .min_by_key(|(w, room)| {
+            let model = w.model.as_deref().unwrap_or(&w.name).to_ascii_lowercase();
+            let preferred = match task {
+                Task::Build => model.rsplit('/').next().is_some_and(|m| m.starts_with("glm-")),
+                Task::Review => model.contains("astra"),
+            } && *room == Room::Free;
+            ((*room).max(Room::Unknown), !preferred, !w.is_default)
+        })
         .map(|(worker, room)| Advice { task, worker, effort: task.effort(worker), room })
 }
 
@@ -305,5 +332,18 @@ mod tests {
         assert_eq!(room(Some(&r), None, NOW).0, Room::Unknown);
         r.read_at = NOW + 1_000;
         assert_eq!(room(Some(&r), None, NOW).0, Room::Unknown);
+    }
+
+    #[test]
+    fn only_a_healthy_plan_can_prefer_glm_for_builds_or_astra_for_review() {
+        let workers = list(&json!({"default":"ordinary","workers":{
+            "ordinary":{"runs":"claude"},
+            "glm":{"runs":"opencode","model":"zai/glm-5.4"},
+            "astra":{"runs":"codex","model":"gpt-6.3-astra"}
+        }}));
+        let pick = |task, room| suggest(task, &workers, |_| room).unwrap().worker.name.as_str();
+        assert_eq!(pick(Task::Build, Room::Free), "glm");
+        assert_eq!(pick(Task::Review, Room::Free), "astra");
+        assert_eq!(pick(Task::Build, Room::Unknown), "ordinary");
     }
 }

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use claude_switch_core::WorkersUse;
 use claude_switch_core::helpers::WORKERS_REPO;
 use claude_switch_core::usage::Reading;
-use claude_switch_core::workers::advice::{self, Advice, Plans, Task};
+use claude_switch_core::workers::advice::{self, Advice, OLD_MS, Plans, Room, Task};
 use claude_switch_core::workers::{self, Defaults, Runs, Worker};
 use mdshared_app::job::Job;
 use mdshared_ui::settings::{Form, Row};
@@ -39,11 +39,12 @@ const TESTS: u32 = 9500;
 const COPY_GUIDE: u32 = 9500;
 /// The suggestions' Copy buttons, one per [`Task`].
 const COPY_ADVICE: u32 = 9501;
-const LAST: u32 = COPY_ADVICE + Task::ALL.len() as u32;
+const ESTIMATE: u32 = COPY_ADVICE + Task::ALL.len() as u32;
+const LAST: u32 = ESTIMATE + MAX as u32;
+const REMAINING: [&str; 5] = ["Unknown", "Over 40%", "21–40%", "6–20%", "0–5%"];
+const ROOMS: [Room; 5] = [Room::Unknown, Room::Free, Room::Finish, Room::Single, Room::Hold];
 /// The most workers the page lists.
 const MAX: usize = 100;
-/// The age from which a plan's reading is said to be behind, in ms.
-const OLD_MS: u64 = 60 * 60_000;
 /// How long a test may take before it counts as failed.
 const TEST_LIMIT: Duration = Duration::from_secs(300);
 
@@ -64,24 +65,52 @@ pub struct Known {
     pub defaults: Defaults,
     /// The bridge's readings of the workers' own plans.
     pub plans: Plans,
+    pub unavailable: Vec<String>,
 }
 
 thread_local! {
     static KNOWN: RefCell<Option<Known>> = const { RefCell::new(None) };
 }
 
-/// Reads `workers.json` and the engines' settings (small files; on the window's thread).
-pub(crate) fn read(roots: &claude_switch_core::Roots) -> Known {
+/// The bridge files and installed runners are checked together on a worker thread.
+fn read(roots: &claude_switch_core::Roots) -> (Known, Vec<String>) {
     let json = |path: PathBuf| std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok());
     let file: serde_json::Value = json(roots.workers_file()).unwrap_or_default();
     let settings: serde_json::Value = json(roots.primary_cli_dir().join("settings.json")).unwrap_or_default();
     let codex_home = std::env::var_os("CODEX_HOME").map_or_else(|| roots.home.join(".codex"), PathBuf::from);
     let codex = std::fs::read_to_string(codex_home.join("config.toml")).unwrap_or_default();
-    Known {
-        installed: roots.primary_cli_dir().join("mcp-servers").join("workers").is_dir(),
-        workers: workers::list(&file).into_iter().take(MAX).collect(),
-        defaults: Defaults { claude: workers::claude_default(&settings), codex: workers::codex_default(&codex) },
-        plans: Plans::read(&claude_switch_core::bridge::folder(), &codex_home, claude_switch_core::usage::now_ms()),
+    let pieces = crate::workers_tab::pieces(roots);
+    let workers: Vec<_> = workers::list(&file).into_iter().take(MAX).collect();
+    let agy = crate::compact_runner::on_path("agy").is_some();
+    let unavailable = workers
+        .iter()
+        .filter(|w| match w.runs {
+            Runs::Codex => !pieces.codex,
+            Runs::OpenCode => !pieces.opencode,
+            Runs::Antigravity => !agy,
+            Runs::Claude => false,
+            Runs::Other(_) => true,
+        })
+        .map(|w| w.name.clone())
+        .collect();
+    (
+        Known {
+            installed: pieces.workers,
+            workers,
+            unavailable,
+            defaults: Defaults { claude: workers::claude_default(&settings), codex: workers::codex_default(&codex) },
+            plans: Plans::read(&claude_switch_core::bridge::folder(), &codex_home, claude_switch_core::usage::now_ms()),
+        },
+        claude_switch_core::helpers::workers_notes(&pieces),
+    )
+}
+
+/// Start-up and opening Settings share this read. No provider is queried.
+pub(crate) fn start_read(st: &mut AppState) {
+    if let Some(roots) = st.source.roots().cloned()
+        && st.worker_tests.reading.is_none()
+    {
+        st.worker_tests.reading = Job::start(st.wake_fn(), move |_, _| read(&roots)).ok();
     }
 }
 
@@ -125,6 +154,10 @@ fn known() -> Known {
 /// The tests run from the page, by worker, and how each ended.
 #[derive(Default)]
 pub struct Tests {
+    reading: Option<Job<(Known, Vec<String>)>>,
+    /// The user's estimates last only for this visit to the page.
+    estimates: HashMap<String, usize>,
+    minute: u64,
     running: Vec<(String, Job<Result<(), String>>)>,
     ended: HashMap<String, Result<(), String>>,
 }
@@ -161,7 +194,7 @@ fn claude_plan(st: &AppState) -> Option<(String, Option<&Reading>)> {
         WorkersUse::Account(slug) => slug.clone(),
     };
     let account = st.config.accounts.iter().find(|a| a.slug == slug || a.name == slug)?;
-    Some((account.name.clone(), st.usage.reading(&account.slug)))
+    Some((account.name.clone(), if st.config.show_usage { st.usage.reading(&account.slug) } else { None }))
 }
 
 fn reading_of<'a>(st: &'a AppState, k: &'a Known, w: &Worker) -> Option<&'a Reading> {
@@ -169,7 +202,28 @@ fn reading_of<'a>(st: &'a AppState, k: &'a Known, w: &Worker) -> Option<&'a Read
 }
 
 fn advised<'a>(st: &AppState, k: &'a Known, task: Task, now: u64) -> Option<Advice<'a>> {
-    advice::suggest(task, &k.workers, |w| advice::room(reading_of(st, k, w), w.model.as_deref(), now).0)
+    let cli_missing = matches!(crate::pieces::detected(st).cli, claude_switch_core::pieces::Found::Missing);
+    let workers = k
+        .workers
+        .iter()
+        .filter(|w| k.installed && !k.unavailable.contains(&w.name) && !(cli_missing && w.runs == Runs::Claude));
+    advice::suggest_available(task, workers, |w| {
+        let (room, limit) = advice::room(reading_of(st, k, w), w.model.as_deref(), now);
+        if limit.is_none() { ROOMS[estimate(st, w)] } else { room }
+    })
+}
+
+fn estimate(st: &AppState, w: &Worker) -> usize {
+    st.worker_tests.estimates.get(&w.name).copied().unwrap_or_default()
+}
+
+pub(crate) fn set_estimate(st: &mut AppState, id: u32, i: usize) {
+    if let Some(w) = id.checked_sub(ESTIMATE).and_then(|n| known().workers.get(n as usize).cloned())
+        && i < REMAINING.len()
+    {
+        st.worker_tests.estimates.insert(w.name, i);
+        refresh(st);
+    }
 }
 
 /// A name as a one-line row has room for it.
@@ -191,11 +245,17 @@ fn plan_lines(st: &AppState, k: &Known, w: &Worker, now: u64) -> Vec<String> {
     };
     let reading = reading_of(st, k, w);
     let (room, Some(limit)) = advice::room(reading, w.model.as_deref(), now) else {
-        return vec![format!("{plan}: no current usage reading in Switch."), advice::Room::Unknown.advice().into()];
+        let i = estimate(st, w);
+        let line = if i == 0 {
+            format!("{plan}: no current usage reading in Switch.")
+        } else {
+            format!("Your estimate for {}: {} left.", short(&w.name), REMAINING[i])
+        };
+        return vec![line, ROOMS[i].advice().into()];
     };
     let read_at = reading.map_or(0, |r| r.read_at);
     let reset = limit.reset.map_or_else(String::new, |at| {
-        let hours = ((at - (now / 1000) as i64).max(0) + 1800) / 3600;
+        let hours = (at - (now / 1000) as i64).max(0).saturating_add(1800) / 3600;
         if hours >= 48 { format!(", resets in {} days", (hours + 12) / 24) } else { format!(", resets in {hours} h") }
     });
     // Use only grows until the reset, so an old reading is the least it can be.
@@ -227,6 +287,19 @@ fn advice_rows(st: &AppState, k: &Known, n: &mut u32, now: u64) -> Vec<Row> {
     rows.insert(0, Row::header("Before you start a job"));
     rows.extend(plans.into_iter().flatten().map(|line| note(n, line)));
     rows.push(note(n, "A suggestion: Switch starts nothing and changes no worker or account."));
+    for (i, w) in k.workers.iter().enumerate() {
+        if !k.unavailable.contains(&w.name) && advice::room(reading_of(st, k, w), w.model.as_deref(), now).1.is_none() {
+            rows.push(
+                Row::choice(
+                    ESTIMATE + i as u32,
+                    format!("Week left for {}", short(&w.name)),
+                    &REMAINING,
+                    estimate(st, w),
+                )
+                .help("Your estimate for this visit only."),
+            );
+        }
+    }
     rows
 }
 fn advice_text(a: &Advice) -> String {
@@ -320,8 +393,9 @@ pub(crate) fn mark(form: &mut Form) {
 
 /// Fresh data before the Workers page shows.
 pub(crate) fn load(st: &mut AppState) {
-    if let Some(roots) = st.source.roots() {
-        remember(read(roots));
+    st.worker_tests.estimates.clear();
+    if st.source.roots().is_some() {
+        start_read(st);
         crate::pieces::load(st);
     } else if st.source.is_demo() {
         remember(demo());
@@ -340,6 +414,7 @@ fn demo() -> Known {
         workers: workers::list(&file),
         defaults: Defaults { claude: Some("high".into()), codex: None },
         plans: Plans::default(),
+        unavailable: Vec::new(),
     }
 }
 
@@ -354,10 +429,9 @@ pub(crate) fn apply(st: &mut AppState, id: u32) {
     }
     if let Some(&task) = id.checked_sub(COPY_ADVICE).and_then(|i| Task::ALL.get(i as usize)) {
         if let Some(a) = advised(st, &known(), task, claude_switch_core::usage::now_ms()) {
-            if !cfg!(test) {
-                mdshared_ui::platform::set_clipboard_text(&advice_text(&a));
-            }
-            st.toast("Copied".into(), Instant::now());
+            let copied = cfg!(test) || mdshared_ui::platform::set_clipboard_text(&advice_text(&a));
+            let message = if copied { "Copied" } else { "Could not copy the suggestion." };
+            st.toast(message.into(), Instant::now());
         }
         return;
     }
@@ -486,10 +560,24 @@ fn refresh(st: &mut AppState) {
 impl AppState {
     /// The worker tests that ended: said, and shown on the page. True when one ended.
     pub fn take_worker_tests(&mut self) -> bool {
+        let loaded = self.worker_tests.reading.as_ref().and_then(Job::finished);
+        let minute = claude_switch_core::usage::now_ms() / 60_000;
+        let age_changed = self.worker_tests.minute != minute
+            && matches!(&self.dialog,
+            Some(crate::dialogs::Dialog::Settings(s)) if s.category() == WORKERS);
+        self.worker_tests.minute = minute;
+        let changed = loaded.is_some() || age_changed;
+        if let Some(result) = loaded {
+            self.worker_tests.reading = None;
+            if let Some((workers, notes)) = result {
+                self.workers.notes = notes;
+                remember(workers);
+            }
+        }
         let (done, running): (Vec<_>, Vec<_>) =
             std::mem::take(&mut self.worker_tests.running).into_iter().partition(|(_, j)| !j.running());
         self.worker_tests.running = running;
-        if done.is_empty() {
+        if done.is_empty() && !changed {
             return false;
         }
         for (name, job) in done {
@@ -649,5 +737,22 @@ Log: C:/x"
     fn only_the_pages_own_ids_are_plain_or_owned() {
         assert!(owns(NOTE) && owns(COPY_GUIDE) && !owns(LAST) && !owns(FIRST - 1));
         assert!(is_plain(NOTE) && is_plain(VALUE + 3) && !is_plain(TEST) && !is_plain(COPY_GUIDE));
+    }
+
+    #[test]
+    fn estimates_only_apply_on_this_visit_and_missing_runners_are_excluded() {
+        let mut st = AppState::new(Source::Demo, Some(true), Default::default());
+        load(&mut st);
+        let mut k = known();
+        k.workers[2].model = Some("zai/glm-5.4".into());
+        let selected = |st: &AppState, k: &Known| advised(st, k, Task::Build, 100).unwrap().worker.name.clone();
+        assert_eq!(selected(&st, &k), "cc-fable");
+        set_estimate(&mut st, ESTIMATE + 2, 1);
+        assert_eq!(selected(&st, &k), "deepseek-flash");
+        k.unavailable.push("deepseek-flash".into());
+        assert_eq!(selected(&st, &k), "cc-fable");
+        load(&mut st);
+        assert!(st.worker_tests.estimates.is_empty());
+        assert!(st.worker_tests.running.is_empty());
     }
 }

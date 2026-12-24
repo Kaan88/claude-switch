@@ -793,6 +793,9 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
             st.save_config();
         }
         Outcome::Action(OPEN_HOUSEKEEPING) => st.ask_housekeeping(),
+        Outcome::Changed { id, value: Value::Choice(i) } if crate::workers_page::owns(id) => {
+            crate::workers_page::set_estimate(st, id, i)
+        }
         Outcome::Action(id) if crate::workers_page::owns(id) => crate::workers_page::apply(st, id),
         Outcome::Action(id) if mcp::is_action(id) => mcp::apply(st, id),
         Outcome::Changed { id, value } if remote::owns(id) => remote::apply(st, id, value),
