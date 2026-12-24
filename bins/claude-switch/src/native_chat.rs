@@ -1253,6 +1253,7 @@ impl Inner {
     fn start_turn(&mut self) {
         if self.status.run != RunState::Running {
             self.status.run = RunState::Running;
+            self.status.native_alert = None;
             self.status.turn_number += 1;
             self.status_changed = true;
         }
@@ -2891,6 +2892,16 @@ impl Inner {
                 } else {
                     Vec::new()
                 };
+                self.status.native_alert = match &end {
+                    End::Done => self.session.conversation().last().map(|m| {
+                        let answer = self.session.mask_ended_text(&m.as_concat_text());
+                        let plain = crate::remote::plain_markdown(&answer.chars().take(4096).collect::<String>());
+                        self.session.mask_ended_text(&plain).chars().take(300).collect()
+                    }),
+                    End::Stopped => Some("Stopped".into()),
+                    End::TurnLimit => Some(self.session.budget_notice().to_string()),
+                    End::Failed { .. } => None,
+                };
                 let reason = match end {
                     End::Done => {
                         if let Some(window) = self.pending_overflow_notice.take() {
@@ -2935,6 +2946,7 @@ impl Inner {
                     }
                 };
                 if let Some(reason) = &reason {
+                    self.status.native_alert = Some(reason.clone());
                     self.notice(reason);
                     // A full conversation stays full until it is compacted.
                     self.failure_notice = self.status.notice.clone().filter(|_| reason != CONTEXT_FULL);

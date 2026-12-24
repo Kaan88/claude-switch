@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- Native notifications show what needs attention and how much work still runs. You can hide the text in Settings.
+
 - Native summaries keep running work IDs and recent Git details.
 
 - Switch removes the private OpenCode sessions it creates for handovers and search.

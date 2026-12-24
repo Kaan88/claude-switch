@@ -146,6 +146,7 @@ const SET_TERM_ACCENT: u32 = 17;
 const SET_HIDDEN: u32 = 18;
 const SET_USAGE: u32 = 19;
 const SET_ATTENTION: u32 = 71;
+const SET_NATIVE_PREVIEW: u32 = 137;
 const SET_USAGE_WARNINGS: u32 = 72;
 const SET_TRAY: u32 = 73;
 const SET_CLOSE_TO_TRAY: u32 = 74;
@@ -517,6 +518,11 @@ fn sessions(st: &AppState) -> Vec<Row> {
             st.config.notifications.attention.index(),
         )
         .help("Toasts need the tray; otherwise a flash."),
+        Row::toggle(
+            SET_NATIVE_PREVIEW,
+            "Show native chat text in notifications",
+            st.config.notifications.native_preview,
+        ),
         Row::toggle(SET_SUGGEST_TOPICS, "Include topics when suggesting names", st.config.suggest_topics)
             .help("Shares existing topic labels only when you confirm Suggest names. No extra request."),
     ];
@@ -986,6 +992,7 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
                 (SET_ATTENTION, Value::Choice(i)) if i < claude_switch_core::config::Attention::OPTIONS.len() => {
                     st.config.notifications.attention = claude_switch_core::config::Attention::OPTIONS[i].0;
                 }
+                (SET_NATIVE_PREVIEW, Value::Bool(b)) => st.config.notifications.native_preview = b,
                 (SET_USAGE_WARNINGS, Value::Bool(b)) => st.config.notifications.usage_warnings = b,
                 (SET_TRAY, Value::Bool(b)) => st.config.notifications.tray_icon = b,
                 (SET_CLOSE_TO_TRAY, Value::Bool(b)) => st.config.notifications.close_to_tray = b,
@@ -1293,6 +1300,7 @@ mod tests {
                 SET_WORKERS_SHOWN,
                 SET_HIDDEN,
                 SET_ATTENTION,
+                SET_NATIVE_PREVIEW,
                 SET_SUGGEST_TOPICS,
                 meaning::SET_MEANING,
                 meaning::SET_MEANING_MODEL,

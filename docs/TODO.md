@@ -153,16 +153,6 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
   tabs, OpenCode tabs or native tabs is hard to tell, and Settings › Native agent grows long (endpoints and all providers,
   search, rules, MCP servers, instructions, skills, waits).
 
-- **A native tab's notification says nothing useful** (owner, 2026-12-22: "notification description seems irrelevant with native
-  tabs"). It shows the chat's name and always "Waiting for you" (`bins/claude-switch/src/attention.rs`, `attention_tick`),
-  whether the agent asks for permission, asks a question, failed or simply finished. The name can be stale too: the owner's
-  chat still had the name of its first task hours later. To do:
-  - Say what happened, from the tab's own status (`opencode_chat/types.rs`, `Status`): the question, the command or tool that
-    needs approval, the error, or the first words of the final answer. Without markdown, cut to one or two lines.
-  - While background commands or subagents of the chat still run, say so ("Answered, 3 agents still running").
-  - Keep keys masked as the tab does. Offer a setting that hides the text, since Windows can show it on the lock screen.
-  - Name a chat again when its subject has clearly changed, but never one the user named.
-
 - **Steer a native tab without cutting off its work** (owner, 2026-12-23: "if possible, non distruptive steering support").
   A message sent during a turn already reaches the model between two steps. While a long tool runs it waits for that tool,
   and the only way past it, "Stop and send now", ends the tool: the owner's question cut off a trial of several minutes, whose
@@ -287,6 +277,8 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
 - claude-workers items (2026-12-14): closing lost jobs and cancelling a queued job are done there; the concurrency limit, a shared MCP bridge, same-account jobs as subagents (on hold for anthropics/claude-code#97074) and `codexCommand`'s labels are tracked in claude-workers' own `docs/TODO.md` (4b8a170). A queued job can be cancelled by writing `<WORKERS_STATE_DIR>/<job id>.cancel`.
 
 ## Completed follow-ups
+- Native notifications show what needs attention and how much work still runs. You can hide the text in Settings. Covered by automated tests. No Windows window check.
+
 - Native summaries keep running work IDs and recent Git details. Covered by automated tests. No Windows window check.
 
 - Switch removes the private OpenCode sessions it creates for handovers and search. Covered by automated tests. No Windows window check.

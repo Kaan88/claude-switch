@@ -456,6 +456,8 @@ The saved tab carries the choice across a restart. If the tab is more than 30 mi
 Explicit reset fields in provider errors, timestamps and Claude's local reset notices are supported. An ordinary retry delay does not count as a reset time.
 
 ## In the tab
+- Notifications use the first waiting question or permission, a failure or the start of a plain-text answer. Switch masks the text before display. Turn off ‘Show native chat text in notifications’ for a generic notice.
+
 - After the writer answers, Switch adds live command and subagent IDs and recent worktree, branch and commit names found in successful Git tool exchanges. This is a masked, bounded list of observations. It does not query Git or add those records to an outside writer’s request.
 
 - After a run, Switch deletes the session identified by the JSON event, also on error, cancellation or timeout. At startup it looks for archived sessions older than a day with the matching title and agent. Cleanup is best effort. A missing ID, an older CLI or a failed deletion can leave a session until a later startup.

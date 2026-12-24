@@ -1319,6 +1319,7 @@ fn questions_show_as_a_form_and_the_answers_go_back_to_the_model() {
     pane.send(1, "msg-1", "Set it up");
     pane.until("asked", |p| !p.status.asks.is_empty());
     let Ask::Form(form) = pane.status.asks[0].clone() else { panic!("{:?}", pane.status.asks) };
+    assert_eq!(pane.alert(true), "Which database?");
     let fields = form.fields.clone().unwrap();
     assert_eq!(fields.len(), 2);
     assert_eq!((fields[0].title.as_str(), fields[0].description.as_str()), ("Database", "Which database?"));
@@ -2943,6 +2944,7 @@ fn an_answer_takes_the_out_of_usage_notice_away_and_no_other() {
     let used_up = Some("This account is out of usage for now.");
     p.send(1, "msg-1", "check");
     p.until("the notice", |p| p.status.notice.as_deref() == used_up);
+    assert_eq!(p.alert(true), used_up.unwrap());
     p.send(2, "msg-2", "again");
     p.until("answered", |p| p.status.run == RunState::Idle && model.model_requests().len() == 2);
     assert_eq!(p.status.notice, None);
@@ -4244,4 +4246,29 @@ fn send_now_cannot_stop_a_turn_that_already_took_the_message() {
     }
     assert!(pane.port.send(Command::SendNow { id: "second".into() }));
     assert!(!pane.port.inner.lock().unwrap().session.is_stopped());
+}
+
+impl Pane {
+    fn alert(&self, show: bool) -> String {
+        crate::attention::native_alert(&self.status, &self.port.inner.lock().unwrap().session, show)
+    }
+}
+
+#[test]
+fn native_alerts_show_the_command_and_plain_answer_unless_hidden() {
+    let dir = tempfile_dir("alert");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("shell", "Bash", json!({"command":"echo Hello"}))], Tokens::default()),
+        answer("**Done** with [the file](https://example.org)."),
+    ]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "msg-1", "Run");
+    pane.until("asked", |p| !p.status.asks.is_empty());
+    assert!(pane.alert(true).contains("echo Hello"));
+    assert_eq!(pane.alert(false), "Waiting for you");
+    let Ask::Permission(ask) = &pane.status.asks[0] else { panic!() };
+    assert!(pane.port.send(Command::Permission { key: ask.key.clone(), decision: Decision::Once, message: None }));
+    pane.until("finished", |p| p.status.run == RunState::Idle);
+    assert_eq!(pane.alert(true), "Done with the file.");
+    assert_eq!(pane.alert(false), "Waiting for you");
 }
