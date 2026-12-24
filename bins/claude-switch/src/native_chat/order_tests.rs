@@ -155,8 +155,19 @@ impl Run {
         )
     }
 
-    fn command(&self, command: Command) {
+    fn command(&mut self, command: Command) {
         assert!(self.port.send(command));
+        // A gate can open before the next drain. Observe a queued steering
+        // message now, even if it is already accepted when the window looks.
+        Self::record_steering(&mut self.sent, &self.port.inner.lock().unwrap().status);
+    }
+
+    fn record_steering(sent: &mut [Sent], status: &Status) {
+        for row in status.outgoing.iter().filter(|o| o.state == SendState::Queued) {
+            if let Some(sent) = sent.iter_mut().find(|s| s.id == row.id) {
+                sent.queued_on_turn = true;
+            }
+        }
     }
 
     fn operation(&mut self) -> u64 {
@@ -203,11 +214,7 @@ impl Run {
                 Update::Items { .. } => {}
             }
         }
-        for row in self.status.outgoing.iter().filter(|o| o.state == SendState::Queued) {
-            if let Some(sent) = self.sent.iter_mut().find(|s| s.id == row.id) {
-                sent.queued_on_turn = true;
-            }
-        }
+        Self::record_steering(&mut self.sent, &self.status);
         // A picture the model cannot take, or may not: its row asks for a press from here on.
         for row in self.status.outgoing.iter().filter(|o| matches!(o.state, SendState::Failed(_))) {
             if let Some(sent) = self.sent.iter_mut().find(|s| s.id == row.id) {

@@ -4351,4 +4351,7 @@ fn native_alerts_show_the_command_and_plain_answer_unless_hidden() {
     pane.until("finished", |p| p.status.run == RunState::Idle);
     assert_eq!(pane.alert(true), "Done with the file.");
     assert_eq!(pane.alert(false), "Waiting for you");
+    // An endpoint key may have changed since the answer was recorded.
+    pane.port.inner.lock().unwrap().session.protect_key(&Secret::new("the file"));
+    assert!(!pane.alert(true).contains("the file"));
 }
