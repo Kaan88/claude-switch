@@ -4635,13 +4635,13 @@ ROLLOVER: READY",
             None,
             HardPoint::Claude,
         );
-        assert!(line.starts_with("automatic session=s2 context=420000 ("), "{line}");
-        assert!(line.contains("turn=ended model=claude-opus-5-5"), "{line}");
+        assert!(line.starts_with("automatic session=s2 context=420000 ("));
+        assert!(line.contains("turn=ended model=claude-opus-5-5"));
         assert_eq!(
             handover_line("dialog", "s3", None, None, HardPoint::Tokens(250_000)),
             "dialog session=s3 context=unread threshold=250K"
         );
-        assert!(line.contains("(Claude Code's point, 367K of 420K)"), "{line}");
+        assert!(line.contains("(Claude Code's point, 367K of 420K)"));
         // An automatic start logs the sample it was decided on, not a later read (review F25).
         let decided = Decided {
             background_wait: None,
