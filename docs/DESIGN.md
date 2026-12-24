@@ -3500,6 +3500,10 @@ session, whether MCP servers connect, a session's cost and context use, and `/st
 Chat reads Claude Code's screens and JSON stream, and Claude Code changes often. Its own updater
 is off (`DISABLE_AUTOUPDATER`, below); instead Switch installs, at its start and before it opens
 any tab, only a version the compatibility check (`.github/workflows/cli-compat.yml`) passed whole.
+The check runs the newest release's code with `main`'s scripts and expectations. When only those are
+out of date, `.github/workflows/compat-autofix.yml` puts them right without a person
+(`tools/screen-recorder/README.md`, "Fixed without a person"); a fix to Switch itself never goes
+that way.
 
 ### What the check publishes
 
