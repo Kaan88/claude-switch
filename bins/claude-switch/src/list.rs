@@ -853,6 +853,13 @@ mod tests {
     }
 
     #[test]
+    fn grouping_button_uses_the_space_left_by_the_history_switch() {
+        let (_, group, archive) = control_rects(Rect::new(0., 0., 440., 480.));
+        assert_eq!(group.w, 148.);
+        assert!(group.right() < archive.x);
+    }
+
+    #[test]
     fn controls_and_virtual_rows_fit_at_760_by_480_in_every_mode() {
         use mdshared_ui::splitter::Axis;
         let mut s = AppState::new(crate::source::Source::Demo, Some(false), Default::default());

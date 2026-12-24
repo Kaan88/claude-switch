@@ -2650,3 +2650,21 @@ fn a_long_subagent_title_can_be_read_before_allowing() {
     }
     panic!("the whole title was visible while scrolling");
 }
+
+#[test]
+fn detached_answers_can_be_reviewed_and_discarded_before_restart() {
+    let mut app = quiet_chat_app();
+    let id = chat_with_answers(&mut app, "unfinished", "because");
+    app.tabs.shown_mut().unwrap().opencode_chat.as_mut().unwrap().asks_mut().unwrap().set(&[]);
+    let review = crate::tabcontrols::REVIEW_OPENCODE;
+    assert!(app.native_tab_menu_items(id).iter().any(|item| item.id == review));
+    assert!(app.switch_restart_allowed().unwrap_err().contains("Review unfinished work"));
+    app.tab_menu_chosen(std::time::Instant::now(), id, review);
+    assert!(matches!(app.dialog.take(), Some(crate::dialogs::Dialog::Confirm { text, .. })
+        if text.contains("unfinished") && text.contains("because")));
+    app.ask_discard_opencode_answers(id);
+    let Some(crate::dialogs::Dialog::Confirm { text, .. }) = app.dialog.take() else { panic!() };
+    app.discard_opencode_answers(id, &text);
+    assert!(!app.native_tab_menu_items(id).iter().any(|item| item.id == review));
+    app.switch_restart_allowed().unwrap();
+}
