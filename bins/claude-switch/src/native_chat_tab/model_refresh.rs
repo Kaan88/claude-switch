@@ -304,11 +304,7 @@ impl AppState {
             let endpoint = &mut self.config.native_agent.endpoints[index];
             match finished.result {
                 Some(Ok(read)) if !read.fallback && !read.models.is_empty() => {
-                    let merged = crate::dialogs::merge_native_models(endpoint, read.models);
-                    if endpoint.models != merged {
-                        self.config.native_agent.replace_models(index, merged);
-                        config_changed = true;
-                    }
+                    config_changed |= crate::dialogs::merge_native_models(&mut self.config.native_agent, index, read);
                     let endpoint = &self.config.native_agent.endpoints[index];
                     let cleared_fail = self.native_model_refresh.failed.remove(&endpoint.name).is_some();
                     self.native_model_refresh.last_read.insert(endpoint.name.clone(), (finished.at, current_gen));
@@ -1307,6 +1303,7 @@ mod tests {
             generation,
             at: t0,
             result: Some(Ok(ModelRead {
+                base_windows: Default::default(),
                 models: vec![claude_switch_agent::probe::Listed {
                     id: "static-catalogue-model".into(),
                     window: Some(128_000),

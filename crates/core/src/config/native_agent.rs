@@ -162,6 +162,7 @@ impl Endpoint {
         &self,
         model: &str,
         settings: Option<&NativeAgent>,
+        variant_base: Option<&str>,
         catalogue: impl Fn(&str) -> Option<u64>,
     ) -> Option<u64> {
         let facts = |name: &str| {
@@ -178,7 +179,7 @@ impl Endpoint {
         }
         let size = own.reported.or_else(|| {
             let lookup = catalogue(model).or_else(|| {
-                let base = effort_base(model)?;
+                let base = variant_base.or_else(|| effort_base(model))?;
                 let source = facts(base);
                 source.typed.or(source.reported).or_else(|| source.cleared.max(catalogue(base)))
             });
@@ -192,7 +193,7 @@ impl Endpoint {
 
     /// Saved sizes alone, for callers without the provider catalogue.
     pub fn window_of(&self, model: &str) -> Option<u64> {
-        self.resolve_window(model, None, |_| None)
+        self.resolve_window(model, None, None, |_| None)
     }
 
     pub fn other_windows(&self, model: &str) -> std::collections::HashMap<String, u64> {
@@ -1044,6 +1045,30 @@ impl NativeAgent {
         }
         let identity = endpoint.window_identity();
         self.unlisted_windows.iter().find(|w| w.endpoint_identity == identity && w.model == model).map(|w| w.window)
+    }
+
+    /// A provider can report a base model that does not support tools or
+    /// falls outside the picker limit. Keep the report on that name only.
+    pub fn report_window(&mut self, index: usize, model: String, size: u64) -> bool {
+        let endpoint = &mut self.endpoints[index];
+        let facts = if let Some(m) = endpoint.models.iter_mut().find(|m| m.id == model) {
+            &mut m.window
+        } else {
+            let identity = endpoint.window_identity();
+            let saved = &mut self.unlisted_windows;
+            if let Some(row) = saved.iter_mut().find(|w| w.endpoint_identity == identity && w.model == model) {
+                &mut row.window
+            } else {
+                if saved.len() >= MAX_RULES {
+                    saved.remove(0);
+                }
+                saved.push(UnlistedWindow { endpoint_identity: identity, model, window: Default::default() });
+                &mut saved.last_mut().unwrap().window
+            }
+        };
+        let before = *facts;
+        facts.report(size);
+        *facts != before
     }
 
     /// Keep an absent model out of the picker without forgetting its window on restart.

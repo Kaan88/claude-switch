@@ -714,6 +714,43 @@ mod tests {
     }
 
     #[test]
+    fn an_openrouter_variant_tracks_its_base_without_claiming_its_report() {
+        claude_switch_agent::runtime::install_crypto();
+        use claude_switch_agent::{Config, Secret, fake::FakeModel, probe};
+        use serde_json::json;
+        let server = FakeModel::start(vec![]);
+        let mut config = Config::for_provider(
+            providers::Choice { id: "openrouter".into(), values: Default::default() },
+            Secret::new("fake"),
+            "",
+        );
+        config.reroute = Some(server.url.clone());
+        let endpoint = Endpoint {
+            provider: Some(Provider { id: "openrouter".into(), ..Default::default() }),
+            format: NativeFormat::Provider,
+            ..Default::default()
+        };
+        let mut cfg = claude_switch_core::config::NativeAgent::default();
+        cfg.add_endpoint(endpoint);
+        let variant = "vendor/new-model:free";
+        for (size, tools) in [(77_000, vec!["tools"]), (55_000, vec![]), (88_000, vec![])] {
+            server.set_models(
+                200,
+                json!({"data":[
+                    {"id":variant,"supported_parameters":["tools"]},
+                    {"id":"vendor/new-model","context_length":size,"supported_parameters":tools}
+                ]}),
+            );
+            let read = probe::models_named_checked(&config, &[]).unwrap();
+            assert!(crate::dialogs::merge_native_models(&mut cfg, 0, read));
+            let endpoint = &cfg.endpoints[0];
+            assert_eq!(providers::model_window(Some(&cfg), endpoint, variant), Some(size));
+            let own = endpoint.models.iter().find(|m| m.id == variant).unwrap();
+            assert_eq!(own.window, Default::default());
+        }
+    }
+
+    #[test]
     fn readding_a_catalogued_deployment_uses_its_saved_window_first() {
         let mut st = demo();
         text(&mut st, PICK, "Azure AI Foundry");

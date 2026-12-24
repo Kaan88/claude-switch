@@ -112,6 +112,8 @@ goes before you type it. Some entries carry headers oi-kit's makers agreed with 
   Without a report, Switch uses the larger of the cleared size and the catalogue size. If the catalogue
   has no size for an effort name such as `claude-opus-5-5-high`, Switch looks up its base model at
   this endpoint each time. An override on the base therefore lasts only until you clear it.
+  OpenRouter variants without a known size can also use a report for the base name, even when
+  the base is absent from the picker.
   A lower limit learned from a refusal still caps the result until you reset or override it.
   A model with no known size still shows a warning.
 - **Model list changes.** Chats and subagents use the same rules after restart or after a model

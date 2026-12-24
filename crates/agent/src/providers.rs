@@ -421,7 +421,12 @@ pub fn model_window(
         (None, claude_switch_core::config::NativeFormat::Anthropic) => "anthropic",
         _ => "openai",
     };
-    endpoint.resolve_window(model, settings, |name| models::window(find(catalogue)?, name))
+    let base = if catalogue == "openrouter" {
+        oi_kit_provider_types::canonical::strip_openrouter_variant(model)
+    } else {
+        None
+    };
+    endpoint.resolve_window(model, settings, base, |name| models::window(find(catalogue)?, name))
 }
 
 /// A resumed child can still use an unlisted model. The parent model uses

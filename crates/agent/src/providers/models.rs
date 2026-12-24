@@ -214,6 +214,7 @@ pub(crate) async fn list(
     }
     // A server of one's own says what window it runs a model with, which goes before the model's
     // largest. OpenRouter prefers a live exact variant over a catalogue entry for the base model.
+    let mut base_windows = std::collections::BTreeMap::new();
     if let Some(models) = models {
         for model in out.iter_mut().take(ASKED) {
             let entry = models.iter().find(|entry| entry["id"].as_str() == Some(&model.id));
@@ -235,10 +236,12 @@ pub(crate) async fn list(
                 && model.window.is_none()
                 && let Some(base) = strip_openrouter_variant(&model.id)
                 && let Some(entry) = models.iter().find(|entry| entry["id"].as_str() == Some(base))
+                && let Some(size) = entry["context_length"].as_u64().filter(|w| *w > 0)
             {
-                model.window = entry["context_length"].as_u64().filter(|w| *w > 0);
+                model.window = Some(size);
+                base_windows.insert(base.to_owned(), size);
             }
         }
     }
-    Ok(ModelRead { models: out, fallback })
+    Ok(ModelRead { models: out, base_windows, fallback })
 }

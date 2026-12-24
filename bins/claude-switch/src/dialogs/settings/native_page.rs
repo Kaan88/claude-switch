@@ -1825,14 +1825,14 @@ fn take_endpoint_job(st: &mut AppState) -> bool {
         Some(Done::Models(Ok(read))) => {
             if let Some(index) = st.config.native_agent.endpoints.iter().position(|e| e.name == name) {
                 let found = read.models.len();
-                let list = native_providers::read_again(&st.config.native_agent.endpoints[index], read.models);
-                st.config.native_agent.replace_models(index, list);
+                let fallback = read.fallback;
+                super::merge_native_models(&mut st.config.native_agent, index, read);
                 let e = &mut st.config.native_agent.endpoints[index];
                 // The list came from the built-in catalogue when the address did not answer.
-                e.env_origin_unverified &= read.fallback;
+                e.env_origin_unverified &= fallback;
                 let n = e.models.len();
                 let updated = e.clone();
-                if !read.fallback {
+                if !fallback {
                     st.note_native_models_read(&updated, Instant::now());
                 }
                 save(st);
@@ -2034,6 +2034,7 @@ mod tests {
         st.native_page.model_job_endpoint = Some((snapshot.clone(), slot, generation));
         let job = Job::start(st.wake_fn(), |_, _| {
             Done::Models(Ok(claude_switch_agent::probe::ModelRead {
+                base_windows: Default::default(),
                 models: vec![claude_switch_agent::probe::Listed {
                     id: "old-model".into(),
                     window: Some(8192),
@@ -2862,6 +2863,7 @@ mod tests {
         let before = st.config.native_agent.endpoints[0].models.clone();
         let fallback = Job::start(st.wake_fn(), |_, _| {
             Done::Models(Ok(claude_switch_agent::probe::ModelRead {
+                base_windows: Default::default(),
                 fallback: true,
                 models: vec![claude_switch_agent::providers::listed("openai", "gpt-5")],
             }))

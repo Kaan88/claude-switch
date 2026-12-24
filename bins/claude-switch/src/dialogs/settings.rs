@@ -49,10 +49,20 @@ pub(crate) fn refresh_native_page(st: &mut AppState) {
 }
 
 pub(crate) fn merge_native_models(
-    endpoint: &claude_switch_core::config::Endpoint,
-    listed: Vec<claude_switch_agent::probe::Listed>,
-) -> Vec<claude_switch_core::config::NativeModel> {
-    native_providers::read_again(endpoint, listed)
+    cfg: &mut claude_switch_core::config::NativeAgent,
+    index: usize,
+    read: claude_switch_agent::probe::ModelRead,
+) -> bool {
+    let endpoint = &cfg.endpoints[index];
+    let merged = native_providers::read_again(endpoint, read.models);
+    let mut changed = endpoint.models != merged;
+    if changed {
+        cfg.replace_models(index, merged);
+    }
+    for (name, size) in read.base_windows {
+        changed |= cfg.report_window(index, name, size);
+    }
+    changed
 }
 
 #[cfg(test)]

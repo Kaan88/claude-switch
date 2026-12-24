@@ -30,6 +30,8 @@ pub struct Listed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelRead {
     pub models: Vec<Listed>,
+    /// Reports used by variants whose base might not be offered in the picker.
+    pub base_windows: std::collections::BTreeMap<String, u64>,
     /// True when the live inventory request failed and static catalogue/definition data was returned.
     pub fallback: bool,
 }
@@ -52,7 +54,11 @@ pub fn models_named_checked(config: &Config, named: &[String]) -> Result<ModelRe
         let read = crate::runtime::get().block_on(crate::providers::list(&client, preset, config, named));
         return read.map_err(|e| clean(config, &e.to_string()));
     }
-    crate::runtime::get().block_on(models_async(config)).map(|models| ModelRead { models, fallback: false })
+    crate::runtime::get().block_on(models_async(config)).map(|models| ModelRead {
+        models,
+        base_windows: Default::default(),
+        fallback: false,
+    })
 }
 
 /// Whether `model`, as OpenAI lists it for a ChatGPT sign-in, takes effort `level`:
