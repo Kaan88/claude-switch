@@ -273,6 +273,12 @@ pub(super) fn json(value: &mut Value) {
 mod tests {
     use super::*;
 
+    /// A sample with the frame of a private key put in: written out here, tools that look for keys
+    /// would take this file for one.
+    fn framed(sample: &str) -> String {
+        sample.replace("<key>", "PRIVATE KEY")
+    }
+
     #[test]
     fn values_with_a_secrets_name_or_look_go_and_the_text_around_them_stays() {
         for (from, kept) in [
@@ -310,16 +316,16 @@ mod tests {
                 "{from}"
             );
         }
-        let pem = "a\n-----BEGIN RSA PRIVATE KEY-----\nMIIE\nabc\n-----END RSA PRIVATE KEY-----\nb";
-        let gone = text(pem);
+        let pem = "a\n-----BEGIN RSA <key>-----\nMIIE\nabc\n-----END RSA <key>-----\nb";
+        let gone = text(&framed(pem));
         assert!(!gone.contains("MIIE") && gone.starts_with("a\n") && gone.ends_with("KEY-----\nb"), "{gone}");
         // Behind a variable's name, over several lines, and as JSON writes it in one.
         for pem in [
-            "TLS_PRIVATE_KEY=\"-----BEGIN PRIVATE KEY-----\nMIIEsecret\nabc=\n-----END PRIVATE KEY-----\"\nPORT=1",
-            r#"{"private_key": "-----BEGIN PRIVATE KEY-----\nMIIEsecret\nabc=\n-----END PRIVATE KEY-----\n", "n": 1}"#,
+            "TLS_PRIVATE_KEY=\"-----BEGIN <key>-----\nMIIEsecret\nabc=\n-----END <key>-----\"\nPORT=1",
+            r#"{"private_key": "-----BEGIN <key>-----\nMIIEsecret\nabc=\n-----END <key>-----\n", "n": 1}"#,
         ] {
-            let gone = text(pem);
-            assert!(!gone.contains("MIIEsecret") && gone.contains("-----END PRIVATE KEY-----"), "{gone}");
+            let gone = text(&framed(pem));
+            assert!(!gone.contains("MIIEsecret") && gone.contains(&framed("-----END <key>-----")), "{gone}");
         }
     }
 
@@ -333,9 +339,9 @@ mod tests {
             r#"{"token":"ExampleKey"}"#,
             "curl -u \"alice:example password\"",
             "Cookie: session=\"example123456\"",
-            "1: -----BEGIN PRIVATE KEY-----\n2: MIIEexample\n3: -----END PRIVATE KEY-----",
+            "1: -----BEGIN <key>-----\n2: MIIEexample\n3: -----END <key>-----",
         ] {
-            let masked = text(line);
+            let masked = text(&framed(line));
             assert!(masked.contains(GONE));
             assert!(
                 !masked.contains("example")
@@ -363,9 +369,10 @@ mod tests {
             "git push -u origin fix/x && docker run -u 1000:1000 x",
             "https://example.org/a?b=c mailto:me@example.org",
             // A frame that is only quoted does not take the diagnostics after it along.
-            "panicked at \"-----BEGIN PRIVATE KEY-----\"\nerror: the parser stopped at line 3\nleft: 1",
+            "panicked at \"-----BEGIN <key>-----\"\nerror: the parser stopped at line 3\nleft: 1",
         ] {
-            assert_eq!(text(same), same);
+            let same = framed(same);
+            assert_eq!(text(&same), same);
         }
     }
 
