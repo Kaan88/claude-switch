@@ -2713,18 +2713,24 @@ exit 2
         git(&work, &["remote", "add", "origin", remote.to_str().unwrap()]);
         git(&work, &["push", "-q", "-u", "origin", "main"]);
         let commits = || git(&remote, &["rev-list", "--count", "main"]).trim().parse::<u32>().unwrap();
-        let hub = "hub: 1\napp: claude-switch\nversion: 0.1.12\n";
-        std::fs::write(source.join("hub.txt"), hub).unwrap();
+        let update = concat!(
+            "manifest: 1\nversion: 0.1.12\n",
+            "windows-x86_64.asset: claude-switch.exe\n",
+            "windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.1.12/claude-switch.exe\n",
+            "windows-x86_64.sha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
+            "windows-x86_64.size: 1000\n",
+        );
+        std::fs::write(source.join("claude-switch-update.txt"), update).unwrap();
         std::fs::write(source.join("claude-code-ok.txt"), "claude-code-ok: 1\nok: 2.1.335\n").unwrap();
 
         let (ok, said) = mirror(&work, &source);
         assert!(ok, "{said}");
         assert_eq!(commits(), 2, "{said}");
-        assert_eq!(std::fs::read_to_string(work.join("hub.txt")).unwrap(), hub);
+        assert_eq!(std::fs::read_to_string(work.join("claude-switch-update.txt")).unwrap(), update);
         let message = git(&remote, &["log", "-1", "--format=%s %an <%ae>"]);
         assert_eq!(
             message.trim(),
-            "Mirror hub.txt claude-code-ok.txt from GitHub Update mirror <update-mirror@localhost>"
+            "Mirror claude-switch-update.txt claude-code-ok.txt from GitHub Update mirror <update-mirror@localhost>"
         );
 
         // Nothing changed: no commit.
@@ -2740,18 +2746,18 @@ exit 2
         assert_eq!(git(&remote, &["log", "-1", "--format=%s"]).trim(), "Mirror claude-code-ok.txt from GitHub");
 
         // A page instead of the file, or no file: the mirror keeps its copy and commits nothing.
-        std::fs::write(source.join("hub.txt"), "<html>Not Found</html>").unwrap();
+        std::fs::write(source.join("claude-switch-update.txt"), "<html>Not Found</html>").unwrap();
         std::fs::remove_file(source.join("claude-code-ok.txt")).unwrap();
         let (ok, said) = mirror(&work, &source);
         assert!(ok, "{said}");
-        assert!(said.contains("hub.txt does not read as Switch reads it"), "{said}");
+        assert!(said.contains("claude-switch-update.txt does not read as Switch reads it"), "{said}");
         assert!(said.contains("claude-code-ok.txt could not be downloaded"), "{said}");
         assert_eq!(commits(), 3);
-        assert_eq!(std::fs::read_to_string(work.join("hub.txt")).unwrap(), hub);
+        assert_eq!(std::fs::read_to_string(work.join("claude-switch-update.txt")).unwrap(), update);
 
         // Only what Switch reads is mirrored: a list naming no version at all, one naming something
         // that is not a version, one larger than Switch reads, a manifest of another app.
-        std::fs::write(source.join("hub.txt"), "hub: 1\napp: other\nversion: 1.0.0\n").unwrap();
+        std::fs::write(source.join("claude-switch-update.txt"), update.replace("claude-switch.exe", "other.exe")).unwrap();
         for (list, why) in [
             ("claude-code-ok: 1\n".to_owned(), "no version"),
             ("claude-code-ok: 1\nOK: 2.1.336\n".to_owned(), "a key of another case"),
