@@ -237,6 +237,7 @@ fn sample_panels(magic_unavailable: bool) -> PanelSnapshot {
         shells: vec![],
         workers: vec![],
         children: Default::default(),
+        flows: Default::default(),
         viewing: None,
         child_error: false,
         context: ContextUsage {
@@ -1431,4 +1432,139 @@ fn native_fork_shots() {
             render_size(&mut pane, dark, width, 750., 1.).write_png(&path).unwrap();
         }
     }
+}
+
+/// A native chat with a workflow in `state`: a step without a model, and one with two agents of
+/// which the first has started.
+fn flow_pane(state: crate::opencode_chat::panels::FlowRunState) -> OpenCodePane {
+    use crate::opencode_chat::panels::{Child, ChildState, FlowRun};
+    use claude_switch_core::transcript::{AgentRun, WorkflowAgent, WorkflowPhase, WorkflowRun};
+    let mut pane = sample_pane(false);
+    pane.drain();
+    pane.set_panel_open(true);
+    pane.panel.side = Some(Side::Agents);
+    pane.status.panels.children = Arc::new(vec![Child {
+        id: "child_a".into(),
+        name: "workflow".into(),
+        title: "review · a.rs".into(),
+        state: ChildState::Running,
+        ..Default::default()
+    }]);
+    let agent = |id: &str, label: &str, state| WorkflowAgent {
+        id: id.into(),
+        label: label.into(),
+        model: Some("haiku".into()),
+        effort: None,
+        state,
+        last_tool: None,
+        has_transcript: !id.is_empty(),
+    };
+    let phase =
+        |title: &str, detail: &str, agents| WorkflowPhase { title: title.into(), detail: Some(detail.into()), agents };
+    pane.status.panels.flows = Arc::new(vec![FlowRun {
+        run: WorkflowRun {
+            at: ItemId { offset: 0, block: 0 },
+            call: None,
+            task_id: "flow_1".into(),
+            run_id: "flow_1".into(),
+            name: "review".into(),
+            description: String::new(),
+            start_ms: Some(1),
+            end_ms: (!state.active()).then_some(61_000),
+            end: None,
+            resumed: false,
+            found: true,
+            stalled: false,
+            phases: vec![
+                phase("files · glob", "done · 2 items, 10 characters", Vec::new()),
+                phase(
+                    "review · agents",
+                    "running",
+                    vec![agent("child_a", "a.rs", AgentRun::Running), agent("", "b.rs", AgentRun::Waiting)],
+                ),
+            ],
+        },
+        state,
+        note: if state.active() { String::new() } else { "It reached its limit of 150000 tokens.".into() },
+        spent: 12_000,
+        limit: 150_000,
+        cached: 30_000,
+        agents: (1, 6),
+    }]);
+    pane
+}
+
+fn flow_acts(pane: &OpenCodePane) -> Vec<(crate::opencode_chat::panels::FlowAct, Rect)> {
+    let acts = pane.panel.hits.iter().filter_map(|(r, hit)| match hit {
+        PanelHit::FlowAct(id, act) if id == "flow_1" => Some((*act, *r)),
+        _ => None,
+    });
+    acts.collect()
+}
+
+#[test]
+fn a_native_workflow_is_a_card_that_opens_its_steps_and_its_buttons_act_on_it() {
+    use crate::opencode_chat::panels::{FlowAct, FlowRunState};
+    let tall = 1800.;
+    let mut pane = flow_pane(FlowRunState::Running);
+    render_at(&mut pane, true, tall, 1.);
+    assert_eq!(pane.panel.agent_count, (2, 2), "the run and its agent are both at work");
+    assert!(pane.panel.timer_visible(&pane.status.panels));
+    let card = pane.panel.hits.iter().find(|(_, hit)| *hit == PanelHit::Flow("flow_1".into())).unwrap().0;
+    // Its rows are placed one under another, so the height is the card's but for the rounding.
+    assert!((card.h - super::CHILD_H).abs() < 0.01, "a card like a subagent's: {}", card.h);
+    assert!(flow_acts(&pane).is_empty(), "closed, it shows no steps and no buttons");
+    let agent_hits = |pane: &OpenCodePane| {
+        pane.panel.hits.iter().filter(|(_, hit)| *hit == PanelHit::Child("child_a".into())).count()
+    };
+    assert_eq!(agent_hits(&pane), 1, "its agent's own card");
+
+    // A click opens it: its steps, its agents and its buttons.
+    assert_eq!(click_panel(&mut pane, card.cx(), card.cy()), Some(PanelEvent::Redraw));
+    render_at(&mut pane, true, tall, 1.);
+    let acts = flow_acts(&pane);
+    assert_eq!(acts.iter().map(|(act, _)| *act).collect::<Vec<_>>(), [FlowAct::Pause, FlowAct::Stop]);
+    assert_eq!(agent_hits(&pane), 2, "the agent's line opens its conversation as its card does");
+    let pause = acts[0].1;
+    assert_eq!(
+        click_panel(&mut pane, pause.cx(), pause.cy()),
+        Some(PanelEvent::Command(Command::Workflow { id: "flow_1".into(), act: FlowAct::Pause }))
+    );
+
+    // What can be done follows where the run stands.
+    for (state, want) in [
+        (FlowRunState::Paused, vec![FlowAct::Resume, FlowAct::Stop]),
+        (FlowRunState::Limit, vec![FlowAct::Resume]),
+        (FlowRunState::Interrupted, vec![FlowAct::Resume]),
+        (FlowRunState::Done, Vec::new()),
+    ] {
+        pane.status.panels.flows = flow_pane(state).status.panels.flows;
+        render_at(&mut pane, true, tall, 1.);
+        assert_eq!(flow_acts(&pane).into_iter().map(|(act, _)| act).collect::<Vec<_>>(), want, "{state:?}");
+    }
+    // Closed again, its rows go.
+    let card = pane.panel.hits.iter().find(|(_, hit)| *hit == PanelHit::Flow("flow_1".into())).unwrap().0;
+    assert_eq!(click_panel(&mut pane, card.cx(), card.cy()), Some(PanelEvent::Redraw));
+    pane.status.panels.flows = flow_pane(FlowRunState::Running).status.panels.flows;
+    render_at(&mut pane, true, tall, 1.);
+    assert!(flow_acts(&pane).is_empty());
+}
+
+#[test]
+#[ignore = "writes offscreen frames of a native workflow in the Agents tab"]
+fn native_workflow_shots() {
+    use crate::opencode_chat::panels::FlowRunState;
+    let dir = output_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, state) in [("running", FlowRunState::Running), ("limit", FlowRunState::Limit)] {
+        for (theme, dark) in [("dark", true), ("light", false)] {
+            let mut pane = flow_pane(state);
+            // A native chat has no Magic Context: the cards have the room.
+            pane.status.panels.magic_sidebar = MagicContextSidebarState::Hidden;
+            pane.panel.open_flows.insert("flow_1".into());
+            render_pane(&mut pane, dark);
+            render_pane(&mut pane, dark).write_png(&dir.join(format!("native-workflow-{name}-{theme}.png"))).unwrap();
+        }
+    }
+    eprintln!("Wrote native workflow screenshots to: {}", dir.display());
 }

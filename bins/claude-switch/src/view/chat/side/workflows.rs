@@ -5,8 +5,9 @@
 //! A run's targets name the run (`Hit::flow`) and, for an agent, the agent (`Part::WfAgent`), never
 //! a place in a list: the list moves as runs start and end (review of 2026-12-01, F51).
 
-use claude_switch_core::transcript::{AgentRun, ItemId, WorkflowEnd, WorkflowRun};
-use mdshared_ui::gfx::Painter;
+use claude_switch_core::transcript::{AgentRun, ItemId, WorkflowAgent, WorkflowEnd, WorkflowRun};
+use mdshared_ui::gfx::{Face, Painter, Rect};
+use mdshared_ui::theme::Palette;
 
 use super::paint::{Frame, Line, Lines, ROW};
 use super::*;
@@ -103,8 +104,72 @@ fn open_word(state: RunState) -> &'static str {
     if state == RunState::Unknown { "unknown" } else { "running" }
 }
 
+/// What an agent's line says at its right: its model and effort, and a word for the states its
+/// mark alone does not say.
+pub(in crate::view) fn agent_note(agent: &WorkflowAgent, word: &str) -> String {
+    let mut note = Vec::new();
+    note.extend(agent.model.clone());
+    note.extend(agent.effort.clone());
+    if !matches!(agent.state, AgentRun::Running | AgentRun::Done) {
+        note.push(word.to_owned());
+    }
+    note.join(" · ")
+}
+
+/// A phase's heading in an open run: its title from `x`, its note at the right. Claude tabs and
+/// native tabs draw their runs with this and [`paint_agent`], so the two look the same.
+pub(in crate::view) fn paint_phase(
+    p: &mut Painter,
+    pal: &Palette,
+    r: Rect,
+    x: f32,
+    title: &str,
+    note: &str,
+    current: bool,
+) {
+    let right = r.right() - 6.0;
+    let note_w = p.text_right(Face::Ui, 10.5, right, r.cy() + 1.0, note, pal.muted);
+    let ink = if current { pal.accent } else { pal.muted };
+    p.text(Face::Semibold, 11.5, x, r.cy() + 1.0, title, ink, (right - note_w - x - 8.0).max(0.0));
+}
+
+/// An agent's line under its phase, in `row`: its mark, its label and its note at the right.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::view) fn paint_agent(
+    p: &mut Painter,
+    pal: &Palette,
+    row: Rect,
+    hot: bool,
+    mark: &str,
+    label: &str,
+    note: &str,
+    busy: bool,
+) {
+    if hot {
+        p.rbox(row, 5.0, pal.hover);
+    }
+    let ink = if busy { pal.accent } else { pal.muted };
+    p.text_center(Face::Ui, 11.5, Rect::new(row.x + 2.0, row.y, 18.0, row.h), mark, ink);
+    let right = row.right() - 6.0;
+    let note_w =
+        if note.is_empty() { 0.0 } else { p.text_right(Face::Ui, 10.5, right, row.cy(), note, pal.muted) + 8.0 };
+    let x = row.x + 24.0;
+    let text = if busy || hot { pal.text } else { pal.muted };
+    p.text(Face::Ui, 11.5, x, row.cy(), label, text, (right - note_w - x).max(0.0));
+}
+
+/// The width of a small button under a run or a card, and the button itself.
+pub(in crate::view) fn action_width(p: &mut Painter, label: &str) -> f32 {
+    p.measure(Face::Semibold, 10.5, label) + 12.0
+}
+
+pub(in crate::view) fn paint_action(p: &mut Painter, pal: &Palette, b: Rect, label: &str, hot: bool) {
+    p.rbox(b, 4.0, if hot { pal.hover } else { pal.bar });
+    p.text_center(Face::Semibold, 10.5, b, label, pal.text);
+}
+
 /// One phase's counts, under its heading.
-pub(super) fn phase_note(phase: &claude_switch_core::transcript::WorkflowPhase, state: RunState) -> String {
+pub(in crate::view) fn phase_note(phase: &claude_switch_core::transcript::WorkflowPhase, state: RunState) -> String {
     if phase.agents.is_empty() {
         return "not started".into();
     }
@@ -207,18 +272,11 @@ impl Details {
             for agent in &phase.agents {
                 let (mark, word) = agent_mark(agent.state, state);
                 let busy = matches!(agent.state, AgentRun::Running | AgentRun::Waiting) && state != RunState::Unknown;
-                // The model, and a word for the states the mark alone does not say.
-                let mut note = Vec::new();
-                note.extend(agent.model.clone());
-                note.extend(agent.effort.clone());
-                if !matches!(agent.state, AgentRun::Running | AgentRun::Done) {
-                    note.push(word.to_owned());
-                }
                 let row = Line::FlowAgent {
                     hash: agent_hash(&agent.id),
                     mark,
                     label: agent.label.clone(),
-                    note: note.join(" · "),
+                    note: agent_note(agent, word),
                     busy,
                 };
                 out.push(24.0, Line::Flow(at, Box::new(row)));

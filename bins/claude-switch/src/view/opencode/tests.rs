@@ -3378,6 +3378,7 @@ fn side_panel_toggles_opens_diff_and_magic_popup_and_respects_lost_press() {
         shells: vec![],
         workers: vec![],
         children: Default::default(),
+        flows: Default::default(),
         viewing: None,
         child_error: false,
         context: ContextUsage {
