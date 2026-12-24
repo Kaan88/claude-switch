@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A handover to a ChatGPT account still loading in this window sends once and carries its active goal. New tabs, forks and worktrees keep the chosen mode for the matching folder.
 - Clearing a native model’s context window asks the endpoint for its size again. Chats and subagents keep the last known size while they wait, even after a restart.
 - When repeated summaries free too little space, the chat saves the last answer, skips its tool calls and explains how to continue.
 

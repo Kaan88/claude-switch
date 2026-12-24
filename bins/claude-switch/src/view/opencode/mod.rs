@@ -372,6 +372,10 @@ pub(crate) struct PaneUiState {
 }
 
 impl OpenCodePane {
+    pub(crate) fn arm_handover_as(&mut self, id: String) {
+        self.handover = Some((Unsent::new(id, self.composer.prompt()), false));
+    }
+
     #[cfg(test)]
     pub fn new(port: Box<dyn Port>, folder: PathBuf, draft: String) -> Self {
         Self::with_attach(port, Attach { folder, ..Attach::default() }, draft.into())
@@ -4339,9 +4343,8 @@ impl ChatPane for OpenCodePane {
     }
 
     fn arm_handover(&mut self) -> Option<String> {
-        let record = Unsent::new(crate::opencode_chat::new_message_id(), self.composer.prompt());
-        let id = record.id.clone();
-        self.handover = Some((record, false));
+        let id = crate::opencode_chat::new_message_id();
+        self.arm_handover_as(id.clone());
         Some(id)
     }
 

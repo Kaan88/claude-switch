@@ -524,6 +524,115 @@ fn handover_from_open_native_tab_supports_desktop_and_picking_another_native_mod
 }
 
 #[test]
+fn cold_chatgpt_handover_keeps_its_send_and_goal() {
+    cold_handover("success");
+}
+
+#[test]
+fn cold_chatgpt_handover_closed_before_loading_keeps_the_note() {
+    cold_handover("closed");
+}
+
+#[test]
+fn cold_chatgpt_handover_failed_open_keeps_the_note() {
+    cold_handover("failed");
+}
+
+fn cold_handover(case: &str) {
+    use claude_switch_agent::fake::{self, FakeModel, Reply};
+    use claude_switch_core::{
+        config::{Endpoint, NativeFormat, NativeModel},
+        secret,
+    };
+    let (scratch, roots, mut st) = real_app("cs-cold-handover");
+    st.autosave_start(Instant::now());
+    let folder = scratch.join("work");
+    std::fs::create_dir_all(&folder).unwrap();
+    let (_source_release, source_gate) = std::sync::mpsc::channel();
+    let source = FakeModel::start(vec![Reply::Gate(
+        source_gate,
+        Box::new(fake::anthropic_turn(&["Working"], &[], Default::default())),
+    )]);
+    let (_release, gate) = std::sync::mpsc::channel();
+    let target = FakeModel::start(vec![Reply::Gate(
+        gate,
+        Box::new(fake::responses_turn(&["Received"], &[], Default::default())),
+    )]);
+    let name = secret::testing::Keys::new(&roots).endpoint("handover");
+    let model = NativeModel { id: "test-model".into(), context_window: Some(128_000), ..Default::default() };
+    let ep = Endpoint {
+        name: "Source".into(),
+        base_url: format!("{}/v1", source.url),
+        format: NativeFormat::Anthropic,
+        models: vec![model.clone()],
+        ..Default::default()
+    };
+    let src = "ses_cold_handover";
+    write_production_native_transcript_for(&roots, &folder, src, &[("Start", "Working")], &model.id, Some(&ep));
+    st.config.native_agent.endpoints.push(ep);
+    rescan(&mut st);
+    let old = st.open_native_session_sync(&folder, src.into(), Some(model.id.clone())).unwrap();
+    st.set_native_mode(old, NativeMode::Edits);
+    st.set_goal(Instant::now(), old, "Finish the work");
+    let session = st.sessions[st.by_id[src]].clone();
+    let text = "Transfer exactly once";
+    let note = claude_switch_core::compact::save_unopened(&roots, src, text).unwrap();
+    if case != "failed" {
+        crate::chatgpt_login::tests::save_account(&roots, &name);
+    }
+    st.config.native_agent.endpoints.push(Endpoint {
+        name: name.clone(),
+        base_url: target.url.clone(),
+        format: NativeFormat::Responses,
+        models: vec![model.clone()],
+        chatgpt: true,
+        ..Default::default()
+    });
+    let (tab, dest, pending) = crate::chatgpt_login::tests::during_loading(&name, || {
+        let tab = st
+            .continue_in_native_target(&session, text, Some((name.clone(), model.id)), None, Some(note.clone()))
+            .unwrap();
+        let dest = st.tabs.get(tab).unwrap().native_opening.clone().unwrap();
+        if case == "closed" {
+            st.close_tab_now(tab);
+        }
+        st.drain_opencode_chats(Instant::now());
+        st.check_native_points(Instant::now());
+        let pending = st.compact.pending_native_handovers.contains_key(&dest);
+        (tab, dest, pending)
+    });
+    st.drain_native_open_jobs();
+    if case != "failed" {
+        secret::remove_long(&roots, &config::chatgpt_secret(&name)).unwrap();
+    }
+    st.check_native_points(Instant::now());
+    if case != "success" {
+        assert!(st.tabs.get(tab).is_none());
+        assert!(!st.compact.pending_native_handovers.contains_key(&dest));
+        assert!(!claude_switch_core::compact::unopened(&roots).unwrap().is_empty());
+        assert!(note.exists() && st.native_goal_active(old));
+        assert!(target.requests().is_empty());
+        return;
+    }
+    assert!(pending, "the opening destination was treated as closed");
+    assert!(st.tabs.get(tab).unwrap().opencode_chat.as_ref().unwrap().handover_id().is_some(), "armed send lost");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while target.requests().is_empty() || st.compact.pending_native_handovers.contains_key(&dest) {
+        st.drain_opencode_chats(Instant::now());
+        st.autosave_drain();
+        st.check_native_points(Instant::now());
+        assert!(Instant::now() < deadline, "handover not sent");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(target.requests().len(), 1);
+    assert_eq!(target.requests()[0].json().to_string().matches(text).count(), 1);
+    assert_eq!(st.tabs.get(tab).unwrap().native.as_ref().unwrap().mode, NativeMode::Edits);
+    assert_eq!(st.marks.goal(&dest), Some("Finish the work"));
+    assert!(!st.native_goal_active(old));
+    assert!(claude_switch_core::compact::unopened(&roots).unwrap().is_empty());
+}
+
+#[test]
 fn native_handover_archives_reversibly_only_on_delivery_and_never_deletes() {
     use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel};
 

@@ -399,9 +399,19 @@ pub(crate) mod tests {
         secret::remove_long(&roots, &chatgpt_secret(&name)).unwrap();
     }
 
+    pub(crate) fn during_loading<T>(name: &str, run: impl FnOnce() -> T) -> T {
+        let slot = slot(name);
+        let live = slot.read().unwrap();
+        let _guard = live.loading.lock().unwrap();
+        assert!(live.grant.get().is_none());
+        run()
+    }
+
     pub(crate) fn save_account(roots: &Roots, name: &str) {
         let mut accounts = Accounts::default();
-        accounts.select(stored("app_first"), "one".into(), true).unwrap();
+        let mut entry = stored("app_first");
+        entry.grant.expires_at = 4_000_000_000;
+        accounts.select(entry, "one".into(), true).unwrap();
         accounts.save(roots, name).unwrap();
     }
 

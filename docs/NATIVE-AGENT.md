@@ -714,6 +714,11 @@ Late titles are safe. **Hand over to a new session** in the tab's
 menu goes on in a new session in the same tab; `/compact` and the menu's **Compact this conversation** keep their
 short feedback.
 
+When a ChatGPT account still needs to load, the handover waits. Once the destination accepts
+the first message, Switch marks the saved note as opened and copies the active goal. A failed
+open or a tab closed during loading leaves the note unopened and the source goal alone.
+A folder-specific mode requires the same folder path and identity.
+
 Before automatically sending a native handover, Switch checks the destination against the new
 session's address, format, model and credentials. If the destination changed, the handover stays
 in the outgoing list for review and manual sending. The message box keeps the user's text and

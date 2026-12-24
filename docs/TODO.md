@@ -277,6 +277,7 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
 
 ## Completed follow-ups
 
+- ChatGPT handovers keep the first send through account loading. Local tests cover delivery, failure, closing and folder modes. No live two-window sign-in was tried.
 - Native window settings, chats and subagents keep known sizes through incomplete reads. A repeated summary stop saves the answer and closes unused calls. Tested with local endpoints, restarts and a turn at 305,000 tokens. The original settings edits and live Windows behaviour are unverified.
 
 - Native tab review of #218. Covered concurrent ChatGPT reads, damaged credentials, long browser addresses

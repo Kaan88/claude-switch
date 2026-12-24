@@ -372,6 +372,10 @@ fn config_with(
     if e.chatgpt {
         config.signed = Some(sign(source, e)?);
         config.base_url = claude_switch_agent::chatgpt::API.to_owned();
+        #[cfg(test)]
+        if e.name.starts_with("test ") && e.base_url.starts_with("http://127.0.0.1:") {
+            config.base_url = e.base_url.clone();
+        }
     }
     Ok(config)
 }
@@ -1760,9 +1764,6 @@ impl AppState {
             self.show_tab(id);
             return Ok(id);
         }
-        if !self.source.is_demo() && !folder.is_dir() {
-            return Err(format!("{} is not an available folder.", folder.display()));
-        }
         let native = match saved {
             Some(saved) => saved,
             None => {
@@ -1792,8 +1793,12 @@ impl AppState {
                 false,
                 allow_create,
                 require_writer,
-                None,
-                None,
+                Some(folder.to_path_buf()),
+                self.tabs
+                    .list
+                    .iter()
+                    .find(|t| t.folder.as_deref() == Some(folder) && t.native.is_some())
+                    .and_then(|t| t.native_folder_id.clone()),
                 Some(native.endpoint.clone()),
                 Some(native.model.clone()),
                 None,
@@ -1806,6 +1811,9 @@ impl AppState {
                 None,
                 true,
             );
+        }
+        if !self.source.is_demo() && !folder.is_dir() {
+            return Err(format!("{} is not an available folder.", folder.display()));
         }
         let keep_composer = draft.is_none() && !unsent.iter().any(|u| u.is_draft());
         let had_existing = exact_file.as_ref().is_some_and(|p| p.is_file());
@@ -3184,7 +3192,22 @@ impl AppState {
         let session_wake: claude_switch_agent::Wake = wake.clone();
         let job_wake = self.wake_fn();
         let worker_session_id = session_id.clone();
+        // A freshly chosen mode applies to the requested folder only. Identify a new
+        // folder on the worker. Never supply a missing identity for a restored grant.
+        let fresh = template.is_some()
+            && restore_entry.is_none()
+            && move_to.is_none()
+            && allow_unwritten
+            && input.explicit_file.is_none()
+            && input.saved_grant_folder.is_some()
+            && input.saved_grant_folder_id.is_none();
         let worker = Job::start(job_wake, move |_, _| {
+            let mut input = input;
+            if fresh {
+                input.saved_grant_folder_id =
+                    claude_switch_core::config::permission_folder_key(&input.requested_folder);
+            }
+            let grant_id = input.saved_grant_folder_id.clone();
             let resolved = match resolve_native_session_off_thread(input) {
                 Ok(r) => r,
                 Err(NativeOpenIssue::AskEndpoint { reason, file, folder, keep_folder_grants, candidates }) => {
@@ -3258,6 +3281,11 @@ impl AppState {
             // worker so UI-thread publication enforces the exact same check as `mcp_for` without
             // project-file I/O on the window thread (B4).
             let folder_id = claude_switch_core::config::permission_folder_key(&resolved.folder);
+            if resolved.keep_folder_grants && folder_id != grant_id {
+                return NativeOpenWorkerResult::Refused(
+                    "The folder changed while the tab was opening. Open it again.".into(),
+                );
+            }
             let project_mcp = claude_switch_core::config::project_mcp(&resolved.folder);
             let mcp_grant_folders = native_agent_cfg.preload_mcp_grant_folders();
             let (run, _) = native_agent_cfg.mcp_for_preloaded(folder_id.as_deref(), &project_mcp, &mcp_grant_folders);
@@ -3663,6 +3691,19 @@ impl AppState {
                     pane.set_composer_notice(&notice);
                 }
                 let saved_anchor = self.restore_native_ui_memory(&mut pane, &native.session, keep_composer);
+                // The placeholder cannot send. Carry the original submission across only
+                // while its draft is unchanged and the handover has not been cancelled.
+                if let Some(old) = self.tabs.get(tab_id).and_then(|t| t.opencode_chat.as_ref())
+                    && old.handover_armed()
+                    && let Some(id) = old.handover_id()
+                    && self
+                        .compact
+                        .pending_native_handovers
+                        .get(&native.session)
+                        .is_some_and(|pending| pending.submission_id.as_ref() == Some(&id))
+                {
+                    pane.arm_handover_as(id);
+                }
                 let label = self
                     .by_id
                     .get(&native.session)
@@ -5526,7 +5567,7 @@ impl AppState {
         }
         // Drop entries for destination tabs that were closed before accepting a prompt.
         let open_ids: std::collections::HashSet<&str> =
-            self.tabs.list.iter().filter_map(|t| t.native.as_ref().map(|n| n.session.as_str())).collect();
+            self.tabs.list.iter().filter_map(|t| t.native_session_id()).collect();
         let closed: Vec<String> = self
             .compact
             .pending_native_handovers

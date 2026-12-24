@@ -159,3 +159,11 @@ fn native_worktree_shots() {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn cold_chatgpt_worktree_keeps_its_mode() {
+    super::tests::cold_mode("worktree", |st, folder, native, _| {
+        st.finish_native_worktree(CreatedWorktree { path: folder.into(), has_submodules: false }, native);
+    });
+}

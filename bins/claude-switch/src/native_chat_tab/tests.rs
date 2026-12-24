@@ -5956,3 +5956,45 @@ fn renamed_folder_with_same_identity_asks_again_for_project_mcp_on_both_open_pat
     );
     st.close_tab_now(reopened);
 }
+
+#[test]
+fn cold_chatgpt_new_tab_keeps_its_mode() {
+    cold_mode("new", |st, folder, native, _| {
+        st.open_native_agent_tab(folder, Some(native), None).unwrap();
+    });
+}
+
+pub(super) fn cold_mode(case: &str, open: impl FnOnce(&mut AppState, &std::path::Path, NativeTab, Endpoint)) {
+    use claude_switch_core::{config::chatgpt_secret, secret};
+    let scratch = crate::testing::Scratch::created("cs-cold-mode");
+    let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+    let folder = scratch.join(case);
+    std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut st = AppState::new(Source::Real(roots.clone()), None, Default::default());
+    let name = secret::testing::Keys::new(&roots).endpoint(case);
+    let ep = Endpoint {
+        name: name.clone(),
+        chatgpt: true,
+        format: NativeFormat::Responses,
+        ..endpoint(claude_switch_agent::chatgpt::API)
+    };
+    st.config.native_agent.endpoints.push(ep.clone());
+    crate::chatgpt_login::tests::save_account(&roots, &name);
+    let native = NativeTab {
+        session: crate::opencode_chat::new_session_id(),
+        endpoint: name.clone(),
+        model: "sonnet".into(),
+        mode: NativeMode::Edits,
+        network: false,
+        scheduled: None,
+        effort: None,
+    };
+    assert!(crate::chatgpt_login::cached(&name).unwrap().is_none());
+    open(&mut st, &folder, native, ep);
+    st.drain_native_open_jobs();
+    secret::remove_long(&roots, &chatgpt_secret(&name)).unwrap();
+    let tab = st.tabs.list.last().unwrap();
+    assert_eq!(tab.folder.as_ref(), Some(&folder));
+    assert_eq!(tab.native.as_ref().unwrap().mode, NativeMode::Edits);
+}
