@@ -297,32 +297,46 @@ impl Job {
 /// The longest folder shown: Windows' long-path limit.
 const MAX_PATH: usize = 1024;
 
+/// What stands where a key was, here and where the agent's `Redactor` took one out.
+const GONE: &str = "[key removed]";
+
+/// Whether `text`, which names a key from `start` to `end`, goes on with that key's value. In doubt
+/// it does: with anything after a `=`, `:` or `>` or a command's option, and with a word that looks
+/// random.
+fn value_follows(text: &str, start: usize, end: usize) -> bool {
+    let rest = &text[end..];
+    let is_word = |c: char| c.is_ascii_alphanumeric() || "_-+/=.~".contains(c);
+    // The name's own end (`api_key_2`), and what closes it.
+    let after = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+    let after = after.trim_start_matches(|c: char| c.is_whitespace() || "\"'`\\])*".contains(c));
+    let option = text[..start].rsplit(|c: char| !is_word(c)).next().is_some_and(|word| word.starts_with("--"));
+    if (option || after.starts_with(['=', ':', '>'])) && after.contains(char::is_alphanumeric) {
+        return true;
+    }
+    rest.split(|c: char| !is_word(c)).filter(|word| !word.is_empty()).enumerate().any(|(i, word)| {
+        let mixed = word.contains(|c: char| c.is_ascii_digit()) && word.contains(|c: char| c.is_ascii_alphabetic());
+        let one_run = word.bytes().all(|b| b.is_ascii_alphanumeric());
+        (mixed && (word.len() >= 16 || (i < 4 && word.len() >= 8))) || (one_run && word.len() >= 20)
+    })
+}
+
 /// A worker may quote provider credentials in a finding or its evidence. Drop the entire
 /// field before clipping or storing any part of it, even when no native tab holds that key.
 fn protected(text: &str, max: usize) -> String {
     let lower = text.to_ascii_lowercase();
-    let sensitive = [
-        "authorization:",
-        "bearer ",
-        "api_key",
-        "apikey",
-        "api-key",
-        "access_token",
-        "refresh_token",
-        "password=",
-        "github_pat_",
-        "ghp_",
-        "gho_",
-        "-----begin ",
-    ];
+    let sensitive = ["authorization:", "bearer ", "password=", "github_pat_", "ghp_", "gho_", "-----begin "];
+    // A finding may be about these: naming one gives nothing away.
+    let names = ["api_key", "apikey", "api-key", "access_token", "refresh_token"];
+    let given = |name: &&str| lower.match_indices(*name).any(|(at, _)| value_follows(text, at, at + name.len()));
     let key = lower
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
         .any(|word| (word.starts_with("sk-") || word.starts_with("aiza")) && word.len() >= 8);
     if key
         || sensitive.iter().any(|needle| lower.contains(needle))
+        || names.iter().any(given)
         || lower.split_whitespace().any(|w| w.contains("://") && w.contains('@'))
     {
-        return "[key removed]".into();
+        return GONE.into();
     }
     plain(text, max)
 }
