@@ -69,7 +69,7 @@ impl Plans {
             let limits: Vec<_> = limits.collect();
             // It says nothing, and being newer it would hide a reading that does.
             if !limits.is_empty() {
-                plans.push((key.clone(), Reading { read_at, limits, breakdown: Vec::new() }));
+                plans.push((key.clone(), Reading { read_at, limits, breakdown: Vec::new(), extra: false }));
             }
         }
         Self(plans)
@@ -252,7 +252,7 @@ mod tests {
     fn reading(limits: &[(&str, f64, i64)]) -> Reading {
         let limits =
             limits.iter().map(|&(key, used, reset)| Limit::legacy(key, used, Some(1_000_000 + reset))).collect();
-        Reading { read_at: NOW, limits, breakdown: Vec::new() }
+        Reading { read_at: NOW, limits, breakdown: Vec::new(), extra: false }
     }
 
     #[test]
