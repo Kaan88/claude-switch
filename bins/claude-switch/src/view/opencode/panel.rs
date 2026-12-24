@@ -1262,8 +1262,7 @@ impl SidePanel {
         // 1. Context section
         let ctx = &panels.context;
         let ctx_note = match ctx.percent {
-            Some(pct) if ctx.tokens_estimated => format!("≈{pct}%"),
-            Some(pct) => format!("{pct}%"),
+            Some(pct) => claude_switch_core::rollover::size_label(format!("{pct}%"), ctx.tokens_estimated),
             None if ctx.compacted_waiting => "Compacted".to_owned(),
             None => ctx.tokens.map(|t| token_label(ctx, t)).unwrap_or_else(|| "—".to_owned()),
         };
@@ -1907,8 +1906,7 @@ pub(super) fn format_remaining_ms(ms: i64) -> String {
 }
 
 fn token_label(ctx: &ContextUsage, tokens: u64) -> String {
-    let count = format_compact_tokens(tokens);
-    if ctx.tokens_estimated { format!("≈{count}") } else { count }
+    claude_switch_core::rollover::size_label(format_compact_tokens(tokens), ctx.tokens_estimated)
 }
 
 fn context_chip_label(ctx: &ContextUsage) -> String {

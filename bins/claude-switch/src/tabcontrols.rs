@@ -428,8 +428,14 @@ impl AppState {
         let chat_info = tab.pane.as_ref().map(|p| p.chat_info());
         let model =
             tab.native.as_ref().map(|n| n.model.as_str()).or_else(|| chat_info.and_then(|c| c.model.as_deref()));
+        let native_context = tab
+            .opencode_chat
+            .as_ref()
+            .filter(|_| is_native)
+            .and_then(|p| p.attention_status())
+            .map(|s| &s.panels.context);
         let used = if is_native {
-            tab.opencode_chat.as_ref().and_then(|p| p.attention_status()).and_then(|s| s.panels.context.tokens)
+            native_context.and_then(|c| c.tokens)
         } else {
             chat_info.and_then(|c| c.effective_context())
         };
@@ -443,9 +449,7 @@ impl AppState {
                 .map(|a| crate::auto_handover::account_limits(&a.cli_dir, model))
                 .unwrap_or_default()
         };
-        let native_window = is_native.then(|| {
-            tab.opencode_chat.as_ref().and_then(|p| p.attention_status()).and_then(|s| s.panels.context.limit)
-        });
+        let native_window = is_native.then(|| native_context.and_then(|c| c.limit));
         let window = if let Some(nw) = native_window {
             claude_switch_agent::config::effective_window(nw)
         } else {
@@ -462,14 +466,16 @@ impl AppState {
         let model_name =
             if is_native { model.map(str::to_owned) } else { model.map(crate::auto_handover::model_label) };
         let model_possessive = model_name.as_deref().map_or_else(|| "the model's".to_owned(), |m| format!("{m}'s"));
-        let tab_header = match (&model_name, used) {
-            (Some(name), Some(used)) => {
-                format!("This tab: {name}, {window_label} context, {} used", crate::auto_handover::tokens_label(used))
-            }
+        let used_label = used.map(|n| {
+            claude_switch_core::rollover::size_label(
+                crate::auto_handover::tokens_label(n),
+                native_context.is_some_and(|c| c.tokens_estimated),
+            )
+        });
+        let tab_header = match (&model_name, used_label) {
+            (Some(name), Some(used)) => format!("This tab: {name}, {window_label} context, {used} used"),
             (Some(name), None) => format!("This tab: {name}, {window_label} context"),
-            (None, Some(used)) => {
-                format!("This tab: {window_label} context, {} used", crate::auto_handover::tokens_label(used))
-            }
+            (None, Some(used)) => format!("This tab: {window_label} context, {used} used"),
             (None, None) => format!("This tab: {window_label} context"),
         };
         let global_hint = {

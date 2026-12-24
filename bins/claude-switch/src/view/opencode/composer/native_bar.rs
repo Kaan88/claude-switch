@@ -137,8 +137,11 @@ pub(super) fn default_effort_label(default: Option<&str>) -> String {
 }
 
 pub(super) fn native_context_label(status: &Status) -> String {
-    match status.panels.context.tokens {
-        Some(n) => format!("Context {}", tokens(n)),
+    let context = &status.panels.context;
+    match context.tokens {
+        Some(n) => {
+            format!("Context {}", claude_switch_core::rollover::size_label(tokens(n), context.tokens_estimated))
+        }
         None => "Context —".into(),
     }
 }
@@ -516,5 +519,20 @@ impl Composer {
             right_x -= attach_w;
             self.draw_panel_pill(p, pal, Rect::new(right_x, pill_y, attach_w, CHIP_H), "Attach…", ToolbarHit::Attach);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_context_button_marks_an_estimate_and_never_shows_unknown_as_zero() {
+        let mut status = Status::default();
+        assert_eq!(native_context_label(&status), "Context —");
+        status.panels.context.tokens = Some(12_340);
+        assert_eq!(native_context_label(&status), "Context 12.3k");
+        status.panels.context.tokens_estimated = true;
+        assert_eq!(native_context_label(&status), "Context ≈12.3k");
     }
 }

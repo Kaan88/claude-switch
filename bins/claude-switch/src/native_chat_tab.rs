@@ -5606,7 +5606,9 @@ impl AppState {
         let context = status.panels.context.tokens.filter(|n| *n > 0)?;
         let usage_ms = session.last_request_ms()?;
         let ended = meter.idle.load(Ordering::Relaxed) && status.run == RunState::Idle && meter.session_at_rest();
+        // Another window writes a read-only chat, and what is shown here may be behind it.
         let busy = !ended
+            || session.is_read_only()
             || live.writing()
             || meter.sends_wait.load(Ordering::Acquire)
             || meter.is_suspended()
@@ -5630,6 +5632,7 @@ impl AppState {
         Some(crate::auto_handover::IdleChat {
             session: &native.session,
             context,
+            estimated: status.panels.context.tokens_estimated,
             usage_ms,
             ttl: endpoint.cold_wait(),
             ended,

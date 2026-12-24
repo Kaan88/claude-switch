@@ -51,6 +51,8 @@ pub const CLAUDE_PERCENT: u8 = 95;
 pub(crate) struct IdleChat<'a> {
     pub session: &'a str,
     pub context: u64,
+    /// `context` is an estimate, as only a native chat can give.
+    pub estimated: bool,
     pub usage_ms: i64,
     pub ttl: Duration,
     pub ended: bool,
@@ -3397,6 +3399,7 @@ impl AppState {
             threshold: self.config.compact.idle_tokens,
             session: sample.session,
             context: sample.context,
+            estimated: sample.estimated,
             usage_ms: sample.usage_ms,
             now_ms,
             ttl: sample.ttl,
@@ -3458,7 +3461,15 @@ impl AppState {
             || tab.auto.note.as_ref().is_some_and(|n| !matches!(n, Note::Ready { .. }))
             || pane.chat.idle_busy()
             || tab.stream.as_ref().is_some_and(|st| !st.session.at_rest() || st.session.hold().is_some());
-        Some(IdleChat { session, context, usage_ms, ttl: cache_ttl.unwrap_or(rollover::CACHE_TTL_1H), ended, busy })
+        Some(IdleChat {
+            session,
+            context,
+            estimated: false,
+            usage_ms,
+            ttl: cache_ttl.unwrap_or(rollover::CACHE_TTL_1H),
+            ended,
+            busy,
+        })
     }
 
     fn idle_compacts_here(&self, id: u64, session: &str) -> bool {

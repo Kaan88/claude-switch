@@ -12,7 +12,9 @@ fn large() -> fake::Reply {
     fake::anthropic_turn(&["The cache check passes."], &[], Tokens { input: 139_995, output: 5, ..Tokens::default() })
 }
 
-fn old_chat(model: &FakeModel, draft: Option<DraftText>) -> (AppState, u64, i64) {
+/// A large chat last used two hours ago, in its file, and the window that will open it. `edit`
+/// changes each record of the file.
+fn old_file(model: &FakeModel, edit: impl Fn(&mut serde_json::Value)) -> (AppState, NativeTab, PathBuf, PathBuf, i64) {
     let (mut st, id, file, saved, dir) = tab_with_a_turn("idle", model, "Check the cache");
     st.close_tab_now(id);
     let then = now_ms() as i64 - 7_200_000;
@@ -22,6 +24,10 @@ fn old_chat(model: &FakeModel, draft: Option<DraftText>) -> (AppState, u64, i64)
         if record["request_ms"].is_number() {
             record["request_ms"] = then.into();
         }
+        if record["type"] == "assistant" {
+            record["native"]["created"] = (then / 1000).into();
+        }
+        edit(&mut record);
         journal.push_str(&format!("{record}\n"));
     }
     std::fs::write(&file, journal).unwrap();
@@ -29,6 +35,11 @@ fn old_chat(model: &FakeModel, draft: Option<DraftText>) -> (AppState, u64, i64)
     st.config.compact.idle_tokens = 80_000;
     st.config.compact.auto = AutoHandover::Automatic;
     st.config.compact.auto_point = HardPoint::Tokens(100_000);
+    (st, saved, dir, file, then)
+}
+
+fn old_chat(model: &FakeModel, draft: Option<DraftText>) -> (AppState, u64, i64) {
+    let (mut st, saved, dir, _, then) = old_file(model, |_| {});
     let id = st.open_native_agent_tab(&dir, Some(saved), draft).unwrap();
     opened(&mut st, id);
     (st, id, then)
@@ -276,4 +287,51 @@ fn idle_offer_waits_for_a_question_or_a_running_child() {
         let _ = release.send(());
         session.stop();
     }
+}
+
+#[test]
+fn an_estimated_size_is_marked_in_the_warning_and_the_tab_menu() {
+    use crate::state::MenuKind;
+    for estimated in [false, true] {
+        let model = FakeModel::start(vec![large()]);
+        let (mut st, saved, dir, ..) = old_file(&model, |record| {
+            let notes = record.pointer_mut("/native/metadata/operations/native").and_then(|v| v.as_object_mut());
+            if let Some(notes) = notes.filter(|_| estimated) {
+                notes.remove("context");
+            }
+        });
+        st.config.compact.idle_tokens = 1;
+        let id = st.open_native_agent_tab(&dir, Some(saved), None).unwrap();
+        opened(&mut st, id);
+        let (_, offer) = st.shown_idle_offer(Instant::now()).unwrap();
+        assert_eq!(offer.estimated, estimated);
+        let text = claude_switch_core::rollover::idle_compact_offer_text(&offer);
+        assert_eq!(text.contains("holds ≈"), estimated, "{text}");
+        st.tab_handover_point_menu(id, mdshared_ui::gfx::Rect::new(0., 0., 100., 24.));
+        let Some((MenuKind::TabHandoverPoint(_), menu)) = &st.menu else { panic!("no menu") };
+        let header = &menu.items[0].label;
+        assert!(header.ends_with(" used"), "{header}");
+        assert_eq!(header.contains("context, ≈"), estimated, "{header}");
+    }
+}
+
+#[test]
+fn a_read_only_tab_gets_no_offer_until_it_takes_the_chat_over() {
+    let model = FakeModel::start(vec![large()]);
+    let (mut st, saved, dir, file, _) = old_file(&model, |_| {});
+    let mut config = agent_config(&endpoint(&model.url), String::new(), "sonnet");
+    config.cwd = dir.clone();
+    let owner = claude_switch_agent::Session::open_file(saved.session.clone(), config, &file, Arc::new(|| {})).unwrap();
+    let id = st.open_native_agent_tab(&dir, Some(saved), None).unwrap();
+    opened(&mut st, id);
+    let session = live_session(&st, id);
+    assert!(session.is_read_only());
+    let status = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+    assert_eq!(status.panels.context.tokens, Some(140_000), "the size alone would warn");
+    assert!(st.shown_idle_offer(Instant::now()).is_none());
+    drop(owner);
+    let _ = session.prepare_action();
+    assert!(!session.is_read_only());
+    wait(&mut st, "the offer after the takeover", |s| s.shown_idle_offer(Instant::now()).is_some());
+    assert_eq!(model.model_requests().len(), 1);
 }

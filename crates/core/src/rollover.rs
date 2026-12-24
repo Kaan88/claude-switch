@@ -473,6 +473,8 @@ pub struct IdleOffer {
     /// re-arms only after a newer request goes idle again.
     pub usage_ms: i64,
     pub context: u64,
+    /// `context` is an estimate, not a measured count.
+    pub estimated: bool,
     pub idle: Duration,
 }
 
@@ -485,6 +487,8 @@ pub struct IdleFacts<'a> {
     pub threshold: u64,
     pub session: &'a str,
     pub context: u64,
+    /// `context` is an estimate, not a measured count.
+    pub estimated: bool,
     /// Epoch milliseconds of the last API request in the transcript.
     pub usage_ms: i64,
     /// Current wall-clock time in epoch milliseconds.
@@ -520,7 +524,18 @@ pub fn idle_offer(f: &IdleFacts<'_>, chain: &Chain, now: Instant) -> Option<Idle
     if idle < f.ttl {
         return None;
     }
-    Some(IdleOffer { session: f.session.to_owned(), usage_ms: f.usage_ms, context: f.context, idle })
+    Some(IdleOffer {
+        session: f.session.to_owned(),
+        usage_ms: f.usage_ms,
+        context: f.context,
+        estimated: f.estimated,
+        idle,
+    })
+}
+
+/// A context size as every view shows it: an estimate carries a mark, a measured one stands alone.
+pub fn size_label(size: String, estimated: bool) -> String {
+    if estimated { format!("≈{size}") } else { size }
 }
 
 /// Human-readable idle duration for the cold-cache handover offer ("12 min", "3 h", "2 d").
@@ -554,7 +569,7 @@ pub fn idle_offer_text(offer: &IdleOffer) -> String {
     format!(
         "This tab has been idle for {} and holds {} tokens: the next message rewrites all of it to the cache. Hand over to a fresh session instead?",
         idle_duration_label(offer.idle),
-        idle_tokens_label(offer.context),
+        size_label(idle_tokens_label(offer.context), offer.estimated),
     )
 }
 
@@ -563,7 +578,7 @@ pub fn idle_compact_offer_text(offer: &IdleOffer) -> String {
     format!(
         "This tab has been idle for {} and holds {} tokens. Compact this session in place? Compacting a cold session re-reads the whole conversation once.",
         idle_duration_label(offer.idle),
-        idle_tokens_label(offer.context),
+        size_label(idle_tokens_label(offer.context), offer.estimated),
     )
 }
 
@@ -863,6 +878,7 @@ mod tests {
             threshold: 80_000,
             session: S,
             context,
+            estimated: false,
             usage_ms: now_ms - idle_secs * 1000,
             now_ms,
             ttl,
@@ -952,9 +968,19 @@ mod tests {
 
     #[test]
     fn idle_compact_offer_text_explains_cold_re_read() {
-        let offer =
-            IdleOffer { session: S.into(), context: 180_000, idle: Duration::from_secs(75 * 60), usage_ms: 1_000 };
+        let mut offer = IdleOffer {
+            session: S.into(),
+            context: 180_000,
+            estimated: true,
+            idle: Duration::from_secs(75 * 60),
+            usage_ms: 1_000,
+        };
+        for text in [idle_compact_offer_text(&offer), idle_offer_text(&offer)] {
+            assert!(text.contains("holds ≈180K tokens"), "{text}");
+        }
+        offer.estimated = false;
         let text = idle_compact_offer_text(&offer);
+        assert!(text.contains("holds 180K tokens"), "{text}");
         assert!(text.contains("Compact this session in place?"), "{text}");
         assert!(text.contains("re-reads the whole conversation once"), "{text}");
         assert!(!text.contains("fresh session"), "{text}");
