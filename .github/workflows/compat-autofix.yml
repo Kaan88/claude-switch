@@ -48,6 +48,7 @@ jobs:
       scripts: ${{ steps.failed.outputs.scripts }}
       tag: ${{ steps.failed.outputs.tag }}
       old: ${{ steps.failed.outputs.old }}
+      held: ${{ steps.failed.outputs.held }}
       kind: ${{ steps.package.outputs.kind }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -81,6 +82,19 @@ jobs:
           if [[ -n "$old" ]]; then gh run download "${old%% *}" -n "${old#* }" -D .compat/old || rm -rf .compat/old; fi
           tag="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo '::error::The newest release could not be found.'; exit 1; }
+          # A test that changed together with the app since the release is not used with it
+          # (cli-compat.yml, "Use the current scripts and expectations"): a fix could not be tried.
+          git log --first-parent --diff-merges=first-parent --no-renames --format=tformat:commit --name-only "refs/tags/$tag..HEAD" | awk '
+            function flush_names() { if (app) for (n in names) print n; for (n in names) delete names[n]; app = 0 }
+            $0 == "commit" { flush_names(); next }
+            /^(bins|crates)\// { app = 1 }
+            /^tools\/screen-recorder\/(scripts|expect)\/[a-z0-9-]+\.(txt|expect)$/ { n = $0; sub(/.*\//, "", n); sub(/\.[a-z]+$/, "", n); names[n] = 1 }
+            END { flush_names() }' > "$RUNNER_TEMP/held.txt"
+          if grep -Fxf "$RUNNER_TEMP/held.txt" .compat/failed.txt; then
+            echo "held=true" >> "$GITHUB_OUTPUT"
+            echo '::error::These tests changed together with the app since the release: they wait for the next one.'
+            exit 1
+          fi
           git worktree add --quiet --detach .compat/release "refs/tags/$tag"
           {
             echo "tag=$tag"
@@ -333,16 +347,18 @@ jobs:
   # From main, so its pass is published (claude-code-ok.txt) and closes the version's issue.
   recheck:
     name: Check the version again
-    needs: merge
+    needs: [propose, merge]
     runs-on: ubuntu-latest
     timeout-minutes: 350
     permissions:
       actions: write
+      issues: write
     steps:
       - name: Start the whole check and wait for its pass
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.propose.outputs.version }}
         run: |
           api="repos/$GITHUB_REPOSITORY/actions"
           # GitHub keeps one waiting run of the check and drops an older one: then it is started again.
@@ -358,8 +374,22 @@ jobs:
             done
             if [[ "$ended" == cancelled ]]; then continue; fi
             # The run is green on a mismatch too: only a published version passed whole.
-            published="$(gh api "$api/runs/$run/jobs?per_page=100" --jq '[.jobs[] | select(.name == "Publish the passed version")][0].conclusion // ""')"
-            [[ "$published" == success ]] && exit 0
+            published=""
+            for try in 1 2 3 4 5; do
+              if published="$(gh api "$api/runs/$run/jobs?per_page=100" --jq '[.jobs[] | select(.name == "Publish the passed version")][0].conclusion // ""')"; then break; fi
+              sleep 30
+            done
+            if [[ "$published" == success ]]; then
+              # A newer Claude Code may have come out meanwhile: then that one was checked.
+              checked="$(gh api "$api/runs/$run/artifacts" --jq '[.artifacts[].name | select(test("^cli-compat-[0-9]"))][0] // ""' || true)"
+              checked="${checked#cli-compat-}"
+              if [[ -n "$checked" && "$checked" != "$VERSION" ]]; then
+                title="Chat: screens changed in Claude Code $VERSION"
+                issue="$(gh issue list --state open --limit 20 --search "\"$title\" in:title" --json number,title | jq -r --arg t "$title" '[.[] | select(.title == $t)][0].number // ""' || true)"
+                [[ -z "$issue" ]] || gh issue close "$issue" --comment "The tests are corrected. Claude Code $checked was out by then and passed the whole check in place of $VERSION, which was not checked again." || true
+              fi
+              exit 0
+            fi
             echo "::error::The check after the merge did not pass whole (run $run)."
             exit 1
           done
@@ -383,6 +413,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.propose.outputs.version }}
           KIND: ${{ needs.propose.outputs.kind }}
+          HELD: ${{ needs.propose.outputs.held }}
           PR: ${{ needs.open.outputs.pr }}
           PROPOSE: ${{ needs.propose.result }}
           OPEN: ${{ needs.open.result }}
@@ -395,7 +426,8 @@ jobs:
           issue="$(gh issue list --state all --limit 20 --search "\"$title\" in:title" --json number,title | jq -r --arg t "$title" '[.[] | select(.title == $t)][0].number // ""')"
           if [[ -z "$issue" ]]; then echo "::warning::No issue for Claude Code $VERSION."; exit 0; fi
           text=''
-          if [[ "$PROPOSE" != success ]]; then why='No screen failed (another check did), the cause could not be worked out, or the proposed change went beyond what may be changed without a person.'
+          if [[ "$HELD" == true ]]; then why="A test that failed changed together with Switch since the last release, so it can only be corrected with the next one."
+          elif [[ "$PROPOSE" != success ]]; then why='No screen failed (another check did), the cause could not be worked out, or the proposed change went beyond what may be changed without a person.'
           elif [[ "$KIND" == app ]]; then why='Switch itself needs a fix, and then a release.'; text=proposal/summary.md
           elif [[ "$KIND" != tests ]]; then why='The recordings do not settle the cause.'; text=proposal/summary.md
           elif [[ "$OPEN" != success ]]; then why='The tests need a fix, but its pull request could not be opened or its checks not started.'; text=proposal/summary.md

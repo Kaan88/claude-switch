@@ -206,6 +206,8 @@ jobs:
         if: needs.version.outputs.tests != ''
         env:
           CODE: ${{ needs.version.outputs.ref }}
+          TRIED: ${{ inputs.tests }}
+          ONLY: ${{ inputs.only }}
         run: |
           $log = git -C compat-tests log --first-parent --diff-merges=first-parent --no-renames --format=tformat:commit --name-only "$env:CODE..HEAD"
           if ($LASTEXITCODE -ne 0) { throw 'The changes since the release could not be read.' }
@@ -214,6 +216,9 @@ jobs:
             if ($change -notmatch '(?m)^(bins|crates)/') { continue }
             foreach ($m in [regex]::Matches($change, '(?m)^tools/screen-recorder/(?:scripts|expect)/([a-z0-9-]+)\.(?:txt|expect)$')) { $held[$m.Groups[1].Value] = $true }
           }
+          # Asked to try a branch's tests: without them the run would say nothing about them.
+          $untried = @("$env:ONLY" -split ',' | Where-Object { $_ -and $held[$_.Trim()] })
+          if ($env:TRIED -and $untried.Count) { throw "Changed together with the app since the release, so not tried: $($untried -join ', ')." }
           $from = 'compat-tests\tools\screen-recorder'
           $files = @(Get-ChildItem -File "$from\scripts\*.txt", "$from\expect\*.expect")
           if (!$files.Count) { throw 'No scripts or expectations were found.' }
@@ -866,9 +871,16 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: write
+      issues: read
     steps:
+      # The marker can be lost (the cache drops old ones) and the version is then checked again:
+      # what compat-autofix.yml said in the issue keeps it from being tried a second time.
       - name: Start compat-autofix.yml for this run
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh workflow run compat-autofix.yml --ref main -f "run=$GITHUB_RUN_ID"
+          TITLE: "Chat: screens changed in Claude Code ${{ needs.check.outputs.installed }}"
+        run: |
+          tried="$(gh issue list --state all --limit 20 --search "\"$TITLE\" in:title" --json title,comments | jq --arg t "$TITLE" '[.[] | select(.title == $t) | .comments[] | select(.body | startswith("Not finished automatically:"))] | length')"
+          if [ "$tried" != 0 ]; then echo "::notice::Tried before for this version (see its issue): not started again."; exit 0; fi
+          gh workflow run compat-autofix.yml --ref main -f "run=$GITHUB_RUN_ID"

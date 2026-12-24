@@ -38,8 +38,9 @@ script() {
   [[ "$(starts "$before")" == "$(starts "$after")" ]] ||
     refuse "The fix changes how a script starts Claude Code (a \"#:\" line): $path."
   declare -A known=()
-  while IFS= read -r line; do known["x$line"]=1; done < <(git cat-file blob "$before" | timeless)
-  while IFS= read -r line; do
+  # Also a last line without a newline, which `read` calls a failure and the recorder still reads.
+  while IFS= read -r line || [[ -n "$line" ]]; do known["x$line"]=1; done < <(git cat-file blob "$before" | timeless)
+  while IFS= read -r line || [[ -n "$line" ]]; do
     [[ -z "${known["x$line"]:-}" ]] || continue
     [[ -n "$line" ]] || continue
     # A comment, or the time the script takes (every other "#:" line was compared above).

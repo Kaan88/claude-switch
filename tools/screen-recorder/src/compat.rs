@@ -1716,7 +1716,12 @@ mod tests {
 
     fn workflow() -> String {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/cli-compat.yml");
-        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        lf(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())))
+    }
+
+    /// With LF line ends: a checkout on Windows (GitHub's runners) may give a workflow CRLF.
+    fn lf(text: &str) -> String {
+        text.replace("\r\n", "\n")
     }
 
     #[test]
@@ -3227,7 +3232,7 @@ withdrawn: 2.1.334
 
     fn autofix() -> String {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/compat-autofix.yml");
-        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        lf(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())))
     }
 
     /// A new empty folder of this test run.
@@ -3396,6 +3401,9 @@ withdrawn: 2.1.334
         {
             let text = format!("#: args --model haiku\n#: seconds 30\nsend one\n{typed}\n");
             refused(&|repo| std::fs::write(repo.join(&steer), &text).unwrap(), "types or runs something new");
+            // The last line counts without its newline too: the recorder reads it.
+            let open_end = text.trim_end();
+            refused(&|repo| std::fs::write(repo.join(&steer), open_end).unwrap(), "types or runs something new");
         }
         // Git shows a file with a NUL as binary, without its lines.
         let nul = "#: args --model opus\n#: seconds 30\nsend one\n# \0\n";
@@ -3449,7 +3457,9 @@ withdrawn: 2.1.334
         assert!(merge.find("guard.sh").unwrap() < merge.find("gh pr merge").unwrap());
         assert!(merge.contains("--match-head-commit \"$SHA\""));
         // Merged is not the end: only a published version counts, and everything else is reported.
-        assert!(job("recheck").contains("needs: merge") && job("recheck").contains("Publish the passed version"));
+        assert!(
+            job("recheck").contains("needs: [propose, merge]") && job("recheck").contains("Publish the passed version")
+        );
         assert!(workflow().contains("\n    name: Publish the passed version\n"));
         assert!(job("report").contains("needs.recheck.result != 'success'"));
         // Only a version's first whole run asks for a fix, so a fix that does not help starts no other.
