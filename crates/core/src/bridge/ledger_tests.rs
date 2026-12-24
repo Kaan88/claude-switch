@@ -311,3 +311,23 @@ fn two_state_folders_that_differ_only_in_case_keep_their_own_jobs() {
     assert_eq!(book.refresh(&jobs, &key(&a, "job_a_1"), FOREVER).0.unwrap().own.tokens.total(), 100);
     assert_eq!(book.refresh(&jobs, &key(&b, "job_a_1"), FOREVER).0.unwrap().own.tokens.total(), 200);
 }
+
+#[test]
+fn an_explicit_label_adds_a_task_total_across_unrelated_worktrees() {
+    let dir = TempDir::new("ledger-tags");
+    let state = dir.0.join("state");
+    for (id, tag, n) in
+        [("job_a_1", "task:tiles build", 125), ("job_a_2", "task:tiles check", 250), ("job_a_3", "tiles", 500)]
+    {
+        job(&state, id, "done", id, &dir.0.join(id), n);
+        let path = state.join(format!("{id}.json"));
+        let mut record: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        record["label"] = json!(tag);
+        put(&path, &record.to_string());
+        put(&state.join(format!("{id}.jsonl")), &stream(id, 0, &[n]));
+    }
+    let facts = Book::new(None).refresh(&read(&state), &key(&state, "job_a_1"), FOREVER).0.unwrap();
+    assert_eq!(facts.own.tokens.total(), 125);
+    let (name, task) = facts.task.unwrap();
+    assert_eq!((name.as_str(), task.jobs, task.tokens.total()), ("tiles", 2, 375));
+}

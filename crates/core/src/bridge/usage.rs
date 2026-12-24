@@ -30,7 +30,7 @@ use crate::util::str_field;
 pub const STEP: usize = 1024 * 1024;
 
 /// Tokens as the providers bill them apart: no token is in two of `fresh`, `cached` and `output`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tokens {
     /// Input read for the first time, cache writes included.
     pub fresh: u64,
@@ -63,7 +63,7 @@ impl Tokens {
     }
 
     /// What grew since `before`; `None` when anything fell.
-    fn since(&self, before: &Self) -> Option<Self> {
+    pub(super) fn since(&self, before: &Self) -> Option<Self> {
         Some(Self {
             fresh: self.fresh.checked_sub(before.fresh)?,
             cached: self.cached.checked_sub(before.cached)?,
@@ -76,12 +76,12 @@ impl Tokens {
     fn codex(v: &Value) -> Option<Self> {
         let n = |key: &str| v.get(key).and_then(Value::as_u64);
         let (input, cached) = (n("inputTokens")?, n("cachedInputTokens").unwrap_or(0));
-        Some(Self {
-            fresh: input.checked_sub(cached)?,
-            cached,
-            output: n("outputTokens")?,
-            reasoning: n("reasoningOutputTokens").unwrap_or(0),
-        })
+        let output = n("outputTokens")?;
+        let reasoning = n("reasoningOutputTokens").unwrap_or(0);
+        if reasoning > output || n("totalTokens").is_some_and(|n| Some(n) != input.checked_add(output)) {
+            return None;
+        }
+        Some(Self { fresh: input.checked_sub(cached)?, cached, output, reasoning })
     }
 
     /// Antigravity's: cached input beside input, thinking inside output.
@@ -114,6 +114,10 @@ impl Tokens {
 pub struct Usage {
     /// This job's own requests.
     pub own: Tokens,
+    /// A resumed stream may replay whole turns, including their starts. Keep their
+    /// contributions by opaque thread and turn identity, never their contents.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub(super) turns: HashMap<String, (Tokens, u64)>,
     pub requests: u64,
     /// The worker's own counter of the whole session, at the job's last report.
     pub session: Option<Tokens>,
@@ -134,13 +138,39 @@ impl Usage {
     }
 }
 
+/// A stream can be replaced by another of exactly the same length.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stamp {
+    id: Option<String>,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl Stamp {
+    fn of(file: &std::fs::File, meta: &std::fs::Metadata) -> Self {
+        Self { id: crate::util::file_id(file).map(|id| id.key()), modified: meta.modified().ok() }
+    }
+
+    pub(super) fn matches(&self, path: &Path, len: u64) -> bool {
+        let file = match crate::util::open_regular_file(path) {
+            Ok(file) => file,
+            Err(e) => return e.kind() == io::ErrorKind::NotFound,
+        };
+        file.metadata().is_ok_and(|m| m.len() == len && Self::of(&file, &m) == *self)
+    }
+}
+
 /// Reads one job's stream from its start, then what was appended.
 pub struct Meter {
     path: PathBuf,
     offset: u64,
     carry: Vec<u8>,
     skipping: bool,
-    created: Option<std::time::SystemTime>,
+    stamp: Option<Stamp>,
+    /// A replay may repeat an entire earlier turn, even after a newer balance.
+    reports: HashSet<(String, Tokens)>,
+    /// With no running total there is no reliable identity, so a repeat is uncertain.
+    missing: Option<Tokens>,
+    thread: Option<String>,
     /// Turns this job started, by id.
     turns: HashSet<String>,
     /// Codex's running total at the last report.
@@ -159,7 +189,10 @@ impl Meter {
             offset: 0,
             carry: Vec::new(),
             skipping: false,
-            created: None,
+            stamp: None,
+            reports: HashSet::new(),
+            missing: None,
+            thread: None,
             turns: HashSet::new(),
             total: None,
             steps: HashMap::new(),
@@ -170,6 +203,10 @@ impl Meter {
 
     pub fn usage(&self) -> &Usage {
         &self.usage
+    }
+
+    pub(super) fn stamp(&self) -> Option<Stamp> {
+        self.stamp.clone()
     }
 
     /// How far the stream was read.
@@ -183,11 +220,15 @@ impl Meter {
     pub fn read(&mut self, finished: bool) -> io::Result<bool> {
         let mut file = crate::util::open_regular_file(&self.path)?;
         let meta = file.metadata()?;
-        let (len, created) = (meta.len(), meta.created().ok());
-        if len < self.offset || (self.created.is_some() && created != self.created) {
+        let (len, stamp) = (meta.len(), Stamp::of(&file, &meta));
+        let replaced = self
+            .stamp
+            .as_ref()
+            .is_some_and(|old| old.id != stamp.id || (len == self.offset && old.modified != stamp.modified));
+        if len < self.offset || replaced {
             *self = Self::new(&self.path);
         }
-        self.created = created;
+        self.stamp = Some(stamp);
         if len > self.offset {
             file.seek(SeekFrom::Start(self.offset))?;
             let want = (len - self.offset).min(STEP as u64);
@@ -196,15 +237,19 @@ impl Meter {
             self.offset += bytes.len() as u64;
             self.feed(&bytes);
             if bytes.is_empty() {
-                return Ok(false);
+                return Err(io::ErrorKind::UnexpectedEof.into());
             }
         }
         if self.offset < len {
             return Ok(true);
         }
-        if finished && !self.skipping && serde_json::from_slice::<serde::de::IgnoredAny>(&self.carry).is_ok() {
-            let line = std::mem::take(&mut self.carry);
-            self.line(&line);
+        if finished && (self.skipping || !self.carry.iter().all(u8::is_ascii_whitespace)) {
+            if !self.skipping && serde_json::from_slice::<serde::de::IgnoredAny>(&self.carry).is_ok() {
+                let line = std::mem::take(&mut self.carry);
+                self.line(&line);
+            } else {
+                self.usage.unsure = true;
+            }
         }
         Ok(false)
     }
@@ -216,6 +261,7 @@ impl Meter {
                 self.carry.extend_from_slice(&bytes[..newline.unwrap_or(bytes.len())]);
                 // No report is near this long: it is a tool's output.
                 if self.carry.len() > MAX_LINE {
+                    self.usage.unsure = true;
                     self.carry = Vec::new();
                     self.skipping = true;
                 }
@@ -238,7 +284,10 @@ impl Meter {
         if !MARKS.iter().any(|mark| line.windows(mark.len()).any(|w| w == *mark)) {
             return;
         }
-        let Ok(v) = serde_json::from_slice::<Value>(line) else { return };
+        let Ok(v) = serde_json::from_slice::<Value>(line) else {
+            self.usage.unsure = true;
+            return;
+        };
         if let Some(method) = str_field(&v, "method") {
             self.codex(method, &v["params"]);
         } else if let Some(event) = str_field(&v, "event") {
@@ -254,6 +303,12 @@ impl Meter {
     }
 
     fn codex(&mut self, method: &str, params: &Value) {
+        if let Some(thread) = str_field(params, "threadId")
+            && self.thread.get_or_insert_with(|| thread.to_owned()).as_str() != thread
+        {
+            self.usage.unsure = true;
+            return;
+        }
         match method {
             "turn/started" => {
                 if let Some(id) = str_field(&params["turn"], "id") {
@@ -261,37 +316,68 @@ impl Meter {
                 }
             }
             "item/completed" if str_field(&params["item"], "type") == Some("contextCompaction") => {
+                if str_field(params, "turnId").is_some_and(|id| !self.turns.contains(id))
+                    || str_field(&params["item"], "id").is_some_and(|id| !self.parts.insert(id.to_owned()))
+                {
+                    return;
+                }
                 self.usage.compactions += 1;
                 self.usage.compacted = true;
             }
             "thread/tokenUsage/updated" => {
                 let usage = &params["tokenUsage"];
-                let Some(total) = Tokens::codex(&usage["total"]) else { return };
-                let before = self.total.replace(total);
-                self.usage.session = Some(total);
-                if !str_field(params, "turnId").is_some_and(|id| self.turns.contains(id)) {
+                let Some(id) = str_field(params, "turnId").filter(|s| !s.is_empty()) else {
+                    self.usage.unsure = true;
                     return;
-                }
-                let last = Tokens::codex(&usage["last"]);
-                let grew = match before {
-                    Some(before) => total.since(&before),
-                    None if last == Some(total) => last,
-                    None => None,
                 };
-                let grew = match (grew, last) {
-                    (Some(grew), _) => grew,
-                    (None, Some(last)) => {
-                        self.usage.unsure = true;
-                        last
-                    }
-                    (None, None) => {
-                        self.usage.unsure = true;
+                let ours = self.turns.contains(id);
+                let last = Tokens::codex(&usage["last"]);
+                let grew = if let Some(total) = Tokens::codex(&usage["total"]) {
+                    if !self.reports.insert((id.to_owned(), total)) {
                         return;
+                    }
+                    self.missing = None;
+                    let before = self.total.replace(total);
+                    self.usage.session = Some(total);
+                    if !ours {
+                        return;
+                    }
+                    match before {
+                        Some(before) => total.since(&before).filter(|t| t.reasoning <= t.output),
+                        None if last == Some(total) => last,
+                        None => None,
+                    }
+                } else {
+                    // Do not later charge this request again as part of a larger delta.
+                    self.total = None;
+                    self.usage.session = None;
+                    self.usage.unsure = true;
+                    if !ours || self.missing == last {
+                        return;
+                    }
+                    self.missing = last;
+                    None
+                };
+                let grew = match grew {
+                    Some(grew) => grew,
+                    None => {
+                        self.usage.unsure = true;
+                        let Some(last) = last else { return };
+                        last
                     }
                 };
                 // The total said again (a limit's update, a compaction): no request.
                 if grew.is_zero() {
                     return;
+                }
+                if last.is_none() {
+                    self.usage.unsure = true;
+                }
+                if let Some(thread) = &self.thread {
+                    let key = crate::handed_over::prompt_digest(&format!("{thread}\0{id}"));
+                    let (tokens, requests) = self.usage.turns.entry(key).or_default();
+                    tokens.add(&grew);
+                    *requests += 1;
                 }
                 self.count(grew);
                 self.usage.last = last.filter(|l| l.input() > 0);
@@ -303,7 +389,10 @@ impl Meter {
 
     fn agy(&mut self, event: &str, v: &Value) {
         let data = &v[event];
-        let Some(tokens) = Tokens::agy(&data["usage"]) else { return };
+        let Some(tokens) = Tokens::agy(&data["usage"]).filter(|t| t.reasoning <= t.output) else {
+            self.usage.unsure |= !data["usage"].is_null();
+            return;
+        };
         match event {
             "step_update" => {
                 let (Some(conversation), Some(step)) =
@@ -329,8 +418,15 @@ impl Meter {
     }
 
     fn opencode(&mut self, part: &Value) {
-        let Some(tokens) = Tokens::opencode(&part["tokens"]) else { return };
-        if str_field(part, "id").is_some_and(|id| !self.parts.insert(id.to_owned())) {
+        let Some(tokens) = Tokens::opencode(&part["tokens"]) else {
+            self.usage.unsure = true;
+            return;
+        };
+        let Some(id) = str_field(part, "id").filter(|id| !id.is_empty()) else {
+            self.usage.unsure = true;
+            return;
+        };
+        if !self.parts.insert(id.to_owned()) {
             return;
         }
         self.count(tokens);

@@ -116,7 +116,7 @@ pub(crate) struct Repository {
     volume: local::Volume,
     cwd: PathBuf,
     /// The checkout the folder is in.
-    tree: PathBuf,
+    pub tree: PathBuf,
     /// That checkout's own Git directory, and the one its worktrees share (the same in a main
     /// checkout).
     gitdir: PathBuf,

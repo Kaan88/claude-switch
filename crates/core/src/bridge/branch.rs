@@ -20,6 +20,11 @@ pub struct Branch {
     /// When the branch was made (seconds since 1970), when its own log still says so: a name used
     /// again later is another branch.
     pub created_s: Option<u64>,
+    /// What this worktree was on when the job started, when the log reaches that far.
+    #[serde(default)]
+    pub revision: Option<String>,
+    #[serde(default)]
+    pub worktree: Option<String>,
 }
 
 impl Branch {
@@ -76,14 +81,23 @@ fn head_at(today: Option<String>, log: &str, at_s: u64) -> Option<Option<String>
 /// be known: no repository, a folder that is gone, or a log that does not reach back.
 pub fn at(folder: &Path, at_s: u64) -> Option<Branch> {
     let repository = crate::grouping::repository(folder)?;
-    let name = head_at(repository.head()?, &repository.head_log(LOG)?, at_s)?;
+    let log = repository.head_log(LOG)?;
+    let name = head_at(repository.head()?, &log, at_s)?;
+    let revision = log
+        .lines()
+        .rev()
+        .find(|line| entry(line).is_some_and(|e| e.at_s <= at_s))
+        .and_then(|line| line.split(' ').nth(1))
+        .filter(|sha| is_commit(sha))
+        .map(str::to_owned);
+    let worktree = repository.tree.to_str().map(str::to_owned);
     let created_s = name
         .as_deref()
         .and_then(|name| repository.branch_log_start(name))
         .and_then(|line| entry(&line).filter(|e| e.from_nothing).map(|e| e.at_s))
         // The name was given again after the job: that branch says nothing of the job's.
         .filter(|&created| created <= at_s);
-    Some(Branch { repo: crate::sessions::folder_key(&repository.common), name, created_s })
+    Some(Branch { repo: super::ledger::folder_key(&repository.common), name, created_s, revision, worktree })
 }
 
 /// The commit `folder`'s checkout is at, by its log of `HEAD`.
@@ -142,6 +156,8 @@ mod tests {
 
         let feat = at(&dir.0.join("w/src"), 2_000).unwrap();
         assert_eq!((feat.name.as_deref(), feat.created_s), (Some("feat/one"), Some(1_000)));
+        assert_eq!(feat.revision.as_deref(), Some(A));
+        assert!(Path::new(feat.worktree.as_ref().unwrap()).ends_with("w"));
         assert_eq!(at(&dir.0.join("w"), 500), None, "the worktree is newer than the job");
         let main = at(&dir.0.join("repo"), 2_000).unwrap();
         assert_eq!((main.repo == feat.repo, main.name.as_deref()), (true, Some("main")));

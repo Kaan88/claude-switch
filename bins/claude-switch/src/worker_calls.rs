@@ -50,7 +50,7 @@ pub(crate) struct Store {
     /// appearance, edits and removal all invalidate it.
     bridge: HashMap<String, BridgeRead>,
     /// Running jobs whose branch was looked up ([`Store::note_branches`]).
-    noted: HashSet<String>,
+    noted: HashSet<bridge::ledger::Key>,
     /// The last time a missing-job lookup forced a reread of unchanged files at a given
     /// `(calls_stamp, marks_stamp)` pair. One value rather than per job, so any number of
     /// unresolved jobs stays throttled to at most one forced reread per [`MISS_RETRY_MS`].
@@ -123,14 +123,13 @@ impl Store {
     /// opened, the job's worktree may be gone (`bridge::ledger`).
     fn note_branches(&mut self, tasks: &[McpTask], bridge_dirs: &[PathBuf]) {
         for task in tasks.iter().filter(|t| t.status == McpStatus::Running && is_job(&t.job)) {
-            if self.noted.contains(&task.job) {
-                continue;
-            }
-            let file = format!("{}.json", task.job);
-            if let Some(dir) = bridge_dirs.iter().find(|dir| dir.join(&file).is_file())
-                && bridge::ledger::note_branch(&bridge::ledger::path(&self.roots), dir, &task.job)
-            {
-                self.noted.insert(task.job.clone());
+            for dir in bridge_dirs {
+                let key = bridge::ledger::key(dir, &task.job);
+                if !self.noted.contains(&key)
+                    && bridge::ledger::note_branch(&bridge::ledger::path(&self.roots), dir, &task.job)
+                {
+                    self.noted.insert(key);
+                }
             }
         }
     }

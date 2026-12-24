@@ -254,17 +254,22 @@ impl Job {
         let ms = |key: &str| v.get(key).and_then(Value::as_u64).filter(|&t| t > 0);
         let pid = |key: &str| v.get(key).and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok()).filter(|&p| p > 0);
         let text = |key: &str| str_field(&v, key).map(|s| plain(s, 200)).filter(|s| !s.is_empty());
+        let tag = |key: &str| {
+            str_field(&v, key)
+                .filter(|s| s.chars().count() <= 200 && !s.is_empty() && protected(s, 200) == *s)
+                .map(str::to_owned)
+        };
         let state = State::parse(str_field(&v, "status").unwrap_or(""));
         Some(Self {
             id: id.to_owned(),
             review: reviews::in_reply(str_field(&v, "reply"), &state),
             label: text("label"),
-            worker: text("worker"),
-            model: text("model"),
-            effort: text("effort"),
+            worker: tag("worker"),
+            model: tag("model"),
+            effort: tag("effort"),
             effort_default: v.get("effortDefault").and_then(Value::as_bool).unwrap_or(false),
             directory: str_field(&v, "directory").map(|s| PathBuf::from(plain(s, MAX_PATH))).unwrap_or_default(),
-            session: text("session"),
+            session: tag("session"),
             dir: dir.to_path_buf(),
             state,
             owner_gone: false,
@@ -294,6 +299,36 @@ impl Job {
 
 /// The longest folder shown: Windows' long-path limit.
 const MAX_PATH: usize = 1024;
+
+/// A worker may quote provider credentials in a finding or its evidence. Drop the entire
+/// field before clipping or storing any part of it, even when no native tab holds that key.
+fn protected(text: &str, max: usize) -> String {
+    let lower = text.to_ascii_lowercase();
+    let sensitive = [
+        "authorization:",
+        "bearer ",
+        "api_key",
+        "apikey",
+        "api-key",
+        "access_token",
+        "refresh_token",
+        "password=",
+        "github_pat_",
+        "ghp_",
+        "gho_",
+        "-----begin ",
+    ];
+    let key = lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .any(|word| (word.starts_with("sk-") || word.starts_with("aiza")) && word.len() >= 8);
+    if key
+        || sensitive.iter().any(|needle| lower.contains(needle))
+        || lower.split_whitespace().any(|w| w.contains("://") && w.contains('@'))
+    {
+        return "[key removed]".into();
+    }
+    plain(text, max)
+}
 
 /// A text of the job file as the window may draw it: one line, no control characters, at most
 /// `max` characters.

@@ -116,7 +116,11 @@ impl Reads {
 
     /// What is known of `job`, once it was looked at.
     pub fn of(&self, job: &BridgeJob) -> Option<&Facts> {
-        self.facts.as_ref().filter(|f| f.key == ledger::key(&job.dir, &job.id))
+        self.facts.as_ref().filter(|f| {
+            f.key == ledger::key(&job.dir, &job.id)
+                && f.job.started_ms == job.running_ms.unwrap_or(job.started_ms)
+                && f.live == job.live()
+        })
     }
 }
 
@@ -187,7 +191,7 @@ pub(super) fn gaps(facts: &Facts) -> Vec<String> {
     }
     let of = |name: &str, t: &Totals, out: &mut Vec<String>| {
         let mut parts = Vec::new();
-        if t.uncounted > 0 && !facts.reading && !t.counter && t.jobs > 1 {
+        if t.uncounted > 0 && !facts.reading && t.jobs > 1 {
             parts.push(format!("no count for {} of {} jobs", t.uncounted, t.jobs));
         }
         if t.live > facts.own.live {
@@ -211,6 +215,9 @@ pub(super) fn gaps(facts: &Facts) -> Vec<String> {
         Some(t) => of("Session", t, &mut out),
         None => out.push("Session: not known yet.".into()),
     }
+    if let Some((_, t)) = &facts.task {
+        of("Task", t, &mut out);
+    }
     match &facts.branch {
         Some((_, t)) => of("Branch", t, &mut out),
         None => out.push(match &facts.job.branch {
@@ -224,8 +231,17 @@ pub(super) fn gaps(facts: &Facts) -> Vec<String> {
 /// What the sums are of.
 fn remarks(facts: &Facts) -> Vec<String> {
     let mut out = Vec::new();
+    if let Some((tag, totals)) = &facts.task {
+        let n = if known(totals) { count(totals.tokens.total()) } else { "unknown".into() };
+        out.push(format!("Task {tag}: {n} tokens across {}.", plural(totals.jobs, "known job", "known jobs")));
+    }
+    if let Some(branch) = &facts.job.branch
+        && let Some(at) = &branch.revision
+    {
+        out.push(format!("Started at commit {}.", at.get(..9).unwrap_or(at)));
+    }
     if let Some((name, totals)) = &facts.branch {
-        out.push(format!("Branch {name}: worker jobs only, no chats."));
+        out.push(format!("Branch {name}: known worker jobs only. Earlier jobs may be missing."));
         if totals.models.len() > 1 {
             let models: Vec<_> = totals
                 .models
@@ -304,12 +320,14 @@ mod tests {
         let own = Totals { tokens: tokens(70_238, 29_944_511, 34_024), jobs: 1, ..Totals::default() };
         let session =
             Totals { tokens: tokens(1_000_000, 450_000_000, 1_217_149), counter: true, jobs: 4, ..own.clone() };
-        let branch = Branch { repo: "r".into(), name: Some("feat/one".into()), created_s: None };
+        let branch =
+            Branch { repo: "r".into(), name: Some("feat/one".into()), created_s: None, revision: None, worktree: None };
         Facts {
             key: ("d".into(), "job_a_1".into()),
             job: Record { branch: Some(branch), counted_to: Some(1), ..Record::default() },
             own: own.clone(),
             session: Some(session),
+            task: None,
             branch: Some(("feat/one".into(), own)),
             large: None,
             reading: false,

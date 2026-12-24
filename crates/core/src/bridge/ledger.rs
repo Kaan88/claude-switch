@@ -12,9 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use super::branch::{self, Branch};
 use super::reviews::{self, Change};
-use super::usage::{Meter, Tokens, Usage};
+use super::usage::{Meter, Stamp, Tokens, Usage};
 use super::{Job, State};
-use crate::sessions::folder_key;
+
 use crate::{Refusal, Roots};
 
 /// The records kept: the jobs that started last.
@@ -28,6 +28,10 @@ const SAVE_EVERY: Duration = Duration::from_secs(5);
 /// A job: its state folder (as a comparable key) and its id.
 pub type Key = (String, String);
 
+pub(super) fn folder_key(dir: &Path) -> String {
+    if cfg!(windows) { crate::sessions::folder_key(dir) } else { dir.to_string_lossy().into_owned() }
+}
+
 pub fn key(dir: &Path, id: &str) -> Key {
     (folder_key(dir), id.to_owned())
 }
@@ -36,6 +40,9 @@ pub fn key(dir: &Path, id: &str) -> Key {
 pub struct Record {
     pub started_ms: u64,
     pub session: Option<String>,
+    /// A manual tag in the job label, such as `task:tiles check the cache`.
+    #[serde(default)]
+    pub task: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub branch: Option<Branch>,
@@ -46,6 +53,9 @@ pub struct Record {
     pub stopped: bool,
     /// The stream's length when the count was final; `None` while the job may go on.
     pub counted_to: Option<u64>,
+    /// A rotation may leave the length unchanged.
+    #[serde(default)]
+    pub stamp: Option<Stamp>,
 }
 
 impl Record {
@@ -55,9 +65,13 @@ impl Record {
 
     /// Takes over what `other` knows and this does not.
     fn fill_from(&mut self, other: Self) {
+        if self.started_ms != other.started_ms {
+            return;
+        }
         self.session = self.session.take().or(other.session);
         self.branch = self.branch.take().or(other.branch);
         if self.counted_to.is_none() && other.counted_to.is_some() {
+            self.stamp = other.stamp;
             (self.usage, self.counted_to, self.stopped) = (other.usage, other.counted_to, other.stopped);
         }
     }
@@ -115,20 +129,36 @@ fn save(path: &Path, mine: Records) -> Result<Records, Refusal> {
         all.insert(key, record);
     }
     if all.len() > KEPT {
-        let mut starts: Vec<u64> = all.values().map(|r| r.started_ms).collect();
-        starts.sort_unstable();
-        let oldest = starts[starts.len() - KEPT];
-        all.retain(|_, r| r.started_ms >= oldest);
+        let mut newest: Vec<_> = all.iter().map(|(k, r)| (std::cmp::Reverse(r.started_ms), k.clone())).collect();
+        newest.sort_unstable();
+        for (_, key) in newest.into_iter().skip(KEPT) {
+            all.remove(&key);
+        }
     }
     let jobs = all.iter().map(|((dir, id), r)| Line { dir: dir.clone(), id: id.clone(), record: r.clone() }).collect();
     let bytes =
         serde_json::to_vec(&File { version: 1, jobs }).map_err(|e| crate::util::io_refusal("encode", path, &e))?;
+    if bytes.len() > crate::APP_FILE_LIMIT {
+        return Err(crate::util::io_refusal("write", path, &"it would be too large to read again"));
+    }
     crate::util::write_private(path, &bytes)?;
     Ok(all)
 }
 
 fn record_of(job: &Job) -> Record {
+    let task = job
+        .label
+        .as_deref()
+        .and_then(|label| label.strip_prefix("task:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .filter(|tag| {
+            tag.len() <= 64
+                && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                && super::protected(tag, 64) == *tag
+        })
+        .map(str::to_owned);
     Record {
+        task,
         started_ms: job.running_ms.unwrap_or(job.started_ms),
         session: job.session.clone(),
         model: job.model.clone(),
@@ -173,7 +203,7 @@ impl Totals {
         // One job seen through two names of its folder counts once.
         let mut seen = HashSet::new();
         for ((_, id), r) in records {
-            if !seen.insert((id, r.started_ms)) {
+            if !seen.insert((id, r.started_ms, &r.session, r.usage.as_ref().map(|u| u.own))) {
                 continue;
             }
             totals.jobs += 1;
@@ -211,6 +241,8 @@ pub struct Facts {
     pub session: Option<Totals>,
     /// The named branch it ran on, and its jobs.
     pub branch: Option<(String, Totals)>,
+    /// Known jobs explicitly tagged with the same task, across working folders.
+    pub task: Option<(String, Totals)>,
     /// The session's last request, when it was a large one that a next job would go on from.
     pub large: Option<Tokens>,
     /// Streams are still being read: the sums are not whole yet.
@@ -232,6 +264,8 @@ pub struct Book {
     dirty: BTreeSet<Key>,
     saved: Option<Instant>,
     meters: HashMap<Key, Meter>,
+    /// Work already done during this poll. Another live stream can be ready on every pass.
+    caught_up: HashSet<Key>,
     /// Jobs whose branch cannot be known.
     no_branch: HashSet<Key>,
     reviews: reviews::Store,
@@ -270,7 +304,7 @@ impl Book {
         let mut others = false;
         for key in self.wanted(selected) {
             let Some(job) = by_key.get(&key) else { continue };
-            if self.is_final(&key, job) {
+            if self.caught_up.contains(&key) || self.is_final(&key, job) {
                 continue;
             }
             let own = key == *selected;
@@ -278,7 +312,11 @@ impl Book {
                 more = true;
                 break;
             }
+            self.caught_up.insert(key);
             others |= !own;
+        }
+        if !more {
+            self.caught_up.clear();
         }
         self.meters.retain(|key, _| by_key.contains_key(key));
         if !self.dirty.is_empty() && (!more || self.saved.is_none_or(|at| at.elapsed() >= SAVE_EVERY)) {
@@ -334,14 +372,33 @@ impl Book {
         match self.records.get_mut(key) {
             Some(old) => {
                 // An id used again names another job.
-                if old.started_ms == now.started_ms || old.counted_to.is_none() {
+                if old.started_ms == now.started_ms {
+                    if (now.session.is_some() && now.session != old.session)
+                        || now.task != old.task
+                        || now.stopped != old.stopped
+                    {
+                        self.dirty.insert(key.clone());
+                    }
                     now.session = now.session.or(old.session.take());
                     now.branch = old.branch.take();
+                    now.stamp = old.stamp.take();
                     (now.usage, now.counted_to) = (old.usage.take(), old.counted_to);
+                    if !job.live() && now.counted_to.is_none() && now.usage.is_some() {
+                        self.caught_up.remove(key);
+                    }
+                } else {
+                    self.dirty.insert(key.clone());
+                    self.meters.remove(key);
+                    self.caught_up.remove(key);
+                    self.no_branch.remove(key);
                 }
                 *old = now;
             }
             None => {
+                // Even a worker that reports no tokens can be the author of a change.
+                if now.session.is_some() || now.task.is_some() {
+                    self.dirty.insert(key.clone());
+                }
                 self.records.insert(key.clone(), now);
             }
         }
@@ -367,26 +424,27 @@ impl Book {
     fn wanted(&self, selected: &Key) -> Vec<Key> {
         let Some(job) = self.records.get(selected) else { return Vec::new() };
         let mut keys = vec![selected.clone()];
+        let mut seen = HashSet::from([selected.clone()]);
         let mut add = |test: &dyn Fn(&Record) -> bool| {
             for (key, _) in self.records.iter().filter(|(_, r)| test(r)) {
-                if !keys.contains(key) {
+                if seen.insert(key.clone()) {
                     keys.push(key.clone());
                 }
             }
         };
         add(&|r| r.session.is_some() && r.session == job.session);
         add(&|r| on_branch(job, r));
+        add(&|r| r.task.is_some() && r.task == job.task);
         keys
     }
 
-    /// Its count was final, and the stream is still as long as it was then (or gone).
+    /// A final count stays valid while its stream is unchanged or the bridge has removed it.
     fn is_final(&self, key: &Key, job: &Job) -> bool {
+        let Some(record) = self.records.get(key) else { return false };
         !job.live()
-            && self
-                .records
-                .get(key)
-                .and_then(|r| r.counted_to)
-                .is_some_and(|to| std::fs::symlink_metadata(&job.log).map_or(true, |m| m.len() == to))
+            && record.counted_to.is_some_and(|len| {
+                record.stamp.as_ref().map_or_else(|| !job.log.exists(), |stamp| stamp.matches(&job.log, len))
+            })
     }
 
     /// Reads a job's stream on. True while more of it waits.
@@ -398,12 +456,18 @@ impl Book {
                 Ok(true) if from.elapsed() >= budget => return true,
                 Ok(true) => {}
                 Ok(false) => break,
-                Err(_) => return false,
+                Err(_) => {
+                    if let Some(usage) = self.records.get_mut(key).and_then(|r| r.usage.as_mut()) {
+                        usage.unsure = true;
+                    }
+                    return false;
+                }
             }
         }
         let Some(record) = self.records.get_mut(key) else { return false };
         record.usage = Some(meter.usage().clone());
         record.counted_to = ended.then_some(meter.offset());
+        record.stamp = meter.stamp();
         if ended {
             self.meters.remove(key);
             self.dirty.insert(key.clone());
@@ -412,16 +476,18 @@ impl Book {
     }
 
     fn facts(&self, selected: &Key, reading: bool, live: bool) -> Option<Facts> {
-        let (key, job) = self.records.get_key_value(selected)?;
+        let records = without_replays(&self.records);
+        let (key, job) = records.get_key_value(selected)?;
         let session = job.session.as_ref().map(|session| {
-            let of: Vec<_> = self.records.iter().filter(|(_, r)| r.session.as_ref() == Some(session)).collect();
+            let of: Vec<_> = records.iter().filter(|(_, r)| r.session.as_ref() == Some(session)).collect();
             session_totals(&of)
         });
         let branch = job
             .branch
             .as_ref()
             .and_then(|b| b.name.clone())
-            .map(|name| (name, Totals::of(self.records.iter().filter(|(k, r)| *k == key || on_branch(job, r)))));
+            .map(|name| (name, Totals::of(records.iter().filter(|(k, r)| *k == key || on_branch(job, r)))));
+        let task = job.task.clone().map(|tag| (tag, Totals::of(records.iter().filter(|(_, r)| r.task == job.task))));
         let change = self.reviews.change_id(key);
         let builder = self.records.iter().find(|((_, id), _)| reviews::change_of(id) == change);
         let builder = builder.and_then(|(_, r)| r.session.as_deref());
@@ -431,6 +497,7 @@ impl Book {
             own: Totals::of(std::iter::once((key, job))),
             session,
             branch,
+            task,
             large: if reading { None } else { self.large(job) },
             reading,
             live,
@@ -444,9 +511,44 @@ impl Book {
     fn large(&self, job: &Record) -> Option<Tokens> {
         let session = job.session.as_ref()?;
         let went_on = |r: &Record| r.session.as_ref() == Some(session) && r.started_ms > job.started_ms;
-        let usage = job.usage.as_ref().filter(|u| job.counted_to.is_some() && !u.compacted)?;
+        let usage =
+            job.usage.as_ref().filter(|u| job.counted_to.is_some() && !job.stopped && !u.compacted && !u.unsure)?;
         usage.last.filter(|last| last.input() >= LARGE && !self.records.values().any(went_on))
     }
+}
+
+/// Assign a replayed turn to the first job that ran it. Keep the raw counts on disk
+/// so the order in which the logs are read cannot change the result.
+fn without_replays(records: &Records) -> std::borrow::Cow<'_, Records> {
+    let mut ordered: Vec<_> =
+        records.iter().filter(|(_, r)| r.usage.as_ref().is_some_and(|u| !u.turns.is_empty())).collect();
+    ordered.sort_by_key(|(_, r)| r.started_ms);
+    let mut seen = HashMap::new();
+    let mut result = std::borrow::Cow::Borrowed(records);
+    for (key, record) in ordered {
+        let Some(usage) = &record.usage else { continue };
+        for (id, &(tokens, count)) in &usage.turns {
+            if let Some((previous, at, job)) = seen.insert(id, (tokens, record.started_ms, &key.1)) {
+                if job == &key.1 && at == record.started_ms {
+                    continue;
+                }
+                // Only the exact same contribution is a proven replay. Differing
+                // counts mean one copy is incomplete, so no precise claim is safe.
+                let Some(u) = result.to_mut().get_mut(key).and_then(|r| r.usage.as_mut()) else { continue };
+                if tokens == previous {
+                    u.own = u.own.since(&tokens).unwrap_or_default();
+                    u.requests = u.requests.saturating_sub(count);
+                    if u.requests == 0 {
+                        u.last = None;
+                    }
+                } else {
+                    u.unsure = true;
+                }
+                u.unsure |= at == record.started_ms;
+            }
+        }
+    }
+    result
 }
 
 fn on_branch(job: &Record, other: &Record) -> bool {
@@ -468,7 +570,16 @@ fn session_totals(records: &[(&Key, &Record)]) -> Totals {
     let later = Totals::of(records.iter().copied().filter(|(_, r)| r.started_ms > newest.started_ms));
     let mut whole = counter(newest).unwrap_or_default();
     whole.add(&later.tokens);
-    if whole.total() >= totals.tokens.total() {
+    // A counter can reset below an earlier session balance while still exceeding the sum
+    // of our own jobs. Compare every component, including cache and reasoning, independently.
+    let mut by_time: Vec<_> =
+        records.iter().filter_map(|(_, r)| Some((r.started_ms, counter(r)?, r.usage.as_ref()?.own))).collect();
+    by_time.sort_by_key(|&(start, ..)| start);
+    let consistent = by_time.windows(2).all(|pair| {
+        let [(start, before, _), (next, after, own)] = pair else { return false };
+        start == next || after.since(before).is_some_and(|delta| delta.since(own).is_some())
+    });
+    if consistent && whole.since(&totals.tokens).is_some() {
         (totals.tokens, totals.counter) = (whole, true);
     } else if totals.live == 0 {
         // The two disagree: the jobs' own sum is shown, and said to be unsure.
