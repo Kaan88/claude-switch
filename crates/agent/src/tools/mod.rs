@@ -35,6 +35,7 @@ pub(crate) mod recall;
 pub(crate) mod sandbox_budget;
 pub mod search;
 pub mod shells;
+mod sleeping;
 mod todo;
 mod write;
 
@@ -730,15 +731,19 @@ impl Tools {
             .iter()
             .map(|h| {
                 let Value::Object(schema) = h.schema() else { panic!("{} schema is an object", h.name()) };
+                if cx.child && h.name() == shells::OUTPUT {
+                    return shells::BashOutput::for_child();
+                }
                 Tool::new(h.name(), h.description(), Arc::new(schema))
             })
             .collect();
         if shell.is_some() {
             let Value::Object(schema) = bash::schema(cx.wake) else { unreachable!() };
-            definitions.insert(
-                3.min(definitions.len()),
-                Tool::new(bash::NAME, bash::description(cx.wake, !cx.unattended), Arc::new(schema)),
-            );
+            let mut description = bash::description(cx.wake, !cx.unattended);
+            if cx.child && definitions.iter().any(|t| t.name == shells::OUTPUT) {
+                description.push_str(shells::CHILD_NOTE);
+            }
+            definitions.insert(3.min(definitions.len()), Tool::new(bash::NAME, description, Arc::new(schema)));
         }
         Tools {
             cx,
@@ -1156,6 +1161,17 @@ impl Tools {
             && let Some(env_remove) = &self.shell
         {
             let input = call.arguments.unwrap_or_default();
+            // Only where there is another way to wait.
+            let child = self.cx.child && self.definitions.iter().any(|t| t.name == shells::OUTPUT);
+            if (self.cx.wake || child)
+                && flag(&input, "run_in_background") != Some(true)
+                && let Some(why) = string(&input, "command").and_then(|command| {
+                    let shell = crate::command_safety::Shell::here();
+                    sleeping::refusal(shell, command, number(&input, "timeout"), child)
+                })
+            {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(why)]));
+            }
             // Whether the folder answers at all, asked where Stop is heard.
             let cwd = self.cx.cwd.clone();
             if let Err(why) = crate::runtime::on_disk(move || drop(cwd.canonicalize())).await {
@@ -1255,7 +1271,10 @@ impl Tools {
         };
         let cx = self.cx.clone();
         let input = call.arguments.unwrap_or_default();
-        if call.name == "BashOutput" {
+        if call.name == shells::OUTPUT {
+            if !shells::BashOutput::wait(&cx, &input, emit.cancel_token()).await {
+                return Ok(CallToolResult::error(vec![ContentBlock::text("The wait was stopped.")]));
+            }
             // It may wait for a busy capture or the output cache.
             let result =
                 shells::off_runtime(|| shells::BashOutput::read(&cx, &input, request_id, &mut session.reads()));

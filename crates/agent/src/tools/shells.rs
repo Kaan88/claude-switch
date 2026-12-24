@@ -55,6 +55,14 @@ pub(crate) const WILL_HEAR: &str = "You will be told when it ends, with its resu
      not wait for it, even if you need the result to go on: no sleeping, and no reading its output again and again. Go \
      on with work that does not depend on it, or end your turn.";
 
+pub(crate) const OUTPUT: &str = "BashOutput";
+/// The longest one `BashOutput` call of a subagent waits.
+const LONGEST_WAIT: u64 = 600;
+/// Added to Bash's description for a subagent, which is not told of the end of background work.
+pub(crate) const CHILD_NOTE: &str = " Start a command that may take longer than 10 minutes with run_in_background, and \
+     wait for it with BashOutput and wait_seconds, never by sleeping. You are not told when it ends, so do not end your \
+     turn while one whose result you need still runs.";
+
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
 /// The session's background work, oldest first.
@@ -2045,7 +2053,13 @@ impl Shells {
                 "The session is closed.".into()
             });
         };
-        let hear = if cx.wake { format!(" {WILL_HEAR}") } else { String::new() };
+        let hear = if cx.wake {
+            format!(" {WILL_HEAR}")
+        } else if cx.child {
+            " To wait for its end, call BashOutput with wait_seconds.".to_owned()
+        } else {
+            String::new()
+        };
         Ok(format!("{STARTED}{id}. Read its output with BashOutput and end it with KillShell.{hear}"))
     }
 
@@ -2459,7 +2473,7 @@ pub struct BashOutput;
 
 impl Handler for BashOutput {
     fn name(&self) -> &'static str {
-        "BashOutput"
+        OUTPUT
     }
     fn description(&self) -> &'static str {
         "Reads the output a background shell (started with Bash and run_in_background) wrote since the last \
@@ -2483,6 +2497,35 @@ impl Handler for BashOutput {
 }
 
 impl BashOutput {
+    /// The tool as a subagent gets it: it can wait for the end, which the subagent is not told of.
+    pub(crate) fn for_child() -> rmcp::model::Tool {
+        let Value::Object(mut schema) = BashOutput.schema() else { unreachable!() };
+        schema["properties"]["wait_seconds"] = json!({
+            "type": "integer",
+            "description": format!("Wait up to this long (at most {LONGEST_WAIT}) for it to end; answers as soon as it does")
+        });
+        let description = format!(
+            "{} To wait for the end of a command, set wait_seconds instead of sleeping; call again while it still runs.",
+            BashOutput.description()
+        );
+        rmcp::model::Tool::new(OUTPUT, description, Arc::new(schema))
+    }
+
+    /// Waits for the work to end, as long as a subagent's call asks for. False when it was stopped.
+    pub(crate) async fn wait(cx: &Context, input: &JsonObject, cancel: &CancellationToken) -> bool {
+        let seconds = super::number(input, "wait_seconds").unwrap_or(0).min(LONGEST_WAIT);
+        if seconds == 0 || !cx.child {
+            return true;
+        }
+        let shell = string(input, "bash_id").and_then(|id| cx.shells.find_for(id, cx.shell_owner_filter()));
+        let Some(shell) = shell.filter(|s| !cx.shells.paused(s)) else { return true };
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => false,
+            _ = tokio::time::timeout(Duration::from_secs(seconds), shell.wait()) => true,
+        }
+    }
+
     pub(crate) fn read(cx: &Context, input: &JsonObject, request: &str, scan: &mut Scan) -> Output {
         let id = string(input, "bash_id").ok_or("bash_id is required.")?;
         let filter = string(input, "filter")
