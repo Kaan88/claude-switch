@@ -22,10 +22,10 @@ use mdshared_ui::settings::{Form, Value};
 pub(super) const PICK: u32 = 12005;
 const NEW_KEY: u32 = 12006;
 const NEW_PAGE: u32 = 12007;
-const NEW_DEPLOYMENTS: u32 = 12008;
+pub(super) const NEW_DEPLOYMENTS: u32 = 12008;
 const NEW_ADDRESS: u32 = 12009;
 const NEW_SPEAKS: u32 = 12010;
-const NEW_FIELD: u32 = 12020;
+pub(super) const NEW_FIELD: u32 = 12020;
 const NEW_HEADER: u32 = 12030;
 pub(super) const ADD_ROWS_END: u32 = 12040;
 /// Parts of an endpoint's rows, beside `native_page`'s own.

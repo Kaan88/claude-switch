@@ -2584,6 +2584,148 @@ mod tests {
         assert!(st.config.native_agent.goal_reviewer.is_none());
     }
 
+    mod window_sources {
+        use super::*;
+        use claude_switch_agent::fake::FakeModel;
+        use serde_json::json;
+
+        const BASE: &str = "claude-opus-5-5";
+        const HIGH: &str = "claude-opus-5-5-high";
+
+        fn read(st: &mut AppState, server: &FakeModel, data: serde_json::Value) {
+            server.set_models(200, json!({"data": data}));
+            apply(st, id(0, READ_MODELS), None);
+            assert!(st.native_page.job.is_some());
+            finish_reset(st);
+        }
+
+        fn edit(st: &mut AppState, name: &str, text: &str) {
+            let index = st.config.native_agent.endpoints[0].models.iter().position(|m| m.id == name).unwrap();
+            apply(st, id(0, MODEL + index as u32), Some(Value::Text(text.into())));
+            st.flush_native_window_edits();
+        }
+
+        fn used(st: &AppState, name: &str) -> Option<u64> {
+            st.effective_window_for(&st.config.native_agent.endpoints[0], name)
+        }
+
+        fn restart(st: &mut AppState) {
+            st.drain_config();
+            let Source::Real(roots) = st.source.clone() else { unreachable!() };
+            let mut file = claude_switch_core::config::load(&roots);
+            file.native_agent = st.config.native_agent.clone();
+            claude_switch_core::config::save(&roots, &file).unwrap();
+            *st = AppState::new(Source::Real(roots), None, Default::default());
+            sync_endpoint_rows(st);
+        }
+
+        #[test]
+        fn clearing_both_windows_releases_the_borrowed_size() {
+            let server = FakeModel::start(vec![]);
+            let (mut st, _) = real_state("both", &server);
+            read(&mut st, &server, json!([{"id":BASE},{"id":HIGH}]));
+            for (name, value) in [(BASE,"32000"), (HIGH,"32000"), (HIGH,""), (BASE,"")] {
+                edit(&mut st, name, value);
+                finish_reset(&mut st);
+            }
+            for _ in 0..2 {
+                assert_eq!(used(&st, BASE), Some(1_000_000));
+                assert_eq!(used(&st, HIGH), Some(1_000_000));
+                restart(&mut st);
+            }
+        }
+
+        #[test]
+        fn an_omitted_effort_variant_never_owns_the_base_override() {
+            let server = FakeModel::start(vec![]);
+            let (mut st, _) = real_state("borrowed", &server);
+            let both = json!([{"id":BASE},{"id":HIGH}]);
+            read(&mut st, &server, both.clone());
+            edit(&mut st, BASE, "32000");
+            read(&mut st, &server, json!([{"id":BASE}]));
+            read(&mut st, &server, both);
+            assert_eq!(used(&st, HIGH), Some(32_000));
+            edit(&mut st, BASE, "");
+            finish_reset(&mut st);
+            assert_eq!(used(&st, HIGH), Some(1_000_000));
+        }
+
+        #[test]
+        fn a_named_model_can_release_an_override_after_being_removed() {
+            let mut st = demo();
+            let text = |st: &mut AppState, field, s: &str| { apply(st, field, Some(Value::Text(s.into()))); };
+            text(&mut st, native_providers::PICK, "Azure AI Foundry");
+            text(&mut st, native_providers::NEW_FIELD, "https://r.services.ai.azure.com");
+            text(&mut st, native_providers::NEW_DEPLOYMENTS, "gpt-5");
+            apply(&mut st, ADD, None);
+            edit(&mut st, "gpt-5", "32000");
+            test_set_typed_models(&mut st, 0, "other");
+            test_set_typed_models(&mut st, 0, "gpt-5");
+            assert_eq!(used(&st, "gpt-5"), Some(32_000));
+            edit(&mut st, "gpt-5", "");
+            assert_eq!(used(&st, "gpt-5"), Some(400_000));
+        }
+
+        #[test]
+        fn an_unlisted_chat_prefers_its_own_report_to_its_base() {
+            let server = FakeModel::start(vec![]);
+            let (mut st, dir) = real_state("unlisted-high", &server);
+            read(&mut st, &server, json!([{"id":HIGH, "context_window":180000},{"id":BASE,"context_window":60000}]));
+            let tab = st.open_native_agent_tab(&dir, None, None).unwrap();
+            opened(&mut st, &[tab]);
+            let session = st.native_meter(tab).unwrap().session().unwrap();
+            assert_eq!(session.effective_window(), Some(180_000));
+            read(&mut st, &server, json!([{"id":BASE,"context_window":60000}]));
+            st.check_native_points(Instant::now());
+            assert_eq!(session.effective_window(), Some(180_000));
+            assert_eq!(used(&st, HIGH), Some(180_000));
+        }
+
+        #[test]
+        fn a_second_edit_does_not_discard_the_first_reset_read() {
+            let server = FakeModel::start(vec![]);
+            let (mut st, _) = real_state("two-edits", &server);
+            st.config.native_agent.endpoints[0].models.push(NativeModel { id:"other".into(), ..Default::default() });
+            server.set_models(200, json!({"data":[{"id":"sonnet","context_window":95000},{"id":"other","context_window":80000}]}));
+            edit(&mut st, "sonnet", "");
+            assert!(st.native_page.job.is_some());
+            edit(&mut st, "other", "123000");
+            finish_reset(&mut st);
+            assert_eq!(used(&st, "sonnet"), Some(95_000));
+            assert_eq!(used(&st, "other"), Some(123_000));
+        }
+
+        #[test]
+        fn window_source_table_with_and_without_restart() {
+            for name in [BASE, HIGH] {
+                for reload in [false,true] {
+                    let server = FakeModel::start(vec![]);
+                    let (mut st, _) = real_state("source-table", &server);
+                    for (step, expected) in [
+                        ("listed", 1_000_000), ("typed", 1_200_000), ("cleared", 1_200_000),
+                        ("reported", 96_000), ("typed over report", 32_000), ("cleared over report", 96_000),
+                        ("unlisted", 96_000), ("re-added", 96_000),
+                    ] {
+                        match step {
+                            "typed" => edit(&mut st, name, "1200000"),
+                            "typed over report" => edit(&mut st, name, "32000"),
+                            "cleared" | "cleared over report" => {
+                                server.set_models(200, json!({"data":[{"id":name}]}));
+                                edit(&mut st, name, "");
+                                finish_reset(&mut st);
+                            }
+                            "reported" => read(&mut st, &server, json!([{"id":name,"context_window":96000}])),
+                            "unlisted" => read(&mut st, &server, json!([{"id":"other"}])),
+                            _ => read(&mut st, &server, json!([{"id":name}])),
+                        }
+                        if reload { restart(&mut st); }
+                        assert_eq!(used(&st, name), Some(expected), "{name} {step} reload={reload}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn clearing_a_small_override_uses_the_larger_catalogue_until_a_live_size_arrives() {
         use claude_switch_agent::fake::FakeModel;
