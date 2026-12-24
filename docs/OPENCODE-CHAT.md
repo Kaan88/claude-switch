@@ -11,9 +11,7 @@ description, the plan and the recorded server contract are in git:
 - **The chat pane** (`view/opencode`) and the types it uses (`opencode_chat`, `opencode_chat_tab`).
   Native tabs draw with them. They keep their old names for now, and so do comments that name
   OpenCode as the origin of a rule.
-- **The converter** of OpenCode sessions into native ones,
-  `cargo run -p claude-switch-agent --example convert_opencode`: a dry run unless `--write` is
-  given. It is a developer's command, with no place in the window.
+- **Previously converted chats** still open as native chats. The one-off converter has been removed.
 - **Workers that run through OpenCode**, and showing their jobs.
 - **OpenCode as the writer of handover summaries and search answers**, if the user chose a model for
   it, with its test call (Settings › OpenCode).
