@@ -219,17 +219,7 @@ pub fn remove(
             crate::compact::recycle_note(roots, path, &|id| places.active.contains(&id.to_ascii_lowercase()), bin)
         }
         Removal::Build(_) if !cfg!(windows) => Err(ONLY_ON_WINDOWS.to_owned()),
-        Removal::Build(path) => {
-            let held = folder(path)?;
-            let may_go = || {
-                let places = in_use()?;
-                build_may_go(&held.path, &places, outputs_in_use(&places).as_deref())
-            };
-            may_go()?;
-            untracked(&held.path)?;
-            stands_alone(&held.path, cancelled)?;
-            recycle(&held, bin, || may_go().and_then(|()| go_on()))
-        }
+        Removal::Build(path) => remove_build(path, in_use, bin, cancelled),
         Removal::Former { repo, path } => {
             let held = folder(path)?;
             let may_go = || former_may_go(repo, &held.path, &in_use()?);
@@ -237,6 +227,24 @@ pub fn remove(
             recycle(&held, bin, || may_go().and_then(|()| go_on()))
         }
     }
+}
+
+pub(super) fn remove_build(
+    path: &Path,
+    in_use: &dyn Fn() -> Result<Places, String>,
+    bin: &dyn Bin,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    let go_on = || if cancelled() { Err("It was stopped before it moved.".to_owned()) } else { Ok(()) };
+    let held = folder(path)?;
+    let may_go = || {
+        let places = in_use()?;
+        build_may_go(&held.path, &places, outputs_in_use(&places).as_deref())
+    };
+    may_go()?;
+    untracked(&held.path)?;
+    stands_alone(&held.path, cancelled)?;
+    recycle(&held, bin, || may_go().and_then(|()| go_on()))
 }
 
 /// The folder at `path`, held so that nothing else can pass for it, under the system's own

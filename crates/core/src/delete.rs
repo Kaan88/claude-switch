@@ -258,7 +258,7 @@ fn rename_into_trash(path: &Path, trash: &Path) -> io::Result<()> {
             Ok(())
         } else {
             writeln!(claimed, "[Trash Info]\nPath={from}\nDeletionDate={}", local_time())
-                .and_then(|()| std::fs::rename(path, &to))
+                .and_then(|()| rename_trash_entry(path, &to))
         };
         if taken || moved.is_err() {
             let _ = std::fs::remove_file(&note);
@@ -272,6 +272,11 @@ fn rename_into_trash(path: &Path, trash: &Path) -> io::Result<()> {
         }
     }
     Err(io::Error::other("the Trash has too many things of its name"))
+}
+
+#[cfg(target_os = "linux")]
+fn rename_trash_entry(path: &Path, to: &Path) -> io::Result<()> {
+    std::fs::rename(path, to)
 }
 
 /// The local time as the Trash writes it.

@@ -458,3 +458,17 @@ fn the_linux_trash_takes_a_folder_by_a_rename_or_not_at_all() {
         assert_eq!(std::fs::read_dir(trash.join("info")).unwrap().count(), 2, "no note is left of it");
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn bin_check_rechecks_trash_name_on_rename() {
+    let t = TempDir::new("trash-occupied");
+    let from = t.0.join("handover.md");
+    let to = t.0.join("Trash/files/handover.md");
+    put(&from, "newer");
+    // Another program claimed the file name after Switch claimed its .trashinfo.
+    put(&to, "only copy");
+    assert_eq!(rename_trash_entry(&from, &to).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read_to_string(&from).unwrap(), "newer");
+    assert_eq!(std::fs::read_to_string(&to).unwrap(), "only copy");
+}

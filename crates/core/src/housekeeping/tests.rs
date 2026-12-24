@@ -1000,7 +1000,6 @@ mod removal {
     }
 
     /// A build folder that may go.
-    #[cfg(windows)]
     fn build(place: &Place, at: &str) -> (PathBuf, Removal) {
         let target = place.base.join(at);
         cargo_output(&target);
@@ -1189,6 +1188,86 @@ mod removal {
         fn contains_recycled(&self, original: &Path, final_path: &Path) -> bool {
             self.0.contains_recycled(original, final_path)
         }
+    }
+
+    #[test]
+    fn bin_check_rechecks_former_marker_has_only_a_git_path() {
+        let place = Place::new("hk-late-marker-content");
+        let Some((repo, path)) = former(&place) else { return };
+        let dot = path.join(".git");
+        let item = Removal::Former { repo, path };
+        let write = || {
+            let marker = std::fs::read_to_string(&dot).unwrap();
+            put(&dot, &format!("{marker}draft paragraph\n"));
+        };
+        assert!(place.remove_with(&item, &Meanwhile(&place.bin, write)).is_err());
+        assert!(dot.is_file() && place.bin.moved().is_empty());
+    }
+
+    #[test]
+    fn bin_check_rechecks_build_contents() {
+        let place = Place::new("hk-late-build");
+        let (target, _) = build(&place, "project/target");
+        run(target.parent().unwrap(), &["init", "-q"]);
+        let draft = target.join("debug/draft.txt");
+        let bin = Meanwhile(&place.bin, || put(&draft, "work in progress"));
+        let said =
+            super::super::remove::remove_build(&target, &|| Ok(place.in_use.clone()), &bin, &|| false).unwrap_err();
+        assert!(said.contains("last 24 hours") && draft.is_file() && place.bin.moved().is_empty(), "{said}");
+    }
+
+    #[test]
+    fn bin_check_rechecks_build_index() {
+        let place = Place::new("hk-late-index");
+        let (target, _) = build(&place, "project/target");
+        let repo = target.parent().unwrap();
+        run(repo, &["init", "-q"]);
+        let bin = Meanwhile(&place.bin, || {
+            run(repo, &["add", "-f", "target/debug/app"]);
+        });
+        let said =
+            super::super::remove::remove_build(&target, &|| Ok(place.in_use.clone()), &bin, &|| false).unwrap_err();
+        assert!(said.contains("Git tracks") && target.is_dir() && place.bin.moved().is_empty(), "{said}");
+    }
+
+    #[test]
+    fn bin_check_rechecks_note_marker_and_age() {
+        let place = Place::new("hk-late-marker");
+        let note = crate::compact::save(&place.roots, "aaaaaaaa-0000-4000-8000-000000000001", "note").unwrap();
+        let item = Removal::Note(note.clone());
+        rest(&note);
+        let marker = note.with_extension("unopened");
+        let said = place.remove_with(&item, &Meanwhile(&place.bin, || put(&marker, ""))).unwrap_err();
+        assert!(said.contains("not opened yet") && note.is_file() && place.bin.moved().is_empty(), "{said}");
+        std::fs::remove_file(&marker).unwrap();
+        let said =
+            place.remove_with(&item, &Meanwhile(&place.bin, || std::fs::write(&note, "new").unwrap())).unwrap_err();
+        assert!(said.contains("last 24 hours") && note.is_file() && place.bin.moved().is_empty(), "{said}");
+    }
+
+    #[test]
+    fn bin_check_rechecks_note_session_and_cancellation() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const ID: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+        let place = Place::new("hk-late-session");
+        let note = crate::compact::save(&place.roots, ID, "note").unwrap();
+        let item = Removal::Note(note.clone());
+        rest(&note);
+        let started = AtomicBool::new(false);
+        let bin = Meanwhile(&place.bin, || started.store(true, Ordering::SeqCst));
+        let in_use = || {
+            let mut places = place.in_use.clone();
+            if started.load(Ordering::SeqCst) {
+                places.active.insert(ID.to_owned());
+            }
+            Ok(places)
+        };
+        let said = remove(&item, &place.roots, &in_use, &bin, &|| false).unwrap_err();
+        assert!(said.contains("is open") && note.is_file() && place.bin.moved().is_empty(), "{said}");
+        started.store(false, Ordering::SeqCst);
+        let said = remove(&item, &place.roots, &|| Ok(place.in_use.clone()), &bin, &|| started.load(Ordering::SeqCst))
+            .unwrap_err();
+        assert!(said.contains("stopped") && note.is_file() && place.bin.moved().is_empty(), "{said}");
     }
 
     /// The other folder would pass every check of its own: only that it is another one tells.
