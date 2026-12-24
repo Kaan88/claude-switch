@@ -776,9 +776,12 @@ impl Compact {
     pub(crate) fn refresh_note(&mut self, st: &AppState) {
         self.elsewhere = self.writes_elsewhere(st);
         self.note = self.models.get(self.model).filter(|m| *m == CLAUDE_ENTRY).map(|_| {
-            let Some((_, name)) = self.accounts.get(self.account) else {
+            let Some((slug, name)) = self.accounts.get(self.account) else {
                 return "Choose the account to open as first: Claude writes the summary with it.".into();
             };
+            if self.elsewhere && st.usage.only_paid(slug) {
+                return format!("Claude writes the summary with Haiku as {name}, on paid extra usage.");
+            }
             if self.elsewhere {
                 return format!("Claude writes the summary with Haiku as {name}, whose plan pays.");
             }
@@ -801,12 +804,13 @@ impl Compact {
             .collect()
     }
 
-    /// The tab's account is out of usage and another one is chosen: only that one is asked to write.
+    /// The tab's account is out of usage, or has only paid extra usage left, and another one is
+    /// chosen: only that one is asked to write.
     fn writes_elsewhere(&self, st: &AppState) -> bool {
         self.source_tab.is_some_and(|tab| {
             let runs_as = st.tabs.get(tab).and_then(|t| t.account.as_deref());
             let opens_as = self.accounts.get(self.account).map(|a| a.0.as_str());
-            runs_as.is_some() && runs_as != opens_as && st.tab_out_of_usage(tab)
+            runs_as.is_some_and(|own| Some(own) != opens_as && (st.usage.only_paid(own) || st.tab_out_of_usage(tab)))
         })
     }
 

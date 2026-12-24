@@ -341,6 +341,17 @@ fn unnamed_account(
     })
 }
 
+/// The account asked to write before the one the handover opens as: the one the session runs as,
+/// unless that has only paid extra usage left and another one was named.
+fn writes_first<'a>(
+    readings: &claude_switch_core::usage::Cache,
+    runs_as: Option<&'a str>,
+    opens_as: &str,
+    now: u64,
+) -> Option<&'a str> {
+    runs_as.filter(|own| *own == opens_as || !readings.get(*own).is_some_and(|r| r.only_paid(now)))
+}
+
 /// This command runs inside a Claude Code session (its tools set `CLAUDECODE`): the skill or the
 /// Chat chip asked for the handover, not a person at a terminal.
 fn in_claude_code() -> bool {
@@ -388,11 +399,11 @@ fn run(options: Options) -> Result<Option<String>, Failed> {
             // The account the session runs as, as the dialog uses: its tab's, which the skill's
             // process inherits as `CLAUDE_CONFIG_DIR` (a further account's); else the one it
             // opens as (`--as`, else the current one). The transcript's folder cannot say.
+            use claude_switch_core::usage;
+            let readings = usage::load_cache(&roots.config_file().with_file_name(usage::CACHE_NAME));
+            let first = writes_first(&readings, caller.runs_as.as_deref(), account, usage::now_ms());
             let accounts: Vec<_> =
-                claude_switch_core::helpers::writer_accounts(&config, caller.runs_as.as_deref(), account)
-                    .into_iter()
-                    .cloned()
-                    .collect();
+                claude_switch_core::helpers::writer_accounts(&config, first, account).into_iter().cloned().collect();
             compact_runner::make_with_claude(&program, &accounts, &data, &focus, || false)?
         }
     };
@@ -1125,6 +1136,19 @@ mod tests {
             assert_eq!(pick(used, extra, Some(&own)), Ok(config.current.clone()));
         }
         assert_eq!(unnamed_account(&config, &Cache::new(), None, 1000), Ok(config.current.clone()));
+    }
+
+    #[test]
+    fn a_named_account_writes_when_the_sessions_own_has_only_paid_extra_usage_left() {
+        use claude_switch_core::usage::{Cache, Limit, Reading};
+        let first = |used, extra, opens_as: &str| {
+            let limits = vec![Limit::legacy("seven_day", used, Some(100))];
+            let reading = Reading { read_at: 1000, limits, breakdown: Vec::new(), extra };
+            writes_first(&Cache::from([("main".to_owned(), reading)]), Some("main"), opens_as, 1000)
+        };
+        assert_eq!(first(100.0, true, "work"), None);
+        assert_eq!(first(100.0, true, "main"), Some("main"), "nobody named another one");
+        assert_eq!(first(99.0, true, "work"), Some("main"), "its plan still pays");
     }
 
     #[test]

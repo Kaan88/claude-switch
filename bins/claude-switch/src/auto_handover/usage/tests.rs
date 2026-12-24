@@ -253,6 +253,19 @@ fn the_dialog_does_not_start_with_paid_extra_usage_and_names_it_in_the_accounts_
 }
 
 #[test]
+fn a_chosen_account_writes_when_the_tabs_own_has_only_paid_extra_usage_left() {
+    let writers = |opens_as| {
+        let (mut st, tab, _) = window();
+        st.usage.set_reading("main", Some(paid()));
+        assert!(!st.tab_out_of_usage(tab), "it still answers, for money");
+        st.ask_tab_compact(tab, opens_as);
+        let Some(Dialog::Compact(open)) = &st.dialog else { panic!("no dialog") };
+        (open.writers(&st).into_iter().map(|a| a.slug).collect::<Vec<_>>(), open.writer(0).into_owned())
+    };
+    assert_eq!(writers(Some("work")), (vec!["work".to_owned()], "Claude (Haiku, on Work)".to_owned()));
+    assert_eq!(writers(None).0, ["main"], "nobody chose another one");
+}
+#[test]
 fn a_question_before_claude_is_asked_says_when_it_costs_extra() {
     let (mut st, _, _) = window();
     assert_eq!(st.paid_note("main"), "");
