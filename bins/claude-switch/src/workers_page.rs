@@ -73,8 +73,9 @@ thread_local! {
     static KNOWN: RefCell<Option<Known>> = const { RefCell::new(None) };
 }
 
-/// The bridge files and installed runners are checked together on a worker thread.
-fn read(roots: &claude_switch_core::Roots, show_usage: bool) -> (Known, Vec<String>) {
+/// The bridge files and installed runners are checked together on a worker thread. `dirs`: the
+/// bridge's state folders, for the plans' readings.
+fn read(roots: &claude_switch_core::Roots, show_usage: bool, dirs: &[PathBuf]) -> (Known, Vec<String>) {
     let json = |path: PathBuf| std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok());
     let file: serde_json::Value = json(roots.workers_file()).unwrap_or_default();
     let settings: serde_json::Value = json(roots.primary_cli_dir().join("settings.json")).unwrap_or_default();
@@ -101,7 +102,7 @@ fn read(roots: &claude_switch_core::Roots, show_usage: bool) -> (Known, Vec<Stri
             unavailable,
             defaults: Defaults { claude: workers::claude_default(&settings), codex: workers::codex_default(&codex) },
             plans: if show_usage {
-                Plans::read(&claude_switch_core::bridge::folder(), &codex_home, claude_switch_core::usage::now_ms())
+                Plans::read(dirs, &codex_home, claude_switch_core::usage::now_ms())
             } else {
                 Plans::default()
             },
@@ -116,7 +117,8 @@ pub(crate) fn start_read(st: &mut AppState) {
         && st.worker_tests.reading.is_none()
     {
         let show_usage = st.config.show_usage;
-        st.worker_tests.reading = Job::start(st.wake_fn(), move |_, _| read(&roots, show_usage)).ok();
+        st.worker_tests.reading =
+            Job::start(st.wake_fn(), move |_, _| read(&roots, show_usage, &crate::bridge_folders::dirs_now())).ok();
     }
 }
 
@@ -672,6 +674,30 @@ mod tests {
         let said = labels_at(&st, now + 5 * 3_600_000);
         assert!(said.contains("Read 5 h ago, resets in 3 days. It may be more by now."), "{said}");
         assert_eq!(short("an-account-with-a-very-long-name"), "an-account-with-a-very-lo\u{2026}");
+    }
+
+    #[test]
+    fn the_plans_are_read_from_every_state_folder() {
+        let scratch = crate::testing::Scratch::created("cs-workers-page-plans");
+        let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        let now = claude_switch_core::usage::now_ms();
+        let dirs = [("default", None), ("old", Some((90, 0.01))), ("new", Some((1, 0.81)))].map(|(name, quota)| {
+            let dir = scratch.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some((minutes, left)) = quota {
+                let plan = serde_json::json!({"readAt": now - minutes * 60_000,
+                    "windows": [{"name": "weekly", "remaining": left}]});
+                let file = serde_json::json!({"antigravity/gemini": plan});
+                std::fs::write(dir.join("quota.json"), file.to_string()).unwrap();
+            }
+            dir
+        });
+        let worker = workers::list(&serde_json::json!({"workers": {"neon": {"runs": "agy"}}})).remove(0);
+        let used = |dirs: &[PathBuf]| {
+            let known = read(&roots, true, dirs).0;
+            known.plans.of(&worker).map(|r| r.limits[0].used.round())
+        };
+        assert_eq!((used(&dirs), used(&dirs[..2]), used(&dirs[..1])), (Some(19.0), Some(99.0), None));
     }
 
     #[test]

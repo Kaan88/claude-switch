@@ -5,7 +5,7 @@
 //! The marks are the owner's working rules (2026-12-20), not a provider's: at 60% of a plan's week
 //! start nothing new, at 80% one thing at a time, at 95% stop.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
@@ -22,19 +22,25 @@ const REFUSED_MS: u64 = 15 * 60_000;
 
 /// The readings of the workers' own plans, which the bridge keeps in `quota.json` beside its jobs:
 /// `{"codex/pro": {readAt, windows: [{name, remaining, resetsAt, rejected}]}, "antigravity/gemini":
-/// ...}`, taken from what the CLIs report while a job runs.
+/// ...}`, taken from what the CLIs report while a job runs. Each state folder has a file of its
+/// own, so a plan may be here more than once: its newest reading counts ([`Plans::of`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Plans(Vec<(String, Reading)>);
 
 impl Plans {
-    /// Reads `quota.json` in the bridge's state folder `dir`. `codex_home` is where Codex keeps its
-    /// sign-in: a reading older than the sign-in's file may be another account's, and is left out,
-    /// as the bridge does.
-    pub fn read(dir: &Path, codex_home: &Path, now_ms: u64) -> Self {
-        let bytes = crate::util::read_regular_bounded(&dir.join("quota.json"), 256 * 1024);
-        let file = bytes.ok().and_then(|(bytes, _)| serde_json::from_slice(&bytes).ok()).unwrap_or(Value::Null);
+    /// Reads `quota.json` in each of the bridge's state folders `dirs`. `codex_home` is where Codex
+    /// keeps its sign-in: a reading older than the sign-in's file may be another account's, and is
+    /// left out, as the bridge does.
+    pub fn read(dirs: &[PathBuf], codex_home: &Path, now_ms: u64) -> Self {
         let signed_in = std::fs::metadata(codex_home.join("auth.json")).and_then(|m| m.modified()).ok();
-        Self::parse(&file, signed_in.map_or(0, crate::bridge::unix_ms), now_ms)
+        let signed_in = signed_in.map_or(0, crate::bridge::unix_ms);
+        let mut plans = Vec::new();
+        for dir in dirs.iter().filter(|dir| crate::bridge::folders::local_dir(dir)) {
+            let bytes = crate::util::read_regular_bounded(&dir.join("quota.json"), 256 * 1024);
+            let Some(file) = bytes.ok().and_then(|(bytes, _)| serde_json::from_slice(&bytes).ok()) else { continue };
+            plans.extend(Self::parse(&file, signed_in, now_ms).0);
+        }
+        Self(plans)
     }
 
     fn parse(file: &Value, codex_since: u64, now_ms: u64) -> Self {
@@ -60,7 +66,11 @@ impl Plans {
                     severity: if refused { REFUSED.into() } else { String::new() },
                 })
             });
-            plans.push((key.clone(), Reading { read_at, limits: limits.collect(), breakdown: Vec::new() }));
+            let limits: Vec<_> = limits.collect();
+            // It says nothing, and being newer it would hide a reading that does.
+            if !limits.is_empty() {
+                plans.push((key.clone(), Reading { read_at, limits, breakdown: Vec::new() }));
+            }
         }
         Self(plans)
     }
@@ -295,6 +305,32 @@ mod tests {
         assert_eq!(rooms(&Plans::parse(&refused(60_000), 0, NOW))[0], Hold);
         assert_eq!(rooms(&Plans::parse(&refused(REFUSED_MS + 1), 0, NOW))[0], Free, "an old refusal");
         assert_eq!(Plans::parse(&Value::Null, 0, NOW), Plans::default());
+    }
+
+    #[test]
+    fn a_plans_newest_reading_counts_whichever_folder_has_it() {
+        use crate::util::testing::{TempDir, put};
+        let t = TempDir::new("advice-folders");
+        let dirs = ["default", "one", "two"].map(|name| t.0.join(name));
+        let workers = list(&json!({"workers": {"astra": {"runs": "codex"}}}));
+        let quota = |at: u64, left: &[f64]| {
+            let windows: Vec<_> = left.iter().map(|left| json!({"name": "weekly", "remaining": left})).collect();
+            json!({"codex/pro": {"readAt": at, "windows": windows}}).to_string()
+        };
+        let used = |dirs: &[PathBuf]| {
+            let plans = Plans::read(dirs, &t.0.join("codex"), NOW);
+            plans.of(&workers[0]).map(|r| r.limits[0].used.round())
+        };
+        // The default folder has no file.
+        put(&dirs[1].join("quota.json"), &quota(NOW - 9 * OLD_MS, &[0.01]));
+        assert_eq!(used(&dirs), Some(99.0));
+        put(&dirs[2].join("quota.json"), &quota(NOW - 60_000, &[0.81]));
+        assert_eq!(used(&dirs), Some(19.0));
+        assert_eq!(used(&[dirs[2].clone(), dirs[1].clone()]), Some(19.0), "in any order");
+        // A newer entry without a window hides nothing.
+        put(&dirs[0].join("quota.json"), &quota(NOW, &[]));
+        assert_eq!(used(&dirs), Some(19.0));
+        assert_eq!(used(&dirs[..1]), None);
     }
 
     #[test]
