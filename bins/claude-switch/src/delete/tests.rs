@@ -395,6 +395,54 @@ fn the_original_of_a_recorded_fork_goes_and_that_of_an_incomplete_one_never_does
     }
 }
 
+#[test]
+fn a_copy_in_the_shape_of_newer_forks_is_whole_only_with_every_record_of_the_original() {
+    use serde_json::json;
+    let (original, whole) = crate::testing::made_up_fork(ID, NEW);
+    let copy_of = |r: &mut Real, original: &[serde_json::Value], copied: &[serde_json::Value]| {
+        put(&r.transcript, &crate::testing::lines(original));
+        let session = r.st.sessions[0].clone();
+        r.st.delete_after_copy(&session, NEW, "main", None);
+        let copy = r.st.copy_deletes[0].copy_file.clone();
+        put(&copy, &crate::testing::lines(copied));
+        put(&copy.with_extension("").join("subagents").join("agent-1.jsonl"), "{}\n");
+        assert!(r.st.check_copy_deletes(Instant::now()));
+    };
+    let mut r = real("shape-whole");
+    copy_of(&mut r, &original, &whole);
+    r.deleted();
+
+    let but = |at: usize, change: &dyn Fn(&mut serde_json::Value)| {
+        let mut copied = whole.clone();
+        change(&mut copied[at]);
+        assert_ne!(copied, whole);
+        copied
+    };
+    let without = |at: usize| {
+        let mut copied = whole.clone();
+        copied.remove(at);
+        copied
+    };
+    let mut renamed = original.clone();
+    renamed.push(json!({"type":"custom-title","customTitle":"Lexer","sessionId":ID}));
+    for (name, original, copied) in [
+        ("shape-no-name", &original, without(7)),
+        ("shape-other-name", &renamed, whole.clone()),
+        ("shape-no-result", &original, without(4)),
+        ("shape-result-elsewhere", &original, but(4, &|r| r["parentUuid"] = json!("u1"))),
+        ("shape-result-of-another-call", &original, but(4, &|r| r["sourceToolAssistantUUID"] = json!("c1"))),
+        ("shape-answer-elsewhere", &original, but(6, &|r| r["parentUuid"] = json!("r2"))),
+        ("shape-other-snippet", &original, but(5, &|r| r["attachment"]["snippet"] = json!("1 two"))),
+        ("shape-other-file", &original, but(5, &|r| r["attachment"]["filename"] = json!("/w/src/two.txt"))),
+        ("shape-other-folder", &original, but(6, &|r| r["cwd"] = json!("/elsewhere"))),
+    ] {
+        let mut r = real(name);
+        copy_of(&mut r, original, &copied);
+        r.kept();
+        assert!(r.info().1.contains("whole conversation"), "{name}: {:?}", r.info());
+    }
+}
+
 /// Review of the 0.1.15 report (owner, 2026-12-05): Claude Code writes a `cost-state` record to
 /// the old transcript at `/clear`, so every in-place original counted as changed and was kept as
 fn in_place_proof(r: &Real, new_id: &str, prompt: &str) -> crate::delete::HandoverDeleteProof {

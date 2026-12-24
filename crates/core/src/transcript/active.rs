@@ -326,6 +326,12 @@ pub struct ConversationHistory {
     active: Active,
     turns: Vec<String>,
     records: Vec<(u64, [u8; 32])>,
+    /// The session's names: Claude Code writes the name again after every turn, and once in a copy.
+    names: HashSet<[u8; 32]>,
+    /// The newest record's UUID.
+    last: Option<String>,
+    /// Tool results linked to their call or to the record right before them.
+    results: HashSet<String>,
     /// The prompts, with their index in `records`.
     prompts: crate::duplicates::Prompts,
     calls: crate::records::Calls,
@@ -339,7 +345,25 @@ impl ConversationHistory {
         // Keep the ordered proof separate from the message IDs used to
         // recognize partial forks. Enqueues and resume metadata can lack IDs.
         self.calls.add(value);
-        match crate::duplicates::fork_digest(value) {
+        // Claude Code writes a copy as one line: the result of one of several calls made together
+        // hangs off the record before it there, not off its call. It names that call either way.
+        let (call, mut parent) = (&value["sourceToolAssistantUUID"], &value["parentUuid"]);
+        let id = value["uuid"].as_str().filter(|id| !id.is_empty());
+        if value["type"] == "user"
+            && call.is_string()
+            && parent.is_string()
+            && (parent == call || parent.as_str() == self.last.as_deref())
+        {
+            parent = call;
+            self.results.extend(id.map(str::to_owned));
+        }
+        if let Some(id) = id {
+            self.last = Some(id.to_owned());
+        }
+        match crate::duplicates::fork_digest_at(value, &value["cwd"], parent) {
+            Ok(Some(digest)) if value["type"] == "custom-title" && value["customTitle"].is_string() && id.is_none() => {
+                self.names.insert(digest);
+            }
             Ok(Some(digest)) => {
                 self.prompts.note(self.records.len(), value);
                 self.records.push((offset, digest));
@@ -395,13 +419,15 @@ impl ConversationHistory {
     /// Require the retained turns in order and consistent links where the two
     /// histories share records (including intervening compaction boundaries). A
     /// record of a queued or last prompt need not be in the copy when it only
-    /// repeats a retained message of the original: that message is required.
+    /// repeats a retained message of the original: that message is required. Every name the original
+    /// had must be in the copy, at any place.
     pub fn covers(&mut self, original: &mut Self) -> bool {
         // A call only its announcement tells of is nowhere else to be compared.
         if self.uncertain
             || original.uncertain
             || !original.calls.all_recorded()
             || original.retained().next().is_none()
+            || !original.names.is_subset(&self.names)
         {
             return false;
         }
@@ -417,6 +443,7 @@ impl ConversationHistory {
         covered
             && original.active.nodes.iter().all(|(id, node)| {
                 original.active.hides(node.offset)
+                    || original.results.contains(id) && self.results.contains(id)
                     || self.active.nodes.get(id).is_none_or(|other| other.parent == node.parent)
             })
     }
