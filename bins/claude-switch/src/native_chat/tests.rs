@@ -4491,3 +4491,50 @@ fn replacing_a_goal_while_a_message_saves_keeps_the_whole_queue_in_order() {
     });
     assert!(order[0] < order[1] && order[1] < order[2], "{fourth}");
 }
+
+fn saved_pane(model: &FakeModel, dir: &std::path::Path) -> Pane {
+    let (tx, woke) = mpsc::channel();
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("k"), "sonnet");
+    config.cwd = dir.into();
+    config.claude_home = None;
+    config.system_prompt = "Test.".into();
+    config.subagent_efforts.insert("sonnet".into(), vec!["max".into(), "low".into()]);
+    let session = Session::open_file("saved", config, &dir.join("saved.jsonl"), wake.clone()).unwrap();
+    if session.title().is_none() {
+        session.history_file().unwrap().set_title("Saved").unwrap();
+    }
+    let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    let port = NativePort::new(session, model_ref, Some(200_000), Default::default(), wake);
+    let mut pane =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    pane.drain();
+    pane
+}
+
+#[test]
+fn task_effort_matches_requests_on_the_card_resume_and_reopen() {
+    let dir = crate::testing::Scratch::created("native-card-effort");
+    let model = FakeModel::start(vec![]);
+    let mut pane = saved_pane(&model, &dir);
+    let mut input = json!({"description":"Check","prompt":"Check it","effort":"max"});
+    let check = |p: &Pane| assert_eq!(p.status.panels.children[0].model.as_ref().unwrap().effort(), "max");
+    for (n, call) in ["one", "two"].into_iter().enumerate() {
+        model.push(fake::anthropic_turn(&[], &[Call(call, "Task", input.clone())], Tokens::default()));
+        model.push(answer("Checked."));
+        model.push(answer(call));
+        pane.send(n as u64 + 1, call, "Check");
+        pane.until(call, |p| {
+            p.status.run == RunState::Idle
+                && p.items.values().any(|i| matches!(&i.kind, ItemKind::Assistant {markdown, ..} if markdown == call))
+        });
+        assert_eq!(model.model_requests()[3 * n + 1].json()["output_config"]["effort"], "max");
+        check(&pane);
+        input["resume"] = json!(pane.status.panels.children[0].id);
+        input["effort"] = json!("low");
+    }
+    drop(pane);
+    check(&saved_pane(&model, &dir));
+}

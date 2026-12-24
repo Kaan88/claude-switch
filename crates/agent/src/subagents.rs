@@ -143,6 +143,8 @@ pub(crate) struct ChildRecord {
     kind: String,
     title: String,
     model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
     started_ms: i64,
     /// How and when it ended; without them the session was closed while it ran.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "end_state")]
@@ -183,6 +185,7 @@ pub struct ChildInfo {
     pub kind: String,
     pub title: String,
     pub model: String,
+    pub effort: Option<Effort>,
     pub state: ChildState,
     pub started_ms: i64,
     pub ended_ms: Option<i64>,
@@ -531,6 +534,7 @@ impl Subagents {
                 kind: c.kind.clone(),
                 title: c.title.clone(),
                 model: c.model.clone(),
+                effort: c.effort.as_deref().and_then(Effort::from_wire),
                 state: c.state.unwrap_or(ChildState::Stopped),
                 started_ms: c.started_ms,
                 ended_ms: c.ended_ms,
@@ -546,6 +550,7 @@ impl Subagents {
                 kind: c.kind.clone(),
                 title: c.title.clone(),
                 model: c.model.clone(),
+                effort: c.effort,
                 state: run.state,
                 started_ms: c.started_ms,
                 ended_ms: run.ended_ms,
@@ -775,6 +780,8 @@ impl Subagents {
                 }
             }
         }
+        // A resume reuses the original session, including the choice inherited at launch.
+        let effort = previous.as_ref().map_or_else(|| effort.or(self.config.effort), |c| c.effort);
         let child = Arc::new(Child {
             position,
             id: previous
@@ -817,6 +824,7 @@ impl Subagents {
                     kind: child.kind.clone(),
                     title: child.title.clone(),
                     model: child.model.clone(),
+                    effort: child.effort.map(|e| e.wire().to_owned()),
                     started_ms: child.started_ms,
                     state: None,
                     ended_ms: None,

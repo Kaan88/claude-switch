@@ -2057,7 +2057,11 @@ impl Inner {
         let rows: Vec<Child> = list
             .iter()
             .map(|c| Child {
-                model: Some(ModelRef { provider: endpoint.clone(), id: c.model.clone(), variant: None }),
+                model: Some(ModelRef {
+                    provider: endpoint.clone(),
+                    id: c.model.clone(),
+                    variant: c.effort.map(|e| e.wire().to_owned()),
+                }),
                 id: c.id.clone(),
                 parent: self.session.id().to_owned(),
                 name: c.kind.clone(),
