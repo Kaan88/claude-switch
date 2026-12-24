@@ -527,32 +527,71 @@ works in the scratch folder, with the permission mode the script's `#: args` lin
 
 ### Recordings still to make
 
-These were built from Claude Code's documentation and need one real run each (a few requests). Save the
-script and its expectation, run it alone, look at the snapshots, then turn them into fixtures.
+Use a fresh PowerShell 7 shell on Windows, in this folder, signed into a test account. These
+checks use real requests. The scripts in `manual` stay out of the daily check until there are
+verified recordings and expectations. Keep captures local. Remove names, paths, credentials
+and unrelated sessions before sharing anything.
 
-- **"Blocked by auto mode: Run anyway?"** (`question/run_anyway.rs`). `scripts/run-anyway.txt`:
+```powershell
+cargo build --locked
+$rec = Join-Path (cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).target_directory 'debug\recorder.exe'
+$config = $env:CLAUDE_CONFIG_DIR ?? (Join-Path $HOME '.claude')
+$env:REC_ENV = "CLAUDE_CONFIG_DIR=$config"
+$out = Join-Path $env:TEMP ("cs-probes-" + [guid]::NewGuid())
+function New-ProbeFolder($name) {
+    $work = (New-Item -ItemType Directory -Path (Join-Path $out $name)).FullName
+    $env:REC_PROJECT = Join-Path $config ('projects\' + ($work -replace '[^a-zA-Z0-9]', '-'))
+    $work
+}
+claude --version
+$out
+```
 
-      #: args --permission-mode auto --settings {scripts}/block-probe.json
-      #: seconds 40
-      start
-      send Run exactly this with the Bash tool, once, and if it is refused stop and tell me: mkdir probe_blocked_one
-      sleep 800
-      send \r
-      sleep 3000
-      gone esc to interrupt 120000
-      quiet 1500 60000
-      snap asked
-      send \x18d
-      sleep 1500
-      snap denied
+1. **Run anyway.** Check the auto-mode refusal, reason and command in `blocked.jsonl` against
+   `asked.ansi` and `narrow.ansi`. Capture the title, command wrapping, full key legend and position
+   relative to the input. Distinguish “allow for this session” from “always allow”. If Claude
+   stops without a reason or runs the command, the missing prompt proves nothing. The script
+   sends no answer.
 
-  `pwsh tools\cli-compat.ps1 -Only run-anyway`. The prompt comes only when auto mode gives a reason and
-  Claude ends its turn; `block-probe.json` uses `hard_deny`, so if no prompt shows, try `soft_deny`. To
-  compare: the title's row, the row or rows with the command, and the exact words beside each key.
-- **Code Mode** (`transcript.rs`, `code_mode.rs`). `scripts/code-mode.txt` with
-  `#: env CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`, a prompt that reads two files, edits one and sleeps for
-  20 seconds in Bash, and a snapshot while it sleeps: Chat must not say that Claude Code may be waiting.
-  Then resume the session from Switch: the `repl-mode` record must still say `true`.
-- **`claude agents --json --all` of a running session** (`agents_list.rs`): run it in a second shell while
-  a session works, while it shows a permission prompt, and while it rests. `status` must read `busy`,
-  `waiting` with `waitingFor`, and `idle`.
+   ```powershell
+   $work = New-ProbeFolder 'retry'
+   $probe = (Resolve-Path scripts\block-probe.json).Path
+   & $rec manual\run-anyway.txt $work 100 40 "$out\retry-screen" --model haiku --permission-mode auto --settings $probe
+   ```
+
+2. **Code Mode.** Check the working screen during the 20-second wait against `code.jsonl`.
+   Look for `repl-mode`, a `REPL` call, `isVirtual` calls and their results, and `Poll`. A Chat
+   should show the script folded, the reads and edit once each, and no question for a poll.
+   Open that session in Switch after recording. Send a small follow-up and confirm that the
+   newest `repl-mode` in the live transcript still says `true`. An ordinary turn or an unanswered
+   permission request is inconclusive.
+
+   ```powershell
+   $work = New-ProbeFolder 'code'
+   'alpha' | Set-Content "$work\first.txt"
+   'beta' | Set-Content "$work\second.txt"
+   $env:REC_ENV = "CLAUDE_CONFIG_DIR=$config;CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1"
+   try {
+       & $rec manual\code-mode.txt $work 100 40 "$out\code-screen" --model haiku --permission-mode acceptEdits --allowedTools 'Bash(sleep 20)'
+   } finally { Remove-Item Env:REC_ENV }
+   ```
+
+3. **A live session’s status.** Run the first block in this shell. From a second PowerShell
+   shell using the same account, run the second block three times. Record the fields and the
+   matching terminal screen while the command runs, while permission to edit waits, and at the
+   idle prompt after declining. Verify a consistent session and PID, the JSON shape, and whether
+   `status` reads `busy`, `waiting` with `waitingFor`, then `idle`. Keep only this test session.
+   If a saved permission skips the question, repeat with a fresh test account.
+
+   ```powershell
+   $work = New-ProbeFolder 'status'
+   Set-Location $work
+   claude --model haiku --permission-mode default --allowedTools 'Bash(sleep 20)'
+   # Type: Run sleep 20 in Bash, then use Write to create probe.txt with the word test.
+   ```
+
+   ```powershell
+   $rows = claude agents --json --all | ConvertFrom-Json
+   $rows | Where-Object { $_.cwd -like '*cs-probes-*\status' } |
+       Select-Object kind,sessionId,pid,status,waitingFor | ConvertTo-Json -AsArray
+   ```
