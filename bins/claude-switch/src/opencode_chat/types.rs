@@ -1092,3 +1092,62 @@ pub trait Port: Send {
         false
     }
 }
+
+#[cfg(test)]
+mod paste_tests {
+    use super::{MAX_PROMPT_BYTES, PromptText};
+    use serde_json::{Value, json};
+
+    #[test]
+    fn paste_card_payload_is_one_complete_text_with_byte_ranges() {
+        let mut text = PromptText::from("Ç: a\nb\nc\nd 🐈");
+        text.pastes.push(4..11);
+        let metadata = text.metadata().unwrap();
+        assert_eq!(metadata["claudeSwitchPastes"], json!([[4, 11]]));
+        assert!(metadata["claudeSwitchPasteHash"].is_string());
+        assert_eq!(PromptText::from_parts(&text.full, &metadata), text);
+    }
+
+    #[test]
+    fn paste_card_metadata_is_all_or_nothing() {
+        let mut text = PromptText::from("a\nb\nc\ndÇe\nf\ng\nh");
+        text.pastes = vec![0..7, 9..16];
+        let mut metadata = text.metadata().unwrap();
+        assert_eq!(PromptText::from_parts(&text.full, &metadata), text);
+        for bad in [
+            json!([[0, 7], [6, 16]]),
+            json!([[9, 16], [0, 7]]),
+            json!([[0, 7], [9, 17]]),
+            json!([[0, 7], [8, 16]]),
+            json!([[0, 7], [9, 10]]),
+            json!([[0, 7], [16, 9]]),
+            json!([[0, 7], [9]]),
+            json!([[0, 7], null]),
+            json!([[0, 7], [-1, 16]]),
+        ] {
+            if let Ok(pairs) = serde_json::from_value::<Vec<[usize; 2]>>(bad.clone()) {
+                let ranges: Vec<_> = pairs.into_iter().map(|[a, b]| a..b).collect();
+                metadata["claudeSwitchPasteHash"] = json!(PromptText::paste_hash(&text.full, &ranges));
+            }
+            metadata["claudeSwitchPastes"] = bad;
+            assert_eq!(PromptText::from_parts(&text.full, &metadata), PromptText::from(text.full.clone()));
+        }
+        let mut stale = text.metadata().unwrap();
+        stale["claudeSwitchPastes"] = json!([[0, 9], [9, 16]]);
+        assert!(PromptText::from_parts(&text.full, &stale).pastes.is_empty());
+        let mut stale = text.metadata().unwrap();
+        let changed = text.full.replace('e', "x");
+        assert_eq!(PromptText::from_parts(&changed, &stale), PromptText::from(changed));
+        stale["claudeSwitchPasteHash"] = Value::Null;
+        assert!(PromptText::from_parts(&text.full, &stale).pastes.is_empty());
+
+        for (count, padding) in [(4096, 0), (2, MAX_PROMPT_BYTES)] {
+            let full = "a\nb\nc\nd".repeat(count) + &" ".repeat(padding);
+            let pairs: Vec<_> = (0..count).map(|i| [7 * i, 7 * i + 7]).collect();
+            let ranges: Vec<_> = pairs.iter().map(|&[a, b]| a..b).collect();
+            let metadata = json!({"claudeSwitchPastes":pairs,
+                "claudeSwitchPasteHash":PromptText::paste_hash(&full,&ranges)});
+            assert_eq!(PromptText::from_parts(&full, &metadata), PromptText::from(full));
+        }
+    }
+}
