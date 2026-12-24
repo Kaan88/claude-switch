@@ -159,9 +159,14 @@ pub fn current(notes: &[&str]) -> std::ops::Range<usize> {
 
 const SINCE: &str = "\n\n**Changed since:**\n\n";
 
+/// The whole notes in a saved note and its updates, newest first.
+pub(crate) fn parts(note: &str) -> impl Iterator<Item = &str> {
+    note.rsplit(SINCE).map(str::trim)
+}
+
 /// Whether `note` is one of the whole notes `was` was put together from ([`add_note`]).
 pub fn holds_note(was: &str, note: &str) -> bool {
-    was.trim() == note.trim() || was.split(SINCE).any(|one| one.trim() == note.trim())
+    was.trim() == note.trim() || parts(was).any(|one| one == note.trim())
 }
 
 /// The note after `new` came in on top of `was`: `new` alone where it is complete ([`current`]),

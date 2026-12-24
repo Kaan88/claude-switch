@@ -39,6 +39,7 @@ enum Kind {
     Call,
     Result {
         failed: bool,
+        bytes: usize,
     },
 }
 
@@ -100,7 +101,13 @@ impl Piece {
             return format!("{}: {}\n\n", self.head, self.text());
         }
         let mut out = String::new();
-        let _ = writeln!(out, "### {}\n", self.head);
+        if let (Kind::Result { bytes, .. }, Body::Text(text)) = (self.kind, &self.body)
+            && bytes > text.len()
+        {
+            let _ = writeln!(out, "{}: [{bytes} bytes, in the transcript]\n", self.head);
+        } else {
+            let _ = writeln!(out, "### {}\n", self.head);
+        }
         super::verbatim(&mut out, &excerpt(self.text().trim_end(), bytes));
         out
     }
@@ -146,7 +153,7 @@ impl Pieces {
             }
             Entry::Result { id, failed, bytes, text } => {
                 let head = if failed { "Failed tool result" } else { "Tool result" };
-                add(Kind::Result { failed }, head.into(), text.map_or(Body::Gone(Some(bytes)), Body::Text), id);
+                add(Kind::Result { failed, bytes }, head.into(), text.map_or(Body::Gone(Some(bytes)), Body::Text), id);
                 None
             }
             Entry::Compacted => {
@@ -180,16 +187,22 @@ impl Pieces {
 
     /// A rewritten file can have a different answer at exactly the old offset.
     pub fn current_note(&self, at: u64, note: &str) -> bool {
-        !self.user_since(at)
-            && self.0.iter().any(|p| {
-                if !p.agent || p.at != at {
-                    return false;
-                }
-                let text = p.text();
-                rollover::marker(text)
-                    .map_or_else(|| rollover::note(text), |m| m.note)
-                    .is_some_and(|part| rollover::holds_note(note, &part))
-            })
+        let answer = |piece: &Piece| {
+            let text = piece.text();
+            rollover::marker(text).map_or_else(|| rollover::note(text), |m| m.note)
+        };
+        let Some(index) = self.0.iter().rposition(|p| p.agent && p.at == at) else { return false };
+        if self.0[index + 1..].iter().any(|p| p.prompt || p.kind == Kind::Note) {
+            return false;
+        }
+        let Some(latest) = answer(&self.0[index]) else { return false };
+        if latest == note.trim() {
+            return true;
+        }
+        // A short update alone cannot vouch for an earlier instruction lost to a rewind.
+        let mut parts = rollover::parts(note);
+        let mut earlier = self.0[..index].iter().rev().take_while(|p| !p.prompt).filter(|p| p.agent).filter_map(answer);
+        parts.next() == Some(latest.as_str()) && parts.all(|part| earlier.any(|old| old == part))
     }
 
     pub fn user_since(&self, at: u64) -> bool {
@@ -226,8 +239,8 @@ impl Pieces {
     fn answered(&mut self) {
         let spoke = self.0.iter().rposition(|p| p.agent).unwrap_or(0);
         for piece in &mut self.0[..spoke] {
-            if let (Kind::Result { failed: false }, Body::Text(text)) = (piece.kind, &piece.body) {
-                piece.body = Body::Gone(Some(text.len()));
+            if let Kind::Result { failed: false, bytes } = piece.kind {
+                piece.body = Body::Gone(Some(bytes));
             }
         }
     }

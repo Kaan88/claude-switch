@@ -94,10 +94,7 @@ fn secret(word: &str, value: &str) -> bool {
     if word.eq_ignore_ascii_case("max_token") && value.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
-    !(word.eq_ignore_ascii_case("token")
-        && value.len() < 12
-        && value.starts_with(|c: char| c.is_ascii_uppercase())
-        && value.bytes().all(|b| b.is_ascii_alphabetic()))
+    !(word.eq_ignore_ascii_case("token") && value == "Identifier")
 }
 
 /// Where the value after the name `word` lies in `rest`, if one is there.

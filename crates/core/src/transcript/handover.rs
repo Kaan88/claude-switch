@@ -155,13 +155,10 @@ impl Steps {
             self.held_bytes -= bytes;
             match &mut self.all[old].1 {
                 Step::Show(Entry::Tool { input, .. }) => *input = None,
-                Step::Show(Entry::Result { text: Some(text), bytes, .. }) => {
+                Step::Show(Entry::Result { text: Some(text), .. }) if text.len() > 400 => {
                     // A result might still be needed. Mask before cutting away a credential name.
                     let safe = crate::compact::withheld::text(text);
-                    *text = format!(
-                        "Tool result: [{bytes} bytes, in the transcript]\n{}",
-                        crate::compact::excerpt(&safe, 400)
-                    );
+                    *text = crate::compact::excerpt(&safe, 400).into_owned();
                 }
                 _ => {}
             }
