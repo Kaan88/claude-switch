@@ -425,6 +425,7 @@ pub(super) fn finished_for_test(session: &str, file: &std::path::Path, body: &st
 /// A summary being written ahead of its handover.
 pub(super) struct Ahead {
     pub tab: u64,
+    pub account: String,
     pub session: String,
     pub job: Job<Result<Option<Finished>, Failure>>,
     pub found: Arc<Found>,
@@ -499,7 +500,7 @@ impl AppState {
     /// Writes the summary of a session near its handover point while the chat works on, once: it
     /// is one of the summaries [`paid_pause`] counts. One is written at a time.
     pub(super) fn write_ahead(&mut self, tab: u64, session: &str, now: Instant) {
-        if self.compact.auto.ahead.is_some() || self.compact.auto.making.is_some() {
+        if self.compact.auto.ahead.is_some() || self.compact.auto.making.is_some() || self.tab_out_of_usage(tab) {
             return;
         }
         let busy = self.compact.jobs.of(session).is_some() || self.handover_continuing(session).is_some();
@@ -524,19 +525,22 @@ impl AppState {
             summarize(&brief, Some(&roots), |data| writer(data, &cancelled), &finding, &cancelled)
         });
         if let Ok(job) = job {
-            self.compact.auto.ahead = Some(Ahead { tab, session: session.to_owned(), job, found, fell_back });
+            self.compact.auto.ahead = Some(Ahead { tab, account, session: session.to_owned(), job, found, fell_back });
         }
     }
 
     /// The summary written ahead, once it is finished: kept for the handover.
     pub(super) fn take_ahead(&mut self, now: Instant) {
-        let Some(Ahead { tab, session, job, found, fell_back }) =
+        let Some(Ahead { tab, account, session, job, found, fell_back }) =
             self.compact.auto.ahead.take_if(|ahead| !ahead.job.running())
         else {
             return;
         };
         self.say_fell_back(&fell_back);
         let end = job.take().unwrap_or_else(|| Err("The handover worker stopped.".to_owned().into()));
+        if let Err(failure) = &end {
+            self.remember_writer_limit(&account, &failure.why);
+        }
         // A closed tab, or one that went on elsewhere: the file is there if the session comes back.
         // One whose session is being checked again has none for a moment, and still takes it.
         let of = |t: &&mut crate::tabs::Tab| {
@@ -632,6 +636,9 @@ impl AppState {
                 }
                 landing.failed = if done.fell_back.is_some() { landing.failed + 1 } else { 0 };
                 if let Some(why) = &done.fell_back {
+                    if self.failed_out_of_usage(tab, session, why) {
+                        return None;
+                    }
                     let instead =
                         if done.finished.is_some() { "an earlier summary goes" } else { "it goes without one" };
                     let why = format!("the writer failed, {instead}: {why}");
@@ -662,6 +669,9 @@ impl AppState {
                 let first = !std::mem::replace(&mut landing.told, true);
                 let minutes = pause.as_secs() / 60;
                 self.log_not_landed(tab, session, &why, now);
+                if self.failed_out_of_usage(tab, session, &why) {
+                    return None;
+                }
                 // A paid one is held by its own pause, unless the hard limit is reached meanwhile.
                 self.auto_land_again(tab, session, FAILED, if paid { LAND_AGAIN } else { pause });
                 if first {

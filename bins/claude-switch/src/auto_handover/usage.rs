@@ -141,27 +141,32 @@ impl AppState {
         true
     }
 
-    /// A summary failed. When Claude refused it because the tab's account is out of usage, that is
-    /// remembered, and the dialog opens for another account in place of the stopped card.
-    pub(super) fn failed_out_of_usage(&mut self, tab: u64, session: &str, why: &str) -> bool {
+    /// A background writer may finish after the tab changed sessions.
+    /// Remember the refusal against the account the writer actually used.
+    pub(super) fn remember_writer_limit(&mut self, account: &str, why: &str) -> bool {
         let Some((_, said)) = why.split_once(WRITER_FAILED).filter(|(_, said)| limit::is_account_limit_text(said))
         else {
             return false;
         };
-        let Some(account) = self.tabs.get(tab).and_then(|t| t.account.clone()) else { return false };
         let clock = now_ms();
         let resets =
             limit::reset_from_text(said, Some((clock / 1000) as i64), &crate::view::chat::limit_wait::offset_at);
-        self.usage.refused(&account, clock, resets);
-        if !self.nothing_over() {
+        self.usage.refused(account, clock, resets);
+        true
+    }
+
+    /// A summary failed. Remember a usage refusal and open the account dialog
+    /// only for a handover which is actually due.
+    pub(super) fn failed_out_of_usage(&mut self, tab: u64, session: &str, why: &str) -> bool {
+        let Some(account) = self.tabs.get(tab).and_then(|t| t.account.clone()) else { return false };
+        if !self.remember_writer_limit(&account, why) {
             return false;
         }
-        let Some(to) = self.account_with_usage(&account) else { return false };
         if let Some(t) = self.tabs.get_mut(tab) {
             t.handover_card = None;
         }
-        self.go_elsewhere(tab, session, &to);
-        true
+        self.auto_retry(tab, session);
+        self.due_out_of_usage(tab, session, true)
     }
 }
 

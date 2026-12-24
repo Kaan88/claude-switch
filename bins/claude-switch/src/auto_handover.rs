@@ -2555,7 +2555,7 @@ impl AppState {
             if tab.auto.note.as_ref().is_some_and(|n| !n.session().eq_ignore_ascii_case(&sample.session)) {
                 tab.drop_rollover_note(now);
             }
-            let lands = automatic && !compact_in_place && sample.context >= band.open;
+            let lands = automatic && !out_of_usage && !compact_in_place && sample.context >= band.open;
             if !lands {
                 tab.auto.landing.of(&sample.session).why = None;
             } else if let Some(kept) = sample.summary.take()
@@ -2571,11 +2571,11 @@ impl AppState {
             sample.note_received = automatic && tab.auto.has_note(&sample.session);
             let decided = decision_for(&sample, self.config.compact.trigger, set, &limits, &tab.auto.chain, now);
             changed |= drop_stale_note(tab, &sample, &decided, &band, (automatic, compact_in_place, now));
-            if let Some(dir) = hint_dir.as_deref().filter(|_| !agent && tab.auto.hooks) {
+            if let Some(dir) = hint_dir.as_deref().filter(|_| (!agent || out_of_usage) && tab.auto.hooks) {
                 // Launched with the hooks, now on a window too small: they stay silent.
                 crate::rollover_hook::forget(dir, &sample.session);
             }
-            let hints = hint_dir.as_deref().filter(|_| agent && tab.auto.hooks);
+            let hints = hint_dir.as_deref().filter(|_| agent && !out_of_usage && tab.auto.hooks);
             if let Some(dir) = hints {
                 toasts.extend(leave_hints(
                     tab,
@@ -4889,6 +4889,7 @@ ROLLOVER: READY",
         assert!(offered(&st));
         let job = Job::start(st.wake_fn(), |_, _| Ok(None)).unwrap();
         let ahead = landing::Ahead {
+            account: "main".into(),
             tab: id,
             session: S.into(),
             job,
@@ -4923,7 +4924,8 @@ ROLLOVER: READY",
             std::thread::sleep(Duration::from_millis(2));
         }
         let (found, fell_back) = Default::default();
-        st.compact.auto.ahead = Some(landing::Ahead { tab: id, session: S.into(), job, found, fell_back });
+        st.compact.auto.ahead =
+            Some(landing::Ahead { tab: id, account: "main".into(), session: S.into(), job, found, fell_back });
         st.take_ahead(Instant::now());
         fn auto(st: &mut AppState, id: u64) -> &mut TabAuto {
             &mut st.tabs.get_mut(id).unwrap().auto

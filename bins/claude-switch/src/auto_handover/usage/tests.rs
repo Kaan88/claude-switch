@@ -188,7 +188,14 @@ fn a_limit_while_writing_ahead_is_remembered_without_interrupting_the_turn() {
     while job.running() {
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    st.compact.auto.ahead = Some(Ahead { tab, session, job, found: Default::default(), fell_back: Default::default() });
+    st.compact.auto.ahead = Some(Ahead {
+        tab,
+        account: "main".into(),
+        session,
+        job,
+        found: Default::default(),
+        fell_back: Default::default(),
+    });
     st.take_ahead(Instant::now());
     assert!(st.tab_out_of_usage(tab));
     assert!(st.dialog.is_none());
