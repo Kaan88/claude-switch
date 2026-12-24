@@ -177,9 +177,6 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
 
 - **Redesigns asked for by the owner** (2026-12-22), mockups first, none started: New session as the one way in for every kind of
   session; Review handover; plain terminal tabs apart from sessions, with a choice of shell.
-- **Ctrl+K and Ctrl+N do nothing in a chat tab** (owner, 2026-12-22), though the main menu shows Ctrl+K there. The tab takes the
-  keys first (`app.rs`, `termkeys::shortcut`). In a real terminal Ctrl+K stays the program's.
-
 ### Claude Code 2.1.332 to 2.1.353
 
 Points are built on `feat/claude-code-catchup`; it needs three recordings of real screens, main, a review and a full run.
@@ -277,6 +274,8 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
 - claude-workers items (2026-12-14): closing lost jobs and cancelling a queued job are done there; the concurrency limit, a shared MCP bridge, same-account jobs as subagents (on hold for anthropics/claude-code#97074) and `codexCommand`'s labels are tracked in claude-workers' own `docs/TODO.md` (4b8a170). A queued job can be cancelled by writing `<WORKERS_STATE_DIR>/<job id>.cancel`.
 
 ## Completed follow-ups
+- Ctrl+K opens the palette and Ctrl+N opens New session in chat. With terminal focus the palette shortcut is Ctrl+Shift+K. Covered by automated tests. No Windows window check.
+
 - Native notifications show what needs attention and how much work still runs. You can hide the text in Settings. Covered by automated tests. No Windows window check.
 
 - Native summaries keep running work IDs and recent Git details. Covered by automated tests. No Windows window check.

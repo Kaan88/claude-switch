@@ -456,6 +456,8 @@ The saved tab carries the choice across a restart. If the tab is more than 30 mi
 Explicit reset fields in provider errors, timestamps and Claude's local reset notices are supported. An ordinary retry delay does not count as a reset time.
 
 ## In the tab
+- The chat key route uses the window keymap for the palette and New session. With the keyboard in a terminal or its drawer, Ctrl+K and Ctrl+N go to the program.
+
 - Notifications use the first waiting question or permission, a failure or the start of a plain-text answer. Switch masks the text before display. Turn off ‘Show native chat text in notifications’ for a generic notice.
 
 - After the writer answers, Switch adds live command and subagent IDs and recent worktree, branch and commit names found in successful Git tool exchanges. This is a masked, bounded list of observations. It does not query Git or add those records to an outside writer’s request.

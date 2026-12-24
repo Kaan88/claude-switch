@@ -1268,3 +1268,27 @@ fn terminal_waits_for_history_retry_before_attaching() {
     assert!(tab.opencode_companion.is_none());
     assert_eq!(tab.opencode_chat_session().as_deref(), Some("ses_other"));
 }
+
+#[test]
+fn palette_and_new_session_keys_and_menu_follow_keyboard_focus() {
+    use crate::actions::{NEW_SESSION, PALETTE};
+    let mut st = demo();
+    let folder = st.sessions[0].cwd.clone();
+    make_chat_tab(&mut st, folder.clone(), None, None, false, vec![]);
+    let ctrl = Mods { ctrl: true, ..Default::default() };
+    let check = |st: &mut AppState, chat: bool| {
+        st.main_menu(Rect::default());
+        let (_, menu) = st.menu.take().unwrap();
+        assert_eq!(
+            menu.items.iter().find(|i| i.id == PALETTE).unwrap().hint,
+            if chat { "Ctrl+K" } else { "Ctrl+Shift+K" }
+        );
+        for (key, command) in [('k', PALETTE), ('n', NEW_SESSION)] {
+            assert_eq!(st.tab_shortcut(&KeyName::Char(key), ctrl), chat.then_some(command));
+        }
+        assert_eq!(st.tab_shortcut(&KeyName::Char('k'), Mods { shift: true, ..ctrl }), Some(PALETTE));
+    };
+    check(&mut st, true);
+    st.open_opencode_tab(&folder, crate::opencode_tab::Start::Session("ses_test".into())).unwrap();
+    check(&mut st, false);
+}
