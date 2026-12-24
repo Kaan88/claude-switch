@@ -27,6 +27,7 @@ const EARLIER_BYTES: u64 = 8 * 1024 * 1024;
 const EARLIER_ITEMS: usize = 20;
 const EARLIER_PROMPTS: usize = 3;
 mod active;
+pub(crate) use active::Branch;
 pub use active::ConversationHistory;
 mod background;
 mod chat;

@@ -44,14 +44,6 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
 
 ### Bugs
 
-- **Clean up duplicates finds almost nothing, and the row it finds cannot be ticked** (built in #208, not merged) (owner, 2026-12-22). Cause of the first
-  (2026-12-22): `crates/core/src/duplicates.rs:56` ignores only `sessionId` and `timestamp` when it compares two records, but
-  real copies also differ in `requestSessionId`, `promptId`, `slug`, `forkedFrom` and `turnAttributionKey`. Of seven pairs on
-  the owner's PC where one conversation holds the other, none match today and all seven match without those five fields (working
-  folder and record links were left out of that count). `fork_digest` (`:452`) uses the same comparison, so "Copy and continue"
-  probably keeps an original for the same reason. The row: `bins/claude-switch/src/duplicates.rs:879` `toggle_key` highlights a
-  row that has a reason not to be deleted (`:266` `row_block`) but does not tick it. Say the reason at the row.
-
 - **The scrollbar of the model picker cannot be dragged** (owner, 2026-12-22). It is the toolkit's: its menu draws one and takes no
   press on it. The toolkit branch `menu-scrollbar` is unfinished. The wheel's direction is fixed (#206).
 
@@ -79,9 +71,11 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
     move (login, `.claude.json`, trust, MCP servers, running tabs, the macOS Keychain item, shared sessions and settings).
   - (b) notice that the main login changed outside Switch, say so, and offer "Sign in again as …" or "Keep the new one". Small.
 
-- **Housekeeping is one long list with no way to act on it** (built in #208, not merged) (owner, 2026-12-22). `housekeeping.rs:511` `click` offers copy, open
-  folder, fold a group and look again. It needs actions per row and for a selection, and grouping or filters. Nothing is
-  deleted for good: use the Recycle Bin and ask first.
+- **Remove Git worktrees in Housekeeping** (cut from `fix/housekeeping` after two reviews, 2026-12-23). They are listed only.
+  Conditions of both reviews: the folder is held and its identity, HEAD, registration, lock, merged and pushed state and any
+  unfinished operation are checked again right before the move; a rest period, since an agent in the repository's root can
+  work in a worktree by path; commits only the worktree's own reflog knows keep it; files Git ignores are counted and named
+  in the question; no repository inside it, below `target` neither; and one real worktree moved by hand on Windows.
 
 - **Brave as a second search service in native tabs** (built on `feat/brave-search`; needs a review and a full run) (owner, 2026-12-22). `crates/agent/src/tools/search.rs` has Brave's web
   search as one of the providers, one used at a time. SearXNG stays first. To add: Brave takes over when SearXNG fails or finds
@@ -244,6 +238,11 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
   Picking an account by name starts a copy with Undo. Recycling an original needs a whole copy of
   the conversation and its files. Untested in a running Windows window, with live accounts or with
   an overnight stream of background reports.
+
+- **Housekeeping final checks** (2026-12-24). The worker rechecks build contents, the Git index, former
+  worktree markers, handover notes, active sessions and cancellation after the bin check. Linux Trash names
+  are claimed without replacement. Tests use temporary projects and a test bin. Nobody tried this revision
+  in a running Windows window or with the system Recycle Bin.
 
 - Context windows keep overrides, endpoint reports and cleared bounds separately. Settings, chats and
   subagents look up catalogue and base values when needed. Tests cover both kinds of names through
@@ -566,8 +565,15 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
   folders, worktrees, former worktrees, handover notes, orphaned marks: path-based Recycle Bin and Trash, no git
   commands that can write, unmarked pre-delivery notes, forgotten import sources), so nothing is removed; each
   group's hint now says why it is list-only, and DESIGN.md records the blockers per kind. Checked: `cargo test
-  --workspace` (3,254 passed), CI on Windows and Linux, CodeQL. Not checked: the page on real data. Removal needs
-  handle-based recycling first; reopen only with that.
+  --workspace` (3,254 passed), CI on Windows and Linux, CodeQL. Not checked: the page on real data. Replaced on
+  2026-12-22 (next item).
+- **Housekeeping can act, and Clean up duplicates says why** (owner, 2026-12-22, `fix/housekeeping`): Housekeeping
+  has a filter, a selection and Remove… to the Recycle Bin for handover notes, empty former worktrees and, on Windows,
+  cargo build folders, after one question that names every path and with each item checked again right before the move. Clean up
+  duplicates compares what a fork really shares, lists pairs that are almost the same with what is missing, and a row that
+  cannot be ticked shows its reason on a click. Checked: the tests of both pages and their core modules, clippy, pictures of
+  both pages, and the real Windows Recycle Bin with small folders made for it. Not checked: the live window, a real Trash on
+  Linux or macOS.
 - **A refused ChatGPT handover is offered again after a restart** (merged 2026-12-14, PR #66): the submitted text is
   saved unopened before the shell call and settled only when the shell accepts the link; the active mark holds a
   flat `covers:` list of earlier revisions (only plain kept handovers of the same session). Checked: `cargo test

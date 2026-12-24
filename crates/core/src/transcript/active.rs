@@ -23,13 +23,14 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+#[derive(Clone, Debug)]
 struct Node {
     offset: u64,
     parent: Option<String>,
     start: TurnStart,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TurnStart {
     None,
     /// A typed prompt can replace (or be replaced by) a sibling.
@@ -38,7 +39,7 @@ enum TurnStart {
     Delivery,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Active {
     nodes: HashMap<String, Node>,
     dirty: bool,
@@ -285,6 +286,39 @@ impl Active {
     }
 }
 
+/// Whether a record delivers something that came in by itself, and whether the chat shows it.
+fn delivered(value: &serde_json::Value) -> (bool, bool) {
+    use super::{LineKind, incoming};
+    if value["type"] != "user" {
+        return (false, false);
+    }
+    let task = incoming::task_payload(LineKind::User, value);
+    let (incoming, notice) = incoming::delivery(LineKind::User, value, task);
+    (incoming, notice.is_some())
+}
+
+/// The active branch of a whole transcript fed in order, for the duplicate check.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Branch(Active);
+
+impl Branch {
+    pub(crate) fn record(&mut self, offset: u64, value: &serde_json::Value) {
+        if value["type"] == "last-prompt" {
+            if value["rewound"] == true {
+                self.0.rewind(offset, value["leafUuid"].as_str().unwrap_or_default());
+            }
+            return;
+        }
+        let (incoming, shown) = delivered(value);
+        self.0.value(offset, value, incoming, shown);
+    }
+
+    /// The records a rewind left behind.
+    pub(crate) fn left(self) -> BTreeSet<u64> {
+        self.0.compute()
+    }
+}
+
 /// Conversation records retained by the transcript reader, including tool
 /// results and turns that a later notice bypasses. Feed a whole file in order.
 #[derive(Default)]
@@ -300,7 +334,6 @@ impl ConversationHistory {
     /// Record a parsed line without building the display items. For a destructive
     /// copy check, unlike a paged view, missing or ambiguous links rule out proof.
     pub fn record(&mut self, offset: u64, value: &serde_json::Value) {
-        use super::{LineKind, incoming};
         // Keep the ordered proof separate from the message IDs used to
         // recognize partial forks. Enqueues and resume metadata can lack IDs.
         self.calls.add(value);
@@ -325,14 +358,9 @@ impl ConversationHistory {
             self.uncertain |= turn;
             return;
         };
-        let (incoming, notice) = if value["type"] == "user" {
-            let task = incoming::task_payload(LineKind::User, value);
-            incoming::delivery(LineKind::User, value, task)
-        } else {
-            (false, None)
-        };
+        let (incoming, shown) = delivered(value);
         self.uncertain |= self.active.nodes.contains_key(id);
-        self.active.value(offset, value, incoming, notice.is_some());
+        self.active.value(offset, value, incoming, shown);
         let Some(node) = self.active.nodes.get(id) else {
             self.uncertain = true;
             return;

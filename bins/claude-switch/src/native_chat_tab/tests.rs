@@ -4914,6 +4914,8 @@ fn undo_history_scroll_find_panel_and_cost_survive_model_change_and_reopen() {
             s.panels.context.total_cost_nanos > 0 && s.run == crate::opencode_chat::types::RunState::Idle
         }) && st.native_session(id).is_some_and(|s| !s.is_running())
     });
+    // The cost is told before the turn is over, and the model changes only after that.
+    wait(&mut st, "the turn is over", |st| !st.native_session(id).unwrap().is_running());
     let cost_before = st
         .tabs
         .get(id)

@@ -1515,3 +1515,25 @@ fn saved_responses_reasoning_stays_with_its_endpoint_on_resume() {
         assert!(!requests[2].json().to_string().contains(mark));
     }
 }
+
+/// Claude Switch's Housekeeping asks the locks in the program's own folder which agents run.
+#[test]
+fn a_job_with_a_session_folder_of_its_own_can_be_found_while_it_runs() {
+    use claude_switch_core::native_lock::{ELSEWHERE, lock_state};
+    let place = Place::new("elsewhere");
+    let model = FakeModel::start(vec![says("Report.")]);
+    let dir = place.home.join(if cfg!(target_os = "macos") { "Library/Application Support" } else { "" });
+    let dir = dir.join("claude-switch-headless").join(ELSEWHERE);
+    let mut job = place.start(&model, &[]);
+    job.until("the start", |e| e["subtype"] == "init");
+    let notes: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+    let note = notes.iter().find(|p| p.extension().is_some_and(|e| e == "jsonl")).expect("a note");
+    assert!(lock_state(note).unwrap().is_some(), "its lock is held");
+    let start: Value = serde_json::from_str(std::fs::read_to_string(note).unwrap().trim()).unwrap();
+    let said = std::path::PathBuf::from(start["cwd"].as_str().unwrap());
+    assert_eq!(std::fs::canonicalize(said).unwrap(), std::fs::canonicalize(&place.work).unwrap());
+    job.prompt("u1", "go");
+    job.close();
+    assert_eq!(job.end().code, Some(0));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "it goes with the job");
+}
