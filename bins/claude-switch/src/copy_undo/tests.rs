@@ -201,3 +201,24 @@ fn a_message_that_cannot_be_read_or_told_apart_counts_as_new() {
         assert_eq!(nothing_new(&old, &new), clean, "{line}");
     }
 }
+
+#[test]
+fn undo_keeps_edited_messages_queued_instructions_and_new_files() {
+    let scratch = crate::testing::Scratch::created("copy-undo-new-data");
+    let (old, new) = (scratch.join("old.jsonl"), scratch.join("new.jsonl"));
+    let first = turn("a", "first", None, &scratch);
+    let mut edited = turn("b", "first", None, &scratch);
+    std::fs::write(&old, format!("{first}\n")).unwrap();
+    edited["message"]["content"] = serde_json::json!("Changed.");
+    std::fs::write(&new, format!("{edited}\n")).unwrap();
+    assert!(!nothing_new(&old, &new));
+    let queued = serde_json::json!({"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt",
+        "origin":{"kind":"human"},"prompt":"Keep this."}});
+    std::fs::write(&new, format!("{first}\n{queued}\n")).unwrap();
+    assert!(!nothing_new(&old, &new));
+    std::fs::write(&new, format!("{first}\n")).unwrap();
+    let files = new.with_extension("").join("tool-results");
+    std::fs::create_dir_all(&files).unwrap();
+    std::fs::write(files.join("one.txt"), "Only here.").unwrap();
+    assert!(!nothing_new(&old, &new));
+}

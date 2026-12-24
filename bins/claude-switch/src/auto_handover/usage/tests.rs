@@ -177,3 +177,19 @@ fn a_limit_refusal_at_landing_opens_the_other_account_without_a_retry() {
     assert!(st.auto_lands_later(tab).is_none());
     assert!(st.tabs.get(tab).unwrap().handover_card.is_none());
 }
+
+#[test]
+fn a_limit_while_writing_ahead_is_remembered_without_interrupting_the_turn() {
+    use crate::auto_handover::landing::{Ahead, Failure};
+    let (mut st, tab, session) = window();
+    st.usage.set_reading("main", None);
+    st.tabs.get_mut(tab).unwrap().auto.landing.of(&session);
+    let job = mdshared_app::job::Job::start(|| {}, |_, _| Err(Failure { why: REFUSED.into(), ask: false })).unwrap();
+    while job.running() {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    st.compact.auto.ahead = Some(Ahead { tab, session, job, found: Default::default(), fell_back: Default::default() });
+    st.take_ahead(Instant::now());
+    assert!(st.tab_out_of_usage(tab));
+    assert!(st.dialog.is_none());
+}
