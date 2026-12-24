@@ -253,6 +253,7 @@ fn sample_panels(magic_unavailable: bool) -> PanelSnapshot {
             }),
             step_model: Some(ModelRef { provider: "anthropic".into(), id: "claude-sonnet-4".into(), variant: None }),
             compacted_waiting: false,
+            tokens_estimated: false,
             total_cost_nanos: 142_000_000,
             root_cost_nanos: 112_000_000,
             side_tokens: 0,

@@ -341,7 +341,7 @@ asks for permission. Search and read return only model-visible text with the end
 The agent need not wait for a long command, a long call of an MCP server or a worker's job. It goes
 on, or ends its turn, and is told when the work ends.
 
-- **Subagents** wait by default. Task returns a subagent ID. Pass it as `resume` in the same open session for another turn with the original model, tools and history. With `run_in_background` the answer comes as a notification, also when a slow call of the same step delays its saving. Permission questions still come to you. Stop ends these children too. The session file records which Task call started or resumed which subagent (`native-child` records, by the message's mark and the call ID), so a reopened chat lists its subagents and opens them to read. They cannot be resumed there. One without a recorded end was cut off and counts as stopped, and an end in a word this version does not know counts as stopped too. A record that could not be saved is written with the next message, and the tab says so. Undo takes the subagents of the undone turns away and Redo brings them back, to read.
+- **Subagents** wait by default. Task returns a subagent ID. Pass it as `resume` in the same open session for another turn with the original model, effort, tools and history. The Agents card shows the effort specified by Task, the agent file, the parent chat or the selected model. Older cards without that information show default. With `run_in_background` the answer comes as a notification, also when a slow call of the same step delays its saving. Permission questions still come to you. Stop ends these children too. The session file records which Task call started or resumed which subagent (`native-child` records, by the message's mark and the call ID), so a reopened chat lists its subagents and opens them to read. They cannot be resumed there. One without a recorded end was cut off and counts as stopped, and an end in a word this version does not know counts as stopped too. A record that could not be saved is written with the next message, and the tab says so. Undo takes the subagents of the undone turns away and Redo brings them back, to read.
 - **Commands:** started in the background, or moved there when they reach their time limit (2
   minutes unless the call says otherwise, 10 at most). A moved command is ended after 4 hours; one
   started in the background may be a server and has no limit.
@@ -745,6 +745,20 @@ the background. The session's `.parts` file holds those summaries and intermedia
 A growing final part waits for compaction. Short conversations make no background requests.
 Changes to evidence or instructions invalidate the affected parts. Switch checks the writer and
 consent before sending each part. The tab's own model writes its checkpoint when compaction starts.
+
+When you reopen a native chat, **Context** shows the size after the last counted answer in the
+conversation you kept. A gateway can add up several calls, so Switch saves the size measured
+for one call with the answer. An **≈** marks an estimate from the conversation, instructions
+and built-in tools when the file has no reliable measurement. A dash means unknown. After a
+summary the panel says **compacted** until the next measurement.
+
+Opening a chat spends no tokens on a summary. The restored count is for display and the idle
+warning. Automatic summaries, including background preparation, wait for a new answer.
+If the endpoint caches conversations and the chat is large and idle, the same **Offer a handover
+after a long idle** and **Idle handover from** settings as in Claude tabs apply. The endpoint's
+**Wait for a cold cache** sets the delay. **Compact here** runs `/compact` in the same chat.
+**Continue here** leaves the conversation intact and lets you send your draft. A new request
+can bring the warning back after another idle period. Slash commands stay available.
 
 At the handover point a summary lands at once. On a tab whose history stays cached between turns
 (Claude and Codex through the claude-workers gateway, ChatGPT signed in, or providers using

@@ -895,7 +895,7 @@ impl Tools {
         all
     }
 
-    fn base_definitions(&self) -> Vec<Tool> {
+    pub(crate) fn base_definitions(&self) -> Vec<Tool> {
         let search = self.search.lock().unwrap().clone();
         self.base_definitions_with(search.as_ref())
     }

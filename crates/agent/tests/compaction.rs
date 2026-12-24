@@ -2594,3 +2594,34 @@ fn running_child_takes_a_new_window_but_keeps_it_when_missing() {
     release.send(()).unwrap();
     idle(&s, &rx);
 }
+
+#[test]
+fn reopened_history_waits_for_the_first_answer_before_background_parts() {
+    let dir = Dir::new("first-answer");
+    let (release, gate) = mpsc::channel();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[&"a".repeat(140_000)], &[], Tokens { input: 40_000, ..Default::default() }),
+        fake::Reply::Gate(gate, Box::new(step(2, 90_000))),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let writes = Arc::new(AtomicUsize::new(0));
+    {
+        let (s, wake) = long(&model, &dir, counted(writes.clone()));
+        s.send("Save this.");
+        assert!(matches!(idle(&s, &wake).last(), Some(Event::Idle(End::Done))));
+    }
+    let (s, wake) = long(&model, &dir, counted(writes.clone()).in_background());
+    s.send("Continue.");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while model.model_requests().len() < 2 {
+        assert!(Instant::now() < deadline);
+        let _ = wake.recv_timeout(Duration::from_millis(20));
+    }
+    s.part_ended_for_test();
+    let before = writes.load(Ordering::Relaxed);
+    release.send(()).unwrap();
+    assert!(matches!(idle(&s, &wake).last(), Some(Event::Idle(End::Done))));
+    s.part_ended_for_test();
+    assert_eq!(before, 0, "the restored history alone started a writer");
+    assert_eq!(writes.load(Ordering::Relaxed), 1, "the next step may prepare a part");
+}

@@ -3400,6 +3400,7 @@ fn side_panel_toggles_opens_diff_and_magic_popup_and_respects_lost_press() {
                 variant: Some("high".into()),
             }),
             compacted_waiting: false,
+            tokens_estimated: false,
             total_cost_nanos: 120_000_000,
             root_cost_nanos: 120_000_000,
             side_tokens: 0,

@@ -243,6 +243,10 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
 
 ## Completed follow-ups
 
+- Restored native context, the shared Claude idle warning and native subagent effort cards.
+  Checked with scripted requests, real journals and offscreen frames at two widths. No live
+  provider, real cache expiry or running Windows window check.
+
 - **Claude Code 2.1.332 to 2.1.353** (#223). Chat recognizes the auto mode retry prompt and Code Mode calls, checks
   `claude agents` before reporting a possible wait and opens `/changelog` and `/workflows` in the terminal. Further accounts
   share `rules` and can sync notification previews. The recorded second form page (`ask340_form_page2.ansi`) now accepts

@@ -4491,3 +4491,318 @@ fn replacing_a_goal_while_a_message_saves_keeps_the_whole_queue_in_order() {
     });
     assert!(order[0] < order[1] && order[1] < order[2], "{fourth}");
 }
+
+fn saved_pane(model: &FakeModel, dir: &std::path::Path) -> Pane {
+    let (tx, woke) = mpsc::channel();
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("k"), "sonnet");
+    config.cwd = dir.into();
+    config.claude_home = None;
+    config.system_prompt = "Test.".into();
+    config.subagent_efforts.insert("sonnet".into(), vec!["max".into(), "low".into()]);
+    let session = Session::open_file("saved", config, &dir.join("saved.jsonl"), wake.clone()).unwrap();
+    if session.title().is_none() {
+        session.history_file().unwrap().set_title("Saved").unwrap();
+    }
+    let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    let port = NativePort::new(session, model_ref, Some(200_000), Default::default(), wake);
+    let mut pane =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    pane.drain();
+    pane
+}
+
+#[test]
+fn task_effort_matches_requests_on_the_card_resume_and_reopen() {
+    let dir = crate::testing::Scratch::created("native-card-effort");
+    let model = FakeModel::start(vec![]);
+    let mut pane = saved_pane(&model, &dir);
+    let mut input = json!({"description":"Check","prompt":"Check it","effort":"max"});
+    let check = |p: &Pane| assert_eq!(p.status.panels.children[0].model.as_ref().unwrap().effort(), "max");
+    for (n, call) in ["one", "two"].into_iter().enumerate() {
+        model.push(fake::anthropic_turn(&[], &[Call(call, "Task", input.clone())], Tokens::default()));
+        model.push(answer("Checked."));
+        model.push(answer(call));
+        pane.send(n as u64 + 1, call, "Check");
+        pane.until(call, |p| {
+            p.status.run == RunState::Idle
+                && p.items.values().any(|i| matches!(&i.kind, ItemKind::Assistant {markdown, ..} if markdown == call))
+        });
+        assert_eq!(model.model_requests()[3 * n + 1].json()["output_config"]["effort"], "max");
+        check(&pane);
+        input["resume"] = json!(pane.status.panels.children[0].id);
+        input["effort"] = json!("low");
+    }
+    drop(pane);
+    check(&saved_pane(&model, &dir));
+}
+
+fn counted_answer(input: u64) -> Reply {
+    fake::anthropic_turn(&["Finished."], &[], Tokens { input, output: 5, ..Tokens::default() })
+}
+
+fn saved_turn(pane: &mut Pane, n: u64) -> String {
+    let text = format!("Question {n}");
+    pane.send(n, &format!("msg-{n}"), &text);
+    pane.until("answered and saved", |p| {
+        p.status.run == RunState::Idle
+            && p.status.outgoing.is_empty()
+            && p.items.values().any(|i| matches!(&i.kind, ItemKind::Prompt { text: t, .. } if *t == text))
+    });
+    pane.items
+        .values()
+        .find_map(|i| match &i.kind {
+            ItemKind::Prompt { text: t, uuid, .. } if *t == text => uuid.clone(),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn restored_context_uses_the_last_measurement_even_for_a_gateway_sum() {
+    let dir = crate::testing::Scratch::created("native-meter");
+    let model = FakeModel::start(vec![
+        counted_answer(90_000),
+        fake::anthropic_turn(&[], &[Call("look", "Glob", json!({"pattern":"*"}))], Tokens::default()),
+        counted_answer(190_005),
+    ]);
+    saved_turn(&mut saved_pane(&model, &dir), 1);
+    let mut pane = saved_pane(&model, &dir);
+    assert_eq!(pane.status.panels.context.tokens, Some(90_005));
+    saved_turn(&mut pane, 2);
+    assert_eq!(pane.status.panels.context.tokens, Some(95_005));
+    drop(pane);
+    let pane = saved_pane(&model, &dir);
+    assert_eq!(pane.status.panels.context.tokens, Some(95_005));
+    assert_eq!(pane.port.inner.lock().unwrap().meter.tokens.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(model.model_requests().len(), 3);
+}
+
+#[test]
+fn restored_context_stops_at_a_summary() {
+    let dir = crate::testing::Scratch::created("native-meter-summary");
+    let model = FakeModel::start(vec![counted_answer(140_000), counted_answer(12_000)]);
+    let mut pane = saved_pane(&model, &dir);
+    saved_turn(&mut pane, 1);
+    {
+        let inner = pane.port.inner.lock().unwrap();
+        inner.session.compact("Keep this.", inner.session.version()).unwrap();
+    }
+    drop(pane);
+    let mut pane = saved_pane(&model, &dir);
+    assert!(pane.status.panels.context.compacted_waiting);
+    assert_eq!(pane.status.panels.context.tokens, None);
+    saved_turn(&mut pane, 2);
+    drop(pane);
+    let pane = saved_pane(&model, &dir);
+    assert!(!pane.status.panels.context.compacted_waiting);
+    assert_eq!(pane.status.panels.context.tokens, Some(12_005));
+}
+
+#[test]
+fn restored_context_follows_fork_and_both_undo_boundaries() {
+    let dir = crate::testing::Scratch::created("native-meter-undo");
+    let model = FakeModel::start(vec![counted_answer(81_000), counted_answer(130_000), counted_answer(0)]);
+    let mut pane = saved_pane(&model, &dir);
+    saved_turn(&mut pane, 1);
+    let second = saved_turn(&mut pane, 2);
+    let fork = dir.join("fork");
+    claude_switch_agent::history::History::fork_before(
+        &dir.join("saved.jsonl"),
+        &fork.join("saved.jsonl"),
+        "saved",
+        &second,
+    )
+    .unwrap();
+    assert_eq!(saved_pane(&model, &fork).status.panels.context.tokens, Some(81_005));
+    pane.port.inner.lock().unwrap().session.stage_undo(&second, false).unwrap();
+    drop(pane);
+    let mut pane = saved_pane(&model, &dir);
+    assert_eq!(pane.status.panels.context.tokens, Some(81_005));
+    let expected = pane.status.revert.clone().unwrap();
+    assert!(pane.port.send(Command::SendCommitRevert {
+        operation: 3,
+        id: "msg-3".into(),
+        text: "Again".into(),
+        expected
+    }));
+    pane.until("committed", |p| {
+        p.status.revert.is_none() && p.status.run == RunState::Idle && p.status.outgoing.is_empty()
+    });
+    drop(pane);
+    assert_eq!(saved_pane(&model, &dir).status.panels.context.tokens, Some(5));
+}
+
+#[test]
+fn restored_context_estimates_missing_counts_and_old_unsplit_usage() {
+    for input in [0, 180_000] {
+        let dir = crate::testing::Scratch::created("native-meter-old");
+        let model =
+            FakeModel::start(vec![fake::anthropic_turn(&["Finished."], &[], Tokens { input, ..Tokens::default() })]);
+        saved_turn(&mut saved_pane(&model, &dir), 1);
+        let file = dir.join("saved.jsonl");
+        let mut old = String::new();
+        for line in std::fs::read_to_string(&file).unwrap().lines() {
+            let mut record: serde_json::Value = serde_json::from_str(line).unwrap();
+            if let Some(notes) =
+                record.pointer_mut("/native/metadata/operations/native").and_then(|v| v.as_object_mut())
+            {
+                notes.remove("context");
+            }
+            record.as_object_mut().unwrap().remove("request_ms");
+            old.push_str(&format!("{record}\n"));
+        }
+        std::fs::write(&file, old).unwrap();
+        let pane = saved_pane(&model, &dir);
+        assert!(pane.status.panels.context.tokens_estimated);
+        assert!(
+            matches!(pane.status.panels.context.tokens, Some(500..50_000)),
+            "include tool definitions, never the raw sum"
+        );
+    }
+}
+
+#[test]
+fn saved_requests_mark_dispatch_even_when_no_tokens_are_reported() {
+    let dir = crate::testing::Scratch::created("native-clock");
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Done."], &[], Tokens::default())]);
+    let start = claude_switch_core::usage::now_ms();
+    saved_turn(&mut saved_pane(&model, &dir), 1);
+    let file = std::fs::read_to_string(dir.join("saved.jsonl")).unwrap();
+    let dispatch = file
+        .lines()
+        .filter_map(|l| {
+            let record: serde_json::Value = serde_json::from_str(l).unwrap();
+            record["request_ms"].as_u64()
+        })
+        .next_back();
+    assert!(dispatch.is_some_and(|d| (start..=claude_switch_core::usage::now_ms()).contains(&d)));
+}
+
+#[test]
+fn task_effort_in_a_model_name_also_reaches_the_card() {
+    let dir = crate::testing::Scratch::created("native-named-effort");
+    let task = Call("child", "Task", json!({"description":"Check","prompt":"Check it","model":"o3-low"}));
+    let model = FakeModel::start(vec![
+        fake::openai_turn(&[], &[task], None),
+        fake::openai_turn(&["Checked."], &[], None),
+        fake::openai_turn(&["Done."], &[], None),
+    ]);
+    let mut config = Config::new(Format::OpenAi, format!("{}/v1", model.url), Secret::new("k"), "gpt-5");
+    config.cwd = dir.to_path_buf();
+    config.claude_home = None;
+    config.system_prompt = "Test.".into();
+    config.subagent_models.push("o3-low".into());
+    let session = Session::open_file("saved", config, &dir.join("saved.jsonl"), Arc::new(|| {})).unwrap();
+    session.history_file().unwrap().set_title("Saved").unwrap();
+    session.send("Ask a child");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while session.is_running() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(model.model_requests()[1].json()["reasoning_effort"], "low");
+    assert_eq!(session.children()[0].effort.map(|e| e.wire()), Some("low"));
+    drop(session);
+    let reopened = saved_pane(&model, &dir);
+    assert_eq!(reopened.status.panels.children[0].model.as_ref().unwrap().effort(), "low");
+}
+
+#[test]
+fn restored_context_never_skips_a_newer_legacy_count() {
+    let dir = crate::testing::Scratch::created("native-meter-mixed");
+    let model = FakeModel::start(vec![counted_answer(81_000), counted_answer(190_000)]);
+    let mut pane = saved_pane(&model, &dir);
+    saved_turn(&mut pane, 1);
+    saved_turn(&mut pane, 2);
+    drop(pane);
+    as_an_older_build_saves(&dir.join("saved.jsonl"), 190_000);
+    let pane = saved_pane(&model, &dir);
+    assert!(pane.status.panels.context.tokens_estimated, "{:?}", pane.status.panels.context.tokens);
+}
+
+/// Takes the measured size off the answer that was counted with `input` tokens.
+fn as_an_older_build_saves(file: &std::path::Path, input: u64) {
+    let mut old = String::new();
+    for line in std::fs::read_to_string(file).unwrap().lines() {
+        let mut record: serde_json::Value = serde_json::from_str(line).unwrap();
+        if record["message"]["usage"]["input_tokens"] == input {
+            record
+                .pointer_mut("/native/metadata/operations/native")
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove("context");
+        }
+        old.push_str(&format!("{record}\n"));
+    }
+    std::fs::write(file, old).unwrap();
+}
+
+#[test]
+fn a_restored_estimate_leaves_out_what_a_summary_replaced() {
+    let dir = crate::testing::Scratch::created("native-meter-old-summary");
+    // About 300K tokens, which no request carries after the summary.
+    let long = "a".repeat(900_000);
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[&long], &[], Tokens { input: 140_000, output: 5, ..Tokens::default() }),
+        counted_answer(12_000),
+    ]);
+    let mut pane = saved_pane(&model, &dir);
+    saved_turn(&mut pane, 1);
+    {
+        let inner = pane.port.inner.lock().unwrap();
+        inner.session.compact("Keep this.", inner.session.version()).unwrap();
+    }
+    saved_turn(&mut pane, 2);
+    drop(pane);
+    as_an_older_build_saves(&dir.join("saved.jsonl"), 12_000);
+    let pane = saved_pane(&model, &dir);
+    let context = &pane.status.panels.context;
+    assert!(context.tokens_estimated);
+    assert!(matches!(context.tokens, Some(500..60_000)), "{:?}", context.tokens);
+    assert_eq!(model.model_requests().len(), 2, "opening asks no model");
+}
+
+#[test]
+fn redo_of_an_undo_from_before_a_restart_shows_the_whole_size() {
+    let dir = crate::testing::Scratch::created("native-meter-redo");
+    let model = FakeModel::start(vec![counted_answer(81_000), counted_answer(130_000)]);
+    let mut pane = saved_pane(&model, &dir);
+    saved_turn(&mut pane, 1);
+    let second = saved_turn(&mut pane, 2);
+    pane.port.inner.lock().unwrap().session.stage_undo(&second, false).unwrap();
+    drop(pane);
+    let mut pane = saved_pane(&model, &dir);
+    assert_eq!(pane.status.panels.context.tokens, Some(81_005));
+    let expected = pane.status.revert.clone().unwrap();
+    assert!(pane.port.send(Command::RevertClear { expected, restore_files: false }));
+    pane.until("redone", |p| p.status.revert_busy.is_none() && p.status.revert.is_none());
+    let context = &pane.status.panels.context;
+    assert_eq!((context.tokens, context.percent), (Some(130_005), Some(65)));
+    assert_eq!(model.model_requests().len(), 2);
+}
+
+#[test]
+fn a_takeover_reads_the_size_again() {
+    let dir = crate::testing::Scratch::created("native-meter-takeover");
+    let model = FakeModel::start(vec![counted_answer(81_000), counted_answer(130_000)]);
+    let mut owner = saved_pane(&model, &dir);
+    saved_turn(&mut owner, 1);
+    let mut reader = saved_pane(&model, &dir);
+    let session = reader.port.inner.lock().unwrap().session.clone();
+    assert!(session.is_read_only());
+    assert_eq!(reader.status.panels.context.tokens, Some(81_005));
+    saved_turn(&mut owner, 2);
+    drop(owner);
+    // The first action finds the other window's turn, and is refused for the user to review it.
+    assert!(session.prepare_action().is_err());
+    assert!(!session.is_read_only());
+    reader.drain();
+    assert_ne!(reader.status.panels.context.tokens, Some(81_005), "the old size stayed");
+    reader.until("the size read again", |p| p.status.panels.context.tokens == Some(130_005));
+    assert_eq!(reader.status.panels.context.percent, Some(65));
+    assert_eq!(model.model_requests().len(), 2);
+}

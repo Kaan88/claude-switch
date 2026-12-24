@@ -136,6 +136,7 @@ impl AppState {
             self.handover_held(cx.now()),
             self.typing.due(),
             self.cc_update_deadline(cx.now()),
+            self.idle_offer_deadline(cx.now()),
             self.native_cold_deadline(),
             self.native_open_deadline(),
             self.remote.deadline(),

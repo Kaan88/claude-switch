@@ -5984,3 +5984,5 @@ pub(super) fn cold_mode(case: &str, open: impl FnOnce(&mut AppState, &std::path:
     assert_eq!(tab.folder.as_ref(), Some(&folder));
     assert_eq!(tab.native.as_ref().unwrap().mode, NativeMode::Edits);
 }
+
+mod idle;

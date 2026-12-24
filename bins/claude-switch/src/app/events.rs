@@ -400,6 +400,9 @@ impl AppState {
                     cx.request_redraw_all();
                 }
                 time("release_held", || self.release_held_handovers(cx));
+                if self.rect_of(Target::IdleHandoverAccept).is_some() != self.shown_idle_offer(now).is_some() {
+                    cx.request_redraw_all();
+                }
                 if self.native_cold_deadline().is_some_and(|at| at <= now) {
                     time("native_points", || self.check_native_points(now));
                 }

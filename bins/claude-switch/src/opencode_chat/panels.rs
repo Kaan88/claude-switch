@@ -70,6 +70,8 @@ pub struct ContextUsage {
     pub step_model: Option<ModelRef>,
     /// True after a completed compaction before the next measured assistant step arrives.
     pub compacted_waiting: bool,
+    /// A restored estimate, independent of whether the cost is estimated.
+    pub tokens_estimated: bool,
     /// Cumulative USD cost of root session + known descendants, in nano-dollars (1e-9 USD).
     pub total_cost_nanos: u64,
     pub root_cost_nanos: u64,

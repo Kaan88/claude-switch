@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Reopened native chats show their context size, marking estimates with ≈. Large native chats warn before you send into a cold cache. Choose **Compact here** or **Continue here**. Opening a chat alone never starts a summary.
+
+- Native subagent cards show the effort chosen for the task, including after a resume or restart.
+
 - New Claude Code versions can be approved sooner: when a version fails the daily check only because the check's own tests are out of date, the tests are now corrected, checked against the real Claude Code, reviewed and merged automatically, without a new release of Switch. A version that needs a fix in Switch still waits for one.
 - A native tab no longer stops after 40 steps when a finished background job set it to work, which could end a goal in the middle of the night. Only the limit of 1,000 model calls since your last message is left.
 - A successful command after a failed Git worktree creation no longer makes the summary say the worktree was created.
