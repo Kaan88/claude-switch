@@ -75,7 +75,10 @@ impl CardKind {
             .files
             .iter()
             .take(FILES_SHOWN)
-            .map(|file| collapse_single_line(&file.file, 36))
+            .map(|file| {
+                let name = collapse_single_line(&file.file, 36);
+                if file.status == "kept" { format!("{name} (kept)") } else { name }
+            })
             .collect::<Vec<_>>()
             .join(", ");
         let more = expected.files.len().saturating_sub(FILES_SHOWN);
@@ -247,13 +250,12 @@ impl RevertCard {
                 }
             }
             CardKind::CommitSend { expected, .. } => {
-                let body = commit_send_body(expected.hidden_messages, expected.files.len());
+                let body = commit_send_body(expected);
                 h += p.paragraph_height(Face::Ui, 12.5, inner_w, &body).ceil() + 4.0;
                 h += p.paragraph_height(Face::Semibold, 12.0, inner_w, BODY_COMMIT_WARNING).ceil() + 4.0;
             }
             CardKind::Redo { expected } => {
-                h +=
-                    p.paragraph_height(Face::Semibold, 12.0, inner_w, &redo_warning(expected.files.len())).ceil() + 4.0;
+                h += p.paragraph_height(Face::Semibold, 12.0, inner_w, &redo_warning(expected)).ceil() + 4.0;
             }
         }
         if let Some(files) = state.kind.file_summary() {
@@ -340,7 +342,7 @@ impl RevertCard {
                 }
             }
             CardKind::CommitSend { expected, .. } => {
-                let body = commit_send_body(expected.hidden_messages, expected.files.len());
+                let body = commit_send_body(expected);
                 let body_h = p.paragraph_height(Face::Ui, 12.5, w, &body).ceil();
                 p.paragraph(Face::Ui, 12.5, x, y, w, &body, pal.muted);
                 y += body_h + 4.0;
@@ -350,7 +352,7 @@ impl RevertCard {
                 y += warn_h + 4.0;
             }
             CardKind::Redo { expected } => {
-                let warning = redo_warning(expected.files.len());
+                let warning = redo_warning(expected);
                 let h = p.paragraph_height(Face::Semibold, 12.0, w, &warning).ceil();
                 p.paragraph(Face::Semibold, 12.0, x, y, w, &warning, pal.warn);
                 y += h + 4.0;
@@ -631,15 +633,24 @@ const BODY_COMMIT_WARNING: &str =
 const COOLING_HINT: &str = "Just appeared — wait a moment.";
 const CHOOSE_FIRST_HINT: &str = "Use ↑↓ or Tab to choose an option, or press Esc to cancel.";
 
-fn redo_warning(files: usize) -> String {
-    if files == 1 {
+fn redo_warning(expected: &RevertInfo) -> String {
+    let files = expected.restored_files();
+    let mut warning = if files == 0 {
+        "Redo restores the messages only.".into()
+    } else if files == 1 {
         "Redo rewrites one workspace file to its post-turn contents.".to_owned()
     } else {
         format!("Redo rewrites {files} workspace files to their post-turn contents.")
+    };
+    if let Some(kept) = expected.kept_note() {
+        warning.push_str(&format!(" {kept}."));
     }
+    warning
 }
 
-fn commit_send_body(hidden_messages: usize, restored_files: usize) -> String {
+fn commit_send_body(expected: &RevertInfo) -> String {
+    let hidden_messages = expected.hidden_messages;
+    let restored_files = expected.restored_files();
     let mut parts = Vec::new();
     if hidden_messages == 1 {
         parts.push("1 hidden message".to_owned());
@@ -651,6 +662,7 @@ fn commit_send_body(hidden_messages: usize, restored_files: usize) -> String {
     } else if restored_files > 1 {
         parts.push(format!("{restored_files} restored files"));
     }
+    parts.extend(expected.kept_note());
     if parts.is_empty() {
         "An undo is currently staged. Sending this message will keep the undo and drop the hidden turns.".to_owned()
     } else {

@@ -754,7 +754,16 @@ fn start_call(
             }
         }
     };
-    (Box::pin(answer), cancel)
+    // Dropping the foreground receiver must not drop the only future polling
+    // the client's cancellation notification. The existing deadline still applies.
+    let delivered = async move {
+        match crate::runtime::get().spawn(answer).await {
+            Ok(result) => result,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(_) => CallToolResult::error(vec![ContentBlock::text("The MCP call was stopped.")]),
+        }
+    };
+    (Box::pin(delivered), cancel)
 }
 
 /// An embedded picture of an answer (`Resource`) is an `Image` block from here on: the two carry

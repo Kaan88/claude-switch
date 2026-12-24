@@ -104,7 +104,7 @@ pub async fn run(
     input: &serde_json::Map<String, Value>,
     env_remove: &[String],
 ) -> Output {
-    run_in_step(cx, request_id, input, env_remove, None, None).await
+    run_in_step(cx, request_id, input, env_remove, None, None, &mut None).await
 }
 
 pub(crate) async fn run_in_step(
@@ -114,6 +114,7 @@ pub(crate) async fn run_in_step(
     env_remove: &[String],
     step: Option<&crate::store::Loaded>,
     cancel: Option<&tokio_util::sync::CancellationToken>,
+    exit_code: &mut Option<i32>,
 ) -> Output {
     let command = string(input, "command").ok_or("command is required.")?.to_string();
     let spawn_epoch = cx.shells.stop_epoch();
@@ -235,6 +236,9 @@ pub(crate) async fn run_in_step(
         Some(Ending::Exit(0)) => Ok(if text.trim().is_empty() { "(no output)".into() } else { text }),
         Some(Ending::Exit(code)) => {
             let note = shell.sandbox_refusal_note();
+            if note.is_none() {
+                *exit_code = Some(code);
+            }
             match (text.trim().is_empty(), note) {
                 (true, Some(note)) => Err(format!("Exit code {code}.\n\n{note}")),
                 (true, None) => Err(format!("Exit code {code}. {NO_INPUT}")),

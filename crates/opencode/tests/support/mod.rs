@@ -21,7 +21,8 @@ pub fn fake_program() -> PathBuf {
             let base = base.as_path();
             let day = std::time::Duration::from_secs(24 * 3600);
             for entry in std::fs::read_dir(base).into_iter().flatten().filter_map(Result::ok) {
-                let old = entry.metadata().and_then(|m| m.modified()).is_ok_and(|at| at.elapsed().is_ok_and(|age| age > day));
+                let old =
+                    entry.metadata().and_then(|m| m.modified()).is_ok_and(|at| at.elapsed().is_ok_and(|age| age > day));
                 if old && entry.file_name().to_string_lossy().starts_with("opencode-cli-fake-") {
                     let _ = std::fs::remove_dir_all(entry.path());
                 }

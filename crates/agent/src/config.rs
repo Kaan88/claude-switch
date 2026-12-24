@@ -193,9 +193,9 @@ pub struct Config {
     pub read_files: Option<Vec<PathBuf>>,
     /// What runs without asking; the window adds to them while the session runs.
     pub rules: crate::rules::SharedRules,
-    /// Other models of the same endpoint the Task tool may run a subagent on (E10).
+    /// Models available to Task on this endpoint, including the current model (E10).
     pub subagent_models: Vec<String>,
-    /// Known windows for those other models.
+    /// Known windows for other models. The current model uses the session's live window.
     pub subagent_windows: std::collections::HashMap<String, u64>,
     /// The effort levels each model of the endpoint takes, this one's too: what the Task tool may
     /// set. A model that names none is left out.

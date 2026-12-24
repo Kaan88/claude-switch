@@ -157,8 +157,7 @@ mod tests {
             base_url: "https://api.groq.com/openai/v1/chat/completions".into(),
             models: vec![NativeModel {
                 id: "m".into(),
-                context_window: Some(8_000),
-                manual_window: true,
+                window: crate::config::ModelWindow { typed: Some(8_000), ..Default::default() },
                 efforts: vec!["low".into()],
                 default_effort: None,
             }],

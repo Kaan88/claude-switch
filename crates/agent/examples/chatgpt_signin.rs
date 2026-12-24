@@ -215,7 +215,7 @@ fn choose_model(config: &mut Config, wanted: Option<&str>, report: &mut Report<'
         (None, None) => FALLBACK_MODEL.to_owned(),
     };
     config.context_window = listed.iter().find(|m| m.id == config.model).and_then(|m| m.window);
-    config.subagent_models = listed.into_iter().map(|m| m.id).filter(|m| *m != config.model).collect();
+    config.subagent_models = listed.into_iter().map(|m| m.id).collect();
 }
 
 /// Steps c and d: two turns in one session.

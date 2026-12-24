@@ -1,4 +1,4 @@
-//! Embed the Explorer icon and the version read by Hub in the Windows MSVC executable.
+//! Embed the Explorer icon and the version resource in the Windows MSVC executable.
 
 use std::{env, fs, path::PathBuf, process::Command};
 

@@ -825,13 +825,15 @@ impl Tools {
     ) -> Tools {
         let models = &config.subagent_models;
         let efforts = crate::subagents::efforts(config);
-        let Value::Object(schema) = crate::subagents::schema(models, &efforts, self.cx.wake) else { unreachable!() };
+        let Value::Object(schema) = crate::subagents::schema(&config.model, models, &efforts, self.cx.wake) else {
+            unreachable!()
+        };
         let at = self.definitions.iter().position(|t| t.name == bash::NAME).map_or(self.definitions.len(), |i| i + 1);
         self.definitions.insert(
             at,
             Tool::new(
                 crate::subagents::NAME,
-                crate::subagents::description(models, agents, self.cx.wake),
+                crate::subagents::description(&config.model, models, agents, self.cx.wake),
                 Arc::new(schema),
             ),
         );
@@ -1198,21 +1200,27 @@ impl Tools {
             if let Err(why) = crate::runtime::on_disk(move || drop(cwd.canonicalize())).await {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(why)]));
             }
-            return Ok(
-                match bash::run_in_step(
-                    &self.cx,
-                    request_id,
-                    &input,
-                    env_remove,
-                    Some(session),
-                    Some(emit.cancel_token()),
-                )
-                .await
-                {
-                    Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
-                    Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
-                },
-            );
+            let mut exit_code = None;
+            let mut result = match bash::run_in_step(
+                &self.cx,
+                request_id,
+                &input,
+                env_remove,
+                Some(session),
+                Some(emit.cancel_token()),
+                &mut exit_code,
+            )
+            .await
+            {
+                Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+                Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
+            };
+            // Native history preserves result metadata. Providers still receive the original
+            // error flag and text, including any text the command printed itself.
+            if let Some(code) = exit_code {
+                result.meta.get_or_insert_default().0.insert(crate::shown::EXIT_CODE.into(), code.into());
+            }
+            return Ok(result);
         }
         if call.name.starts_with(crate::mcp::PREFIX)
             && let Some(mcp) = &self.mcp

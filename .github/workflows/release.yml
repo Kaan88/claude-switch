@@ -112,27 +112,19 @@ jobs:
           "ISCC=$iscc" >> $env:GITHUB_ENV
       - name: Build, generate notices and package
         run: .\tools\package.ps1 -AppVersion $env:GITHUB_REF_NAME.Substring(1) -Iscc $env:ISCC
-      - name: Write release notes and update manifests
+      - name: Write release notes and the update manifest
         shell: pwsh
         run: |
           $v = $env:GITHUB_REF_NAME.Substring(1)
-          $line = .\tools\release-notes.ps1 -Version $v -Out dist/notes.md
+          .\tools\release-notes.ps1 -Version $v -Out dist/notes.md
           Get-Content -LiteralPath dist/notes.md
 
-          $setup = 'claude-switch-setup.exe'
-          $manifest = Join-Path $PWD 'dist/hub.txt'
-          .\tools\write-hub-txt.ps1 -App claude-switch -Repo claude-switch -Version $v `
-            -Notes $line -NotesFile notes.md -Kind setup -Exe claude-switch.exe `
-            -Uninstall '{4F2C369B-84AF-4A46-AE8B-D22103025F78}_is1' `
-            -Files @{ Name = $setup; Role = 'setup'; Path = "dist/$setup"; Silent = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'; Scope = 'user' } `
-            -Out $manifest
-          Get-Content -LiteralPath $manifest
           .\tools\test-write-switch-update.ps1
           .\tools\write-switch-update.ps1 -Version $v -Exe dist/claude-switch.exe -Out dist/claude-switch-update.txt
       - name: Smoke-test the staged installer
         timeout-minutes: 5
         run: .\tools\test-release-installer.ps1 -AppVersion $env:GITHUB_REF_NAME.Substring(1)
-      # Published, but not yet the newest release: Switch, Hub and the mirror read the files at
+      # Published, but not yet the newest release: Switch and the mirror read the files at
       # releases/latest/download/, which stays on the release before until every asset is
       # uploaded and the job `carry` has put claude-code-ok.txt beside them; `carry` then makes
       # this release the newest. Until then nothing can read a manifest whose exe is not there
@@ -160,7 +152,7 @@ jobs:
             throw "Could not tell whether $env:GITHUB_REF_NAME is published already: $said"
           }
           $global:LASTEXITCODE = 0
-      - name: Publish installer, executable, notices and update manifests
+      - name: Publish installer, executable, notices and the update manifest
         uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           make_latest: ${{ steps.new.outputs.make-latest }}
@@ -170,9 +162,7 @@ jobs:
             dist/claude-switch-setup.exe
             dist/claude-switch.exe
             dist/THIRD-PARTY-NOTICES
-            dist/hub.txt
             dist/claude-switch-update.txt
-            dist/notes.md
 
   # The Linux AppImage and the macOS bundle (zip for the self-update, disk image for a person) go
   # onto the release the job `release` published, still not the newest; the job `manifest` then
@@ -295,7 +285,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Claude Switch reads claude-code-ok.txt beside hub.txt, from the newest release
+      # Claude Switch reads claude-code-ok.txt beside claude-switch-update.txt, from the newest release
       # (cli-compat.yml, job `publish`): the versions the check has passed so far go on with this
       # release, joined from the releases before it, with the withdrawals of
       # tools/claude-code-withdrawn.txt (main) applied. A list a release has that cannot

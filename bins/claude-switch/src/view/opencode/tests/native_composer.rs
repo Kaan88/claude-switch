@@ -284,8 +284,7 @@ fn native_clear_asks_before_stopping_work_and_starts_fresh_session() {
         base_url: "http://127.0.0.1:1".into(),
         models: vec![claude_switch_core::config::NativeModel {
             id: "claude-sonnet-5-5".into(),
-            context_window: Some(200_000),
-            manual_window: false,
+            window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
             efforts: vec!["low".into(), "medium".into(), "high".into()],
             default_effort: None,
         }],
@@ -850,8 +849,7 @@ fn the_mode_button_says_when_a_rule_allows_everything() {
         base_url: "http://127.0.0.1:1".into(),
         models: vec![NativeModel {
             id: "sonnet".into(),
-            context_window: Some(200_000),
-            manual_window: false,
+            window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
             efforts: Vec::new(),
             default_effort: None,
         }],
@@ -1354,8 +1352,7 @@ fn native_goal_commands_in_composer_context_menu_and_command_palette() {
         base_url: "http://127.0.0.1:1".into(),
         models: vec![NativeModel {
             id: "claude-sonnet-5-5".into(),
-            context_window: Some(200_000),
-            manual_window: false,
+            window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
             efforts: vec!["low".into(), "medium".into(), "high".into()],
             default_effort: None,
         }],
@@ -1418,8 +1415,7 @@ fn native_pasted_text_cards_survive_sending_and_reopen() {
             base_url: format!("{}/v1", server.url),
             models: vec![claude_switch_core::config::NativeModel {
                 id: "sonnet".into(),
-                context_window: Some(200_000),
-                manual_window: false,
+                window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
                 efforts: Vec::new(),
                 default_effort: None,
             }],
@@ -2321,8 +2317,7 @@ fn native_clear_warns_on_attachments_pending_pictures_unfinished_answers_and_rec
         base_url: "http://127.0.0.1:1".into(),
         models: vec![NativeModel {
             id: "claude-sonnet-5-5".into(),
-            context_window: Some(200_000),
-            manual_window: false,
+            window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
             efforts: vec!["medium".into()],
             default_effort: None,
         }],
@@ -2700,4 +2695,32 @@ fn naming_the_unlisted_model_keeps_its_effort() {
     pane.text("/model claude-sonnet-5-5", now);
     pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
     assert_eq!(port.take_commands(), vec![Command::Model(current)]);
+}
+
+#[test]
+fn a_staged_slash_command_returns_to_the_box_when_the_target_changes() {
+    let mut status = native_status();
+    status
+        .commands
+        .push(crate::opencode_chat::types::CommandInfo { name: "review".into(), description: "Review code".into() });
+    let (mut pane, port) = make_native_pane(status);
+    pane.defer_checkpoint = true;
+    let now = Instant::now();
+    pane.text("/review main", now);
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert!(matches!(pane.pending_ops[0].kind, super::super::StagedOpKind::Slash { .. }));
+    port.set_native_endpoint(claude_switch_core::config::Endpoint { name: "other".into(), ..Default::default() });
+    pane.tag_staged_ops(1);
+    pane.dispatch_staged_ops(1);
+    assert_eq!(pane.composer.text(), "/review main");
+    assert!(port.take_commands().is_empty());
+}
+
+#[test]
+fn refused_shortcut_send_reports_a_send_failure() {
+    use crate::opencode_chat::types::PromptText;
+    let (mut pane, port) = make_native_pane(native_status());
+    port.set_reject_sends(true);
+    pane.stage_prompt_with_cleanup(PromptText::from("check"), false, super::super::composer::DraftCleanup::Keep);
+    assert_eq!(pane.composer.limit_notice(), Some("Could not send right now — try again."));
 }

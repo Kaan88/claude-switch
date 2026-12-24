@@ -253,9 +253,14 @@ fn every_request_of_a_conversation_starts_with_the_one_before() {
         starts_with(format, &parts(format, &r[4]).1, &parts(format, &r[5]).1, "at another effort");
         // Another model has a cache of its own, and the calls are not its own.
         starts_with(format, &unnamed(parts(format, &r[5]).1), &unnamed(parts(format, &r[6]).1), "on another model");
+        // Effort changes leave the whole list alone. A model change
+        // changes only the advertised model in Task.
+        let tools = r[4].json()["tools"].to_string();
+        let switched = tools.replace("sonnet", "opus");
+        assert_ne!(tools, switched);
         for i in 4..7 {
             assert_eq!(system(format, &r[4]), system(format, &r[i]));
-            assert_eq!(r[4].json()["tools"].to_string(), r[i].json()["tools"].to_string());
+            assert_eq!(&r[i].json()["tools"].to_string(), if i == 6 { &switched } else { &tools });
         }
     }
 }

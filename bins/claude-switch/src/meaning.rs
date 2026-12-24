@@ -89,6 +89,8 @@ impl Meaning {
 }
 
 /// Where one request goes.
+type PrepareRoute = Box<dyn FnOnce() -> Result<Route, String> + Send>;
+
 enum Route {
     /// `--demo`: synthetic answers made here; nothing leaves the computer.
     Demo,
@@ -273,17 +275,21 @@ impl AppState {
         });
     }
 
-    fn meaning_route(&self) -> Result<Route, String> {
+    fn meaning_route(&self) -> Result<PrepareRoute, String> {
         if self.source.is_demo() {
-            return Ok(Route::Demo);
+            return Ok(Box::new(|| Ok(Route::Demo)));
         }
         match &self.meaning_engine() {
-            Engine::Claude => Ok(Route::Claude {
-                program: crate::run::native_program(Path::new("claude")).map_err(|e| e.to_string())?,
-                account: naming::worker_account(&self.config).clone(),
-            }),
+            Engine::Claude => {
+                let route = Route::Claude {
+                    program: crate::run::native_program(Path::new("claude")).map_err(|e| e.to_string())?,
+                    account: naming::worker_account(&self.config).clone(),
+                };
+                Ok(Box::new(move || Ok(route)))
+            }
             Engine::OpenCode(model) => {
-                Ok(Route::OpenCode { program: crate::compact_runner::opencode()?, model: model.clone() })
+                let route = Route::OpenCode { program: crate::compact_runner::opencode()?, model: model.clone() };
+                Ok(Box::new(move || Ok(route)))
             }
             Engine::Native { endpoint, model } => {
                 let e = self
@@ -293,9 +299,12 @@ impl AppState {
                     .iter()
                     .find(|e| e.name == *endpoint)
                     .ok_or_else(|| format!("The endpoint {endpoint} is no longer in Settings › Native agent."))?;
-                let mut config = crate::native_chat_tab::config_for(&self.source, e, model, None)?;
-                config.effort = Some(claude_switch_agent::Effort::Low);
-                Ok(Route::Native(Box::new(config)))
+                let (source, e, model) = (self.source.clone(), e.clone(), model.clone());
+                Ok(Box::new(move || {
+                    let mut config = crate::native_chat_tab::config_for(&source, &e, &model, None)?;
+                    config.effort = Some(claude_switch_agent::Effort::Low);
+                    Ok(Route::Native(Box::new(config)))
+                }))
             }
         }
     }
@@ -333,7 +342,7 @@ impl AppState {
                 counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 *inbox.lock().unwrap_or_else(|e| e.into_inner()) = Some(cache);
             };
-            work(&route, cancel, &mut cache, &saved)
+            work(&route()?, cancel, &mut cache, &saved)
         });
         match job {
             Ok(job) => {

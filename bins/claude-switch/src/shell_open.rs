@@ -294,29 +294,42 @@ pub fn open_temp_file(
 
 /// Opens an `http://` or `https://` URL off the window thread.
 pub fn open_url(title: &'static str, url: &str) -> io::Result<Outcome> {
+    submit_url(title, url, None)
+}
+
+/// The login job needs the shell's actual answer, even after the queue
+/// accepted the request. Never include a login address in an error.
+pub(crate) fn open_sign_in(url: &str) -> io::Result<std::sync::mpsc::Receiver<bool>> {
+    let (send, receive) = std::sync::mpsc::channel();
+    submit_url("Could not open the sign-in page", url, Some(send))?;
+    Ok(receive)
+}
+
+fn submit_url(title: &'static str, url: &str, report: Option<std::sync::mpsc::Sender<bool>>) -> io::Result<Outcome> {
     check_url(url)?;
     let target = OsString::from(url);
-    #[cfg(windows)]
-    {
-        global().submit(opener(), title, "open", target, Opts::default())
-    }
-    #[cfg(not(windows))]
-    {
-        let owned = url.to_owned();
-        global().submit_task(title, target.clone(), Opts::default(), move || {
-            made(
-                || {
-                    if mdshared_ui::platform::open_url(&owned) {
-                        Ok(())
-                    } else {
-                        Err(io::Error::other("the system refused to open the link"))
-                    }
-                },
-                "open",
-                &target,
-            )
-        })
-    }
+    global().submit_task(title, target.clone(), Opts::default(), move || {
+        #[cfg(windows)]
+        let result = opener()("open", &target);
+        #[cfg(not(windows))]
+        let result = made(
+            || {
+                if mdshared_ui::platform::open_url(&target.to_string_lossy()) {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("the system refused to open the link"))
+                }
+            },
+            "open",
+            &target,
+        );
+        if let Some(send) = report {
+            let _ = send.send(result.is_ok());
+            Ok(())
+        } else {
+            result
+        }
+    })
 }
 
 #[cfg_attr(test, allow(dead_code))]

@@ -372,6 +372,10 @@ pub(crate) struct PaneUiState {
 }
 
 impl OpenCodePane {
+    pub(crate) fn arm_handover_as(&mut self, id: String) {
+        self.handover = Some((Unsent::new(id, self.composer.prompt()), false));
+    }
+
     #[cfg(test)]
     pub fn new(port: Box<dyn Port>, folder: PathBuf, draft: String) -> Self {
         Self::with_attach(port, Attach { folder, ..Attach::default() }, draft.into())
@@ -880,6 +884,7 @@ impl OpenCodePane {
             let separate_handover = matches!(op.kind, StagedOpKind::Handover { separate: true, .. });
             let cleanup = op.kind.draft_cleanup();
             let restore_draft = cleanup != composer::DraftCleanup::Keep;
+            let compact = matches!(op.kind, StagedOpKind::Compact { .. });
             let command = match op.kind {
                 StagedOpKind::TakeBack(_) => Command::TakeBack { operation, id },
                 StagedOpKind::Compact { .. } => {
@@ -888,6 +893,11 @@ impl OpenCodePane {
                 // Only dispatch to the endpoint, model and effort chosen at submission. A later
                 // pick cannot redirect an already checkpointed prompt.
                 ref kind if self.native && (op.stopped || !self.target_stands(kind, op.destination.as_deref())) => {
+                    if matches!(kind, StagedOpKind::Slash { .. }) {
+                        self.restore_draft(&record, cleanup);
+                        self.composer.set_notice("The model changed. Run the command again.");
+                        continue;
+                    }
                     if !op.stopped {
                         self.composer.set_notice(crate::native_chat::TARGET_CHANGED);
                     }
@@ -922,8 +932,10 @@ impl OpenCodePane {
                     "Handover held. Send it from the outgoing list."
                 } else if restore_draft {
                     "Could not send right now — the message is still in the box."
-                } else {
+                } else if compact {
                     "Could not start compaction right now — try again."
+                } else {
+                    "Could not send right now — try again."
                 });
             }
         }
@@ -2550,6 +2562,7 @@ impl OpenCodePane {
             PanelEvent::DiffComment(location) => Some(PaneEvent::DiffComment(location)),
             PanelEvent::Command(cmd) => {
                 if matches!(cmd, Command::ViewChild(Some(_))) {
+                    self.revert.close();
                     self.ui.focused = self.focus_before_press;
                 }
                 let _ = self.port.send(cmd);
@@ -4330,9 +4343,8 @@ impl ChatPane for OpenCodePane {
     }
 
     fn arm_handover(&mut self) -> Option<String> {
-        let record = Unsent::new(crate::opencode_chat::new_message_id(), self.composer.prompt());
-        let id = record.id.clone();
-        self.handover = Some((record, false));
+        let id = crate::opencode_chat::new_message_id();
+        self.arm_handover_as(id.clone());
         Some(id)
     }
 

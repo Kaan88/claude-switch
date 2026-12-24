@@ -531,7 +531,7 @@ impl SeenRanges {
 #[derive(Default)]
 struct PermissionReview {
     heading: bool,
-    subagent: bool,
+    subagent: SeenRanges,
     message: SeenRanges,
     resources: SeenRanges,
 }

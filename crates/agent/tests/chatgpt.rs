@@ -53,6 +53,21 @@ fn tokens(access: &str, refresh: Option<&str>, nonce: &str, expires_in: i64) -> 
 }
 
 #[test]
+fn a_long_encoded_hint_does_not_break_the_browser_address() {
+    let endpoints = Endpoints {
+        authorize: "https://auth.example/oauth/authorize".into(),
+        token: "https://auth.example/token".into(),
+        revoke: None,
+    };
+    let mut pending = chatgpt::begin(&endpoints, Some("app_returning"), &chatgpt::new_host_id()).unwrap();
+    let before = pending.url().to_owned();
+    pending.hint(&"/".repeat(800));
+    assert!(pending.url() == before);
+    pending.hint("short.id.token");
+    assert_eq!(param(pending.url(), "id_token_hint").as_deref(), Some("short.id.token"));
+}
+
+#[test]
 fn a_first_sign_in_registers_checks_the_state_and_exchanges_the_code() {
     let server = FakeModel::start(Vec::new());
     let endpoints = Endpoints {
@@ -583,4 +598,33 @@ fn a_failed_provider_attempt_reserves_budget_before_its_retry() {
     let result = claude_switch_agent::probe::complete(&config, &"test ".repeat(125), "Hello");
     assert!(result.unwrap_err().contains("input budget"));
     assert_eq!(model.model_requests().len(), 1);
+}
+
+#[test]
+fn sign_out_retries_a_server_failure_but_does_not_claim_a_refusal_succeeded() {
+    let grant = Grant {
+        client_id: "app_selected".into(),
+        access: "access".into(),
+        refresh: "renewable".into(),
+        id_token: None,
+        expires_at: 0,
+        scope: chatgpt::PLAN_SCOPE.into(),
+        email: None,
+    };
+    let server = FakeModel::start(vec![
+        Reply::status(503, json!({})),
+        Reply::status(200, json!({})),
+        Reply::status(400, json!({})),
+    ]);
+    let url = format!("{}/oauth/revoke", server.url);
+    chatgpt::revoke(&url, &grant).unwrap();
+    assert!(chatgpt::revoke(&url, &grant).is_err());
+    let sent = server.requests();
+    assert_eq!(sent.len(), 3);
+    for request in sent {
+        let body = std::str::from_utf8(&request.body).unwrap();
+        for field in ["token=renewable", "token_type_hint=refresh_token", "client_id=app_selected"] {
+            assert!(body.contains(field));
+        }
+    }
 }

@@ -74,13 +74,56 @@ impl Format {
     }
 }
 
+/// Only facts about this exact destination and name. Catalogue and inherited
+/// sizes are resolved at use time and never copied into these fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModelWindow {
+    pub typed: Option<u64>,
+    pub reported: Option<u64>,
+    pub cleared: Option<u64>,
+}
+
+impl ModelWindow {
+    pub fn edit(&mut self, value: Option<u64>) {
+        if value.is_none() {
+            // Clearing an override reveals any report underneath. Clearing
+            // the report itself releases it until the endpoint answers again.
+            if self.typed.is_none() {
+                self.cleared = self.reported.take().or(self.cleared);
+            } else if self.reported.is_none() {
+                self.cleared = self.typed;
+            }
+        }
+        self.typed = value;
+    }
+
+    pub fn report(&mut self, value: u64) {
+        self.reported = Some(value);
+        self.cleared = None;
+    }
+
+    // Older writers would turn a cleared bound into an exact report.
+    fn legacy(self) -> Option<u64> {
+        self.typed.or(self.reported)
+    }
+
+    fn read(record: &Value, key: &str) -> Self {
+        let size = |key: &str| record[key].as_u64().filter(|w| (1_000..=MAX_WINDOW).contains(w));
+        let old = size(key);
+        let manual = record["manualWindow"].as_bool().unwrap_or(key == "contextWindow");
+        let typed = old.filter(|_| manual);
+        let cleared = size("clearedWindow");
+        let reported =
+            if record.get("reportedWindow").is_some() { size("reportedWindow") } else { old.filter(|_| !manual) };
+        Self { typed, reported, cleared }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Model {
     /// The id as the gateway lists it.
     pub id: String,
-    /// The context window as read from the provider, catalogue, or entered by the user.
-    pub context_window: Option<u64>,
-    pub manual_window: bool,
+    pub window: ModelWindow,
     /// The effort levels the endpoint lists for it (`low` ... `max`), in its order; empty: the
     /// model picker offers none.
     pub efforts: Vec<String>,
@@ -119,14 +162,46 @@ pub fn effort_base(id: &str) -> Option<&str> {
 }
 
 impl Endpoint {
-    /// The context window saved for `model`; an id with an effort at its end that has none of its
-    /// own has that of the model it stands for. `None`: not known, and nothing is guessed.
-    pub fn window_of(&self, model: &str) -> Option<u64> {
-        let saved = |id: &str| self.models.iter().find(|m| m.id == id).and_then(|m| m.context_window);
-        saved(model).or_else(|| saved(effort_base(model)?))
+    /// Resolve exact facts before looking up the catalogue or an effort variant's
+    /// base. A refusal is a separate cap for this name until the user overrides it.
+    pub fn resolve_window(
+        &self,
+        model: &str,
+        settings: Option<&NativeAgent>,
+        variant_base: Option<&str>,
+        catalogue: impl Fn(&str) -> Option<u64>,
+    ) -> Option<u64> {
+        let facts = |name: &str| {
+            self.models
+                .iter()
+                .find(|m| m.id == name)
+                .map(|m| m.window)
+                .or_else(|| settings?.unlisted_window(self, name))
+                .unwrap_or_default()
+        };
+        let own = facts(model);
+        if own.typed.is_some() {
+            return own.typed;
+        }
+        let size = own.reported.or_else(|| {
+            let lookup = catalogue(model).or_else(|| {
+                let base = variant_base.or_else(|| effort_base(model))?;
+                let source = facts(base);
+                source.typed.or(source.reported).or_else(|| source.cleared.max(catalogue(base)))
+            });
+            own.cleared.max(lookup)
+        });
+        match (size, settings.and_then(|cfg| cfg.learned_window(self, model))) {
+            (Some(value), Some(limit)) => Some(value.min(limit)),
+            (value, limit) => value.or(limit),
+        }
     }
 
-    /// The windows of its models other than `model` that are known ([`Self::window_of`]).
+    /// Saved sizes alone, for callers without the provider catalogue.
+    pub fn window_of(&self, model: &str) -> Option<u64> {
+        self.resolve_window(model, None, None, |_| None)
+    }
+
     pub fn other_windows(&self, model: &str) -> std::collections::HashMap<String, u64> {
         self.models
             .iter()
@@ -498,6 +573,14 @@ pub struct LearnedWindow {
     pub window: u64,
 }
 
+/// Exact window facts retained while an inventory omits this name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnlistedWindow {
+    pub endpoint_identity: String,
+    pub model: String,
+    pub window: ModelWindow,
+}
+
 /// A saved rule that allows one command prefix to run outside auto mode's sandbox.
 /// Separate from ordinary allow rules (`Rule`) and created only from a refusal card.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -511,8 +594,10 @@ pub struct NativeAgent {
     /// Endpoint and model for tool-free goal reviews. None follows the tab.
     pub goal_reviewer: Option<(String, String)>,
     pub endpoints: Vec<Endpoint>,
-    /// Context limits learned from provider refusals, stored apart from `Model.context_window`.
+    /// Context limits learned from provider refusals, stored apart from `Model.window`.
     pub learned_windows: Vec<LearnedWindow>,
+    /// Last known sizes for models omitted by a list read. These are not refusal limits.
+    pub unlisted_windows: Vec<UnlistedWindow>,
     pub rules: Vec<Rule>,
     /// Separate saved rules allowing specific non-shell command prefixes outside auto mode's sandbox.
     pub outside_sandbox_rules: Vec<OutsideRule>,
@@ -733,18 +818,16 @@ pub(super) fn read_models(v: &Value) -> Vec<Model> {
         if models.iter().any(|x| x.id == id) {
             continue;
         }
-        let context_window = m["contextWindow"].as_u64().filter(|w| (1_000..=MAX_WINDOW).contains(w));
+        let window = ModelWindow::read(m, "contextWindow");
         let efforts = m["efforts"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|e| e.as_str().filter(|e| EFFORTS.contains(e)).map(str::to_owned))
             .collect();
-        // Older settings did not distinguish the two sources. Keep any existing cap.
-        let manual_window = context_window.is_some() && m["manualWindow"].as_bool().unwrap_or(true);
         // Absent in old files; only a level the agent knows is kept.
         let default_effort = m["defaultEffort"].as_str().filter(|e| EFFORTS.contains(e)).map(str::to_owned);
-        models.push(Model { id: id.to_owned(), context_window, manual_window, efforts, default_effort });
+        models.push(Model { id: id.to_owned(), window, efforts, default_effort });
     }
     models
 }
@@ -754,7 +837,8 @@ pub(super) fn models_json(models: &[Model]) -> Value {
         .iter()
         .map(|m| {
             json!({
-                "id": m.id, "contextWindow": m.context_window, "manualWindow": m.manual_window, "efforts": m.efforts,
+                "id": m.id, "contextWindow": m.window.legacy(), "manualWindow": m.window.typed.is_some(),
+                "reportedWindow": m.window.reported, "clearedWindow": m.window.cleared, "efforts": m.efforts,
                 "defaultEffort": m.default_effort
             })
         })
@@ -883,23 +967,33 @@ impl NativeAgent {
         }
         let search_default =
             v["searchDefault"].as_str().map(str::to_owned).filter(|d| search.iter().any(|p| &p.name == d));
-        let mut learned_windows: Vec<LearnedWindow> = Vec::new();
-        for lw in v["learnedWindows"].as_array().into_iter().flatten().take(MAX_RULES) {
-            let (Some(endpoint_identity), Some(model), Some(window)) = (
-                lw["endpointIdentity"].as_str().map(str::trim).filter(|s| !s.is_empty()),
-                lw["model"].as_str().map(str::trim).filter(|s| !s.is_empty()),
-                lw["window"].as_u64().filter(|w| (1_024..=MAX_WINDOW).contains(w)),
-            ) else {
-                continue;
-            };
-            if !learned_windows.iter().any(|x| x.endpoint_identity == endpoint_identity && x.model == model) {
-                learned_windows.push(LearnedWindow {
-                    endpoint_identity: endpoint_identity.to_owned(),
-                    model: model.to_owned(),
+        let rows = |key: &str| {
+            let mut seen = std::collections::HashSet::new();
+            v[key].as_array().into_iter().flatten().take(MAX_RULES).filter_map(move |row| {
+                let identity = row["endpointIdentity"].as_str()?.trim();
+                let model = row["model"].as_str()?.trim();
+                if identity.is_empty() || model.is_empty() || !seen.insert((identity, model)) {
+                    return None;
+                }
+                Some((identity.to_owned(), model.to_owned(), row))
+            })
+        };
+        let learned_windows = rows("learnedWindows")
+            .filter_map(|(endpoint_identity, model, row)| {
+                let window = row["window"].as_u64().filter(|w| (1_024..=MAX_WINDOW).contains(w))?;
+                Some(LearnedWindow { endpoint_identity, model, window })
+            })
+            .collect();
+        let unlisted_windows = rows("unlistedWindows")
+            .filter_map(|(endpoint_identity, model, row)| {
+                let window = ModelWindow::read(row, "window");
+                (window != ModelWindow::default() || effort_base(&model).is_some()).then_some(UnlistedWindow {
+                    endpoint_identity,
+                    model,
                     window,
-                });
-            }
-        }
+                })
+            })
+            .collect();
         let mut auto_writable: Vec<String> = Vec::new();
         for f in v["autoWritable"].as_array().into_iter().flatten().take(64) {
             let Some(raw) = f.as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= MAX_PATTERN) else {
@@ -933,6 +1027,7 @@ impl NativeAgent {
         NativeAgent {
             endpoints,
             learned_windows,
+            unlisted_windows,
             rules,
             outside_sandbox_rules,
             auto_writable,
@@ -948,6 +1043,80 @@ impl NativeAgent {
                 .zip(v["goalReviewer"][1].as_str())
                 .map(|(e, m)| (e.into(), m.into())),
         }
+    }
+
+    pub fn unlisted_window(&self, endpoint: &Endpoint, model: &str) -> Option<ModelWindow> {
+        if self.unlisted_windows.is_empty() {
+            return None;
+        }
+        let identity = endpoint.window_identity();
+        self.unlisted_windows.iter().find(|w| w.endpoint_identity == identity && w.model == model).map(|w| w.window)
+    }
+
+    /// A provider can report a base model that does not support tools or
+    /// falls outside the picker limit. Keep the report on that name only.
+    pub fn report_window(&mut self, index: usize, model: String, size: u64) -> bool {
+        let endpoint = &mut self.endpoints[index];
+        let facts = if let Some(m) = endpoint.models.iter_mut().find(|m| m.id == model) {
+            &mut m.window
+        } else {
+            let identity = endpoint.window_identity();
+            let saved = &mut self.unlisted_windows;
+            if let Some(row) = saved.iter_mut().find(|w| w.endpoint_identity == identity && w.model == model) {
+                &mut row.window
+            } else {
+                if saved.len() >= MAX_RULES {
+                    saved.remove(0);
+                }
+                saved.push(UnlistedWindow { endpoint_identity: identity, model, window: Default::default() });
+                &mut saved.last_mut().unwrap().window
+            }
+        };
+        let before = *facts;
+        facts.report(size);
+        *facts != before
+    }
+
+    /// Keep an absent model out of the picker without forgetting its window on restart.
+    pub fn replace_models(&mut self, index: usize, mut list: Vec<Model>) {
+        let endpoint = &mut self.endpoints[index];
+        let identity = endpoint.window_identity();
+        let saved = &mut self.unlisted_windows;
+        for m in &mut list {
+            if !endpoint.models.iter().any(|old| old.id == m.id)
+                && let Some(old) = saved.iter().find(|w| w.endpoint_identity == identity && w.model == m.id)
+            {
+                let incoming = m.window;
+                m.window = old.window;
+                if let Some(size) = incoming.reported {
+                    m.window.report(size);
+                }
+                if incoming.typed.is_some() {
+                    m.window.typed = incoming.typed;
+                }
+            }
+        }
+        for m in &endpoint.models {
+            if !list.iter().any(|next| next.id == m.id)
+                && (m.window != ModelWindow::default() || effort_base(&m.id).is_some())
+            {
+                saved.retain(|w| w.endpoint_identity != identity || w.model != m.id);
+                if saved.len() >= MAX_RULES {
+                    saved.remove(0);
+                }
+                saved.push(UnlistedWindow {
+                    endpoint_identity: identity.clone(),
+                    model: m.id.clone(),
+                    window: m.window,
+                });
+            }
+        }
+        endpoint.models = list;
+        // Different accounts at the same destination need not see the same inventory.
+        let inventories: Vec<_> = self.endpoints.iter().filter(|e| e.window_identity() == identity).collect();
+        saved.retain(|w| {
+            w.endpoint_identity != identity || inventories.iter().any(|e| !e.models.iter().any(|m| m.id == w.model))
+        });
     }
 
     /// Learned lower context limit for `model` on `endpoint` (by stable destination identity).
@@ -986,9 +1155,10 @@ impl NativeAgent {
     /// address, wire format, or provider change, or endpoint removal). Returns true when any dropped.
     pub fn prune_learned_windows(&mut self) -> bool {
         let live: Vec<String> = self.endpoints.iter().map(Endpoint::window_identity).collect();
-        let before = self.learned_windows.len();
-        self.learned_windows.retain(|l| live.iter().any(|id| id == &l.endpoint_identity));
-        self.learned_windows.len() != before
+        let before = self.learned_windows.len() + self.unlisted_windows.len();
+        self.learned_windows.retain(|l| live.contains(&l.endpoint_identity));
+        self.unlisted_windows.retain(|l| live.contains(&l.endpoint_identity));
+        before != self.learned_windows.len() + self.unlisted_windows.len()
     }
 
     /// The provider WebSearch uses: the default one, else the first; none when the list is empty.
@@ -1189,11 +1359,11 @@ impl NativeAgent {
                 obj
             })
             .collect();
-        let learned: Vec<Value> = self
-            .learned_windows
-            .iter()
-            .map(|l| json!({"endpointIdentity": l.endpoint_identity, "model": l.model, "window": l.window}))
-            .collect();
+        let windows = |rows: &[LearnedWindow]| {
+            rows.iter()
+                .map(|l| json!({"endpointIdentity": l.endpoint_identity, "model": l.model, "window": l.window}))
+                .collect::<Vec<Value>>()
+        };
         let search: Vec<Value> = self
             .search
             .iter()
@@ -1202,7 +1372,10 @@ impl NativeAgent {
         let outside_rules: Vec<Value> =
             self.outside_sandbox_rules.iter().map(|r| json!({"folder": r.folder, "pattern": r.pattern})).collect();
         json!({
-            "endpoints": endpoints, "learnedWindows": learned, "rules": rules,
+            "endpoints": endpoints, "learnedWindows": windows(&self.learned_windows), "unlistedWindows": self.unlisted_windows.iter().map(|w| json!({
+                "endpointIdentity": w.endpoint_identity, "model": w.model, "window": w.window.legacy(),
+                "manualWindow": w.window.typed.is_some(), "reportedWindow": w.window.reported, "clearedWindow": w.window.cleared
+            })).collect::<Vec<_>>(), "rules": rules,
             "outsideSandboxRules": outside_rules, "autoWritable": self.auto_writable, "mcp": mcp,
             "mcpImported": self.mcp_imported, "openNotice": self.open_notice, "mcpAllowed": allowed,
             "chatgptHostId": self.chatgpt_host_id,
@@ -1240,8 +1413,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_shared_window_survives_until_both_lists_include_the_model() {
+        let model = Model {
+            id: "shared".into(),
+            window: crate::config::ModelWindow { reported: Some(240_000), ..Default::default() },
+            ..Default::default()
+        };
+        let first = Endpoint {
+            name: "one".into(),
+            base_url: "https://gateway.example/v1".into(),
+            models: vec![model.clone()],
+            ..Default::default()
+        };
+        let second = Endpoint { name: "two".into(), ..first.clone() };
+        let mut cfg = NativeAgent { endpoints: vec![first, second], ..Default::default() };
+        cfg.replace_models(0, vec![]);
+        cfg.replace_models(1, vec![]);
+        let missing = Model { window: ModelWindow::default(), ..model };
+        cfg.replace_models(0, vec![missing.clone()]);
+        assert_eq!(cfg.endpoints[0].window_of("shared"), Some(240_000));
+        assert_eq!(cfg.unlisted_windows.len(), 1);
+        cfg.replace_models(1, vec![missing]);
+        assert_eq!(cfg.endpoints[1].window_of("shared"), Some(240_000));
+        assert!(cfg.unlisted_windows.is_empty());
+    }
+
+    #[test]
     fn a_model_with_an_effort_in_its_id_has_its_models_window() {
-        let model = |id: &str, context_window| Model { id: id.into(), context_window, ..Model::default() };
+        let model = |id: &str, context_window| Model {
+            id: id.into(),
+            window: ModelWindow { reported: context_window, ..Default::default() },
+            ..Model::default()
+        };
         let e = Endpoint {
             models: vec![
                 model("opus", Some(200_000)),
@@ -1298,15 +1501,66 @@ mod tests {
     }
 
     #[test]
+    fn a_cleared_window_survives_an_older_switch_rewriting_the_model() {
+        let mut model = Model { id: "gpt-5".into(), ..Default::default() };
+        model.window.edit(Some(32_000));
+        model.window.edit(None);
+        let mut saved = models_json(&[model]);
+        // An older writer knows only contextWindow and manualWindow.
+        let row = saved[0].as_object_mut().unwrap();
+        row.remove("reportedWindow");
+        row.remove("clearedWindow");
+        let endpoint = Endpoint { models: read_models(&saved), ..Default::default() };
+        assert_eq!(endpoint.resolve_window("gpt-5", None, None, |_| Some(400_000)), Some(400_000));
+        assert!(saved[0]["contextWindow"].is_null());
+    }
+
+    #[test]
+    fn clearing_a_legacy_report_releases_it_until_the_next_report() {
+        let saved = json!([{"id":"gpt-5", "contextWindow":32000, "manualWindow":false}]);
+        let mut endpoint = Endpoint { models: read_models(&saved), ..Default::default() };
+        let used = |e: &Endpoint| e.resolve_window("gpt-5", None, None, |_| Some(400_000));
+        assert_eq!(used(&endpoint), Some(32_000));
+        endpoint.models[0].window.edit(None);
+        assert_eq!(used(&endpoint), Some(400_000));
+        endpoint.models = read_models(&models_json(&endpoint.models));
+        assert_eq!(used(&endpoint), Some(400_000));
+        assert_eq!(endpoint.models[0].window.cleared, Some(32_000));
+        endpoint.models[0].window.report(64_000);
+        assert_eq!(used(&endpoint), Some(64_000));
+        assert_eq!(endpoint.models[0].window.cleared, None);
+    }
+
+    #[test]
+    fn the_last_cleared_override_replaces_a_larger_mistake() {
+        let mut endpoint =
+            Endpoint { models: vec![Model { id: "sonnet".into(), ..Default::default() }], ..Default::default() };
+        for size in [2_000_000, 200_000] {
+            endpoint.models[0].window.edit(Some(size));
+            endpoint.models[0].window.edit(None);
+            assert_eq!(endpoint.resolve_window("sonnet", None, None, |_| Some(200_000)), Some(size));
+            endpoint.models[0].window.edit(None);
+            assert_eq!(endpoint.models[0].window.cleared, Some(size));
+        }
+    }
+
+    #[test]
     fn context_window_source_survives_saving_and_keeps_legacy_caps() {
         let models = read_models(&json!([
             {"id": "read", "contextWindow": 8192, "manualWindow": false},
             {"id": "typed", "contextWindow": 4096, "manualWindow": true},
             {"id": "legacy", "contextWindow": 8000}
         ]));
-        assert!(!models[0].manual_window);
-        assert!(models[1].manual_window && models[2].manual_window);
-        assert_eq!(read_models(&models_json(&models)), models);
+        assert_eq!(models[0].window.reported, Some(8192));
+        assert_eq!(models[1].window.typed, Some(4096));
+        assert_eq!(models[2].window.typed, Some(8000));
+        let saved = models_json(&models);
+        assert_eq!(read_models(&saved), models);
+        let endpoint = Endpoint { models, ..Default::default() };
+        for (index, size) in [(0, 8192), (1, 4096), (2, 8000)] {
+            assert_eq!(saved[index]["contextWindow"], size);
+            assert_eq!(endpoint.resolve_window(&endpoint.models[index].id, None, None, |_| Some(400_000)), Some(size));
+        }
     }
 
     #[test]
@@ -1322,8 +1576,7 @@ mod tests {
                     chatgpt: false,
                     models: vec![Model {
                         id: "sonnet[1m]".into(),
-                        context_window: Some(1_000_000),
-                        manual_window: true,
+                        window: crate::config::ModelWindow { typed: Some(1_000_000), ..Default::default() },
                         efforts: vec!["low".into(), "max".into()],
                         default_effort: Some("high".into()),
                     }],
@@ -1339,8 +1592,7 @@ mod tests {
                     chatgpt: false,
                     models: vec![Model {
                         id: "gpt-6.2-sol".into(),
-                        context_window: None,
-                        manual_window: false,
+                        window: Default::default(),
                         efforts: Vec::new(),
                         default_effort: None,
                     }],
@@ -1384,13 +1636,7 @@ mod tests {
         assert_eq!(read.endpoints[0].cold_minutes, None, "outside 1 to 240 is unset");
         assert_eq!(
             read.endpoints[0].models,
-            vec![Model {
-                id: "m".into(),
-                context_window: None,
-                manual_window: false,
-                efforts: Vec::new(),
-                default_effort: None
-            }]
+            vec![Model { id: "m".into(), window: Default::default(), efforts: Vec::new(), default_effort: None }]
         );
     }
 

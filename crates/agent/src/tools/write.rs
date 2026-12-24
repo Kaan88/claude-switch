@@ -364,10 +364,18 @@ mod protected_boundary_tests {
             let (cwd, extra) = (dir.path().join("cwd"), dir.path().join("extra"));
             std::fs::create_dir(&cwd).unwrap();
             std::fs::create_dir(&extra).unwrap();
+            // Like /var on macOS, an ancestor of the granted directory can be a link.
+            #[cfg(unix)]
+            let extra = {
+                let alias = dir.path().join("alias");
+                std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
+                alias.join("extra")
+            };
             let f = extra.join("f.txt");
             std::fs::write(&f, "text").unwrap();
             let mut rules = Rules::default();
-            rules.allowed_folders.push(extra);
+            let granted = rules.add_allowed_folder_with_env(&extra, &crate::path_policy::EnvView::process()).unwrap();
+            assert!(crate::path_policy::paths_equal(&granted.canonicalize().unwrap(), &extra.canonicalize().unwrap()));
             let shared = rules.shared();
             let undo = std::sync::Arc::new(crate::undo::Undo::open(dir.path().join("u")));
             let live = shared.clone();
@@ -392,6 +400,34 @@ mod protected_boundary_tests {
             assert!(write().unwrap_err().contains("outside the working folder"));
             assert_eq!(std::fs::read_to_string(&f).unwrap(), "text", "edit: {edit}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_grant_does_not_follow_a_redirected_link() {
+        use crate::path_policy::EnvView;
+        let dir = tempfile::tempdir().unwrap();
+        let approved = dir.path().join("approved");
+        let other = dir.path().join("other");
+        let link = dir.path().join("link");
+        for folder in [&approved, &other] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        std::os::unix::fs::symlink(&approved, &link).unwrap();
+        let mut rules = Rules::default();
+        let saved = rules.add_allowed_folder_with_env(&link, &EnvView::process()).unwrap();
+        let mut cx = Context::new(dir.path().join("work"));
+        std::fs::create_dir(&cx.cwd).unwrap();
+        cx.bash_rules = Some(rules.shared());
+        let path = link.join("file");
+        let check = || cx.check_write_boundary(true, path.to_str().unwrap(), &path);
+        check().unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        assert!(check().is_err());
+        std::fs::remove_dir(&approved).unwrap();
+        std::os::unix::fs::symlink(&other, &approved).unwrap();
+        assert!(Rules::default().add_saved_folder(&saved).is_none());
     }
 
     /// In Edits, Sandbox and "Allow all tools" a link is as good as what it leads to: written without a
