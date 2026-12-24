@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A native tab no longer stops after 40 steps when a finished background job set it to work, which could end a goal in the middle of the night. Only the limit of 1,000 model calls since your last message is left.
 - A successful command after a failed Git worktree creation no longer makes the summary say the worktree was created.
 - A handover to a ChatGPT account still loading in this window sends once and carries its active goal. New tabs, forks and worktrees keep the chosen mode for the matching folder.
 - Clearing a reported context window lets Switch check the catalogue again, even for sizes saved by older versions. Clearing a corrected entry replaces the earlier mistake. An older version saving the same settings can no longer bring back a cleared size as a report.
@@ -30,9 +31,6 @@
 - Native tabs show a command’s nonzero exit code without marking the command as failed.
 
 - A pending model change stays visible with Cancel. On the same endpoint, the current model can hear about completed work while other subagents are still running.
-
-
-- A native tab no longer stops after 40 steps when a finished background job set it to work, which could end a goal in the middle of the night. Only the limit of 1,000 model calls since your last message is left.
 - A native tab whose handover writer prepares summary parts in the background no longer shows a finished turn as running while a part is written, for up to two minutes. Permission cards and your waiting messages come at once too, and Stop no longer marks the finished turn as stopped.
 - Messages waiting behind a native turn that failed are kept as "Not sent", in their order, instead of each being sent into the same failure. In a headless job the failed turn's result counts them in `unsent_user_messages` and names them in `unsent_user_message_uuids`, those already read from stdin included.
 - A headless job that failed or reached `--max-turns` no longer starts again when a background command ends, and that end no longer starts the count of model calls over. Once stdin has closed, such a job ends at once, and its result is the last event.

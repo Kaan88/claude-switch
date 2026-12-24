@@ -79,6 +79,7 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
 - **"Open a copy, then delete the original…" does not check that the copy is complete.** Read in the code: `delete.rs`,
   `copy_written`, looks only for the copy's id and the original's last message, so an original whose copy lacks earlier messages,
   or its subagent and tool output files, goes to the Recycle Bin. Fixed on `fix/accounts-just-work` (30e8c383), not merged.
+
 ### Asked for by the owner
 
 - **Opening a session in another account should just work, without the question about copying the chat** (built on `fix/accounts-just-work`; needs main, a review and a full run) (owner,
