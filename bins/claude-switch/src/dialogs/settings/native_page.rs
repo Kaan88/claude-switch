@@ -433,9 +433,9 @@ pub(super) fn model_rows(st: &AppState, i: usize, e: &Endpoint) -> Vec<Row> {
             "Context window (manual override).".to_owned()
         } else if let Some(w) = learned {
             let used = st.effective_window_for(e, &m.id).unwrap_or(w);
-            format!("Using {used} tokens. Learned limit: {w}.")
+            format!("Using {used} tokens.")
         } else if let Some(window) = e.window_of(&m.id) {
-            format!("Using the last known window of {window} tokens. Read models to update it.")
+            format!("Last known window of {window} tokens.")
         } else {
             "Context window in tokens.".to_owned()
         };
@@ -465,7 +465,7 @@ pub(super) fn model_rows(st: &AppState, i: usize, e: &Endpoint) -> Vec<Row> {
     let identity = e.window_identity();
     for w in st.config.native_agent.unlisted_windows.iter().filter(|w| w.endpoint_identity == identity) {
         let used = st.effective_window_for(e, &w.model).unwrap_or(w.window);
-        rows.push(Row::header(format!("{} is no longer listed. Using {used} tokens.", w.model)));
+        rows.push(Row::header(format!("{} (unlisted) · {used} tokens", w.model)));
     }
     let test = page.notes.get(&e.name).cloned().unwrap_or_else(|| match e.models.first() {
         Some(m) => format!("Test with {}", m.id),
