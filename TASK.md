@@ -271,7 +271,9 @@ Same audit file.
    that reaches its timeout does; the model gets that as the call's result, reads the message in the next step and is told when
    the command ends. The same for a subagent the turn waits for. A call that cannot move keeps running and the button says that
    the message waits for it. "Stop and send now" says what it will end.
-   **Bug to fix with it (the owner, m7 b867a7eb, 2026-12-24): a message never goes in while a goal waits to start.** Seen: "Working… 6m 26s",
+   **Given to track 1 as its item 15 (pull request #218). In track 5 do not build it: check that #218 has it, and only if it is missing
+   there fix it here.**
+   **The bug (the owner, m7 b867a7eb, 2026-12-24): a message never goes in while a goal waits to start.** Seen: "Working… 6m 26s",
    2 agents running, "Goal · 0 of 5", and the message under it says "Goes in once the goal has started." for as long as the turn runs.
    To see it: set a goal while a turn runs, then send a message. Read in the code, not reproduced:
    - An ordinary message joins the running turn at its next step. One sent after a goal that has not started is held in the tab's
