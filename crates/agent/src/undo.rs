@@ -1302,6 +1302,41 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn undo_distinguishes_folders_whose_names_look_the_same_after_lossy_conversion() {
+        use std::os::unix::ffi::OsStrExt as _;
+        for redo in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let a = dir.path().join(std::ffi::OsStr::from_bytes(b"folder-\xff"));
+            let b = dir.path().join(std::ffi::OsStr::from_bytes(b"folder-\xfe"));
+            std::fs::create_dir(&a).unwrap();
+            std::fs::create_dir(&b).unwrap();
+            let alias = dir.path().join("alias");
+            link(&alias, &a);
+            let file = alias.join("file");
+            std::fs::write(&file, "old").unwrap();
+            let log = dir.path().join("u");
+            let undo = Undo::open(log.clone());
+            agent(&undo, "A", &file, "new");
+            if redo {
+                undo.stage("A", &["A".into()], true).unwrap();
+            }
+            drop(undo);
+            unlink(&alias);
+            link(&alias, &b);
+            let mine = if redo { "old" } else { "new" };
+            std::fs::write(&file, mine).unwrap();
+            let reopened = Undo::open(log);
+            if redo {
+                assert_eq!(reopened.redo(true).unwrap(), std::slice::from_ref(&file));
+            } else {
+                assert_eq!(reopened.stage("A", &["A".into()], true).unwrap().files[0].change, FileChange::Kept);
+            }
+            assert_eq!(read(&file).as_deref(), Some(mine));
+        }
+    }
+
     #[test]
     fn a_path_that_leads_elsewhere_now_is_kept() {
         for redo in [false, true] {
@@ -1803,7 +1838,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Write and Edit change the file a link leads to, and Undo and Redo that same file. The link stays.
     #[cfg(unix)]
     #[test]
     fn a_link_to_a_non_utf8_name_does_not_break_undo() {
@@ -1824,6 +1858,7 @@ pub(crate) mod tests {
         assert!(!other.try_exists().unwrap());
     }
 
+    /// Write and Edit change the file a link leads to, and Undo and Redo that same file. The link stays.
     #[test]
     fn a_write_through_a_file_link_changes_its_target() {
         for (edit, dangling) in [(false, false), (true, false), (false, true)] {
