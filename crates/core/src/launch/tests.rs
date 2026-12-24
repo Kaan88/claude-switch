@@ -469,9 +469,9 @@ fn only_a_launch_that_continues_a_code_mode_session_turns_code_mode_on() {
     for account in ["main", "work"] {
         let set: Vec<_> = sessions_started(&roots, &config, &s, account).iter().map(on).collect();
         // New, resume, copy, branch.
-        assert_eq!(set, [None, Some("1".into()), Some("1".into()), Some("1".into())], "{account}");
+        assert_eq!(set, [None, Some("1".into()), Some("1".into()), Some("1".into())]);
         let desktop = resume(&roots, &config, &s, account, App::Desktop, &[]).unwrap_err();
-        assert!(matches!(&desktop, Refusal::Invalid(why) if why.contains("Code Mode")), "{account}: {desktop:?}");
+        assert!(matches!(&desktop, Refusal::Invalid(why) if why.contains("Code Mode")));
     }
 }
 
