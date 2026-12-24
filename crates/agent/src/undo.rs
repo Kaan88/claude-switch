@@ -429,6 +429,11 @@ impl Undo {
     /// Before a tool changes `path` in the turn of prompt `anchor`: the file as it is, the first
     /// time only. The caller holds `edits`, so no other tool and no undo changes files meanwhile.
     pub fn before_change(&self, anchor: &str, path: &Path) -> Result<(), String> {
+        // A link can lead to a name that the JSON log cannot represent. Reject it before
+        // recording a copy or serializing the path while holding the state lock.
+        if path.to_str().is_none() {
+            return Err("Undo cannot save this file because its path is not UTF-8. No file was changed.".into());
+        }
         #[cfg(test)]
         self.run_meanwhile(path);
         // Read before the state is taken: a drive may not answer for long, and a closing chat and a
