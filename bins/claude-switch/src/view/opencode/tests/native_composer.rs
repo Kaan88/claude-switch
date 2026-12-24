@@ -2718,3 +2718,12 @@ fn a_staged_slash_command_returns_to_the_box_when_the_target_changes() {
     assert_eq!(pane.composer.text(), "/review main");
     assert!(port.take_commands().is_empty());
 }
+
+#[test]
+fn refused_shortcut_send_reports_a_send_failure() {
+    use crate::opencode_chat::types::PromptText;
+    let (mut pane, port) = make_native_pane(native_status());
+    port.set_reject_sends(true);
+    pane.stage_prompt_with_cleanup(PromptText::from("check"), false, super::super::composer::DraftCleanup::Keep);
+    assert_eq!(pane.composer.limit_notice(), Some("Could not send right now — try again."));
+}
