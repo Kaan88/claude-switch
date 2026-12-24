@@ -2558,6 +2558,7 @@ impl OpenCodePane {
             PanelEvent::DiffComment(location) => Some(PaneEvent::DiffComment(location)),
             PanelEvent::Command(cmd) => {
                 if matches!(cmd, Command::ViewChild(Some(_))) {
+                    self.revert.close();
                     self.ui.focused = self.focus_before_press;
                 }
                 let _ = self.port.send(cmd);

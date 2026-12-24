@@ -4218,7 +4218,10 @@ fn agents_panel_transfers_navigation_to_child_and_back_to_root() {
         let conv = pane.layout.conv;
         click(&mut pane, conv, now);
         let child = pane.panel.child_rect().unwrap();
+        pane.revert.open("m1".into(), "Turn".into(), false, now);
+        assert!(pane.revert.is_open());
         click(&mut pane, child, now);
+        assert!(!pane.revert.is_open(), "a child must not inherit the parent's Undo keys");
         assert_eq!(port.take_commands(), vec![Command::ViewChild(Some("ses_child".into()))]);
         let switch = |pane: &mut OpenCodePane, viewing: Option<String>| {
             let mut status = st.clone();

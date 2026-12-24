@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- Opening a subagent closes the parent’s Undo card.
+
 - Undo and Redo run in the background. They count files left alone separately and check saved copies before restoring them.
 
 - A native chat can summarize more than 24 excerpts. A large request no longer shrinks a correct context window. Messages keep their order at a permission card, and a command held by a model change returns to the box.

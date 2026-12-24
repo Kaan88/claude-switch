@@ -69,10 +69,6 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
 - **The scrollbar of the model picker cannot be dragged** (owner, 2026-12-22). It is the toolkit's: its menu draws one and takes no
   press on it. The toolkit branch `menu-scrollbar` is unfinished. The wheel's direction is fixed (#206).
 
-- **Opening a subagent leaves a parent's Undo card armed** (native tabs). To see it: press Undo at a prompt, then open a subagent
-  in the Agents panel. The card stays up, and its keys still undo the parent's messages and files. `view/opencode/mod.rs:2790`
-  gives the panel its press before line 2802 would close the card.
-
 - **Claude's question card stalls on an answer of your own** on one page of a form when only the screen shows the question
   (Claude Code 2.1.340 and later; `view/chat/question/screens.rs:1158`, `question.rs:1708`; the recorded screen
   `ask340_form_page2.ansi` shows it).
@@ -311,6 +307,8 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
 - claude-workers items (2026-12-14): closing lost jobs and cancelling a queued job are done there; the concurrency limit, a shared MCP bridge, same-account jobs as subagents (on hold for anthropics/claude-code#97074) and `codexCommand`'s labels are tracked in claude-workers' own `docs/TODO.md` (4b8a170). A queued job can be cancelled by writing `<WORKERS_STATE_DIR>/<job id>.cancel`.
 
 ## Completed follow-ups
+- Opening a subagent closes the parent’s Undo card. Covered by automated tests. No Windows window check.
+
 - Undo and Redo run in the background. They count files left alone separately and check saved copies before restoring them. Covered by automated tests. No Windows window check.
 
 - Native tabs show a command’s nonzero exit code without marking the command as failed. Covered by automated tests. No Windows window check.
