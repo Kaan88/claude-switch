@@ -44,14 +44,6 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
 
 ### Bugs
 
-- **A native tab looks frozen while a model or effort change waits** (owner, 2026-12-23: "you froze again"; found in m5, still in
-  m7). To see it: pick another effort while subagents run. Until all of them end, finished background work does not wake the
-  chat, and the "Model switch waiting" bar is hidden while a background MCP or worker call runs. Way out: pick the ticked effort
-  level again. Cause: `State::suspended` (`crates/agent/src/session.rs`) blocks every wake while `switching` is set;
-  `waiting_for_children` (`native_chat.rs`) leaves the bar out when `has_running_calls`. To do: always show the bar while a change
-  waits; let finished work wake the chat when the endpoint stays the same; say why a wake was refused. Branch `fix/silent-wake`
-  is empty.
-
 - **A command that ran and returned a code other than 0 is shown as failed** (native tabs; owner, 2026-12-24). Show a neutral
   "Exit code N" instead, and keep "Failed" for a command that could not run. #216 went another way and was closed.
 
@@ -332,6 +324,8 @@ What Switch does not handle yet (read 2026-12-20, checked again in the code 2026
 - claude-workers items (2026-12-14): closing lost jobs and cancelling a queued job are done there; the concurrency limit, a shared MCP bridge, same-account jobs as subagents (on hold for anthropics/claude-code#97074) and `codexCommand`'s labels are tracked in claude-workers' own `docs/TODO.md` (4b8a170). A queued job can be cancelled by writing `<WORKERS_STATE_DIR>/<job id>.cancel`.
 
 ## Completed follow-ups
+- A pending model change stays visible with Cancel. On the same endpoint, the current model can hear about completed work while other subagents are still running. Covered by automated tests. No Windows window check.
+
 
 - **The m7 branch** (`integrate/m7`, 2026-12-24): #205, #207 and #209 fitted together. Up in an empty box of a native tab recalls the
   last message and no longer enters a waiting permission card. When a turn fails, a message that waited for a goal or a picture

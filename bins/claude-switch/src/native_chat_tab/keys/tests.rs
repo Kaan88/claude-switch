@@ -2510,14 +2510,22 @@ fn model_switch_waiting_for_child_shows_bar_and_cancels() {
     use claude_switch_agent::subagents::ChildState;
 
     let (release_child, child_gate) = std::sync::mpsc::channel();
+    let (release_second, second_gate) = std::sync::mpsc::channel();
     let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
     let start_child = fake::anthropic_turn(
         &[],
-        &[Call(
-            "task_bg",
-            "Task",
-            serde_json::json!({"description": "bg child", "prompt": "Check details", "run_in_background": true}),
-        )],
+        &[
+            Call(
+                "task_bg",
+                "Task",
+                serde_json::json!({"description": "bg child", "prompt": "Check details", "run_in_background": true}),
+            ),
+            Call(
+                "task_second",
+                "Task",
+                serde_json::json!({"description": "second child", "prompt": "Check other details", "run_in_background": true}),
+            ),
+        ],
         Tokens::default(),
     );
     let ask_bash = || {
@@ -2531,9 +2539,12 @@ fn model_switch_waiting_for_child_shows_bar_and_cancels() {
         start_child,
         ask_bash(),
         ask_bash(),
+        ask_bash(),
         say("Started child."),
         fake::Reply::Gate(child_gate, Box::new(say("CHILD_DONE_FOR_SWITCH"))),
+        fake::Reply::Gate(second_gate, Box::new(say("SECOND_DONE_FOR_SWITCH"))),
         say("Parent heard child on A."),
+        say("Parent heard second child on A."),
         say("Title"),
     ];
     let mut f = fixture_with("switch-waits-child", a_replies, script("B"), &|_, _| {});
@@ -2541,23 +2552,28 @@ fn model_switch_waiting_for_child_shows_bar_and_cancels() {
     let b = f.b_name.clone();
     f.say(id, "Start background helper");
     wait(&mut f, "parent and child both ask Bash", |f| {
-        f.st.native_session(id)
-            .is_some_and(|s| s.is_asking() && s.children().iter().any(|c| c.state == ChildState::Asking))
+        f.st.native_session(id).is_some_and(|s| {
+            s.is_asking() && s.children().iter().filter(|c| c.state == ChildState::Asking).count() == 2
+        })
     });
     f.st.native_session(id).unwrap().answer("child_bash", Answer::Reject);
     wait(&mut f, "parent idle and child still asking", |f| {
         f.st.native_session(id).is_some_and(|s| {
-            !s.is_running() && !s.is_asking() && s.children().iter().any(|c| c.state == ChildState::Asking)
+            !s.is_running()
+                && !s.is_asking()
+                && s.children().iter().filter(|c| c.state == ChildState::Asking).count() == 2
         })
     });
-    let child_id = f.st.native_session(id).unwrap().children()[0].id.clone();
-    f.st.native_session(id).unwrap().answer_child(&child_id, "child_bash", Answer::Reject);
-    wait(&mut f, "child running and blocked on gate", |f| {
-        f.a.model_requests().len() >= 5
-            && f.st.native_session(id).is_some_and(|s| s.children().iter().any(|c| c.state == ChildState::Running))
-    });
+    for (i, child) in f.st.native_session(id).unwrap().children().iter().enumerate() {
+        f.st.native_session(id).unwrap().answer_child(&child.id, "child_bash", Answer::Reject);
+        wait(&mut f, "child running and blocked on gate", |f| {
+            f.a.model_requests().len() >= 6 + i
+                && f.st.native_session(id).unwrap().children().iter().filter(|c| c.state == ChildState::Running).count()
+                    == i + 1
+        });
+    }
 
-    // Pick model B while only the background child is running.
+    // Pick model B while both children are running.
     f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
         provider: b,
         id: "sonnet".into(),
@@ -2568,6 +2584,28 @@ fn model_switch_waiting_for_child_shows_bar_and_cancels() {
     assert!(status.native_switch_waiting, "model switch waiting on a child must show the waiting bar");
     assert_eq!(status.notice.as_deref(), Some(crate::native_chat::WAITS_FOR_CHILDREN));
 
+    release_child.send(()).unwrap();
+    wait(&mut f, "first child finished while switching endpoints", |f| {
+        f.st.native_session(id).unwrap().has_pending_news()
+    });
+    wait(&mut f, "report held", |f| {
+        f.st.native_session(id).unwrap().waiting_reports() == Some((1, "Waiting for the model change"))
+    });
+    assert_eq!(f.a.model_requests().len(), 7);
+    // A different model on A can hear the report before the other child finishes.
+    f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+        provider: f.a_name.clone(),
+        id: "other".into(),
+        variant: None,
+    });
+    wait(&mut f, "old model heard the first report", |f| {
+        f.a.model_requests().len() >= 8 && !f.st.native_session(id).unwrap().is_running()
+    });
+    let requests = f.a.model_requests();
+    assert_eq!(requests[7].json()["model"], "sonnet");
+    assert_eq!(requests[7].json()["messages"].to_string().matches("CHILD_DONE_FOR_SWITCH").count(), 1);
+    let status = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+    assert!(status.native_switch_waiting);
     // Cancel from the composer action: switch clears and tab stays on A after child ends.
     f.st.cancel_native_switch(id);
     f.st.drain_opencode_chats(Instant::now());
@@ -2575,9 +2613,9 @@ fn model_switch_waiting_for_child_shows_bar_and_cancels() {
     assert!(!status.native_switch_waiting);
     assert!(f.st.native_meter(id).unwrap().switch.lock().unwrap().is_none());
 
-    release_child.send(()).unwrap();
+    release_second.send(()).unwrap();
     wait(&mut f, "child finished on A", |f| {
-        f.a.model_requests().iter().any(|r| r.json()["messages"].to_string().contains("CHILD_DONE_FOR_SWITCH"))
+        f.a.model_requests().iter().any(|r| r.json()["messages"].to_string().contains("SECOND_DONE_FOR_SWITCH"))
     });
     assert_eq!(f.st.tabs.get(id).unwrap().native.as_ref().unwrap().endpoint, f.a_name);
     assert!(f.b.model_requests().is_empty());

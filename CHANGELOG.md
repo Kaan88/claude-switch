@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- A pending model change stays visible with Cancel. On the same endpoint, the current model can hear about completed work while other subagents are still running.
+
 
 - A native tab no longer stops after 40 steps when a finished background job set it to work, which could end a goal in the middle of the night. Only the limit of 1,000 model calls since your last message is left.
 - A native tab whose handover writer prepares summary parts in the background no longer shows a finished turn as running while a part is written, for up to two minutes. Permission cards and your waiting messages come at once too, and Stop no longer marks the finished turn as stopped.

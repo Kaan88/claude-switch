@@ -3047,6 +3047,25 @@ pub(super) fn state_infobar(status: &Status, native: bool) -> Option<InfoBar> {
             if status.session.is_some() && !status.loaded && !status.wrong_location {
                 return Some(InfoBar::new(Severity::Info, "", "Loading conversation history…").closable(false));
             }
+            let reports = status.native_reports.map(|(n, why)| {
+                let word = if n == 1 { "report" } else { "reports" };
+                format!("{n} {word} waiting · {why}")
+            });
+            if status.native_switch_waiting {
+                let detail = if status.native_writing {
+                    crate::native_chat::WAITS_FOR_SUMMARY
+                } else if status.panels.children.iter().any(|c| c.state.active()) {
+                    crate::native_chat::WAITS_FOR_CHILDREN
+                } else {
+                    "The model changes when the chat is free."
+                };
+                return Some(
+                    InfoBar::new(Severity::Info, "Model switch waiting", reports.unwrap_or_else(|| detail.to_owned()))
+                        .closable(false)
+                        .side_actions(true)
+                        .action_with(NATIVE + crate::native_chat::CANCEL_SWITCH, "Cancel", ActionKind::Secondary),
+                );
+            }
             if let Some(busy) = &status.revert_busy {
                 let text = match busy {
                     RevertBusy::Interrupting { .. } => "Stopping current turn before undo…",
@@ -3148,21 +3167,8 @@ pub(super) fn state_infobar(status: &Status, native: bool) -> Option<InfoBar> {
                     .action_with(NATIVE + crate::native_chat::CANCEL_HANDOVER, "Cancel", ActionKind::Secondary);
                 return Some(bar);
             }
-            if status.native_switch_waiting {
-                let detail = if status.notice.as_deref() == Some(crate::native_chat::WAITS_FOR_CHILDREN)
-                    || (status.panels.children.iter().any(|c| c.state.active())
-                        && status.notice.as_deref() != Some(crate::native_chat::WAITS_FOR_SUMMARY))
-                {
-                    crate::native_chat::WAITS_FOR_CHILDREN
-                } else {
-                    crate::native_chat::WAITS_FOR_SUMMARY
-                };
-                return Some(
-                    InfoBar::new(Severity::Info, "Model switch waiting", detail)
-                        .closable(false)
-                        .side_actions(true)
-                        .action_with(NATIVE + crate::native_chat::CANCEL_SWITCH, "Cancel", ActionKind::Secondary),
-                );
+            if let Some(detail) = reports {
+                return Some(InfoBar::new(Severity::Info, "", detail).closable(false));
             }
             if let Some(line) = &status.native_limit {
                 use crate::native_chat::limit::{ARM, CANCEL, TRY};

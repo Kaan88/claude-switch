@@ -739,6 +739,7 @@ pub struct Status {
     pub next_prompt: Option<String>,
     /// A pending model switch is waiting for an in-flight summary to finish.
     pub(crate) native_switch_waiting: bool,
+    pub(crate) native_reports: Option<(usize, &'static str)>,
     /// The held messages that go by themselves once the pending model change is done.
     pub(crate) native_sends_waiting: Vec<String>,
     /// The held messages that go once a staged undo is redone. Send now makes the undo final instead.

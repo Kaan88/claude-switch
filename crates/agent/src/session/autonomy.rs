@@ -194,8 +194,15 @@ pub const WAITS_FOR_USER: &str = "Waiting for your answer";
 
 impl Inner {
     pub(super) fn admission(&self, state: &State) -> Result<(), &'static str> {
-        if state.closed || state.suspended() || state.handing_over {
+        self.admit(state, false)
+    }
+
+    pub(super) fn admit(&self, state: &State, reporting: bool) -> Result<(), &'static str> {
+        if state.closed || state.selection_invalid || state.handing_over {
             return Err("Paused");
+        }
+        if state.switching && !(reporting && state.report_before_switch) {
+            return Err("Waiting for the model change");
         }
         if !state.asking.is_empty() || self.subagents.as_ref().is_some_and(|s| s.asking()) {
             return Err(WAITS_FOR_USER);

@@ -456,6 +456,8 @@ The saved tab carries the choice across a restart. If the tab is more than 30 mi
 Explicit reset fields in provider errors, timestamps and Claude's local reset notices are supported. An ordinary retry delay does not count as a reset time.
 
 ## In the tab
+- A pending model or effort change waits for running subagents. Finished reports can wake the current model on the same endpoint. Across endpoints they wait for the change. The chat shows the number of waiting reports and why they were held.
+
 
 - Effort **Default** is the provider's own default for that model; Claude Code's `effortLevel` has no
   say. Where the endpoint's model list names a `default_effort` (read with **Read models**), the picker

@@ -484,6 +484,8 @@ struct State {
     answered: bool,
     /// The window moves the tab to another model: automatic work waits for it.
     switching: bool,
+    report_before_switch: bool,
+    wake_refusal: Option<&'static str>,
     /// A pending model pick was invalidated: the session stays suspended for automatic and new
     /// requests until the window clears it on a valid choice.
     selection_invalid: bool,
@@ -2083,6 +2085,18 @@ impl Session {
         self.inner.has_news()
     }
 
+    /// The last refused wake, only while its reports are still waiting.
+    pub fn waiting_reports(&self) -> Option<(usize, &'static str)> {
+        let mut state = self.inner.state.lock().unwrap();
+        let reason = state.wake_refusal?;
+        let n = self.inner.news_count();
+        if n == 0 {
+            state.wake_refusal = None;
+            return None;
+        }
+        Some((n, reason))
+    }
+
     /// True only when finished background work waits AND an automatic wake turn is actually
     /// permitted to deliver it (waking enabled, not quiet/stopped, not handing over, no staged
     /// undo, within budget).
@@ -2185,26 +2199,28 @@ impl Session {
         let (mut state, _) = self.action_state().map_err(|e| e.to_string())?;
         // Exhaustively destructure State so any new field forces an explicit carry/wait/drop choice.
         let State {
-            running,              // waited for: checked below
-            cancel: _,            // dropped: no turn is running
-            idle_summary: _,      // waited for: window waits while live.writing()
-            suggestion_cancel: _, // dropped: old session's in-flight suggestion is cancelled below
-            stop_generation: _,   // dropped: fresh stop generation on replacement
-            summary_writer: _,    // as `idle_summary`
-            settling,             // carried: the gateway knows the conversation by its name
-            next: _,              // none: no turn is running or about to
-            queue: _,             // dropped: no turn is running / empty at rest
-            asking,               // waited for: checked below
-            deadlines: _,         // dropped: no call is asking
-            recovered: _,         // dropped: no call is asking
-            answer_timer: _,      // dropped: the old session's timer ends when it closes
-            quiet,                // carried: copied to replacement after redirect_running
-            handing_over: _,      // waited for: window waits while live.writing()
-            handover_cancel: _,   // the same
-            closed: _,            // dropped: old session is marked closed once open succeeds
-            answered: _,          // dropped: no turn is running
-            switching: _,         // carried by window's Meter::transfer_to into replacement
-            selection_invalid: _, // carried by window's Meter::transfer_to into replacement
+            running,                 // waited for: checked below
+            cancel: _,               // dropped: no turn is running
+            idle_summary: _,         // waited for: window waits while live.writing()
+            suggestion_cancel: _,    // dropped: old session's in-flight suggestion is cancelled below
+            stop_generation: _,      // dropped: fresh stop generation on replacement
+            summary_writer: _,       // as `idle_summary`
+            settling,                // carried: the gateway knows the conversation by its name
+            next: _,                 // none: no turn is running or about to
+            queue: _,                // dropped: no turn is running / empty at rest
+            asking,                  // waited for: checked below
+            deadlines: _,            // dropped: no call is asking
+            recovered: _,            // dropped: no call is asking
+            answer_timer: _,         // dropped: the old session's timer ends when it closes
+            quiet,                   // carried: copied to replacement after redirect_running
+            handing_over: _,         // waited for: window waits while live.writing()
+            handover_cancel: _,      // the same
+            closed: _,               // dropped: old session is marked closed once open succeeds
+            answered: _,             // dropped: no turn is running
+            report_before_switch: _, // recomputed for the destination
+            wake_refusal: _,         // the replacement rechecks its ledger
+            switching: _,            // carried by window's Meter::transfer_to into replacement
+            selection_invalid: _,    // carried by window's Meter::transfer_to into replacement
         } = &*state;
         if *running || !asking.is_empty() {
             return Err("Wait for the turn to finish.".into());
@@ -3334,10 +3350,20 @@ impl Session {
 
     /// The window is moving the tab to another model (`pending`): automatic work waits for it.
     pub fn switching(&self, pending: bool) {
+        self.set_switch(pending, false);
+    }
+
+    /// Only reporting is allowed on the old model while waiting for a change on the same endpoint.
+    pub fn switching_on_endpoint(&self) {
+        self.set_switch(true, true);
+    }
+
+    fn set_switch(&self, pending: bool, report: bool) {
         let wake = {
             let mut state = self.inner.state.lock().unwrap();
             state.switching = pending;
-            !state.suspended()
+            state.report_before_switch = report;
+            !state.suspended() || report
         };
         if wake {
             self.inner.wake_soon();
@@ -4051,22 +4077,25 @@ impl Inner {
 
     /// Background work that ended and the conversation does not tell the model of.
     fn has_news(&self) -> bool {
-        let current = self.store.delivery();
-        let scan = current.get().unwrap();
-        // Compaction can install a notice during the gather delay. The next
-        // inference already has it, but still needs to start if allowed.
-        scan.last_notice
-            || !self.tools.context().shells.pending_for(scan, Delivery::Automatic, self.shell_owner_filter()).is_empty()
+        self.news_count() != 0
     }
 
-    /// Whether background work that ended may go to the model now without the user.
+    fn news_count(&self) -> usize {
+        let current = self.store.delivery();
+        let scan = current.get().unwrap();
+        scan.last_reports
+            + self.tools.context().shells.pending_for(scan, Delivery::Automatic, self.shell_owner_filter()).len()
+    }
+
+    fn wake_admission(&self, state: &State) -> Result<(), &'static str> {
+        if !self.config.wake || state.quiet {
+            return Err("Waiting for your next message");
+        }
+        self.admit(state, true)
+    }
+
     fn may_wake(&self, state: &State) -> bool {
-        self.config.wake
-            && !state.quiet
-            && !state.handing_over
-            && !state.closed
-            && self.has_news()
-            && self.may_continue(state)
+        self.wake_admission(state).is_ok() && self.has_news()
     }
 
     /// Whether the program may start automatic work now: a goal's round, a review or a wake.
@@ -4104,9 +4133,14 @@ impl Inner {
     fn wake_now(&self) -> Option<CancellationToken> {
         // Not at rest: the running turn takes the news, or the one after the answer does.
         // A staged undo waits for the user: a turn would make it final.
-        let mut state = self.at_rest()?;
+        let mut state = self.state.lock().unwrap();
+        if state.closed || !self.has_news() {
+            return None;
+        }
         panics::point(&self.id, "wake");
-        if !self.may_wake(&state) || self.undo.staged().is_some() {
+        let admission = if state.running { Err("Waiting for this turn") } else { self.wake_admission(&state) };
+        state.wake_refusal = admission.err();
+        if state.wake_refusal.is_some() {
             drop(state);
             self.events.wake();
             return None;

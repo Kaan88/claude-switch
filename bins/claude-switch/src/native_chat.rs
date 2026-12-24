@@ -2369,6 +2369,8 @@ impl Inner {
                 const WAIT: &str = "The model changes once this turn is over.";
                 let shown = self.status.model.as_ref() == Some(&m);
                 let rebinding = self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed);
+                let same_endpoint =
+                    !rebinding && self.status.model.as_ref().is_some_and(|old| old.provider == m.provider);
                 let queued = {
                     let mut pending = self.meter.switch.lock().unwrap();
                     if pending.as_ref().is_some_and(|old| old.provider != m.provider) {
@@ -2385,7 +2387,11 @@ impl Inner {
                 };
                 if queued {
                     self.meter.limit.lock().unwrap().clear();
-                    self.session.switching(true);
+                    if same_endpoint {
+                        self.session.switching_on_endpoint();
+                    } else {
+                        self.session.switching(true);
+                    }
                     self.meter.selection_invalid.store(false, std::sync::atomic::Ordering::Release);
                     self.session.selection_invalid(false);
                     if self.session.is_running() || self.session.is_asking() {
@@ -3341,14 +3347,12 @@ impl Inner {
         let children = self.status.panels.children.iter().any(|c| c.state.active());
         let idle = own_idle && !children;
         let switching = self.meter.switch.lock().unwrap().is_some();
-        let waiting_for_summary = switching && self.meter.writing.load(std::sync::atomic::Ordering::Acquire);
-        let waiting_for_children = switching
-            && !waiting_for_summary
-            && !self.session.is_running()
-            && !self.session.is_asking()
-            && !self.meter.has_running_calls()
-            && self.session.has_active_children();
-        let switch_waiting = waiting_for_summary || waiting_for_children;
+        let reports = self.session.waiting_reports();
+        if self.status.native_reports != reports {
+            self.status.native_reports = reports;
+            self.status_changed = true;
+        }
+        let switch_waiting = switching;
         if self.status.native_switch_waiting != switch_waiting {
             self.status.native_switch_waiting = switch_waiting;
             if !switch_waiting && matches!(self.status.notice.as_deref(), Some(WAITS_FOR_SUMMARY | WAITS_FOR_CHILDREN))
