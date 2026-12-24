@@ -27,8 +27,9 @@ use crate::state::AppState;
 pub const WORKERS: &str = "Workers";
 
 /// The ids of both pages: notes and values first, then the buttons.
-const FIRST: u32 = 9000;
-const NOTE: u32 = 9000;
+const FIRST: u32 = 8900;
+// Up to MAX network warnings plus the advice, setup and handover notes.
+const NOTE: u32 = FIRST;
 const NOTES: u32 = 9100;
 const VALUE: u32 = 9100;
 const VALUES: u32 = 9300;
@@ -73,7 +74,7 @@ thread_local! {
 }
 
 /// The bridge files and installed runners are checked together on a worker thread.
-fn read(roots: &claude_switch_core::Roots) -> (Known, Vec<String>) {
+fn read(roots: &claude_switch_core::Roots, show_usage: bool) -> (Known, Vec<String>) {
     let json = |path: PathBuf| std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok());
     let file: serde_json::Value = json(roots.workers_file()).unwrap_or_default();
     let settings: serde_json::Value = json(roots.primary_cli_dir().join("settings.json")).unwrap_or_default();
@@ -99,7 +100,11 @@ fn read(roots: &claude_switch_core::Roots) -> (Known, Vec<String>) {
             workers,
             unavailable,
             defaults: Defaults { claude: workers::claude_default(&settings), codex: workers::codex_default(&codex) },
-            plans: Plans::read(&claude_switch_core::bridge::folder(), &codex_home, claude_switch_core::usage::now_ms()),
+            plans: if show_usage {
+                Plans::read(&claude_switch_core::bridge::folder(), &codex_home, claude_switch_core::usage::now_ms())
+            } else {
+                Plans::default()
+            },
         },
         claude_switch_core::helpers::workers_notes(&pieces),
     )
@@ -110,7 +115,8 @@ pub(crate) fn start_read(st: &mut AppState) {
     if let Some(roots) = st.source.roots().cloned()
         && st.worker_tests.reading.is_none()
     {
-        st.worker_tests.reading = Job::start(st.wake_fn(), move |_, _| read(&roots)).ok();
+        let show_usage = st.config.show_usage;
+        st.worker_tests.reading = Job::start(st.wake_fn(), move |_, _| read(&roots, show_usage)).ok();
     }
 }
 
@@ -194,10 +200,13 @@ fn claude_plan(st: &AppState) -> Option<(String, Option<&Reading>)> {
         WorkersUse::Account(slug) => slug.clone(),
     };
     let account = st.config.accounts.iter().find(|a| a.slug == slug || a.name == slug)?;
-    Some((account.name.clone(), if st.config.show_usage { st.usage.reading(&account.slug) } else { None }))
+    Some((account.name.clone(), st.usage.reading(&account.slug)))
 }
 
 fn reading_of<'a>(st: &'a AppState, k: &'a Known, w: &Worker) -> Option<&'a Reading> {
+    if !st.config.show_usage {
+        return None;
+    }
     if w.runs == Runs::Claude { claude_plan(st).and_then(|(_, reading)| reading) } else { k.plans.of(w) }
 }
 
@@ -317,7 +326,9 @@ pub(crate) fn rows(st: &AppState) -> Vec<Row> {
     let k = known();
     let mut n = NOTE;
     let mut rows = vec![Row::header("Workers")];
-    if !k.installed && !st.source.is_demo() {
+    if st.worker_tests.reading.is_some() && k.workers.is_empty() {
+        rows.push(note(&mut n, "Reading worker settings…"));
+    } else if !k.installed && !st.source.is_demo() {
         rows.extend([
             note(&mut n, "claude-workers is not installed, so there are no workers."),
             note(&mut n, "Everything else in Switch works with Claude Code alone."),
@@ -754,5 +765,21 @@ Log: C:/x"
         load(&mut st);
         assert!(st.worker_tests.estimates.is_empty());
         assert!(st.worker_tests.running.is_empty());
+    }
+
+    #[test]
+    fn a_full_page_of_network_warnings_keeps_each_control_distinct() {
+        let mut st = AppState::new(Source::Demo, Some(true), Default::default());
+        load(&mut st);
+        let mut k = known();
+        let codex = k.workers[1].clone();
+        k.workers = (0..MAX).map(|n| Worker { name: format!("worker-{n}"), ..codex.clone() }).collect();
+        remember(k);
+        for row in rows(&st) {
+            if let Row::Toggle { id, .. } = row {
+                assert!((NOTE..NOTES).contains(&id));
+            }
+        }
+        remember(demo());
     }
 }
