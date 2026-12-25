@@ -1699,10 +1699,10 @@ impl BarTone {
 
 #[derive(Clone, Copy)]
 enum StatTone {
-    Warn,
-    Danger,
     Normal,
     Muted,
+    Warn,
+    Danger,
 }
 
 impl StatTone {
