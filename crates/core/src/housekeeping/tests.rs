@@ -15,7 +15,7 @@ pub(super) fn git_global_config() -> std::ffi::OsString {
 /// Git in `dir`, as a fixture's author, with no system or user configuration. Without the upkeep a
 /// commit starts: on macOS and Linux it goes on in the background and touches the repository while
 /// a test compares its files.
-fn run(dir: &Path, args: &[&str]) -> String {
+pub(super) fn run(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .args(["-c", "maintenance.auto=false"])
         .arg("-C")
@@ -34,7 +34,7 @@ fn run(dir: &Path, args: &[&str]) -> String {
 }
 
 /// A repository `repo` on `main` with one commit, ignoring `target/`.
-fn repo(root: &Path) -> Option<PathBuf> {
+pub(super) fn repo(root: &Path) -> Option<PathBuf> {
     if let Err(error) = check_git_version() {
         assert!(error.to_string().contains("requires Git 2.45.1"), "{error}");
         return None;
@@ -1158,6 +1158,35 @@ mod removal {
         std::fs::remove_file(trees.join("done/.gitignore")).unwrap();
         let done = canonical(&trees.join("done")).unwrap();
         Some((main, done))
+    }
+
+    #[test]
+    fn confirmation_binds_the_worktree_and_names_every_ignored_file() {
+        use crate::housekeeping::remove::preview;
+        let mut place = Place::new("hk-linked");
+        let Some(main) = repo(&place.base) else { return };
+        place.in_use.home = Some(place.base.clone());
+        run(&main, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        run(&main, &["worktree", "add", "-q", "-b", "topic", "../linked"]);
+        let path = place.base.join("linked");
+        put(&path.join("target/my draft"), "mine");
+        rest(&path);
+        let item = preview(&main, &path, &place.in_use).unwrap();
+        assert!(matches!(&item, Removal::Worktree {ignored, ..} if ignored == &[PathBuf::from("target/my draft")]));
+        place.in_use.busy.push(main.clone());
+        assert!(preview(&main, &path, &place.in_use).is_err());
+        place.in_use.busy.clear();
+        put(&path.join("target/later"), "also mine");
+        rest(&path);
+        assert_ne!(preview(&main, &path, &place.in_use).unwrap(), item);
+        assert!(place.remove(&item).is_err());
+        assert!(path.join("target/later").is_file());
+        #[cfg(windows)]
+        {
+            let fresh = preview(&main, &path, &place.in_use).unwrap();
+            place.remove(&fresh).unwrap();
+            assert!(main.join(".git/worktrees/linked").exists());
+        }
     }
 
     #[test]

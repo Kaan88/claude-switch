@@ -1,6 +1,5 @@
 //! What Housekeeping moves to the Recycle Bin once the user chose and confirmed it: cargo build
-//! folders (on Windows), empty former worktrees and old handover notes. Git worktrees are only
-//! listed.
+//! folders and checked Git worktrees on Windows, empty former worktrees and old handover notes.
 //!
 //! A list is old the moment it is drawn, so [`remove`] trusts nothing of it but the path: whether
 //! the thing is still what it was, whether anything works in it and whether something in it was
@@ -16,10 +15,14 @@ use crate::delete::{Bin, Held};
 use crate::marks::Marks;
 use crate::{Config, Roots};
 
+mod registration;
+mod contents;
+
 /// One thing a row stands for.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Removal {
     Build(PathBuf),
+    Worktree { repo: PathBuf, path: PathBuf, identity: String, registration: String, ignored: Vec<PathBuf> },
     /// A folder with nothing but the `.git` file of a worktree Git no longer knows.
     Former {
         repo: PathBuf,
@@ -31,7 +34,7 @@ pub enum Removal {
 impl Removal {
     pub fn path(&self) -> &Path {
         match self {
-            Self::Build(path) | Self::Former { path, .. } | Self::Note(path) => path,
+            Self::Worktree { path, .. } | Self::Build(path) | Self::Former { path, .. } | Self::Note(path) => path,
         }
     }
 }
@@ -213,6 +216,28 @@ pub fn remove(
 ) -> Result<(), String> {
     let go_on = || check_cancelled(cancelled);
     match item {
+        Removal::Worktree { repo, path, identity, registration, .. } => {
+            if !cfg!(windows) {
+                return Err("Switch moves Git worktrees only on Windows.".into());
+            }
+            let held = folder(path)?;
+            if held.identity() != *identity {
+                return Err("The worktree folder changed.".into());
+            }
+            let verify = || {
+                go_on()?;
+                if &preview(repo, path, &in_use()?)? != item {
+                    return Err("The worktree changed since the scan.".into());
+                }
+                idle(repo, path, &in_use()?)?;
+                if &registration::verify(repo, path)? != registration {
+                    return Err("The Git registration changed.".into());
+                }
+                go_on()
+            };
+            verify()?;
+            recycle(&held, bin, verify)
+        }
         Removal::Note(path) => crate::compact::recycle_note(roots, path, &|| Ok(in_use()?.active), &go_on, bin),
         Removal::Build(_) if !cfg!(windows) => Err(ONLY_ON_WINDOWS.to_owned()),
         Removal::Build(path) => remove_build(path, in_use, bin, cancelled),
@@ -223,6 +248,28 @@ pub fn remove(
             recycle(&held, bin, || may_go().and_then(|()| go_on()))
         }
     }
+}
+
+fn idle(repo: &Path, path: &Path, places: &Places) -> Result<(), String> {
+    let busy = Busy::new(&places.busy);
+    if places.home.is_none() || holds_home(path, places.home.as_deref()) ||
+       places.busy.iter().any(|b| !b.is_absolute() || canonical(b).is_none()) ||
+       busy.holds(repo) || busy.holds(path) {
+        return Err("Switch could not confirm that the repository and worktree are idle.".into());
+    }
+    Ok(())
+}
+
+pub(super) fn preview(repo: &Path, path: &Path, places: &Places) -> Result<Removal, String> {
+    idle(repo, path, places)?;
+    let held = folder(path)?;
+    let identity = held.identity();
+    let registration = registration::verify(repo, path)?;
+    let ignored = contents::inspect(path)?;
+    if folder(path)?.identity() != identity || registration::verify(repo, path)? != registration {
+        return Err("The worktree changed during the check.".into());
+    }
+    Ok(Removal::Worktree { repo: repo.to_owned(), path: path.to_owned(), identity, registration, ignored })
 }
 
 fn check_cancelled(cancelled: &dyn Fn() -> bool) -> Result<(), String> {

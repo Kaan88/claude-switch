@@ -708,6 +708,7 @@ fn demo() -> Found {
         size,
         busy: false,
         history_error: None,
+        removal: None,
     };
     let build =
         Build { path: drive.join("cargo-build").join("tiles"), drive: drive.clone(), size: 14_800_000_000, kept: None };
@@ -955,6 +956,15 @@ impl Housekeeping {
                 text.push_str(&format!("{}, {size}:\n", Report::counted(kind, of.len())));
                 for pick in of {
                     text.push_str(&format!("{}\n", pick.removal.path().display()));
+                    if let Removal::Worktree { ignored, .. } = &pick.removal {
+                        text.push_str(&format!(
+                            "Switch leaves the Git registration in place. {} ignored files will move with it.\n",
+                            ignored.len()
+                        ));
+                        for file in ignored {
+                            text.push_str(&format!("  {}\n", file.display()));
+                        }
+                    }
                 }
                 text.push('\n');
             }

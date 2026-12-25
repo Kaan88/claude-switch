@@ -86,6 +86,8 @@ pub struct Worktree {
     pub busy: bool,
     /// A failure to read commit history.
     pub history_error: Option<String>,
+    /// The inventory worker alone prepares the exact choice shown for confirmation.
+    pub removal: Option<Result<remove::Removal, String>>,
 }
 
 /// A folder that once was a worktree: its `.git` file names a worktree record git no longer has.
@@ -201,7 +203,14 @@ pub fn scan(places: &Places, roots: &Roots, config: &Config, known: &HashSet<Str
     let mut registered_trees: HashSet<String> = HashSet::new();
     for main in repos.iter().filter(|_| git_available) {
         match worktrees(main, &busy) {
-            Ok(list) => {
+            Ok(mut list) => {
+                if cfg!(windows) {
+                    for w in &mut list {
+                        if !w.gone && !w.busy && !w.locked && !w.prunable && w.history_error.is_none() && w.merged == Some(true) && w.unpushed == 0 {
+                            w.removal = Some(remove::preview(&w.repo, &w.path, places));
+                        }
+                    }
+                }
                 confirmed_repos.insert(key(main));
                 registered_trees.insert(key(main));
                 for w in &list {
@@ -679,7 +688,7 @@ fn read_worktree(repo: &Path, base: Option<String>, l: Listed, busy: &Busy) -> W
         prunable: l.prunable,
         gone,
         size: 0,
-        history_error: None,
+        history_error: None, removal: None,
     };
     w.history_error = read_commit_state(&mut w, &l.head).err().map(|e| e.to_string());
     w

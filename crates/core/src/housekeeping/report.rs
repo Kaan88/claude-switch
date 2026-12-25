@@ -48,7 +48,7 @@ impl GroupKind {
     pub fn about(self) -> &'static str {
         match self {
             Self::BuildFolders => "Cargo makes its output again with the next build",
-            Self::Worktrees => "Only listed; Git takes one away with git worktree remove",
+            Self::Worktrees => "On Windows, only idle, clean worktrees with merged and pushed commits can go",
             Self::FormerWorktrees => "Git no longer knows them; removable when nothing but its marker is left",
             Self::HandoverNotes => "Removable a day after they were saved, unless they wait to be opened",
             Self::SessionMarks => "Names and pins of sessions that are gone; Switch clears them after 90 days",
@@ -377,11 +377,11 @@ fn worktree_item(w: &Worktree) -> ReportItem {
         safety,
         action: ItemAction::CopyCommand(command),
         open_folder: (!w.gone).then(|| w.path.clone()),
-        removal: Err(worktree_stays(w)),
+        removal: w.removal.clone().unwrap_or_else(|| Err(worktree_stays(w))),
     }
 }
 
-/// Worktrees are only listed: Switch cannot yet tell for certain that nobody needs one.
+/// Explain a missing or ineligible checkout.
 fn worktree_stays(w: &Worktree) -> String {
     let state = if w.gone {
         return "Its folder is already gone. Copy command gives a preview of what Git would clear.".into();
@@ -398,7 +398,7 @@ fn worktree_stays(w: &Worktree) -> String {
     } else {
         "Its commits are merged and pushed."
     };
-    format!("{state} Switch only lists worktrees; git worktree remove takes one away.")
+    format!("{state} Switch only lists worktrees that cannot safely go.")
 }
 
 fn worktree_assessment(w: &Worktree) -> (Safety, String) {
@@ -646,7 +646,7 @@ mod tests {
             gone: false,
             size,
             busy: false,
-            history_error: None,
+            history_error: None, removal: None,
         }
     }
 
