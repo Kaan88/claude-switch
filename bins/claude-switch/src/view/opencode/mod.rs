@@ -2480,6 +2480,12 @@ impl OpenCodePane {
                 }
                 Some(PaneEvent::Redraw)
             }
+            ComposerAction::Workflows(on) => {
+                if !self.port.send(Command::Workflows(on)) {
+                    self.composer.set_notice("Could not change that right now — try again.");
+                }
+                Some(PaneEvent::Redraw)
+            }
             ComposerAction::PickAgent(agent) => {
                 if !self.port.send(Command::Agent(agent)) {
                     self.composer.set_notice("Could not change agent right now — try again.");

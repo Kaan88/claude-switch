@@ -735,6 +735,9 @@ pub struct RetryStatus {
 /// Everything the pane shows beside the conversation. Sent whole when any of it changes.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Status {
+    /// A native chat: whether the agent may start workflows by itself. `None` elsewhere, where
+    /// the effort menu has no such choice.
+    pub(crate) native_workflows: Option<bool>,
     pub(crate) native_limit: Option<crate::native_chat::limit::Line>,
     pub(crate) native_goal: Option<crate::native_chat::goal::Line>,
     /// One suggested follow-up prompt after a completed native turn (accepted with Tab).
@@ -882,6 +885,13 @@ pub enum Update {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     ViewChild(Option<String>),
+    /// Pauses, resumes or stops the workflow `id` of a native chat.
+    Workflow {
+        id: String,
+        act: super::panels::FlowAct,
+    },
+    /// The native agent may start workflows by itself (`true`), or only when the user asks.
+    Workflows(bool),
     RetryHistory,
     CheckSession {
         request: u64,
