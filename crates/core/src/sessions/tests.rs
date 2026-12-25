@@ -41,13 +41,14 @@ fn the_custom_title_beats_the_ai_title_and_the_last_one_wins() {
         r#"{"type":"ai-title","aiTitle":"Generated later","sessionId":"s"}"#.to_string(),
     ];
     let s = read_transcript(&transcript(&t.0, "a", &lines)).unwrap();
-    assert_eq!(s.title, "Second name");
+    assert_eq!((s.title.as_str(), s.named), ("Second name", true));
     let lines = [
         user("hello"),
         r#"{"type":"ai-title","aiTitle":"One"}"#.into(),
         r#"{"type":"ai-title","aiTitle":"Two"}"#.into(),
     ];
-    assert_eq!(read_transcript(&transcript(&t.0, "b", &lines)).unwrap().title, "Two");
+    let s = read_transcript(&transcript(&t.0, "b", &lines)).unwrap();
+    assert_eq!((s.title.as_str(), s.named), ("Two", false));
 }
 
 #[test]
@@ -281,6 +282,7 @@ fn session(id: &str, cwd: &str, at: u64) -> Session {
         id: id.into(),
         kind: crate::SessionKind::Claude,
         title: id.into(),
+        named: false,
         last_prompt: String::new(),
         grouping: Default::default(),
         turn_ended: false,

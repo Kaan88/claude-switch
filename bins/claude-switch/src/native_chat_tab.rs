@@ -2278,6 +2278,7 @@ impl AppState {
                         file: PathBuf::new(),
                         cwd: effective_folder,
                         title: t.rename.clone().unwrap_or_else(|| shown_model(&native.model).into_owned()),
+                        named: false,
                         last_prompt: String::new(),
                         grouping: Default::default(),
                         turn_ended: true,

@@ -5151,8 +5151,13 @@ tail cannot reliably be distinguished from the previous turn.
 
 The head says what happened and where ("Finished · project"), where the tab knows it: a JSON tab
 from its requests and results, a terminal tab from its permission prompt and the transcript's end
-of a turn. The place is the user's name for the session, else the project's folder. After a bell
-alone the head is the tab's name.
+of a turn. A turn whose last record is an API error or a usage limit (`isApiErrorMessage`) has
+"Failed", also in a JSON tab whose transcript is read before the process says so. The place is the
+user's name for the session, else the project's folder. The name is the one given in Switch, else
+the `custom-title` record that Claude Code's `/rename` writes, once the Sessions list has read it.
+A title that Claude Code generated is never in the head. After a bell alone, or a request that Chat
+could not read or answer, the head is the place alone. A plain shell has no place: its bell shows the
+tab's name.
 
 A native tab uses the same visibility check, settings and heads (`docs/NATIVE-AGENT.md`). The chat
 reports outstanding permissions and questions from its own session and confirmed children.

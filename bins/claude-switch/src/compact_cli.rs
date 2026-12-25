@@ -1064,6 +1064,7 @@ mod tests {
             transcript_ms,
             last_active_ms,
             title: id.into(),
+            named: false,
             last_prompt: String::new(),
             grouping: Default::default(),
             turn_ended: false,
