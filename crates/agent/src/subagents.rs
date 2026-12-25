@@ -177,6 +177,35 @@ impl ChildRecord {
     }
 }
 
+/// What a child did and used since its latest start, for the window. A child of an earlier opening
+/// of the session has none of it: its transcript has the rest.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChildWork {
+    /// Its last tool call: the tool and what it was for, in one line.
+    pub last_tool: Option<String>,
+    /// The start of the text it writes, or wrote last.
+    pub text: Option<Arc<str>>,
+    /// Its last message, or why there is none, once it ended.
+    pub result: Option<Arc<str>>,
+    /// The sum of its model calls.
+    pub usage: Option<crate::Usage>,
+    /// What those cost, by the catalogue's prices; `None` when one has no price.
+    pub cost_nanos: Option<u64>,
+}
+
+/// How much of a child's running text the window gets.
+const TEXT_START: usize = 1200;
+
+impl ChildWork {
+    fn count(&mut self, usage: crate::Usage, nanos: Option<u64>) {
+        self.cost_nanos = match self.usage {
+            None => nanos,
+            Some(_) => self.cost_nanos.zip(nanos).map(|(a, b)| a.saturating_add(b)),
+        };
+        self.usage = Some(self.usage.map_or(usage, |before| before.plus(usage)));
+    }
+}
+
 /// One child as the Agents tab shows it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChildInfo {
@@ -195,6 +224,7 @@ pub struct ChildInfo {
     pub asks: Vec<ChildAsk>,
     /// Its model call waits this long for a busy gateway ([`Event::Busy`]).
     pub busy: Option<std::time::Duration>,
+    pub work: ChildWork,
 }
 
 struct Child {
@@ -427,6 +457,7 @@ struct Run {
     asks: Vec<ChildAsk>,
     result: Option<Result<String, String>>,
     busy: Option<std::time::Duration>,
+    work: ChildWork,
 }
 
 const FAULT: &str = "The subagent ended because of an internal fault in Switch.";
@@ -578,6 +609,16 @@ impl Subagents {
         })
     }
 
+    /// A tool call in one line: the tool, and what its input says it is for.
+    fn tool_line(&self, name: &str, input: &Value) -> String {
+        let about = ["description", "command", "file_path", "pattern", "query", "url", "path"]
+            .iter()
+            .find_map(|key| input.get(key)?.as_str())
+            .unwrap_or("");
+        let line = self.masked(&format!("{name} {about}"));
+        line.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect()
+    }
+
     /// What the parent keeps out of its files, kept out of `text` too.
     pub(crate) fn masked(&self, text: &str) -> String {
         self.used.held().text(text).into_owned()
@@ -662,6 +703,7 @@ impl Subagents {
                 asks: Vec::new(),
                 result: None,
                 busy: None,
+                work: ChildWork::default(),
             }),
             stop: AtomicBool::new(false),
             finished: tokio::sync::Notify::new(),
@@ -971,6 +1013,7 @@ impl Subagents {
                 ended_ms: c.ended_ms,
                 asks: Vec::new(),
                 busy: None,
+                work: ChildWork::default(),
             });
         }
         list.extend(children.iter().map(|c| {
@@ -988,6 +1031,7 @@ impl Subagents {
                 ended_ms: run.ended_ms,
                 asks: run.asks.clone(),
                 busy: run.busy,
+                work: run.work.clone(),
             }
         }));
         list
@@ -1322,6 +1366,7 @@ impl Subagents {
                 asks: Vec::new(),
                 result: None,
                 busy: None,
+                work: ChildWork::default(),
             }),
             stop: AtomicBool::new(false),
             finished: tokio::sync::Notify::new(),
@@ -1396,6 +1441,9 @@ impl Subagents {
             run.ended_ms = Some(ended);
             run.asks.clear();
             run.busy = None;
+            run.work.result = Some(match &result {
+                Ok(text) | Err(text) => text.as_str().into(),
+            });
             run.result = Some(result);
             drop(run);
             child.finished.notify_waiters();
@@ -1563,6 +1611,7 @@ impl Subagents {
                         }
                         let nanos = crate::history::child_cost::price(session.catalogue(), &child.model, &usage);
                         self.costs.lock().unwrap().note(&child.id, nanos);
+                        child.run.lock().unwrap().work.count(usage, nanos);
                         if matches!(e, Event::OtherUsage(_))
                             && !session.record_child_extra(nanos)
                             && let Some(relay) = self.relay.get()
@@ -1582,8 +1631,21 @@ impl Subagents {
                     }
                     // Settled without this side: nobody answered the card in time.
                     Event::ToolResult { id, .. } => self.card_gone(child, &id),
-                    Event::Text { text: piece, .. } => text.push_str(&piece),
-                    Event::ToolCall { .. } => text.clear(),
+                    Event::Text { text: piece, .. } => {
+                        let start = text.len() < TEXT_START;
+                        text.push_str(&piece);
+                        if start && !text.trim().is_empty() {
+                            let head: String = text.chars().take(TEXT_START).collect();
+                            // The end may be the first half of a key.
+                            let head = self.masked(&head);
+                            let head = self.used.held().ended_text(&head);
+                            child.run.lock().unwrap().work.text = Some(head.into());
+                        }
+                    }
+                    Event::ToolCall { name, input, .. } => {
+                        text.clear();
+                        child.run.lock().unwrap().work.last_tool = Some(self.tool_line(&name, &input));
+                    }
                     Event::Idle(e) => {
                         if e == End::Done {
                             answers.push(std::mem::take(&mut text));

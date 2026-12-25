@@ -114,6 +114,40 @@ fn a_task_runs_a_child_on_the_model_it_names_and_answers_with_its_last_message()
 }
 
 #[test]
+fn what_a_child_did_and_used_is_known_without_the_keys() {
+    const KEY: &str = "fixture-secret-key";
+    let tokens = |input, output| Tokens { input, output, ..Default::default() };
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("t1", "Task", json!({"description": "Find x", "prompt": "Where is x?"}))],
+            tokens(900, 90),
+        ),
+        fake::anthropic_turn(
+            &["I look for it with fixture-secret-key first."],
+            &[Call("g", "Grep", json!({"pattern": "needle fixture-secret-key"}))],
+            tokens(100, 10),
+        ),
+        fake::anthropic_turn(&["x is in lib.rs, not in fixture-secret-key."], &[], tokens(200, 20)),
+        fake::anthropic_turn(&["Done."], &[], tokens(900, 90)),
+    ]);
+    let (s, wake) = open_with(&model, "work", |config| {
+        let mut changed = Config::new(Format::Anthropic, &model.url, Secret::new(KEY), "sonnet");
+        changed.cwd = config.cwd.clone();
+        changed.claude_home = None;
+        *config = changed;
+    });
+    s.send("look for x");
+    until(&s, &wake, "idle", idle);
+    let work = s.children()[0].work.clone();
+    assert_eq!(work.last_tool.as_deref(), Some("Grep needle [key removed]"));
+    assert_eq!(work.text.as_deref(), Some("x is in lib.rs, not in [key removed]."));
+    assert_eq!(work.result.as_deref(), Some("x is in lib.rs, not in [key removed]."));
+    let used = work.usage.expect("its own calls are counted");
+    assert_eq!((used.input, used.output), (300, 30), "not the parent's");
+}
+
+#[test]
 fn a_task_sets_an_effort_its_model_takes() {
     let task = |id, extra: serde_json::Value| {
         let mut input = json!({"description": "Look", "prompt": "Look"});
