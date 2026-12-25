@@ -1418,6 +1418,9 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
             if st.native_page.signing_in.as_ref() == Some(&name)
                 || st.native_page.revoking.iter().any(|(n, _)| n == &name) =>
         {
+            if part == REMOVE {
+                st.toast("Wait for the account change to finish, then try Remove again.".into(), Instant::now());
+            }
             return false;
         }
         (SIGN_IN, None) => sign_in(st, i, false),
@@ -1432,6 +1435,10 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
         (READ_MODELS, None) => start(st, i, true),
         (TEST, None) => start(st, i, false),
         (REMOVE, None) => {
+            if st.config_damaged {
+                st.error("The endpoint was not removed", "Repair the settings file first, then try again.".into());
+                return false;
+            }
             let chatgpt = st.config.native_agent.endpoints[i].chatgpt;
             if chatgpt && !sign_out(st, &name) {
                 return false;
@@ -2432,6 +2439,17 @@ mod tests {
         apply(&mut st, BROWSER, Some(Value::Bool(false)));
         assert!(!st.config.native_agent.mcp[0].enabled);
         assert_eq!(st.config.native_agent.mcp.len(), 1, "kept, off");
+    }
+
+    #[test]
+    fn remove_chatgpt_refuses_before_signing_out_when_settings_cannot_be_saved() {
+        let mut st = demo();
+        apply(&mut st, ADD_CHATGPT, None);
+        st.config_damaged = true;
+        st.info = None;
+        apply(&mut st, id(0, REMOVE), None);
+        assert_eq!(st.config.native_agent.endpoints.len(), 1);
+        assert_eq!(st.info.as_ref().unwrap().title(), "The endpoint was not removed");
     }
 
     #[test]

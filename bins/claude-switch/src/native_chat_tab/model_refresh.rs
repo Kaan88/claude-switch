@@ -1143,6 +1143,59 @@ mod tests {
     }
 
     #[test]
+    fn remove_chatgpt_during_an_older_refused_save_reaches_disk() {
+        use claude_switch_core::grouping::Mode;
+        let plan = Endpoint {
+            name: unique_name("plan"),
+            chatgpt: true,
+            base_url: claude_switch_agent::chatgpt::API.into(),
+            format: NativeFormat::Responses,
+            ..Default::default()
+        };
+        let (mut st, roots, _scratch) = real_app("remove-after-refusal", vec![plan]);
+        let mut other = AppState::new(Source::Real(roots.clone()), None, Default::default());
+        other.config.sessions_mode = Mode::Topics;
+        other.save_config();
+        // The save of Projects will be refused. Remove happens after it was sent but
+        // before its reply was collected, then the window closes without any more edits.
+        let _threaded = ThreadedSaveGuard::enter();
+        st.config.sessions_mode = Mode::Projects;
+        st.save_config();
+        st.config.native_agent.endpoints.clear();
+        st.drain_config();
+        assert!(st.info.is_some(), "the conflict must still be reported");
+        let saved = claude_switch_core::config::load(&roots);
+        assert_eq!(saved.sessions_mode, Mode::Topics);
+        assert!(saved.native_agent.endpoints.is_empty());
+        assert!(st.config_is_saved());
+    }
+
+    #[test]
+    fn stale_model_refresh_cannot_restore_a_removed_chatgpt_endpoint() {
+        let server = FakeModel::start(Vec::new());
+        server.set_models(200, serde_json::json!({"data": [{"id": "fresh"}]}));
+        let kept =
+            gateway(&unique_name("kept"), &server.url, vec![NativeModel { id: "old".into(), ..Default::default() }]);
+        let plan = Endpoint {
+            name: unique_name("plan"),
+            chatgpt: true,
+            base_url: claude_switch_agent::chatgpt::API.into(),
+            format: NativeFormat::Responses,
+            ..Default::default()
+        };
+        let (mut st, roots, _scratch) = real_app("remove-refresh", vec![kept.clone(), plan]);
+        let mut other = AppState::new(Source::Real(roots.clone()), None, Default::default());
+        st.start_native_model_refresh(kept);
+        other.config.native_agent.endpoints.pop();
+        other.save_config();
+        wait_refreshes(&mut st, Instant::now());
+        let saved = claude_switch_core::config::load(&roots);
+        assert_eq!(saved.native_agent.endpoints.len(), 1);
+        assert_eq!(saved.native_agent.endpoints[0].models[0].id, "fresh");
+        assert_eq!(st.config.native_agent.endpoints, saved.native_agent.endpoints);
+    }
+
+    #[test]
     fn an_edit_during_a_save_does_not_undo_another_windows_endpoint_change() {
         let models = vec![NativeModel { id: "m".into(), ..NativeModel::default() }];
         let kept = gateway("Kept", "http://127.0.0.1:9/a", models.clone());

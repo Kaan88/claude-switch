@@ -220,6 +220,19 @@ impl AppState {
                     }
                 } else {
                     self.error("The settings were not saved", error.to_string());
+                    // Remove may already have signed out or queued key removal while the
+                    // earlier save ran. Persist a removal that survived the three-way merge
+                    // before exit, without repeating the refused change or looping on I/O.
+                    if edited
+                        && self
+                            .config_baseline
+                            .native_agent
+                            .endpoints
+                            .iter()
+                            .any(|old| !self.config.native_agent.endpoints.iter().any(|e| e.name == old.name))
+                    {
+                        self.save_config();
+                    }
                 }
             }
         }
