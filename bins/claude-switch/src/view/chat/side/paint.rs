@@ -69,7 +69,6 @@ pub(super) enum Line {
         opens: bool,
     },
     Detail(String),
-    OtherJobs,
     Button {
         label: String,
         index: usize,
@@ -290,6 +289,11 @@ impl Details {
         } else {
             self.hide_scrollbar();
         }
+        if !f.sections && f.side == Side::Agents && area.w >= 172. {
+            let link = Rect::new(area.right() - 114., area.y + 40., 106., 24.);
+            crate::view::other_jobs::link(p, pal, link, f.hover == Some(Target::OtherJobs));
+            hits.push((link, Target::OtherJobs));
+        }
         hits
     }
 
@@ -343,11 +347,6 @@ impl Details {
                 f.hover == Some(t)
             };
             match line {
-                Line::OtherJobs => {
-                    let y = r.y.max(body.y);
-                    hits.push((Rect::new(r.x, y, r.w, r.bottom().min(body.bottom()) - y), Target::OtherJobs));
-                    crate::view::other_jobs::link(p, pal, r, f.hover == Some(Target::OtherJobs));
-                }
                 Line::Header { label, index, expanded, active, split, opens } => {
                     let arrow = Rect::new(r.x, r.y + 1.0, INDENT, r.h - 2.0);
                     let main = Rect::new(arrow.right(), arrow.y, r.w - INDENT, arrow.h);
@@ -705,9 +704,6 @@ impl Details {
             out.detail(p, width, "Changed files · from tool results".into());
         }
         self.side_lines(&mut out, p, f, width, f.side);
-        if f.side == Side::Agents {
-            out.push(34., Line::OtherJobs);
-        }
         out
     }
 

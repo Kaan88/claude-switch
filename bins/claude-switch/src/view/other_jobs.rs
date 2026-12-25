@@ -83,7 +83,7 @@ fn other_jobs<'a>(jobs: &'a [Job], chat: Option<&Tab>) -> Vec<&'a Job> {
 }
 
 pub(super) fn link(p: &mut Painter, pal: &Palette, r: Rect, hot: bool) {
-    draw_dialog_button(p, pal, Rect::new(r.x, r.y + 3., r.w, r.h - 6.), "Other jobs ›", false, hot, false);
+    draw_dialog_button(p, pal, r, "Other jobs ›", false, hot, false);
 }
 
 pub(crate) fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {

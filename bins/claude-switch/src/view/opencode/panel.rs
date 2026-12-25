@@ -769,7 +769,15 @@ impl SidePanel {
         }
         p.icon(glyph::CLOSE, 11.0, close_r.cx(), close_r.cy(), if close_hot { pal.text } else { pal.muted });
         self.hits.push((close_r, PanelHit::CloseRail));
-        p.text(Face::Semibold, 12.0, head.x + 12.0, head.cy(), "Session details", pal.muted, (head.w - 48.0).max(0.0));
+        let mut title_w = (head.w - 48.).max(0.);
+        if self.selected(panels) == Side::Agents && title_w >= 100. {
+            let link = Rect::new(close_r.x - 112., head.cy() - 12., 106., 24.);
+            let hot = self.hover == Some(PanelHit::OtherJobs) && !self.overlay_open();
+            crate::view::other_jobs::link(p, pal, link, hot);
+            self.hits.push((link, PanelHit::OtherJobs));
+            title_w = (title_w - 112.).max(0.);
+        }
+        p.text(Face::Semibold, 12.0, head.x + 12.0, head.cy(), "Session details", pal.muted, title_w);
         p.fill(Rect::new(head.x, head.bottom(), head.w, p.px()), pal.line);
 
         let count = |running, total| Some(Count { running, total });
@@ -1115,10 +1123,6 @@ impl SidePanel {
                     );
                     draw_card(p, pal, r, card, hot, true);
                 }
-                RailRow::OtherJobs => {
-                    let hot = add_hit(r, PanelHit::OtherJobs);
-                    crate::view::other_jobs::link(p, pal, r, hot);
-                }
                 RailRow::Worker(i) => {
                     let run = &panels.workers[*i];
                     let hot = add_hit(r, PanelHit::Worker(run.job.clone()));
@@ -1334,7 +1338,6 @@ impl SidePanel {
     }
     fn ordered_cards(&mut self, panels: &PanelSnapshot, now_ms: i64) -> Option<Arc<RailRows>> {
         type BuildOrder = fn(&mut order::Order, &PanelSnapshot, i64) -> Vec<order::Entry>;
-        let agents = self.selected(panels) == Side::Agents;
         let (cache, revision, height, empty, order): (_, _, _, _, BuildOrder) = match self.selected(panels) {
             Side::Agents => {
                 (&mut self.agent_rows, self.agent_revision, CHILD_H, "No agents yet.", order::Order::agents)
@@ -1380,9 +1383,6 @@ impl SidePanel {
         rows.placed = placed;
         if rows.items.is_empty() {
             rows.push(30., RailRow::MutedNote(empty.into()));
-        }
-        if agents {
-            rows.push(34., RailRow::OtherJobs);
         }
         let rows = Arc::new(rows);
         *cache = Some((revision, rows.clone()));
@@ -1705,7 +1705,6 @@ enum RailRow {
     Child(usize),
     /// A worker job's card, by its place in `PanelSnapshot::workers`.
     Worker(usize),
-    OtherJobs,
     /// A workflow's card, by its place in `PanelSnapshot::flows`.
     Flow(usize),
     /// A step of an open workflow: its id and kind, and where it stands.
