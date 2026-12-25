@@ -2599,9 +2599,11 @@ impl Session {
         // Before anything of this session reaches the destination: every key this session ever
         // used is kept out there too, of its file and of what it shows and tells.
         next.keep_out(&self.inner.redactor());
+        // A transferred report can become the first message when settle saves it.
+        // Seed the plan while the destination is still empty.
+        next.receive_plan(plan)?;
         let running = shells.transfer(&self.inner.store.answered(), next.inner.tools.context());
         next.settle()?;
-        next.receive_plan(plan)?;
         if let (Some(old), Some(new)) = (&self.inner.config.shared_mcp, &next.inner.config.shared_mcp) {
             new.inherit(old);
         }
