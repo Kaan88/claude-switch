@@ -135,6 +135,7 @@ impl SiteProxy {
     fn with(sites: Allowlist, resolve: Box<Resolve>, connect: Box<Connect>, limits: Limits) -> Result<Self, String> {
         let failed = |e: io::Error| format!("The sandbox's network proxy could not start: {e}");
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(failed)?;
+        listener.set_nonblocking(true).map_err(failed)?;
         let port = listener.local_addr().map_err(failed)?.port();
         let secret = uuid::Uuid::new_v4().simple().to_string();
         let credentials = base64::engine::general_purpose::STANDARD.encode(format!("{USER}:{secret}"));
@@ -167,16 +168,11 @@ impl SiteProxy {
 
 impl Drop for SiteProxy {
     fn drop(&mut self) {
-        {
-            let mut open = self.shared.open.held();
-            open.ended = true;
-            for socket in open.sockets.values().flatten() {
-                end(socket);
-            }
+        let mut open = self.shared.open.held();
+        open.ended = true;
+        for socket in open.sockets.values().flatten() {
+            end(socket);
         }
-        // Wakes `accept`, which then ends. Not waited for: this may run on the window's thread.
-        let listener = SocketAddr::from((Ipv4Addr::LOCALHOST, self.address.port));
-        let _ = TcpStream::connect_timeout(&listener, Duration::from_millis(200));
     }
 }
 
@@ -231,14 +227,17 @@ impl Drop for Entry {
 }
 
 fn accept(listener: &TcpListener, shared: &Arc<Shared>) {
-    for client in listener.incoming() {
-        if shared.open.held().ended {
-            return;
-        }
-        let Ok(client) = client else {
-            std::thread::sleep(Duration::from_millis(50));
+    // Drop can run on the window thread. Never make it open another connection to wake
+    // us up, which could block or fail when there are no free descriptors.
+    while !shared.open.held().ended {
+        let Ok((client, _)) = listener.accept() else {
+            std::thread::sleep(Duration::from_millis(10));
             continue;
         };
+        // On some systems a client inherits the listener's nonblocking mode.
+        if client.set_nonblocking(false).is_err() {
+            continue;
+        }
         let Some(entry) = Entry::new(shared, &client) else { continue };
         let _ = std::thread::Builder::new().name("site-proxy-connection".into()).spawn(move || {
             let shared = entry.shared.clone();
@@ -520,6 +519,10 @@ fn reach(shared: &Shared, entry: &Entry, host: &str, port: u16) -> Result<TcpStr
     }
     let until = Instant::now() + shared.limits.connect;
     for address in addresses {
+        // A lookup or an earlier connection attempt may outlive the command.
+        if shared.open.held().ended {
+            return Err(GONE);
+        }
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break;

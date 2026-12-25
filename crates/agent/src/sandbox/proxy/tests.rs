@@ -522,3 +522,39 @@ fn real_tools_reach_listed_sites_and_no_others() {
     assert_ne!(run("npm.cmd", &["view", "left-pad", "version", "--cache", "npm-cache"]), Some(false));
     assert_eq!(proxy.blocked(), ["example.com"]);
 }
+
+#[test]
+fn a_lookup_that_ends_after_the_command_never_connects() {
+    let (started, waiting) = mpsc::channel();
+    let resume = Arc::new(std::sync::Barrier::new(2));
+    let lookup = resume.clone();
+    let connected = Arc::new(AtomicUsize::new(0));
+    let count = connected.clone();
+    let proxy = SiteProxy::with(
+        Allowlist::default(),
+        Box::new(move |_, port| {
+            started.send(()).unwrap();
+            lookup.wait();
+            Ok(vec![SocketAddr::from((PUBLIC, port))])
+        }),
+        Box::new(move |_, _| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Err(io::ErrorKind::ConnectionRefused.into())
+        }),
+        SHORT,
+    )
+    .unwrap();
+    let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy.address.port())).unwrap();
+    let key = &proxy.shared.credentials;
+    write!(client, "CONNECT crates.io:443 HTTP/1.1\r\nProxy-Authorization: Basic {key}\r\n\r\n").unwrap();
+    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    let shared = Arc::downgrade(&proxy.shared);
+    drop(proxy);
+    resume.wait();
+    let until = Instant::now() + Duration::from_secs(5);
+    while shared.strong_count() != 0 {
+        assert!(Instant::now() < until, "a thread stayed after lookup");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(connected.load(Ordering::SeqCst), 0);
+}
