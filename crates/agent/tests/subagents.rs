@@ -230,7 +230,7 @@ fn the_task_calls_of_one_step_run_at_once_up_to_the_limit() {
 }
 
 #[test]
-fn with_a_limit_of_one_the_second_child_waits_for_the_first() {
+fn subagent_limit_refuses_the_second_child_and_releases_the_slot_for_retry() {
     let (open_gate, gate) = mpsc::channel();
     let model = FakeModel::start(vec![
         fake::anthropic_turn(
@@ -242,6 +242,11 @@ fn with_a_limit_of_one_the_second_child_waits_for_the_first() {
             Tokens::default(),
         ),
         Reply::Gate(gate, Box::new(fake::anthropic_turn(&["answer A"], &[], Tokens::default()))),
+        fake::anthropic_turn(
+            &[],
+            &[Call("retry", "Task", json!({"description": "Two", "prompt": "second job"}))],
+            Tokens::default(),
+        ),
         fake::anthropic_turn(&["answer B"], &[], Tokens::default()),
         fake::anthropic_turn(&["Both done."], &[], Tokens::default()),
     ]);
@@ -255,14 +260,23 @@ fn with_a_limit_of_one_the_second_child_waits_for_the_first() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(20));
     }
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(model.model_requests().len(), 2, "the second waits for a place");
-    let mut states: Vec<_> = s.children().iter().map(|c| format!("{:?}", c.state)).collect();
-    states.sort();
-    assert_eq!(states, ["Running", "Waiting"], "either may take the place first");
+    let children = s.children();
+    assert_eq!(children.len(), 1, "the second call must not enter a queue: {children:?}");
+    assert_eq!(children[0].title, "One");
+    assert_eq!(children[0].state, ChildState::Running);
     open_gate.send(()).unwrap();
     until(&s, &wake, "idle", idle);
-    assert!(s.children().iter().all(|c| c.state == ChildState::Done));
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 5);
+    let result = requests[2].json()["messages"].to_string();
+    assert!(result.contains("answer A"), "{result}");
+    let refusal = result.split_once("Not started: 1 of 1").expect("the parent sees a refusal").1;
+    assert!(refusal.contains("One"), "{refusal}");
+    assert!(requests[4].json()["messages"].to_string().contains("answer B"));
+    let children = s.children();
+    assert_eq!(children.len(), 2);
+    assert_eq!(children[1].call, "retry");
+    assert!(children.iter().all(|c| c.state == ChildState::Done));
 }
 
 #[test]
@@ -2003,4 +2017,46 @@ fn subagent_limit_reload_on_writer_takeover() {
     drop(owner);
     reader.prepare_action().unwrap();
     assert_eq!(reader.subagent_limit(), 7);
+}
+
+#[test]
+fn subagent_limit_refuses_background_and_resume_without_changing_the_original() {
+    let (release, gate) = mpsc::channel();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("old", "Task", json!({"description":"Old","prompt":"first job"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["first result"], &[], Tokens::default()),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, "limit-resume");
+    s.set_subagent_limit(1);
+    s.send("start");
+    until(&s, &wake, "idle", idle);
+    let old = s.children()[0].clone();
+    model.push(fake::anthropic_turn(
+        &[],
+        &[
+            Call("busy", "Task", json!({"description":"Busy","prompt":"second job"})),
+            Call("bg", "Task", json!({"description":"Later","prompt":"more","run_in_background":true})),
+            Call("resume", "Task", json!({"description":"Resume","prompt":"again","resume":old.id})),
+        ],
+        Tokens::default(),
+    ));
+    model.push(Reply::Gate(gate, Box::new(fake::anthropic_turn(&["second result"], &[], Tokens::default()))));
+    model.push(fake::anthropic_turn(&["done"], &[], Tokens::default()));
+    s.send("continue");
+    until(&s, &wake, "second job", |_, _| model.model_requests().len() >= 5);
+    let children = s.children();
+    assert_eq!(children.len(), 2);
+    assert_eq!(children[0], old);
+    assert_eq!(children[1].call, "busy");
+    release.send(()).unwrap();
+    until(&s, &wake, "idle", idle);
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 6);
+    assert_eq!(requests[5].json()["messages"].to_string().matches("Not started: 1 of 1").count(), 2);
+    assert_eq!(s.children()[0], old);
 }
