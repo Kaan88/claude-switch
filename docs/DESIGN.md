@@ -5149,7 +5149,12 @@ The permission prompt check recognizes English Claude CLI text; a changed or unr
 without a bell is not detected. A very long turn whose user record has fallen outside the bounded
 tail cannot reliably be distinguished from the previous turn.
 
-A native tab uses the same visibility check, settings and “Waiting for you” notice. The chat
+The head says what happened and where ("Finished · project"), where the tab knows it: a JSON tab
+from its requests and results, a terminal tab from its permission prompt and the transcript's end
+of a turn. The place is the user's name for the session, else the project's folder. After a bell
+alone the head is the tab's name.
+
+A native tab uses the same visibility check, settings and heads (`docs/NATIVE-AGENT.md`). The chat
 reports outstanding permissions and questions from its own session and confirmed children.
 The request kind, session and ID survive a revision or reconnect. Seeing the tab or settling
 the last request clears the mark. Saved chat rows keep the asking session, request ID, kind

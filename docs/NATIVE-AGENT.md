@@ -425,7 +425,7 @@ Stop or Undo during an automatic summary discards it. A handover you asked for g
 the new session then waits for you.
 
 The tab can make up to 1,000 model calls after each message you write, summaries not counted. This includes calls by
-subagents, goal rounds, reviews, requests for the chat's name and scheduled continuations. The count starts
+subagents, goal rounds, reviews, the title request and scheduled continuations. The count starts
 over when your message enters the conversation, including while a turn is running. Taking a queued
 message back leaves the count alone. The count survives a restart or model change. Subagents
 leave the last 20 calls for the parent to finish and report. The limit notice lists the calls by use. A turn started by background news counts towards the same limit and has no smaller one. At the limit the goal
@@ -619,7 +619,7 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
 
 - The chat key route uses the window keymap for the palette and New session. With the keyboard in a terminal or its drawer, Ctrl+K and Ctrl+N go to the program.
 
-- Notifications use the first waiting question or permission, a failure or the start of a plain-text answer. Switch masks the text before display. Turn off ‘Show native chat text in notifications’ for a generic notice.
+- A notification's head says what happened, then where. What happened is "Needs permission", "Question", "Finished", "Finished, 2 still running" (commands and subagents that go on after the turn), "Stopped", "Paused" (the limit of model calls) or "Failed". Where is the name you gave the chat, else its project's folder. A worktree under `.claude/worktrees` counts as its project. The automatic name is never in it. A long name is cut to what Windows shows. The body has the first waiting question or permission, the failure or the start of a plain-text answer. Switch masks both before display. Turn off ‘Show native chat text in notifications’ to get "Waiting for you" as the body.
 
 - After the writer answers, Switch adds live command and subagent IDs and recent worktree, branch and commit names found in successful Git tool exchanges. Switch reads plain commands using the Bash or PowerShell parser for the platform. It records a worktree creation only when the command’s success follows from the exit status. For example, a later successful git status on a separate line proves nothing about the creation. Switch skips ambiguous combined output and accepts a starred branch only from git branch. This is a masked, bounded list of observations. It does not query Git or add those records to an outside writer’s request.
 
@@ -658,24 +658,20 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
   rotated credential and retries against the last saved version. After sign-in, idle tabs
   reconnect automatically only for the same known user and workspace. For a different or
   unknown identity the draft stays in place until you choose a model in that tab.
-- The chat's model names it after the first turn and looks at the name again as the work moves on
-  (`session/naming.rs`): once every eight prompts of yours, at the end of a turn, and once after a
-  compaction. An old chat of eight prompts or more whose name was never looked at gets it after its
-  first turn once reopened. The request has no tools and goes out one at a time, on its own client.
-  It carries the name, your last eight prompts (300 characters of each) and the last answer (1,200),
-  with keys removed: about 1,200 tokens of English at the most, a few hundred as a rule. Notices of background
-  work, `!` commands and goal rounds are left out. The model answers with the name as it is, which
-  writes nothing, or with a new one of at most eight words. The tab, the sessions list and the next
-  notification show it at once.
+- The chat's model names it once, in a small request after the first turn, which counts in the chat's
+  cost. No other request is made for a name. When that model writes a compaction or handover summary,
+  the same request asks it for a `title` of the present work: at most eight words, in your language.
+  Switch takes it off the answer, so the summary is the same with or without it, and it becomes the
+  chat's automatic name, or the new session's after **Hand over to a new session**. In a summary in
+  parts, only the last part's request asks for it. A missing or unreadable title changes nothing.
+  The tab and the sessions list show the new name at once.
+  - Summaries by the handover writer in Settings (OpenCode or Claude) bring no name, and neither do
+    those the tab's model writes from the outside evidence only, after its key or endpoint changed.
+    The name then stays as it is.
   - A name you gave, in Switch or as a `custom-title` record, is never replaced, also when it comes
-    while the request runs, and the model is not asked at all. Copies and handovers that Switch
-    named in its marks count as named by you.
-  - Each request takes one call of the tab's budget, leaves the last one to the next turn and counts
-    in the chat's cost, as the request for the next-prompt suggestion does.
-  - `named` in the request's `native-budget` record keeps the number of your prompts and the newest
-    summary's ID at that time, so reopening a chat does not ask again. Older versions ignore it.
-  - An error or an empty answer keeps the name until the next look is due. After Stop, a missing key
-    or a used-up budget it is tried at the end of the next turn.
+    while a request runs, and the model is not asked to name such a chat. A handover in the same tab
+    gives it to the new session. Copies and handovers that Switch named in its marks count as named
+    by you.
 - `/model` and the model picker move the tab to another model or effort once its turn is over.
   A worker reads the conversation while the old tab keeps the draft and file lock.
   Switch checks the file and the selected endpoint again before handing the writer over.
