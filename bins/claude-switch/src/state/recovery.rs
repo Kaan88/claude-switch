@@ -427,6 +427,7 @@ fn failed_save_of_disabled_broad_rule_does_not_schedule_another_save() {
     let disk = st.config.clone();
     st.config_baseline = disk.clone();
     let tab = st.open_native_agent_tab(&dir, None, None).unwrap();
+    st.set_native_mode(tab, crate::native_chat_tab::NativeMode::Ask);
     assert!(st.config.native_agent.rules[0].disabled);
     let sent = st.config.clone();
 
