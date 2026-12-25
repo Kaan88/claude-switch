@@ -2147,7 +2147,8 @@ impl AppState {
                 return Err("Could not record the new session's handover provenance.".into());
             }
             if let Some(name) = new_name.filter(|n| !n.trim().is_empty()) {
-                self.marks.rename(&new_id, &file, name);
+                let given = self.hands_on_given_name(&session.id, &from, name);
+                self.marks.carry_name(&new_id, &file, name, given);
             }
             if let Err(e) = self.marks.save(&roots) {
                 self.marks = old;
@@ -4295,6 +4296,7 @@ impl AppState {
         }
         let title = self.title_of(&source).to_owned();
         let copy_title = format!("{title} · copy");
+        let given = self.is_given_name(id, &title);
         let new_id = crate::opencode_chat::new_session_id();
         if self.source.is_demo() {
             let mut copy = source.clone();
@@ -4302,7 +4304,7 @@ impl AppState {
             copy.title = copy_title.clone();
             copy.grouping.parent = Some(source.id.clone());
             self.marks.set_parent(&new_id, &source.id);
-            self.marks.rename(&new_id, &copy.file, &copy_title);
+            self.marks.carry_name(&new_id, &copy.file, &copy_title, given);
             self.sessions.insert(0, copy);
             self.by_id = self.sessions.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
             self.rebuild_view();
@@ -4379,7 +4381,8 @@ impl AppState {
                 if let Some(mode) = self.marks.native_mode(&done.source.id).cloned() {
                     self.marks.set_native_mode(&done.new_id, mode);
                 }
-                self.marks.rename(&done.new_id, &done.target, &done.copy_title);
+                let given = self.is_given_name(&done.source.id, &done.title);
+                self.marks.carry_name(&done.new_id, &done.target, &done.copy_title, given);
                 self.save_marks();
                 self.sessions.insert(0, copy_session);
                 self.by_id = self.sessions.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
@@ -5776,6 +5779,7 @@ impl AppState {
         if named.is_some() {
             summary.title = None;
         }
+        let given = tab.rename.is_some() || self.given_name(&old_session_id).is_some();
         let same_tab_active_goal =
             self.native_goal_active(id).then(|| self.native_goal(id)).flatten().filter(|g| !g.is_empty());
         let native = NativeTab { scheduled: None, session: crate::opencode_chat::new_session_id(), ..old };
@@ -5852,7 +5856,7 @@ impl AppState {
             let _ = self.marks.set_parent(&dest_id, &old_session_id);
             let _ = self.marks.set_handed_over_to(&old_session_id, &dest_id);
             if let (Some(name), Some(file)) = (&named, &file) {
-                self.marks.rename(&dest_id, file, name);
+                self.marks.carry_name(&dest_id, file, name, given);
             }
             self.marks_retries = crate::session_marks::MARKS_RETRIES + 1;
             self.save_marks();

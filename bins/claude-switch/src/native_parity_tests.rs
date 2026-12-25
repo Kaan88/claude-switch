@@ -346,6 +346,25 @@ fn native_tab_menu_has_full_parity_and_no_opencode_wording() {
 }
 
 #[test]
+fn a_native_copy_shows_only_a_name_the_user_gave_in_its_notices() {
+    for given in [None, Some("My garden")] {
+        let mut st = AppState::new(Source::Demo, None, Default::default());
+        st.apply_scan(crate::demo::scan(&st.config));
+        let source = st.sessions.iter().find(|s| s.is_native()).unwrap().clone();
+        st.marks.rename(&source.id, &source.file, "");
+        let project = st.session_place(&source.id).unwrap();
+        assert_ne!(project, source.title);
+        st.marks.rename(&source.id, &source.file, given.unwrap_or_default());
+        st.copy_native_session(Instant::now(), &source.id);
+        let copy = st.sessions[0].id.clone();
+        assert_ne!(copy, source.id);
+        assert!(st.marks.name(&copy).unwrap().ends_with(" · copy"));
+        let place = given.map_or(project, |name| format!("{name} · copy"));
+        assert_eq!(st.session_place(&copy), Some(place));
+    }
+}
+
+#[test]
 fn bug5_continue_in_folder_on_open_native_tab_stays_native() {
     use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel};
     use std::sync::atomic::Ordering;

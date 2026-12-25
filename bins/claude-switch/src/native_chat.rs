@@ -1771,6 +1771,7 @@ impl Inner {
                     self.early.push(Update::PutBack { id, text });
                 }
             }
+            self.show_staged();
             self.notice(&why.to_string());
             return false;
         }
@@ -4085,7 +4086,26 @@ impl Inner {
                     self.notice(&notice.join(" "));
                 }
             }
-            Err(e) => self.notice(&e),
+            Err(e) => {
+                self.show_staged();
+                self.notice(&e);
+            }
+        }
+    }
+
+    /// The staged undo as the session has it. A Redo that fails has put some files back all the same,
+    /// and the undo is confirmed only as it is shown.
+    fn show_staged(&mut self) {
+        let staged = self.session.staged().map(|s| revert_info(&s, self.session.cwd(), self.session.version()));
+        let same = match (&self.status.revert, &staged) {
+            (Some(old), Some(new)) => old.same_boundary(new),
+            (old, new) => old.is_none() && new.is_none(),
+        };
+        if !same {
+            self.status.revert = staged;
+            self.status_changed = true;
+            // What it hides is counted, and hidden, anew.
+            self.built = self.built.map(|_| u64::MAX);
         }
     }
 
@@ -4450,15 +4470,7 @@ impl Inner {
         }
         let first = self.built.is_none();
         if self.built != Some(version) {
-            let staged = self.session.staged().map(|staged| revert_info(&staged, self.session.cwd(), version));
-            let same = match (&self.status.revert, &staged) {
-                (Some(old), Some(new)) => old.same_boundary(new),
-                _ => self.status.revert.is_none() && staged.is_none(),
-            };
-            if !same {
-                self.status.revert = staged;
-                self.status_changed = true;
-            }
+            self.show_staged();
             let title = self.session.title();
             if self.status.title != title {
                 self.status.title = title;

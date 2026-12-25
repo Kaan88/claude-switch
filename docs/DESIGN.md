@@ -2513,8 +2513,9 @@ saved with the tab and carried by a model or account switch. The pane takes it o
 it is exactly as given. `Session::undone_prompt` decides who wrote a prompt, from the `own` mark and
 the `message-box` note set when it was sent (a handover, or a custom command's typed line). Older
 messages count by their id. An undo that goes on to an earlier prompt adds its file changes to the staged
-plan with copies of their own, and Redo takes them back last first. The plan holds the last undo first, as
-0.1.29 redoes files in the order of the plan. A file that Redo put back leaves the plan at once.
+plan with copies of their own, and Redo puts each file back in one step to what it held before the first
+of them. The plan holds the last undo first, as builds before this change redo files in the order of the
+plan. A file that Redo put back leaves the plan at once, so the pane reads the plan again when a Redo fails.
 
 The native opening worker reads the conversation up to a staged undo, after final cuts and forks.
 It stops at the newest measured answer or summary. An estimate counts what a request would carry,
@@ -4206,7 +4207,10 @@ selected transcript are checked for changes in the background; Refresh and retur
 also rescan the index.
 
 Local names, pins, per-session and per-folder hiding, and last-seen transcript timestamps live
-in `marks.json` beside `config.json`. The file is replaced atomically, with unknown keys kept;
+in `marks.json` beside `config.json`. A session made by a handover, copy or branch also has
+`givenName`: the name if the user gave it, empty or missing if he did not. A linked session's name
+from an earlier version has no such record, so it counts as suggested until the user renames it. The
+field decides only what notifications show. The file is replaced atomically, with unknown keys kept;
 the app leaves a damaged marks file alone. Two windows may both write it: under the file's lock, a
 save that finds the file changed since this window read it applies only this window's own changes,
 per session or folder and field, onto the file as it is now, and the window then has the other's
@@ -5253,11 +5257,13 @@ The head says what happened and where ("Finished · project"), where the tab kno
 from its requests and results, a terminal tab from its permission prompt and the transcript's end
 of a turn. A turn whose last record is an API error or a usage limit (`isApiErrorMessage`) has
 "Failed", also in a JSON tab whose transcript is read before the process says so. The place is the
-user's name for the session, else the project's folder. The name is the one given in Switch, else
-the `custom-title` record that Claude Code's `/rename` writes, once the Sessions list has read it.
-A title that Claude Code generated is never in the head. After a bell alone, or a request that Chat
-could not read or answer, the head is the place alone. A plain shell has no place: its bell shows the
-tab's name.
+user's name for the session, else the project's folder, or the path where that is a drive's root.
+The user's name is one given with a rename in Switch, or typed when the session was handed over. It
+goes on through later handovers and copies. A name that Switch suggested from a title is not the
+user's. A `custom-title` record does not tell the two apart: `/rename` and `--name` write it alike,
+and Switch uses both to give Claude Code suggested names. So a name given only with Claude Code's own
+`/rename` is not in the head. After a bell alone, or a request that Chat could not read or answer,
+the head is the place alone. A plain shell has no place: its bell shows the tab's name.
 
 A native tab uses the same visibility check, settings and heads (`docs/NATIVE-AGENT.md`). The chat
 reports outstanding permissions and questions from its own session and confirmed children.

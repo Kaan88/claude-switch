@@ -58,6 +58,7 @@ impl Chat {
         config.claude_home = None;
         config.cwd = dir.to_path_buf();
         config.system_prompt = "Test.".into();
+        config.rules = claude_switch_agent::rules::Rules::new(&[], &[], true).shared();
         let session = Session::open_file("s", config, &dir.join("session.jsonl"), wake.clone()).unwrap();
         let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
         // Without a target the pane keeps every message.
@@ -249,6 +250,67 @@ fn an_undo_confirmed_twice_sends_one_message() {
     let texts: Vec<_> = chat.prompts().into_iter().map(|(_, text)| text).collect();
     assert_eq!(texts, ["First", "Second again"]);
     assert_eq!(calls(&model), 3);
+}
+
+/// Another program keeps one of two files open, so Redo puts back only the other.
+#[cfg(windows)]
+#[test]
+fn after_a_redo_that_failed_on_a_file_redo_and_a_confirmed_send_still_work() {
+    use claude_switch_agent::fake::{Call, Tokens, anthropic_turn};
+    use std::os::windows::fs::OpenOptionsExt as _;
+    for send in [false, true] {
+        let dir = super::tests::tempfile_dir(if send { "undo-text-held-send" } else { "undo-text-held-redo" });
+        let files = ["a.txt", "b.txt"].map(|name| dir.join(name));
+        let writes = |text: &str| {
+            let call = |id: &str, file: &std::path::Path| {
+                Call(format!("{id}-{text}").leak(), "Write", serde_json::json!({"file_path": file, "content": text}))
+            };
+            anthropic_turn(&[], &[call("a", &files[0]), call("b", &files[1])], Tokens::default())
+        };
+        let model = FakeModel::start(vec![
+            writes("one"),
+            answer("First."),
+            answer("Title"),
+            writes("two"),
+            answer("Second."),
+            answer("Third."),
+        ]);
+        let mut chat = Chat::open(&model, &dir, DraftText::default(), Vec::new());
+        chat.send("First");
+        chat.until("named", |c| c.session().title().is_some());
+        chat.send("Second");
+        let now = || files.each_ref().map(|f| std::fs::read_to_string(f).unwrap());
+        assert_eq!(now(), ["two", "two"]);
+        let message_id = chat.prompts()[1].0.clone();
+        assert!(chat.port.send(Command::RevertStage { message_id, files: true }));
+        chat.until("staged", |c| c.pane.status().revert.is_some() && c.pane.status().revert_busy.is_none());
+        assert_eq!(now(), ["one", "one"]);
+
+        // Others may read the file (FILE_SHARE_READ), not replace it.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&files[1]).unwrap();
+        let expected = chat.pane.status().revert.clone().unwrap();
+        assert!(chat.port.send(Command::RevertClear { expected, restore_files: true }));
+        chat.until("failed", |c| c.pane.status().revert_busy.is_none());
+        drop(held);
+        assert_eq!(now(), ["two", "one"]);
+        let expected = chat.pane.status().revert.clone().expect("the conversation is still undone");
+        let listed: Vec<_> = expected.files.iter().map(|f| f.file.as_str()).collect();
+        assert_eq!((listed, expected.hidden_messages), (vec!["b.txt"], 1), "only what is still undone");
+        if send {
+            let (operation, id) = (chat.op(), crate::opencode_chat::new_message_id());
+            let expected = Box::new(expected);
+            assert!(chat.port.send(Command::SendCommitRevert { operation, id, text: "Third".into(), expected }));
+            chat.until("sent", |c| c.pane.status().revert.is_none());
+            chat.answered(2);
+            assert_eq!(chat.prompts()[1].1, "Third");
+            assert_eq!(now(), ["two", "one"]);
+        } else {
+            assert!(chat.port.send(Command::RevertClear { expected, restore_files: true }));
+            chat.until("redone", |c| c.pane.status().revert_busy.is_none());
+            assert_eq!(chat.pane.status().revert, None, "{:?}", chat.pane.status().notice);
+            assert_eq!(now(), ["two", "two"]);
+        }
+    }
 }
 
 #[test]

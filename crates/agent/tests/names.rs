@@ -116,10 +116,14 @@ impl Chat {
 
     /// A summary by the chat's own model, as the window asks for one.
     fn written(&self) -> Written {
+        self.write(&|| false).unwrap()
+    }
+
+    fn write(&self, stopped: &dyn Fn() -> bool) -> Result<Written, String> {
         let saved = claude_switch_core::sessions::read_transcript(&self.file).unwrap();
         let data = claude_switch_core::compact::Handover::read(saved, "native".into()).unwrap().native(true);
         let source = self.s.summary_snapshot().unwrap();
-        Policy::local(Default::default()).write(data, source, Ok(&self.config), &|| false).unwrap()
+        Policy::local(Default::default()).write(data, source, Ok(&self.config), stopped)
     }
 
     fn compact(&mut self) {
@@ -278,8 +282,41 @@ fn a_title_that_breaks_the_answer_is_not_asked_for_again() {
             .collect();
         assert_eq!(asked, [(true, true), (true, false)], "{title}");
     }
+    // Also where an example before it could be read: that is not the summary.
+    let broken = r#"Example: {"goal":"an example"} Actual: {"title":"The "dry" bed","goal":"finish the beds"}"#;
+    server.summaries.lock().unwrap().extend([say(broken), summary(None)]);
+    let text = c.written().text;
+    assert!(text.contains("finish the beds") && !text.contains("an example"), "{text}");
     c.settle();
     assert!(c.renamed().is_empty());
+}
+
+/// A second try is for a better answer: whatever becomes of it, the first stays, except after Stop.
+#[test]
+fn a_readable_first_answer_is_never_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::new();
+    let c = old_chat(&server, &dir.path().join("s.jsonl"));
+    let before = server.requests();
+    let whole = r#"{"goal":"fix fn a() { x","findings":"bed 4 is dry","title":"unknown"}"#;
+    server.summaries.lock().unwrap().push_back(say(whole));
+    assert!(c.written().text.contains("fix fn a() { x"));
+    assert_eq!(server.requests(), before + 1, "a brace in its text is no reason to ask again");
+
+    let doubtful = r#"{"goal":"the first answer"} {"goal":"fix {} here","title":"The "dry" bed"}"#;
+    // A refused key, as the client itself sends other failed requests again.
+    let refused = Reply::status(401, json!({"type":"error","error":{"type":"authentication_error","message":"no"}}));
+    for second in [say("Sorry."), refused] {
+        let before = server.requests();
+        server.summaries.lock().unwrap().extend([say(doubtful), second]);
+        let text = c.written().text;
+        assert!(text.contains("the first answer"), "{text}");
+        assert_eq!(server.requests(), before + 2);
+    }
+    let before = server.requests();
+    server.summaries.lock().unwrap().push_back(say(doubtful));
+    assert!(c.write(&|| server.requests() > before).is_err(), "stopped after the first answer");
+    assert_eq!(server.requests(), before + 1);
 }
 
 /// The summary is the same to the letter, whatever comes in place of a title.

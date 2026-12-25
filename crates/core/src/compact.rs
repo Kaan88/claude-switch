@@ -824,6 +824,23 @@ pub fn own_summary(answer: &str) -> Option<(String, Option<String>)> {
     Some((out, title))
 }
 
+/// Whether the last `title` in the answer is in an object that cannot be read, as after a quote in the
+/// title: what [`own_summary`] read can then be an example beside it. An object before the title that
+/// can be read and reaches past it holds it, whatever braces its strings have.
+pub fn broken_by_title(answer: &str) -> bool {
+    let Some(title) = answer.rfind("\"title\"") else { return false };
+    let mut broken = false;
+    for (at, _) in answer[..title].match_indices('{') {
+        let mut json = serde_json::Deserializer::from_str(&answer[at..]).into_iter::<Value>();
+        match json.next() {
+            Some(Ok(_)) if at + json.byte_offset() > title => return false,
+            Some(Ok(_)) => {}
+            _ => broken = true,
+        }
+    }
+    broken
+}
+
 fn fields(answer: &str) -> Option<[String; FIELDS]> {
     parse_fields(answer, KEYS, cut_field).map(|(fields, _)| fields)
 }

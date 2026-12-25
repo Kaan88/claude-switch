@@ -4,8 +4,10 @@
 //! An undo with files names every file the undone turns changed that it leaves alone, as someone
 //! else changed it: between or after those turns, or since an earlier undo put it back. Redo names
 //! every file that an undo put back, or was to when it stopped, and that was changed since, named
-//! before or not. Opening Switch again and a save that failed change neither list. What an undo that
-//! stopped was still to do to a file nobody changed counts until the next one decides on it anew.
+//! before or not. What an undo that stopped was still to do to a file nobody changed counts until the
+//! next one decides on it anew. Opening Switch again changes neither list, but for one case that is not
+//! tried here: a file the user saves while an undo runs, whose end is then not saved, is named by that
+//! undo only, and by Redo too once Switch was opened again.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::Ordering;

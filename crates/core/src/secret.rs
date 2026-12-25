@@ -855,9 +855,10 @@ mod tests {
         let _clear = Clear(&roots);
         let target = super::target(NAME);
         assert!(!super::imp::of_a_test(&target));
-        // Until the store itself shows it, without what this process remembers of its changes.
+        // Until the store itself shows it, without what this process remembers of its changes. Not
+        // for long: the other processes of the user wait meanwhile.
         let shows = |value: Option<&str>| {
-            let until = Instant::now() + Duration::from_secs(10);
+            let until = Instant::now() + Duration::from_secs(2);
             loop {
                 let shown = entry::shown(&roots, &target).unwrap();
                 if shown.as_ref().map(|shown| shown.value.as_str()) == value {

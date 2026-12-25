@@ -741,7 +741,12 @@ impl Undo {
             message_id: message_id.to_owned(),
             files: plan.iter().map(|(f, _)| f.clone()).chain(done).collect(),
         };
-        self.save_staged(Some(&staged))?;
+        {
+            let mut shared = self.state.lock().unwrap();
+            self.save_staged(Some(&staged))?;
+            // A chat that closes now must not save the plan before over this one.
+            shared.owed = None;
+        }
         for (file, (f, change)) in staged.files.iter_mut().zip(&plan) {
             let Some(change) = change else { continue };
             file.unfinished = false;
@@ -887,8 +892,9 @@ impl Undo {
         if let Some(e) = failed {
             return Err(e);
         }
-        self.save_staged(None)?;
+        // Under the lock, so that a chat that closes does not save the plan again.
         let mut state = self.state.lock().unwrap();
+        self.save_staged(None)?;
         state.staged = None;
         let unused = state.owed.take().map(|owed| owed.unused).unwrap_or_default();
         drop(state);
@@ -1393,6 +1399,35 @@ pub(crate) mod tests {
         }
     }
 
+    /// The save of the first undo's end failed; the chat closes and the app ends when the second has
+    /// put one file back.
+    #[test]
+    fn a_chat_that_closes_during_a_second_undo_keeps_its_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let (undo, files) = two_turns(dir.path());
+        let undo = std::sync::Arc::new(undo);
+        let both = ["A".to_owned(), "B".to_owned()];
+        fill_disk(&undo);
+        undo.stage("B", &both[1..], true).unwrap();
+        assert!(undo.unsaved().is_some());
+        undo.disk_full.store(false, std::sync::atomic::Ordering::Relaxed);
+        let (closes, mut first) = (undo.clone(), true);
+        *undo.meanwhile.lock().unwrap() = Some(Box::new(move |_| {
+            if !std::mem::take(&mut first) {
+                closes.save_at_close();
+                std::panic::resume_unwind(Box::new("the app stopped"));
+            }
+        }));
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| undo.stage("A", &both, true))).unwrap_err();
+        *undo.meanwhile.lock().unwrap() = None;
+        drop(undo);
+        let undo = Undo::open(dir.path().join("u"));
+        assert_eq!(undo.staged().unwrap().message_id, "A");
+        assert_eq!(undo.redo(true).unwrap(), Vec::<PathBuf>::new());
+        let now = files.each_ref().map(|f| read(f));
+        assert_eq!(now.each_ref().map(Option::as_deref), [Some("two"), Some("made"), Some("late")]);
+    }
+
     #[test]
     fn a_file_deleted_after_a_redo_that_stopped_put_it_back_stays_deleted() {
         let dir = tempfile::tempdir().unwrap();
@@ -1433,7 +1468,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Redo as Switch 0.1.29 does it: each file of the plan in the order it stands there.
+    /// Redo as builds before this change do it: each file of the plan in the order it stands there.
     fn older_redo(u: &Path) {
         let plan: Value = serde_json::from_slice(&std::fs::read(u.join("staged.json")).unwrap()).unwrap();
         for f in plan["files"].as_array().unwrap().iter().filter(|f| f["change"] != "kept") {
@@ -1461,7 +1496,7 @@ pub(crate) mod tests {
         assert_eq!(now.each_ref().map(Option::as_deref), [Some("two"), Some("made"), Some("late")]);
     }
 
-    /// A plan of 0.1.29, and one of a build that kept the first of two undos first.
+    /// A plan of a build before this change, and one of a build that kept the first of two undos first.
     #[test]
     fn plans_of_earlier_versions_are_redone() {
         for twice in [false, true] {
