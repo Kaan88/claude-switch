@@ -848,3 +848,19 @@ fn a_running_workers_output_is_masked_before_drawing_and_copying() {
     assert_eq!(entries.back().unwrap().text, "[key removed]");
     assert!(!output_text(entries, false).contains("example-private-value"));
 }
+
+#[test]
+fn key_recovery_does_not_require_the_job_that_triggered_the_failure() {
+    let scratch = crate::testing::Scratch::created("worker-mask-recovery");
+    demo_jobs(&scratch, now_ms()).unwrap();
+    let mut jobs = Scanner::default().scan(&scratch, usize::MAX, |_, _| true).unwrap();
+    let mut keys = Keys::default();
+    let none = Redactor::default();
+    keys.hide(&mut jobs[..1], &none, || Ok(none.clone()));
+    keys.hide(&mut jobs, &none, || Err("locked".into()));
+    keys.failed = Instant::now().checked_sub(KEYS_AGAIN);
+    jobs[0].in_flight = Some("command with example-private-value".into());
+    keys.hide(&mut jobs[..1], &none, || Ok(Redactor::new(&claude_switch_agent::Secret::new("example-private-value"))));
+    assert!(keys.failed.is_none());
+    assert!(jobs[0].in_flight.is_none());
+}

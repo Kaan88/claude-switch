@@ -48,13 +48,22 @@ fn key(job: &BridgeJob) -> JobKey {
 
 /// The review ledger, table and copied briefs see only the masked values.
 fn mask_job(job: &mut BridgeJob, masks: &Redactor) {
-    for value in [&mut job.label, &mut job.worker, &mut job.model, &mut job.effort, &mut job.session] {
-        if value.as_ref().is_some_and(|s| masks.text(s) != s.as_str()) {
+    for value in [
+        &mut job.label,
+        &mut job.worker,
+        &mut job.model,
+        &mut job.effort,
+        &mut job.session,
+        &mut job.in_flight,
+        &mut job.last_tool,
+        &mut job.waiting,
+    ] {
+        if value.as_ref().is_some_and(|s| masks.worker_text(s) != *s) {
             *value = None;
         }
     }
     if let Some(reply) = &mut job.reply {
-        *reply = masks.ended_text(&masks.text(reply));
+        *reply = masks.worker_text(reply);
     }
     if let Some(review) = &mut job.review {
         for line in &mut Arc::make_mut(review).lines {
@@ -77,6 +86,7 @@ struct Keys {
     seen: HashSet<(JobKey, Option<u64>, Option<u64>)>,
     /// When the saved keys could not be read.
     failed: Option<Instant>,
+    checked: Option<Instant>,
 }
 
 impl Keys {
@@ -88,13 +98,17 @@ impl Keys {
         // bridge retained the original completion timestamp.
         let version = |job: &BridgeJob| (key(job), job.finished_ms, job.reply.as_ref().map(|_| job.saved_ms));
         if self.failed.is_none_or(|at| at.elapsed() >= KEYS_AGAIN)
-            && jobs.iter().map(version).any(|l| !self.seen.contains(&l))
+            && !jobs.is_empty()
+            && (self.failed.is_some()
+                || self.checked.is_none_or(|at| at.elapsed() >= KEYS_AGAIN)
+                || jobs.iter().map(version).any(|l| !self.seen.contains(&l)))
         {
             match saved() {
                 Ok(saved) => {
                     self.masks.also(&saved);
                     self.seen = jobs.iter().map(version).collect();
                     self.failed = None;
+                    self.checked = Some(Instant::now());
                 }
                 Err(e) => {
                     eprintln!("claude-switch: a review's findings are not saved: {e}");
@@ -103,13 +117,11 @@ impl Keys {
             }
         }
         for job in jobs {
-            if !self.seen.contains(&version(job)) {
+            if self.failed.is_some() || !self.seen.contains(&version(job)) {
                 job.review = None;
                 job.reply = None;
             }
-            if !self.masks.is_empty() {
-                mask_job(job, &self.masks);
-            }
+            mask_job(job, &self.masks);
         }
     }
 }
@@ -351,12 +363,9 @@ impl Output {
     }
 
     fn mask_from(&mut self, start: usize) {
-        if self.masks.is_empty() {
-            return;
-        }
         for entry in self.entries.iter_mut().skip(start) {
             for field in [&mut entry.title, &mut entry.text] {
-                *field = self.masks.ended_text(&self.masks.text(field));
+                *field = self.masks.worker_text(field);
             }
         }
     }
@@ -413,17 +422,30 @@ impl WorkerDetails {
     fn set_project(&mut self, project: Vec<PathBuf>) {
         if self.project != project {
             self.project = project;
-            self.scan = None;
-            self.output = None;
-            self.scanned = false;
-            self.all = Arc::default();
-            self.jobs.clear();
-            self.usage = self
-                .roots
-                .as_ref()
-                .map(|roots| usage_view::Reads::kept_in(bridge::ledger::path(roots)))
-                .unwrap_or_default();
+            self.invalidate();
         }
+    }
+
+    fn add_masks(&mut self, masks: &Redactor) {
+        let previous = self.masks.clone();
+        self.masks.also(masks);
+        if self.masks != previous {
+            self.invalidate();
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.output_masks = None;
+        self.scan = None;
+        self.output = None;
+        self.scanned = false;
+        self.all = Arc::default();
+        self.jobs.clear();
+        self.usage = self
+            .roots
+            .as_ref()
+            .map(|roots| usage_view::Reads::kept_in(bridge::ledger::path(roots)))
+            .unwrap_or_default();
     }
 
     fn selected_job(&self) -> Option<&BridgeJob> {
@@ -864,7 +886,7 @@ impl AppState {
                 .map(|s| s.worker_state_dirs())
                 .unwrap_or_default();
             self.workers.set_project(project);
-            self.workers.masks = masks;
+            self.workers.add_masks(&masks);
             self.workers.poll(move || wake());
             polled = true;
         }
