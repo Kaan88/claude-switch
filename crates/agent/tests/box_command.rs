@@ -225,3 +225,22 @@ fn strict_replay(prior: PriorTurn) {
             && m["reasoning_content"] == "The user requested this shell command directly."));
     }
 }
+
+#[test]
+fn a_new_box_command_asks_again_after_an_unanswered_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = FakeModel::start(Vec::new());
+    let session = open(&model, dir.path());
+    for (id, answer) in [("first", Answer::Unanswered), ("retry", Answer::Once)] {
+        assert!(session.try_box_command(id.into(), "!echo ran > proof".into()).unwrap());
+        let events = until(&session, |e| matches!(e, Event::Ask { .. } | Event::Idle(_)));
+        let call = events.iter().find_map(|event| match event {
+            Event::Ask { id, name, .. } if name == "Bash" => Some(id),
+            _ => None,
+        });
+        assert!(!dir.path().join("proof").exists());
+        session.answer(call.unwrap_or_else(|| panic!("missing {id} permission card: {events:?}")), answer);
+        until(&session, |e| matches!(e, Event::Idle(_)));
+    }
+    assert!(dir.path().join("proof").exists());
+}

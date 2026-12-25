@@ -1,6 +1,7 @@
 //! A command typed in the native composer is one explicit Bash call. Keep it on the same
 //! approval and execution path as a model request, including across a permission pause.
 use super::{ActionError, Arc, Budget, Caller, End, Event, Inner, Message, Session, Turn, event, panics};
+use crate::panics::Held as _;
 use crate::store::{Effect, Loaded};
 use anyhow::Result;
 use async_trait::async_trait;
@@ -88,6 +89,7 @@ impl Session {
         {
             return Err(ActionError::Changed("Wait for the chat to be idle before running a command."));
         }
+        self.inner.bash_approvals().held().clear_turn_refusals();
         let cancel = state.start();
         drop(state);
         let inner = self.inner.clone();
