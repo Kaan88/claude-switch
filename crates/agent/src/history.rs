@@ -89,7 +89,37 @@ use crate::panics::{Held as _, Mutex};
 use crate::subagents::ChildRecord;
 use crate::tools::shells::Record;
 
+struct Replay {
+    loaded: LoadedHistory,
+    work: Vec<Record>,
+    users: u64,
+    calls: [u32; 4],
+    digest: ring::digest::Context,
+    end: FileEnd,
+    modified: Option<SystemTime>,
+}
+
+impl Replay {
+    fn load(file: &mut File, path: &Path, active: bool) -> io::Result<Self> {
+        let end = FileEnd::read(file)?;
+        let before = file.metadata()?.modified().ok();
+        let mut work = Vec::new();
+        let mut users = 0;
+        let mut calls = [0; 4];
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        let loaded = read(file, &mut work, &mut users, &mut calls, &mut digest, path, active)?;
+        let modified = before.filter(|b| file.metadata().and_then(|m| m.modified()).ok() == Some(*b));
+        Ok(Self { loaded, work, users, calls, digest, end, modified })
+    }
+}
+
+enum Reopening {
+    Reading(std::sync::mpsc::Receiver<io::Result<Replay>>),
+    Ready(Box<io::Result<Replay>>),
+}
+
 pub struct History {
+    reopening: Mutex<Option<Reopening>>,
     environment: Option<(String, Option<String>)>,
     pub(crate) work: Mutex<Vec<Record>>,
     /// Which Task call started which subagent, as the file has it, for the session to take.
@@ -979,6 +1009,20 @@ impl History {
         redactor: crate::redact::Redactor,
         create: bool,
     ) -> io::Result<(History, Conversation)> {
+        Self::open_replay(path, session_id, cwd, model, writer, redactor, create, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_replay(
+        path: &Path,
+        session_id: &str,
+        cwd: &Path,
+        model: &str,
+        writer: Writer,
+        redactor: crate::redact::Redactor,
+        create: bool,
+        replay: Option<Replay>,
+    ) -> io::Result<(History, Conversation)> {
         let active = matches!(writer, Writer::Active(_));
         let mut file = if active {
             // Older writers can still append without the lock. The OS must choose EOF at write time.
@@ -986,12 +1030,18 @@ impl History {
         } else {
             File::open(path)?
         };
-        let end = FileEnd::read(&mut file)?;
-        let before = file.metadata().and_then(|m| m.modified()).ok();
-        let mut work = Vec::new();
-        let mut users = 0;
-        let mut calls = [0; 4];
-        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        let Replay { loaded, work, users, calls, digest, end, modified } = match replay {
+            Some(replay) => {
+                if replay.modified.is_none()
+                    || replay.modified != file.metadata()?.modified().ok()
+                    || FileEnd::read(&mut file)? != replay.end
+                {
+                    return Err(moved());
+                }
+                replay
+            }
+            None => Replay::load(&mut file, path, active)?,
+        };
         let LoadedHistory {
             conversation,
             environment,
@@ -1004,9 +1054,7 @@ impl History {
             told,
             cost,
             children,
-        } = read(&mut file, &mut work, &mut users, &mut calls, &mut digest, path, active)?;
-        // The time of what was read, only if it did not move while it was read.
-        let modified = before.filter(|b| file.metadata().and_then(|m| m.modified()).ok() == Some(*b));
+        } = loaded;
         let mut state = State {
             writer,
             file,
@@ -1027,6 +1075,7 @@ impl History {
             }
         }
         let history = History {
+            reopening: Mutex::default(),
             environment,
             work: Mutex::new(work),
             children: Mutex::new(children),
@@ -1144,6 +1193,41 @@ impl History {
         Ok(Some(conversation))
     }
 
+    /// Poll from the picker before taking the pending choice. Only the path travels
+    /// to the worker, so closing or cancelling cannot leave a writer behind.
+    pub fn prepare_reopen(&self, wake: crate::Wake) -> bool {
+        use std::sync::mpsc;
+        let mut pending = self.reopening.lock().unwrap();
+        match pending.as_ref() {
+            Some(Reopening::Ready(_)) => true,
+            Some(Reopening::Reading(rx)) => {
+                let result = match rx.try_recv() {
+                    Ok(result) => result,
+                    Err(mpsc::TryRecvError::Empty) => return false,
+                    Err(_) => Err(io::Error::other("Reading the conversation stopped.")),
+                };
+                *pending = Some(Reopening::Ready(Box::new(result)));
+                true
+            }
+            None => {
+                let path = self.path.clone();
+                let (tx, rx) = mpsc::channel();
+                *pending = Some(Reopening::Reading(rx));
+                crate::runtime::get().spawn_blocking(move || {
+                    let result = File::open(&path).and_then(|mut file| Replay::load(&mut file, &path, true));
+                    if tx.send(result).is_ok() {
+                        wake();
+                    }
+                });
+                false
+            }
+        }
+    }
+
+    pub fn cancel_reopen(&self) {
+        self.reopening.lock().unwrap().take();
+    }
+
     pub(crate) fn replace_writer<T>(
         &self,
         model: &str,
@@ -1164,8 +1248,20 @@ impl History {
         let Writer::Active(writer) = &old.writer else { unreachable!() };
         let expected =
             old.end.as_ref().ok_or_else(moved)?.with_metadata(&mut File::open(&self.path)?)?.ok_or_else(moved)?;
-        let (history, conversation) =
-            Self::with_writer(&self.path, &self.session_id, cwd, model, writer.clone(), redactor.clone())?;
+        let replay = match self.reopening.lock().unwrap().take() {
+            Some(Reopening::Ready(result)) => Some((*result)?),
+            _ => None,
+        };
+        let (history, conversation) = Self::open_replay(
+            &self.path,
+            &self.session_id,
+            cwd,
+            model,
+            Writer::Active(writer.clone()),
+            redactor.clone(),
+            false,
+            replay,
+        )?;
         if history.state.lock().unwrap().end.as_ref() != Some(&expected) {
             return Err(moved().into());
         }
@@ -1589,13 +1685,12 @@ impl History {
 
     pub(crate) fn update_title(&self, old: &str, title: &str) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
-        let mut current = self.title.lock().unwrap();
         let end = FileEnd::read(&mut state.file)?;
-        if current.as_deref() != Some(old) || state.end.as_ref() != Some(&end) {
+        if self.title().as_deref() != Some(old) || state.end.as_ref() != Some(&end) {
             return Err(moved());
         }
         self.write(&mut state, json!({"type":"ai-title","aiTitle":title,"sessionId":self.session_id}), false)?;
-        *current = Some(title.to_owned());
+        *self.title.lock().unwrap() = Some(title.to_owned());
         Ok(())
     }
 

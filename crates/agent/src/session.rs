@@ -292,7 +292,7 @@ fn first_prompt(conversation: &Conversation) -> Option<String> {
 }
 
 /// Only use a phrase the user repeated across three prompts, absent from the old
-/// title and the preceding prompt. Ignore links, paths, numbers and short words.
+/// title and at least one preceding prompt. Ignore links, paths, numbers and short words.
 fn changed_subject(messages: &[Message], old: &str) -> Option<String> {
     const COMMON: &[&str] = &[
         "please", "could", "should", "would", "this", "that", "with", "from", "about", "again", "more", "what", "have",
@@ -308,7 +308,7 @@ fn changed_subject(messages: &[Message], old: &str) -> Option<String> {
         .iter()
         .rev()
         .filter(|m| crate::news::own(m))
-        .take(4)
+        .take(11)
         .map(|m| {
             m.content
                 .iter()
@@ -319,7 +319,7 @@ fn changed_subject(messages: &[Message], old: &str) -> Option<String> {
                 .unwrap_or_default()
         })
         .collect();
-    let [last, second, third, earlier] = recent.as_slice() else { return None };
+    let [last, second, third, earlier @ ..] = recent.as_slice() else { return None };
     let title = words(old);
     for size in [4, 3, 2] {
         for phrase in last.windows(size) {
@@ -327,9 +327,9 @@ fn changed_subject(messages: &[Message], old: &str) -> Option<String> {
                 (4..=18).contains(&w.chars().count())
                     && w.chars().all(char::is_alphabetic)
                     && !title.iter().any(|v| v.eq_ignore_ascii_case(w))
-                    && !earlier.iter().any(|v| v.eq_ignore_ascii_case(w))
                     && !COMMON.iter().any(|v| v.eq_ignore_ascii_case(w))
-            }) && second.windows(size).any(|p| p == phrase)
+            }) && earlier.iter().any(|prompt| !prompt.windows(size).any(|p| p == phrase))
+                && second.windows(size).any(|p| p == phrase)
                 && third.windows(size).any(|p| p == phrase)
             {
                 return Some(phrase.join(" "));
